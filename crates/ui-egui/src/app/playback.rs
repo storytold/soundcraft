@@ -221,6 +221,12 @@ impl SoundApp {
             .into();
             return;
         }
+        // From stop the MIDI take begins here: opening the input and making the take files can take
+        // a while, and what is played meanwhile belongs to the pass.
+        let already_playing = self.is_playing();
+        if !already_playing {
+            self.begin_midi_take(Some(self.record_from()));
+        }
         if audio_tracks {
             self.ensure_input();
         }
@@ -230,6 +236,7 @@ impl SoundApp {
             match self.arm_recorder() {
                 Ok(takes) => takes,
                 Err(err) => {
+                    self.cancel_midi_take();
                     self.ui.status = crate::localized_format!("Cannot record: {err}", err = err);
                     return;
                 }
@@ -238,27 +245,33 @@ impl SoundApp {
             // MIDI alone makes a pass.
             Vec::new()
         } else {
+            self.cancel_midi_take();
             self.ui.status =
                 crate::localization::text("Cannot record: no MIDI input device is connected (Setup > Playback Engine lists them)").into();
             return;
         };
+        if already_playing {
+            self.begin_midi_take(None);
+        }
         self.begin_recording(takes);
+    }
+
+    /// Where the transport starts for a record pass from stop: the edit selection, less the
+    /// pre-roll.
+    fn record_from(&self) -> Samples {
+        let e = &self.engine.session().edit;
+        e.selection.start.saturating_sub(if e.pre_post_roll { e.pre_roll } else { 0 }).max(0)
     }
 
     /// Start the record pass that captures `takes` (none for a MIDI-only pass): punch in at the
     /// playhead while playing, or play from the pre-roll into the selection (looped when loop
-    /// recording).
+    /// recording). Its MIDI take was begun ([`Self::begin_midi_take`]).
     fn begin_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>) {
         self.lost_shown = 0;
-        let already_playing = self.is_playing();
-        let e = self.engine.session().edit.clone();
-        let sel = e.selection;
-        let (pre, post) = if e.pre_post_roll { (e.pre_roll, e.post_roll) } else { (0, 0) };
-        let from = (sel.start - pre).max(0);
-        self.begin_midi_take((!already_playing).then_some(from));
         if let Some(p) = &self.player {
             p.set_recording(true);
         }
+        let already_playing = self.is_playing();
         self.engine.transport.recording = true;
         self.record_heard_lag = 0;
         if already_playing {
@@ -271,6 +284,10 @@ impl SoundApp {
             self.plan_recording(takes, None);
             return;
         }
+        let e = self.engine.session().edit.clone();
+        let sel = e.selection;
+        let post = if e.pre_post_roll { e.post_roll } else { 0 };
+        let from = self.record_from();
         // Loop recording needs a selection the transport will loop: one too short for that is
         // recorded as a punch, like any other selection. Pre-roll plays once, before the first
         // pass, and the passes start at the selection.
@@ -313,6 +330,10 @@ impl SoundApp {
     /// record into when there is one (refused while it isn't connected); otherwise a session never
     /// saved records into its autosave folder. Returns the takes it records.
     fn arm_recorder(&mut self) -> Result<Vec<soundcraft_engine::io::Take>, String> {
+        #[cfg(test)]
+        if let Some(arm) = self.arm_in_test.take() {
+            return arm();
+        }
         let media_folder = soundcraft_engine::io::record_folder(&self.engine).map_err(|e| e.to_string())?;
         // Takes recorded into a Media Folder don't need a folder for a session never saved, so
         // without an autosave folder no temporary one is made for them.
@@ -1729,6 +1750,68 @@ mod tests {
             assert_eq!(streamed, !punch_out, "punch-out: {punch_out}");
         }
         let _ = std::fs::remove_file(&take);
+    }
+
+    /// An audio and an instrument track armed at 1 s, a player running and one keyboard.
+    fn app_with_a_keyboard() -> (SoundApp, soundcraft_model::TrackId) {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        app.run("track.new", json!({"count": 1, "kind": "instrument"})).unwrap();
+        let ids: Vec<_> = app.engine.session().tracks.iter().map(|t| t.id).collect();
+        app.run("mix.record_arm", json!({"tracks": ids, "value": true})).unwrap();
+        app.run("edit.select", json!({"start": 48_000, "end": 48_000})).unwrap();
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        let player = soundcraft_playback::Player::new(app.engine.session_arc());
+        app.attach_midi(&player);
+        app.player = Some(player);
+        (app, ids[1])
+    }
+
+    /// Enough for the audio engine to have taken in what a keyboard sent.
+    fn let_the_engine_run() {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+
+    /// Opening the audio input and making the take files can take a while. What is played
+    /// meanwhile is in the take, at its start; what was played before Record is not.
+    #[test]
+    fn a_key_pressed_while_the_audio_input_gets_ready_is_recorded() {
+        let (mut app, track) = app_with_a_keyboard();
+        let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+        feed.receive(0, &[0x90, 59, 100]);
+        let_the_engine_run();
+        app.arm_in_test = Some(Box::new(move || {
+            feed.receive(0, &[0x90, 60, 100]);
+            let_the_engine_run();
+            feed.receive(0, &[0x80, 60, 0]);
+            feed.receive(0, &[0x90, 62, 100]);
+            let_the_engine_run();
+            Ok(Vec::new())
+        }));
+        app.start_recording();
+        let_the_engine_run();
+        app.stop_play();
+        let s = app.engine.session();
+        let clips = s.track(track).unwrap().clips();
+        assert_eq!(clips.len(), 1, "{}", app.ui.status);
+        assert_eq!(clips[0].start, 48_000);
+        let soundcraft_model::ClipContent::Midi { sequence, .. } = &clips[0].content else { panic!("a MIDI clip") };
+        assert_eq!(sequence.notes.iter().map(|n| (n.pitch, n.start)).collect::<Vec<_>>(), [(60, 0), (62, 0)]);
+    }
+
+    /// A Record that is refused because the input can't be opened records nothing.
+    #[test]
+    fn a_refused_record_leaves_no_midi_pass_behind() {
+        let (mut app, _) = app_with_a_keyboard();
+        let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+        app.arm_in_test = Some(Box::new(|| Err("no input".into())));
+        app.start_recording();
+        assert!(!app.engine.transport.recording);
+        feed.receive(0, &[0x90, 60, 100]);
+        let_the_engine_run();
+        let mut taken = Vec::new();
+        feed.take_recorded(&mut taken);
+        assert!(taken.is_empty(), "{taken:?}");
     }
 
     /// A Record press while recording but not playing (a player that died mid-take, say)

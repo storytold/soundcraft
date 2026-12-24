@@ -47,6 +47,13 @@ impl SoundApp {
         }
     }
 
+    /// The record pass whose MIDI take was just begun from stop does not start after all.
+    pub(crate) fn cancel_midi_take(&self) {
+        if let Some(m) = &self.midi_inputs {
+            m.feed().cancel_pass();
+        }
+    }
+
     /// A record pass is about to be stopped: its number on the MIDI feed, when there is MIDI to
     /// wait for. The audio engine is told to stop recording with it
     /// (`Player::end_recording`) and answers for that pass alone ([`Self::await_midi_capture`]).

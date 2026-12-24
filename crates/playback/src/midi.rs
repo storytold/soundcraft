@@ -466,6 +466,12 @@ impl MidiFeed {
         self.begin_pending.store(true, Ordering::Release);
     }
 
+    /// UI thread: the pass just begun does not start after all (its audio could not be made
+    /// ready), and the audio thread was not told of it.
+    pub fn cancel_pass(&self) {
+        self.begin_pending.store(false, Ordering::Release);
+    }
+
     /// Audio thread: since when arriving events belong to the pass that was last begun. It
     /// holds for the whole pass: what was played before Record stays out of the take also when
     /// the audio thread takes it in after it has read the start command.
