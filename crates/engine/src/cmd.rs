@@ -45,6 +45,7 @@ mod steps;
 mod strip_silence;
 mod surround;
 mod tab;
+mod tag;
 pub(crate) mod track;
 pub(crate) mod track_more;
 mod track_paths;
@@ -218,6 +219,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(zoom_toggle::specs());
         v.extend(strip_silence::specs());
         v.extend(room_tone::specs());
+        v.extend(tag::specs());
         #[cfg(test)]
         v.extend(panic_probe::specs());
         v

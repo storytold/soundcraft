@@ -206,6 +206,8 @@ fn open_filter<'a>(purpose: &str, exts: &'a [&'a str]) -> (&'static str, &'a [&'
         "file.import_midi" => ("MIDI", &["mid", "midi", "smf"]),
         "file.import_video" => ("Video", &["mp4", "mov", "m4v", "mkv", "webm"]),
         "file.import_clip_groups" => ("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION]),
+        "file.tag_mp3" => ("MP3", &["mp3"]),
+        soundcraft_ui_egui::dialogs::tag_mp3::PICK_COVER => ("Image", &["jpg", "jpeg", "png"]),
         "ui.theme.import" => ("Theme", &["json"]),
         "mix.load_plugin_preset" => ("Plugin Preset", exts),
         _ => ("Audio", craft_audio::DECODE_EXTENSIONS),

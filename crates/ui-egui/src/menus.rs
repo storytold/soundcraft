@@ -323,6 +323,11 @@ pub fn tree() -> Vec<MenuNode> {
     if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
         clip.children.rotate_right(1);
     }
+    // Not in the incumbent catalog: tags an MP3, as one encoded from a bounce, so it follows Bounce Mix.
+    if let Some(file) = roots.iter_mut().find(|n| n.path == "File") {
+        let at = file.children.iter().position(|n| n.path == "File > Bounce Mix...").map_or(file.children.len(), |i| i + 1);
+        file.children.insert(at, MenuNode { label: "Tag MP3...".into(), path: "File > Tag MP3...".into(), children: Vec::new() });
+    }
     // Not in the incumbent catalog: whether arming a track also monitors its input (#42), right
     // under Low Latency Monitoring.
     if let Some(options) = roots.iter_mut().find(|n| n.path == "Options") {

@@ -1271,6 +1271,14 @@ fn bounce_targets_media(session: &Session, destination: &Path, original_document
     }) || session.videos.iter().any(|video| saved_matches(&video.path))
 }
 
+/// Whether `path` is the open session's file or audio or video it plays, which another command must
+/// not write over.
+pub(crate) fn session_uses(e: &Engine, path: &Path) -> bool {
+    let open = e.path.as_deref().map(Path::new);
+    !cfg!(target_arch = "wasm32")
+        && (open.is_some_and(|open| same_save_destination(open, path)) || bounce_targets_media(e.session(), path, open, false))
+}
+
 /// The original document supplies the saved-media base after crash recovery; the session folder
 /// can instead be the autosave folder. Check both before preparing a mix or stem export.
 pub(crate) fn preflight_bounce_destination(e: &Engine, path: &Path, replace: bool) -> Result<()> {
@@ -2305,6 +2313,7 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
         | "file.send_to_sibelius"
         | "file.print_score"
         | "file.export_clip_groups"
+        | "file.tag_mp3"
         | "track.save_preset" => file.is_file(),
         _ => false,
     }
