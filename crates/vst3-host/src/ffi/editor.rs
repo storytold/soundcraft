@@ -376,6 +376,16 @@ impl EditorLink {
         }
     }
 
+    /// Hides the editor's window while SoundCraft asks something, or shows it again. Main thread only.
+    pub fn set_aside(&self, aside: bool) {
+        let g = self.lock();
+        if !g.closing
+            && let Some(w) = &g.window
+        {
+            w.set_aside(aside);
+        }
+    }
+
     /// Main-thread housekeeping: delivers queued `component ↔ controller` messages (#1358)
     /// and tears the view down when the user closed its window.
     pub fn idle(&self) {

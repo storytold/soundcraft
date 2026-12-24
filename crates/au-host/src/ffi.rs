@@ -1455,6 +1455,13 @@ impl StateLink {
         made
     }
 
+    /// Hides the view's window while SoundCraft asks something, or shows it again. Main thread only.
+    pub fn set_aside(&self, aside: bool) {
+        if let Some(e) = &self.lock().editor {
+            objc2::rc::autoreleasepool(|_| e.set_aside(aside));
+        }
+    }
+
     /// Opens (or raises) the view in a host window. Main thread only.
     pub fn open(&self, title: &str) -> Result<(), String> {
         if !window::on_main_thread() {
@@ -1625,6 +1632,7 @@ mod window {
     use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
     use std::cell::Cell;
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// Largest window side, in points.
     const MAX_SIDE: f64 = 16_384.0;
@@ -1684,6 +1692,8 @@ mod window {
         delegate: *mut CloseDelegate,
         view: *mut NSView,
         factory: *mut AnyObject,
+        /// Hidden by `set_aside`, to be shown again.
+        aside: AtomicBool,
     }
 
     // SAFETY: the pointers are only dereferenced on the main thread (every method checks
@@ -1760,6 +1770,7 @@ mod window {
                 delegate: Retained::into_raw(delegate),
                 view: Retained::into_raw(view),
                 factory: Retained::into_raw(factory),
+                aside: AtomicBool::new(false),
             })
         }
 
@@ -1787,6 +1798,7 @@ mod window {
 
         pub fn raise(&self) {
             if let Some((w, _)) = self.get() {
+                self.aside.store(false, Ordering::Relaxed);
                 w.makeKeyAndOrderFront(None);
             }
         }
@@ -1796,6 +1808,20 @@ mod window {
         pub fn is_open(&self) -> bool {
             // SAFETY: we hold a retain of the delegate until `close`; `get` checks the thread.
             self.get().is_some() && unsafe { self.delegate.as_ref() }.is_some_and(|d| !d.ivars().get())
+        }
+
+        /// Hides the window while SoundCraft asks something, or shows it again without making it key:
+        /// it floats above SoundCraft's windows, so it would cover the question. While the app is
+        /// inactive AppKit hides it anyway, so it comes back once the app is active.
+        pub fn set_aside(&self, aside: bool) {
+            let (Some(mtm), Some((w, _))) = (MainThreadMarker::new(), self.get()) else { return };
+            if aside && w.isVisible() {
+                self.aside.store(true, Ordering::Relaxed);
+                w.orderOut(None);
+            } else if !aside && self.aside.load(Ordering::Relaxed) && NSApplication::sharedApplication(mtm).isActive() {
+                self.aside.store(false, Ordering::Relaxed);
+                w.orderFront(None);
+            }
         }
 
         /// Takes the view out of the window and releases view, factory and window. Callers drain
