@@ -45,7 +45,7 @@ struct State<T> {
     jobs: VecDeque<PathBuf>,
     /// The files to read after them, unless they are known.
     rest: VecDeque<PathBuf>,
-    /// The files to ask for their stamps only, before anything is read, unless those are known.
+    /// The files to ask for their stamps only, in turn with `jobs`.
     dated: VecDeque<PathBuf>,
     stamps: HashMap<PathBuf, Option<Stamp>>,
     /// What was read, and in which listing of the folder it was last looked at.
@@ -153,11 +153,16 @@ impl<T: FromFile> Reader<T> {
         f(&s.known, &s.stamps)
     }
 
+    /// What the folder says of `path`, if it was asked for that alone.
+    pub fn stamp(&self, path: &Path) -> Option<Stamp> {
+        self.shared.state().stamps.get(path).copied().flatten()
+    }
+
     /// Asks for `rest`, each once: all there is to know, after the files on screen, or only their
-    /// `stamps`, before those. In a long folder that is much to go through, so not for every frame.
+    /// `stamps`, in turn with those. In a long folder that is much to go through, so not for every frame.
     pub fn want_all<'a>(&self, rest: impl Iterator<Item = &'a Path>, stamps: bool) {
         let mut s = self.shared.state();
-        let rest = rest.filter(|p| !s.known.contains_key(*p)).map(Path::to_owned).collect();
+        let rest = rest.filter(|p| !s.known.contains_key(*p) && !(stamps && s.stamps.contains_key(*p))).map(Path::to_owned).collect();
         (s.dated, s.rest) = if stamps { (rest, VecDeque::new()) } else { (VecDeque::new(), rest) };
     }
 
@@ -187,8 +192,14 @@ fn work<T: FromFile>(shared: &Arc<Shared<T>>, ctx: &egui::Context) {
             ctx.request_repaint();
         }
     };
+    let mut read = true;
     loop {
-        let dated = if shared.left.load(Ordering::Relaxed) { None } else { shared.state().dated.pop_front() };
+        let dated = {
+            let mut s = shared.state();
+            // Neither holds the other up: a long folder has many stamps to ask for, and a file may be slow to read.
+            if shared.left.load(Ordering::Relaxed) || (!read && !s.jobs.is_empty()) { None } else { s.dated.pop_front() }
+        };
+        read = dated.is_none();
         if let Some(path) = dated {
             let stamp = Stamp::of(&path);
             let mut s = shared.state();
@@ -302,6 +313,18 @@ mod tests {
         until("the thread never ended", || !reader.shared.state().running);
         assert_eq!(reader.with(|_, stamps| stamps.get(&path).copied()), Some(Stamp::of(&path)));
         assert_eq!(reader.get(&path), None);
+    }
+
+    #[test]
+    fn the_dates_are_asked_for_again_only_of_new_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["1.wav", "2.wav", "3.wav"].map(|n| dir.path().join(n));
+        let reader = Reader::<Details>::default();
+        let ask = |files: &[PathBuf]| reader.want_all(files.iter().map(PathBuf::as_path), true);
+        ask(&paths[..2]);
+        work(&reader.shared, &egui::Context::default());
+        ask(&paths);
+        assert_eq!(Vec::from(std::mem::take(&mut reader.shared.state().dated)), [paths[2].clone()]);
     }
 
     #[test]
