@@ -667,6 +667,14 @@ impl Player {
         self.side().editors.get(&(track, slot)).is_some_and(|e| e.is_open())
     }
 
+    /// Hides the open editor windows while SoundCraft asks something, or brings them back (see
+    /// `PluginEditor::set_aside`). Main thread only.
+    pub fn set_editors_aside(&self, aside: bool) {
+        for e in self.side().editors.values_mut() {
+            e.set_aside(aside);
+        }
+    }
+
     pub fn any_editor_open(&self) -> bool {
         self.side().editors.values().any(|e| e.is_open())
     }
