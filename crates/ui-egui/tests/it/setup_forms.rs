@@ -577,14 +577,20 @@ fn a_timecode_the_rate_does_not_have_keeps_the_form_open_with_the_reason() {
     assert_eq!(reading(&h, TimeFormat::Timecode), "01:01:00;02");
     assert_eq!(h.state().ui.status, "", "and the refusal is off the status line");
 
-    // Escape after a refusal takes it off too.
-    menus::invoke_menu(h.state_mut(), "setup.current_timecode", "Setup > Current Timecode Position...");
-    h.run_steps(3);
-    type_over(&mut h, "01000000");
-    press(&mut h, Key::Enter);
-    assert!(h.state().ui.status.contains("HH:MM:SS:FF"), "says what to type: {}", h.state().ui.status);
-    press(&mut h, Key::Escape);
-    assert_eq!((h.state().dialogs.open_name(), h.state().ui.status.as_str()), (None, ""));
+    // Escape after a refusal takes it off too, also when the form was opened again while it was still open.
+    for again in [false, true] {
+        menus::invoke_menu(h.state_mut(), "setup.current_timecode", "Setup > Current Timecode Position...");
+        h.run_steps(3);
+        type_over(&mut h, "01000000");
+        press(&mut h, Key::Enter);
+        assert!(h.state().ui.status.contains("HH:MM:SS:FF"), "says what to type: {}", h.state().ui.status);
+        if again {
+            menus::invoke_menu(h.state_mut(), "setup.current_timecode", "Setup > Current Timecode Position...");
+            h.run_steps(3);
+        }
+        press(&mut h, Key::Escape);
+        assert_eq!((h.state().dialogs.open_name(), h.state().ui.status.as_str()), (None, ""), "opened again: {again}");
+    }
 }
 
 #[test]

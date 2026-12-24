@@ -535,8 +535,13 @@ impl Dialogs {
 
     /// Opens `d` in place of any open dialog. Its first frame clears the keyboard focus and ignores Enter, as for a
     /// dialog opened when none was open.
-    pub(crate) fn set(&mut self, d: Dialog) {
+    pub(crate) fn set(&mut self, mut d: Dialog) {
         self.in_place = setup_forms::stays_open(self.hosted, &self.hosted_closed, &d, self.ids_epoch);
+        if self.in_place
+            && let (Some(Dialog::Position(open)), Dialog::Position(again)) = (&self.open, &mut d)
+        {
+            again.keep_refusal(open);
+        }
         self.open = Some(d);
         self.shown = false;
         self.duplicate_of = None;
@@ -1683,6 +1688,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     } else {
         // A preset save's outcome belongs to the dialog that made it, not the next one.
         ctx.memory_mut(|m| m.data.remove::<String>(attribute_preset_outcome_key()));
+        // An Escape while nothing in the form has the focus closes it here.
+        if let Dialog::Position(p) = &d {
+            p.clear_refusal(&mut app.ui.status);
+        }
     }
     setup_forms::close_stale(app);
 }

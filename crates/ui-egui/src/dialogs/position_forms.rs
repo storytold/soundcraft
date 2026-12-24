@@ -124,6 +124,11 @@ impl PositionForm {
         self.refusal = Some(status.to_owned());
     }
 
+    /// Takes over the refusal of `open`, the same form, which stays as it is when opened again.
+    pub(super) fn keep_refusal(&mut self, open: &Self) {
+        self.refusal.clone_from(&open.refusal);
+    }
+
     /// Clears the refusal off the status line as the form closes, unless something else is there by now.
     pub(super) fn clear_refusal(&self, status: &mut String) {
         if self.refusal.as_ref() == Some(status) {
