@@ -160,8 +160,17 @@ fn merging_a_paste_and_consolidating_keep_the_velocity_of_a_step() {
         let (track, range) = e.session().find_clip(soundcraft_model::ClipId(clip)).map(|(t, c)| (t.0, c.range())).unwrap();
         if command == "edit.paste_merge_midi" {
             let half = range.start + (range.end - range.start) / 2;
-            e.execute("edit.copy", &json!({"tracks": [track], "start": half, "end": range.end})).unwrap();
+            // The two notes of the step land on two others that start there on the same pitch.
+            for velocity in [110, 120] {
+                e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 10 * SIXTEENTH, "velocity": velocity})).unwrap();
+            }
+            e.execute("edit.copy", &json!({"tracks": [track], "start": range.start, "end": half})).unwrap();
             e.execute(command, &json!({"tracks": [track], "at": half})).unwrap();
+            let together: Vec<_> = notes(&mut e, clip).iter().filter(|n| n["start"] == 10 * SIXTEENTH).map(|n| n["velocity"].clone()).collect();
+            assert_eq!(together, [110, 120, 76, 40], "the pasted notes come last, in their own order");
+            let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+            let steps = g["rows"][0]["steps"].as_array().unwrap();
+            assert!(steps.contains(&json!({"step": 10, "velocity": 40})), "the pasted step has the velocity it was copied with: {steps:?}");
         } else {
             e.execute(command, &json!({"tracks": [track], "start": range.start, "end": range.end})).unwrap();
         }
