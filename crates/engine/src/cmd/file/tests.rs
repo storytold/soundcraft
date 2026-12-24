@@ -2387,3 +2387,27 @@ fn read_ltc_reports_reverse_direction() {
     assert!(read["directions"].as_array().unwrap().iter().any(|value| value == "reverse"), "{read}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A file that ends early while it is copied into the session (its drive is gone, say) is not placed as
+/// if that were all of it.
+#[test]
+fn a_long_import_whose_file_ends_while_it_is_copied_says_so() {
+    let dir = fresh_dir("import-stream-ends-early");
+    let wav = dir.join("long.wav");
+    let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 20_000_000]] };
+    std::fs::write(&wav, craft_audio::encode(&buf, &EncodeOptions::default()).unwrap()).unwrap();
+    let mut e = Engine::default();
+    crate::io::save_session(&mut e, &dir.join("Song").join("Song.scraft").to_string_lossy()).unwrap();
+    let (copy, source) = (dir.join("Song").join("Audio Files").join("long.wav"), wav.clone());
+    let cut = std::thread::spawn(move || {
+        while std::fs::metadata(&copy).map_or(0, |m| m.len()) == 0 {
+            std::thread::yield_now();
+        }
+        let file = std::fs::File::options().write(true).open(source).unwrap();
+        file.set_len(file.metadata().unwrap().len() / 4 * 3).unwrap();
+    });
+    let imported = e.execute("file.import_audio", &json!({"path": wav.to_string_lossy()})).unwrap();
+    cut.join().unwrap();
+    assert!(imported["warning"].is_string(), "{} of 20000000 frames, and no warning", e.session().sources[0].frames);
+    let _ = std::fs::remove_dir_all(&dir);
+}
