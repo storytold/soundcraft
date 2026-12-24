@@ -13,8 +13,13 @@ use super::{
 /// In the browser there are no folders: the session and all its audio go out as one bundle file
 /// (`<name>.scraftz`, see [`session_bundle`]) through the host's delivery hook ([`set_deliver`]).
 pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
+    save_session_warned(e, path).map(|(written, _)| written)
+}
+
+/// [`save_session`], with what could not be saved with the session, one line per file.
+pub(crate) fn save_session_warned(e: &mut Engine, path: &str) -> Result<(usize, Vec<String>)> {
     if cfg!(target_arch = "wasm32") {
-        return save_session_bundle(e, path);
+        return save_session_bundle(e, path).map(|written| (written, Vec::new()));
     }
     let (fresh, written, p) = write_session(e.session(), path, false)?;
     let held = e.clipboard.held_sources(e.session());
@@ -28,7 +33,7 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     e.clipboard = clipboard;
     e.path = Some(p.to_string_lossy().into_owned());
     e.mark_clean();
-    Ok(written)
+    Ok((written, super::uncopied_links(e.session(), &p)))
 }
 
 fn rebind_streams(s: &mut Session, saved: &Path) {
@@ -60,7 +65,12 @@ pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
 /// File › Save Session Copy In: a normal session folder that does not rename, retarget or
 /// clean the session that stays open.
 pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, false).map(|(_, n, _)| n)
+    save_session_copy_warned(e, path).map(|(written, _)| written)
+}
+
+/// [`save_session_copy`], with what could not be saved with the copy, one line per file.
+pub(crate) fn save_session_copy_warned(e: &Engine, path: &str) -> Result<(usize, Vec<String>)> {
+    write_session(e.session(), path, false).map(|(saved, n, p)| (n, super::uncopied_links(&saved, &p)))
 }
 
 /// Open a `.scraft` session and decode its audio files (files that are missing or were cut short are reported,
@@ -854,6 +864,121 @@ mod save_tests {
         assert_eq!(stream(&other), file);
         assert_eq!(other.session().sources.last().unwrap().frames, frames as u64);
     }
+    /// A session opens files on this computer and on its own network share only. A link to another
+    /// share can't be kept, so its audio is saved with the session, as an import does with it.
+    #[test]
+    fn a_save_copies_a_linked_file_that_the_saved_session_could_not_open() {
+        let dir = Scratch::new("unreachable-link");
+        let tone = AudioBuffer { sample_rate: 48_000, channels: vec![(0..48_000).map(|i| (i as f32 * 0.05).sin() * 0.5).collect()] };
+        let file = dir.0.join("near.wav");
+        let float = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+        std::fs::write(&file, craft_audio::encode(&tone, &float).unwrap()).unwrap();
+        for (rate, copy) in [(48_000, false), (44_100, false), (48_000, true)] {
+            let mut e = Engine::default();
+            let s = e.session_mut();
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            // The file on the share has its own rate and counts its length at it.
+            for (name, path, rate) in [("away", r"\\studio-nas\loops\away.wav".into(), rate), ("near", file.to_string_lossy().into_owned(), 48_000)] {
+                let id = add_source(s, name, tone.clone(), None, FileFormat::Wav);
+                let src = s.sources.last_mut().unwrap();
+                (src.path, src.unsaved, src.reference.external) = (path, false, true);
+                (src.sample_rate, src.frames) = (rate, u64::from(rate));
+                let clip = s.new_clip_id();
+                crate::edit::place_clip(s, t, Clip::audio(clip, name, id, 0, 0, 24_000));
+            }
+            let path = dir.0.join(format!("Song {rate} {copy}/Song.scraft")).to_string_lossy().into_owned();
+            if copy {
+                save_session_copy(&e, &path).unwrap();
+                assert!(linked(&e.session().sources[0]), "the open session keeps its link");
+            } else {
+                save_session(&mut e, &path).unwrap();
+            }
+            let again = reopen(&path);
+            let [away, near] = &again.session().sources[..] else { panic!("two sources") };
+            assert!(!linked(away) && linked(near), "only the file the session can't open is copied");
+            assert_eq!(again.session().pool.get(away.id).expect("its audio is back").buffer.channels, tone.channels);
+        }
+    }
+
+    /// A linked file that has to be copied but can't be read any more, as its drive is gone, keeps its link
+    /// and is named. The rest is saved. A copy that can't be written stops the save.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_save_keeps_the_link_of_a_file_it_can_not_read_any_more() {
+        let dir = Scratch::new("unreadable-link");
+        let long = long_takes(&dir, 2, 96 * soundcraft_mix::STREAM_BLOCK);
+        let _threshold = StreamThreshold::set(1 << 20);
+        let share = r"\\studio-nas\loops\away.wav";
+        for copy in [false, true] {
+            let mut e = reopen(&long);
+            let played = dir.0.join("Long").join(&e.session().sources[0].path);
+            let away = &mut e.session_mut().sources[0];
+            (away.path, away.unsaved, away.reference.external) = (share.into(), false, true);
+            let save = |e: &mut Engine, name: &str| {
+                let path = dir.0.join(format!("{name} {copy}/Song.scraft")).to_string_lossy().into_owned();
+                // A share's path is only absolute on Windows: elsewhere it would be looked up in this folder.
+                e.session_mut().folder = None;
+                let id = if copy { "session.save_copy" } else { "session.save_as" };
+                (path.clone(), e.execute(id, &json!({"path": path})))
+            };
+            // No folder takes a file with a name of 300 bytes: the audio can be read, its copy can't be written.
+            #[cfg(unix)]
+            {
+                let name = std::mem::replace(&mut e.session_mut().sources[0].name, "音".repeat(100));
+                let (path, refused) = save(&mut e, "Full");
+                assert!(refused.is_err() && !Path::new(&path).exists(), "{refused:?}");
+                e.session_mut().sources[0].name = name;
+            }
+
+            let whole = std::fs::read(&played).unwrap();
+            std::fs::OpenOptions::new().write(true).open(&played).unwrap().set_len(1 << 16).unwrap();
+            let (path, saved) = save(&mut e, "Gone");
+            let saved = saved.unwrap();
+            assert!(saved["warning"].as_str().is_some_and(|why| why.starts_with(share)), "{saved}");
+            let mut again = Engine::default();
+            assert_eq!(open_session(&mut again, &path).unwrap().len(), 1, "only that file is missing");
+            let away = &again.session().sources[0];
+            assert!(linked(away) && away.path == share);
+
+            // The drive is back: the next save copies the file.
+            std::fs::write(&played, whole).unwrap();
+            let (path, saved) = save(&mut e, "Back");
+            assert!(saved.unwrap().get("warning").is_none());
+            assert!(!linked(&reopen(&path).session().sources[0]));
+        }
+    }
+
+    /// A linked file that lost its end since the session was opened (a copy to its share stopped halfway) is
+    /// not saved as a file that goes silent there: its link stays and is named.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_save_does_not_copy_a_linked_file_that_was_cut_short() {
+        let dir = Scratch::new("cut-link");
+        let _threshold = StreamThreshold::set(1 << 20);
+        let long = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 96 * soundcraft_mix::STREAM_BLOCK]] };
+        let bytes = craft_audio::encode(&long, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap();
+        let file = dir.0.join("long.wav");
+        let song = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+        std::fs::write(&file, &bytes).unwrap();
+        let mut e = Engine::default();
+        e.execute("session.save_as", &json!({"path": song})).unwrap();
+        e.execute("file.import_audio", &json!({"paths": [file.to_string_lossy()], "link": true})).unwrap();
+        e.execute("session.save", &json!({})).unwrap();
+
+        for lost in [4, bytes.len() / 2] {
+            std::fs::write(&file, &bytes).unwrap();
+            let mut e = reopen(&song);
+            let share = r"\\studio-nas\loops\long.wav";
+            e.session_mut().sources[0].path = share.into();
+            e.session_mut().folder = None;
+            std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len((bytes.len() - lost) as u64).unwrap();
+            let path = dir.0.join(format!("Cut {lost}/Song.scraft"));
+            let saved = e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+            assert!(saved["warning"].as_str().is_some_and(|why| why.starts_with(share)), "{lost} bytes lost: {saved}");
+            assert!(linked(&e.session().sources[0]));
+        }
+    }
+
     #[test]
     fn a_linked_sampler_sample_stays_in_memory_when_a_session_reopens() {
         let dir = Scratch::new("stream-linked-sampler");
