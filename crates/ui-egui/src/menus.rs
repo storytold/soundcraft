@@ -878,6 +878,21 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.dialogs.open_for_command(&app.engine, "file.bounce_mix");
         return;
     }
+    // The tempo is chosen in the Tempo Operations window.
+    let tempo_curve = match id {
+        "event.tempo_constant" => Some("constant"),
+        "event.tempo_linear" => Some("linear"),
+        "event.tempo_parabolic" => Some("parabolic"),
+        "event.tempo_s_curve" => Some("s-curve"),
+        "event.tempo_scale" => Some("scale"),
+        "event.tempo_stretch" => Some("stretch"),
+        _ => None,
+    };
+    if let Some(curve) = tempo_curve {
+        app.ops.tempo_curve = curve.into();
+        app.ui.show_tempo_ops = true;
+        return;
+    }
     if id == "view.zoom_toggle" {
         // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
         crate::edit_window::zoom_toggle_to_track_area(app);
