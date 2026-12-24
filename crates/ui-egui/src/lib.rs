@@ -604,6 +604,8 @@ pub struct SoundApp {
     /// start at when loop recording.
     punch: Option<Range>,
     recorder_failed: bool,
+    /// What the last Stop found wrong with a take's files: a stop the app makes on its own says it too.
+    stop_note: Option<String>,
     /// Key presses of this pass that wait for the panels (`shortcuts::run_after_panels`).
     presses_after_panels: Vec<shortcuts::Press>,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.

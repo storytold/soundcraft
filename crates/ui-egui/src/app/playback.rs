@@ -401,6 +401,7 @@ impl SoundApp {
     /// ([`Self::end_capture`], which returned `midi_pass`).
     fn finish_recording(&mut self, midi_pass: Option<u64>) {
         self.engine.transport.recording = false;
+        self.stop_note = None;
         // The audio thread writes down what was played up to the stop; the clips wait for that.
         let plan = self.take_plan.take();
         self.punch = None;
@@ -473,6 +474,7 @@ impl SoundApp {
         if let Some(p) = midi_problem {
             self.ui.status = format!("{} ({p})", self.ui.status);
         }
+        self.stop_note = placed.load_errors.first().cloned();
         // Nor is one that isn't in the session whole (a loop take that wasn't placed is named already).
         if let Some(err) = placed.load_errors.first().filter(|err| !self.ui.status.contains(err.as_str())) {
             self.ui.status = format!("{} ({err})", self.ui.status);

@@ -49,6 +49,7 @@ impl SoundApp {
             record_heard_lag: 0,
             punch: None,
             recorder_failed: false,
+            stop_note: None,
             presses_after_panels: Vec::new(),
             midi_inputs: None,
             midi_scan_at: 0.0,

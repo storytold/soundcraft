@@ -119,6 +119,10 @@ impl SoundApp {
         } else {
             crate::localized_format!("Audio input: {what} {then}", what = what, then = then)
         };
+        // What Stop found wrong with a take's files stays in the status next to the advice.
+        if recording && let Some(note) = self.stop_note.take().filter(|note| !self.ui.status.contains(note.as_str())) {
+            self.ui.status = format!("{} ({note})", self.ui.status);
+        }
     }
 
     /// Reopen the audio devices, keeping a take in progress.
