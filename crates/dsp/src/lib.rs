@@ -271,6 +271,12 @@ pub trait Plugin: Send {
     /// Called before `prepare`; plugins are realtime until told otherwise.
     fn set_offline(&mut self, _offline: bool) {}
     fn reset(&mut self);
+    /// Called instead of `reset` before the first block after some that went past the plugin (a
+    /// bypass): what it holds of the sound is old. A compressor or gate keeps the gain it holds, so
+    /// it does not come back wide open.
+    fn resume(&mut self) {
+        self.reset();
+    }
     /// Sets a parameter (clamped into range; NaN becomes the default). `false` if `id` is unknown.
     fn set_param(&mut self, id: &str, value: f32) -> bool;
     fn param(&self, id: &str) -> Option<f32>;

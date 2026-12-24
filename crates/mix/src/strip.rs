@@ -106,11 +106,11 @@ impl PluginSlot {
 
     /// Whether `ins` processes this block. The first block after some that went past the plugin
     /// starts it from silence: a delay or reverb would otherwise play on with the sound it held
-    /// when it was bypassed.
+    /// when it was bypassed. A compressor or gate keeps its gain.
     pub(crate) fn plays(&mut self, ins: &soundcraft_model::Insert) -> bool {
         let plays = ins.active && !ins.bypass && !self.failed;
         if std::mem::replace(&mut self.skipped, !plays) && plays {
-            self.plugin.reset();
+            self.plugin.resume();
         }
         plays
     }
