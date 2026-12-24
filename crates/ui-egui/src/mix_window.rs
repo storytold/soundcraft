@@ -1344,7 +1344,18 @@ fn displayed_volume_db(track: &Track, position: i64, overrides_automation: bool)
 }
 
 fn fader_is_grabbed(app: &SoundApp, id: TrackId) -> bool {
-    matches!(app.gesture, Some(crate::Gesture::Fader { track, .. }) if track == id)
+    let Some(crate::Gesture::Fader { track, .. }) = app.gesture else { return false };
+    track == id || app.is_playing() && ridden_members(app, track).any(|t| t.id == id)
+}
+
+/// The tracks in `lead`'s mix group whose faders are written along when its fader is ridden.
+fn ridden_members(app: &SoundApp, lead: TrackId) -> impl Iterator<Item = &Track> {
+    use soundcraft_model::AutomationMode as M;
+    let s = app.engine.session();
+    soundcraft_engine::cmd::group_members(s, lead, None)
+        .into_iter()
+        .filter_map(|id| s.track(id))
+        .filter(|t| matches!(t.mixer.automation_mode, M::Touch | M::Latch | M::TouchLatch))
 }
 
 /// Latch keeps writing after mouse-up, so it must keep the fader on its manual value for the
@@ -1363,9 +1374,15 @@ pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId
     )
 }
 
-/// Sample the displayed level before grabbing the fader switches it to its stored value.
+/// Sample the displayed level before grabbing the fader switches it to its stored value. While playing, the members of
+/// its group whose automation is written along move from the level they play too.
 pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, db: f32) {
-    commit_volume(app, id, db);
+    let levels: Vec<_> = if app.is_playing() {
+        ridden_members(app, id).map(|t| json!({"track": t.id.0, "db": mixer_display_volume_db(app, t, t.id)})).collect()
+    } else {
+        Vec::new()
+    };
+    commit_volume_with(app, id, db, levels);
     app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
 }
 
@@ -1375,9 +1392,13 @@ pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, d
 /// the target: a repeated reset on a playing Read track, whose fader goes back to the ride, then
 /// leaves the rest of the group where it is.
 pub(crate) fn commit_volume(app: &mut SoundApp, id: TrackId, db: f32) {
+    commit_volume_with(app, id, db, Vec::new());
+}
+
+fn commit_volume_with(app: &mut SoundApp, id: TrackId, db: f32, group_levels: Vec<serde_json::Value>) {
     let Some(track) = app.engine.session().track(id) else { return };
     let from = if track.mixer.volume_db == db { track.mixer.volume_db } else { mixer_display_volume_db(app, track, id) };
-    let params = json!({"track": id.0, "db": db, "group_from_db": from});
+    let params = json!({"track": id.0, "db": db, "group_from_db": from, "group_levels": group_levels});
     if app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0)).is_ok() && !app.is_playing() {
         app.stopped_volume_overrides.insert(id);
     }
