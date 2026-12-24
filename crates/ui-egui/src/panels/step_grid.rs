@@ -411,8 +411,8 @@ fn set_lane_velocity(app: &mut SoundApp, l: &Lane, step: i64, v: u8, written: &m
     let p = json!({"clip": l.clip, "indices": [index], "values": [v]});
     match app.engine.execute_merged("midi.notes_velocity", &p, VELOCITY_GESTURE) {
         Ok(reply) => {
-            // The piano roll selects notes by index, and notes at the same place are sorted by velocity: the reply
-            // says where each went, so the selection holds even while two of them are equal.
+            // The piano roll selects notes by index. The command keeps notes that start together in place whatever
+            // their velocity, and its reply says where each went, so the selection holds.
             if app.midi.clip == Some(ClipId(l.clip)) {
                 app.midi.follow_moves(&reply);
             } else {

@@ -1856,8 +1856,8 @@ fn velocity_drag_step(drag: &mut VelocityDrag, notes: &[soundcraft_midi::Note], 
 }
 
 impl MidiEditorState {
-    /// Follows the notes a `midi.notes_velocity` reply says changed places (a velocity edit
-    /// re-sorts notes that differ only in velocity), so the selection and the drag keep their notes.
+    /// Follows the notes a `midi.notes_velocity` reply says changed places (none, unless the notes
+    /// were stored out of order), so the selection and the drag keep their notes.
     pub(super) fn follow_moves(&mut self, reply: &serde_json::Value) {
         let Ok(mut moved) = serde_json::from_value::<Vec<[usize; 2]>>(reply["moved"].clone()) else { return };
         if moved.is_empty() {
@@ -2167,7 +2167,7 @@ mod tests {
             let mut e = soundcraft_engine::Engine::default();
             let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
             let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
-            // The quieter of two notes in one place is dragged past the other, so they change places.
+            // The quieter of two notes in one place is dragged past the other; they keep their places.
             for v in [80, 100] {
                 e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "velocity": v})).unwrap();
             }
@@ -2184,7 +2184,7 @@ mod tests {
             drag(&mut app, 30.0);
             app.run("track.new", json!({"name": "Other"})).unwrap();
             drag(&mut app, 20.0);
-            assert!(velocities(&app)[1] > 100, "the drag raises the quieter note past the other");
+            assert!(velocities(&app)[0] > 100, "the drag raises the quieter note past the other");
             cancel_velocity_drag(&mut app, cid);
             assert_eq!((velocities(&app), &app.midi.selected), (vec![80, 100], &vec![0]), "the note is back, and still selected (hold: {hold:?})");
             assert!(app.engine.session().track_by_name("Other").is_some(), "the other command's edit stays (hold: {hold:?})");
@@ -2192,12 +2192,13 @@ mod tests {
     }
 
     #[test]
-    fn the_selection_follows_a_note_a_velocity_edit_re_sorts() {
+    fn the_selection_stays_on_a_note_a_velocity_edit_raises_past_another() {
         use soundcraft_model::{ChannelFormat, TrackKind};
         let mut e = soundcraft_engine::Engine::default();
         let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
         let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
         // Two notes identical except for velocity; the quieter is selected and raised past the other.
+        // Velocity is no sort key, so both keep their places.
         for v in [80, 100] {
             e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "velocity": v})).unwrap();
         }

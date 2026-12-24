@@ -637,16 +637,16 @@ fn notes_velocity(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"changed": after.len(), "indices": after, "moved": moved}))
 }
 
-/// [`Sequence::sort`], returning the new index of every note by its old index. The notes are
-/// put in order here with the same stable sort and key, so notes the key ties (identical except
-/// for release velocity) keep their order and each one's new place is known; `Sequence::sort` then
-/// finds the notes already in order and sorts only the controllers and SysEx.
+/// Puts the notes in order by start, pitch, channel and length with a stable sort, and returns the
+/// new index of every note by its old index. Velocity is not part of the key (unlike
+/// [`Sequence::sort`]), so notes that start together on one pitch keep their places when one of
+/// their velocities changes, and the next edit finds the same note again. The command only changes
+/// velocities, so the controllers and SysEx need no new sort.
 fn sort_tracked(seq: &mut Sequence) -> Vec<usize> {
     let mut order: Vec<usize> = (0..seq.notes.len()).collect();
-    order.sort_by_key(|&i| seq.notes.get(i).map(|a| (a.start, a.pitch, a.channel, a.length, a.velocity)));
+    order.sort_by_key(|&i| seq.notes.get(i).map(|a| (a.start, a.pitch, a.channel, a.length)));
     let sorted: Vec<Note> = order.iter().filter_map(|&i| seq.notes.get(i).copied()).collect();
     seq.notes = sorted;
-    seq.sort();
     let mut new_of = vec![0; order.len()];
     for (new, &old) in order.iter().enumerate() {
         if let Some(slot) = new_of.get_mut(old) {
@@ -1023,22 +1023,22 @@ mod tests {
         let mut e = Engine::default();
         let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
         let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
-        // Two notes identical except for velocity: they sort by it.
+        // Two notes identical except for velocity: velocity is not a sort key, so they keep their places.
         for v in [80, 100] {
             e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "velocity": v})).unwrap();
         }
         let vel_at = |e: &mut Engine, i: u64| e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"][i as usize]["velocity"].as_i64();
-        // Raising the first past the second swaps them; the reply follows the edited note.
+        // Raising the first past the second leaves both where they were; the reply follows the edited note.
         let r = e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [0], "set": 110})).unwrap();
-        let at = r["indices"][0].as_u64().unwrap();
-        assert_eq!(vel_at(&mut e, at), Some(110), "the reported index holds the edited note");
-        assert!(r["moved"].as_array().is_some_and(|m| m.len() == 2), "both notes changed places: {r}");
-        // Setting a note to its twin's velocity: the reply names the edited note, not the twin.
-        assert_eq!(at, 1);
-        let twin = vel_at(&mut e, 0);
-        let r = e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [1], "set": twin})).unwrap();
-        assert_eq!(r["indices"][0].as_u64(), Some(1), "a tie keeps the edited note where it was, and the reply says so");
-        assert!(r["moved"].as_array().is_some_and(Vec::is_empty));
+        assert_eq!(r["indices"][0].as_u64(), Some(0), "the edited note keeps its place: {r}");
+        assert_eq!(vel_at(&mut e, 0), Some(110), "the reported index holds the edited note");
+        assert_eq!(vel_at(&mut e, 1), Some(100), "the other note is untouched");
+        assert!(r["moved"].as_array().is_some_and(Vec::is_empty), "no note changed places: {r}");
+        // Lowering it below the other note again keeps it in place, so the next edit finds it again.
+        let r = e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [0], "set": 76})).unwrap();
+        assert_eq!(r["indices"][0].as_u64(), Some(0), "{r}");
+        assert_eq!(vel_at(&mut e, 0), Some(76));
+        assert_eq!(vel_at(&mut e, 1), Some(100));
     }
 
     #[test]

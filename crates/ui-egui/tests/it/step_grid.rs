@@ -509,7 +509,7 @@ fn a_second_press_right_after_the_first_is_its_own_undo_step() {
 fn a_velocity_drag_keeps_the_piano_roll_selection_on_its_note() {
     let mut h = lane_harness();
     let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
-    // Two notes at the same place: the lane changes the louder one, and below the other's velocity it sorts before it.
+    // Two notes at the same place: the lane changes the louder one, and below the other's velocity it keeps its place.
     let p = json!({"clip": clip.0, "pitch": 36, "start_ticks": 0, "length_ticks": 240, "velocity": 110});
     h.state_mut().engine.execute("midi.note_add", &p).unwrap();
     h.state_mut().midi.clip = Some(clip);
@@ -528,6 +528,25 @@ fn a_velocity_drag_keeps_the_piano_roll_selection_on_its_note() {
     assert_eq!(selected.len(), 1, "{selected:?} of {:?}", velocities(&h));
     assert_eq!(of(&h, selected[0]), 100, "the other note keeps its velocity: {:?}", velocities(&h));
     assert!(velocities(&h).iter().any(|(start, v)| *start == 0 && *v > 110), "the louder one followed the pointer: {:?}", velocities(&h));
+}
+
+#[test]
+fn two_downward_drags_past_the_other_note_stay_on_one_note() {
+    let mut h = lane_harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let p = json!({"clip": clip.0, "pitch": 36, "start_ticks": 0, "length_ticks": 240, "velocity": 110});
+    h.state_mut().engine.execute("midi.note_add", &p).unwrap();
+    h.run_steps(2);
+    // The first drag takes the louder note (110) below the other (100); the second goes lower still.
+    for fraction in [0.6, 0.4] {
+        pointer_at(&mut h, 1, fraction, Some(true));
+        pointer_at(&mut h, 1, fraction, Some(false));
+    }
+    let at_start: Vec<u8> = velocities(&h).iter().filter(|(start, _)| *start == 0).map(|(_, v)| *v).collect();
+    assert_eq!(at_start.len(), 2, "{:?}", velocities(&h));
+    assert!(at_start.contains(&100), "the quieter note was never touched: {:?}", velocities(&h));
+    assert!(at_start.iter().any(|v| *v < 100), "the louder one followed both drags: {:?}", velocities(&h));
+    assert_eq!(bar_value(&h, 1).map(|v| v < 100.0), Some(true), "the bar shows the note the drags changed");
 }
 
 /// An edit from outside that moves the note a held drag wrote leaves the step's other notes alone.
