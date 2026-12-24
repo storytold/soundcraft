@@ -386,7 +386,7 @@ fn put_conformed(s: &mut Session, clips: Vec<Conformed>) {
             continue;
         }
         let others = s.track(*track).map(|t| t.clips()).unwrap_or_default().iter();
-        let before = others.filter(|c| c.start < clip.start && c.end() < *old_end).map(Clip::end).max();
+        let before = others.filter(|c| c.start < clip.start && c.end() <= *old_end).map(Clip::end).max();
         let from = before.map_or(clip.start, |end| end.max(clip.start));
         crate::edit::clear_range(s, *track, Range::new(from, clip.end()), false);
     }
@@ -877,6 +877,22 @@ mod tests {
         }
     }
 
+    /// The lengths that Conform to Tempo recorded are those of the whole clip, and the part goes by its own.
+    #[test]
+    fn a_part_of_a_clip_that_was_conformed_itself_can_be_duplicated() {
+        let (mut e, t, pieces) = conformed_pieces();
+        e.execute("clip.conform_to_tempo", &json!({"clip": pieces[1].id.0})).unwrap();
+        e.execute("edit.duplicate", &json!({"tracks": [t.0], "start": 25_000, "end": 35_000})).unwrap();
+        let clips = e.session().track(t).unwrap().clips().to_vec();
+        let copy = clips.iter().find(|c| c.start == 35_000).unwrap();
+        assert_eq!((copy.length, copy.stretch), (10_000, pieces[1].stretch));
+        for bpm in [120.0, 60.0, 120.0] {
+            e.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+            e.execute("clip.conform_to_tempo", &json!({"clips": ids(&e, t)})).unwrap();
+        }
+        assert_eq!(e.session().track(t).unwrap().clips(), clips);
+    }
+
     #[test]
     fn strip_silence_leaves_no_tempo_of_pieces_it_removed() {
         let mut s = Session::default();
@@ -953,6 +969,24 @@ mod tests {
         // Both of them: the first gets no longer, so the crossfade stays as it was.
         e.execute("clip.conform_to_tempo", &json!({"clips": ids(&e, t), "source_bpm": 180.0})).unwrap();
         assert_eq!(spans(&e, t), vec![(0, 96_000), (90_000, 144_000)]);
+    }
+
+    /// The whole of the second clip is the crossfade.
+    #[test]
+    fn conforming_a_clip_that_ends_with_the_one_before_it_keeps_that_one() {
+        let (mut e, t, _) = steady(96_000);
+        let next = {
+            let s = e.session_mut();
+            let mut c = s.track(t).unwrap().clips()[0].clone();
+            c.id = s.new_clip_id();
+            (c.start, c.length, c.fade_in.len) = (90_000, 6_000, 6_000);
+            let pl = s.track_mut(t).unwrap().playlist_mut().unwrap();
+            pl.clips[0].fade_out.len = 6_000;
+            pl.clips.push(c.clone());
+            c.id
+        };
+        e.execute("clip.conform_to_tempo", &json!({"clip": next.0, "source_bpm": 180.0})).unwrap();
+        assert_eq!(spans(&e, t), vec![(0, 96_000), (90_000, 9_000)]);
     }
 
     #[test]

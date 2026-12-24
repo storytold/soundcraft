@@ -216,8 +216,10 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
         return Ok(());
     }
     // Per-clip effect, elastic and saved-performance settings describe the whole clip,
-    // so a piece can't carry them. The tempo of its audio is the same for every piece.
-    let whole_only = |key: &String| metadata_suffix(key, c.id).is_some_and(|key| !key.starts_with("clip.bpm."));
+    // so a piece can't carry them. The tempo of its audio is the same for every piece, and
+    // the lengths that Conform to Tempo recorded only count for a clip that is still that long.
+    let conform = ["clip.bpm.", "clip.len0.", "clip.conformed_len."];
+    let whole_only = |key: &String| metadata_suffix(key, c.id).is_some_and(|key| !conform.iter().any(|c| key.starts_with(c)));
     if s.midi_originals.contains_key(&c.id.0) || s.edit.values.keys().chain(s.edit.flags.iter()).any(whole_only) {
         return Err(unsupported("a piece of a clip with clip effects or a saved performance cannot be copied or split safely"));
     }
