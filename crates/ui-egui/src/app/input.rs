@@ -22,7 +22,8 @@ impl SoundApp {
         self.cancel_synthetic_keys = false;
         self.cancel_synthetic_scroll = false;
         self.input_before_scroll = None;
-        if std::mem::take(&mut self.cancel_synthetic_pointer) {
+        let taken_back = self.finger_taken_back(ctx, &mut raw.events);
+        if std::mem::take(&mut self.cancel_synthetic_pointer) || taken_back {
             // Do this before egui begins its next input/interaction pass. stop_dragging marks a
             // drag_stopped in the current snapshot; the next pass replaces it without a release.
             // Calling it from the UI instead could turn cancellation into a track reorder/drop.
@@ -30,6 +31,8 @@ impl SoundApp {
             ctx.stop_dragging();
             crate::panels::escape::drag_cancelled(ctx);
             egui::DragAndDrop::clear_payload(ctx);
+            self.gesture = None;
+            self.ops.forget_offset_drag();
             self.pointer_down = false;
         }
         // While a synthetic gesture plays (and briefly after), the real pointer is ignored so it
@@ -94,6 +97,50 @@ impl SoundApp {
         self.injected_at = raw.events.len();
         raw.events.extend(injected.iter().cloned());
         self.injected_events = injected;
+    }
+
+    /// Follows the press that egui holds. Returns whether the system took its finger back, for a gesture of its own: no
+    /// release comes then. What comes after the cancel waits until egui holds nothing.
+    fn finger_taken_back(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>) -> bool {
+        use egui::{Event, PointerButton::Primary, TouchPhase};
+        let held = !self.synthetic_pointer_active && ctx.input(|i| i.pointer.primary_down());
+        if let Some(mut waiting) = self.taken_back.take() {
+            waiting.append(events);
+            // A press from before the cancel: craft-ui gives egui one a pass.
+            if held {
+                self.taken_back = Some(waiting);
+                ctx.request_repaint();
+                return true;
+            }
+            *events = waiting;
+        }
+        let mut lifted = 0;
+        let cancel = events.iter().enumerate().position(|(i, event)| {
+            let finger = self.held_press.and_then(|(_, finger)| finger);
+            match *event {
+                // A browser reports a finger's press first, then its touch. A palm lands elsewhere while a pen or the mouse drags.
+                Event::Touch { id, phase: TouchPhase::Start, pos, .. }
+                    if finger.is_none() && self.held_press.is_none_or(|(at, _)| at.distance(pos) < 2.0) =>
+                {
+                    self.held_press = Some((pos, Some(id)));
+                }
+                Event::Touch { id, phase: TouchPhase::End, .. } if finger == Some(id) => self.held_press = None,
+                Event::Touch { id, phase: TouchPhase::Cancel, .. } if finger == Some(id) => {
+                    self.held_press = None;
+                    return true;
+                }
+                Event::PointerButton { button: Primary, pressed: true, pos, .. } => _ = self.held_press.get_or_insert((pos, None)),
+                Event::PointerButton { button: Primary, .. } => (self.held_press, lifted) = (None, i + 1),
+                _ => {}
+            }
+            false
+        });
+        let Some(cancel) = cancel else { return false };
+        self.taken_back = Some(events.split_off(cancel + 1));
+        // With nothing held, a move would put a dragged panel down.
+        events.extract_if(lifted.., |event| matches!(event, Event::PointerMoved(_))).for_each(drop);
+        ctx.request_repaint();
+        held && lifted == 0
     }
 
     fn release_scripted_modifiers(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>) {
