@@ -696,7 +696,7 @@ fn a_compressed_import_too_long_for_memory_is_converted_to_a_file_played_from_di
     let flac = tone_flac(&dir, "long.flac");
     let rate = 48_000;
     let whole = crate::io::decode_import(&flac, rate).unwrap();
-    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default() };
+    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default(), named: Default::default() };
     let _limit = crate::io::ImportLimit::set(whole.frames() * 2 / 4);
     // Refused as before when there is nowhere to convert it to.
     assert!(crate::io::decode_import(&flac, rate).is_err());
@@ -729,7 +729,7 @@ fn a_compressed_import_too_long_for_memory_is_converted_to_a_file_played_from_di
 fn a_short_compressed_import_stays_in_memory() {
     let dir = fresh_dir("import-short");
     let flac = tone_flac(&dir, "short.flac");
-    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default() };
+    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default(), named: Default::default() };
     let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
     assert!(!large.dir.exists());
     assert!(soundcraft_mix::streamed(&d.audio).is_none());
@@ -776,7 +776,7 @@ fn unknown_length_flac(dir: &std::path::Path, name: &str) -> String {
 }
 
 fn large_in(dir: &std::path::Path) -> crate::io::LargeImport {
-    crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default() }
+    crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default(), named: Default::default() }
 }
 
 fn same_samples(a: &AudioBuffer, b: &AudioBuffer) -> bool {
@@ -896,6 +896,35 @@ fn saving_a_long_import_elsewhere_copies_its_file_without_decoding_it_whole() {
     assert!(copy.path().starts_with(song.join("Audio Files")), "{}", copy.path().display());
     assert!(same_samples(&soundcraft_mix::whole(audio).unwrap().buffer, &held.audio.buffer), "the copy holds the imported audio");
     drop((_threshold, _limit, e, r));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A long import, converted into the session's folder or copied there by Save, doesn't take the name
+/// of a file the session is missing: the missing file's clips would play the import.
+#[test]
+fn a_long_import_gets_another_name_than_a_missing_file() {
+    let dir = fresh_dir("import-missing-name");
+    let flac = tone_flac(&dir, "long.flac");
+    let path = dir.join("Song/Song.scraft").to_string_lossy().into_owned();
+    let mut e = Engine::default();
+    let short = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 480]] };
+    crate::io::add_source(e.session_mut(), "long", short, None, soundcraft_model::FileFormat::Wav);
+    crate::io::save_session(&mut e, &path).unwrap();
+    let missing = dir.join("Song/Audio Files/long.wav");
+    std::fs::remove_file(&missing).unwrap();
+
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let elsewhere = crate::io::LargeImport::for_session(&Engine::default(), Some(&dir.join("unsaved"))).unwrap();
+    for large in [None, Some(elsewhere)] {
+        let mut e = Engine::default();
+        assert_eq!(crate::io::open_session(&mut e, &path).unwrap().len(), 1);
+        let large = large.or_else(|| crate::io::LargeImport::for_session(&e, None));
+        e.offer_import(crate::io::decode_import_into(&flac, 48_000, large.as_ref()).unwrap());
+        e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+        crate::io::save_session_copy(&e, &path).unwrap();
+        assert!(!missing.exists());
+    }
+    drop(_limit);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
