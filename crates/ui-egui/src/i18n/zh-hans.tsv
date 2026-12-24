@@ -1212,7 +1212,7 @@ automation	trim	微调
 	Send {which}	发送 {which}
 	Send {which} · Choose destination	发送 {which} · 选择目标
 	Send {which} · {name}	发送 {which} · {name}
-	Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options	发送 {which} 至 {name}：{db} dB\n点击打开发送推子 · 垂直拖动调整 · Shift 拖动微调 · Alt 点击归零 · 右键打开选项
+	Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options	发送 {which} 至 {name}：{db} dB\n点击打开发送推子 · 垂直拖动调整 · {fine_drag} 或 Shift 拖动微调 · Alt 点击归零 · {mute_key} 点击静音 · 右键打开选项
 	Send {which} for {name}	发送 {which}（{name}）
 	Send {which} level for {name}	发送 {which} 电平（{name}）
 	Type	类型
@@ -1347,6 +1347,7 @@ automation	trim	微调
 	“{}” already exists. Do you want to replace it?	“{}”已存在。要替换吗？
 	Opened {name}	已打开 {name}
 	Opened {name} ({missing} missing media)	已打开 {name}（缺少 {missing} 个媒体文件）
+	{name} ({n})	{name}（{n}）
 	Could not open {path}: {e}	无法打开 {path}：{e}
 	{path}\nnot found	{path}\n未找到
 	{}  (missing)	{}  （缺失）
@@ -1428,6 +1429,7 @@ automation	trim	微调
 	Folder path	文件夹路径
 	French	法语
 	Spanish	西班牙语
+	Finnish	芬兰语
 	Report a problem	报告问题
 	Updated by ArtCraft Launcher.	由 ArtCraft Launcher 更新。
 	The device allows {}–{} samples; it runs at its default buffer, {} samples.	设备允许 {}–{} 个采样；它以默认缓冲区运行，{} 个采样。
@@ -1436,6 +1438,10 @@ automation	trim	微调
 	The device did not take {} samples; it runs at its default buffer.	设备未接受 {} 个采样；它以默认缓冲区运行。
 	The device runs at {} samples, not {}.	设备以 {} 个采样运行，而不是 {}。
 	The device runs only at {} samples.	设备只能以 {} 个采样运行。
+	Audio load: {} of {:.1} ms	音频负载：{}（缓冲 {:.1} ms）
+	Audio load: not measured ({why})	音频负载：未测量（{why}）
+	peak {}	峰值 {}
+	Late callbacks (dropouts): {} · worst {}	延迟回调（音频中断）：{} · 最差 {}
 	AI Agents	AI 代理
 	Let AI agents use this window	允许 AI 代理使用此窗口
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
@@ -1474,3 +1480,11 @@ automation	trim	微调
 	The end is not a position.	终点不是有效位置。
 	The start is not a position.	起点不是有效位置。
 	Yellow	黄色
+	Show unavailable settings	显示不可用的设置
+	Choose the app's light or dark appearance, or follow the system setting.	选择应用的浅色或深色外观，或跟随系统设置。
+	Reduce optional animation and decoration during playback or all the time.	仅在播放时或始终减少可选的动画和装饰效果。
+	Set how many recent edits can be undone.	设置可撤销的最近编辑次数。
+	Choose the starting level for new sends in the Mix window.	选择混音窗口中新建发送的初始电平。
+	Groups resumed	已恢复编组
+	Groups suspended	已暂停编组
+	Suspend All Groups	暂停所有编组

@@ -1,16 +1,86 @@
 use super::{
-    AtomicI32, AtomicU32, AtomicU64, Class, ComWrapper, IBStreamTrait, IEventListTrait, IParamValueQueueTrait, IParameterChangesTrait,
+    Arc, AtomicI32, AtomicU32, AtomicU64, Class, ComWrapper, IBStreamTrait, IEventListTrait, IParamValueQueueTrait, IParameterChangesTrait,
     MAX_BUS_CHANNELS, MAX_BUSES, MAX_STATE_BYTES, Mutex, Ordering, PoisonError, c_void, sb, sv,
 };
 
-/// One parameter's points for one block. SoundCraft sends at most one point per block; a
-/// plugin writing output changes may add more, of which only the last is kept.
+/// Points one input queue holds per block. Host values and controller points for one parameter
+/// rarely number more than a few per block; a fuller queue keeps the latest state (see
+/// [`ParamQueue::insert`]).
+pub(crate) const QUEUE_POINTS: usize = 8;
+
+/// One automation point.
 #[derive(Default)]
-pub(crate) struct ParamQueue {
-    id: AtomicU32,
+struct Point {
     offset: AtomicI32,
     value: AtomicU64,
+    /// Which host call made it, so the later call wins at a shared offset.
+    order: AtomicU64,
+}
+
+impl Point {
+    fn read(&self) -> (i32, u64, u64) {
+        (self.offset.load(Ordering::Relaxed), self.value.load(Ordering::Relaxed), self.order.load(Ordering::Relaxed))
+    }
+
+    fn write(&self, (offset, value, order): (i32, u64, u64)) {
+        self.offset.store(offset, Ordering::Relaxed);
+        self.value.store(value, Ordering::Relaxed);
+        self.order.store(order, Ordering::Relaxed);
+    }
+}
+
+/// One parameter's points for one block, sorted by offset, in its own part of the pool's storage,
+/// which never grows. The host may add several points (a host value and controller points); of a
+/// plugin's output changes only the last is kept.
+pub(crate) struct ParamQueue {
+    id: AtomicU32,
+    /// The storage of the whole pool; this queue's part is `first..first + cap`.
+    pool: Arc<[Point]>,
+    first: usize,
+    cap: usize,
     points: AtomicI32,
+}
+
+impl ParamQueue {
+    fn slots(&self) -> &[Point] {
+        self.pool.get(self.first..self.first.saturating_add(self.cap)).unwrap_or(&[])
+    }
+
+    /// The points in use, in offset order.
+    fn used(&self) -> &[Point] {
+        let n = usize::try_from(self.points.load(Ordering::Relaxed)).unwrap_or(0);
+        let slots = self.slots();
+        slots.get(..n).unwrap_or(slots)
+    }
+
+    /// Adds a point in offset order. At an offset that already has one, the later call (higher
+    /// `order`) wins, whichever arrives first. When full, the new point takes the place of the
+    /// point just before it, so the parameter still ends the block where the latest calls put
+    /// it; a point earlier than all of them is dropped.
+    fn insert(&self, offset: i32, value: f64, order: u64) {
+        let (used, slots) = (self.used(), self.slots());
+        let new = (offset, value.to_bits(), order);
+        let at = used.iter().position(|p| p.read().0 >= offset).unwrap_or(used.len());
+        if let Some(there) = used.get(at)
+            && there.read().0 == offset
+        {
+            if order >= there.read().2 {
+                there.write(new);
+            }
+        } else if let Some(moved) = slots.get(at..=used.len()) {
+            for pair in moved.windows(2).rev() {
+                if let [from, to] = pair {
+                    to.write(from.read());
+                }
+            }
+            if let Some(p) = moved.first() {
+                p.write(new);
+            }
+            self.points.store(i32::try_from(used.len() + 1).unwrap_or(i32::MAX), Ordering::Relaxed);
+        } else if let Some(before) = at.checked_sub(1).and_then(|i| used.get(i)) {
+            before.write(new);
+        }
+    }
 }
 
 impl Class for ParamQueue {
@@ -25,21 +95,23 @@ impl IParamValueQueueTrait for ParamQueue {
         self.points.load(Ordering::Relaxed)
     }
     unsafe fn getPoint(&self, index: sb::int32, offset: *mut sb::int32, value: *mut sv::ParamValue) -> sb::tresult {
-        if index != 0 || self.points.load(Ordering::Relaxed) < 1 {
+        let Some(point) = usize::try_from(index).ok().and_then(|i| self.used().get(i)) else {
             return sb::kInvalidArgument;
-        }
+        };
         // SAFETY: out-pointers from the plugin (or null, handled).
         if let (Some(o), Some(v)) = (unsafe { offset.as_mut() }, unsafe { value.as_mut() }) {
-            *o = self.offset.load(Ordering::Relaxed);
-            *v = f64::from_bits(self.value.load(Ordering::Relaxed));
+            let (at, bits, _) = point.read();
+            *o = at;
+            *v = f64::from_bits(bits);
             sb::kResultOk
         } else {
             sb::kInvalidArgument
         }
     }
     unsafe fn addPoint(&self, offset: sb::int32, value: sv::ParamValue, index: *mut sb::int32) -> sb::tresult {
-        self.offset.store(offset, Ordering::Relaxed);
-        self.value.store(value.to_bits(), Ordering::Relaxed);
+        // The plugin's last point is the one kept.
+        let Some(point) = self.slots().first() else { return sb::kOutOfMemory };
+        point.write((offset, value.to_bits(), 0));
         self.points.store(1, Ordering::Relaxed);
         // SAFETY: out-pointer from the plugin (or null, handled).
         if let Some(i) = unsafe { index.as_mut() } {
@@ -60,8 +132,17 @@ impl Class for ParamChanges {
 }
 
 impl ParamChanges {
-    pub(super) fn new(cap: usize) -> ParamChanges {
-        ParamChanges { queues: (0..cap).map(|_| ComWrapper::new(ParamQueue::default())).collect(), count: AtomicI32::new(0) }
+    /// `cap` queues of `points` points each, all points in one allocation.
+    pub(super) fn new(cap: usize, points: usize) -> ParamChanges {
+        let pool: Arc<[Point]> = (0..cap.saturating_mul(points)).map(|_| Point::default()).collect();
+        let queue = |i: usize| ParamQueue {
+            id: AtomicU32::new(0),
+            pool: Arc::clone(&pool),
+            first: i.saturating_mul(points),
+            cap: points,
+            points: AtomicI32::new(0),
+        };
+        ParamChanges { queues: (0..cap).map(|i| ComWrapper::new(queue(i))).collect(), count: AtomicI32::new(0) }
     }
 
     pub(super) fn clear(&self) {
@@ -83,12 +164,11 @@ impl ParamChanges {
         Some((n, q))
     }
 
-    /// Host side: one point for `id` at `offset` (replacing an earlier one this block).
-    pub(super) fn set(&self, id: u32, offset: i32, value: f64) {
+    /// Host side: a point for `id` at `offset`, made by the `order`-th call (see
+    /// [`ParamQueue::insert`]).
+    pub(super) fn set(&self, id: u32, offset: i32, value: f64, order: u64) {
         if let Some((_, q)) = self.queue_for(id) {
-            q.offset.store(offset, Ordering::Relaxed);
-            q.value.store(value.to_bits(), Ordering::Relaxed);
-            q.points.store(1, Ordering::Relaxed);
+            q.insert(offset, value, order);
         }
     }
 

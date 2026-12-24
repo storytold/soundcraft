@@ -14,7 +14,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Clear Clips",
         [],
         Some("Cmd+Shift+B"),
-        "{clips?: [id], sources?: [id], with_clips?: bool} — removes clips and audio files from the session (files stay on disk); default: the Clip List selection. A file still used on the timeline needs `with_clips: true`, which removes those clips too",
+        "{clips?: [id], sources?: [id], with_clips?: bool} — removes clips and audio files from the session (files stay on disk); default: the Clip List selection. A file still used on the timeline, or played by a Sampler or an IR Reverb, needs `with_clips: true`, which removes those clips too and leaves the plugin without a file",
         has_list_selection,
         clear
     )]
@@ -43,16 +43,34 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
     if clips.is_empty() && files.is_empty() {
         return Err(bad(CLEAR, "nothing to clear: pass `clips` or `sources`, or select them in the Clip List"));
     }
-    if !bool_or(p, "with_clips", false)
+    let with_clips = bool_or(p, "with_clips", false);
+    if !with_clips
         && let Some((f, n)) = files.iter().map(|f| (f, s.clips_using(f.id).filter(|c| !clips.contains(&c.id)).count())).find(|(_, n)| *n > 0)
     {
-        let plural = if n == 1 { "" } else { "s" };
-        return Err(bad(CLEAR, format!("`{}` is used by {n} clip{plural} on the timeline; pass `with_clips: true` to remove them too", f.name)));
+        // Two whole sentences: translations match the full message, so they can't take an English plural "s".
+        return Err(bad(
+            CLEAR,
+            if n == 1 {
+                format!("`{}` is used by 1 clip on the timeline; pass `with_clips: true` to remove it too", f.name)
+            } else {
+                format!("`{}` is used by {n} clips on the timeline; pass `with_clips: true` to remove them too", f.name)
+            },
+        ));
+    }
+    if !with_clips
+        && let Some((track, plugin)) = crate::plugins_playing(s, &sources).next()
+        && let Some(f) = files.iter().find(|f| plugin.sample == Some(f.id))
+    {
+        return Err(bad(CLEAR, format!("`{}` is played by a plugin on `{}`; pass `with_clips: true` to take it from there too", f.name, track.name)));
     }
     let gone: BTreeSet<ClipId> = clips.iter().copied().chain(sources.iter().flat_map(|f| s.clips_using(*f).map(|c| c.id))).collect();
     let s = e.session_mut();
     for pl in s.tracks.iter_mut().flat_map(|t| t.playlists.iter_mut()) {
         pl.clips.retain(|c| !gone.contains(&c.id));
+    }
+    // A Sampler or an IR Reverb that plays one of the removed files has nothing left to play.
+    for plugin in s.tracks.iter_mut().flat_map(crate::track_plugins_mut) {
+        plugin.sample = plugin.sample.filter(|f| !sources.contains(f));
     }
     s.sources.retain(|f| !sources.contains(&f.id));
     // The room tone plays one of the removed files: nothing is left for it to play.
@@ -98,7 +116,9 @@ mod tests {
         let (f, clips) = kick(&e);
         assert_eq!(clips.len(), 6);
         let err = e.execute("clip.clear", &json!({"sources": [f]})).unwrap_err();
-        assert!(err.to_string().contains("used by 6 clips"), "{err}");
+        assert!(err.to_string().contains("used by 6 clips on the timeline"), "{err}");
+        let err = e.execute("clip.clear", &json!({"clips": clips[1..], "sources": [f]})).unwrap_err();
+        assert!(err.to_string().contains("used by 1 clip on the timeline"), "{err}");
         let r = e.execute("clip.clear", &json!({"sources": [f], "with_clips": true})).unwrap();
         assert_eq!(r, json!({"clips": 6, "sources": 1}));
         let s = e.session();
@@ -120,6 +140,24 @@ mod tests {
         assert_eq!(e.session().room_tone, None);
         assert!(e.undo());
         assert_eq!(e.session().room_tone.map(|t| t.source), Some(f), "undo brings it back with the file");
+    }
+
+    #[test]
+    fn a_file_that_a_plugin_plays_stays_unless_it_is_taken_from_there_too() {
+        let mut e = crate::demo::demo_engine();
+        let (f, clips) = kick(&e);
+        let playing = |plugin| Some(soundcraft_model::Insert { sample: Some(f), ..soundcraft_model::Insert::new(plugin) });
+        let keys = e.session().track_by_name("Keys").unwrap().id;
+        let t = e.session_mut().track_mut(keys).unwrap();
+        (t.instrument, t.mixer.inserts[0]) = (playing("sampler"), playing("ir_reverb"));
+        let samples = |e: &Engine| crate::plugin_sources(e.session().track(keys).unwrap()).collect::<Vec<_>>();
+        let err = e.execute("clip.clear", &json!({"clips": clips, "sources": [f]})).unwrap_err();
+        assert!(err.to_string().contains("`Kick` is played by a plugin on `Keys`"), "{err}");
+        assert_eq!(samples(&e), [f, f]);
+        e.execute("clip.clear", &json!({"clips": clips, "sources": [f], "with_clips": true})).unwrap();
+        assert!(samples(&e).is_empty());
+        assert!(e.undo());
+        assert_eq!(samples(&e), [f, f]);
     }
 
     #[test]
