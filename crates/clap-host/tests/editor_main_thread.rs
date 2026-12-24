@@ -53,6 +53,11 @@ fn main() {
     log::set_logger(&Warnings).expect("logger");
     log::set_max_level(log::LevelFilter::Debug);
     common::fixture_dir();
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("FIXTURE_HEIGHT").is_some() {
+        objc_pool(editor_taller_than_the_screen);
+        return;
+    }
     let mut p = soundcraft_clap_host::create(GAIN).expect("fixture");
     plugin_text_on_the_main_thread(p.as_mut());
     p.prepare(48_000.0, 64, 2);
@@ -108,6 +113,8 @@ fn main() {
     assert!(ed.open().is_err());
     assert!(ed.idle().is_empty());
     ed.close();
+    #[cfg(windows)]
+    a_dropped_plugin_leaves_no_message_behind();
     // #901: a plugin dropped on another thread with its editor open (an audio callback dropped
     // by the device's thread) does not destroy the editor there, clap.gui being main-thread only,
     // nor the plugin under it (the fixture aborts if it is). On macOS the main queue takes the
@@ -260,8 +267,29 @@ fn embedded() {
             // The main queue runs when the run loop does.
             objc2_foundation::NSRunLoop::currentRunLoop().runUntilDate(&objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.2));
             assert!(!fixture_window_shown(), "the host window outlived an instance dropped off the main thread");
+            // The fixture's height comes from its environment, so this part has a process of its own.
+            let exe = std::env::current_exe().expect("test binary");
+            let status = std::process::Command::new(exe).env("FIXTURE_HEIGHT", "5000").status().expect("run");
+            assert!(status.success(), "an editor taller than the screen: {status}");
         }
     });
+}
+
+/// macOS shortens a resizable window that doesn't fit its screen: the plugin's view takes the size
+/// the window got, both when it opens and after a `request_resize`, or its top is out of reach.
+#[cfg(target_os = "macos")]
+fn editor_taller_than_the_screen() {
+    let mut p = soundcraft_clap_host::create(EMBEDDED).expect("embedded fixture");
+    let mut ed = p.editor().expect("editor handle");
+    ed.open().expect("embedded editor opens");
+    let (_, content, child) = host_window().expect("open");
+    assert!(content.1 < 4900.0, "this screen is too tall for the test");
+    assert_eq!(content, child, "opened: the plugin's view is not the size of its window");
+    // The fixture's `show` asked for another height, still taller than the screen.
+    ed.idle();
+    let (_, content, child) = host_window().expect("still open");
+    assert!(content.1 < 4900.0, "this screen is too tall for the test");
+    assert_eq!(content, child, "after its request_resize, the plugin's view is not the size of its window");
 }
 
 /// Runs `f` inside an autorelease pool (the app's event loop provides one; this test has none).
@@ -292,4 +320,24 @@ fn editor_text_before_any_edit(ed: &mut dyn soundcraft_dsp::PluginEditor) {
     assert_eq!(ed.value_from_text("3", "b"), Some(1.0));
     assert_eq!(ed.value_from_text("3", "nope"), None);
     assert!((ed.param("7").unwrap_or(-1.0) - 1.0).abs() < 1e-6);
+}
+
+/// The fixture posts to a window its instances share, when it starts and when it stops, and ends the
+/// process if a message arrives for an instance that is gone. A bounce makes, runs and drops one
+/// before anyone hands out messages.
+#[cfg(windows)]
+#[allow(unsafe_code)] // this thread's own message queue
+fn a_dropped_plugin_leaves_no_message_behind() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+    let _first = soundcraft_clap_host::create(GAIN).expect("fixture");
+    let mut copy = soundcraft_clap_host::create(GAIN).expect("fixture");
+    copy.prepare(48_000.0, 64, 2);
+    drop(copy);
+    // SAFETY: `PeekMessageW`/`DispatchMessageW` on this thread's own queue; `msg` outlives both.
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            DispatchMessageW(&msg);
+        }
+    }
 }

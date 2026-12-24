@@ -281,9 +281,13 @@ impl GuiLink {
             win.set_sizer(&sizer);
             // The frame change of the new sizing border is not a user resize: the window gives
             // the client area back to the plugin's size, with nothing negotiated meanwhile.
-            let _applying = sizer.applying();
+            let applying = sizer.applying();
             win.set_resizable(resizable);
+            // macOS shortens a resizable window that is taller than its screen as it shows it: the
+            // plugin has to hear of that size.
+            let applying = (!cfg!(target_os = "macos")).then_some(applying);
             win.raise();
+            drop(applying);
         }
         g.sizer = Some(sizer);
         g.visible = true;
@@ -389,7 +393,7 @@ impl GuiLink {
             {
                 let (w, h) = ((resize >> 32) as u32, resize as u32);
                 // The window notifications this resize causes are not user resizes.
-                let _applying = g.sizer.as_ref().map(|s| s.applying());
+                let applying = g.sizer.as_ref().map(|s| s.applying());
                 hostwin::resize(win.raw(), f64::from(w), f64::from(h));
                 if let Some(s) = &g.sizer {
                     s.requested(w, h);
@@ -402,6 +406,13 @@ impl GuiLink {
                     // the plugin's own request, which it may already have applied and so decline
                     // here: its answer changes nothing.
                     self.host.tell_size(w, h, false, || unsafe { f(g.plugin, w, h) });
+                }
+                drop(applying);
+                // macOS may have given the window less than the plugin asked for (it is kept on its
+                // screen): the plugin follows the window, as after a user resize.
+                #[cfg(target_os = "macos")]
+                if let Some(s) = &g.sizer {
+                    win.settle(s);
                 }
             }
             if g.window.as_ref().is_some_and(|w| !w.is_visible()) {

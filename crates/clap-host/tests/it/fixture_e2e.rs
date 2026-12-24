@@ -24,6 +24,9 @@ fn scan_lists_both_fixture_plugins() {
     assert!(s.is_instrument);
     let global = soundcraft_clap_host::scan();
     assert!(global.iter().any(|d| d.id == GAIN) && global.iter().any(|d| d.id == SYNTH));
+    if std::env::var_os("CLAP_PATH").is_none() {
+        assert!(global.iter().all(|d| d.path.starts_with(dir)), "the harness scan reads no system folder: {global:?}");
+    }
 }
 
 #[test]

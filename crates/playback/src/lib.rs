@@ -16,7 +16,7 @@
 //! state and prepared on the thread that calls [`Player::update_session`] (the UI thread), and
 //! travel to the audio thread together with the session snapshot that needs them; the mix
 //! engine adopts them (see `soundcraft_mix`'s crate docs). Instances the engine retires, and the
-//! session snapshots the callback replaces, come back on return channels and are dropped on the UI
+//! session snapshots the callback replaces, are retained in control-owned publications and dropped on the UI
 //! thread ([`Player::idle`]). Plugin editors are driven, and plugin states for saving read
 //! ([`Player::capture_states`]), on the UI thread
 //! through handles taken from each instance before it leaves ([`Player::open_editor`]).
@@ -28,6 +28,7 @@ pub fn loops(range: Range) -> bool {
     range.len() > 64
 }
 
+mod asked;
 pub mod devices;
 pub mod latency;
 mod load;
@@ -38,17 +39,20 @@ pub use devices::AudioConfig;
 pub use load::AudioLoad;
 
 use soundcraft_dsp::{Plugin, PluginEditor, PluginStateReader};
-use soundcraft_mix::{Loudness, MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
+use soundcraft_mix::{Auditions, Loudness, MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
 use soundcraft_model::{LivePlugins, LiveSlot, Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+#[cfg(test)]
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const BLOCK: usize = 512;
 
-/// Room for replaced snapshots on their way back; `update_session` empties it before each send.
+/// The legacy fixtures drive direct commands; production reserves a return slot per publication.
+#[cfg(test)]
 const OLD_SESSIONS: usize = 16;
 
 pub use callback::AudioHealth;
@@ -58,9 +62,10 @@ pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
 
 mod audition;
 mod callback;
+mod line;
 mod stream;
 
-use callback::{AudioState, Fault, Side, take_meter_snapshot};
+use callback::{AudioState, Fault, PublicationSlot, Side, take_meter_snapshot};
 #[cfg(test)]
 use callback::{STALL, copy_meter_snapshot};
 #[cfg(not(target_arch = "wasm32"))]
@@ -153,10 +158,14 @@ pub type StateGenerations = BTreeMap<(TrackId, usize), u64>;
 pub type EditorEdit = (TrackId, usize, String, f32);
 
 enum Cmd {
-    /// A new snapshot plus the third-party instances it needs (created on the UI thread).
-    Session(Arc<Session>, Vec<PreparedInstance>),
-    /// Where the callback sends the snapshots it replaces (freeing one takes thousands of frees).
+    /// The control thread retains the exact slot until it is no longer owned by the callback.
+    Publish(Arc<PublicationSlot>),
+    #[cfg(test)]
+    Session(Arc<Session>, Vec<PreparedInstance>, Option<Auditions>),
+    #[cfg(test)]
     OldSessions(SyncSender<Arc<Session>>),
+    /// Where the callback counts the Play, Stop and Locate commands it has taken ([`asked`]).
+    Taken(Arc<AtomicU64>),
     Input(Arc<record::InputRing>),
     Midi(Arc<midi::MidiFeed>),
     /// Recording on or off. Switching it off carries the number of the pass that ends
@@ -174,15 +183,17 @@ enum Cmd {
     /// Auditions queued before this place in the audition queue never sound
     /// ([`audition::AuditionQueue::cut`]): sent just ahead of a Play, Stop or Locate, which cancels them.
     CutAuditions(usize),
-    /// Tracks the latest session no longer has (worked out on the UI thread): their meters go.
+    #[cfg(test)]
     Forget(Vec<TrackId>),
+    /// Bands held soloed for listening, outside the session (see [`soundcraft_mix::BandAudition`]).
+    Auditions(Auditions),
     /// Start the loudness measurement of the main mix again from nothing.
     ResetLoudness,
-    /// Slots given a new state whose new instance could not be made: their old one goes.
-    Unload(Vec<(TrackId, usize)>),
 }
 
 struct Shared {
+    /// Where the callback is, and whether it plays, as it last said: only it writes these two, and what it was
+    /// asked for since is in [`Player::asked`].
     position: AtomicI64,
     playing: AtomicBool,
     /// Speed × 1000.
@@ -208,6 +219,7 @@ pub enum OutputTrouble {
 /// The transport and audio device.
 pub struct Player {
     shared: Arc<Shared>,
+    asked: asked::Asked,
     fault: Arc<Fault>,
     load: Arc<load::LoadMeter>,
     /// The block count last seen while playing, and since when.
@@ -226,10 +238,14 @@ pub struct Player {
     /// That state once it has come back: the output is gone, nothing renders sessions any more.
     held: Mutex<Option<AudioState>>,
     pub device_name: String,
+    /// The open device's id in [`devices::DeviceInfo::id`]: another device can have the same name
+    /// (empty for the silent clock, and when the system gives none).
+    pub device_id: String,
     pub device_rate: u32,
     /// Output channels the device was opened with (0 for the silent clock).
     pub device_channels: u16,
-    /// The device buffer in frames when one was chosen (`None`: the device default).
+    /// The buffer in frames the device was opened with when one was chosen, which is longer than a
+    /// choice too short to run (`None`: the device default).
     pub device_buffer: Option<u32>,
     /// The buffer range the output device's driver reports, when it reports one.
     pub device_buffer_range: Option<(u32, u32)>,
@@ -255,7 +271,6 @@ impl Player {
     /// (see [`Player::update_session`]), so its instances aren't made again on the next update.
     pub fn with_generations(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig) -> Player {
         let p = Player::open(Arc::clone(&session), cfg);
-        p.side().return_old_sessions(&p.tx);
         // Hand the initial session's third-party plugins over.
         p.update_session(session, gens);
         p
@@ -278,7 +293,7 @@ impl Player {
     pub fn trouble(&self) -> Option<OutputTrouble> {
         #[cfg(not(target_arch = "wasm32"))]
         let stalled = {
-            let playing = self.shared.playing.load(Ordering::Relaxed) && !self.silent;
+            let playing = self.is_playing() && !self.silent;
             stalled(&mut self.watch.lock().unwrap_or_else(PoisonError::into_inner), self.fault.beats.load(Ordering::Relaxed), playing)
         };
         #[cfg(target_arch = "wasm32")]
@@ -367,6 +382,7 @@ impl Player {
                         );
                         Player {
                             shared,
+                            asked: asked::Asked::new(&tx),
                             fault,
                             load,
                             #[cfg(not(target_arch = "wasm32"))]
@@ -378,6 +394,7 @@ impl Player {
                             returned,
                             held: Mutex::new(None),
                             device_name: name,
+                            device_id: devices::device_id(&device),
                             device_rate: rate,
                             device_channels: config.channels,
                             device_buffer: buffer,
@@ -460,6 +477,7 @@ impl Player {
         };
         Player {
             shared,
+            asked: asked::Asked::new(&tx),
             fault,
             load: Arc::default(),
             watch: Mutex::new(None),
@@ -470,6 +488,7 @@ impl Player {
             returned,
             held: Mutex::new(None),
             device_name: "No audio device (silent)".into(),
+            device_id: String::new(),
             device_rate: rate,
             device_channels: 0,
             device_buffer: None,
@@ -490,6 +509,7 @@ impl Player {
     ) -> Player {
         Player {
             shared,
+            asked: asked::Asked::new(&tx),
             fault: Arc::default(),
             load: Arc::default(),
             tx,
@@ -499,6 +519,7 @@ impl Player {
             returned: channel().1,
             held: Mutex::new(None),
             device_name: "No audio device".into(),
+            device_id: String::new(),
             device_rate: session.sample_rate.hz(),
             device_channels: 0,
             device_buffer: None,
@@ -513,25 +534,22 @@ impl Player {
     /// given to its slot on purpose, which `gens` (the engine's) tells from a live instance's own
     /// state read back. Call on the UI thread.
     pub fn update_session(&self, s: Arc<Session>, gens: &StateGenerations) {
-        if self.output_released() {
+        self.update_session_with(s, gens, None);
+    }
+
+    /// [`Player::update_session`], with the auditions that changed with it (`Some`). The callback
+    /// takes both at once, so it never plays an audition on the slot the old session had (an insert
+    /// moved while it is auditioned).
+    pub fn update_session_with(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) {
+        if self.output_released() || self.fault.gone.load(Ordering::Relaxed) || self.fault.failed.load(Ordering::Relaxed) {
             // Nothing would take the snapshot or its instances; they would pile up until the
             // player goes. A reconnect makes a new player for the current session. The editors
             // of plugins removed or replaced meanwhile still go.
             self.side().forget_removed(&s);
             return;
         }
-        let (instances, failed, gone) = {
-            let mut side = self.side();
-            let instances = side.prepare(&s, gens);
-            (instances, side.take_failed(), side.gone_tracks(&s))
-        };
-        let _ = self.tx.send(Cmd::Session(s, instances));
-        if !failed.is_empty() {
-            let _ = self.tx.send(Cmd::Unload(failed));
-        }
-        if !gone.is_empty() {
-            let _ = self.tx.send(Cmd::Forget(gone));
-        }
+        let mut side = self.side();
+        side.publish_session(&self.tx, s, gens, auditions);
     }
 
     /// True once cpal has released the stream's callback (the device went away) and the audio
@@ -667,19 +685,23 @@ impl Player {
     /// Start playback at `from`, stopping at `end`, or looping `looped`. Like [`Player::stop`], it
     /// resets the instruments and cancels the auditions sent before it.
     pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
-        self.shared.position.store(from, Ordering::Relaxed);
-        self.shared.playing.store(true, Ordering::Relaxed);
+        let mut side = self.side();
+        side.seal_publication();
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
-        let _ = self.tx.send(Cmd::Play { from, end, looped });
+        self.asked.ask(&self.tx, Some(true), Some(from), Cmd::Play { from, end, looped });
     }
 
     /// Feed live input (from a `record::Recorder`) into the mix for input monitoring.
     pub fn set_input(&self, ring: Arc<record::InputRing>) {
+        let mut side = self.side();
+        side.seal_publication();
         let _ = self.tx.send(Cmd::Input(ring));
     }
 
     /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.
     pub fn set_midi(&self, feed: Arc<midi::MidiFeed>) {
+        let mut side = self.side();
+        side.seal_publication();
         let _ = self.tx.send(Cmd::Midi(feed));
     }
 
@@ -693,6 +715,8 @@ impl Player {
     }
 
     pub fn set_recording(&self, on: bool) {
+        let mut side = self.side();
+        side.seal_publication();
         let _ = self.tx.send(Cmd::Recording(on, 0));
     }
 
@@ -700,6 +724,8 @@ impl Player {
     /// audio thread answers on the feed once the MIDI played up to here is written down
     /// ([`midi::MidiFeed::captured`]).
     pub fn end_recording(&self, pass: u64) {
+        let mut side = self.side();
+        side.seal_publication();
         let _ = self.tx.send(Cmd::Recording(false, pass));
     }
 
@@ -708,30 +734,44 @@ impl Player {
     /// post-roll and, inside it, hear their input with Options > Monitor Input on Record-Enabled
     /// Tracks on, or nothing with it off. The whole pass is still captured.
     pub fn set_punch(&self, punch: Option<Range>) {
+        let mut side = self.side();
+        side.seal_publication();
         let _ = self.tx.send(Cmd::Punch(punch));
     }
 
     /// Stop. Auditions sent before this never sound after it, even when they reach the audio
     /// thread in the same callback as the Stop.
     pub fn stop(&self) {
-        self.shared.playing.store(false, Ordering::Relaxed);
+        let mut side = self.side();
+        side.seal_publication();
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
-        let _ = self.tx.send(Cmd::Stop);
+        self.asked.ask(&self.tx, Some(false), None, Cmd::Stop);
+    }
+
+    /// Hold `a` over the instances it names (see [`soundcraft_mix::BandAudition`]) until the next
+    /// call; the session is not touched.
+    pub fn set_auditions(&self, a: Auditions) {
+        let mut side = self.side();
+        side.seal_publication();
+        let _ = self.tx.send(Cmd::Auditions(a));
     }
 
     /// Start the loudness measurement of the main mix ([`MeterSnapshot::loudness`]) again from
     /// nothing: the integrated loudness, the highest momentary loudness and the true peak
     /// otherwise build up across stops and locates.
     pub fn reset_loudness(&self) {
+        let mut side = self.side();
+        side.seal_publication();
         self.shared.meters.lock().unwrap_or_else(PoisonError::into_inner).loudness_resets_asked += 1;
         let _ = self.tx.send(Cmd::ResetLoudness);
     }
 
     /// Move to `at`. Like [`Player::stop`], it cancels the auditions sent before it.
     pub fn locate(&self, at: Samples) {
-        self.shared.position.store(at, Ordering::Relaxed);
+        let mut side = self.side();
+        side.seal_publication();
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
-        let _ = self.tx.send(Cmd::Locate(at));
+        self.asked.ask(&self.tx, None, Some(at), Cmd::Locate(at));
     }
 
     /// How many Plays, Stops and Locates have cancelled the auditions before them: when it changes
@@ -751,12 +791,15 @@ impl Player {
         self.shared.speed.load(Ordering::Relaxed) as f32 / 1000.0
     }
 
+    /// Where the playhead is: where it was asked to go, until the audio callback has taken that.
     pub fn position(&self) -> Samples {
-        self.shared.position.load(Ordering::Relaxed)
+        self.asked.position().unwrap_or_else(|| self.shared.position.load(Ordering::Relaxed))
     }
 
+    /// Whether the transport plays, or was asked to, while the audio callback has not taken that yet.
     pub fn is_playing(&self) -> bool {
-        self.shared.playing.load(Ordering::Relaxed)
+        // A failed engine takes no command any more.
+        !self.fault.failed.load(Ordering::Relaxed) && self.asked.playing().unwrap_or_else(|| self.shared.playing.load(Ordering::Relaxed))
     }
 
     /// The output latency the audio backend reports: from an output callback to when its first

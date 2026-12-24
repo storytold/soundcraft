@@ -60,9 +60,7 @@ define_class!(
         fn window_did_resize(&self, notification: &NSNotification) {
             let sizer = self.ivars().sizer.clone();
             let Some(window) = notification.object().and_then(|o| o.downcast::<NSWindow>().ok()) else { return };
-            let Some(view) = window.contentView() else { return };
-            let size = view.frame().size;
-            sizer.user_resized(size.width, size.height, |w, h| window.setContentSize(NSSize::new(w, h)));
+            settle(&sizer, &window);
         }
 
         /// The user closed the window (the host's own `close` clears the delegate first).
@@ -86,6 +84,13 @@ fn constrained_frame(sizer: &GuiSizer, window: &NSWindow, frame: NSRect) -> NSRe
         }
         None => frame,
     }
+}
+
+/// Settles the window and the plugin on one size, starting from the window's content size.
+fn settle(sizer: &GuiSizer, window: &NSWindow) {
+    let Some(view) = window.contentView() else { return };
+    let size = view.frame().size;
+    sizer.user_resized(size.width, size.height, |w, h| window.setContentSize(NSSize::new(w, h)));
 }
 
 impl ResizeDelegate {
@@ -177,6 +182,13 @@ impl HostWindow {
         }
         if let Some(size) = size {
             w.setContentSize(size);
+        }
+    }
+
+    /// Tells the plugin the size the window really has when it is not the last one the plugin took.
+    pub fn settle(&self, sizer: &GuiSizer) {
+        if let Some(w) = self.get() {
+            settle(sizer, w);
         }
     }
 

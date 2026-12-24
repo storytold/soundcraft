@@ -489,6 +489,8 @@ pub(crate) struct ProcessInput<'a> {
 
 impl Drop for Instance {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        self._bundle.deliver_waiting_messages();
         // Editors first (CLAP: destroy the GUI before the plugin), and no handle may call in after.
         if let Some(defer) = self.gui.kill() {
             // Dropped from inside the plugin's `adjust_size` (a nested event loop), or off the
@@ -522,6 +524,9 @@ impl Drop for Instance {
             return;
         }
         self.deactivate();
+        // Stopping can make it post more; it is still whole here.
+        #[cfg(windows)]
+        self._bundle.deliver_waiting_messages();
         if self.created
             && let Some(f) = self.vt().destroy
         {
