@@ -82,12 +82,26 @@ fn a_compressor_or_gate_switched_back_on_keeps_the_gain_it_held() {
     }
 }
 
-/// A compressor as a host sees one: it can only be reset as a whole.
-struct Hosted(Box<dyn soundcraft_dsp::Plugin>);
+/// A plugin as a host sees one: it can only be reset as a whole.
+struct Hosted(Box<dyn soundcraft_dsp::Plugin>, &'static soundcraft_dsp::PluginInfo);
+
+/// An engine with the built-in `plugin` on `track`, hosted and filed under `category`.
+fn hosting(track: TrackId, id: &str, plugin: &str, params: &[(&str, f32)], category: soundcraft_dsp::Category) -> MixEngine {
+    let mut plugin = soundcraft_dsp::create(plugin).unwrap();
+    for (id, v) in params {
+        plugin.set_param(id, *v);
+    }
+    plugin.prepare(48_000.0, BLOCK, 2);
+    let info = Box::leak(Box::new(soundcraft_dsp::PluginInfo { category, ..plugin.info().clone() }));
+    let mut engine = MixEngine::new(48_000.0, BLOCK);
+    engine.set_external_instances(true);
+    engine.adopt(vec![soundcraft_mix::PreparedInstance { track, slot: 0, id: id.into(), ch: 2, plugin: Box::new(Hosted(plugin, info)) }]);
+    engine
+}
 
 impl soundcraft_dsp::Plugin for Hosted {
     fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
-        self.0.info()
+        self.1
     }
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize) {
         self.0.prepare(sample_rate, max_block, channels);
@@ -108,21 +122,38 @@ impl soundcraft_dsp::Plugin for Hosted {
 
 #[test]
 fn a_hosted_compressor_switched_back_on_does_not_jump_out() {
-    let id = "clap:test.compressor";
-    let (mut s, track) = session(id, false, 5 * 48_000);
-    let mut plugin = soundcraft_dsp::create("compressor").unwrap();
-    for (id, v) in [("threshold", -40.0), ("ratio", 10.0), ("attack", 100.0), ("makeup", 12.0)] {
-        plugin.set_param(id, v);
+    use soundcraft_dsp::Category::{Dynamics, Eq, Other};
+    let params = [("threshold", -40.0), ("ratio", 10.0), ("attack", 100.0), ("makeup", 12.0)];
+    // One with an EQ in it is filed under EQ, and one without a tag under Other.
+    for category in [Dynamics, Eq, Other] {
+        let id = "clap:test.compressor";
+        let (mut s, track) = session(id, false, 5 * 48_000);
+        let mut engine = hosting(track, id, "compressor", &params, category);
+        let bypass = |s: &mut Session, on: bool| s.track_mut(track).unwrap().mixer.inserts[0].as_mut().unwrap().bypass = on;
+        let mut pos = 0;
+        play(&mut engine, &s, &mut pos, 200);
+        bypass(&mut s, true);
+        let without = play(&mut engine, &s, &mut pos, 20);
+        bypass(&mut s, false);
+        let back = play(&mut engine, &s, &mut pos, 20);
+        assert!(back <= without, "{category:?}: back on it reaches {back}, without the compressor the tone is at {without}");
     }
-    plugin.prepare(48_000.0, BLOCK, 2);
-    let mut engine = MixEngine::new(48_000.0, BLOCK);
-    engine.set_external_instances(true);
-    engine.adopt(vec![soundcraft_mix::PreparedInstance { track, slot: 0, id: id.into(), ch: 2, plugin: Box::new(Hosted(plugin)) }]);
-    let mut pos = 0;
-    play(&mut engine, &s, &mut pos, 200);
-    s.track_mut(track).unwrap().mixer.inserts[0].as_mut().unwrap().bypass = true;
-    let without = play(&mut engine, &s, &mut pos, 20);
-    s.track_mut(track).unwrap().mixer.inserts[0].as_mut().unwrap().bypass = false;
-    let back = play(&mut engine, &s, &mut pos, 20);
-    assert!(back <= without, "back on it reaches {back}, without the compressor the tone is at {without}");
+}
+
+#[test]
+fn a_hosted_delay_or_reverb_switched_back_on_starts_from_silence() {
+    use soundcraft_dsp::Category::{Delay, Reverb};
+    for (plugin, category) in [("mod_delay", Delay), ("room_reverb", Reverb)] {
+        let id = "clap:test.effect";
+        let (mut s, track) = session(id, false, SOUND);
+        let mut engine = hosting(track, id, plugin, &[], category);
+        let bypass = |s: &mut Session, on: bool| s.track_mut(track).unwrap().mixer.inserts[0].as_mut().unwrap().bypass = on;
+        let mut pos = 0;
+        let loud = play(&mut engine, &s, &mut pos, SOUND.div_ceil(BLOCK));
+        bypass(&mut s, true);
+        play(&mut engine, &s, &mut pos, 100);
+        bypass(&mut s, false);
+        let back = play(&mut engine, &s, &mut pos, 100);
+        assert!(back < loud * 1e-3, "{plugin}: old sound at {back}, the music was at {loud}");
+    }
 }
