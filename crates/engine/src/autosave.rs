@@ -556,16 +556,16 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
 }
 
 /// The autosave folder `dir`, which has no session file, is certain to hold no work: only the files
-/// that say which session it was for, and no audio. Anything else counts as work, such as the
-/// `session.tmp` a crash leaves just before it becomes the session file, and so does a folder that
-/// can't be listed.
+/// that say which session it was for and where its takes were going, and no audio. Anything else
+/// counts as work, such as the `session.tmp` a crash leaves just before it becomes the session
+/// file, and so does a folder that can't be listed.
 fn holds_no_work(dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else { return false };
     for entry in entries {
         let Ok(entry) = entry else { return false };
         let name = entry.file_name();
         let empty = match name.to_str() {
-            Some(LOCK | ORIGIN | ORIGIN_LEN | LINKS | "origin.tmp" | "origin-length.tmp" | "links.tmp") => {
+            Some(LOCK | ORIGIN | ORIGIN_LEN | LINKS | TAKE_FOLDERS | "origin.tmp" | "origin-length.tmp" | "links.tmp" | "take-folders.tmp") => {
                 entry.file_type().is_ok_and(|t| t.is_file())
             }
             Some("Audio Files") => std::fs::read_dir(entry.path()).is_ok_and(|mut files| files.next().is_none()),
@@ -2779,7 +2779,7 @@ mod tests {
         for file in std::fs::read_dir(cut_off.join("Audio Files")).unwrap() {
             std::fs::remove_file(file.unwrap().path()).unwrap();
         }
-        for file in ["origin.tmp", "links.tmp"] {
+        for file in ["origin.tmp", "links.tmp", TAKE_FOLDERS, "take-folders.tmp"] {
             std::fs::write(cut_off.join(file), "").unwrap();
         }
         assert!(leftovers(&root.0).is_empty());
