@@ -1529,7 +1529,7 @@ mod tests {
 
         let (part, aside) = (take_part(&take, 2), dir.join("aside.wav"));
         std::fs::rename(&part, &aside).unwrap();
-        let (placed, kept) = crate::io::finish_recording_cut_off(&mut e, &plan, vec![(vox, take.clone()), (vox, part.clone())]);
+        let (placed, kept) = crate::io::finish_recording_cut_off(&mut e, &plan, vec![(vox, take.clone()), (vox, part.clone())], true);
         std::fs::rename(&aside, &part).unwrap();
         assert!(placed.clips.is_empty() && clips(&e).is_empty(), "nothing of the take is placed yet: {:?}", clips(&e));
         assert!(!placed.load_errors.is_empty(), "the unread file is reported");
@@ -1545,6 +1545,57 @@ mod tests {
         assert_eq!(recover_with_status(&mut r, &left).unwrap(), (Vec::<String>::new(), None));
         // The second round, 600 samples, is two clips: one from each file.
         assert_eq!(clips(&r), [(0, 1_000), (0, 200), (200, 400)], "every pass the take reached, once");
+    }
+
+    /// A cut-off loop take whose second file reads as a take but can't be loaded waits whole too,
+    /// with nothing of its first file left placed. With no place to keep the plan (no autosave
+    /// folder), what could be read is placed instead.
+    #[test]
+    fn a_cut_off_loop_take_that_fails_to_load_or_has_no_plan_storage() {
+        use crate::io::Take;
+        let dir = folder("autosave-managed-cut-off-load");
+        let _gone = Gone(dir.clone());
+        let media = dir.join("Stage");
+        std::fs::create_dir_all(&media).unwrap();
+        let voice: Vec<f32> = (0..1_600).map(|i| i as f32 / 1_600.0).collect();
+        let clips = |e: &Engine, t| {
+            e.session().track(t).unwrap().playlists.iter().flat_map(|p| p.clips.iter().map(|c| (c.start, c.length))).collect::<Vec<_>>()
+        };
+        for (n, (cut_short, plan_kept)) in [(true, true), (false, false)].into_iter().enumerate() {
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            let vox =
+                soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+            let take = managed_take(&media, &format!("Vox_0{n}.wav"), &voice, &[1_200, 400]);
+            let part = take_part(&take, 2);
+            let plan = Recording {
+                start: 0,
+                pass: Some(1_000),
+                punch: Some(soundcraft_time::Range::new(0, 1_000)),
+                rate: 48_000,
+                takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+            };
+            let aside = dir.join("aside.wav");
+            if cut_short {
+                // Its length reads, but its audio can't be loaded (published under its take's name).
+                crate::io::FAIL_TAKE_LOAD.set(Some(format!("Vox_0{n}-2")));
+            } else {
+                std::fs::rename(&part, &aside).unwrap();
+            }
+            let undo = e.undo_label().map(str::to_string);
+            let (placed, kept) = crate::io::finish_recording_cut_off(&mut e, &plan, vec![(vox, take.clone()), (vox, part.clone())], plan_kept);
+            crate::io::FAIL_TAKE_LOAD.set(None);
+            if plan_kept {
+                assert!(placed.clips.is_empty() && clips(&e, vox).is_empty(), "nothing placed: {:?}", clips(&e, vox));
+                assert!(!placed.load_errors.is_empty());
+                assert_eq!(kept, Some(plan), "the whole take waits for recovery");
+                assert_eq!(e.undo_label().map(str::to_string), undo, "no Record step to undo");
+            } else {
+                assert_eq!(clips(&e, vox), [(0, 1_000), (0, 200)], "what could be read is placed");
+                assert_eq!(kept, None);
+                std::fs::rename(&aside, &part).unwrap();
+            }
+        }
     }
 
     /// A take in a Media Folder a punch keeps nothing of isn't one Stop couldn't read: its plan

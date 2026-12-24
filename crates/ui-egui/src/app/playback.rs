@@ -29,6 +29,10 @@ fn send_until_full(reqs: &mut Vec<TransportRequest>, mut push: impl FnMut(TrackI
     all
 }
 
+/// Said beside what a pass placed when a take of it waits for recovery.
+const WAITING_TAKE: &str =
+    "A take that couldn't be read is still waiting to be placed. Reconnect the folder, then quit SoundCraft and open it again to recover it.";
+
 /// A loop take kept whole for recovery because a file of it couldn't be read.
 const WAITING_LOOP_TAKE: &str = "Loop take kept: its recorded file could not be read and is still waiting to be placed. Reconnect the folder, then quit SoundCraft and open it again to recover it.";
 
@@ -416,7 +420,6 @@ impl SoundApp {
         // Where the pass ended: the audio engine's own position is the freshest.
         let engine_at = self.player.as_ref().map(|p| p.position());
         let stopped_at = super::midi::pass_stop(engine_at, self.engine.transport.position);
-        let tracks = takes.len().max(1);
         let plan = plan.unwrap_or_else(|| soundcraft_engine::io::Recording {
             start: self.record_start,
             pass: None,
@@ -430,7 +433,7 @@ impl SoundApp {
         // A take in a Media Folder that couldn't be read keeps its plan, for recovery to place it
         // once the folder is back: the autosaves after this Stop still hold it.
         let (placed, kept) = if unasked {
-            soundcraft_engine::io::finish_recording_cut_off(&mut self.engine, &plan, takes)
+            soundcraft_engine::io::finish_recording_cut_off(&mut self.engine, &plan, takes, self.autosave_dir.is_some())
         } else {
             soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &plan, takes)
         };
@@ -468,7 +471,10 @@ impl SoundApp {
                 let in_pre_roll = plan.punch.is_some_and(|p| stopped_at < p.start);
                 loop_take_not_placed(&placed.load_errors, in_pre_roll, unasked, self.take_plan.is_some())
             } else {
-                crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
+                // A take for each pass: the most playlists one track's clips went to.
+                let s = self.engine.session();
+                let passes = s.tracks.iter().map(|t| t.playlists.iter().filter(|p| p.clips.iter().any(|c| ids.contains(&c.id))).count()).max();
+                crate::localized_format!("Loop-recorded {} take(s)", passes.unwrap_or(0))
             }
         } else if ids.is_empty() && midi_clips == 0 && plan.punch.is_some_and(|p| stopped_at < p.start) {
             crate::localization::text("Stopped before the punch-in point: nothing was recorded").to_string()
@@ -477,6 +483,9 @@ impl SoundApp {
         } else {
             crate::localized_format!("Recorded {} clip(s)", ids.len() + midi_clips)
         };
+        if self.take_plan.is_some() && !self.ui.status.starts_with(crate::localization::text(WAITING_LOOP_TAKE)) {
+            self.ui.status = format!("{} {}", self.ui.status, crate::localization::text(WAITING_TAKE));
+        }
         // A take that lost MIDI input, or whose end was not confirmed, is not reported as complete.
         if let Some(p) = midi_problem {
             self.ui.status = format!("{} ({p})", self.ui.status);
@@ -1706,6 +1715,74 @@ mod tests {
         assert!(status.starts_with(not_loaded), "{status}");
         assert!(!status.contains("discarded"), "{status}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cut-off loop pass that places one track's take while another's waits for recovery says
+    /// how many takes it placed, a take for each pass, and that one waits.
+    #[test]
+    fn a_cut_off_loop_pass_that_placed_one_track_says_another_waits() {
+        use soundcraft_engine::io::{Recording, Take};
+        let dir = std::env::temp_dir().join(format!("soundcraft-cut-off-mixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+        std::fs::create_dir_all(&media).unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(root);
+        app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+        app.run("track.new", json!({"count": 2, "format": "mono"})).unwrap();
+        let (a, b) = (app.engine.session().tracks[0].id, app.engine.session().tracks[1].id);
+        let header = |take: &std::path::Path| soundcraft_engine::io::take_header(take, 48_000, 1, 1_000).unwrap();
+        let (read, lost) = (dir.join("A_01.wav"), soundcraft_engine::io::take_into(&media, std::path::Path::new("B_01.wav")));
+        for take in [&read, &lost] {
+            std::fs::write(take, [header(take), vec![0; 4_000]].concat()).unwrap();
+        }
+        // Two passes of a 600-sample loop: one whole, one of 400 samples.
+        app.record_start = 0;
+        app.take_plan = Some(Recording {
+            start: 0,
+            pass: Some(600),
+            punch: Some(Range { start: 0, end: 600 }),
+            rate: 48_000,
+            takes: vec![Take { track: a, path: read, channels: 1 }, Take { track: b, path: lost.clone(), channels: 1 }],
+        });
+        app.start_play(0, None, None);
+        app.engine.transport.recording = true;
+        std::fs::rename(&lost, dir.join("aside.wav")).unwrap();
+        app.stop_play_unasked();
+        let status = app.ui.status.clone();
+        let waiting = app.take_plan.as_ref().map(|p| p.takes.iter().map(|t| t.track).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(waiting, Some(vec![b]), "the lost take waits");
+        assert!(status.starts_with("Loop-recorded 2 take(s)"), "{status}");
+        assert!(status.contains(super::WAITING_TAKE), "{status}");
+    }
+
+    /// Every two minutes the autosave writes a session with a take waiting to be placed, also when
+    /// nothing else changed, so a failed write of its plan is tried again.
+    #[test]
+    fn the_periodic_autosave_writes_a_waiting_take_plan() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-periodic-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("Autosave");
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(root.clone());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        app.engine.mark_clean();
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: dir.join("Vox_01.wav"), channels: 1 }],
+        });
+        app.last_autosave = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(121));
+        app.autosave();
+        let written: Vec<bool> =
+            std::fs::read_dir(&root).into_iter().flatten().flatten().map(|d| d.path().join("recording.json").is_file()).collect();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(written, [true], "the plan is written");
     }
 
     /// The autosave after a Stop is written as the Stop ends: a crash right after it recovers what

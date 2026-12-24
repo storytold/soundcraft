@@ -164,6 +164,10 @@ enum Ended {
     /// Something else ended it (the device went, the disk failed, the session closed, a crash):
     /// every partial pass is kept, however short.
     CutOff,
+    /// [`Ended::CutOff`] where the caller keeps the plan returned for recovery (it has an
+    /// autosave folder, or is recovery itself): a loop take in a Media Folder with a file that
+    /// can't be read or loaded then waits whole for recovery instead of placing what was read.
+    CutOffPlanKept,
 }
 
 /// A take file that couldn't be read as its take was placed, which ended that take there.
@@ -188,7 +192,7 @@ pub(crate) fn place_recording_reporting(
     placed: &[PathBuf],
     stopped: bool,
 ) -> (Vec<soundcraft_model::ClipId>, Vec<Unread>) {
-    let ended = if stopped { Ended::Stopped } else { Ended::CutOff };
+    let ended = if stopped { Ended::Stopped } else { Ended::CutOffPlanKept };
     let placed = add_recording_in(e, plan.start, takes, plan.pass, plan.punch, placed, ended);
     (placed.clips, placed.unread)
 }
@@ -216,11 +220,18 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
 /// [`finish_recording_keeping`] for a pass that something other than a Stop ended: the audio
 /// device went, the disk failed, or the session closed. The rule that a loop take stopped before
 /// the middle of its first pass is discarded is for a Stop only; here every pass the take reached
-/// is placed, however short, and its files stay. A take cut off in the pre-roll reached none. A
-/// loop take in a Media Folder with a file that couldn't be read is placed by none of its passes:
-/// its plan is returned whole, for recovery to place it once the file can be read.
-pub fn finish_recording_cut_off(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (PlacedRecording, Option<Recording>) {
-    finish_recording_as(e, plan, takes, Ended::CutOff)
+/// is placed, however short, and its files stay. A take cut off in the pre-roll reached none.
+/// When the caller keeps the returned plan for recovery (`plan_kept`), a loop take in a Media
+/// Folder with a file that couldn't be read or loaded is placed by none of its passes: its plan
+/// is returned whole, for recovery to place it once the file can be read. Without that, what
+/// could be read is placed.
+pub fn finish_recording_cut_off(
+    e: &mut Engine,
+    plan: &Recording,
+    takes: Vec<(TrackId, PathBuf)>,
+    plan_kept: bool,
+) -> (PlacedRecording, Option<Recording>) {
+    finish_recording_as(e, plan, takes, if plan_kept { Ended::CutOffPlanKept } else { Ended::CutOff })
 }
 
 fn finish_recording_as(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>, ended: Ended) -> (PlacedRecording, Option<Recording>) {
@@ -370,12 +381,22 @@ fn add_recording_in(
             }
         }
         let all_read = files.len() == count;
-        // A cut-off loop take with a file that couldn't be read places nothing: recovery places
-        // the whole take from its plan once the file is back, every pass it reached, and no pass
-        // is placed twice.
-        let wait = ended == Ended::CutOff && pass.is_some() && managed && linked && !problems.is_empty();
-        let (clips, skipped, placing) =
-            if wait { Default::default() } else { place_take(e.session_mut(), tid, files, start, pass.map(|p| (p, ended)), punch, stream) };
+        // A cut-off loop take with a file that couldn't be read or loaded places nothing: recovery
+        // places the whole take from its plan once the file is back, every pass it reached, and
+        // no pass is placed twice. A file that fails only as it is loaded undoes what the take
+        // placed before it.
+        let deferrable = ended == Ended::CutOffPlanKept && pass.is_some() && managed && linked;
+        let before_take = deferrable.then(|| e.session_arc());
+        let (mut clips, skipped, placing) = if deferrable && !problems.is_empty() {
+            Default::default()
+        } else {
+            place_take(e.session_mut(), tid, files, start, pass.map(|p| (p, ended)), punch, stream)
+        };
+        let wait = deferrable && (!problems.is_empty() || !placing.is_empty());
+        if let Some(s) = before_take.filter(|_| wait && !clips.is_empty()) {
+            *e.session_mut() = Session::clone(&s);
+            clips.clear();
+        }
         let failed = !problems.is_empty() || !placing.is_empty();
         if managed && failed && linked && (pass.is_none() || clips.is_empty()) {
             retry.push(tid);
@@ -385,7 +406,7 @@ fn add_recording_in(
             unread.push(Unread { managed, error: problem });
         }
         out.extend(clips);
-        if all_read {
+        if all_read && !wait {
             unused.extend(skipped);
         }
     }
@@ -441,6 +462,7 @@ fn decode_take(path: &Path, hz: u32) -> Result<(AudioBuffer, bool), EngineError>
 /// rate. Without `stream` every file is decoded.
 fn load_take(path: &Path, hz: u32, stream: bool) -> Result<(Arc<SourceAudio>, bool), EngineError> {
     injected_read_failure(path)?;
+    injected_load_failure(path)?;
     // (a file that can't be streamed, or opened, is decoded: that reports what is wrong with it)
     if stream
         && crate::file_access::check_read(path).is_ok()
@@ -471,6 +493,27 @@ fn injected_read_failure(path: &Path) -> Result<(), EngineError> {
 
 #[cfg(not(test))]
 fn injected_read_failure(_: &Path) -> Result<(), EngineError> {
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// While set, loading a take file whose path holds this text fails on this thread, after its
+    /// length was read, as a file whose audio can't be decoded would.
+    pub(crate) static FAIL_TAKE_LOAD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The load failure a test injects into placing the take file at `path` ([`FAIL_TAKE_LOAD`]).
+#[cfg(test)]
+fn injected_load_failure(path: &Path) -> Result<(), EngineError> {
+    if FAIL_TAKE_LOAD.with_borrow(|end| end.as_ref().is_some_and(|end| path.to_string_lossy().contains(end.as_str()))) {
+        return Err(EngineError::Io(format!("{}: injected load failure", path.display())));
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn injected_load_failure(_: &Path) -> Result<(), EngineError> {
     Ok(())
 }
 
@@ -862,7 +905,7 @@ mod record_tests {
         // The same take cut off is placed, from the loop start, and its file stays.
         let cut = dir.join("Audio Files/Vox_02.wav");
         write_take(&cut, 1_400);
-        let (placed, kept) = finish_recording_cut_off(&mut e, &plan(&cut), vec![(vox, cut.clone())]);
+        let (placed, kept) = finish_recording_cut_off(&mut e, &plan(&cut), vec![(vox, cut.clone())], true);
         assert_eq!((placed.clips.len(), kept), (1, None));
         assert_eq!(lengths(&e), [(5_000, 400)]);
         assert!(cut.exists(), "the cut-off take keeps its file");
@@ -871,13 +914,13 @@ mod record_tests {
         e.execute("edit.undo", &json!({})).unwrap();
         let later = dir.join("Audio Files/Vox_03.wav");
         write_take(&later, 2_300);
-        assert_eq!(finish_recording_cut_off(&mut e, &plan(&later), vec![(vox, later.clone())]).0.clips.len(), 2);
+        assert_eq!(finish_recording_cut_off(&mut e, &plan(&later), vec![(vox, later.clone())], true).0.clips.len(), 2);
         assert_eq!(lengths(&e), [(5_000, 1_000), (5_000, 300)]);
 
         // Cut off in the pre-roll: nothing reached the loop, so nothing is placed.
         let early = dir.join("Audio Files/Vox_04.wav");
         write_take(&early, 600);
-        assert!(finish_recording_cut_off(&mut e, &plan(&early), vec![(vox, early.clone())]).0.clips.is_empty());
+        assert!(finish_recording_cut_off(&mut e, &plan(&early), vec![(vox, early.clone())], true).0.clips.is_empty());
         assert!(!early.exists(), "a pass cut off in the pre-roll leaves no file, as after a Stop");
         let _ = std::fs::remove_dir_all(&dir);
     }
