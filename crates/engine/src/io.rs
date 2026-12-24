@@ -1569,6 +1569,8 @@ type NewFiles = std::collections::HashMap<String, NewFile>;
 
 /// The audio written to a file, and the sources it was written for.
 struct NewFile {
+    /// False when writing it failed partway and it couldn't be removed.
+    whole: bool,
     audio: Arc<SourceAudio>,
     sources: Vec<soundcraft_model::SourceId>,
 }
@@ -1703,8 +1705,8 @@ fn write_session(session: &Session, path: &str, overwrite: bool, given: &mut New
         let named = |name: &str| names.get(&fold_case(name)).is_some_and(|by| by.iter().any(|i| !sources.contains(i)));
         make_dir(&audio_dir)?;
         let ids: Vec<_> = sources.iter().filter_map(|&i| s.sources.get(i)).map(|src| src.id).collect();
-        let mut made = |name: &str| {
-            given.insert(format!("Audio Files/{name}"), NewFile { audio: Arc::clone(audio), sources: ids.clone() });
+        let mut made = |name: &str, whole: bool| {
+            given.insert(format!("Audio Files/{name}"), NewFile { whole, audio: Arc::clone(audio), sources: ids.clone() });
         };
         let (name, new) = match soundcraft_mix::streamed(audio) {
             // A take played from disk (a long import, a long recording) can be larger than memory:
@@ -2020,10 +2022,16 @@ pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
 /// Store `bytes` as the first of `<stem>.wav`, `<stem>_01.wav`, … in `dir` that is free or already
 /// holds exactly these bytes, so saving never replaces audio; returns the name and whether it was
 /// written. A name that is `named` by other audio isn't free while its file is missing. `made` gets the
-/// name of a file made here that is still there, whole or not. Where the automation roots allow writing
+/// name of a file made here that is still there, and whether it is whole. Where the automation roots allow writing
 /// in `dir` but not reading (only a write root), an existing file is never compared, so each save writes
 /// a new numbered WAV.
-pub(crate) fn store_wav(dir: &Path, stem: &str, bytes: &[u8], named: &dyn Fn(&str) -> bool, made: &mut dyn FnMut(&str)) -> Result<(String, bool)> {
+pub(crate) fn store_wav(
+    dir: &Path,
+    stem: &str,
+    bytes: &[u8],
+    named: &dyn Fn(&str) -> bool,
+    made: &mut dyn FnMut(&str, bool),
+) -> Result<(String, bool)> {
     use std::io::Write;
     for k in 0..10_000u32 {
         let name = if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
@@ -2038,11 +2046,11 @@ pub(crate) fn store_wav(dir: &Path, stem: &str, bytes: &[u8], named: &dyn Fn(&st
                 let done = done.and_then(|()| disk_still_there());
                 if let Err(err) = done {
                     if remove_unfinished(&path).is_err() {
-                        made(&name);
+                        made(&name, false);
                     }
                     return Err(EngineError::Io(format!("{}: {err}", path.display())));
                 }
-                made(&name);
+                made(&name, true);
                 return Ok((name, true));
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -2079,7 +2087,7 @@ fn store_streamed(
     st: &soundcraft_mix::StreamedAudio,
     rate: u32,
     named: &dyn Fn(&str) -> bool,
-    made: &mut dyn FnMut(&str),
+    made: &mut dyn FnMut(&str, bool),
 ) -> Result<(String, bool)> {
     let name = |k: u32| if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
     // A copy already there is reused under the spelling it has on disk, which the session then
@@ -2140,11 +2148,11 @@ fn store_streamed(
         let done = done.and_then(|()| disk_still_there().map_err(|err| err.to_string()));
         if let Err(err) = done {
             if remove_unfinished(&path).is_err() {
-                made(&name(k));
+                made(&name(k), false);
             }
             return Err(EngineError::Io(format!("{}: {err}", path.display())));
         }
-        made(&name(k));
+        made(&name(k), true);
         return Ok((name(k), true));
     }
     Err(EngineError::Io(format!("{}: no free file name for {stem}", dir.display())))
