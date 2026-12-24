@@ -1,5 +1,6 @@
-use super::{Pos2, Rect, Samples, Session, Track, TrackId, Ui, pos2};
+use super::{Pos2, Rect, Samples, Session, Track, TrackId, Ui, pos2, vec2};
 use soundcraft_engine::Engine;
+use soundcraft_model::ZoomState;
 
 pub const HEADER_W: f32 = 136.0;
 
@@ -96,9 +97,12 @@ pub struct EditLayout {
     /// Also suppress lane gestures on the release or cancellation frame.
     #[serde(skip)]
     pub(super) middle_pan_frame: bool,
-    /// The song position a button held on the timeline went down on, and `scroll_y` at that time.
+    /// The view, with `scroll_y`, in which a button held on the timeline went down.
     #[serde(skip)]
-    pub(crate) press_at: Option<(Samples, f32)>,
+    pub(crate) press_view: Option<(ZoomState, f32)>,
+    /// After Playback: the view's scroll at a stop, until it shows the playhead.
+    #[serde(skip)]
+    pub(crate) stopped: Option<Samples>,
     /// The current swipe's movement per axis until either passes 6 points; it scrolls only along the larger.
     #[serde(skip)]
     pub(super) swipe: egui::Vec2,
@@ -113,26 +117,25 @@ impl EditLayout {
         self.middle_pan_frame = false;
     }
 
-    pub(super) fn note_press(&mut self, ui: &Ui, s: &Session, tl: Rect, area: Rect) {
+    pub(super) fn note_press(&mut self, ui: &Ui, s: &Session, area: Rect) {
         // The frame of the release counts too: a click on a ruler moves the playhead only in the next one.
         let held = ui.input(|i| (i.pointer.any_down() || i.pointer.any_released()) && !crate::app::starts_gesture(i));
         if !held {
-            self.press_at = None;
+            self.press_view = None;
         }
         let pressed = ui.input(|i| i.pointer.press_origin().filter(|_| i.pointer.any_pressed()));
         let on_top = |p: Pos2| ui.clip_rect().contains(p) && ui.ctx().layer_id_at(p).is_none_or(|layer| layer == ui.layer_id());
-        if let Some(p) = pressed.filter(|p| area.contains(*p) && on_top(*p)) {
-            self.press_at = Some((sample_at(s, tl, p.x), self.scroll_y));
+        if pressed.is_some_and(|p| area.contains(p) && on_top(p)) {
+            self.press_view = Some((s.edit.zoom, self.scroll_y));
         }
     }
 
-    /// Where what was pressed at `p` is now: the view may have scrolled before the drag began.
-    pub(super) fn pressed_place(&self, s: &Session, tl: Rect, p: Pos2) -> Pos2 {
-        let Some((at, scroll_y)) = self.press_at else { return p };
-        let x = if sample_at(s, tl, p.x) == at { p.x } else { x_of(s, tl, at) };
-        let on_ruler = p.y < tl.min.y;
-        let y = if on_ruler { p.y } else { p.y + scroll_y - self.scroll_y };
-        pos2(x, y)
+    /// How far what was pressed at `p` has moved since: the view may scroll before the drag begins.
+    pub(super) fn moved_since_press(&self, s: &Session, tl: Rect, p: Pos2) -> egui::Vec2 {
+        let Some((then, scroll_y)) = self.press_view else { return egui::Vec2::ZERO };
+        let now = s.edit.zoom;
+        let samples = (then.scroll - now.scroll) as f64 + f64::from(p.x - tl.min.x) * (then.samples_per_px - now.samples_per_px);
+        vec2((samples / now.samples_per_px.max(0.01)) as f32, scroll_y - self.scroll_y)
     }
 
     pub(super) fn max_scroll_y(&self, view_h: f32) -> f32 {

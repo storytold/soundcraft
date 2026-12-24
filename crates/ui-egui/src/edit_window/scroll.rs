@@ -1,4 +1,4 @@
-use super::layout::{GUTTER, gutters, rect, track_height};
+use super::layout::{GUTTER, gutters, rect, track_height, x_of};
 use super::tracks::in_edit_window;
 use super::universe::content_end;
 use super::{Rect, Samples, Sense, SoundApp, Tokens, Track, TrackId, Ui, json, pos2, vec2};
@@ -228,6 +228,19 @@ pub(super) fn follow_zoom_toggle(app: &mut SoundApp) {
             (l.scroll_y, l.zoom_back) = (y.clamp(0.0, (content - view_h + 40.0).max(0.0)), None);
         }
         _ => {}
+    }
+}
+
+/// After Playback never scrolls while playing: once stopped, this brings the playhead into view (only if it is off-screen),
+/// when no button is held on the timeline and unless the view has moved meanwhile. Every other mode keeps its view.
+pub(super) fn show_stopped(app: &mut SoundApp, ui: &Ui, tl: Rect) {
+    if app.edit_layout.press_view.is_some() || ui.input(|i| i.pointer.any_released()) {
+        return;
+    }
+    let Some(scroll) = app.edit_layout.stopped.take() else { return };
+    let (s, at) = (app.engine.session(), app.engine.transport.position.max(0));
+    if scroll == s.edit.zoom.scroll && !app.is_playing() && !tl.x_range().contains(x_of(s, tl, at)) {
+        let _ = app.engine.execute("view.scroll", &json!({"to": at}));
     }
 }
 

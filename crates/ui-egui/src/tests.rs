@@ -374,6 +374,7 @@ fn session_reset_does_not_apply_old_stop_edits_to_the_new_session() {
     assert_eq!(app.engine.session().edit.selection, selection);
     assert_eq!(app.position(), selection.start);
     assert_eq!(app.engine.session().edit.zoom.scroll, 0);
+    assert!(app.edit_layout.stopped.is_none());
     assert!(!app.engine.is_dirty());
 }
 

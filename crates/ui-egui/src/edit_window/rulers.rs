@@ -4,7 +4,7 @@ use super::{
     Align2, Color32, GridValue, NoteValue, Range, Rect, Samples, Sense, Session, Shape, SoundApp, Stroke, TimeFormat, Tokens, Ui, bold,
     format_position, json, pos2, regular, rgb, vec2,
 };
-use soundcraft_model::{MarkerKind, MemoryLocation};
+use soundcraft_model::{MarkerId, MarkerKind, MemoryLocation};
 
 // ---- rulers ----------------------------------------------------------------------------------
 
@@ -155,7 +155,7 @@ fn tempo_drag(
     let key = ui.scope_id().with("tempo_drag");
     if resp.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-        && let place = app.edit_layout.pressed_place(s, tl, origin)
+        && let place = origin + vec2(app.edit_layout.moved_since_press(s, tl, origin).x, 0.0)
         && let Some(start) = flag_at(place)
         && let Some(bpm) = tempo_change_at(s, start)
     {
@@ -220,13 +220,25 @@ const MARKER_SLIDE: f32 = 3.0;
 fn marker_drag(app: &mut SoundApp, ui: &mut Ui, s: &Session, shown: &MarkerRow, place: &RulerRow, ruler: &str, resp: &egui::Response) {
     let RulerRow { tl, row, .. } = *place;
     let key = ui.scope_id().with(("marker_drag", ruler));
+    // Settled at the press: a name is cut short or held at the view's edge, so it changes when the view scrolls.
+    let pressed = key.with(app.doc_epoch);
+    if resp.is_pointer_button_down_on()
+        && let Some(p) = ui.input(|i| i.pointer.press_origin().filter(|_| i.pointer.primary_pressed()))
+    {
+        let pinned = |m: &&MemoryLocation| {
+            shown.stops.iter().position(|stop| stop.markers.iter().any(|l| l.id == m.id)).is_some_and(|i| shown.pins[i].is_some())
+        };
+        let p = p + vec2(app.edit_layout.moved_since_press(s, tl, p).x, 0.0);
+        let hit = shown.label_at(p).filter(pinned).map(|m| m.id);
+        ui.data_mut(|d| d.insert_temp(pressed, hit));
+    }
     if resp.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-        && let place = app.edit_layout.pressed_place(s, tl, origin)
-        && let Some(m) = shown.label_at(place)
-        && shown.stops.iter().position(|stop| stop.markers.iter().any(|l| l.id == m.id)).is_some_and(|i| shown.pins[i].is_some())
+        && let Some(id) = ui.data(|d| d.get_temp::<Option<MarkerId>>(pressed)).flatten()
+        && let Some(m) = s.markers.iter().find(|m| m.id == id)
     {
-        let grab = MarkerGrab { id: m.id.0, start: m.start, from: sample_at(s, tl, place.x), origin_x: origin.x, slid: false, at: m.start };
+        let from = sample_at(s, tl, origin.x + app.edit_layout.moved_since_press(s, tl, origin).x);
+        let grab = MarkerGrab { id: m.id.0, start: m.start, from, origin_x: origin.x, slid: false, at: m.start };
         ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, grab));
     }
     let Some(mut grab) = ui.ctx().memory(|mem| mem.data.get_temp::<MarkerGrab>(key)) else { return };
@@ -277,7 +289,7 @@ fn locate_or_select(app: &mut SoundApp, ui: &Ui, s: &Session, tl: Rect, resp: &e
     if resp.drag_started_by(primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
     {
-        let from = sample_at(s, tl, app.edit_layout.pressed_place(s, tl, origin).x).max(0);
+        let from = sample_at(s, tl, origin.x + app.edit_layout.moved_since_press(s, tl, origin).x).max(0);
         let drag = RulerDrag { document: app.doc_epoch, from, origin_x: origin.x, slid: false };
         ui.ctx().memory_mut(|mem| mem.data.insert_temp(key, drag));
     }

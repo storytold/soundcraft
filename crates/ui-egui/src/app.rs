@@ -568,7 +568,7 @@ impl SoundApp {
         // With the Mix window in its own native window, the main window keeps Edit.
         if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
             if !self.pointer_down {
-                self.edit_layout.press_at = None;
+                self.edit_layout.press_view = None;
             }
             self.edit_layout.cancel_middle_pan();
         }

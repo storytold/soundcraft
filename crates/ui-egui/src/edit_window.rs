@@ -250,7 +250,8 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     app.edit_layout.timeline = [tl.min.x, tl.min.y, tl.max.x, tl.max.y];
     follow_zoom_toggle(app);
     ui.painter().rect_filled(full, 0.0, t.window_bg);
-    app.edit_layout.note_press(ui, app.engine.session(), tl, Rect::from_min_max(pos2(tl.min.x, rulers_rect.min.y), tl.max));
+    app.edit_layout.note_press(ui, app.engine.session(), Rect::from_min_max(pos2(tl.min.x, rulers_rect.min.y), tl.max));
+    scroll::show_stopped(app, ui, tl);
     scroll_and_zoom(app, ui, full, tl);
     draw_rulers(app, ui, rulers_rect, tl, &rulers);
     views_button(app, ui, rulers_rect);

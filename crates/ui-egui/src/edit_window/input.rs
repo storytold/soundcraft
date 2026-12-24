@@ -98,10 +98,10 @@ struct LaneInput<'a> {
     tl: Rect,
     s: &'a Session,
     tool: Tool,
-    press: Pos2,
-    /// Where what was pressed at `press` is now.
     origin: Pos2,
     at_origin: Samples,
+    /// How far `tl` and `lane`, which are where they were at the press, have moved since.
+    moved: egui::Vec2,
     auto_view: Option<AutoParam>,
 }
 
@@ -278,7 +278,7 @@ fn gain_hit_at(inp: &LaneInput<'_>, hits: &LaneHits<'_>, blocked: bool, command:
 /// Start the gesture a press begins: a breakpoint, clip gain, a fade or the tool's own.
 fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Response, gain_drag: Option<Clip>) {
     let LaneCtx { inp, hits, mods, p, at, eff, fade_corner, .. } = c;
-    let (track, lane, s, press, at_origin, auto_view) = (inp.track, inp.lane, inp.s, inp.press, inp.at_origin, &inp.auto_view);
+    let (track, lane, s, origin, at_origin, auto_view) = (inp.track, inp.lane, inp.s, inp.origin, inp.at_origin, &inp.auto_view);
     let (point_hit, curve_handle, hit) = (&hits.point_hit, hits.curve_handle, &hits.hit);
     let (mods, p, at, eff, fade_corner) = (*mods, *p, *at, *eff, *fade_corner);
     if resp.drag_started()
@@ -292,15 +292,15 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
         }
         let pos = crate::widgets::clip_gain_to_pos(c.gain_db);
         let screen = ui.ctx().content_rect();
-        let y = (press.y + CLIP_FADER_TRAVEL * pos).max(screen.min.y + CLIP_FADER_TRAVEL + 30.0).min(screen.max.y - 10.0);
-        let fader_bottom = pos2(press.x.max(screen.min.x + 26.0), y);
+        let y = (origin.y + CLIP_FADER_TRAVEL * pos).max(screen.min.y + CLIP_FADER_TRAVEL + 30.0).min(screen.max.y - 10.0);
+        let fader_bottom = pos2(origin.x.max(screen.min.x + 26.0), y);
         let fine = mods.command || mods.ctrl;
-        app.gesture = Some(Gesture::ClipGain { clip: c.id, track: track.id, pos, anchor: (press.y, pos), fine, fader_bottom });
+        app.gesture = Some(Gesture::ClipGain { clip: c.id, track: track.id, pos, anchor: (origin.y, pos), fine, fader_bottom });
     } else if resp.drag_started()
         && let Some((c, fade_in)) = curve_handle
     {
         let fade = if fade_in { c.fade_in } else { c.fade_out };
-        let anchor = (press.y, fade.gain(0.5));
+        let anchor = (origin.y, fade.gain(0.5));
         let height = (lane.height() - 2.0).max(1.0);
         app.gesture = Some(Gesture::FadeCurve { clip: c.id, fade_in, curvature: fade_curve_drag_value(fade, anchor, height, p.y), anchor, height });
         ui.ctx().request_repaint();
@@ -332,7 +332,7 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
                 hit.is_none().then_some(Gesture::MidiClip { track: track.id, from: at_origin, to: at_origin })
             }
             Tool::Pencil => Some(Gesture::Pencil { track: track.id, points: Vec::new() }),
-            Tool::Zoom => Some(Gesture::ZoomBox { start: inp.origin.x }),
+            Tool::Zoom => Some(Gesture::ZoomBox { start: origin.x + inp.moved.x }),
         };
     }
 }
@@ -511,19 +511,22 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     let s = app.engine.session_arc();
     let tool = s.edit.tool;
     let auto_view = soundcraft_model::parse_auto_param(&track.view);
+    // A drag is of what was under its press, so the lane is looked at where it was then.
+    let press = ui.input(|i| i.pointer.press_origin()).filter(|_| resp.drag_started());
+    let moved = press.map_or(egui::Vec2::ZERO, |press| app.edit_layout.moved_since_press(&s, tl, press));
+    let (then, lane) = (tl.translate(vec2(-moved.x, 0.0)), lane.translate(vec2(0.0, -moved.y)));
     let gain_icons_visible = auto_view.is_none();
     let gain_icon_at = |q: Pos2| {
-        let c = clip_at(track, sample_at(&s, tl, q.x).max(0)).filter(|_| gain_icons_visible)?;
-        clip_gain_icon(&s, tl, lane, c).filter(|r| r.contains(q)).map(|_| c.clone())
+        let c = clip_at(track, sample_at(&s, then, q.x).max(0)).filter(|_| gain_icons_visible)?;
+        clip_gain_icon(&s, then, lane, c).filter(|r| r.contains(q)).map(|_| c.clone())
     };
     let reset_release = gain_reset_release(ui, resp.id, app.doc_epoch, |q| gain_icon_at(q).map(|c| c.id));
     let mods = ui.input(|i| i.modifiers);
     let Some(p) = resp.interact_pointer_pos().or_else(|| resp.hover_pos()) else { return };
     let at = sample_at(&s, tl, p.x).max(0);
-    let press = if resp.drag_started() { ui.input(|i| i.pointer.press_origin()).unwrap_or(p) } else { p };
-    let origin = if resp.drag_started() { app.edit_layout.pressed_place(&s, tl, press) } else { p };
-    let at_origin = sample_at(&s, tl, origin.x).max(0);
-    let inp = LaneInput { track, lane, tl, s: &s, tool, press, origin, at_origin, auto_view };
+    let origin = press.unwrap_or(p);
+    let at_origin = sample_at(&s, then, origin.x).max(0);
+    let inp = LaneInput { track, lane, tl: then, s: &s, tool, origin, at_origin, moved, auto_view };
     // Command changes a click's target, while a drag retains the active tool's normal hits.
     let command_click = mods.command && !resp.drag_started() && !resp.dragged();
     let hits = hit_test(&inp, command_click);
@@ -552,7 +555,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
     // Ctrl/Cmd-click on a clip in the Clip Gain view adds a gain breakpoint, unless a clip control is there.
-    let gain_lane = GainLane { s: &s, track, tl, lane };
+    let gain_lane = GainLane { s: &s, track, tl: then, lane };
     let gain_add = mods.command && !gain_blocked && curve_handle.is_none() && gain_line::adds_on_click(&gain_lane, p, gain);
     // Existing points and clip controls keep their normal hit priority over modifier insertion.
     let command_point = mods.command
@@ -573,7 +576,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     let gain_drag = if resp.drag_started() { gain_icon_at(origin) } else { None };
     let cx = LaneCtx { inp, hits, mods, p, at, eff, fade_corner, selector_press, command_point, gain };
     match gain.filter(|_| resp.drag_started() && gain_drag.is_none()) {
-        Some(h) => gain_line::start_drag(app, &gain_lane, h, press),
+        Some(h) => gain_line::start_drag(app, &gain_lane, h, origin),
         None => start_gesture(app, ui, &cx, &resp, gain_drag),
     }
     drag_clip_gain(app, ui, &cx, &resp);
