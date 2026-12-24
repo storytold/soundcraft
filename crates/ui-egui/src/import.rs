@@ -8,7 +8,9 @@
 use crate::SoundApp;
 use serde_json::Value;
 use soundcraft_engine::file_access;
+use soundcraft_engine::io::same_bounce_file;
 use std::collections::VecDeque;
+use std::path::Path;
 
 /// What the status line says when a MIDI import replaced the session's tempo or meter map
 /// (#1702). The desktop command path and the browser's import both use it.
@@ -23,9 +25,10 @@ pub struct Imports {
     #[cfg(not(target_arch = "wasm32"))]
     running: Option<Running>,
     /// Cancelled imports whose workers are still stopping: closing the app waits for them, so a
-    /// conversion removes its part file instead of being cut off mid-write.
+    /// conversion removes its part file instead of being cut off mid-write. Each is kept with the
+    /// folder it converts into: a file it has written there is removed when its result is dropped.
     #[cfg(not(target_arch = "wasm32"))]
-    stopping: Vec<Worker>,
+    stopping: Vec<(Worker, Option<std::path::PathBuf>)>,
     /// How many files this queue started reading itself.
     #[cfg(test)]
     pub(crate) spawned: usize,
@@ -159,6 +162,8 @@ struct Running {
     /// The session it is decoded for ([`soundcraft_engine::Engine::session_serial`]): a file
     /// converted into that session's folder belongs to no other.
     session: u64,
+    /// Where it writes a file too long to hold in memory; none for a link or a Media Folder copy.
+    converts_into: Option<std::path::PathBuf>,
     rx: Worker,
     /// Stops a conversion ([`soundcraft_engine::io::LargeImport::cancel`]).
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -171,7 +176,7 @@ impl Drop for Imports {
     fn drop(&mut self) {
         self.cancel();
         let deadline = std::time::Instant::now() + STOP_WAIT;
-        for rx in self.stopping.drain(..) {
+        for (rx, _) in self.stopping.drain(..) {
             rx.wait(deadline);
         }
     }
@@ -200,6 +205,31 @@ impl Imports {
         !self.queue.is_empty()
     }
 
+    /// Whether writing `destination` could meet an import: a file the running or a waiting one
+    /// reads, or a WAV in the folder the running one, or a cancelled one still stopping, converts
+    /// into (a cancelled one removes what it wrote when its result is dropped). A Media Folder copy
+    /// takes a new, unique name and never replaces a file, so only what it reads counts.
+    pub(crate) fn uses(&self, destination: &Path) -> bool {
+        let reads = |job: &Queued| reads_file(&job.params, destination);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let wav = destination.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+            let converts = |dir: &Option<std::path::PathBuf>| {
+                wav && dir.as_deref().zip(destination.parent()).is_some_and(|(dir, parent)| same_bounce_file(parent, dir))
+            };
+            if self.stopping.iter().any(|(_, dir)| converts(dir)) {
+                return true;
+            }
+            if let Some(r) = &self.running
+                && !r.cancelled
+                && (converts(&r.converts_into) || reads(&r.job))
+            {
+                return true;
+            }
+        }
+        self.queue.iter().any(reads)
+    }
+
     /// Stops the file importing now and drops the ones waiting. A conversion stops and removes
     /// its part file; anything the worker still sends is dropped unplaced.
     pub fn cancel(&mut self) {
@@ -207,7 +237,7 @@ impl Imports {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(r) = self.running.take() {
             r.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            self.stopping.push(r.rx);
+            self.stopping.push((r.rx, r.converts_into));
         }
     }
 
@@ -222,9 +252,30 @@ impl Imports {
     }
 }
 
+/// Whether an import asked for with `params` reads `destination`.
+fn reads_file(params: &Value, destination: &Path) -> bool {
+    let one = params.get("path");
+    let several = params.get("paths").and_then(Value::as_array);
+    one.into_iter().chain(several.into_iter().flatten()).filter_map(Value::as_str).any(|p| same_bounce_file(destination, Path::new(p)))
+}
+
+/// Whether a bounce is on its way to replacing a file `params` asks to import: it would read the
+/// mix, not the file it was asked for. The status line says so.
+fn refuse_bounce_destination(app: &mut SoundApp, params: &Value) -> bool {
+    let conflict = app.bounce.as_ref().is_some_and(|job| reads_file(params, job.path()));
+    if conflict {
+        app.ui.say(crate::localization::text("A bounce is writing that file: import it when the bounce has finished").to_owned());
+    }
+    conflict
+}
+
 /// Imports the audio file `params["path"]` names (the `file.import_audio` params) in the
 /// background; several `paths` queue one import each. Anything else (no path, the browser) runs the command now.
 pub fn start(app: &mut SoundApp, params: Value) {
+    // While a bounce renders the file waits in the queue ([`step`]); publication holds it off.
+    if crate::bounce::refuse_during_publication(app) || refuse_bounce_destination(app, &params) {
+        return;
+    }
     // Several picked files: one queue entry each, so they decode one at a time and the app stays responsive.
     if !cfg!(target_arch = "wasm32")
         && params.get("path").is_none()
@@ -287,7 +338,7 @@ pub(crate) fn place(app: &mut SoundApp, params: Value, prepared: Prepared) {
             // stop early, is waited for before the next file is read.
             let name = file_name(job.params.get("path").and_then(Value::as_str).unwrap_or_default());
             let (session, cancel) = (app.engine.session_serial(), Default::default());
-            app.imports.running = Some(Running { job, name, rate, session, rx: Worker::Hover(rx), cancel, cancelled: false });
+            app.imports.running = Some(Running { job, name, rate, session, converts_into: None, rx: Worker::Hover(rx), cancel, cancelled: false });
         }
         _ if cfg!(target_arch = "wasm32") || !has_path => {
             file_access::confine(job.roots.as_ref(), || run_now(app, job.kind, job.params));
@@ -308,6 +359,9 @@ fn place_ready(app: &mut SoundApp, job: Queued, decoded: soundcraft_engine::io::
 
 /// Starts the next import, and places a finished one. Called every frame from `logic`.
 pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
+    if app.bounce.is_some() {
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         finish(app);
@@ -374,6 +428,7 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     };
     let large = if kind == Kind::Audio { soundcraft_engine::io::LargeImport::for_session(&app.engine, unsaved.as_deref()) } else { None };
     let cancel = large.as_ref().map_or_else(Default::default, |l| std::sync::Arc::clone(&l.cancel));
+    let converts_into = large.as_ref().filter(|_| !linking(params) && !into_media_folder).map(|l| l.dir.clone());
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
     #[cfg(any(unix, windows))]
@@ -411,7 +466,7 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     };
     match std::thread::Builder::new().name("audio-import".into()).spawn(work) {
         // No status line here: it may hold the previous file's failure, and the progress note names this file.
-        Ok(_) => app.imports.running = Some(Running { job, name, rate, session, rx: Worker::Queue(rx), cancel, cancelled: false }),
+        Ok(_) => app.imports.running = Some(Running { job, name, rate, session, converts_into, rx: Worker::Queue(rx), cancel, cancelled: false }),
         // No thread to spare. A movie is read on a worker or not at all: decoding its soundtrack here would hold
         // the window up.
         Err(why) if kind == Kind::Movie => {
@@ -427,7 +482,7 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
 #[cfg(not(target_arch = "wasm32"))]
 fn finish(app: &mut SoundApp) {
     // Workers that were cancelled: drop what they sent (unplaced), once they have stopped.
-    app.imports.stopping.retain(|rx| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    app.imports.stopping.retain(|(rx, _)| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
     // Another session was opened meanwhile, or the rate changed: what is running is for a session
     // that is gone. Stop it now (a conversion stops within a block and removes its file) and
     // queue it first again, to decode for the session open now once the worker has stopped.
@@ -440,7 +495,7 @@ fn finish(app: &mut SoundApp) {
         if let Some(r) = app.imports.running.take() {
             r.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             app.imports.queue.push_front(r.job);
-            app.imports.stopping.push(r.rx);
+            app.imports.stopping.push((r.rx, r.converts_into));
         }
         return;
     }
@@ -605,6 +660,7 @@ mod tests {
             name: "old.wav".into(),
             rate: 48_000,
             session: app.engine.session_serial(),
+            converts_into: None,
             rx: Worker::Queue(rx),
             cancel: Default::default(),
             cancelled: false,
@@ -783,7 +839,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         let (still_running, rx) = std::sync::mpsc::channel();
-        app.imports.stopping.push(Worker::Queue(rx));
+        app.imports.stopping.push((Worker::Queue(rx), None));
         start(&mut app, json!({"path": tone_wav("after-cancel.wav")}));
         step(&mut app, &ctx);
         assert!(app.imports.running.is_none(), "a second decode started");
@@ -791,6 +847,55 @@ mod tests {
         drop(still_running);
         settle(&mut app, &ctx);
         assert_eq!(app.engine.session().tracks.len(), 1);
+    }
+
+    #[test]
+    fn a_running_conversion_reserves_the_wavs_in_its_folder() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let folder = std::env::temp_dir().join("Audio Files");
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.imports.running = Some(Running {
+            job: Queued::new(&app, Kind::Audio, json!({"path":"long.flac"})),
+            name: "long.flac".into(),
+            rate: 48_000,
+            session: app.engine.session_serial(),
+            converts_into: Some(folder.clone()),
+            rx: Worker::Queue(rx),
+            cancel: Default::default(),
+            cancelled: false,
+        });
+        assert!(app.imports.uses(&folder.join("long.wav")));
+        assert!(!app.imports.uses(&folder.join("long.mp3")));
+        assert!(!app.imports.uses(&std::env::temp_dir().join("long.wav")));
+    }
+
+    /// A cancelled conversion that has written its file removes it when its result is dropped, so
+    /// the folder stays reserved until it is gone.
+    #[test]
+    fn a_cancelled_conversion_still_reserves_the_wavs_in_its_folder() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let folder = std::env::temp_dir().join("Audio Files");
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.imports.stopping.push((Worker::Queue(rx), Some(folder.clone())));
+        assert!(app.imports.uses(&folder.join("long.wav")));
+        assert!(!app.imports.uses(&folder.join("long.mp3")));
+        assert!(!app.imports.uses(&std::env::temp_dir().join("long.wav")));
+    }
+
+    /// An import asked for while a bounce renders would read the mix, not its file, if the bounce
+    /// replaces it before the import starts.
+    #[test]
+    fn a_file_a_bounce_is_writing_is_not_queued_for_import() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let dir = tempfile::tempdir().unwrap();
+        let (mix, other) = (dir.path().join("Mix.wav"), dir.path().join("Other.wav"));
+        assert!(crate::bounce::start(&mut app, &json!({"path": mix, "start": 0, "end": 1024})));
+        assert!(app.bounce.is_some(), "{}", app.ui.status);
+        start(&mut app, json!({"path": mix}));
+        start(&mut app, json!({"paths": [other.clone(), mix]}));
+        assert!(!app.imports.busy(), "a file the bounce writes was queued");
+        start(&mut app, json!({"path": other}));
+        assert!(app.imports.busy(), "a file the bounce leaves alone waits in the queue");
     }
 
     #[test]
@@ -938,8 +1043,16 @@ mod tests {
             let mut job = Queued::new(app, Kind::Movie, json!({"path": mp4}));
             job.tries = tries;
             let session = app.engine.session_serial();
-            app.imports.running =
-                Some(Running { job, name: "changed.mp4".into(), rate, session, rx: Worker::Queue(rx), cancel: Default::default(), cancelled: false });
+            app.imports.running = Some(Running {
+                job,
+                name: "changed.mp4".into(),
+                rate,
+                session,
+                converts_into: None,
+                rx: Worker::Queue(rx),
+                cancel: Default::default(),
+                cancelled: false,
+            });
             tx.send(Ok(Ready::Movie(Box::new(read.clone())))).unwrap();
             // The handoff alone: no worker is started here, so anything placed was read on this thread.
             finish(app);
@@ -982,8 +1095,16 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let job = Queued::new(&app, Kind::Movie, json!({"path": path}));
         let session = app.engine.session_serial();
-        app.imports.running =
-            Some(Running { job, name: "link.mp4".into(), rate, session, rx: Worker::Queue(rx), cancel: Default::default(), cancelled: false });
+        app.imports.running = Some(Running {
+            job,
+            name: "link.mp4".into(),
+            rate,
+            session,
+            converts_into: None,
+            rx: Worker::Queue(rx),
+            cancel: Default::default(),
+            cancelled: false,
+        });
         tx.send(Ok(Ready::Movie(Box::new(read)))).unwrap();
         // The handoff alone: no worker is started here, so anything placed was read on this thread.
         finish(&mut app);
