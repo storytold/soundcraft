@@ -1167,8 +1167,19 @@ mod tests {
     fn a_scan_walks_the_folders_with_the_registry_unlocked() {
         let _guard = crate::registry_test_guard();
         let (r, _, _) = plan_walked(lock(), false, false, |_, _| {
-            let during = registry().try_lock().map(|r| r.scanning);
-            assert!(matches!(during, Ok(true)), "the registry is free during the walk, marked as scanning");
+            // Another test may hold the registry for a moment. A scan that kept it would hold it for the whole walk.
+            let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let during = loop {
+                match registry().try_lock() {
+                    Ok(r) => break Some(r.scanning),
+                    Err(std::sync::TryLockError::Poisoned(r)) => break Some(r.into_inner().scanning),
+                    Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < give_up => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => break None,
+                }
+            };
+            assert_eq!(during, Some(true), "the registry is free during the walk, marked as scanning");
             Walk::default()
         });
         assert!(!r.scanning, "and no longer scanning after it");
