@@ -134,11 +134,19 @@ impl Panel<'_> {
         edit_param(self.app, ui, self.at, p, name, [v, x], Some(Some(field)));
     }
 
-    /// Sets `p`, a switch or a choice, as an undo step of its own.
+    /// Sets `p`, a switch or a choice, as an undo step of its own; while an automation pass writes, as a part of the pass's.
     fn set(&mut self, ui: &mut Ui, p: &ParamInfo, x: f32) {
-        self.app.engine.end_merge();
+        self.end_step(p);
         edit_param(self.app, ui, self.at, p, text(p.name), [self.value(p.id), x], None);
-        self.app.engine.end_merge();
+        self.end_step(p);
+    }
+
+    /// Ends the undo step that changes of `p` join. A step held by something else goes on.
+    fn end_step(&mut self, p: &ParamInfo) {
+        let own = format!("param:{}:{}:{}", self.at.tid.0, self.at.slot, p.id);
+        if self.app.engine.merge_key() == Some(own.as_str()) {
+            self.app.engine.end_merge();
+        }
     }
 
     /// The levels in and out.

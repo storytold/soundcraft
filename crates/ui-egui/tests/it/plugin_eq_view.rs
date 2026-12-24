@@ -455,6 +455,7 @@ fn a_drag_by_the_edge_changes_only_what_moved() {
         h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": set})).unwrap();
         h.run_steps(3);
         let before = params(&h, track);
+        let steps = h.state().engine.undo_history().len();
         let from = disc_edge(&h, "LMF", 1.0);
         move_to(&mut h, from);
         pointer(&mut h, from, true);
@@ -469,6 +470,7 @@ fn a_drag_by_the_edge_changes_only_what_moved() {
         pointer(&mut h, from, false);
         h.run_steps(2);
         assert_eq!(params(&h, track), before);
+        assert_eq!(h.state().engine.undo_history().len(), steps + 1, "the way out and back is one step");
     }
 }
 
@@ -585,6 +587,26 @@ fn a_cuts_switch_and_slope_are_undo_steps_of_their_own() {
     h.run_steps(2);
     assert_eq!(changed(&start, &params(&h, track)), ["hpf_on", "hpf_slope"]);
     assert_eq!(h.state().engine.undo_history().len(), steps + 2);
+}
+
+/// A switch clicked while an automation pass writes is part of the pass's undo step, as a dragged band is.
+#[test]
+fn a_switch_clicked_during_an_automation_pass_joins_its_undo_step() {
+    let (mut h, track) = harness();
+    let before = params(&h, track);
+    h.state_mut().run("mix.automation_mode", json!({"tracks": [track.0], "mode": "write"})).unwrap();
+    let steps = h.state().engine.undo_history().len();
+    h.state_mut().run("transport.play", json!({})).unwrap();
+    h.run_steps(5);
+    let at = h.get_by_role_and_label(Role::CheckBox, "LMF On").rect().center();
+    move_to(&mut h, at);
+    pointer(&mut h, at, true);
+    pointer(&mut h, at, false);
+    h.run_steps(5);
+    h.state_mut().run("transport.stop", json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(changed(&before, &params(&h, track)), ["low_mid_on"]);
+    assert_eq!(h.state().engine.undo_history().len(), steps + 1);
 }
 
 /// The arrow keys turn a focused knob, a smaller step with Ctrl held, and leave the focus on it; a double click returns
