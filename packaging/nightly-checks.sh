@@ -10,12 +10,15 @@ ROOT="$(cd "$HERE/.." && pwd)"
 cd "$ROOT"
 
 python3 packaging/nightly-tests.py
+bash packaging/linux/stable-apprun-test.sh
 bash packaging/linux/nightly-launch-test.sh
 bash packaging/linux/package-tar-test.sh
 bash packaging/linux/nightly-arch-tar-test.sh
 
 for script in \
   packaging/nightly-common.sh \
+  packaging/linux/stable-apprun.sh \
+  packaging/linux/stable-apprun-test.sh \
   packaging/linux/package.sh \
   packaging/linux/flatpak-bundle.sh \
   packaging/linux/nightly.sh \

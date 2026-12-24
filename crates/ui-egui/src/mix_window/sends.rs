@@ -2,8 +2,8 @@ use super::plugin_menu::{MenuSearch, menu_row};
 use super::routing::route_name;
 use super::slots::{COMPACT_SLOT, Mark, empty_slot, level_icon, used_slot};
 use super::{
-    Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, TrackKind, Ui, db_text, fader, json, pan_knob, pan_text, pos2,
-    regular, text_toggle, vec2,
+    Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, db_text, fader, json, pan_knob, pan_text, pos2, regular,
+    text_toggle, vec2,
 };
 use craft_ui::contract::{Politeness, announce};
 
@@ -49,8 +49,9 @@ pub(crate) fn announce_send_pre_fader_changes(app: &mut SoundApp, ctx: &egui::Co
 /// The width of a used send's letter, left of its slot's groove (see `used_slot`).
 const LETTER_WIDTH: f32 = 10.5;
 
-/// Draw one send slot: the letter picks a destination or removes the send, while the name and the
-/// level icon open or edit the send level.
+/// Draw one send slot: the letter picks a destination or removes the send, while the name and
+/// level icon open or edit the send level. Cmd-click (Mac) or Ctrl-click (Windows) anywhere on a
+/// used slot toggles that send's mute.
 pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
@@ -59,6 +60,9 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     let pre_fader = snd.as_ref().is_some_and(|send| send.pre_fader);
     let muted = snd.as_ref().is_some_and(|send| send.mute);
     let pre_fader_description = pre_fader.then(|| crate::localization::text("Pre-fader"));
+    let mac = ui.ctx().os().is_mac();
+    let mute_mod = ui.input(|i| i.modifiers.command);
+    let mute_click = |resp: &egui::Response| mute_mod && resp.clicked();
     // On a used send the letter opens the destination menu, and the name and the fader icon at
     // the right open the send's fader. A short track's square has no name or icon, so all of it
     // is the level.
@@ -69,15 +73,13 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     let route_sense = if snd.is_some() { Sense::click_and_drag() } else { Sense::click() };
     let route_resp = ui.interact(if snd.is_some() { route_r } else { r }, ui.scope_id().with(("snd-route", id.0, slot)), route_sense);
     let (letter, which) = ((b'a' + slot as u8) as char, (b'A' + slot as u8) as char);
-    // Each control's name starts with the text it shows: the letter, and the destination's name.
-    // A short track's square shows neither.
     route_resp.widget_info(|| {
         let name = if compact {
             crate::localized_format!("Send {} for {}", which, track.name)
         } else {
             crate::localized_format!("{letter}, Send {which} for {track}", letter = letter, which = which, track = track.name)
         };
-        egui::WidgetInfo::labeled(egui::Role::Button, true, name)
+        egui::WidgetInfo::selected(egui::Role::Button, true, muted, name)
     });
     let mark = Mark::Send { letter: (!compact).then_some(letter), pre_fader, muted };
     match &snd {
@@ -94,13 +96,16 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 } else {
                     crate::localized_format!("{dest}, Send {which} level for {track}", dest = name, which = which, track = track.name)
                 };
-                egui::WidgetInfo::labeled(egui::Role::Button, true, label)
+                egui::WidgetInfo::selected(egui::Role::Button, true, muted, label)
             });
             if shown {
                 let mark_r = if compact { r } else { icon_r };
                 ui.painter().rect_stroke(mark_r.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
             }
-            if level_resp.clicked() {
+            let level_mute = mute_click(&level_resp);
+            if level_mute {
+                let _ = app.run("track.mute_send", json!({"track": id.0, "slot": slot}));
+            } else if level_resp.clicked() {
                 if ui.input(|i| i.modifiers.alt) {
                     let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": 0.0}));
                 } else {
@@ -117,20 +122,24 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 let _ =
                     app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "db": db}), &format!("send:{}:{slot}", id.0));
             }
-            let fine_drag = if ui.ctx().os().is_mac() { "⌘-drag" } else { "Ctrl-drag" };
+            let fine_drag = if mac { "⌘-drag" } else { "Ctrl-drag" };
+            let mute_key = if mac { "Cmd" } else { "Ctrl" };
             let tip = crate::localized_format!(
-                "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · right-click for options",
+                "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options",
                 which = which,
                 name = name,
                 db = db_text(s.level_db),
-                fine_drag = fine_drag
+                fine_drag = fine_drag,
+                mute_key = mute_key
             );
-            let tip = match pre_fader_description {
+            let tip = match &pre_fader_description {
                 Some(description) => format!("{description}\n{tip}"),
                 None => tip,
             };
             let _ = level_resp.clone().on_hover_text(tip);
-            level_resp.context_menu(|ui| send_options_menu(app, ui, id, slot, s));
+            if !level_mute {
+                level_resp.context_menu(|ui| send_options_menu(app, ui, id, slot, s));
+            }
         }
         None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),
     }
@@ -146,26 +155,55 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
         route_resp
     };
     let current = snd.as_ref().map(|send| (send.target.clone(), route_name(app, &send.target)));
-    send_route_menu(app, ui, &route_resp, id, slot, current);
+    if snd.is_some() && mute_click(&route_resp) {
+        let _ = app.run("track.mute_send", json!({"track": id.0, "slot": slot}));
+    } else {
+        send_route_menu(app, ui, &route_resp, id, slot, current);
+    }
 }
 
 /// The Send window, as in Pro Tools: one send's fader, level, pan, Mute and Pre-fader. Clicking a
-/// send's level opens it, moves it to that send, or closes it, and so does Escape.
+/// send's level opens it, moves it to that send, or closes it; Escape closes it when it is on top
+/// ([`crate::panels::floating`]).
 pub(crate) fn send_window(app: &mut SoundApp, ctx: &egui::Context) {
-    // egui closes menus and drops text focus on Escape before this runs, so whether this Escape
-    // was theirs comes from the last frame. A dialog or the search on top takes it too.
-    let busy_id = egui::Id::unique("send_window_escape");
-    let busy = ctx.data(|d| d.get_temp(busy_id)).unwrap_or(false) || app.dialogs.open.is_some() || app.ui.show_search;
-    if !busy && crate::framework::escape_pressed(ctx) {
-        app.ui.send_window = None;
-    }
     send_window_contents(app, ctx);
-    let busy = egui::Popup::is_any_open(ctx) || ctx.text_edit_focused();
-    ctx.data_mut(|d| d.insert_temp(busy_id, busy));
+}
+
+/// Drops the Send window's unfinished bus rename once the document or send target it was typed for changes, and returns
+/// the rename editor's id for the current target. The window calls this on each pass and the control channel around each
+/// request, so a send retargeted and restored between two passes drops its draft too.
+pub(crate) fn sync_rename_draft(app: &SoundApp, ctx: &egui::Context) -> Option<egui::Id> {
+    // A draft belongs to the document and exact send target shown when it opened.
+    let popup_id = app.ui.send_window.and_then(|(track, slot)| {
+        let send = app.engine.session().track(track)?.mixer.sends.get(slot)?.as_ref()?;
+        let Route::Bus(bus) = send.target else { return None };
+        app.engine.session().bus(bus)?;
+        Some(egui::Id::unique(("rename-send-bus", ctx.viewport_id(), app.doc_epoch, track.0, slot, bus.0)))
+    });
+    let previous_key = egui::Id::unique(("rename-send-bus-previous", ctx.viewport_id()));
+    let previous: Option<egui::Id> = ctx.data(|d| d.get_temp(previous_key));
+    if let Some(old) = previous
+        && Some(old) != popup_id
+    {
+        egui::Popup::close_id(ctx, old);
+        ctx.data_mut(|d| {
+            d.remove::<String>(old.with("text"));
+            d.remove::<String>(old.with("initial"));
+        });
+    }
+    ctx.data_mut(|d| {
+        if let Some(id) = popup_id {
+            d.insert_temp(previous_key, id);
+        } else {
+            d.remove::<egui::Id>(previous_key);
+        }
+    });
+    popup_id
 }
 
 /// Draw the floating send window for the remembered track and slot, or close it when that send no longer exists.
 fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
+    let popup_id = sync_rename_draft(app, ctx);
     let Some((id, slot)) = app.ui.send_window else { return };
     let Some((name, send)) = app.engine.session().track(id).and_then(|t| Some((t.name.clone(), t.mixer.sends.get(slot).cloned().flatten()?))) else {
         app.ui.send_window = None;
@@ -173,7 +211,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
     };
     let t = Tokens::current();
     let mut open = true;
-    egui::Window::new(crate::localized_format!("{name} · Send {letter}", name = name, letter = (b'A' + slot as u8) as char))
+    let shown = egui::Window::new(crate::localized_format!("{name} · Send {letter}", name = name, letter = (b'A' + slot as u8) as char))
         .id(egui::Id::unique("send_window"))
         .open(&mut open)
         .auto_sized()
@@ -183,6 +221,77 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
             ui.set_width(150.0);
             ui.vertical_centered(|ui| {
                 ui.label(egui::RichText::new(route_name(app, &send.target)).color(t.counter_text));
+                if let Route::Bus(bus) = send.target
+                    && let Some(name) = app.engine.session().bus(bus).map(|b| b.name.clone())
+                    && let Some(popup_id) = popup_id
+                {
+                    let button = ui.button(crate::localization::text("Rename bus…"));
+                    let edit_id = popup_id.with("text");
+                    let initial_id = popup_id.with("initial");
+                    let popup = egui::Popup::new(popup_id, ui.ctx().clone(), egui::PopupAnchor::Position(button.rect.left_bottom()), ui.layer_id())
+                        .kind(egui::PopupKind::Menu)
+                        .open_memory(button.clicked().then_some(egui::SetOpenCommand::Toggle))
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                    let document = app.doc_epoch;
+                    let shown = popup.show(|ui| {
+                        let saved: Option<String> = ui.data(|d| d.get_temp(edit_id));
+                        let fresh = saved.is_none();
+                        let mut edit = saved.unwrap_or_else(|| name.clone());
+                        // The name the editor opened with: text still equal to it is untouched, even if the bus was renamed since.
+                        let initial: String = if fresh { name.clone() } else { ui.data(|d| d.get_temp(initial_id)).unwrap_or_else(|| name.clone()) };
+                        if fresh {
+                            ui.data_mut(|d| d.insert_temp(initial_id, initial.clone()));
+                        }
+                        let field = crate::widgets::named_text_field(
+                            ui.add(egui::TextEdit::singleline(&mut edit).id(edit_id)),
+                            crate::localization::text("Bus name"),
+                        );
+                        if fresh {
+                            field.request_focus();
+                            let mut state = egui::TextEdit::load_state(ui.ctx(), edit_id).unwrap_or_default();
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::default(),
+                                egui::text::CCursor::new(edit.chars().count()),
+                            )));
+                            state.store(ui.ctx(), edit_id);
+                        }
+                        let enter = (field.has_focus() || field.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let cancel = ui.button(crate::localization::text("Cancel")).clicked();
+                        let commit = ui.button(crate::localization::text("Rename")).clicked() || enter;
+                        if cancel {
+                            ui.close();
+                        } else if commit {
+                            // The slot or bus may have changed while the editor was open.
+                            let session = app.engine.session();
+                            let still_targeted = app.doc_epoch == document
+                                && app.ui.send_window == Some((id, slot))
+                                && session
+                                    .track(id)
+                                    .and_then(|t| t.mixer.sends.get(slot))
+                                    .and_then(Option::as_ref)
+                                    .is_some_and(|s| s.target == Route::Bus(bus));
+                            if still_targeted
+                                && let Some(current) = session.bus(bus).map(|b| b.name.clone())
+                                && !edit.trim().is_empty()
+                                && edit != initial
+                                && edit != current
+                                && edit.trim() != current
+                                && app.run("setup.io", json!({"action": "rename_bus", "name": current, "new_name": edit})).is_err()
+                            {
+                                ui.data_mut(|d| d.insert_temp(edit_id, edit));
+                                return;
+                            }
+                            ui.close();
+                        }
+                        ui.data_mut(|d| d.insert_temp(edit_id, edit));
+                    });
+                    if shown.is_none() {
+                        ui.data_mut(|d| {
+                            d.remove::<String>(edit_id);
+                            d.remove::<String>(initial_id);
+                        });
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.add_space(((ui.available_width() - 62.0) / 2.0).max(0.0));
@@ -237,6 +346,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             });
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     if !open {
         app.ui.send_window = None;
     }
@@ -287,11 +397,10 @@ fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, 
         }
     });
     if let Route::Bus(bus) = send.target
-        && let Some(aux) =
-            app.engine.session().tracks.iter().find(|t| t.kind == TrackKind::Aux && t.mixer.input == Route::Bus(bus)).map(|t| (t.id, t.name.clone()))
+        && let Some(bus_name) = app.engine.session().bus(bus).map(|b| b.name.clone())
         && ui.button(crate::localization::text("Rename bus…")).clicked()
     {
-        app.dialogs.open_rename_track(aux.0, &aux.1);
+        app.dialogs.open_rename_bus(bus, &bus_name, egui::Id::unique(("send-rename-bus", id.0, slot)));
         ui.close();
     }
     ui.separator();
@@ -319,13 +428,14 @@ pub(crate) struct Readout<'a> {
 }
 
 /// Paint a value until clicked, then replace it with a focused text field. Enter or clicking away
-/// commits a valid value; Escape cancels, and so does the field losing focus while hidden.
+/// commits a valid value that was typed; Escape cancels, and so does the field losing focus while hidden.
 /// Alt-click returns `reset`. The interaction response remains available for dragging.
 pub(crate) fn editable_readout(ui: &mut Ui, r: Rect, id: egui::Id, readout: Readout<'_>) -> (Option<egui::Response>, Option<f32>) {
     let Readout { name, display, edit_initial, parse, reset } = readout;
     let t = Tokens::current();
     let active_id = id.with("active");
     let text_id = id.with("text");
+    let typed_id = id.with("typed");
     let mut active: bool = ui.data(|d| d.get_temp(active_id)).unwrap_or(false);
     let mut started = false;
     let mut response = None;
@@ -339,7 +449,10 @@ pub(crate) fn editable_readout(ui: &mut Ui, r: Rect, id: egui::Id, readout: Read
         if resp.clicked() && !alt && !resp.double_clicked() {
             active = true;
             started = true;
-            ui.data_mut(|d| d.insert_temp(text_id, edit_initial.to_string()));
+            ui.data_mut(|d| {
+                d.insert_temp(text_id, edit_initial.to_string());
+                d.insert_temp(typed_id, false);
+            });
         } else {
             ui.painter().with_clip_rect(r).text(r.center(), Align2::CENTER_CENTER, display, regular(9.0), t.counter_text);
         }
@@ -359,12 +472,14 @@ pub(crate) fn editable_readout(ui: &mut Ui, r: Rect, id: egui::Id, readout: Read
         if started {
             edit_resp.request_focus();
         }
+        let typed = edit_resp.changed() || ui.data(|d| d.get_temp(typed_id)).unwrap_or(false);
         let (enter, escape) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
         if escape {
             active = false;
         } else if (enter && edit_resp.has_focus()) || edit_resp.lost_focus() {
             if let Some(parsed) = parse(&text) {
-                value = Some(parsed);
+                // The text that the field opens with is rounded: left as it is, it is no value to set.
+                value = typed.then_some(parsed);
                 active = false;
             } else if edit_resp.lost_focus() {
                 active = false;
@@ -372,7 +487,10 @@ pub(crate) fn editable_readout(ui: &mut Ui, r: Rect, id: egui::Id, readout: Read
         } else if !started && !edit_resp.has_focus() {
             active = false;
         }
-        ui.data_mut(|d| d.insert_temp(text_id, text));
+        ui.data_mut(|d| {
+            d.insert_temp(text_id, text);
+            d.insert_temp(typed_id, typed);
+        });
     }
     ui.data_mut(|d| d.insert_temp(active_id, active));
     (response, value)
@@ -486,6 +604,8 @@ fn header_footer_menu<H, R, F>(
 enum SendFooter {
     /// A new bus in this format (`mono` or `stereo`), with the send going to it.
     NewBus(&'static str),
+    /// The send goes to this track's input bus (`track.route_to_track`).
+    Track(TrackId),
     RemoveSend,
 }
 
@@ -542,6 +662,10 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
                     return Some(SendFooter::NewBus(format));
                 }
             }
+            if let Some(destination) = super::routing::track_submenu(app, ui, id) {
+                ui.close();
+                return Some(SendFooter::Track(destination));
+            }
             if has_send && ui.button(crate::localization::text("Remove send")).clicked() {
                 ui.close();
                 return Some(SendFooter::RemoveSend);
@@ -582,6 +706,15 @@ fn send_route_menu(app: &mut SoundApp, ui: &Ui, field: &egui::Response, id: Trac
             if app.run("mix.new_bus", json!({"name": format!("Bus {n}"), "format": format})).is_ok()
                 && app.run("mix.send", send_params(app, &format!("Bus {n}"))).is_ok()
             {
+                show_new_send(app);
+            }
+        }
+        Some(SendFooter::Track(destination)) => {
+            let mut p = json!({"track": id.0, "slot": slot, "destination": destination.0});
+            if !has_send {
+                p["level_db"] = json!(app.ui.sends_default.level_db());
+            }
+            if app.run("track.route_to_track", p).is_ok() {
                 show_new_send(app);
             }
         }
