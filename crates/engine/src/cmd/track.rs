@@ -1171,6 +1171,28 @@ fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<()> {
     }
     Ok(())
 }
+
+/// Hands channel `ch` of `audio` to `out` a block at a time.
+fn one_channel(audio: &soundcraft_model::SourceAudio, ch: usize, out: &mut crate::io::RenderOut) -> Result<()> {
+    let missing = || bad("track.split_into_mono", "source channel unavailable");
+    let Some(st) = soundcraft_mix::streamed(audio) else {
+        return crate::io::copy_blocks(std::slice::from_ref(audio.buffer.channels.get(ch).ok_or_else(missing)?), out);
+    };
+    let mut stopped = None;
+    let read = st.for_each_block(&mut |block| {
+        let one = block.get(ch).ok_or_else(|| "source channel unavailable".to_string())?;
+        out(std::slice::from_ref(one), one.len()).map_err(|err| {
+            let why = err.to_string();
+            stopped = Some(err);
+            why
+        })
+    });
+    match stopped {
+        Some(err) => Err(err),
+        None => read.map_err(|err| bad("track.split_into_mono", err)),
+    }
+}
+
 /// The two mono audio tracks to merge out of `tracks`, upper one first; at least one has a clip that sounds.
 fn mono_pair(s: &Session, tracks: &[TrackId]) -> std::result::Result<(TrackId, TrackId), String> {
     let mut found = s.tracks.iter().filter(|t| tracks.contains(&t.id));
@@ -1228,6 +1250,7 @@ fn merge_to_stereo(e: &mut Engine, p: &Value) -> Result<Value> {
 fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.split_into_mono", p)?;
     split_preflight(e.session(), &tracks)?;
+    let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut out = Vec::new();
     let mut mono_sources = std::collections::BTreeMap::new();
@@ -1262,20 +1285,22 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
                         let mono = if let Some(&id) = mono_sources.get(&key) {
                             id
                         } else {
-                            let full = soundcraft_mix::whole(audio).map_err(|err| bad("track.split_into_mono", err))?;
-                            let samples =
-                                full.buffer.channels.get(key.1).ok_or_else(|| bad("track.split_into_mono", "source channel unavailable"))?;
+                            // (the channels of audio held in memory needn't be equally long)
+                            let frames = audio.buffer.channels.get(key.1).map(Vec::len).filter(|&n| n > 0);
+                            let frames = frames.unwrap_or_else(|| soundcraft_mix::source_frames(audio));
                             copied_samples = copied_samples
-                                .checked_add(samples.len())
+                                .checked_add(frames)
                                 .filter(|&n| n <= split_budget())
                                 .ok_or_else(|| bad("track.split_into_mono", "split would copy too much audio"))?;
                             // Keep the full channel: the cloned clips retain their offsets, stretch,
                             // gain and fades, and every reader sees genuine mono media (including saves).
-                            let buf = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![samples.clone()] };
+                            let run = |out: &mut crate::io::RenderOut| one_channel(audio, key.1, out);
                             let original = s.source(*source);
                             let name = format!("{}.{suffix}.wav", original.map_or(c.name.as_str(), |source| source.name.as_str()));
                             let time_reference = original.map_or(0, |source| source.time_reference);
-                            let id = crate::io::add_source(s, &name, buf, None, soundcraft_model::FileFormat::Wav);
+                            let render = crate::io::Render { name: &name, channels: 1, frames, run: &run };
+                            let mono = crate::io::render_audio(s, folder.as_ref(), &render)?;
+                            let id = crate::io::add_rendered(s, &name, mono);
                             if let Some(source) = s.sources.iter_mut().find(|source| source.id == id) {
                                 source.time_reference = time_reference;
                             }

@@ -291,6 +291,7 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
 fn remove_pitch_shift(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "clip.remove_pitch_shift";
     let ids = clip_ids_param(e, p);
+    let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut n = 0;
     for cid in ids {
@@ -299,7 +300,7 @@ fn remove_pitch_shift(e: &mut Engine, p: &Value) -> Result<Value> {
         if !c.is_audio() || (c.stretch - 1.0).abs() < 1e-9 || !c.stretch.is_finite() {
             continue;
         }
-        let Some(src) = render_stretched(s, id, &c, c.length)? else { continue };
+        let Some(src) = render_stretched(s, folder.as_ref(), id, &c, c.length)? else { continue };
         let mut nc = c.clone();
         nc.content = ClipContent::Audio { source: src, offset: 0 };
         nc.stretch = 1.0;

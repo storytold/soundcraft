@@ -41,9 +41,9 @@ tempfile = "3"
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "0.0.29", features = ["kernel"] }
 
-# Unix: inspect native publication errors; Linux also preserves access lists and security labels.
+# Unix: inspect native publication errors, raise the limit of open files; Linux also preserves access lists and security labels.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 tempfile = "3"

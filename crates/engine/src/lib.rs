@@ -26,6 +26,7 @@ mod live;
 #[cfg(any(unix, windows))]
 pub use io::managed;
 pub mod no_input;
+pub mod open_files;
 pub mod plugin_catalog;
 pub mod score;
 mod selection_repeat;
@@ -555,6 +556,9 @@ pub struct Engine {
     pub journal: std::collections::VecDeque<(String, Value)>,
     /// Path of the session file, if saved.
     pub path: Option<String>,
+    /// The autosave folder, when the host keeps one: a session never saved writes its long renders
+    /// under it, beside its takes and converted imports. Without it they stay in memory.
+    pub autosave_dir: Option<std::path::PathBuf>,
     /// Revision counter; bumps on every document change but zoom/scroll (UI caches key on it).
     pub revision: u64,
     dirty: bool,
@@ -632,7 +636,10 @@ pub struct Engine {
     pub(crate) zoom_fit: ZoomFit,
     /// The identity of a source's file as decoded at the file's own rate, kept for the audio it
     /// was found for, so a track preset doesn't decode the file again (see `cmd::track_more`).
-    pub(crate) file_audio: std::cell::RefCell<HashMap<soundcraft_model::SourceId, cmd::track_more::FileAudio>>,
+    pub(crate) file_audio: std::cell::RefCell<HashMap<soundcraft_model::SourceId, Vec<cmd::track_more::FileAudio>>>,
+    /// The fingerprint of a source the session plays from disk, kept for that audio in the same
+    /// way: finding it takes reading the whole file.
+    pub(crate) streamed_audio: std::cell::RefCell<HashMap<soundcraft_model::SourceId, cmd::track_more::Known<String>>>,
     /// A finished search of the Media Folders ([`Engine::offer_refresh`]).
     #[cfg(any(unix, windows))]
     refreshed: Option<managed::Refreshed>,
@@ -789,6 +796,7 @@ impl Engine {
             stopped_step_revision: None,
             journal: std::collections::VecDeque::new(),
             path: None,
+            autosave_dir: None,
             revision: 1,
             dirty: false,
             file_replaced: false,
@@ -824,6 +832,7 @@ impl Engine {
             plugin_marks: plugin_catalog::PluginMarks::default(),
             zoom_fit: ZoomFit::default(),
             file_audio: Default::default(),
+            streamed_audio: Default::default(),
             #[cfg(any(unix, windows))]
             refreshed: None,
         }
@@ -1001,7 +1010,6 @@ impl Engine {
     /// Changes what media is online, in the session and in every version of it Undo, Redo and the
     /// saved state hold: a recording found after the fact is not an edit, and undoing one must not
     /// lose it again.
-    #[cfg(any(unix, windows))]
     pub(crate) fn update_media(&mut self, waiting: impl Fn(&Session) -> bool, mut change: impl FnMut(&mut Session)) {
         let mut update = |doc: &mut Arc<Session>| {
             if !waiting(doc) {
@@ -1064,6 +1072,7 @@ impl Engine {
         self.tap_event = None;
         self.zoom_fit = ZoomFit::default();
         self.file_audio.borrow_mut().clear();
+        self.streamed_audio.borrow_mut().clear();
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
         self.file_replaced = false;
@@ -1231,8 +1240,13 @@ impl Engine {
     /// (with those a gesture's step displaced, which cancelling it puts back), and the session as
     /// last saved, which reopening it brings back.
     pub(crate) fn kept_docs(&self) -> impl Iterator<Item = &Session> {
+        self.kept_doc_arcs().map(Arc::as_ref)
+    }
+
+    /// [`Engine::kept_docs`], to hold on to them while the live one changes.
+    pub(crate) fn kept_doc_arcs(&self) -> impl Iterator<Item = &Arc<Session>> {
         let displaced = self.merge_start.iter().flat_map(|m| m.redo.iter().chain(&m.evicted).chain(m.undo_before_zoom_cancel.iter().flatten()));
-        self.undo.iter().chain(&self.redo).chain(displaced).map(|h| h.doc.as_ref()).chain(std::iter::once(self.saved.as_ref()))
+        self.undo.iter().chain(&self.redo).chain(displaced).map(|h| &h.doc).chain(std::iter::once(&self.saved))
     }
 
     /// Uses `settings` as this computer's Media Folders, for the thread that writes waveform
@@ -1515,6 +1529,7 @@ impl Engine {
         self.undo_name = None;
         let side_effects = (self.clipboard.clone(), self.messages.clone(), self.transport_requests.clone(), self.last_selection.clone());
         let messages_total = self.messages_total;
+        let rendered = io::begin_rendered();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)));
         // Asking for the document copies it, so a command that then finds nothing to do leaves an equal copy. That is no
         // change: its step would undo nothing, and making it would drop Redo. A plug-in given its state anew is one.
@@ -1533,6 +1548,7 @@ impl Engine {
                 self.dirty = dirty;
                 (self.clipboard, self.messages, self.transport_requests, self.last_selection) = side_effects;
                 self.messages_total = messages_total;
+                io::end_rendered(rendered, true);
                 return Err(EngineError::Internal(id.to_string(), panic_message(&*p)));
             }
         };
@@ -1553,6 +1569,7 @@ impl Engine {
         }
         match result {
             Ok(v) => {
+                io::end_rendered(rendered, false);
                 // A command that adds or reorders tracks may leave a folder apart from its members
                 // (a new track inserted after a member, say): put the folder order back, in the same
                 // step.
@@ -1608,6 +1625,7 @@ impl Engine {
                     self.revision = self.revision.wrapping_add(1);
                     self.dirty = dirty;
                 }
+                io::end_rendered(rendered, true);
                 Err(e)
             }
         }

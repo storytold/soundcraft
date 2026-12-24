@@ -410,6 +410,7 @@ fn main() -> eframe::Result {
     // First, so every start-up record (and the engine's panic hook, installed with the first
     // Engine) is captured; see `logging`.
     let logger = logging::install(env::rust_log().as_deref());
+    soundcraft_engine::open_files::allow_many();
     // Help, version and usage errors print and exit here, before a window or a log file exists.
     let launch = launch_args::parse(launch_args::command_for_profile(launch_profile::current().is_nightly()), arguments).unwrap_or_else(|e| e.exit());
     // After the arguments and the logger: reading resolves the settings folder, which creates it,
@@ -536,8 +537,16 @@ fn main() -> eframe::Result {
         // Nightly is updated by ArtCraft Launcher only, never from inside the app.
         app.set_startup_update_check(!no_update_check && !launch_profile::current().is_nightly());
         app.set_system_fonts(env.system_fonts());
-        app.autosave_dir = env.config_dir.as_ref().map(|d| d.join("Autosave"));
+        app.set_autosave_dir(env.config_dir.as_ref().map(|d| d.join("Autosave")));
         app.leftovers = app.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
+        // Converted imports and long renders of sessions never saved that nothing needs any more.
+        // Off this thread: it reads the autosaves left there.
+        if let Some(root) = app.autosave_dir.clone() {
+            let cleanup = std::thread::Builder::new().name("soundcraft-cleanup".into());
+            if let Err(e) = cleanup.spawn(move || soundcraft_engine::autosave::remove_unused_imports(&root)) {
+                log::warn!("unused imports are not removed: {e}");
+            }
+        }
         app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
         app.dialogs.template_dir = env.config_dir.as_ref().map(|d| d.join("Templates"));
         app.extra.ui_scale = prefs.ui_scale;

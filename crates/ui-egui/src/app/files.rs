@@ -46,6 +46,13 @@ impl SoundApp {
         self.engine.is_dirty() || !self.editor_states.is_empty() || !self.editor_instrument_params.is_empty()
     }
 
+    /// Sets the folder for autosaves, which is also where the takes, converted imports and long
+    /// renders of a session never saved go.
+    pub fn set_autosave_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.engine.autosave_dir.clone_from(&dir);
+        self.autosave_dir = dir;
+    }
+
     /// Every two minutes, copy a modified session to the autosave folder (not while recording).
     /// Timed by the wall clock: egui's stands still while the window is hidden.
     pub(crate) fn autosave(&mut self) {
