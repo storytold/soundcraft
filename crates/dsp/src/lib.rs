@@ -374,6 +374,11 @@ pub trait PluginEditor: Send {
     /// Closes the editor window.
     fn close(&mut self);
     fn is_open(&self) -> bool;
+    /// Hides the open editor window for a while (`true`), or shows it again (`false`) without
+    /// giving it the keyboard. It stays open meanwhile, and saying the same twice does nothing. For
+    /// windows the system keeps above SoundCraft's, which would cover a question asked there; an
+    /// editor whose window can go behind SoundCraft's ignores it. Main thread only.
+    fn set_aside(&mut self, _aside: bool) {}
     /// Call every UI frame while the handle exists, not only while [`PluginEditor::is_open`]:
     /// gives a playing plugin its main-thread time (the callbacks and restarts it asked for, after
     /// which [`Plugin::latency`] may differ), services the plugin's GUI requests, notices a window the user closed, finishes a close

@@ -383,6 +383,11 @@ impl SoundApp {
         // Auditions go after the session that has their track.
         self.forward_auditions_in_frame();
         self.open_inserted();
+        // Plugin windows stay above SoundCraft's, where its questions are drawn. After the session went to the
+        // player, so the window of a plugin the answer removed is gone and doesn't flash up again.
+        if let Some(p) = &self.player {
+            p.set_editors_aside(crate::framework::question_open(self, ctx));
+        }
         self.autosave_changes();
         self.write_automation();
         self.autosave();
