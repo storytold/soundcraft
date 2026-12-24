@@ -627,6 +627,17 @@ pub(crate) fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::
     })
 }
 
+/// Saves a preset under the name that was typed, or as near as a file can have it (`AUX` as `_AUX`), and returns that
+/// name. Saving again under the same name updates the preset; one that got a `_` in front never replaces another's.
+pub(crate) fn save_preset_as(dir: &std::path::Path, typed: &str, body: &serde_json::Value) -> Result<String, String> {
+    let name = soundcraft_engine::io::sanitize_name(typed);
+    if name != soundcraft_engine::io::name_part(typed) && std::fs::symlink_metadata(dir.join(format!("{name}.json"))).is_ok() {
+        return Err(crate::localized_format!("{preset} already exists", preset = name));
+    }
+    save_preset(dir, &name, body).map_err(|e| e.to_string())?;
+    Ok(name)
+}
+
 /// Renames a preset file without ever replacing one at `to`, even one that appears meanwhile: linked under the new
 /// name (which fails when it exists), then unlinked from the old. Where the file system has no links, it is copied
 /// to a file made new under that name (which fails the same way), then the old one is removed.
@@ -746,16 +757,16 @@ fn preset_menu(
             crate::localization::text("Preset name"),
         );
         if ui.button(crate::localization::text("Save")).clicked() {
-            let clean = soundcraft_engine::io::sanitize_name(&name);
             let body = json!({"format": "soundcraft-plugin-preset", "plugin": info.id, "params": ins.params});
-            let ok = save_preset(&dir, &clean, &body).is_ok();
-            app.ui.status = if ok {
-                crate::localized_format!("Saved preset {clean}", clean = clean)
-            } else {
-                crate::localization::text("Could not save the preset").into()
+            let saved = save_preset_as(&dir, &name, &body);
+            app.ui.status = match &saved {
+                Ok(clean) => crate::localized_format!("Saved preset {clean}", clean = clean),
+                Err(e) => crate::localized_format!("Could not save the preset: {e}", e = e),
             };
-            if ok {
+            if let Ok(clean) = saved {
                 let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": {}, "preset": clean}));
+                // Saving again updates this preset, also when the name typed had to be changed.
+                name = clean;
                 // The open pickers (Browser, Slot panel) list the new preset too.
                 app.plugin_browser.stale = true;
             }
@@ -766,6 +777,29 @@ fn preset_menu(
 
 #[cfg(test)]
 mod tests {
+    /// `AUX` can't be a file's name, so it is saved as `_AUX`: not over the preset someone named that.
+    #[test]
+    fn a_preset_whose_name_had_to_be_changed_never_replaces_another() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-device-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let level = |n: &str| {
+            let text = std::fs::read_to_string(dir.join(format!("{n}.json"))).unwrap();
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["level"].clone()
+        };
+        let save = |n: &str, level: i32| super::save_preset_as(&dir, n, &serde_json::json!({"level": level}));
+        assert_eq!(save("_AUX", 1), Ok("_AUX".into()));
+        assert!(save("AUX", 2).is_err());
+        assert_eq!(level("_AUX"), 1);
+        assert_eq!(save(" _AUX ", 3), Ok("_AUX".into()), "saved again under its own name");
+        assert_eq!(level("_AUX"), 3);
+        for level in [5, 6] {
+            assert_eq!(save("Vox (bright)/lead", level), Ok("Vox _bright__lead".into()), "only characters replaced");
+        }
+        assert_eq!(level("Vox _bright__lead"), 6);
+        assert_eq!(save("NUL", 4), Ok("_NUL".into()), "nothing is in the way");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The no-links way of renaming a preset moves it, and never writes over a file already at the new name.
     #[test]
     fn a_preset_copied_to_its_new_name_never_replaces_one_there() {
