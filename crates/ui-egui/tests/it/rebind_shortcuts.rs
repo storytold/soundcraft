@@ -811,6 +811,35 @@ fn the_row_of_a_command_with_several_keys_follows_the_one_taken_from_it() {
     assert!(h.query_by_label(&all).is_some(), "it has F8 again");
 }
 
+/// A key taken from a command that keeps its keys leaves the dialog as it is: its search, and each step of its undo.
+#[test]
+fn taking_a_fixed_key_keeps_the_search_and_the_undo_of_the_dialog() {
+    let mut h = dialog(demo(), "window.shortcuts");
+    let ranks = |h: &Harness<'_, SoundApp>| h.state().ui.shortcuts.shortcut_of("window.shortcuts");
+    let searching =
+        |h: &Harness<'_, SoundApp>| h.query_by_label(&cell(h, "window.shortcuts")).is_some() && h.query_by_label(&cell(h, "session.save")).is_none();
+    let undo = |h: &mut Harness<'_, SoundApp>| {
+        h.query_all_by_label("Undo").last().expect("the dialog's Undo").click();
+        h.run_steps(4);
+    };
+    edit(&mut h, "window.shortcuts");
+    press(&mut h, CMD_ALT, Key::K);
+    edit(&mut h, "window.shortcuts");
+    press(&mut h, Modifiers::NONE, Key::F8);
+    click(&mut h, "Take It");
+    assert_eq!(ranks(&h).as_deref(), Some("F8"));
+    assert!(searching(&h), "the search is still there");
+    assert!(!h.state().ui.shortcuts.shortcut_of("edit.tool").is_some_and(|keys| keys.contains("F8")), "F8 left Edit Tool");
+
+    undo(&mut h);
+    assert_eq!(ranks(&h).as_deref(), Some("Cmd+Alt+K"), "the take goes back");
+    assert!(h.state().ui.shortcuts.shortcut_of("edit.tool").is_some_and(|keys| keys.contains("F8")), "and Edit Tool has F8 again");
+    assert!(searching(&h));
+    undo(&mut h);
+    assert_eq!(ranks(&h), None, "so does the first change");
+    assert!(searching(&h));
+}
+
 /// Play, Stop and Play/Stop have Space by default. One of them given other keys, as well as Space or instead of it,
 /// leaves Space playing and stopping for the others.
 #[test]
