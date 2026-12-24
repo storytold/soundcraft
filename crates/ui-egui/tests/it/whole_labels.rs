@@ -46,6 +46,14 @@ fn assert_whole(h: &Harness<'_, SoundApp>, text: &str) {
     }
 }
 
+/// The name in every name field of the Memory Locations window, and where the field is.
+fn name_fields(h: &Harness<'_, SoundApp>) -> Vec<(String, Rect)> {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    h.query_all_by_role_and_label(egui::accesskit::Role::TextInput, "Name")
+        .map(|n| (n.accesskit_node().value().unwrap_or_default(), n.rect()))
+        .collect()
+}
+
 const SCALES: [f32; 3] = [1.0, 1.25, 1.5];
 
 #[test]
@@ -63,10 +71,15 @@ fn memory_locations_show_whole_marker_names() {
         app.run("markers.edit", json!({"number": 1, "rename": "Second Intro, slow"})).unwrap();
         app.run("window.memory_locations", json!({"value": true})).unwrap();
     });
-    let mut fields = Vec::new();
-    h.output().shapes.iter().for_each(|s| collect(&s.shape, s.clip_rect, &mut fields));
-    let whole = |(clip, t): &&(Rect, &TextShape)| t.galley.text() == "Second Intro, slow" && clip.contains_rect(t.visual_bounding_rect());
-    assert!(fields.iter().any(|f| whole(&f)), "the window shows the longer name whole");
+    // Inside the name field: the ruler paints the name whole as well.
+    let field = name_fields(&h).into_iter().find(|(name, _)| name == "Second Intro, slow").expect("the marker has a name field").1;
+    let mut texts = Vec::new();
+    h.output().shapes.iter().for_each(|s| collect(&s.shape, s.clip_rect, &mut texts));
+    let in_field = |(clip, t): &&(Rect, &TextShape)| {
+        let ink = t.visual_bounding_rect();
+        t.galley.text() == "Second Intro, slow" && field.contains_rect(ink) && clip.contains_rect(ink)
+    };
+    assert!(texts.iter().any(|t| in_field(&t)), "the window shows the longer name whole");
 }
 
 #[test]
@@ -115,10 +128,14 @@ fn a_selection_location_leaves_the_delete_buttons_in_the_window() {
             app.run("window.memory_locations", json!({"value": true})).unwrap();
         });
         // Every frame: the name field settles instead of going back and forth.
+        let first = name_fields(&h);
         for _ in 0..6 {
-            let widths: Vec<f32> = h.query_all_by_label_contains("Delete marker").map(|n| n.rect().width()).collect();
+            let buttons: Vec<Rect> = h.query_all_by_label_contains("Delete marker").map(|n| n.rect()).collect();
             let rows = h.state().engine.session().markers.len();
-            assert!(widths.len() == rows && widths.iter().all(|w| *w > 20.0), "{counter}: visible widths of the {rows} delete buttons: {widths:?}");
+            assert_eq!(buttons.len(), rows, "{counter}: a delete button for every row");
+            // Whole: the part in view is as wide as the button is high.
+            assert!(buttons.iter().all(|b| b.width() >= b.height() - 0.5), "{counter}: visible parts of the delete buttons: {buttons:?}");
+            assert_eq!(name_fields(&h), first, "{counter}: the name fields stay as they are");
             h.run_steps(1);
         }
     }
