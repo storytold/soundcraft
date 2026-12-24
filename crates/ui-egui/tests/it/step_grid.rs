@@ -740,3 +740,68 @@ fn the_playing_step_is_exposed_to_screen_readers() {
     assert_eq!(described(4).as_deref(), Some("Playing"));
     assert_eq!(described(3), None);
 }
+
+/// Starts the clip `ticks` after the first bar line, with a drum on in each of the first six steps.
+fn harness_off_the_beat(ticks: i64) -> Harness<'static, SoundApp> {
+    let mut h = harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    let e = &mut h.state_mut().engine;
+    let at = e.session().tempo.tick_to_samples(ticks, e.session().sample_rate);
+    e.session_mut().find_clip_mut(clip).unwrap().start = at;
+    for step in 0..6 {
+        e.execute("midi.step_set", &json!({"clip": clip.0, "pitch": 36, "step": step, "on": true})).unwrap();
+    }
+    h.run_steps(3);
+    h
+}
+
+fn cell(h: &Harness<'_, SoundApp>, step: u32) -> egui::Rect {
+    h.get_by_role_and_label(Role::Cell, &format!("{KICK}, step {step}")).rect()
+}
+
+#[test]
+fn the_beats_of_the_song_are_set_apart_in_a_clip_that_starts_between_them() {
+    // The clip starts on the third sixteenth of a beat: the next beat is its third step.
+    let h = harness_off_the_beat(soundcraft_time::TICKS_PER_QUARTER / 2);
+    let gap = |step: u32| cell(&h, step + 1).min.x - cell(&h, step).max.x;
+    assert!(gap(2) > gap(1) && gap(6) > gap(5) && gap(2) > gap(4), "the wider gaps are where the beats begin");
+}
+
+#[test]
+fn a_first_step_that_starts_before_the_clip_says_so_and_the_lane_edits_its_note() {
+    let h16 = soundcraft_time::TICKS_PER_QUARTER / 4;
+    // A third of a step late, so the first step starts before the clip.
+    let mut h = harness_off_the_beat(h16 / 3);
+    let described =
+        |h: &Harness<'_, SoundApp>, step: u32| h.get_by_role_and_label(Role::Cell, &format!("{KICK}, step {step}")).accesskit_node().description();
+    assert!(described(&h, 1).is_some_and(|d| d.contains("before the clip")));
+    assert_eq!(described(&h, 2), None);
+    assert!(bar_rect(&h, 1).width() < bar_rect(&h, 2).width(), "its bar is only as wide as the part in the clip");
+    for step in [1, 3] {
+        let before = velocities(&h);
+        pointer_at(&mut h, step, 0.3, Some(true));
+        pointer_at(&mut h, step, 0.3, Some(false));
+        let changed: Vec<usize> = velocities(&h).iter().zip(&before).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
+        assert_eq!(changed, [step as usize - 1], "the bar of step {step} changes that step's note");
+    }
+}
+
+#[test]
+fn the_playing_step_follows_the_beat_in_a_clip_that_starts_off_it() {
+    let h16 = soundcraft_time::TICKS_PER_QUARTER / 4;
+    let mut h = harness_off_the_beat(h16 / 3);
+    for (tick, playing) in [(h16 / 2, 1), (h16 + 4, 2), (2 * h16 - 4, 2), (4 * h16 + 4, 5)] {
+        let s = h.state().engine.session();
+        let at = s.tempo.tick_to_samples(tick, s.sample_rate);
+        h.state_mut().engine.transport.playing = true;
+        h.state_mut().engine.transport.position = at;
+        h.step();
+        let marked: Vec<u32> = (1..7)
+            .filter(|step| {
+                let label = format!("{KICK}, step {step}");
+                h.get_by_role_and_label(Role::Cell, &label).accesskit_node().description().is_some_and(|d| d.contains("Playing"))
+            })
+            .collect();
+        assert_eq!(marked, [playing], "at tick {tick}");
+    }
+}

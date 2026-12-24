@@ -17,19 +17,40 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Step",
             [],
             None,
-            "{clip, pitch: 0..127, step: n, on: bool, velocity?: 1..127, grid?: \"1/1\"|\"1/2\"|\"1/4\"|\"1/8\"|\"1/16\" (default)|\"1/32\"|\"1/64\"} → {on, step, pitch, added, removed, updated, notes, note_map}; steps count from the clip start, 0-based, and a partial last step cannot be addressed; idempotent: on adds one note of that pitch, one step long (velocity default 100); if the step already holds one, nothing changes unless `velocity` is given, which changes only its velocity; off removes the notes of that pitch starting in the step; a call that changes nothing adds no undo step",
+            "{clip, pitch: 0..127, step: n, on: bool, velocity?: 1..127, grid?: \"1/1\"|\"1/2\"|\"1/4\"|\"1/8\"|\"1/16\" (default)|\"1/32\"|\"1/64\"} → {on, step, pitch, added, removed, updated, notes, note_map}; steps are 0-based and lie on the grid of the song's bars, so step 0 starts at the grid line nearest to the clip start (counted from the bar the clip begins in); a step at either end counts when at least half of it is in the clip; idempotent: on adds one note of that pitch, one step long (velocity default 100; a step 0 that starts before the clip gets its note at the clip start, shorter by the part before it); if the step already holds one, nothing changes unless `velocity` is given, which changes only its velocity; off removes the notes of that pitch starting in the step; a call that changes nothing adds no undo step",
             always,
             step_set
         ),
-        cmd!(query "midi.step_grid", "Read Steps", [], None, "{clip, grid?: as midi.step_set} → {clip, grid, steps: total step count, rows: [{pitch, steps: [{step, velocity}]}]} (only steps that hold a note, so the size follows the note count)", always, step_grid),
+        cmd!(query "midi.step_grid", "Read Steps", [], None, "{clip, grid?: as midi.step_set} → {clip, grid, steps: total step count, origin_ticks: where step 0 starts, counted from the clip start (negative: before it), bar_step: steps from the start of its bar to step 0, rows: [{pitch, steps: [{step, velocity}]}]} (only steps that hold a note, so the size follows the note count)", always, step_grid),
     ]
 }
 
-/// A clip's step size in ticks and how many whole steps fit in it.
+/// The steps of a clip. They lie on the grid of the song's bars, not on the clip's start, so a step is on the beat also in
+/// a clip that begins off it. Ticks count from the clip start, as the notes do.
 struct Layout {
     label: String,
     len: i64,
     steps: i64,
+    /// Where step 0 starts: the grid line nearest to the clip start, up to half a step before or after it.
+    origin: i64,
+    /// Steps from the start of its bar to step 0.
+    bar_step: i64,
+    /// The clip's length.
+    span: i64,
+}
+
+impl Layout {
+    /// The step a note that starts at `tick` belongs to, none for one outside the clip, which does not sound. A note ahead of a step 0 that starts after the clip does is step 0's.
+    fn step_at(&self, tick: i64) -> Option<i64> {
+        let step = (0..self.span).contains(&tick).then(|| (tick - self.origin).div_euclid(self.len).max(0))?;
+        (step < self.steps).then_some(step)
+    }
+
+    /// Where the note of a step starts and how long it is: the step itself, without the part before the clip.
+    fn note_at(&self, step: i64) -> (i64, i64) {
+        let from = self.origin + step * self.len;
+        (from.max(0), self.len + from.min(0))
+    }
 }
 
 fn layout(e: &Engine, cmd: &str, p: &Value, id: ClipId) -> Result<Layout> {
@@ -46,13 +67,21 @@ fn layout(e: &Engine, cmd: &str, p: &Value, id: ClipId) -> Result<Layout> {
     seq_ref(e, id, cmd)?;
     let s = e.session();
     let clip = s.find_clip(id).map(|(_, c)| c).ok_or_else(|| bad(cmd, "no such clip"))?;
-    // Notes count ticks from the clip start, so the clip's length in steps is measured from there.
-    let span = s.tempo.samples_to_ticks(clip.end(), s.sample_rate).saturating_sub(s.tempo.samples_to_ticks(clip.start, s.sample_rate));
-    let steps = span / len;
-    if steps == 0 {
-        return Err(bad(cmd, "the clip is shorter than one step of this grid"));
+    let start = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
+    let span = s.tempo.samples_to_ticks(clip.end(), s.sample_rate).saturating_sub(start);
+    let bar = s.tempo.bar_beat_at_tick(start).bar;
+    let (bar_start, next_bar) = (s.tempo.bar_start_tick(bar), s.tempo.bar_start_tick(bar.saturating_add(1)));
+    let into_bar = start.saturating_sub(bar_start);
+    // The nearest grid line, the earlier of two that are equally near. The next bar starts the grid again.
+    let line = (into_bar + (len - 1) / 2) / len;
+    let to_next = next_bar.saturating_sub(start);
+    let (origin, bar_step) =
+        if to_next <= line * len - into_bar || to_next < into_bar - line * len { (to_next, 0) } else { (line * len - into_bar, line) };
+    let steps = (span - origin + len / 2) / len;
+    if steps <= 0 {
+        return Err(bad(cmd, "the clip is too short for a step of this grid"));
     }
-    Ok(Layout { label: format!("1/{denom}"), len, steps })
+    Ok(Layout { label: format!("1/{denom}"), len, steps, origin, bar_step, span })
 }
 
 fn step_set(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -70,8 +99,8 @@ fn step_set(e: &mut Engine, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_i64().filter(|v| (1..=127).contains(v)).ok_or_else(|| bad(CMD, "`velocity` must be 1..127"))? as u8),
     };
-    let (from, to) = (step * l.len, (step + 1) * l.len);
-    let in_step = |n: &Note| n.pitch == pitch && (from..to).contains(&n.start);
+    let in_step = |n: &Note| n.pitch == pitch && l.step_at(n.start) == Some(step);
+    let (start, length) = l.note_at(step);
     // Decide on the shared session first: only a real change may touch it, so a no-op leaves no undo step.
     let held: Vec<Note> = seq_ref(e, id, CMD)?.notes.iter().filter(|n| in_step(n)).copied().collect();
     // Of notes that start together the last one counts: it is sent last, so a synth plays it at its velocity.
@@ -101,9 +130,7 @@ fn step_set(e: &mut Engine, p: &Value) -> Result<Value> {
             .collect();
         match (on, first) {
             (false, _) => seq.notes.retain(|n| !in_step(n)),
-            (true, None) => {
-                seq.notes.push(Note { pitch, velocity: velocity.unwrap_or(100), release_velocity: 64, channel: 0, start: from, length: l.len })
-            }
+            (true, None) => seq.notes.push(Note { pitch, velocity: velocity.unwrap_or(100), release_velocity: 64, channel: 0, start, length }),
             (true, Some(f)) => {
                 // Only the first note's velocity changes; extra notes a hand edit placed in the step stay.
                 if let Some(n) = seq.notes.iter_mut().rfind(|n| **n == f) {
@@ -132,8 +159,7 @@ fn step_grid(e: &mut Engine, p: &Value) -> Result<Value> {
     // start together, as in `step_set`.
     let mut rows: BTreeMap<u8, BTreeMap<i64, (i64, u8)>> = BTreeMap::new();
     for n in &seq.notes {
-        let step = n.start / l.len;
-        if n.start >= 0 && step < l.steps {
+        if let Some(step) = l.step_at(n.start) {
             let held = rows.entry(n.pitch).or_default().entry(step).or_insert((n.start, n.velocity));
             if n.start <= held.0 {
                 *held = (n.start, n.velocity);
@@ -144,5 +170,5 @@ fn step_grid(e: &mut Engine, p: &Value) -> Result<Value> {
         .into_iter()
         .map(|(pitch, steps)| json!({"pitch": pitch, "steps": steps.into_iter().map(|(step, (_, velocity))| json!({"step": step, "velocity": velocity})).collect::<Vec<_>>()}))
         .collect();
-    Ok(json!({"clip": id, "grid": l.label, "steps": l.steps, "rows": rows}))
+    Ok(json!({"clip": id, "grid": l.label, "steps": l.steps, "origin_ticks": l.origin, "bar_step": l.bar_step, "rows": rows}))
 }

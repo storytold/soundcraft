@@ -56,7 +56,7 @@ fn a_set_step_sounds_inside_its_window() {
 }
 
 #[test]
-fn steps_count_from_the_clip_start_and_the_grid_scales_them() {
+fn steps_count_from_a_clip_that_starts_on_the_beat_and_the_grid_scales_them() {
     let start = 12_000;
     for n in [1, 3, 6] {
         let (mut fine, c1) = fixture_at(start, CLIP_LEN);
@@ -278,4 +278,100 @@ fn a_step_edit_maps_each_note_to_its_new_index() {
     // A step edit that changes nothing has no map.
     let r = set(&mut e, clip, 36, 0, false);
     assert_eq!(r["note_map"], json!([]));
+}
+
+/// The song ticks where notes of `pitch` start, with the clip's own start.
+fn heard_ticks(e: &mut Engine, clip: u64, pitch: u64) -> (i64, Vec<i64>) {
+    let s = e.session();
+    let (_, c) = s.find_clip(soundcraft_model::ClipId(clip)).unwrap();
+    let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+    (base, starts(e, clip, pitch).into_iter().map(|t| base + t).collect())
+}
+
+#[test]
+fn steps_land_on_the_songs_beats_in_a_clip_that_starts_off_them() {
+    // In 7/8 the second bar starts on an odd eighth.
+    for (meter, early, late) in [((4, 4), 700, 7000), ((7, 8), 3400, 8000), ((3, 4), 1, 6000)] {
+        for start in [early, early + 60, early + 100, early + 130, early + 200, late] {
+            let mut e = Engine::default();
+            e.session_mut().tempo.set_meter(0, meter.0, meter.1).unwrap();
+            let at = |e: &Engine, t| e.session().tempo.tick_to_samples(t, e.session().sample_rate);
+            let track = e.execute("track.new", &json!({"kind": "instrument", "name": "Steps"})).unwrap()["tracks"][0].clone();
+            let (from, to) = (at(&e, start), at(&e, start + 3840));
+            let clip = e.execute("midi.new_clip", &json!({"track": track, "start": from, "length": to - from})).unwrap()["clip"].as_u64().unwrap();
+            let steps = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap()["steps"].as_i64().unwrap();
+            for step in 0..steps {
+                set(&mut e, clip, 60, step, true);
+            }
+            let (base, heard) = heard_ticks(&mut e, clip, 60);
+            assert_eq!(heard.len() as i64, steps, "every step holds its own note");
+            let end = base + 3840;
+            // Only the first note may be off the grid: then the step began before the clip, and the note begins with it.
+            assert!(heard[0] == base || heard[0] % SIXTEENTH == 0, "{meter:?} from {start}: first note at {}", heard[0]);
+            assert!(heard[1..].iter().all(|t| t % SIXTEENTH == 0), "{meter:?} from {start}: {heard:?}");
+            assert!(heard.windows(2).all(|w| w[1] - w[0] >= SIXTEENTH / 2) && heard.iter().all(|t| (base..end).contains(t)));
+            // The grid reads back what was set, and clears it all.
+            let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+            assert_eq!(g["rows"][0]["steps"].as_array().unwrap().len() as i64, steps);
+            for step in 0..steps {
+                assert_eq!(set(&mut e, clip, 60, step, false)["removed"], 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_first_step_cut_by_the_clip_start_gets_a_note_that_ends_with_the_step() {
+    let s = Engine::default();
+    let start = s.session().tempo.tick_to_samples(SIXTEENTH / 3, s.session().sample_rate);
+    let (mut e, clip) = fixture_at(start, CLIP_LEN);
+    set(&mut e, clip, 60, 0, true);
+    set(&mut e, clip, 60, 1, true);
+    let n = notes(&mut e, clip);
+    let at = |i: usize, key: &str| n[i][key].as_i64().unwrap();
+    assert_eq!(at(0, "start"), 0);
+    assert!(at(0, "length") < SIXTEENTH, "the note is shorter by the part before the clip");
+    assert_eq!(at(0, "length"), at(1, "start"), "it ends where the next step starts");
+    assert_eq!(at(1, "length"), SIXTEENTH);
+}
+
+#[test]
+fn a_coarse_grid_starts_at_the_nearest_line_in_a_bar_shorter_than_it() {
+    // Meter, grid, clip start and where the first step starts, in ticks.
+    let cases = [((3, 8), "1/1", 0, 0), ((3, 4), "1/2", 1950, 1920), ((7, 8), "1/4", 2900, 2880), ((7, 8), "1/4", 3300, 3360)];
+    for (meter, grid, start, first) in cases {
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_meter(0, meter.0, meter.1).unwrap();
+        let from = e.session().tempo.tick_to_samples(start, e.session().sample_rate);
+        let track = e.execute("track.new", &json!({"kind": "instrument", "name": "Steps"})).unwrap()["tracks"][0].clone();
+        let clip = e.execute("midi.new_clip", &json!({"track": track, "start": from, "length": 4 * CLIP_LEN})).unwrap()["clip"].as_u64().unwrap();
+        let g = e.execute("midi.step_grid", &json!({"clip": clip, "grid": grid})).unwrap();
+        assert_eq!(start + g["origin_ticks"].as_i64().unwrap(), first, "{meter:?}, {grid} from {start}");
+    }
+}
+
+#[test]
+fn a_note_hidden_past_the_clips_end_is_no_step() {
+    let (mut e, clip) = fixture();
+    e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 15 * SIXTEENTH + 200})).unwrap();
+    // The clip now ends in the last step, ahead of that note.
+    let end = e.session().tempo.tick_to_samples(15 * SIXTEENTH + 150, e.session().sample_rate);
+    e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().length = end;
+    assert_eq!(e.execute("midi.step_grid", &json!({"clip": clip})).unwrap()["rows"], json!([]));
+    assert_eq!(set(&mut e, clip, 60, 15, true)["added"], 1, "the step gets a note that sounds");
+}
+
+#[test]
+fn a_first_step_on_the_next_bar_line_is_that_bars_first() {
+    // A quarter of a sixteenth before the second bar.
+    for meter in [(7, 8), (4, 4)] {
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_meter(0, meter.0, meter.1).unwrap();
+        let bar = e.session().tempo.bar_start_tick(2);
+        let from = e.session().tempo.tick_to_samples(bar - SIXTEENTH / 4, e.session().sample_rate);
+        let track = e.execute("track.new", &json!({"kind": "instrument", "name": "Steps"})).unwrap()["tracks"][0].clone();
+        let clip = e.execute("midi.new_clip", &json!({"track": track, "start": from, "length": CLIP_LEN})).unwrap()["clip"].as_u64().unwrap();
+        let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+        assert_eq!((g["origin_ticks"].as_i64(), g["bar_step"].as_i64()), (Some(SIXTEENTH / 4), Some(0)), "{meter:?}");
+    }
 }
