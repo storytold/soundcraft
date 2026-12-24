@@ -785,6 +785,8 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         for (leaf, op) in [("Move Song Start...", "move song start"), ("Insert Time...", "insert")] {
             let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            // (something for the inserted time to move)
+            app.run("markers.add", json!({"name": "Verse", "start": 144_000})).unwrap();
             app.run("track.new", json!({"kind": "audio"})).unwrap();
             app.engine.session_mut().edit.selection = soundcraft_time::Range::point(96_000);
             app.ops.time_op = "cut".into();
@@ -792,7 +794,8 @@ mod tests {
             let path = format!("Event > Time Operations > {leaf}");
             let id = crate::menus::command_for_path(&path, &crate::menus::ui_aliases()).unwrap();
             crate::menus::invoke_menu(&mut app, &id, &path);
-            assert!(app.ui.show_time_ops, "{leaf}");
+            assert!(std::mem::take(&mut app.ui.show_time_ops), "{leaf}");
+            assert!(crate::menus::invoke_shortcut_dialog(&mut app, &id) && app.ui.show_time_ops, "{leaf} from a shortcut");
             assert_eq!(app.ops.time_op, op);
             assert_eq!(app.engine.undo_history(), before, "nothing changes before Apply");
             let mut h = egui_kittest::Harness::builder()
