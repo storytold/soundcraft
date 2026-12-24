@@ -550,11 +550,16 @@ fn two_downward_drags_past_the_other_note_stay_on_one_note() {
     h.state_mut().engine.execute("midi.note_add", &p).unwrap();
     h.run_steps(2);
     // The first drag takes the louder note (110) below the other (100); the second goes lower still.
+    let mut after_first = None;
     for fraction in [0.6, 0.4] {
         pointer_at(&mut h, 1, fraction, Some(true));
         pointer_at(&mut h, 1, fraction, Some(false));
+        after_first.get_or_insert_with(|| velocities(&h).iter().filter(|(start, _)| *start == 0).map(|(_, v)| *v).min().unwrap());
     }
     let at_start: Vec<u8> = velocities(&h).iter().filter(|(start, _)| *start == 0).map(|(_, v)| *v).collect();
+    let after_first = after_first.unwrap();
+    assert!(after_first < 100, "the first drag took the louder note below the other: {after_first}");
+    assert!(at_start.iter().copied().min().unwrap() < after_first, "the second drag lowered the same note further: {:?}", velocities(&h));
     assert_eq!(at_start.len(), 2, "{:?}", velocities(&h));
     assert!(at_start.contains(&100), "the quieter note was never touched: {:?}", velocities(&h));
     assert!(at_start.iter().any(|v| *v < 100), "the louder one followed both drags: {:?}", velocities(&h));

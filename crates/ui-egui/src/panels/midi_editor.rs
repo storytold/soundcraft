@@ -1989,15 +1989,22 @@ fn drag_values(start: &[u8], delta: i64) -> Vec<i64> {
 }
 
 /// The note whose velocity stem is at `x`: within 8 points, the nearest, and a selected note over
-/// an unselected one at the same distance (a chord's stems sit on top of each other).
+/// an unselected one at the same distance (a chord's stems sit on top of each other). When the
+/// note found isn't selected, the last note with its start and pitch stands in for it: a synth
+/// plays that one, as the Step Sequencer shows it.
 fn velocity_stem_at(notes: &[soundcraft_midi::Note], selected: &[usize], x_of: impl Fn(i64) -> f32, x: f32) -> Option<usize> {
-    notes
+    let found = notes
         .iter()
         .enumerate()
         .map(|(i, n)| (i, (x_of(n.start) - x).abs()))
         .filter(|&(_, d)| d < 8.0)
         .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| selected.contains(&b.0).cmp(&selected.contains(&a.0))))
-        .map(|(i, _)| i)
+        .map(|(i, _)| i)?;
+    if selected.contains(&found) {
+        return Some(found);
+    }
+    let heard = notes.get(found)?;
+    notes.iter().rposition(|n| n.start == heard.start && n.pitch == heard.pitch).or(Some(found))
 }
 
 /// The notes a velocity drag on `grab`'s stem changes: the whole selection when `grab` is in it,
@@ -2164,6 +2171,23 @@ mod tests {
         let mut selected = vec![0];
         let drag = begin_velocity_drag(&mut selected, &notes, x_of, pos2(150.0, 0.0), false);
         assert!(drag.targets.is_empty() && selected == [0], "a press between stems changes nothing");
+    }
+
+    #[test]
+    fn pressing_the_shared_stem_of_two_stacked_notes_raises_the_one_a_synth_plays() {
+        let vel = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 131.0));
+        let note = |velocity| soundcraft_midi::Note { pitch: 60, velocity, release_velocity: 64, channel: 0, start: 0, length: 240 };
+        let mut notes = vec![note(80), note(100)];
+        let mut selected = Vec::new();
+        let press = pos2(0.0, 90.0);
+        let mut drag = begin_velocity_drag(&mut selected, &notes, |t| t as f32, press, false);
+        assert_eq!(drag.targets, [1], "the press picks the last note of the stack, the one a synth plays");
+        assert_eq!(selected, [1]);
+        drag_to(&mut drag, &mut notes, vel, press.y - 60.0);
+        assert_eq!((notes[0].velocity, notes[1].velocity), (80, 127), "the raised note is the last one in the sequence");
+        // A chord's other pitches are not swept in: only the same start and pitch count.
+        let chord = [soundcraft_midi::Note { pitch: 64, ..note(90) }, note(80), note(100)];
+        assert_eq!(velocity_stem_at(&chord, &[], |t| t as f32, 0.0), Some(0), "the chord's first pitch stays the pick");
     }
 
     #[test]
