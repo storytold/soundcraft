@@ -1526,6 +1526,15 @@ fn note_drag_held(app: &SoundApp, ui: &Ui) -> bool {
     app.midi.drag.is_some() && ui.input(|i| i.pointer.any_down())
 }
 
+/// Whether the roll's note keys are off: a widget has the keyboard, a note drag is held, or the
+/// notes are behind Preferences, a dialog that holds back the shortcuts, or a modal.
+fn note_keys_held(app: &SoundApp, ui: &Ui) -> bool {
+    crate::framework::widget_has_keyboard(ui.ctx())
+        || note_drag_held(app, ui)
+        || crate::shortcuts::shortcuts_held(app)
+        || crate::framework::modal_open(ui.ctx())
+}
+
 /// A note pressed in the roll sounds, at its velocity, until the button goes up, or the pointer
 /// drags it: it would then go on sounding a pitch the drag is leaving. A dragged note stays silent
 /// until a new press, also when the pointer comes back, and so does one deleted or changed
@@ -1763,7 +1772,7 @@ fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
 fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     let Roll { sequence, roll, grid_ticks, .. } = *g;
     // Keyboard: Cmd+A select all; arrows transpose (Shift = octave) and move by the grid.
-    if ui.rect_contains_pointer(roll) && !crate::framework::widget_has_keyboard(ui.ctx()) && !note_drag_held(app, ui) {
+    if ui.rect_contains_pointer(roll) && !note_keys_held(app, ui) {
         let (all, up, down, left, right, shift) = ui.input(|i| {
             let arrows = !i.modifiers.alt && !i.modifiers.command && !i.modifiers.ctrl;
             (
@@ -1803,8 +1812,7 @@ fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     // Not while a note is held in a drag: deleting would leave the drag naming whichever note takes its index.
     if !app.midi.selected.is_empty()
         && app.midi.drag.is_none()
-        && !crate::framework::widget_has_keyboard(ui.ctx())
-        && !note_drag_held(app, ui)
+        && !note_keys_held(app, ui)
         && ui.input(|i| {
             // Plain Delete or Backspace only: Shift+Delete is Windows' Cut chord (#1473).
             i.events.iter().any(|e| {

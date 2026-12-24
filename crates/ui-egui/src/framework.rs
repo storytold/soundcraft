@@ -162,6 +162,9 @@ impl SoundApp {
     /// its answer quits the app.
     pub fn close_path(&mut self, ctx: &egui::Context) {
         embed::logic(ctx, || {
+            if crate::bounce::defer_close(self) {
+                return CloseDecision::Hold;
+            }
             if self.quit_requested || !crate::dialogs::ask_to_save(self, "app.quit", &serde_json::json!({})) {
                 CloseDecision::Close
             } else {
@@ -214,12 +217,12 @@ pub(crate) fn widget_has_keyboard(ctx: &egui::Context) -> bool {
 /// Whether a modal dialog, SoundCraft's, egui's or the framework's, or an egui menu or popup is up. A framework menu
 /// holds the focus in its own layer.
 pub(crate) fn overlay_open(app: &SoundApp, ctx: &egui::Context) -> bool {
-    app.dialogs.open.is_some()
-        || app.ui.show_preferences
-        || app.ui.show_search
-        || egui::Popup::is_any_open(ctx)
-        || ctx.memory(|memory| memory.top_modal_layer()).is_some()
-        || overlay::any_open(ctx, OpenFilter::Modal)
+    app.dialogs.open.is_some() || app.ui.show_preferences || app.ui.show_search || egui::Popup::is_any_open(ctx) || modal_open(ctx)
+}
+
+/// Whether a modal, egui's or the framework's, is up.
+pub(crate) fn modal_open(ctx: &egui::Context) -> bool {
+    ctx.memory(|memory| memory.top_modal_layer()).is_some() || overlay::any_open(ctx, OpenFilter::Modal)
 }
 
 /// Whether SoundCraft waits for an answer in a dialog that holds back everything behind it. Menus, popups and the
