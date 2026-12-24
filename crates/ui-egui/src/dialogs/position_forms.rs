@@ -7,7 +7,7 @@ use craft_behavior::{NumberCodec, Reader};
 use craft_ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind};
 use serde_json::{Value, json};
 use soundcraft_model::Session;
-use soundcraft_time::TimeFormat;
+use soundcraft_time::{TimeFormat, Timecode};
 
 /// What tells the forms apart: the command OK runs, the dialog's title, and its row's key (the command's parameter) and
 /// label.
@@ -128,10 +128,21 @@ impl PositionForm {
         }
     }
 
-    /// The command OK runs, or None when the value is still the one the form opened with. A reading names a whole frame,
-    /// so sending it back unchanged would move a session start that lies between two.
+    /// Whether the value is still the one the form opened with. A timecode is, in any spelling its command takes
+    /// (`1.00.00.00` for 01:00:00:00); digits alone are for the command to refuse.
+    fn unchanged(&self) -> bool {
+        match (&self.value, &self.opened) {
+            (FieldValue::Text(typed), FieldValue::Text(shown)) if self.form.key == "timecode" && typed.contains([':', ';', '.']) => {
+                Timecode::parse(typed).ok() == Timecode::parse(shown).ok()
+            }
+            (value, opened) => value == opened,
+        }
+    }
+
+    /// The command OK runs, or None when the value is unchanged. A reading names a whole frame, so sending it back would
+    /// move a session start that lies between two.
     pub(super) fn action(&self) -> Option<(String, Value)> {
         let key = self.form.key;
-        (self.value != self.opened).then(|| (self.form.command.into(), json!({key: self.value})))
+        (!self.unchanged()).then(|| (self.form.command.into(), json!({key: self.value})))
     }
 }
