@@ -96,6 +96,31 @@ fn a_clipboard_chord_right_after_a_key_the_window_control_got_stays_off_the_clip
     }
 }
 
+/// The same on Windows with its older clipboard chords: Shift+Delete, Ctrl+Insert and Shift+Insert.
+#[test]
+fn a_windows_clipboard_chord_right_after_a_key_the_window_control_got_stays_off_the_clips() {
+    let shift = Modifiers { shift: true, ..Modifiers::NONE };
+    let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    for (chord, modifiers) in [(Key::Delete, shift), (Key::Insert, ctrl), (Key::Insert, shift)] {
+        let (mut h, track, before) = strip_silence_dialog();
+        h.ctx.set_os(egui::os::OperatingSystem::Windows);
+        h.state_mut().run("edit.copy", json!({})).unwrap();
+        h.state_mut().run("edit.select", json!({"tracks": [track.0], "start": before[0].0, "end": before[0].1})).unwrap();
+        let clipboard = h.state().engine.clipboard.clone();
+        assert!(clipboard.tracks.iter().map(Vec::len).sum::<usize>() > 1);
+        let history = h.state().engine.undo_history();
+        h.get_by_role_and_label(Role::Button, "Strip Silence").focus();
+        h.run_steps(2);
+        for (key, modifiers) in [(Key::ArrowDown, Modifiers::NONE), (chord, modifiers)] {
+            h.input_mut().events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+        }
+        h.run_steps(2);
+        assert_eq!(clips(&h, track), before, "{chord:?}");
+        assert_eq!(h.state().engine.undo_history(), history, "{chord:?}");
+        assert_eq!(h.state().engine.clipboard, clipboard, "{chord:?}");
+    }
+}
+
 /// Space plays and never reaches the window's focused control, so it holds back no clipboard chord after it.
 #[test]
 fn a_cut_right_after_space_played_still_cuts_the_clips() {

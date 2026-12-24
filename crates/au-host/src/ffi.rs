@@ -29,6 +29,7 @@ const MAX_COMPONENTS: usize = 4096;
 const MAX_VALUE_STRINGS: CFIndex = 256;
 /// Largest state blob accepted or produced.
 const MAX_STATE: usize = 64 << 20;
+const CF_NUMBER_SINT64: CFIndex = 4;
 /// Longest CFString converted (bytes).
 const MAX_STRING: CFIndex = 4096;
 /// Most parameter edits queued between two editor idles (extra edits are dropped).
@@ -502,6 +503,9 @@ unsafe extern "C" {
     fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
     fn CFStringGetCString(s: CFTypeRef, buffer: *mut c_char, size: CFIndex, encoding: u32) -> u8;
     fn CFStringCreateWithBytes(alloc: CFTypeRef, bytes: *const u8, count: CFIndex, encoding: u32, is_external_representation: u8) -> CFTypeRef;
+    fn CFDictionaryGetValue(d: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFNumberGetValue(n: CFTypeRef, number_type: CFIndex, value: *mut i64) -> u8;
     fn CFArrayGetCount(a: CFTypeRef) -> CFIndex;
     fn CFArrayGetValueAtIndex(a: CFTypeRef, i: CFIndex) -> CFTypeRef;
     fn CFDataCreate(alloc: CFTypeRef, bytes: *const u8, length: CFIndex) -> CFTypeRef;
@@ -1054,28 +1058,61 @@ impl Instance {
     /// Restores a blob from [`StateLink::save_state`] (hostile input: parsed by CoreFoundation,
     /// must be a dictionary, and the unit validates it).
     pub fn load_state(&self, bytes: &[u8]) -> bool {
-        if bytes.is_empty() || bytes.len() > MAX_STATE {
-            return false;
-        }
-        // SAFETY: `bytes` is a live slice of `len` bytes (copied by CFDataCreate).
-        let data = unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex) };
-        if data.is_null() {
-            return false;
-        }
-        let mut err: CFTypeRef = ptr::null();
-        // SAFETY: `data` is a live CFData; the format out pointer may be null; `err` is local.
-        let plist = unsafe { CFPropertyListCreateWithData(ptr::null(), data, 0, ptr::null_mut(), &mut err) };
-        release(err);
-        release(data);
-        if plist.is_null() {
-            return false;
-        }
-        // SAFETY: `plist` is a live CF object we own.
-        let is_dict = unsafe { CFGetTypeID(plist) == CFDictionaryGetTypeID() };
-        let st = if is_dict { self.set_property(PROP_CLASS_INFO, SCOPE_GLOBAL, 0, &plist) } else { -50 };
+        let Some(plist) = class_info(bytes) else { return false };
+        let st = self.set_property(PROP_CLASS_INFO, SCOPE_GLOBAL, 0, &plist);
         release(plist);
         st == 0
     }
+}
+
+/// The property list dictionary in `bytes`, which the caller releases.
+fn class_info(bytes: &[u8]) -> Option<CFTypeRef> {
+    if bytes.is_empty() || bytes.len() > MAX_STATE {
+        return None;
+    }
+    // SAFETY: `bytes` is a live slice of `len` bytes (copied by CFDataCreate).
+    let data = unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex) };
+    if data.is_null() {
+        return None;
+    }
+    let mut err: CFTypeRef = ptr::null();
+    // SAFETY: `data` is a live CFData; the format out pointer may be null; `err` is local.
+    let plist = unsafe { CFPropertyListCreateWithData(ptr::null(), data, 0, ptr::null_mut(), &mut err) };
+    release(err);
+    release(data);
+    if plist.is_null() {
+        return None;
+    }
+    // SAFETY: `plist` is a live CF object we own.
+    if unsafe { CFGetTypeID(plist) == CFDictionaryGetTypeID() } {
+        return Some(plist);
+    }
+    release(plist);
+    None
+}
+
+/// The type, subtype and manufacturer codes a `ClassInfo` names (`AudioUnitProperties.h`: `kAUPresetTypeKey` and on).
+pub fn preset_codes(bytes: &[u8]) -> Option<[u32; 3]> {
+    let plist = class_info(bytes)?;
+    let codes = ["type", "subtype", "manufacturer"].map(|key| {
+        // SAFETY: CoreFoundation copies the live UTF-8 byte slice into a new CFString.
+        let name = unsafe { CFStringCreateWithBytes(ptr::null(), key.as_ptr(), key.len() as CFIndex, CF_STRING_ENCODING_UTF8, 0) };
+        if name.is_null() {
+            return None;
+        }
+        let mut code = 0i64;
+        // SAFETY: `plist` is a live dictionary and `name` a live string; the value is borrowed from `plist`, checked to
+        // be a number before it is read, and `code` is the 64-bit integer `CF_NUMBER_SINT64` asks for.
+        let read = unsafe {
+            let value = CFDictionaryGetValue(plist, name);
+            !value.is_null() && CFGetTypeID(value) == CFNumberGetTypeID() && CFNumberGetValue(value, CF_NUMBER_SINT64, &mut code) != 0
+        };
+        release(name);
+        read.then_some(code as u32)
+    });
+    release(plist);
+    let [ty, subtype, manufacturer] = codes;
+    Some([ty?, subtype?, manufacturer?])
 }
 
 /// Current global-scope value. `unit` must still be alive for the call: an [`Instance`] uses its
@@ -1418,6 +1455,13 @@ impl StateLink {
         made
     }
 
+    /// Hides the view's window while SoundCraft asks something, or shows it again. Main thread only.
+    pub fn set_aside(&self, aside: bool) {
+        if let Some(e) = &self.lock().editor {
+            objc2::rc::autoreleasepool(|_| e.set_aside(aside));
+        }
+    }
+
     /// Opens (or raises) the view in a host window. Main thread only.
     pub fn open(&self, title: &str) -> Result<(), String> {
         if !window::on_main_thread() {
@@ -1585,6 +1629,7 @@ mod window {
     use objc2_app_kit::{NSApplication, NSBackingStoreType, NSFloatingWindowLevel, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask};
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// Largest window side, in points.
     const MAX_SIDE: f64 = 16_384.0;
@@ -1609,6 +1654,8 @@ mod window {
         window: *mut NSWindow,
         view: *mut NSView,
         factory: *mut AnyObject,
+        /// Hidden by `set_aside`, so still open.
+        aside: AtomicBool,
     }
 
     // SAFETY: the pointers are only dereferenced on the main thread (every method checks
@@ -1678,7 +1725,12 @@ mod window {
             content.addSubview(&view);
             window.setContentSize(clamp(view.frame().size));
             window.center();
-            Ok(Editor { window: Retained::into_raw(window), view: Retained::into_raw(view), factory: Retained::into_raw(factory) })
+            Ok(Editor {
+                window: Retained::into_raw(window),
+                view: Retained::into_raw(view),
+                factory: Retained::into_raw(factory),
+                aside: AtomicBool::new(false),
+            })
         }
 
         fn get(&self) -> Option<(&NSWindow, &NSView)> {
@@ -1705,12 +1757,27 @@ mod window {
 
         pub fn raise(&self) {
             if let Some((w, _)) = self.get() {
+                self.aside.store(false, Ordering::Relaxed);
                 w.makeKeyAndOrderFront(None);
             }
         }
 
         pub fn is_visible(&self) -> bool {
-            self.get().is_some_and(|(w, _)| w.isVisible())
+            self.get().is_some_and(|(w, _)| self.aside.load(Ordering::Relaxed) || w.isVisible())
+        }
+
+        /// Hides the window while SoundCraft asks something, or shows it again without making it key:
+        /// it floats above SoundCraft's windows, so it would cover the question. While the app is
+        /// inactive AppKit hides it anyway, so it comes back once the app is active.
+        pub fn set_aside(&self, aside: bool) {
+            let (Some(mtm), Some((w, _))) = (MainThreadMarker::new(), self.get()) else { return };
+            if aside && w.isVisible() {
+                self.aside.store(true, Ordering::Relaxed);
+                w.orderOut(None);
+            } else if !aside && self.aside.load(Ordering::Relaxed) && NSApplication::sharedApplication(mtm).isActive() {
+                self.aside.store(false, Ordering::Relaxed);
+                w.orderFront(None);
+            }
         }
 
         /// Takes the view out of the window and releases view, factory and window. Callers drain

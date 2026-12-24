@@ -38,6 +38,8 @@ pub struct AudioConfig {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DeviceInfo {
     pub name: String,
+    /// The audio system's id for it (empty when the system gives none).
+    pub id: String,
     pub is_default: bool,
     /// Most channels any usable configuration offers.
     pub max_channels: u16,
@@ -124,10 +126,101 @@ pub(crate) fn device_name(d: &cpal::Device) -> Option<String> {
     d.description().ok().map(|description| description.name().to_owned())
 }
 
-/// Describe one cpal device as [`DeviceInfo`], or return `None` when its name or supported configurations cannot be
+/// A device as its audio system knows it: its name, which other devices may have too, and its id
+/// (empty when the system gives none).
+#[derive(Clone)]
+struct Ident {
+    name: String,
+    id: String,
+}
+
+/// The audio system's id for `d` (empty when the system gives none).
+pub(crate) fn device_id(d: &cpal::Device) -> String {
+    d.id().map(|id| id.id().to_owned()).unwrap_or_default()
+}
+
+/// The name and id of `d`, or `None` when it has no readable name.
+fn ident(d: &cpal::Device) -> Option<Ident> {
+    Some(Ident { name: device_name(d)?, id: device_id(d) })
+}
+
+/// What is added to the name of a device when another one has that name too.
+fn added(id: &str) -> String {
+    format!(" ({id})")
+}
+
+/// Whether `saved` is the device of this id, listed as `name` or so called, saved with its id
+/// added. It does not depend on the other devices, which may be gone by now.
+fn saved_with_id(saved: &str, name: &str, id: &str) -> bool {
+    let added = added(id);
+    !id.is_empty() && saved.ends_with(&added) && saved.trim_end_matches(&added) == name.trim_end_matches(&added)
+}
+
+/// The names `devices` are shown, chosen and saved under, so that each means one device. cpal's
+/// own names do not: ALSA gives the devices of one card the same name, and "Default Audio Device"
+/// is both its default (which a sound server may provide) and `sysdefault` (the first card itself,
+/// past the sound server). The first device of a name keeps it, so a saved choice still opens the
+/// device it did; the others get their id added, again if that is a device's own name.
+/// `own_default` is the default when it is not one of the devices ([`own_default`]): its name is
+/// kept for it.
+fn list_names(own_default: Option<&Ident>, devices: &[Ident]) -> Vec<String> {
+    let own_names = || own_default.into_iter().chain(devices);
+    let before = |i: usize| own_default.into_iter().chain(devices.iter().take(i));
+    let name = |(i, d): (usize, &Ident)| {
+        let mut name = d.name.clone();
+        if !d.id.is_empty() && before(i).any(|other| other.name == d.name && other.id != d.id) {
+            while own_names().any(|other| other.name == name) {
+                name.push_str(&added(&d.id));
+            }
+        }
+        name
+    };
+    devices.iter().enumerate().map(name).collect()
+}
+
+/// The device of `list` that `saved` means: the first of that name, else the one saved with its
+/// id added ([`list_names`]). Goes through the list once and stops at the name, as going on is
+/// not free: ASIO loads each driver.
+fn find_saved<D>(saved: &str, list: impl Iterator<Item = D>, ident: impl Fn(&D) -> Option<Ident>) -> Option<D> {
+    let mut with_id = None;
+    for device in list {
+        let Some(Ident { name, id }) = ident(&device) else { continue };
+        if name == saved {
+            return Some(device);
+        }
+        if with_id.is_none() && saved_with_id(saved, &name, &id) {
+            with_id = Some(device);
+        }
+    }
+    with_id
+}
+
+/// The one of the listed `devices` that opens for the saved choice `saved` ([`find_saved`]).
+pub fn saved_device<'a>(devices: &'a [DeviceInfo], saved: &str) -> Option<&'a DeviceInfo> {
+    devices.iter().find(|d| d.name == saved).or_else(|| devices.iter().find(|d| saved_with_id(saved, &d.name, &d.id)))
+}
+
+/// The name to show for the open device of this name and id: the saved choice, with its id, only if
+/// that is the device it means. A default of the same name that opened instead shows its own name.
+pub fn open_name<'a>(name: &'a str, id: &str, saved: Option<&'a str>) -> &'a str {
+    saved.filter(|saved| saved_with_id(saved, name, id)).unwrap_or(name)
+}
+
+/// The default output (or input) device of `host`.
+fn default_device(host: &cpal::Host, output: bool) -> Option<cpal::Device> {
+    if output { host.default_output_device() } else { host.default_input_device() }
+}
+
+/// The default device of `host` where it is a device of its own: ALSA's `default`, which the list
+/// may show under another name or not at all. On the other systems it is one of the listed devices
+/// (and asking for it is not free: ASIO loads a driver).
+fn own_default(host: &cpal::Host, output: bool) -> Option<cpal::Device> {
+    if host.id().name() == "ALSA" { default_device(host, output) } else { None }
+}
+
+/// Describe one cpal device as [`DeviceInfo`], or return `None` when its supported configurations cannot be
 /// read. Only formats the playback path can convert are considered.
-fn describe(d: &cpal::Device, default_name: Option<&str>, output: bool) -> Option<DeviceInfo> {
-    let name = device_name(d)?;
+fn describe(d: &cpal::Device, ident: &Ident, is_default: bool, output: bool) -> Option<DeviceInfo> {
     let ranges: Vec<cpal::SupportedStreamConfigRange> = if output {
         d.supported_output_configs().ok()?.filter(|c| format_rank(c.sample_format()).is_some()).collect()
     } else {
@@ -143,17 +236,41 @@ fn describe(d: &cpal::Device, default_name: Option<&str>, output: bool) -> Optio
             buffer_max = Some(buffer_max.map_or(*max, |m| m.max(*max)));
         }
     }
+    let Ident { name, id } = ident.clone();
     let server = d.id().is_ok_and(|id| behind_server(id.host().name(), id.id()));
-    Some(DeviceInfo {
-        is_default: default_name == Some(name.as_str()),
-        name,
-        max_channels,
-        sample_rates,
-        rate_ranges,
-        buffer_min,
-        buffer_max,
-        server,
-    })
+    Some(DeviceInfo { is_default, name, id, max_channels, sample_rates, rate_ranges, buffer_min, buffer_max, server })
+}
+
+/// The output (or input) devices of `host` as the settings window lists them.
+fn listed(host: &cpal::Host, output: bool) -> Vec<DeviceInfo> {
+    let default = default_device(host, output);
+    let default_id = default.as_ref().and_then(|d| d.id().ok());
+    let default_name = default.as_ref().and_then(device_name);
+    let own = own_default(host, output);
+    let devices = if output { host.output_devices().ok() } else { host.input_devices().ok() };
+    // One at a time: ASIO holds one driver. A device that cannot be described still has its name.
+    let (idents, described): (Vec<Ident>, Vec<Option<DeviceInfo>>) = devices
+        .into_iter()
+        .flatten()
+        .filter_map(|d| {
+            let is_default = match (&default_id, d.id().ok()) {
+                (Some(default), Some(id)) => *default == id,
+                _ => default_name.is_some() && default_name == device_name(&d),
+            };
+            let ident = ident(&d)?;
+            let info = describe(&d, &ident, is_default, output);
+            Some((ident, info))
+        })
+        .unzip();
+    let names = list_names(own.as_ref().and_then(ident).as_ref(), &idents);
+    let mut infos: Vec<DeviceInfo> = described.into_iter().zip(names).filter_map(|(info, name)| Some(DeviceInfo { name, ..info? })).collect();
+    // The settings window reads the default's rates and buffers from its entry.
+    if !infos.iter().any(|d| d.is_default)
+        && let Some(info) = own.and_then(|d| describe(&d, &ident(&d)?, true, output))
+    {
+        infos.insert(0, info);
+    }
+    infos
 }
 
 /// Every audio system on this machine with its devices. Enumerating can take a moment (some
@@ -164,10 +281,7 @@ pub fn audio_systems() -> Vec<AudioSystem> {
         .into_iter()
         .filter_map(|id| {
             let host = cpal::host_from_id(id).ok()?;
-            let def_out = host.default_output_device().as_ref().and_then(device_name);
-            let def_in = host.default_input_device().as_ref().and_then(device_name);
-            let outputs = host.output_devices().map(|ds| ds.filter_map(|d| describe(&d, def_out.as_deref(), true)).collect()).unwrap_or_default();
-            let inputs = host.input_devices().map(|ds| ds.filter_map(|d| describe(&d, def_in.as_deref(), false)).collect()).unwrap_or_default();
+            let (outputs, inputs) = (listed(&host, true), listed(&host, false));
             Some(AudioSystem { name: id.name().to_string(), is_default: id == default_id, outputs, inputs })
         })
         .collect()
@@ -226,17 +340,20 @@ pub(crate) fn host(cfg: &AudioConfig) -> cpal::Host {
         })
 }
 
-/// The named output (or input) device of `host`, else its default device.
+/// The output (or input) device of `host` that the saved `name` means ([`find_saved`]), else its default device.
 pub(crate) fn device(host: &cpal::Host, name: Option<&str>, output: bool) -> Option<cpal::Device> {
-    if let Some(want) = name {
-        let found = if output { host.output_devices().ok() } else { host.input_devices().ok() }
-            .and_then(|mut ds| ds.find(|d| device_name(d).as_deref() == Some(want)));
-        if found.is_some() {
-            return found;
-        }
-        log::warn!("audio device `{want}` is not available; using the default");
+    let Some(want) = name else { return default_device(host, output) };
+    let own = own_default(host, output);
+    if own.as_ref().and_then(device_name).as_deref() == Some(want) {
+        return own;
     }
-    if output { host.default_output_device() } else { host.default_input_device() }
+    let devices = if output { host.output_devices().ok() } else { host.input_devices().ok() };
+    let found = devices.and_then(|list| find_saved(want, list, ident));
+    if found.is_some() {
+        return found;
+    }
+    log::warn!("audio device `{want}` is not available; using the default");
+    default_device(host, output)
 }
 
 /// Why the device does not run at the chosen buffer size, when it does not. `running` is the
@@ -452,6 +569,7 @@ mod tests {
         assert_eq!(buffer_size(Some(1 << 20), &cpal::SupportedBufferSize::Unknown), cpal::BufferSize::Default);
         let d = DeviceInfo {
             name: "x".into(),
+            id: String::new(),
             is_default: true,
             max_channels: 2,
             sample_rates: vec![48_000],
@@ -483,6 +601,7 @@ mod tests {
         ];
         let server = DeviceInfo {
             name: "x".into(),
+            id: String::new(),
             is_default: true,
             max_channels: 2,
             sample_rates: vec![],
@@ -511,6 +630,7 @@ mod tests {
     fn the_buffers_offered_follow_the_rate_the_device_opens_at() {
         let device = |rate_ranges: Vec<(u32, u32)>| DeviceInfo {
             name: "x".into(),
+            id: String::new(),
             is_default: true,
             max_channels: 2,
             sample_rates: vec![],
@@ -552,6 +672,81 @@ mod tests {
         let h = cpal::default_host();
         let fallback = device(&h, Some("No Such Device 1234"), true).as_ref().and_then(device_name);
         assert_eq!(fallback, h.default_output_device().as_ref().and_then(device_name));
+    }
+
+    /// The names a list of `(name, id)` devices goes by, beside a default of its own.
+    fn names(own_default: Option<(&str, &str)>, devices: &[(&str, &str)]) -> Vec<String> {
+        let devices: Vec<Ident> = devices.iter().copied().map(ident_of).collect();
+        list_names(own_default.map(ident_of).as_ref(), &devices)
+    }
+
+    fn ident_of((name, id): (&str, &str)) -> Ident {
+        Ident { name: name.into(), id: id.into() }
+    }
+
+    /// ALSA's list with PipeWire: `sysdefault`, the card itself, has the name cpal gives the
+    /// default, so a saved default opened the card instead, past PipeWire and at its own buffer.
+    #[test]
+    fn the_defaults_name_means_no_other_device() {
+        let server = "Default ALSA Output (currently PipeWire Media Server)";
+        let listed = names(Some(("Default Audio Device", "default")), &[("Default Audio Device", "sysdefault"), (server, "default")]);
+        assert!(!listed.iter().any(|n| n == "Default Audio Device"), "{listed:?}");
+        assert!(listed.iter().any(|n| n == server), "a name of its own stays: {listed:?}");
+    }
+
+    #[test]
+    fn every_listed_name_means_one_device() {
+        let listed = names(None, &[("Scarlett", "hw:0"), ("Speakers", "hw:1"), ("Scarlett", "plughw:0"), ("Scarlett", "front:0")]);
+        let distinct: std::collections::HashSet<&String> = listed.iter().collect();
+        assert_eq!(distinct.len(), listed.len(), "{listed:?}");
+        assert_eq!(listed.first().map(String::as_str), Some("Scarlett"), "a saved name still opens the device it did");
+    }
+
+    /// A saved choice opens its device as long as that is there, whichever others are gone, and
+    /// the settings window shows that device's rates and buffers. Once the other device of its
+    /// name was gone, the default opened instead. Also with a device whose own name is what
+    /// another one gets with its id added.
+    #[test]
+    fn a_saved_device_is_found_when_others_are_gone() {
+        let clash = [("USB Audio", "a"), ("USB Audio", "b"), ("USB Audio (b)", "c")];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let devices = order.map(|i| clash[i]);
+            for (saved, (own_name, id)) in names(None, &devices).iter().zip(devices) {
+                assert!(own_name != "USB Audio (b)" || saved == own_name, "a name of its own stays: {saved}");
+                for gone in 0..8 {
+                    let left: Vec<_> = devices.into_iter().enumerate().filter(|(i, _)| gone & (1 << i) == 0).map(|(_, d)| d).collect();
+                    let opened = find_saved(saved, left.iter(), |d| Some(ident_of(**d))).map(|d| d.1);
+                    if left.iter().any(|d| d.1 == id) {
+                        assert_eq!(opened, Some(id), "{saved} of {left:?}");
+                    }
+                    let infos: Vec<DeviceInfo> = left.iter().zip(names(None, &left)).map(|(d, name)| info(&name, d.1)).collect();
+                    assert_eq!(saved_device(&infos, saved).map(|d| d.id.as_str()), opened, "{saved} of {left:?}");
+                }
+            }
+        }
+    }
+
+    /// Two devices of one name: the window says which one is open, not which one was chosen.
+    #[test]
+    fn the_open_device_is_told_from_another_of_its_name() {
+        let saved = names(None, &[("USB Audio", "a"), ("USB Audio", "b")]).pop().unwrap();
+        assert_eq!(open_name("USB Audio", "b", Some(&saved)), saved);
+        assert_ne!(open_name("USB Audio", "a", Some(&saved)), saved, "the default opened instead");
+    }
+
+    /// A listed device with no more than a name and an id.
+    fn info(name: &str, id: &str) -> DeviceInfo {
+        DeviceInfo {
+            name: name.into(),
+            id: id.into(),
+            is_default: false,
+            max_channels: 2,
+            sample_rates: vec![48_000],
+            rate_ranges: vec![],
+            buffer_min: None,
+            buffer_max: None,
+            server: false,
+        }
     }
 
     #[test]
