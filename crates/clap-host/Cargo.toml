@@ -27,6 +27,10 @@ libc = "0.2"
 name = "editor_main_thread"
 harness = false
 
+[[test]]
+name = "first_use"
+harness = false
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 serde_json.workspace = true
 clap-sys = "0.5"

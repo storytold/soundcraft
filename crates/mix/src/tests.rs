@@ -1545,6 +1545,42 @@ fn nan_from_an_instrument_or_a_master_insert_is_contained() {
     assert_eq!(failed(&eng, &s, None), [(m, 0)]);
 }
 
+/// A render names the plugins that could not be made, but only those it would have been heard with.
+#[test]
+fn a_render_names_the_plugins_missing_from_it() {
+    let mut s = synth_session(-6.0);
+    let synth = s.tracks[0].id;
+    s.track_mut(synth).unwrap().instrument = Some(Insert::new("clap:test.gone"));
+    let missing = |s: &Session, bus| {
+        let mut render = RangeRender::new(s, bus, Range::new(0, 64), 64);
+        render.next_block(s);
+        render.missing_plugins(s)
+    };
+    let the_synth = [(synth, INSTRUMENT_SLOT)];
+    assert_eq!(missing(&s, None), the_synth);
+
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    s.track_mut(aux).unwrap().mixer.inserts[1] = Some(Insert::new("vst3:gone"));
+    assert_eq!(missing(&s, Some(bus)), [], "nothing plays into the bus");
+    s.track_mut(synth).unwrap().mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+    s.track_mut(synth).unwrap().mixer.sends[0].as_mut().unwrap().level_db = 0.0;
+    s.track_mut(synth).unwrap().mixer.sends[0].as_mut().unwrap().pre_fader = true;
+    s.track_mut(synth).unwrap().mixer.mute = true;
+    assert_eq!(missing(&s, Some(bus)), the_synth);
+    assert_eq!(missing(&s, None), [(synth, INSTRUMENT_SLOT), (aux, 1)], "a muted synth is heard through its pre-fader send");
+    s.track_mut(aux).unwrap().mixer.mute = true;
+    assert_eq!(missing(&s, None), []);
+    s.track_mut(aux).unwrap().mixer.mute = false;
+    s.track_mut(aux).unwrap().mixer.inserts[1].as_mut().unwrap().bypass = true;
+    assert_eq!(missing(&s, None), the_synth, "a bypassed plugin isn't missed");
+    s.track_mut(synth).unwrap().mixer.sends[0].as_mut().unwrap().mute = true;
+    assert_eq!(missing(&s, None), []);
+    s.track_mut(synth).unwrap().lane_mut(&AutoParam::SendMute(0)).set_point(0, 0.0);
+    assert_eq!(missing(&s, None), the_synth, "automation opens the send");
+}
+
 #[test]
 fn failed_inserts_stop_contributing_latency_until_reset() {
     for kind in [TrackKind::Audio, TrackKind::Aux, TrackKind::Folder, TrackKind::Master] {

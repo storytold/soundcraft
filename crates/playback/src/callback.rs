@@ -1509,6 +1509,9 @@ fn out_sample(v: f32) -> f32 {
 pub(crate) struct Side {
     /// What was last created for each slot: (plugin id, channels, created ok).
     pub(crate) shadow: HashMap<(TrackId, usize), (String, usize, bool)>,
+    /// The slots without an instance only because their plugin was being tried in a helper process: the next session
+    /// sent makes them again.
+    pub(crate) waiting: HashSet<(TrackId, usize)>,
     /// The impulse response each of those was made with, for built-ins that play one: the decoded
     /// audio itself, since another session can have other audio under the same source id.
     impulses: HashMap<(TrackId, usize), std::sync::Weak<soundcraft_model::SourceAudio>>,
@@ -1542,6 +1545,7 @@ impl Side {
     pub(crate) fn new(rate: f32, garbage: Receiver<Vec<Box<dyn Plugin>>>) -> Side {
         Side {
             shadow: HashMap::new(),
+            waiting: HashSet::new(),
             impulses: HashMap::new(),
             made_for: HashMap::new(),
             rate,
@@ -1598,6 +1602,7 @@ impl Side {
         self.made_for.remove(&key);
         self.states.remove(&key);
         self.refused.remove(&key);
+        self.waiting.remove(&key);
         if let Some(mut e) = self.editors.remove(&key) {
             e.close();
         }
@@ -1835,7 +1840,8 @@ impl Side {
                 _ => false,
             };
             let same_slot = self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch == spec.ch);
-            if same_rate && same_slot && self.made_for.get(&key).copied().unwrap_or(0) == generation && same_impulse {
+            let same_made = self.made_for.get(&key).copied().unwrap_or(0) == generation && !self.waiting.contains(&key);
+            if same_rate && same_slot && same_made && same_impulse {
                 plan.keep.insert(key);
                 continue;
             }
@@ -1860,6 +1866,7 @@ impl Side {
                 state: None,
                 refused: false,
                 active: made.is_some(),
+                waiting: made.is_none() && soundcraft_mix::plugin_trying(&spec.id),
             };
             if made.is_none() && was_live {
                 plan.failed.push(key);
@@ -1897,6 +1904,9 @@ impl Side {
             if slot.refused {
                 self.refused.insert(slot.key);
             }
+            if slot.waiting {
+                self.waiting.insert(slot.key);
+            }
         }
     }
 }
@@ -1919,6 +1929,8 @@ struct PreparedSlot {
     state: Option<Box<dyn PluginStateReader>>,
     refused: bool,
     active: bool,
+    /// It has no instance yet: its plugin is still being tried.
+    waiting: bool,
 }
 
 /// ITU stereo fold-down gains for each main channel of a session.

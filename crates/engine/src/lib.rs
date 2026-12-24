@@ -1136,6 +1136,10 @@ impl Engine {
     pub fn redo_label(&self) -> Option<&str> {
         self.redo.last().map(|h| h.label.as_str())
     }
+    /// The document before the newest Undo step, which tells that step from any other. `None` with nothing to undo.
+    pub fn newest_step(&self) -> Option<Arc<Session>> {
+        self.undo.last().map(|h| Arc::clone(&h.doc))
+    }
     pub fn undo_history(&self) -> Vec<String> {
         self.undo.iter().map(|h| h.label.clone()).collect()
     }

@@ -123,6 +123,8 @@ pub enum Vst3Error {
     NotFound(String),
     #[error("cannot create VST3 plugin `{0}`: {1}")]
     Instantiate(String, String),
+    #[error("VST3 plugin `{0}` is still being tried in a separate process, before its first use")]
+    Trying(String),
     #[error("VST3 processing: {0}")]
     Process(String),
     #[error("VST3 plugins are not supported on this platform")]
@@ -205,6 +207,18 @@ mod api {
     pub fn mono_to_stereo(id: &str) -> bool {
         registry::mono_to_stereo(id)
     }
+    pub fn failure_reason(id: &str) -> Option<String> {
+        registry::failure_reason(id)
+    }
+    pub fn trying(id: &str) -> bool {
+        crate::isolated::trying(id)
+    }
+    pub fn tries() -> (usize, u64) {
+        crate::isolated::tries()
+    }
+    pub fn set_waiting(on: bool) -> bool {
+        crate::isolated::set_waiting(on)
+    }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
         ffi::exit_modules();
@@ -281,6 +295,18 @@ mod api {
     }
     pub fn mono_to_stereo(_id: &str) -> bool {
         false
+    }
+    pub fn failure_reason(_id: &str) -> Option<String> {
+        None
+    }
+    pub fn trying(_id: &str) -> bool {
+        false
+    }
+    pub fn tries() -> (usize, u64) {
+        (0, 0)
+    }
+    pub fn set_waiting(_on: bool) -> bool {
+        true
     }
     pub fn shutdown() {}
     pub fn register_ui_thread() {}
@@ -472,6 +498,7 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
     parse_id(id)?;
     match api::instantiate(id) {
         Ok(p) => Some(p),
+        Err(Vst3Error::Trying(_)) => None,
         Err(e) => {
             log::warn!("{e}");
             None
@@ -489,6 +516,28 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
 /// [`plugin_info`]; false for one that can't be loaded.
 pub fn mono_to_stereo(id: &str) -> bool {
     api::mono_to_stereo(id)
+}
+
+/// Why [`plugin_info`] has nothing for `id`, a listed plugin that was tried and failed to start (or that crashed the
+/// helper process it was tried in). `None` when it wasn't tried or isn't known.
+pub fn failure_reason(id: &str) -> Option<String> {
+    api::failure_reason(id)
+}
+
+/// Whether plugin `id` is being tried in a separate process now, before its first use here.
+pub fn trying(id: &str) -> bool {
+    api::trying(id)
+}
+
+/// How many plugins are being tried now, and how many tries ended since the program started.
+pub fn tries() -> (usize, u64) {
+    api::tries()
+}
+
+/// Whether this thread waits for a plugin that is being tried (`true` until told otherwise); returns what it was. With
+/// `false`, [`plugin_info`] and [`create`] start the try and have nothing for that plugin until it ends.
+pub fn set_waiting(on: bool) -> bool {
+    api::set_waiting(on)
 }
 
 /// Whether this thread may ask a VST3 plugin to turn text into a value. The plugin's parser is

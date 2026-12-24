@@ -1,5 +1,8 @@
 //! Integration tests, built as one test binary: each file is a module.
 
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[path = "../../../../crates/clap-host/tests/common/mod.rs"]
+mod clap_fixture;
 #[path = "../common.rs"]
 mod common;
 

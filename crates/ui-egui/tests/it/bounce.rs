@@ -636,6 +636,28 @@ fn the_status_line_names_a_plugin_that_dropped_out_of_a_bounce() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The status line names a plugin the bounce went out without, and so it does for Commit.
+#[test]
+fn the_status_line_names_a_plugin_that_could_not_be_loaded() {
+    soundcraft_clap_host::set_system_folders(false);
+    soundcraft_vst3_host::set_system_folders(false);
+    let dir = scratch("bounce-missing-plugin");
+    let mut h = harness();
+    let s = h.state_mut().engine.session_mut();
+    let track = s.tracks.iter_mut().find(|t| t.kind == soundcraft_model::TrackKind::Audio && !t.clips().is_empty()).expect("a demo track");
+    track.mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:test.gone"));
+    let (id, name) = (track.id, track.name.clone());
+    let says = format!("clap:test.gone on {name} could not be loaded, so the result is without it.");
+    soundcraft_ui_egui::bounce::start(h.state_mut(), &json!({"path": dir.join("Mix.wav"), "end": 4_800}));
+    finish_bounce(&mut h);
+    let status = &h.state().ui.status;
+    assert!(status.starts_with(&format!("{says} Bounced Mix.wav (")), "{status}");
+    assert_eq!(&h.state().ui.announcement, status, "screen readers hear it");
+    h.state_mut().run("track.commit", json!({"tracks": [id.0]})).unwrap();
+    assert_eq!(h.state().ui.status, says);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn record_shortcuts_do_not_discard_a_rendering_bounce() {
     for (name, modifiers, key) in [("command-space", egui::Modifiers::COMMAND, egui::Key::Space), ("f12", egui::Modifiers::NONE, egui::Key::F12)] {

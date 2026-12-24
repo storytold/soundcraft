@@ -743,7 +743,7 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
                     app.dialogs.return_focus_to(opener);
                 }
             } else {
-                let _ = app.run(cmd, json!({"tracks": selection}));
+                app.run_chosen(cmd, json!({"tracks": selection}));
             }
         }
     }

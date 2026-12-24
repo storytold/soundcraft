@@ -4,6 +4,49 @@ use super::midi::{MAX_MIDI_METERS, MAX_MIDI_TEMPOS, MAX_MIDI_TRACKS, import_midi
 use super::{AudioBuffer, Clip, ClipContent, Engine, EngineError, FileFormat, Range, Result, Samples, Session, TrackId, TrackKind};
 use soundcraft_model::{AutoParam, AutomationLane, AutomationPoint, Mixer};
 
+/// A plugin a render is without because it could not be loaded.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MissingPlugin {
+    /// Its name, or its id when that isn't known.
+    pub plugin: String,
+    pub track: String,
+    pub reason: String,
+}
+
+/// Adds the plugins in `slots` of `s` to `missing`, each once.
+pub(crate) fn note_missing_plugins(missing: &mut Vec<MissingPlugin>, s: &Session, slots: &[(TrackId, usize)]) {
+    for (track, slot) in slots {
+        let Some(t) = s.track(*track) else { continue };
+        let insert = if *slot == soundcraft_mix::INSTRUMENT_SLOT { &t.instrument } else { t.mixer.inserts.get(*slot).unwrap_or(&None) };
+        let Some(insert) = insert else { continue };
+        let one = MissingPlugin {
+            plugin: crate::cmd::hosted_plugin_name(&insert.plugin),
+            track: t.name.clone(),
+            reason: crate::cmd::no_plugin(&insert.plugin),
+        };
+        if !missing.contains(&one) {
+            missing.push(one);
+        }
+    }
+}
+
+/// Puts `missing` in a command's `reply` as `missing_plugins`, and says it in its `warning`.
+pub(crate) fn report_missing_plugins(reply: &mut serde_json::Value, missing: &[MissingPlugin]) {
+    let text = match missing {
+        [] => return,
+        [one] => format!("{} on {} could not be loaded, so the result is without it", one.plugin, one.track),
+        many => {
+            let names: Vec<String> = many.iter().map(|m| format!("{} on {}", m.plugin, m.track)).collect();
+            format!("{} plugins could not be loaded, so the result is without them: {}", many.len(), names.join(", "))
+        }
+    };
+    reply["warning"] = match reply["warning"].as_str() {
+        Some(other) => format!("{other}; {text}").into(),
+        None => text.into(),
+    };
+    reply["missing_plugins"] = serde_json::json!(missing);
+}
+
 /// Render one track and reject unreadable streamed media before replacing or exporting audio.
 pub(crate) fn render_track_checked(
     s: &Session,
@@ -254,8 +297,8 @@ fn move_curve(lane: &mut AutomationLane, moves: &[(Samples, Samples)]) {
 }
 
 /// Commit a track's inserts into a new audio track (Track › Commit). Plugins that drop out of the
-/// render are added to `failed`.
-pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) -> Result<Option<TrackId>> {
+/// render are added to `failed`, and those that could not be loaded to `missing`.
+pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>, missing: &mut Vec<MissingPlugin>) -> Result<Option<TrackId>> {
     let s = e.session();
     let Some(tr) = s.track(t) else { return Ok(None) };
     // A MIDI track with an instrument of its own sounds as an instrument track does.
@@ -292,14 +335,15 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
         return Err(EngineError::BadParams("track.commit".into(), format!("a sample is unavailable for a plug-in on `{}`", tr.name)));
     }
     let mut late = Vec::new();
-    let mut slots = Vec::new();
+    let mut slots = Default::default();
     let audio = render_track_checked(s, t, range, &tr.name, |s, t, range| {
         let render = soundcraft_mix::render_track_pre_fader(s, t, range);
         late = render.late;
-        slots = render.failed;
+        slots = (render.failed, render.missing);
         render.audio
     })?;
-    note_failed_plugins(failed, s, &slots);
+    note_failed_plugins(failed, s, &slots.0);
+    note_missing_plugins(missing, s, &slots.1);
     if audio.len() != fmt.channels() || audio.iter().any(|channel| channel.len() != frames) {
         return Err(EngineError::Io("track commit did not render the complete channel format and range".into()));
     }

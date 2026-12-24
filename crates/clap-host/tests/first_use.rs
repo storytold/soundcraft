@@ -1,0 +1,202 @@
+//! A plugin's first use is tried in a helper process, and one that crashes there is refused with a reason (`harness = false`: this binary is also its own helper, and what is
+//! switched on lasts for the whole process, so each launch of the "app" is a child process).
+
+mod common;
+
+use soundcraft_clap_host as host;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn var(name: &str) -> PathBuf {
+    std::env::var_os(name).expect(name).into()
+}
+
+/// The processes that made a plugin so far, one entry for each time.
+fn made() -> Vec<u32> {
+    std::fs::read_to_string(var("PLUGIN_FIXTURE_LOG")).unwrap_or_default().lines().map(|l| l.parse().expect("a process id")).collect()
+}
+
+/// Starts as the app does, with the fixture found: the ids of its gain and its synth.
+fn start() -> (String, String) {
+    host::isolated::enable(std::env::current_exe().expect("test binary"), Some(var("CACHE").join("scan.json")));
+    host::add_search_dir(&var("FIXTURE_DIR"));
+    let id = |name: &str| host::scan().into_iter().find(|d| d.name == name).expect("fixture").id;
+    (id("Fixture Gain"), id("Fixture Synth"))
+}
+
+fn first_launch() {
+    let (gain, synth) = start();
+    let app = std::process::id();
+    assert!(host::plugin_info(&gain).is_some());
+    let by = made();
+    assert!(by.len() == 2 && by[0] != app && by[1] == app, "a helper first, then the app ({app}): {by:?}");
+
+    assert_eq!(host::failure_reason(&synth), None, "not tried yet");
+    assert!(host::plugin_info(&synth).is_none(), "it crashes when it is made");
+    let why = host::failure_reason(&synth).expect("refused with a reason");
+    assert!(why.contains("crashed") && why.contains("Fixture"), "{why}");
+    let tried = made().len();
+    assert!(host::plugin_info(&synth).is_none() && host::instantiate(&synth).is_err());
+    assert_eq!(made().len(), tried, "a plugin that crashed isn't tried again on its own");
+    let file = host::scan().into_iter().find(|d| d.id == synth).expect("still listed").path;
+    host::rescan_file(&file).expect("read again");
+    assert!(host::plugin_info(&synth).is_none());
+    assert_eq!(made().len(), tried + 1, "but it is after a rescan");
+
+    assert!(host::instantiate(&gain).is_ok());
+    assert_eq!(made().last(), Some(&app), "a plugin in use needs no helper");
+}
+
+/// Nothing changed since the plugins were tried.
+fn next_launch() {
+    let (gain, synth) = start();
+    // The rescan in the first launch forgot the gain's try, so this launch makes it anew; the one after needs none.
+    assert!(host::plugin_info(&gain).is_some());
+    let before = made().len();
+    assert!(host::plugin_info(&synth).is_none() && host::failure_reason(&synth).is_some());
+    assert_eq!(made().len(), before, "still refused, without a helper");
+}
+
+fn third_launch() {
+    let (gain, _) = start();
+    let before = made().len();
+    assert!(host::plugin_info(&gain).is_some());
+    assert_eq!(made()[before..], [std::process::id()], "no helper for a plugin that worked before");
+}
+
+fn after_an_update() {
+    let (gain, _) = start();
+    let before = made().len();
+    assert!(host::plugin_info(&gain).is_some());
+    assert_eq!(made().len(), before + 2, "a changed plugin is tried again");
+}
+
+/// A thread that must not stand still, such as the window's, goes on while a plugin is tried, and gets it afterwards.
+fn a_window_goes_on() {
+    let (gain, synth) = start();
+    host::rescan();
+    let before = made().len();
+    host::set_waiting(false);
+    assert!(host::plugin_info(&gain).is_none() && host::instantiate(&gain).is_err(), "not there yet");
+    assert!(host::trying(&gain) && host::tries() == (1, 0));
+    assert_eq!(host::failure_reason(&gain), None, "it didn't fail");
+    // A bounce started meanwhile waits for that same try.
+    let id = gain.clone();
+    assert!(std::thread::spawn(move || host::instantiate(&id).is_ok()).join().expect("the bounce"), "nothing goes out without it");
+    assert!(!host::trying(&gain) && host::tries() == (0, 1));
+    assert!(host::plugin_info(&gain).is_some(), "and the window has it too");
+    let by = made().split_off(before);
+    assert_eq!(by.iter().filter(|&&p| p != std::process::id()).count(), 1, "one helper for both: {by:?}");
+
+    assert!(host::plugin_info(&synth).is_none() && host::trying(&synth));
+    while host::trying(&synth) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(host::plugin_info(&synth).is_none() && !host::trying(&synth), "it crashed: not tried again on its own");
+    assert!(host::failure_reason(&synth).is_some_and(|why| why.contains("crashed")));
+    host::rescan();
+    assert!(host::plugin_info(&synth).is_none() && host::trying(&synth), "but it is after a rescan");
+    assert_eq!(host::failure_reason(&synth), None, "and what the last try said is gone");
+}
+
+/// Has a plugin tried that hangs, until this process is killed.
+fn a_plugin_hangs() {
+    let (gain, _) = start();
+    host::set_waiting(false);
+    assert!(host::plugin_info(&gain).is_none() && host::trying(&gain));
+    std::thread::sleep(std::time::Duration::from_secs(60));
+}
+
+/// The app is killed while a helper tries a plugin that hangs: the helper ends too.
+fn a_killed_app_leaves_no_helper(dir: &Path, cache: &Path) {
+    let beat = cache.join("beat");
+    let beats = || std::fs::metadata(&beat).map_or(0, |m| m.len());
+    // Checks once a second, for half a minute, what the beats have come to.
+    let wait_for = |what: &str, done: &dyn Fn(u64, u64) -> bool| {
+        let mut before = beats();
+        for _ in 0..30 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let now = beats();
+            if done(before, now) {
+                return;
+            }
+            before = now;
+        }
+        panic!("{what}");
+    };
+    let mut app = app("a-plugin-hangs", dir, cache).env("PLUGIN_FIXTURE_HANG", &beat).spawn().expect("run the child");
+    wait_for("the helper makes the plugin", &|before, now| now > before);
+    app.kill().expect("kill the app");
+    let _ = app.wait();
+    wait_for("the helper ends with the app", &|before, now| now == before);
+}
+
+fn app(case: &str, dir: &Path, cache: &Path) -> Command {
+    let mut app = Command::new(std::env::current_exe().expect("test binary"));
+    app.arg(case).env("FIXTURE_DIR", dir).env("CACHE", cache).env("PLUGIN_FIXTURE_LOG", cache.join("made.log")).env("PLUGIN_FIXTURE_CRASH", "1");
+    app
+}
+
+fn launch(case: &str, dir: &Path, cache: &Path) {
+    let out = app(case, dir, cache).output().expect("run the child");
+    assert!(out.status.success(), "{case}: {:?}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+}
+
+/// Copies the fixture's folder. This process loaded the original, which Windows then keeps from being changed.
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("folder");
+    for entry in std::fs::read_dir(from).expect("fixture folder").flatten() {
+        let (from, to) = (entry.path(), to.join(entry.file_name()));
+        if from.is_dir() {
+            copy(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).expect("copy the fixture");
+        }
+    }
+}
+
+/// Makes the plugin's one file look like a newer one.
+fn touch(dir: &Path) {
+    let entry = std::fs::read_dir(dir).expect("fixture folder").flatten().next().expect("fixture").path();
+    if entry.is_dir() {
+        return touch(&entry);
+    }
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    std::fs::File::options().write(true).open(entry).and_then(|f| f.set_modified(later)).expect("touch the plugin");
+}
+
+fn main() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(code) = host::isolated::worker_main(&args) {
+        std::process::exit(code);
+    }
+    // nextest lists custom-harness tests with `--list`; each binary here is one test.
+    if args.iter().any(|a| a == "--list") {
+        println!("first_use: test");
+        return;
+    }
+    match args.first().and_then(|a| a.to_str()) {
+        Some("first-launch") => first_launch(),
+        Some("next-launch") => next_launch(),
+        Some("third-launch") => third_launch(),
+        Some("after-an-update") => after_an_update(),
+        Some("a-window-goes-on") => a_window_goes_on(),
+        Some("a-plugin-hangs") => a_plugin_hangs(),
+        _ => {
+            let cache = std::env::temp_dir().join(format!("soundcraft-clap-first-use-{}", std::process::id()));
+            let dir = cache.join("plugins");
+            copy(common::fixture_dir(), &dir);
+            for case in ["first-launch", "next-launch", "third-launch"] {
+                launch(case, &dir, &cache);
+            }
+            touch(&dir);
+            launch("after-an-update", &dir, &cache);
+            launch("a-window-goes-on", &dir, &cache);
+            touch(&dir);
+            a_killed_app_leaves_no_helper(&dir, &cache);
+            let _ = std::fs::remove_dir_all(&cache);
+            println!("first_use: ok");
+        }
+    }
+    host::shutdown();
+}

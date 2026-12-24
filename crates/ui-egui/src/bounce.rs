@@ -23,6 +23,12 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
         app.ui.say(crate::localization::text("An import is using that file: wait for it to finish, or cancel it").to_owned());
         return false;
     }
+    let later = params.clone();
+    if app.wait_for_picks(move |app| {
+        start(app, &later);
+    }) {
+        return true;
+    }
     app.take_editor_edits_for_export();
     match soundcraft_engine::cmd::bounce_job(&app.export_engine(), params) {
         Ok(job) => app.bounce = Some(job.with_background_publication()),
@@ -52,6 +58,11 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
         app.ui.say(crate::localization::text("Finish or cancel the bounce before recording").to_owned());
         return;
     }
+    // The window goes on while a helper process tries a plugin of the session, and then the bounce has it.
+    if waiting_for(job).is_some() {
+        ctx.request_repaint_after_secs(0.1);
+        return;
+    }
     let mut succeeded = false;
     let status = match job.step_for_live_session(slice(), &app.engine) {
         Ok(None) => {
@@ -70,12 +81,11 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
                 done.peak_db,
                 done.lufs
             );
+            let missing: Vec<(&str, &str)> = done.missing_plugins.iter().map(|m| (m.plugin.as_str(), m.track.as_str())).collect();
             let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();
-            match failed_plugins(&failed) {
-                // First, so a narrow window doesn't cut it off.
-                Some(failed) => format!("{failed} {bounced}"),
-                None => bounced,
-            }
+            // First, so a narrow window doesn't cut it off.
+            let said = [missing_plugins(&missing), failed_plugins(&failed), Some(bounced)];
+            said.into_iter().flatten().collect::<Vec<_>>().join(" ")
         }
         Err(e) => crate::localization::error_text(&e.to_string()),
     };
@@ -141,6 +151,30 @@ pub(crate) fn publication_command(app: &mut SoundApp, id: &str) -> Option<Result
     None
 }
 
+/// The name of the plugin a bounce that hasn't begun to render waits for.
+fn waiting_for(job: &soundcraft_engine::io::Bounce) -> Option<String> {
+    if job.progress() > 0.0 { None } else { crate::app::trying_in(job.session()) }
+}
+
+/// Says that a render went out without the plugins (name, track) that could not be loaded.
+fn missing_plugins(missing: &[(&str, &str)]) -> Option<String> {
+    match missing {
+        [] => None,
+        [(name, track)] => {
+            Some(crate::localized_format!("{name} on {track} could not be loaded, so the result is without it.", name = name, track = track))
+        }
+        many => {
+            let names: Vec<String> =
+                many.iter().map(|(name, track)| crate::localized_format!("{name} on {track}", name = name, track = track)).collect();
+            Some(crate::localized_format!(
+                "{count} plugins could not be loaded, so the result is without them: {names}.",
+                count = many.len(),
+                names = names.join(", ")
+            ))
+        }
+    }
+}
+
 /// The status line about plugins (each with its track) that dropped out of a bounce or a Commit.
 fn failed_plugins(failed: &[(&str, &str)]) -> Option<String> {
     match failed {
@@ -162,12 +196,16 @@ fn failed_plugins(failed: &[(&str, &str)]) -> Option<String> {
     }
 }
 
-/// Puts the plugins that a command's `reply` says dropped out of what it rendered on the status line.
-pub(crate) fn explain_failed_plugins(app: &mut SoundApp, reply: &Value) {
-    let named = reply["failed_plugins"].as_array().into_iter().flatten();
-    let failed: Vec<(&str, &str)> = named.filter_map(|f| Some((f["plugin"].as_str()?, f["track"].as_str()?))).collect();
-    if let Some(status) = failed_plugins(&failed) {
-        app.ui.say(status);
+/// Puts the plugins that a command's `reply` says are missing from what it rendered on the status line.
+pub(crate) fn explain_left_out_plugins(app: &mut SoundApp, reply: &Value) {
+    let named = |key: &str| -> Vec<(&str, &str)> {
+        let plugins = reply[key].as_array().into_iter().flatten();
+        plugins.filter_map(|p| Some((p["plugin"].as_str()?, p["track"].as_str()?))).collect()
+    };
+    let said = [missing_plugins(&named("missing_plugins")), failed_plugins(&named("failed_plugins"))];
+    let said: Vec<String> = said.into_iter().flatten().collect();
+    if !said.is_empty() {
+        app.ui.say(said.join(" "));
     }
 }
 
@@ -220,7 +258,13 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             ui.add(egui::ProgressBar::new(job.progress()));
             ui.horizontal(|ui| {
                 cancel |= ui.button(crate::localization::text("Cancel")).clicked();
-                ui.label(egui::RichText::new(format!("{:.0}%", job.progress() * 100.0)).color(Tokens::current().text_dim));
+                let state = match waiting_for(job) {
+                    Some(id) => {
+                        crate::localized_format!("Trying {name} before its first use", name = soundcraft_engine::cmd::hosted_plugin_name(&id))
+                    }
+                    None => format!("{:.0}%", job.progress() * 100.0),
+                };
+                ui.label(egui::RichText::new(state).color(Tokens::current().text_dim));
             });
         }
     });

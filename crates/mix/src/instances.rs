@@ -36,6 +36,39 @@ pub fn is_third_party(id: &str) -> bool {
         || id.starts_with(soundcraft_au_host::ID_PREFIX)
 }
 
+/// While it lives, whether this thread waits for a hosted plugin that a helper process tries before its first use.
+#[must_use = "the thread goes back to what it did when this is dropped"]
+pub struct TryWaiting {
+    clap: bool,
+    vst3: bool,
+}
+
+impl TryWaiting {
+    /// `false` for a thread that must not stand still, such as the window's: such a plugin is then missing until its try
+    /// ends (see [`plugin_tries`]). `true` where it must not be missing, such as an offline render.
+    pub fn set(on: bool) -> Self {
+        Self { clap: soundcraft_clap_host::set_waiting(on), vst3: soundcraft_vst3_host::set_waiting(on) }
+    }
+}
+
+impl Drop for TryWaiting {
+    fn drop(&mut self) {
+        soundcraft_clap_host::set_waiting(self.clap);
+        soundcraft_vst3_host::set_waiting(self.vst3);
+    }
+}
+
+/// Whether a helper process is trying hosted plugin `id` now, before its first use here.
+pub fn plugin_trying(id: &str) -> bool {
+    is_third_party(id) && (soundcraft_clap_host::trying(id) || soundcraft_vst3_host::trying(id))
+}
+
+/// How many hosted plugins are being tried now, and how many tries ended since the program started.
+pub fn plugin_tries() -> (usize, u64) {
+    let (clap, vst3) = (soundcraft_clap_host::tries(), soundcraft_vst3_host::tries());
+    (clap.0 + vst3.0, clap.1 + vst3.1)
+}
+
 /// Whether a hosted plugin can parse parameter text on this thread. CLAP and VST3 parsers are
 /// main-thread only; Audio Units and built-in processors parse anywhere.
 pub fn param_text_on_this_thread(id: &str) -> bool {
@@ -149,6 +182,8 @@ pub(crate) fn create_instance_for(
     ch: usize,
     offline: bool,
 ) -> Option<NewInstance> {
+    // A file must not go out without a plugin that is only being tried.
+    let _wait = offline.then(|| TryWaiting::set(true));
     let mut plugin = create_plugin(id)?;
     if offline {
         plugin.set_offline(true);

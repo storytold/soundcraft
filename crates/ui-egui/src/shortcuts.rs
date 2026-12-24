@@ -576,7 +576,7 @@ fn take_key(ctx: &egui::Context, key: Key, mods: Modifiers, kept: usize) {
 fn registered(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool {
     if let Some(id) = command_for(key, mods, mac) {
         if !crate::menus::invoke_shortcut_dialog(app, id) {
-            let _ = app.run(id, json!({}));
+            app.run_chosen(id, json!({}));
         }
         true
     } else if let Some(id) = ui_command_for(key, mods, mac) {

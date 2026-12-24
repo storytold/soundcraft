@@ -412,6 +412,12 @@ fn run(app: &mut SoundApp, id: &str, p: &Value) -> Result<Value, String> {
             let plugin = slot_plugin(app, at).ok_or_else(|| format!("{id}: no plugin in that slot"))?;
             // A window shows the plugin's parameters: without the plugin there is nothing to show.
             if crate::mix_window::plugin_info(&plugin).is_none() {
+                if soundcraft_mix::plugin_trying(&plugin) {
+                    return Err(format!("{id}: `{plugin}` has no window yet: it is being tried in a separate process before its first use"));
+                }
+                if let Some(why) = crate::mix_window::plugin_failure(&plugin) {
+                    return Err(format!("{id}: `{plugin}` has no window to show: {why}"));
+                }
                 return Err(format!("{id}: `{plugin}` is not installed, so it has no window to show"));
             }
             let (role, replaced) = app.show_plugin_window(at, keep);

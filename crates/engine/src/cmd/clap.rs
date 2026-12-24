@@ -48,6 +48,28 @@ pub(crate) fn leave_out_system_plugin_folders() {
     soundcraft_vst3_host::set_system_folders(false);
 }
 
+/// What to call the plugin `id`, also when it could not be loaded: its name, else the id.
+pub fn hosted_plugin_name(id: &str) -> String {
+    if let Some(info) = plugin_info(id) {
+        return info.name.to_string();
+    }
+    // From the last scan: naming a plugin is no reason to scan now.
+    let clap = || soundcraft_clap_host::cached()?.into_iter().find(|d| d.id == id).map(|d| d.name);
+    let vst3 = || soundcraft_vst3_host::cached()?.into_iter().find(|d| d.id == id).map(|d| d.name);
+    clap().or_else(vst3).unwrap_or_else(|| id.to_string())
+}
+
+/// What to say when [`plugin_info`] has nothing for `id`: why the plugin failed when it was tried, else that it isn't
+/// known.
+pub fn no_plugin(id: &str) -> String {
+    if soundcraft_mix::plugin_trying(id) {
+        return format!("cannot use plugin `{id}` yet: it is being tried in a separate process before its first use");
+    }
+    soundcraft_clap_host::failure_reason(id)
+        .or_else(|| soundcraft_vst3_host::failure_reason(id))
+        .map_or_else(|| format!("unknown plugin `{id}`"), |why| format!("cannot use plugin `{id}`: {why}"))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::Engine;

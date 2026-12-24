@@ -22,7 +22,7 @@ pub fn render_bus(s: &Session, bus: BusId, range: Range, block: usize) -> Vec<Ve
     render_in_memory(s, Some(bus), range, block, |_, _| {}).0
 }
 
-/// The audio, and the plugins that dropped out of it ([`MixEngine::failed_plugins`]).
+/// The audio, and the finished render, which knows the plugins that are missing from it.
 /// `after` is called behind each block, with the render and the number of samples rendered before the block.
 fn render_in_memory(
     s: &Session,
@@ -30,7 +30,7 @@ fn render_in_memory(
     range: Range,
     block: usize,
     mut after: impl FnMut(&RangeRender, usize),
-) -> (Vec<Vec<f32>>, Vec<(TrackId, usize)>) {
+) -> (Vec<Vec<f32>>, RangeRender) {
     let nch = source_channels(s, bus);
     let len = usize::try_from(range.len().max(0)).unwrap_or(0).min(MAX_RENDER_SAMPLES / nch.max(1));
     let mut out: Vec<Vec<f32>> = (0..nch).map(|_| Vec::with_capacity(len)).collect();
@@ -43,7 +43,7 @@ fn render_in_memory(
         after(&render, before);
         before = render.done;
     }
-    (out, render.failed_plugins(s))
+    (out, render)
 }
 
 /// Channels of the main mix, or of `bus` (none for an unknown bus).
@@ -97,6 +97,12 @@ impl RangeRender {
         let tmp = vec![vec![0.0f32; eng.max_block()]; nch];
         let len = if nch == 0 { 0 } else { usize::try_from(range.len().max(0)).unwrap_or(0) };
         RangeRender { eng, bus, tmp, start: range.start, done: 0, total: len, latency: 0 }
+    }
+
+    /// The hosted plugins that could not be made, so that the render is without them (see
+    /// [`MixEngine::missing_plugins`]). Known after the first block.
+    pub fn missing_plugins(&self, s: &Session) -> Vec<(TrackId, usize)> {
+        self.eng.missing_plugins(s, self.bus, self.rendered())
     }
 
     /// The engine, for tests that hand it fake hosted plugins.
@@ -321,12 +327,15 @@ pub struct PreFader {
     pub late: Vec<(Samples, Samples)>,
     /// The plugins that dropped out of the render ([`MixEngine::failed_plugins`]).
     pub failed: Vec<(TrackId, usize)>,
+    /// The plugins missing from the audio ([`RangeRender::missing_plugins`]).
+    pub missing: Vec<(TrackId, usize)>,
 }
 
 /// Render one track through its inserts (pre-fader) — Commit / Freeze.
 pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreFader {
     let mut late: Vec<(Samples, Samples)> = Vec::new();
-    let (mut audio, failed) = render_in_memory(&pre_fader_session(s, track), None, range, 1024, |render, before| {
+    let solo = pre_fader_session(s, track);
+    let (mut audio, render) = render_in_memory(&solo, None, range, 1024, |render, before| {
         // A block that ends inside the head that is taken off left nothing in the audio.
         if render.done <= render.latency {
             return;
@@ -348,7 +357,7 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreF
         let g = std::f32::consts::SQRT_2;
         audio = vec![l.iter().map(|x| x * g).collect()];
     }
-    PreFader { audio, late, failed }
+    PreFader { audio, late, failed: render.failed_plugins(&solo), missing: render.missing_plugins(&solo) }
 }
 
 /// The session in which only `track` plays, and only up to its fader.

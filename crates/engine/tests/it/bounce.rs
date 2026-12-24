@@ -1194,3 +1194,44 @@ fn a_plugin_shared_by_stems_is_named_with_the_stems_it_is_missing_from() {
     assert_eq!(r["failed_plugins"], json!([{"plugin": "Gain", "track": "Verb", "files": [file]}]));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A bounce, stems and Commit name a plugin that could not be loaded, and don't count as done without a word.
+#[test]
+fn a_render_says_which_plugins_could_not_be_loaded() {
+    use serde_json::json;
+    soundcraft_clap_host::set_system_folders(false);
+    soundcraft_vst3_host::set_system_folders(false);
+    let dir = scratch("bounce-missing-plugin");
+    let mut e = soundcraft_engine::Engine::default();
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1_f32; 9_600]; 2] };
+    let s = e.session_mut();
+    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Vox"));
+    let source = soundcraft_engine::io::add_source(s, "Vox", audio, None, FileFormat::Wav);
+    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "Vox", source, 0, 0, 9_600);
+    soundcraft_engine::edit::place_clip(s, track, clip);
+    let mix = json!({"path": dir.join("Mix.wav"), "replace": true});
+    let commands =
+        [("file.bounce_mix", mix), ("file.bounce_stems", json!({"dir": dir.join("stems")})), ("track.commit", json!({"tracks": [track.0]}))];
+    for (command, params) in &commands {
+        let reply = e.execute(command, params).unwrap();
+        assert!(reply.get("missing_plugins").is_none() && reply.get("warning").is_none(), "{command}: {reply}");
+    }
+    assert!(e.undo(), "Commit, which leaves the track it was made from out of the mix");
+    e.session_mut().track_mut(track).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:test.gone"));
+    for (command, params) in &commands {
+        let reply = e.execute(command, params).unwrap();
+        let missing = &reply["missing_plugins"];
+        assert_eq!(missing.as_array().map(Vec::len), Some(1), "{command}: {reply}");
+        assert_eq!((&missing[0]["plugin"], &missing[0]["track"]), (&json!("clap:test.gone"), &json!("Vox")));
+        assert!(reply["warning"].as_str().is_some_and(|w| w.contains("clap:test.gone on Vox")), "{command}: {reply}");
+    }
+    assert!(e.undo(), "Commit");
+    add_overflowing_track(&mut e, "Loud");
+    let (bounce, params) = &commands[0];
+    let reply = e.execute(bounce, params).unwrap();
+    let named = |key: &str| (reply[key].as_array().map(Vec::len), reply[key][0]["track"].as_str().map(str::to_owned));
+    assert_eq!((named("missing_plugins"), named("failed_plugins")), ((Some(1), Some("Vox".into())), (Some(1), Some("Loud".into()))));
+    let warning = reply["warning"].as_str().unwrap();
+    assert!(warning.contains("clap:test.gone on Vox") && warning.contains("Gain on Loud"), "neither hides the other: {warning}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

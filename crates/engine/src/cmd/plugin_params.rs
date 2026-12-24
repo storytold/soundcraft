@@ -181,7 +181,7 @@ fn plugin_params(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(value) => value.as_bool().ok_or_else(|| bad(CMD, "`probe` must be a boolean"))?,
     };
     let Some(info) = super::clap::plugin_info(&insert.plugin) else {
-        return Err(bad(CMD, format!("unknown plugin `{}`", insert.plugin)));
+        return Err(bad(CMD, super::clap::no_plugin(&insert.plugin)));
     };
     // A matching live instance supplies display text, and the value of parameters the session has
     // not stored. A stored parameter keeps the session value. An absent live value is not a reason

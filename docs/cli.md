@@ -128,8 +128,11 @@ The desktop app keeps separate scan results. Neither `mcp` nor `app` uses the CL
 
 With persistence enabled, listing plugins can use the cache. Before creating the first
 instance of a plugin ID, the CLI runs one extra helper on the selected bundle to confirm
-that it provides that ID, even after a fresh scan. This includes creating an instance
+that it provides that ID and can make an instance of it without crashing, even after a
+fresh scan. This includes creating an instance
 to read its parameters. Later instances of the same ID in that process reuse the check.
+Without persistence (including `mcp`), a plugin that crashes or hangs that helper is
+refused in the same way.
 
 A plugin that crashes the scanner or times out stays skipped across runs until one of
 those values changes or you force a rescan. If the helper reports a load error or

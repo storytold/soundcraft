@@ -614,6 +614,7 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
     } else {
         match id {
             Some("setup.preferences") => preferences_menu_enabled(app),
+            Some("edit.undo") if app.undo_takes_back_pick() => true,
             Some(CLIP_GAIN_DIALOG_COMMAND) => crate::dialogs::selected_audio_clip(&app.engine).is_some(),
             Some(i)
                 if i.starts_with("window.")
@@ -813,6 +814,7 @@ pub(crate) fn track_activation_label(session: &Session, targets: impl IntoIterat
 pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
     let e = &app.engine;
     match id? {
+        "edit.undo" if app.undo_takes_back_pick() => Some(crate::localization::text("Stop Waiting for the Plugin").into()),
         "edit.undo" => Some(e.undo_label().map_or_else(
             || crate::localization::text("Can't Undo").into(),
             |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)),
@@ -900,7 +902,9 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         return;
     }
     let params = params_for(path, id);
-    let _ = crate::dialogs::run_or_ask(app, id, params);
+    if !crate::dialogs::ask_to_save(app, id, &params) {
+        app.run_chosen(id, params);
+    }
 }
 
 /// What a menu item does that [`SoundApp::run`] cannot do for it, for a shortcut the person gave its command as well.

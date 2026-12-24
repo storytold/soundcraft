@@ -566,6 +566,19 @@ pub(crate) struct QueuedInstrumentParam {
     pub(crate) generation: u64,
 }
 
+/// A plugin picked for a slot while a helper process still tries it (`SoundApp::pick_tried`).
+pub(crate) struct WaitingPick {
+    pub plugin: String,
+    /// The slot it was picked for, and the plugin that held it then.
+    pub slot: Option<(TrackId, usize)>,
+    pub held: Option<String>,
+    /// The session it was picked in.
+    pub epoch: u64,
+    /// The newest Undo step then ([`Engine::newest_step`]).
+    pub step: Option<std::sync::Arc<soundcraft_model::Session>>,
+    pub run: Box<dyn FnOnce(&mut SoundApp)>,
+}
+
 /// A plugin window (or a hosted plugin's own editor) to open once the audio engine has the
 /// instance a command just gave `key`. The request holds for that instance only: once the document
 /// is replaced, or the slot is given another state (an Undo, another move onto it), it is dropped.
@@ -769,6 +782,12 @@ pub struct SoundApp {
     /// A plugin just picked or moved, opened once the audio engine has its instance (see
     /// [`DeferredOpen`]).
     pub(crate) pending_open: Option<DeferredOpen>,
+    /// Plugins picked that a helper process tries first (`follow_tries`).
+    pub(crate) waiting_picks: Vec<WaitingPick>,
+    /// How many tries had ended when `follow_tries` last looked.
+    pub(crate) tries_ended: u64,
+    /// The player gets the session again though it didn't change: a plugin it was missing can be made now.
+    pub(crate) player_due: bool,
     /// Plugin editors a loaded preset closes, to open again.
     pub(crate) reopening: Vec<DeferredOpen>,
     /// Slots whose window was shown before the audio engine had their plugin's instance: the

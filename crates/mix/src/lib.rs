@@ -89,8 +89,8 @@ mod threads;
 
 use automation::{Level, apply_gain, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_gain, transport_at, volume_level, with_level};
 pub use instances::{
-    INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_specs,
-    is_third_party, made_outside, param_text_on_this_thread,
+    INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, TryWaiting, create_instance, create_spec_instance, instance_specs,
+    is_third_party, made_outside, param_text_on_this_thread, plugin_tries, plugin_trying,
 };
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{
@@ -678,6 +678,28 @@ impl MixEngine {
         }
         self.busses.retain(|id, _| s.bus(*id).is_some());
         self.place_auditions();
+    }
+
+    /// The hosted plugins of `s` this engine could not make, each as its track and slot (an insert index or
+    /// [`INSTRUMENT_SLOT`]), in track order: only those on tracks heard over `range` in the main mix, or in `bus` when one is named,
+    /// and none that is bypassed or inactive. For an engine that makes its own plugins, after a block.
+    pub fn missing_plugins(&self, s: &Session, bus: Option<BusId>, range: Range) -> Vec<(TrackId, usize)> {
+        let wanted = |i: &soundcraft_model::Insert| i.active && !i.bypass && is_third_party(&i.plugin);
+        let mut out = Vec::new();
+        for t in s.tracks.iter().filter(|t| !t.inactive) {
+            let Some(strip) = self.strips.get(&t.id) else { continue };
+            if strip.instrument.is_none() && t.instrument.as_ref().is_some_and(wanted) {
+                out.push((t.id, INSTRUMENT_SLOT));
+            }
+            let slots = strip.plugins.iter().zip(&t.mixer.inserts).enumerate();
+            out.extend(slots.filter(|(_, (made, ins))| made.is_none() && ins.as_ref().is_some_and(wanted)).map(|(i, _)| (t.id, i)));
+        }
+        if !out.is_empty() {
+            let muted = |t: &Track| self.strips.get(&t.id).is_some_and(|strip| strip.muted);
+            let heard = routing::tracks_heard_in(s, bus.map_or(Route::Main, Route::Bus), range, muted);
+            out.retain(|(t, _)| heard.contains(t));
+        }
+        out
     }
 
     /// The auditions in force.

@@ -233,6 +233,10 @@ impl SoundApp {
         if !releasing_audition && let Some(result) = bounce::publication_command(self, id) {
             return result;
         }
+        // A command that names a plugin needs to know it, and answers with how it went: it waits for the plugin's try. The
+        // window's own picks come here only after it (`pick_tried`).
+        let _wait =
+            params.get("plugin").and_then(Value::as_str).is_some_and(soundcraft_mix::is_third_party).then(|| soundcraft_mix::TryWaiting::set(true));
         self.add_timeline_width(id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
@@ -374,7 +378,7 @@ impl SoundApp {
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
                 }
-                bounce::explain_failed_plugins(self, &v);
+                bounce::explain_left_out_plugins(self, &v);
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
                     "edit.paste" => self.announce_paste(&v),
