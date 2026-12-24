@@ -178,6 +178,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Issue #550: the damage in a soundtrack is a message, as a missing picture is, and not only in the result.
+    #[test]
+    fn import_video_tells_of_a_damaged_soundtrack() {
+        let mut buf = craft_audio::AudioBuffer::new(48_000, 1, 48_000);
+        for (i, s) in buf.channels[0].iter_mut().enumerate() {
+            *s = (i as f32 * 0.05).sin() * 0.25;
+        }
+        let intact = craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Flac)).unwrap();
+        let mut damaged = intact.clone();
+        damaged[intact.len() / 2] ^= 0xFF;
+        for (bytes, warns) in [(intact, false), (damaged, true)] {
+            let mut e = Engine::default();
+            let r = crate::io::import_video_bytes(&mut e, "take.flac", bytes, 0).unwrap();
+            assert_eq!(r["audio"]["warning"].is_string(), warns, "{r}");
+            assert_eq!(e.messages.iter().any(|m| m.contains("take audio.flac") && m.contains("damaged")), warns, "{:?}", e.messages);
+        }
+    }
+
     #[test]
     fn import_video_adds_a_video_track_and_survives_save_and_open() {
         let dir = std::env::temp_dir().join(format!("sc-video-import-{}", std::process::id()));

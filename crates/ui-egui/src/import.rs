@@ -1194,6 +1194,20 @@ mod tests {
         assert!(status.contains("start together"), "the reason is shown: {status}");
     }
 
+    /// Issue #550: Import Video says that a soundtrack is damaged, as Import Audio does, and the file after it in the
+    /// queue does not hide that.
+    #[test]
+    fn a_movie_with_a_damaged_soundtrack_warns_on_the_status_line() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        start_video(&mut app, json!({"path": damaged_flac("hurt-movie.flac")}));
+        start(&mut app, json!({"path": tone_wav("after-hurt-movie.wav")}));
+        settle(&mut app, &ctx);
+        assert_eq!(app.engine.session().tracks.len(), 2);
+        let status = &app.ui.status;
+        assert!(status.contains("hurt-movie audio.flac: damaged"), "{status}");
+    }
+
     /// What the status line says of the result `file.import_video` gives: a soundtrack that could not be used is a
     /// problem only when the movie has one; a movie without sound is imported plainly.
     #[test]
@@ -1205,7 +1219,8 @@ mod tests {
         assert_eq!(movie_status("silent.mp4", &silent).unwrap(), "Imported silent.mp4");
         let whole = json!({"video": {"info": {"has_audio": true}}, "audio": {}, "audio_error": null});
         assert_eq!(movie_status("whole.mp4", &whole).unwrap(), "Imported whole.mp4");
-        let damaged = json!({"video": {"info": {"has_audio": true}}, "audio": {"warning": "hurt audio.mp4: damaged in 2 place(s)"}, "audio_error": null});
+        let damaged =
+            json!({"video": {"info": {"has_audio": true}}, "audio": {"warning": "hurt audio.mp4: damaged in 2 place(s)"}, "audio_error": null});
         assert_eq!(movie_status("hurt.mp4", &damaged).unwrap_err(), "hurt audio.mp4: damaged in 2 place(s)");
     }
 

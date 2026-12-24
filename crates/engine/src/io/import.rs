@@ -558,8 +558,9 @@ pub(crate) fn prepare_movie_bytes(path: &str, bytes: Vec<u8>, rate: u32) -> Prep
 
 /// Place a prepared movie's soundtrack on a new audio track, as `import_audio_bytes` does.
 pub(crate) fn place_soundtrack(e: &mut Engine, path: &str, info: &craft_audio::AudioInfo, audio: Arc<SourceAudio>, at: Samples) -> Result<Value> {
+    let name = soundtrack_name(path);
     let metadata = metadata(info, e.session().sample_rate.hz());
-    place_import(e, &soundtrack_name(path), metadata, audio, Some(path), None, at)
+    Ok(note_damage(place_import(e, &name, metadata, audio, Some(path), None, at)?, &name, info.damaged))
 }
 
 fn decode_import_bytes(name: &str, bytes: &[u8], rate: u32) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>)> {
