@@ -551,11 +551,26 @@ fn two_folders_that_hear_one_bus_still_do_after_an_import() {
 #[test]
 fn the_new_bus_of_two_folders_is_named_after_the_one_that_the_old_bus_has_its_name_from() {
     let (mut e, mut donor) = (session(), session_with_a_folder_on_the_bus_of_its_parent());
-    e.execute("track.new", &json!({"name": "Outer"})).unwrap();
+    e.execute("track.move_to_new_folder", &json!({"tracks": ["T3"], "name": "Outer"})).unwrap();
     import(&mut e, &donor, &["Folder 1", "Outer", "T1"]);
     assert_eq!(folder_bus_name(&e, "Outer 1"), "Outer 1 Bus");
     donor.execute("track.duplicate", &json!({"tracks": ["Folder 1", "Outer", "T1"]})).unwrap();
     assert_eq!(folder_bus_name(&donor, "Outer.dup"), "Outer.dup Bus");
+}
+
+/// A track or a VCA Master here has the folder's name, so the folder comes in as `Folder 1 1`.
+#[test]
+fn an_imported_folder_that_gets_another_name_still_hears_its_tracks() {
+    for kind in ["audio", "vca"] {
+        for order in [["T1", "Folder 1"], ["Folder 1", "T1"]] {
+            let (mut e, donor) = (Engine::default(), session());
+            e.execute("track.new", &json!({"name": "Folder 1", "kind": kind})).unwrap();
+            for track in order {
+                import(&mut e, &donor, &[track]);
+            }
+            assert_eq!(output(&e, "T1"), folder_bus(&e, "Folder 1 1"), "{kind}, {order:?}");
+        }
+    }
 }
 
 /// Like an imported Aux Input.
