@@ -379,6 +379,27 @@ fn a_notch_in_the_frame_a_drag_ends_in_does_not_join_its_undo_step() {
 }
 
 #[test]
+fn a_turn_ending_in_one_window_does_not_split_the_undo_step_of_a_turn_in_the_other() {
+    let mut w = Windows::new();
+    w.app.ui.output_window = w.app.engine.session().track_by_name("Kick").map(|t| t.id);
+    let main = w.frames(Vec::new(), Vec::new(), 6);
+    let fader = place(&main, "Kick output level").expect("the Output window's fader");
+    let knob = KNOB.get().expect("a pan knob in the Mix window");
+    let level = |w: &Windows| w.app.engine.session().track_by_name("Kick").unwrap().mixer.volume_db;
+    w.frames(vec![Event::PointerMoved(fader)], vec![Event::PointerMoved(knob)], 3);
+    let before = level(&w);
+    w.frames(Vec::new(), notch(1.0), 6);
+    // The knob's turn ends between two of these.
+    for _ in 0..6 {
+        w.frames(notch(-1.0), Vec::new(), 10);
+    }
+    w.frames(Vec::new(), Vec::new(), 40);
+    assert!(level(&w) < before);
+    w.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(level(&w), before, "undo takes back the fader's whole turn");
+}
+
+#[test]
 fn a_knob_turned_in_the_mix_window_does_not_hold_the_main_windows_fader() {
     let mut w = Windows::new();
     w.app.ui.output_window = w.app.engine.session().track_by_name("Kick").map(|t| t.id);
@@ -401,7 +422,7 @@ fn a_knob_turned_in_the_mix_window_does_not_hold_the_main_windows_fader() {
     w.frames(Vec::new(), notch(-1.0), 2);
     assert!(held(&w));
     soundcraft_ui_egui::mix_window::separate_closed(&mut w.app);
-    w.frames(Vec::new(), Vec::new(), 2);
+    w.frames(Vec::new(), Vec::new(), 1);
     assert!(!held(&w));
 }
 

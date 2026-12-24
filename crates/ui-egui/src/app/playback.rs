@@ -650,19 +650,21 @@ impl SoundApp {
             self.wheel_holds = None;
             self.write_pass.held_over_wrap = false;
         }
-        if ctx.input(|i| i.pointer.any_down()) {
-            // A fader held from here on is held by the mouse.
-            self.wheel_holds = None;
+        if ctx.input(|i| i.pointer.any_down()) && self.wheel_holds.take().is_some() {
+            // A fader held from here on is held by the mouse, and was not over a wrap the wheel's was.
+            self.write_pass.held_over_wrap = false;
         }
-        // A drag in the main window has a step of its own by now.
-        if ended && !self.pointer_down {
+        // A drag in the main window, or a turn in the other window, has a step of its own by now.
+        let other = if ctx.viewport_id() == egui::ViewportId::ROOT { crate::mix_window::separate_viewport() } else { egui::ViewportId::ROOT };
+        let other_turns = self.ui.mix_separate && crate::widgets::wheel_turning(ctx, other);
+        if ended && !self.pointer_down && !other_turns {
             self.end_idle_merge();
         }
     }
 
     /// After them: notes whether this window's wheel is turning one, and which wheel holds the fader.
     pub(crate) fn end_wheel(&mut self, ctx: &egui::Context) {
-        self.wheel_turning |= crate::widgets::wheel_turning(ctx);
+        self.wheel_turning |= crate::widgets::wheel_turning(ctx, ctx.viewport_id());
         if crate::widgets::wheel_moved_fader(ctx) {
             self.wheel_holds = Some(ctx.viewport_id());
         }

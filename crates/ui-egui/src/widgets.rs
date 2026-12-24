@@ -349,8 +349,8 @@ struct WheelRun {
 }
 
 /// Each viewport (the main window, the separate Mix window) has its own pointer, wheel and clock.
-fn wheel_run_id(ctx: &egui::Context) -> egui::Id {
-    egui::Id::unique(("wheel_run", ctx.viewport_id()))
+fn wheel_run_id(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique(("wheel_run", viewport))
 }
 
 /// The notches of wheel in an event, `y` positive for a turn away from you. A notch is one line; a
@@ -379,7 +379,7 @@ fn points_per_notch(ctx: &egui::Context) -> f32 {
 /// with `on` false (Preferences › Mixing), they leave the wheel alone. A mouse button ends a run: what
 /// it presses is a gesture of its own. Returns whether a control's run just ended.
 pub(crate) fn begin_wheel(ctx: &egui::Context, on: bool) -> bool {
-    let id = wheel_run_id(ctx);
+    let id = wheel_run_id(ctx.viewport_id());
     let per_line = points_per_notch(ctx);
     let before = ctx.data(|d| d.get_temp::<WheelRun>(id));
     let (now, turned) = ctx.input(|i| (i.time, i.events.iter().fold(Vec2::ZERO, |sum, e| sum + wheel_notches(e, per_line))));
@@ -407,14 +407,14 @@ pub(crate) fn begin_wheel(ctx: &egui::Context, on: bool) -> bool {
     before.is_some_and(|r| r.owner.is_some()) && !owned
 }
 
-/// Whether a run of wheel turns on a fader or knob is on in this viewport.
-pub(crate) fn wheel_turning(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<WheelRun>(wheel_run_id(ctx))).is_some_and(|r| r.owner.is_some())
+/// Whether a run of wheel turns on a fader or knob is on in `viewport`.
+pub(crate) fn wheel_turning(ctx: &egui::Context, viewport: egui::ViewportId) -> bool {
+    ctx.data(|d| d.get_temp::<WheelRun>(wheel_run_id(viewport))).is_some_and(|r| r.owner.is_some())
 }
 
 /// Whether the wheel moved a fader in this viewport in this pass.
 pub(crate) fn wheel_moved_fader(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<WheelRun>(wheel_run_id(ctx))).is_some_and(|r| r.moved_fader)
+    ctx.data(|d| d.get_temp::<WheelRun>(wheel_run_id(ctx.viewport_id()))).is_some_and(|r| r.moved_fader)
 }
 
 /// Whole steps the wheel turned the control `resp` this pass, at `coarse` steps a notch or `fine`
@@ -423,7 +423,7 @@ fn wheel_steps(ui: &Ui, resp: &Response, coarse: f32, fine: f32) -> f32 {
     if !resp.hovered() {
         return 0.0;
     }
-    let id = wheel_run_id(ui.ctx());
+    let id = wheel_run_id(ui.ctx().viewport_id());
     let Some(mut run) = ui.data(|d| d.get_temp::<WheelRun>(id)) else { return 0.0 };
     if std::mem::take(&mut run.claimable) {
         run.owner = Some(resp.id);
@@ -705,7 +705,7 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
     if to == db {
         return None;
     }
-    let run = wheel_run_id(ui.ctx());
+    let run = wheel_run_id(ui.ctx().viewport_id());
     if let Some(turned) = ui.data(|d| d.get_temp::<WheelRun>(run)) {
         ui.data_mut(|d| d.insert_temp(run, WheelRun { moved_fader: true, ..turned }));
     }

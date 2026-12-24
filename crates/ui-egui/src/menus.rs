@@ -953,6 +953,17 @@ fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Valu
     crate::plugin_windows::command(app, id, p).or_else(|| crate::video_window::command(app, id, p))
 }
 
+/// `ui.wheel_controls`. As for `ui.sends_default`, no `enabled` reads the value back, and a wrong type
+/// is an error.
+fn wheel_controls(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    match p.get("enabled") {
+        None => {}
+        Some(Value::Bool(on)) => app.ui.wheel_controls = *on,
+        Some(other) => return Err(format!("`enabled` must be true or false, not {other}")),
+    }
+    Ok(json!({"enabled": app.ui.wheel_controls}))
+}
+
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == "ui.agent_settings" {
         return Some(agent_settings(app, p));
@@ -1286,15 +1297,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.sends_default = level;
             json!({"level": level.id()})
         }
-        "ui.wheel_controls" => {
-            // As for `ui.sends_default`: no `enabled` reads the value back, and a wrong type is an error.
-            match p.get("enabled") {
-                None => {}
-                Some(Value::Bool(on)) => app.ui.wheel_controls = *on,
-                Some(other) => return Some(Err(format!("`enabled` must be true or false, not {other}"))),
-            }
-            json!({"enabled": app.ui.wheel_controls})
-        }
+        "ui.wheel_controls" => return Some(wheel_controls(app, p)),
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {
                 if let (Some(obj), Some(patch)) = (cur.as_object_mut(), p.as_object()) {

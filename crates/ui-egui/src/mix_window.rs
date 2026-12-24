@@ -106,6 +106,9 @@ pub(crate) fn separate_viewport() -> egui::ViewportId {
 pub fn separate_closed(app: &mut SoundApp) {
     app.ui.mix_separate = false;
     app.ui.window = crate::MainWindow::Mix;
+    if app.wheel_holds == Some(separate_viewport()) {
+        app.wheel_holds = None;
+    }
 }
 
 /// A `Move to` or `Copy to` list of destinations, scrolled when it is taller than the window
