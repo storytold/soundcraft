@@ -792,3 +792,68 @@ fn a_track_without_clips_still_holds_a_segment() {
     assert_eq!((samples(length(0)), samples(length(1))), (1_500, 1_500), "silence as long as the other track");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A song with trimmed clips, a gap and overlapping clips. `edited` adds clip gain, fades and a crossfade.
+fn song(format: ChannelFormat, edited: bool) -> Engine {
+    let mut e = engine(format, &[(100, 4_000, 0), (4_100, 4_000, 5_000), (7_100, 3_000, 9_000), (15_000, 4_000, 200)]);
+    if edited {
+        let clips = clips_of(&mut e);
+        (clips[0].fade_in.len, clips[0].fade_in.shape) = (300, FadeShape::Linear);
+        (clips[1].fade_out.len, clips[1].fade_out.shape) = (1_000, FadeShape::EqualPower);
+        (clips[2].fade_in.len, clips[2].fade_in.shape) = (1_000, FadeShape::EqualPower);
+        (clips[2].fade_out.len, clips[2].fade_out.shape) = (700, FadeShape::Linear);
+        clips[1].gain_db = -6.0;
+        clips[3].gain_db = 4.5;
+    }
+    e
+}
+
+/// Import every track of the AAF at `path` into a new session, looking for its audio in `media_dir`.
+fn import(path: &std::path::Path, media_dir: &std::path::Path) -> Engine {
+    let mut e = Engine::default();
+    let preview = e.execute("file.preview_aaf", &json!({"path": path, "media_dir": media_dir})).unwrap();
+    let all: Vec<usize> = (0..preview["tracks"].as_array().unwrap().len()).collect();
+    e.execute("file.import_aaf", &json!({"plan": preview["plan"], "media_dir": media_dir, "selected": all})).unwrap();
+    e
+}
+
+/// The mix of `a` minus the mix of `b` is below -100 dBFS, where the rounding of 24-bit audio and of the mix ends up.
+fn assert_cancels(a: &Engine, b: &Engine, what: &str) {
+    let range = soundcraft_time::Range::new(0, 24_000);
+    let [a, b] = [a, b].map(|e| soundcraft_mix::render_range(e.session(), range, 512));
+    assert_eq!(a.len(), b.len(), "{what}");
+    assert!(a.iter().flatten().any(|x| x.abs() > 0.1), "{what}: there is something to hear");
+    let left = a.iter().zip(&b).flat_map(|(a, b)| a.iter().zip(b)).fold(0f32, |most, (x, y)| most.max((x - y).abs()));
+    assert!(left < 1e-5, "{what}: {left} is left");
+}
+
+#[test]
+fn an_exported_song_comes_back_the_same() {
+    let dir = scratch("round-trip");
+    let path = dir.join("Song.aaf");
+    let mut e = song(ChannelFormat::Mono, true);
+    export(&mut e, &path, json!({"audio": "embedded"}));
+    assert_cancels(&e, &import(&path, &dir), "embedded audio");
+
+    // Fades and clip gain with separate audio files are not imported yet, so this one has none.
+    let mut e = song(ChannelFormat::Mono, false);
+    let path = dir.join("Files.aaf");
+    export(&mut e, &path, json!({"audio": "files"}));
+    assert_cancels(&e, &import(&path, &dir.join("Files Audio Files")), "audio files");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The two sides of a stereo track come back as two mono tracks, which cancel once panned apart.
+#[test]
+fn an_exported_stereo_track_comes_back_as_its_two_sides() {
+    let dir = scratch("round-trip-stereo");
+    let path = dir.join("Song.aaf");
+    let mut e = song(ChannelFormat::Stereo, true);
+    export(&mut e, &path, json!({"audio": "embedded"}));
+    let mut back = import(&path, &dir);
+    for (track, side) in back.session_mut().tracks.iter_mut().zip([-1.0, 1.0]) {
+        track.mixer.pan = vec![side];
+    }
+    assert_cancels(&e, &back, "stereo");
+    std::fs::remove_dir_all(dir).unwrap();
+}
