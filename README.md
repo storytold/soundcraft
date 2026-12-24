@@ -305,7 +305,7 @@ very welcome, in the issues or on Discord.
 
 ```sh
 brew install --cask soundcraft    # the app
-brew install soundcraft-cli       # the command-line tool
+brew install soundcraft-cli       # the command-line tool (built from source on Intel Macs)
 ```
 
 ### Windows
