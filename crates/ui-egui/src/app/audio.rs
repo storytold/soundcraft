@@ -99,6 +99,16 @@ impl SoundApp {
     /// Stop recording, keeping the take, when the input device or the disk fails, and say as soon
     /// as a slow disk loses input.
     pub(super) fn watch_input(&mut self) {
+        // What a recording that ended before this check left to report is reported by it; a fault
+        // after that is no longer the recording's, and says what it is.
+        let just_ended = self.take_just_ended;
+        self.check_input();
+        if just_ended {
+            self.take_just_ended = false;
+        }
+    }
+
+    fn check_input(&mut self) {
         let recording = self.engine.transport.recording;
         let Some(r) = &mut self.recorder else { return };
         let Some(trouble) = r.trouble() else {
@@ -124,8 +134,8 @@ impl SoundApp {
                 self.recorder_failed = true;
                 (what, crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine."))
             }
-            Trouble::Disk(what) if !recording && self.take_unread => {
-                // Another fault of a recording that already ended with a take it couldn't read back:
+            Trouble::Disk(what) if !recording && self.take_unread && self.take_just_ended => {
+                // Another fault of the recording that just ended with a take it couldn't read back:
                 // its status says what becomes of the take, and "record again" would be refused.
                 log::warn!("audio input: {what}");
                 return;

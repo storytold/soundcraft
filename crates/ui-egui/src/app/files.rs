@@ -25,6 +25,7 @@ impl SoundApp {
         // A plan kept from a Stop that couldn't read a take is the old session's.
         self.take_plan = None;
         self.take_unread = false;
+        self.take_just_ended = false;
         self.take_unsaved = false;
         self.file_drops.forget_times();
         #[cfg(any(unix, windows))]
@@ -56,7 +57,7 @@ impl SoundApp {
         self.last_autosave = Some(std::time::Instant::now());
         self.capture_plugin_states();
         let said = self.failed_autosave_said();
-        if !self.autosave_to(&dir)
+        if !self.autosave_to(&dir, None)
             && let Some(said) = said
         {
             self.ui.status = said;
@@ -95,12 +96,14 @@ impl SoundApp {
         w.write(self.engine.session_arc(), self.engine.path.clone(), self.take_plan.clone());
     }
 
-    /// Write the session to its own folder under `root` and wait for it; false when that failed.
+    /// Write the session to its own folder under `root` and wait for it, for ever without a `limit`;
+    /// false when that failed, or took longer than the limit (the write goes on in the background,
+    /// and the take plan counts as not saved until a later write says it is).
     /// A failed write leaves the revision unwritten, so the next frame's autosave tries it again.
-    fn autosave_to(&mut self, root: &std::path::Path) -> bool {
+    fn autosave_to(&mut self, root: &std::path::Path, limit: Option<std::time::Duration>) -> bool {
         self.queue_autosave(root.to_path_buf());
         let Some(w) = &self.autosaver else { return false };
-        let written = w.flush();
+        let written = limit.map_or_else(|| w.flush(), |limit| w.flush_within(limit));
         self.take_unsaved = written.is_err() && self.take_plan.is_some();
         if let Err(e) = &written {
             self.autosaved_rev = 0;
@@ -125,7 +128,13 @@ impl SoundApp {
 
     /// Autosave now, if the app has an autosave folder.
     pub(super) fn write_autosave(&mut self) -> bool {
-        self.autosave_dir.clone().is_some_and(|root| self.autosave_to(&root))
+        self.autosave_dir.clone().is_some_and(|root| self.autosave_to(&root, None))
+    }
+
+    /// [`Self::write_autosave`], giving up after `limit`: for a window that must keep answering
+    /// while a disk that stalls instead of failing is waited on.
+    pub(super) fn write_autosave_within(&mut self, limit: std::time::Duration) -> bool {
+        self.autosave_dir.clone().is_some_and(|root| self.autosave_to(&root, Some(limit)))
     }
 
     /// With no autosave folder nothing can keep the plan of a take waiting to be placed, and no

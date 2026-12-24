@@ -2,6 +2,9 @@ use super::audio::{age_meters, feed_meter};
 use super::plugins::failed_plugin_status;
 use super::{Gesture, MainWindow, MeterDisplay, Range, Samples, SoundApp, TrackId, TransportRequest, json};
 
+/// How long Stop and Record wait for the autosave to write the plan of a take waiting to be placed.
+const WAITING_TAKE_SAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Whether another automation-write pass is due: the transport moved at least
 /// `step` since `last` in either direction. `last == i64::MIN` marks "never
 /// written", so the first pass after (re)start is always due. Saturating
@@ -385,6 +388,7 @@ impl SoundApp {
     fn finish_recording(&mut self) {
         self.engine.transport.recording = false;
         self.take_unread = false;
+        self.take_just_ended = false;
         self.take_unsaved = false;
         let midi_pass = self.end_midi_pass();
         if let Some(p) = &self.player {
@@ -432,6 +436,7 @@ impl SoundApp {
         let passes = passes.max().unwrap_or(0);
         let waiting = self.take_plan.is_some();
         self.take_unread = waiting;
+        self.take_just_ended = waiting;
         // With no autosave folder the plan can't be kept past this Stop either.
         let unkept = self.drop_plan_without_autosave();
         let ids = placed.clips;
@@ -497,10 +502,12 @@ impl SoundApp {
 
     /// Write the plan of the take waiting to be placed to the autosave now, since quitting only
     /// helps once it is on disk for the next launch. On failure, what to tell the user: to fix the
-    /// autosave before quitting, and why it failed.
+    /// autosave before quitting, and why it failed. A disk that stalls instead of failing is waited
+    /// on for [`WAITING_TAKE_SAVE_LIMIT`] only: then it counts as a failure, so Stop and Record
+    /// still answer, and the write goes on in the background.
     fn save_waiting_take_plan(&mut self) -> Result<(), String> {
         self.capture_plugin_states();
-        if self.write_autosave() { Ok(()) } else { Err(std::mem::take(&mut self.ui.status)) }
+        if self.write_autosave_within(WAITING_TAKE_SAVE_LIMIT) { Ok(()) } else { Err(std::mem::take(&mut self.ui.status)) }
     }
 
     /// While playing, record volume automation from fader positions for tracks in Write mode, and
@@ -1583,6 +1590,24 @@ mod tests {
             assert!(after_notice.starts_with(&notice), "{after_notice}");
             assert!(!later.contains("take") && !later.contains("Something else"), "{later}");
         }
+    }
+
+    /// Only the disk fault of the recording that just ended is left out of the status: once the input has been
+    /// checked since that Stop, a later one is said, though a take still waits.
+    #[test]
+    fn a_disk_fault_after_the_stop_is_said_once_the_input_was_checked() {
+        use soundcraft_playback::record::Trouble;
+        let (mut app, dir) = app_whose_take_waits("disk-fault-after-stop", true);
+        let notice = app.ui.status.clone();
+        app.input_failed(Trouble::Disk("a write of the ended recording failed".into()));
+        let same_stop = app.ui.status.clone();
+        app.watch_input();
+        app.input_failed(Trouble::Disk("Vox_02.wav: Input/output error".into()));
+        let later = app.ui.status.clone();
+        app.close_autosave();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(same_stop, notice, "the fault of the recording that just ended leaves the notice alone");
+        assert!(later.contains("Audio input: ") && later.contains("Vox_02.wav"), "{later}");
     }
 
     /// An autosave tried again after the one at Stop failed fails too, a moment later or with the one every two

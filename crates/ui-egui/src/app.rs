@@ -58,6 +58,7 @@ impl SoundApp {
             lost_shown: 0,
             take_plan: None,
             take_unread: false,
+            take_just_ended: false,
             take_unsaved: false,
             ui: UiState::default(),
             document_command_status: None,
