@@ -52,6 +52,7 @@ craft-automation = { workspace = true, features = ["agents", "ui"] }
 craft-control = { workspace = true, features = ["agents"] }
 
 [dev-dependencies]
+craft-aaf.workspace = true
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
 tempfile = "3"
 
