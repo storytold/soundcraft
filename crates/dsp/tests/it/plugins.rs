@@ -319,6 +319,30 @@ fn pitch_shifter_moves_pitch() {
 }
 
 #[test]
+fn a_pitch_shifter_back_at_no_shift_plays_the_sound_as_it_was() {
+    let mut rng = 1u32;
+    let noise: Vec<f32> = (0..96_000)
+        .map(|_| {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (rng >> 16) as f32 / 65_536.0 - 0.5
+        })
+        .collect();
+    // Shifted for different times, so that the read heads stop in different places.
+    for shifted in [20, 31, 43] {
+        let mut p = prepared("pitch_shifter");
+        p.reset();
+        p.set_param("semitones", 2.0);
+        let first = shifted * BLOCK;
+        let mut out = run(p.as_mut(), &[noise[..first].to_vec()]).remove(0);
+        p.set_param("semitones", 0.0);
+        out.extend(run(p.as_mut(), &[noise[first..].to_vec()]).remove(0));
+        let late = p.latency();
+        let off = (72_000..96_000).fold(0.0f32, |m, i| m.max((out[i] - noise[i - late]).abs()));
+        assert!(off < 1e-4, "after {shifted} blocks: {off} off");
+    }
+}
+
+#[test]
 fn reverb_has_tail_and_decays() {
     for id in ["room_reverb", "plate_reverb"] {
         let mut p = prepared(id);
