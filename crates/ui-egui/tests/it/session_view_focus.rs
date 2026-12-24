@@ -400,3 +400,24 @@ fn space_then_home_in_one_pass_reveals_the_start_only_once_the_transport_has_sto
     assert_eq!(app.engine.undo_history(), undo);
     assert_eq!(focused(&h), edit_view());
 }
+
+/// Whether the view keeps a Tab goes by the Shift of that press, also when Shift changed in the same frame.
+#[test]
+fn a_shift_that_changes_in_the_frame_of_the_tab_counts() {
+    let (shift, none) = (Modifiers::SHIFT, Modifiers::NONE);
+    let tab = |modifiers| [true, false].map(|pressed| Event::Key { key: Key::Tab, physical_key: None, pressed, repeat: false, modifiers });
+    let stays = |shift_before: bool, modifiers: Modifiers| {
+        let mut h = harness();
+        let end = kick_clips(&h).into_iter().map(|clip| clip.2).max().unwrap();
+        select(&mut h, json!({"tracks": ["Kick"], "start": 0, "end": end, "exact": true}));
+        if shift_before {
+            h.input_mut().events.push(Event::ModifiersChanged(shift));
+            h.run_steps(3);
+        }
+        h.input_mut().events.push(Event::ModifiersChanged(modifiers));
+        h.input_mut().events.extend(tab(modifiers));
+        h.run_steps(3);
+        focused(&h) == edit_view()
+    };
+    assert_eq!((stays(false, shift), stays(true, none)), (false, true), "Shift+Tab leaves the tracks, Tab stays");
+}
