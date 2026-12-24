@@ -702,15 +702,12 @@ fn a_key_of_a_command_with_several_is_taken_from_it_and_comes_back() {
 fn the_dialog_asks_before_it_takes_a_key_from_a_command_with_several() {
     let mut h = dialog(demo(), "window.shortcuts");
     for time in ["first", "second"] {
-        // The dialog opens again once a tool key is taken, to show the key gone from its row: on its full list.
-        search(&mut h, "window.shortcuts");
         edit(&mut h, "window.shortcuts");
         press(&mut h, Modifiers::NONE, Key::F8);
         assert_eq!(h.state().ui.shortcuts, keymap::Rebinds::default(), "the {time} time: nothing changed yet");
         click(&mut h, "Take It");
         assert_eq!(serde_json::to_value(&h.state().ui.shortcuts).unwrap(), json!({"window.shortcuts": ["F8"]}), "the {time} time");
         if time == "first" {
-            search(&mut h, "window.shortcuts");
             click(&mut h, &format!("Restore the default for {}", keymap::label_of("window.shortcuts")));
         }
     }
@@ -739,7 +736,7 @@ fn a_fixed_row_follows_the_keys_taken_from_it_in_the_dialog() {
         host.set_json_field(&ctx, id, "search", json!("")).unwrap();
         h.run_steps(3);
         let rows: Vec<String> = h
-            .query_all_by_label_contains(&tool)
+            .query_all_by_label_contains(&format!("{tool}: "))
             .filter_map(|n| egui_kittest::kittest::NodeT::accesskit_node(&n).label().map(|l| l.to_string()))
             .collect();
         let host = &mut h.state_mut().framework_dialogs;
@@ -759,6 +756,35 @@ fn a_fixed_row_follows_the_keys_taken_from_it_in_the_dialog() {
     search(&mut h, "window.shortcuts");
     click(&mut h, &format!("Restore the default for {}", keymap::label_of("window.shortcuts")));
     assert!(fixed_keys(&mut h).contains("F8"), "and is again once the other command lets it go");
+}
+
+/// A key taken from a command that keeps its keys leaves the dialog as it is: its search, and each step of its undo.
+#[test]
+fn taking_a_fixed_key_keeps_the_search_and_the_undo_of_the_dialog() {
+    let mut h = dialog(demo(), "window.shortcuts");
+    let ranks = |h: &Harness<'_, SoundApp>| h.state().ui.shortcuts.shortcut_of("window.shortcuts");
+    let searching =
+        |h: &Harness<'_, SoundApp>| h.query_by_label(&cell(h, "window.shortcuts")).is_some() && h.query_by_label(&cell(h, "session.save")).is_none();
+    let undo = |h: &mut Harness<'_, SoundApp>| {
+        h.query_all_by_label("Undo").last().expect("the dialog's Undo").click();
+        h.run_steps(4);
+    };
+    edit(&mut h, "window.shortcuts");
+    press(&mut h, CMD_ALT, Key::K);
+    edit(&mut h, "window.shortcuts");
+    press(&mut h, Modifiers::NONE, Key::F8);
+    click(&mut h, "Take It");
+    assert_eq!(ranks(&h).as_deref(), Some("F8"));
+    assert!(searching(&h), "the search is still there");
+    assert!(!h.state().ui.shortcuts.shortcut_of("edit.tool").is_some_and(|keys| keys.contains("F8")), "F8 left Edit Tool");
+
+    undo(&mut h);
+    assert_eq!(ranks(&h).as_deref(), Some("Cmd+Alt+K"), "the take goes back");
+    assert!(h.state().ui.shortcuts.shortcut_of("edit.tool").is_some_and(|keys| keys.contains("F8")), "and Edit Tool has F8 again");
+    assert!(searching(&h));
+    undo(&mut h);
+    assert_eq!(ranks(&h), None, "so does the first change");
+    assert!(searching(&h));
 }
 
 /// Play, Stop and Play/Stop have Space by default. One of them given other keys, as well as Space or instead of it,
