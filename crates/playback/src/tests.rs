@@ -3663,6 +3663,8 @@ fn what_moves_with_a_value_set_while_stopped_counts_when_a_block_hands_it_over()
         let mut side = Side::new(48_000.0, channel().1);
         let late = Arc::new(Mutex::new(Vec::new()));
         side.add_editor(k, Box::new(Late(false, late.clone(), with_a_block)));
+        late.lock().unwrap().push(("7".to_string(), 1.0));
+        assert!(side.editor_edits().is_empty(), "what it loaded with is its own");
         side.value_set(k);
         for _ in 0..3 {
             assert!(side.editor_edits().is_empty(), "stopped: nothing handed over yet");

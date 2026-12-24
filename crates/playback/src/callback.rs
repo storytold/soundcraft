@@ -1309,6 +1309,8 @@ pub(crate) struct Heard {
     /// A value was set and nothing was read since: a frame can come later than `AFTER_SET`, and
     /// where the plugin hands its edits over with a block, so can the first one while stopped.
     set_unread: bool,
+    /// The plugin has reported something: the values it announces after loading are behind it.
+    reported: bool,
     /// The window closed without a last report, and the plugin hands its edits over with a block:
     /// while the transport is stopped the next one can be a long time off.
     closed_unread: bool,
@@ -1427,8 +1429,10 @@ impl Side {
             let is_open = e.is_open();
             let set_unread = heard.set_unread;
             let set_here = set_unread || heard.set.is_some_and(|at| at.elapsed() < AFTER_SET);
-            // A plugin that hands its edits over with a block has nothing to read until one runs.
-            heard.set_unread = set_unread && edits.is_empty() && e.edits_come_with_a_block();
+            // A plugin that hands its edits over with a block has nothing to read until one runs. Its
+            // first report may be the values it loaded with, so that one isn't waited for.
+            heard.set_unread = set_unread && heard.reported && edits.is_empty() && e.edits_come_with_a_block();
+            heard.reported |= !edits.is_empty();
             let from_window = ((is_open || heard.was_open) && settled) || heard.closed_unread;
             heard.closed_unread = from_window && !is_open && edits.is_empty() && e.edits_come_with_a_block();
             if from_window || set_here {

@@ -26,12 +26,14 @@ fn main() {
         ("clap:org.soundcraft.test.reporter", "audio", "7"),
         ("clap:org.soundcraft.test.reporter-synth", "instrument", "12"),
     ] {
-        reports_while_loading_leave_the_stored_value(id, kind, param);
+        for slider_first in [false, true] {
+            reports_while_loading_leave_the_stored_value(id, kind, param, slider_first);
+        }
     }
     println!("plugin_reports: ok");
 }
 
-fn reports_while_loading_leave_the_stored_value(id: &str, kind: &str, param: &str) {
+fn reports_while_loading_leave_the_stored_value(id: &str, kind: &str, param: &str, slider_first: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = json!({"path": dir.path().join("song.scraft").to_string_lossy()});
     let mut e = Engine::default();
@@ -56,6 +58,15 @@ fn reports_while_loading_leave_the_stored_value(id: &str, kind: &str, param: &st
         },
         SoundApp::new(e, Some(player), Services::default()),
     );
+    if slider_first {
+        // Another of its values set while stopped, a while before the first block.
+        settle(&mut h);
+        let track = h.state().engine.session().tracks[0].id;
+        let slot = if kind == "instrument" { soundcraft_mix::INSTRUMENT_SLOT } else { 0 };
+        h.state().player().unwrap().value_set(track, slot);
+        settle(&mut h);
+        settle(&mut h);
+    }
     // CLAP plugins report from `process`, so the instance has to play.
     h.state().player().unwrap().play(0, None, None);
     settle(&mut h);
