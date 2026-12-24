@@ -126,9 +126,16 @@ fn same_material(clips: &[Clip], a: &Clip, b: &Clip) -> bool {
 fn pieces(clips: &[Clip], a: &Clip, b: &Clip) -> bool {
     if let (ClipContent::Audio { offset: o1, .. }, ClipContent::Audio { offset: o2, .. }) = (&a.content, &b.content)
         && o1 != o2
-        && o1.saturating_sub(*o2).checked_rem(a.length) == Some(0)
     {
-        return true;
+        // How many of their lengths apart; a stretched piece plays more or less of the recording than it is long, and each
+        // split rounds that to a sample.
+        let apart = o1.saturating_sub(*o2).unsigned_abs() as f64;
+        let played = a.length as f64 / a.stretch;
+        let count = (apart / played).round();
+        let rounded = if (a.stretch - 1.0).abs() < 1e-9 { 0.0 } else { count };
+        if count >= 1.0 && (apart - count * played).abs() <= rounded {
+            return true;
+        }
     }
     // A split copy leaves pieces that start at different places in it, so a longer clip with the very same material is no whole
     // copy of theirs: it is a copy that was pulled out longer, or one that an import brought to a slower part of the song.
@@ -545,8 +552,9 @@ mod tests {
     #[test]
     fn unloop_keeps_the_halves_of_audio_copies_split_in_the_middle() {
         // With every copy split, no whole one is left to compare with.
-        for (cuts, left) in [(&[250][..], 3), (&[50, 150, 250], 6)] {
+        for (cuts, left, stretch) in [(&[250][..], 3, 1.0), (&[50, 150, 250], 6, 1.0), (&[50, 150, 250], 6, 1.5), (&[50, 150, 250], 6, 0.7)] {
             let (mut e, t, ids) = engine_with(&[(0, 100, 0)]);
+            e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips[0].stretch = stretch;
             e.execute("clip.loop", &json!({"clip": ids[0].0, "count": 3})).unwrap();
             for at in cuts {
                 crate::edit::separate_at(e.session_mut(), t, *at);
