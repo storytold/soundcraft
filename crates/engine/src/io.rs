@@ -3261,24 +3261,27 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
 /// place. A source whose file is in another folder (a missing one still looked for in the folder the
 /// session was saved from) keeps no name here.
 fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
-    // The versions share most of their files.
+    // The versions share most of their files and folders, so each path is put together once.
     let mut paths = std::collections::HashSet::new();
+    let mut others: std::collections::HashMap<&Path, std::collections::HashSet<&str>> = std::collections::HashMap::new();
     for s in std::iter::once(e.session()).chain(e.kept_docs()) {
         // An older version can be from before Save As, with its files beside the session it was then,
         // or from before the first save, when only a file with a full path is on disk.
         let open = std::ptr::eq(s, e.session());
+        let own = open || s.folder.as_deref() == Some(dir);
+        let mut other = s.folder.as_deref().filter(|_| !own).map(|folder| others.entry(folder).or_default());
         for src in s.sources.iter().filter(|src| !linked(src)) {
-            match s.folder.as_deref() {
-                _ if open || Path::new(&src.path).is_absolute() => paths.insert(std::borrow::Cow::Borrowed(src.path.as_str())),
-                Some(folder) if folder == dir => paths.insert(std::borrow::Cow::Borrowed(src.path.as_str())),
-                Some(folder) => {
-                    // A relative folder is taken from the one this program runs in, not from `dir`.
-                    let folder = std::path::absolute(Path::new(".").join(folder)).unwrap_or_else(|_| folder.to_path_buf());
-                    paths.insert(std::borrow::Cow::Owned(folder.join(&src.path).to_string_lossy().into_owned()))
-                }
-                None => false,
-            };
+            if own || Path::new(&src.path).is_absolute() {
+                paths.insert(std::borrow::Cow::Borrowed(src.path.as_str()));
+            } else if let Some(other) = &mut other {
+                other.insert(src.path.as_str());
+            }
         }
+    }
+    for (folder, files) in others {
+        // A relative folder is taken from the one this program runs in, not from `dir`.
+        let folder = std::path::absolute(Path::new(".").join(folder)).unwrap_or_else(|_| folder.to_path_buf());
+        paths.extend(files.into_iter().map(|file| std::borrow::Cow::Owned(folder.join(file).to_string_lossy().into_owned())));
     }
     // Hundreds of files share a folder, and looking one up goes to the disk.
     let mut folders = std::collections::HashMap::new();
