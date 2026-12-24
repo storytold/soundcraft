@@ -96,6 +96,29 @@ fn an_instrument_follows_its_lane_and_keeps_its_notes_in_place() {
     }
 }
 
+/// The steps are those of the sound, not of the playhead: a plugin that makes it late, by no whole number
+/// of blocks or steps, moves nothing.
+#[test]
+fn a_lane_acts_on_the_same_sound_behind_a_plugin_that_is_late() {
+    for on_master in [false, true] {
+        let (mut s, mut t) = with_insert("trim");
+        if on_master {
+            t = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        }
+        s.track_mut(t).unwrap().mixer.inserts[1] = Some(Insert::new("gain"));
+        // From the gain's default, or it would still glide there at the start, with or without sound.
+        automate(&mut s, t, 1, "gain", &moves(0.0, -24.0));
+        let prompt = same_in_any_block(&s);
+        let mut delay = Insert::new("compressor");
+        delay.params.extend([("ratio".into(), 1.0), ("lookahead".into(), 100.0 / 48.0)]);
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(delay);
+        let late = same_in_any_block(&s);
+        for (i, (a, b)) in prompt.iter().zip(&late).flat_map(|(a, b)| a.iter().zip(b).enumerate()) {
+            assert!((a - b).abs() < 1e-4, "on the Master: {on_master}, sample {i}: {b} vs {a}");
+        }
+    }
+}
+
 /// Delay compensation follows a plugin's latency from block to block, so a lane that moves it may
 /// not move it inside one.
 #[test]

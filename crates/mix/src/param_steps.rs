@@ -3,6 +3,7 @@
 //! lie on the timeline, not in the block: every block size, playback and a bounce read the same
 //! values at the same samples.
 
+use super::send_automation::Clock;
 use super::strip::{PluginSlot, apply_params_at};
 use soundcraft_model::{AutomationLane, Insert, Track};
 use soundcraft_time::Samples;
@@ -46,18 +47,19 @@ pub(crate) struct Ran {
     pub(crate) gain_reduction_db: f32,
 }
 
-/// Runs the plugin of slot `i` over a block of `buf` that starts at `pos`; `apply_params` has set
-/// its parameters for `pos`. `steps` holds [`PARAM_STEP`] frames of at least as many channels.
+/// Runs the plugin of slot `i` over a block of `buf`, whose sound `clock` places on the timeline;
+/// `apply_params` has set its parameters for the first sample. `steps` holds [`PARAM_STEP`] frames of at
+/// least as many channels.
 pub(crate) fn run_plugin(
     slot: &mut PluginSlot,
     ins: &Insert,
     t: &Track,
     i: usize,
-    (pos, frames, playing): (Samples, usize, bool),
+    (clock, frames, playing): (Clock, usize, bool),
     buf: &mut [Vec<f32>],
     steps: &mut [Vec<f32>],
 ) -> Ran {
-    let end = pos.saturating_add(i64::try_from(frames).unwrap_or(i64::MAX));
+    let (pos, end) = (clock.at(0), clock.at(frames));
     // While stopped the position stands still, and so do the lanes.
     let stepped = playing && frames > 0 && !super::is_third_party(&ins.plugin) && moves(slot.driving(t), pos, end);
     let (Some(steps), true) = (steps.get_mut(..buf.len()), stepped) else {
@@ -69,12 +71,12 @@ pub(crate) fn run_plugin(
     let mut gain_reduction_db = 0.0f32;
     let mut done = 0;
     while done < frames {
-        let at = pos.saturating_add(i64::try_from(done).unwrap_or(i64::MAX));
+        let at = clock.at(done);
         if done > 0 {
             apply_params_at(slot, ins, t, i, pos, at);
         }
         let (_, next) = step_at(slot.driving(t), at);
-        let n = usize::try_from(next.saturating_sub(at)).unwrap_or(PARAM_STEP).clamp(1, PARAM_STEP).min(frames - done);
+        let n = clock.frame(next).saturating_sub(done).clamp(1, PARAM_STEP).min(frames - done);
         for (step, c) in steps.iter_mut().zip(buf.iter()) {
             if let (Some(d), Some(s)) = (step.get_mut(..n), c.get(done..done + n)) {
                 d.copy_from_slice(s);
