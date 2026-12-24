@@ -26,6 +26,15 @@ pub fn set_fixture_echo_memory(enabled: bool) {
     unsafe { set(enabled) };
 }
 
+/// Whether the fixture's gain allows only one copy of itself at a time, in the whole process.
+#[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it
+pub fn set_fixture_one_copy(only: bool) {
+    type SetOne = unsafe extern "C" fn(bool);
+    let lib = unsafe { libloading::Library::new(fixture_library()) }.expect("open fixture library");
+    let set: libloading::Symbol<SetOne> = unsafe { lib.get(b"fixture_set_one_copy\0") }.expect("fixture_set_one_copy symbol");
+    unsafe { set(only) };
+}
+
 /// The fixture's `setActive`/`setProcessing` calls made on the calling thread since the last
 /// call, oldest first. The host already loaded the library; opening it again shares that copy.
 #[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it

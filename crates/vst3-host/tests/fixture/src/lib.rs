@@ -122,6 +122,12 @@ extern "C" fn fixture_set_echo_memory(enabled: bool) {
     ECHO_MEMORY.with(|c| c.set(enabled));
 }
 
+/// Test hook: whether the gain is a plugin that allows only one copy of itself at a time.
+#[unsafe(no_mangle)]
+extern "C" fn fixture_set_one_copy(only: bool) {
+    ONE_COPY.store(only, Ordering::SeqCst);
+}
+
 fn log_call(call: &'static str) {
     let _ = CALLS.try_with(|c| c.borrow_mut().push(call));
 }
@@ -198,6 +204,7 @@ struct GainProcessor {
     host_message: Mutex<Option<ComPtr<IMessage>>>,
     /// Offline blocks already posted (drives the repeated-send fixture sequence).
     message_block: AtomicU32,
+    _one: Live,
     /// Optional 1-sample-from-previous-block memory (`f32` bits), cleared on `setActive(true)`.
     prev_sample: AtomicU32,
     _live: Live,
@@ -1188,7 +1195,9 @@ impl IPluginFactoryTrait for Factory {
     unsafe fn createInstance(&self, cid: FIDString, iid: FIDString, obj: *mut *mut c_void) -> tresult {
         set_up_late_state();
         let cid = unsafe { *(cid as *const TUID) };
-        let unknown = if cid == GAIN_CID {
+        let unknown = if cid == GAIN_CID && ONE_COPY.load(Ordering::SeqCst) && GAINS.load(Ordering::SeqCst) > 0 {
+            None
+        } else if cid == GAIN_CID {
             ComWrapper::new(GainProcessor {
                 gain: AtomicU64::new(0.25f64.to_bits()),
                 mode: AtomicU64::new(0f64.to_bits()),
@@ -1196,6 +1205,7 @@ impl IPluginFactoryTrait for Factory {
                 conn: Mutex::new(None),
                 host_message: Mutex::new(None),
                 message_block: AtomicU32::new(0),
+                _one: Live::new(&GAINS),
                 prev_sample: AtomicU32::new(0.0f32.to_bits()),
                 _live: Live::new(&OBJECTS),
             })
@@ -1269,6 +1279,10 @@ static ENTRY_THREAD: AtomicUsize = AtomicUsize::new(0);
 static FACTORIES: AtomicI64 = AtomicI64::new(0);
 /// Plugin objects alive: components, controllers, views.
 static OBJECTS: AtomicI64 = AtomicI64::new(0);
+/// Gain components alive.
+static GAINS: AtomicI64 = AtomicI64::new(0);
+/// The factory refuses a second gain component while there is one.
+static ONE_COPY: AtomicBool = AtomicBool::new(false);
 static TEARDOWN_REGISTERED: AtomicBool = AtomicBool::new(false);
 /// With `VST3_FIXTURE_LATE_STATE` set, the first plugin made sets up state that the process exit
 /// tears down, like a static a real plugin initialises lazily; the module exit needs it.

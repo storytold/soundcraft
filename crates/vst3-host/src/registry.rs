@@ -1012,7 +1012,7 @@ fn build_info(d: &Vst3Descriptor, inst: &Instance) -> &'static PluginInfo {
 /// Finds the descriptor, loads its binary and creates an instance plus its (cached) info.
 fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Error> {
     // One of them may be the only copy its plugin allows.
-    crate::ffi::release_dropped();
+    crate::ffi::release_dropped(crate::ffi::Release::Ready);
     let cid = parse_id(id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
     let (mut desc, known) = {
         let r = ensure_scanned(lock());
@@ -1029,7 +1029,16 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
     }
     // The file as it is just before its code is loaded: that is the copy this process then keeps.
     let at_load = stamp(&desc.path);
-    let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(&cid));
+    let bundle = Bundle::load(&desc.path);
+    let made = bundle.and_then(|b| {
+        b.instantiate(&cid).or_else(|e| {
+            // Perhaps for a copy that still waits for its messages.
+            if !crate::ffi::release_waiting() {
+                return Err(e);
+            }
+            b.instantiate(&cid)
+        })
+    });
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
     match made {
         Ok(inst) => {
@@ -1061,7 +1070,10 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
             Ok((inst, info))
         }
         Err(e) => {
-            r.failed.insert(id.to_string(), desc.path.clone());
+            // Perhaps refused for a copy that still waits, which only the UI thread can end: not for good then.
+            if !crate::ffi::any_waiting() {
+                r.failed.insert(id.to_string(), desc.path.clone());
+            }
             Err(e)
         }
     }
