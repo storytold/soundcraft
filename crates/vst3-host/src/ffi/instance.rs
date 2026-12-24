@@ -598,6 +598,9 @@ pub(crate) fn release_dropped() {
     if super::window::on_main_thread() {
         // Not under the lock: a plugin may take its time.
         let gone = std::mem::take(&mut *dropped());
+        // One whose own nested event loop got here goes the next time, once its call returned.
+        let (busy, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(|inst| inst.editor.negotiating_here());
+        dropped().extend(busy);
         drop(gone);
     }
 }

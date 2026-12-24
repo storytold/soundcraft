@@ -529,8 +529,17 @@ impl EditorLink {
             g.component = None;
             g.controller = None;
             g.closing = open;
+            if let Some(f) = &g.frame {
+                f.sizer.revoke();
+            }
         }
         wait
+    }
+
+    /// Whether this thread is inside a call into the view negotiating a resize: the plugin can't be
+    /// terminated before that returned.
+    pub(super) fn negotiating_here(&self) -> bool {
+        self.lock().frame.as_ref().is_some_and(|f| f.sizer.negotiating_here())
     }
 
     /// Called by the instance before it terminates: closes the editor and cuts the handles off.

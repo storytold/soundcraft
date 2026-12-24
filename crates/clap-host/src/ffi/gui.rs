@@ -496,8 +496,17 @@ impl GuiLink {
         if wait {
             g.alive = false;
             g.closing = g.created;
+            if let Some(s) = &g.sizer {
+                s.revoke();
+            }
         }
         wait
+    }
+
+    /// Whether this thread is inside a call into the plugin negotiating a user resize: it can't be
+    /// destroyed before that returned.
+    pub(super) fn negotiating_here(&self) -> bool {
+        self.lock().sizer.as_ref().is_some_and(|s| s.negotiating_here())
     }
 
     /// Called by the instance before it destroys the plugin.
