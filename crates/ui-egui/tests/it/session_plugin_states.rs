@@ -222,6 +222,7 @@ fn redo_past_a_width_change_brings_back_a_knob_turned_after_it() {
     next_frame(&app);
     app.run("mix.volume", json!({"track": "Vox", "db": -3.0})).unwrap();
     app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(gain_state(1.5))));
+    let before = app.engine.session().tracks[0].mixer.inserts[0].as_ref().unwrap().params["7"];
     app.run("mix.insert_param", json!({"track": "Vox", "slot": "a", "param": "Gain", "value": 1.5})).unwrap();
     next_frame(&app);
     app.run("session.save", json!({})).unwrap();
@@ -235,9 +236,12 @@ fn redo_past_a_width_change_brings_back_a_knob_turned_after_it() {
     assert_eq!(live(&app), gain_state(1.5));
     app.run("session.save", json!({})).unwrap();
     assert_eq!(stored(&app), Some(gain_state(1.5)));
+    // Undo of the knob keeps the plugin and turns its knob back to the value the session has for it.
+    let made = app.player().unwrap().state_generation(vox, 0);
     app.run("edit.undo", json!({})).unwrap();
     next_frame(&app);
-    assert_eq!(live(&app), gain_state(0.5), "Undo turns it back");
+    assert_eq!(app.engine.session().tracks[0].mixer.inserts[0].as_ref().unwrap().params["7"], before);
+    assert_eq!(app.player().unwrap().state_generation(vox, 0), made);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -283,5 +287,71 @@ fn a_width_change_waits_for_plugin_settings_that_can_be_stored() {
     app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
     next_frame(&app);
     assert_eq!(live(&app), gain_state(1.5));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A track changed to mono and a knob turned on it, with the plugin's own window at `mode` from before the knob: a choice
+/// there that is no parameter, like an impulse response. Then both steps are taken back and done again. `known` is
+/// whether the session has a value for the knob before that.
+fn width_and_knob_and_back(dir: &std::path::Path, mode: f64, save: bool, known: bool) -> (SoundApp, soundcraft_model::TrackId) {
+    let (mut app, [first, _]) = two_sessions(dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    next_frame(&app);
+    let vox = app.engine.session().tracks[0].id;
+    if !known {
+        app.engine.session_mut().track_mut(vox).unwrap().mixer.inserts[0].as_mut().unwrap().params.clear();
+    }
+    app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
+    next_frame(&app);
+    window_at(&app, vox, 0.5, mode);
+    app.run("mix.insert_param", json!({"track": "Vox", "slot": "a", "param": "7", "value": 1.5})).unwrap();
+    next_frame(&app);
+    window_at(&app, vox, 1.5, mode);
+    if save {
+        app.run("session.save", json!({})).unwrap();
+    }
+    for id in ["edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
+        app.run(id, json!({})).unwrap();
+        next_frame(&app);
+    }
+    (app, vox)
+}
+
+fn window_at(app: &SoundApp, vox: soundcraft_model::TrackId, gain: f64, mode: f64) {
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(move || Some([gain, mode].into_iter().flat_map(f64::to_le_bytes).collect())));
+}
+
+#[test]
+fn a_choice_in_the_plugins_window_before_a_knob_comes_back_with_redo() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-plugin-window-before-{}", std::process::id()));
+    let (app, _) = width_and_knob_and_back(&dir, 1.0, false, true);
+    assert_eq!(live(&app)[8..], 1.0f64.to_le_bytes());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_choice_in_the_plugins_window_after_redo_stays_when_the_knob_is_undone() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-plugin-window-after-{}", std::process::id()));
+    let (mut app, vox) = width_and_knob_and_back(&dir, 0.0, true, true);
+    window_at(&app, vox, 1.5, 1.0);
+    app.run("edit.undo", json!({})).unwrap();
+    next_frame(&app);
+    assert_eq!(live(&app)[8..], 1.0f64.to_le_bytes());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The session has no earlier value for the knob, so only the earlier settings turn it back: the choice made since goes
+/// with that step, and Redo brings both back.
+#[test]
+fn a_choice_in_the_plugins_window_comes_back_with_the_first_turn_of_a_knob() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-plugin-window-first-turn-{}", std::process::id()));
+    let (mut app, vox) = width_and_knob_and_back(&dir, 0.0, true, false);
+    window_at(&app, vox, 1.5, 1.0);
+    app.run("edit.undo", json!({})).unwrap();
+    next_frame(&app);
+    assert_eq!(live(&app), gain_state(0.5));
+    app.run("edit.redo", json!({})).unwrap();
+    next_frame(&app);
+    assert_eq!(live(&app), [1.5f64, 1.0].into_iter().flat_map(f64::to_le_bytes).collect::<Vec<_>>());
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -523,6 +523,8 @@ pub struct Engine {
     state_gens: Arc<StateGenerations>,
     /// The generation the next intentional state change gets; never reused, even after Undo.
     next_state_gen: u64,
+    /// The generations Undo gave to steps that had `value` before (see [`Engine::part_undone_states`]).
+    parted_gens: std::collections::BTreeMap<u64, u64>,
     pub history_limit: usize,
     pub clipboard: Clipboard,
     pub transport_requests: Vec<TransportRequest>,
@@ -741,6 +743,7 @@ impl Engine {
             redo: Vec::new(),
             state_gens: Arc::default(),
             next_state_gen: 1,
+            parted_gens: Default::default(),
             history_limit: 200,
             clipboard: Clipboard::default(),
             transport_requests: Vec::new(),
@@ -1000,6 +1003,7 @@ impl Engine {
     /// that the last document had in the same slot doesn't hold the state stored there now.
     pub(crate) fn renew_state_generations(&mut self) {
         self.state_gens = Arc::default();
+        self.parted_gens.clear();
         let doc = Arc::clone(&self.doc);
         for t in &doc.tracks {
             let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(slot, ins)| ins.is_some().then_some(slot));
@@ -1137,9 +1141,25 @@ impl Engine {
 
     /// The plugin slots whose instance Undo makes again from older settings: a host stores their live state first, so
     /// Redo brings it back. Not after a step taken back since had other parameters there: a knob turned back need not
-    /// leave the plugin with exactly the settings it had (see [`Engine::part_undone_states`]).
+    /// leave the plugin with exactly the settings it had (see [`Engine::part_undone_states`]). So the slots whose
+    /// knob Undo turns back are here too, when a later Undo would make their instance again.
     pub(crate) fn plugin_slots_undone(&self) -> Vec<(TrackId, usize)> {
-        self.plugins_made_again().into_iter().filter_map(|(at, as_made)| as_made.then_some(at)).collect()
+        let made_again = self.plugins_made_again().into_iter().filter_map(|(at, as_made)| as_made.then_some(at));
+        made_again.chain(self.plugins_turned_back()).collect()
+    }
+
+    /// The plugin slots whose instance Undo keeps with other parameters, and an earlier step makes again. Not after a
+    /// step taken back since had other parameters there.
+    fn plugins_turned_back(&self) -> Vec<(TrackId, usize)> {
+        let Some(back) = self.undo.last() else { return Vec::new() };
+        let turned_back = |at, generation: u64| {
+            let now = plugin_at(&self.doc, at)?;
+            let params = |s: &Session| plugin_at(s, at).filter(|i| i.plugin == now.plugin).map(|i| i.params == now.params);
+            let turned = back.has_generation(at, generation) && params(&back.doc) == Some(false);
+            let made_again = |h: &HistoryEntry| !h.has_generation(at, generation) && params(&h.doc).is_some();
+            (turned && self.undo.iter().any(made_again) && self.undone_with(at, generation).all(|h| params(&h.doc) == Some(true))).then_some(at)
+        };
+        self.state_gens.iter().filter_map(|(at, g)| turned_back(*at, *g)).collect()
     }
 
     /// The plugin slots whose instance Undo makes again, each with whether the steps taken back since it was made had
@@ -1171,16 +1191,46 @@ impl Engine {
             let steps = self.undone_with(at, made).count();
             let mut state = plugin_at(&self.doc, at).and_then(|i| i.state.clone());
             let mut generation = made;
+            let origin = self.parted_from(made);
             for h in self.redo.iter_mut().rev().take(steps) {
                 let its = plugin_at(&h.doc, at).and_then(|i| i.state.clone());
                 if its != state {
                     generation = self.next_state_gen;
                     self.next_state_gen = generation.wrapping_add(1);
+                    self.parted_gens.insert(generation, origin);
                     state = its;
                 }
                 if generation != made {
                     Arc::make_mut(&mut h.gens).insert(at, generation);
                 }
+            }
+        }
+    }
+
+    /// The generation that [`Engine::part_undone_states`] parted `generation` from, or `generation` itself.
+    fn parted_from(&self, generation: u64) -> u64 {
+        self.parted_gens.get(&generation).copied().unwrap_or(generation)
+    }
+
+    /// After Redo: where it made a plugin again only because its steps were parted, the steps before go on with the
+    /// new instance, so undoing a knob keeps what else was chosen in the plugin's window since. Only as far back as
+    /// the steps have a value for each parameter the document has now: without one, only an instance made again from
+    /// the earlier settings turns the knob back.
+    fn join_redone_states(&mut self) {
+        let Some(from) = self.undo.last().map(|h| Arc::clone(&h.gens)) else { return };
+        for (at, now) in self.state_gens.iter() {
+            let Some(ins) = plugin_at(&self.doc, *at) else { continue };
+            if from.get(at) == Some(now) || !self.parted_gens.contains_key(now) {
+                continue;
+            }
+            let origin = self.parted_from(*now);
+            let parted = &self.parted_gens;
+            let goes_on = |h: &HistoryEntry| {
+                let same = h.gens.get(at).is_some_and(|g| parted.get(g).unwrap_or(g) == &origin);
+                same && plugin_at(&h.doc, *at).is_some_and(|i| i.plugin == ins.plugin && ins.params.keys().all(|k| i.params.contains_key(k)))
+            };
+            for h in self.undo.iter_mut().rev().take_while(|h| goes_on(h)) {
+                Arc::make_mut(&mut h.gens).insert(*at, *now);
             }
         }
     }
@@ -1287,6 +1337,7 @@ impl Engine {
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
         self.undo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after, height_boundaries: h.height_boundaries });
+        self.join_redone_states();
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
