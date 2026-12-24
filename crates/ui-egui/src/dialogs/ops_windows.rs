@@ -1,0 +1,670 @@
+//! Event-menu operation windows: Beat Analysis, Tempo Operations, Time Operations, MIDI
+//! Operations and MIDI Real-Time Properties. Each is a small form over engine commands.
+
+use crate::SoundApp;
+use crate::theme::Tokens;
+use egui::vec2;
+use serde_json::{Value, json};
+use soundcraft_engine::cmd::BEAT_ANALYSIS_MAX_MINUTES;
+use soundcraft_time::{MAX_POSITION, SampleRate, Samples};
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct OpsState {
+    pub beat_sensitivity: f32,
+    pub beat_separate: bool,
+    pub beat_set_tempo: bool,
+    pub beat_result: String,
+    #[serde(skip)]
+    beat_start: String,
+    #[serde(skip)]
+    beat_end: String,
+    /// The last Capture Selection outcome, kept as data so the live text follows the interface language.
+    #[serde(skip)]
+    beat_capture: Option<Result<(Samples, Samples), BeatRangeError>>,
+    /// How many captures this window has made; its parity picks the live node, so a repeated
+    /// capture with an unchanged message is still announced.
+    #[serde(skip)]
+    beat_capture_count: u32,
+    #[serde(skip)]
+    beat_range_initialized: bool,
+    /// Whether the window was drawn last frame, to tell when it has just opened.
+    #[serde(skip)]
+    beat_window_shown: bool,
+    pub tempo_curve: String,
+    pub tempo_start: f64,
+    pub tempo_end: f64,
+    pub time_op: String,
+    pub time_seconds: f64,
+    pub meter_num: u32,
+    pub meter_den: u32,
+    pub midi_op: String,
+    pub quant_grid: String,
+    pub quant_strength: f64,
+    pub quant_swing: f64,
+    pub transpose: i64,
+    pub velocity_add: i64,
+    pub rtp_velocity: i64,
+    pub rtp_transpose: i64,
+    pub rtp_duration: f64,
+    pub rtp_delay: i64,
+    /// The MIDI tracks the Real-Time Properties form was last filled from, and the values it read:
+    /// the form re-reads the tracks when either changes (#444).
+    pub rtp_targets: Vec<soundcraft_model::TrackId>,
+    pub rtp_loaded: Option<RtpValues>,
+    pub identify_bars: u32,
+}
+
+impl Default for OpsState {
+    fn default() -> Self {
+        OpsState {
+            beat_sensitivity: 0.5,
+            beat_separate: true,
+            beat_set_tempo: false,
+            beat_result: String::new(),
+            beat_start: String::new(),
+            beat_end: String::new(),
+            beat_capture: None,
+            beat_capture_count: 0,
+            beat_range_initialized: false,
+            beat_window_shown: false,
+            tempo_curve: "linear".into(),
+            tempo_start: 100.0,
+            tempo_end: 120.0,
+            time_op: "insert".into(),
+            time_seconds: 4.0,
+            meter_num: 4,
+            meter_den: 4,
+            midi_op: "quantize".into(),
+            quant_grid: "1/16".into(),
+            quant_strength: 100.0,
+            quant_swing: 0.0,
+            transpose: 12,
+            velocity_add: 10,
+            rtp_velocity: 0,
+            rtp_transpose: 0,
+            rtp_duration: 100.0,
+            rtp_delay: 0,
+            rtp_targets: Vec::new(),
+            rtp_loaded: None,
+            identify_bars: 1,
+        }
+    }
+}
+
+/// `s` cut to `max` chars, with an ellipsis when it was longer; cutting by chars never splits a multibyte one.
+fn clip(mut s: String, max: usize) -> String {
+    let len = s.len();
+    soundcraft_model::truncate_chars(&mut s, max);
+    if s.len() < len {
+        s.push('…');
+    }
+    s
+}
+
+fn result_line(ui: &mut egui::Ui, r: &Result<Value, String>) {
+    match r {
+        Ok(v) => {
+            let s = v.to_string();
+            ui.label(egui::RichText::new(clip(s, 160)).small().color(Tokens::current().counter_text));
+        }
+        Err(e) => {
+            ui.label(egui::RichText::new(e).small().color(Tokens::current().rec));
+        }
+    }
+}
+
+pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
+    beat_detective(app, ctx);
+    tempo_ops(app, ctx);
+    time_ops(app, ctx);
+    midi_ops(app, ctx);
+    rtp(app, ctx);
+}
+
+impl OpsState {
+    pub(crate) fn clear_beat_analysis_range(&mut self) {
+        self.beat_start.clear();
+        self.beat_end.clear();
+        self.beat_capture = None;
+        self.beat_result.clear();
+        self.beat_range_initialized = false;
+    }
+
+    fn set_beat_analysis_bounds(&mut self, start: Samples, end: Samples) {
+        self.beat_start = start.to_string();
+        self.beat_end = end.to_string();
+        self.beat_result.clear();
+    }
+}
+
+/// Read the edited bounds in samples so changing the counter, tempo, or timeline selection
+/// cannot move a captured range.
+fn beat_analysis_range(ui: &mut egui::Ui, app: &mut SoundApp) -> Option<(Samples, Samples)> {
+    let captured = ui
+        .horizontal(|ui| {
+            let captured = ui.button(crate::localization::text("Capture Selection")).clicked();
+            if captured {
+                let selection = app.engine.session().edit.selection;
+                app.ops.set_beat_analysis_bounds(selection.start, selection.end);
+                app.ops.beat_range_initialized = true;
+            }
+            ui.label(crate::localization::text("Samples"));
+            captured
+        })
+        .inner;
+    for (label, value) in [("Start", &mut app.ops.beat_start), ("End", &mut app.ops.beat_end)] {
+        let changed = ui
+            .horizontal(|ui| {
+                let label = ui.label(crate::localization::text(label));
+                ui.add(egui::TextEdit::singleline(value).desired_width(120.0)).labelled_by(label.id).changed()
+            })
+            .inner;
+        if changed {
+            app.ops.beat_range_initialized = true;
+            app.ops.beat_result.clear();
+            app.ops.beat_capture = None;
+        }
+    }
+
+    let bounds = app.ops.beat_start.trim().parse::<Samples>().ok().zip(app.ops.beat_end.trim().parse::<Samples>().ok());
+    let range = checked_beat_analysis_range(bounds, app.engine.session().sample_rate);
+    if captured {
+        app.ops.beat_capture = Some(range);
+        app.ops.beat_capture_count = app.ops.beat_capture_count.wrapping_add(1);
+    }
+    // Keep one live node with the same text on idle frames, without moving keyboard focus. Each
+    // capture moves it to the other of two ids: a node that is new to the tree counts as a change,
+    // while an unchanged label on the same node would not be announced again.
+    let status = match app.ops.beat_capture {
+        Some(Ok((start, end))) => crate::localized_format!("Captured analysis range from {start} to {end} samples.", start = start, end = end),
+        Some(Err(error)) => error.guidance(),
+        None => String::new(),
+    };
+    let id = ui.scope_id().with(("beat_capture_status", app.ops.beat_capture_count % 2));
+    ui.ctx().register_accesskit_parent(id, ui.unique_id());
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_role(egui::accesskit::Role::Label);
+        node.set_label(status);
+        node.set_live(egui::accesskit::Live::Polite);
+    });
+    match range {
+        Ok(range) => Some(range),
+        Err(error) => {
+            ui.label(error.guidance());
+            None
+        }
+    }
+}
+
+/// Why the Start and End fields do not give a range Beat Analysis can use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BeatRangeError {
+    /// A field is empty or not a whole number of samples.
+    Missing,
+    NegativeStart,
+    EndNotAfterStart,
+    EndBeyondMax,
+    TooLong,
+}
+
+impl BeatRangeError {
+    fn guidance(self) -> String {
+        match self {
+            BeatRangeError::Missing | BeatRangeError::EndNotAfterStart => {
+                crate::localization::text("Enter a start and an end in samples, with the end after the start.").to_owned()
+            }
+            BeatRangeError::NegativeStart => crate::localization::text("The start cannot be negative.").to_owned(),
+            BeatRangeError::EndBeyondMax => crate::localized_format!("The end cannot be beyond {max} samples.", max = MAX_POSITION),
+            BeatRangeError::TooLong => crate::localized_format!("Analyze at most {minutes} minutes at a time.", minutes = BEAT_ANALYSIS_MAX_MINUTES),
+        }
+    }
+}
+
+fn checked_beat_analysis_range(bounds: Option<(Samples, Samples)>, sample_rate: SampleRate) -> Result<(Samples, Samples), BeatRangeError> {
+    let (start, end) = bounds.ok_or(BeatRangeError::Missing)?;
+    if start < 0 {
+        return Err(BeatRangeError::NegativeStart);
+    }
+    if end <= start {
+        return Err(BeatRangeError::EndNotAfterStart);
+    }
+    if end > MAX_POSITION {
+        return Err(BeatRangeError::EndBeyondMax);
+    }
+    if end - start > sample_rate.samples(f64::from(BEAT_ANALYSIS_MAX_MINUTES) * 60.0) {
+        return Err(BeatRangeError::TooLong);
+    }
+    Ok((start, end))
+}
+
+/// Beat Analysis window: sensitivity, separate and set-tempo options, Analyze and Apply results, and Identify Beat.
+fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
+    let mut open = app.ui.show_beat_detective;
+    if !open {
+        app.ops.beat_capture = None;
+        app.ops.beat_window_shown = false;
+        return;
+    }
+    // Seed once for this document, when the window opens on a valid selection. Once a field holds
+    // text or was filled, empty fields may be a deliberate edit and stay empty.
+    let just_opened = !std::mem::replace(&mut app.ops.beat_window_shown, true);
+    if just_opened && !app.ops.beat_range_initialized {
+        if !app.ops.beat_start.is_empty() || !app.ops.beat_end.is_empty() {
+            app.ops.beat_range_initialized = true;
+        } else {
+            let session = app.engine.session();
+            let selection = session.edit.selection;
+            if let Ok((start, end)) = checked_beat_analysis_range(Some((selection.start, selection.end)), session.sample_rate) {
+                app.ops.set_beat_analysis_bounds(start, end);
+                app.ops.beat_range_initialized = true;
+            }
+        }
+    }
+    egui::Window::new(crate::localization::text("Beat Analysis"))
+        .id(egui::Id::unique("Beat Analysis"))
+        .open(&mut open)
+        .default_size(vec2(360.0, 220.0))
+        .show(ctx, |ui| {
+            ui.label(crate::localization::text("Analyses the captured range on the selected tracks."));
+            let range = beat_analysis_range(ui, app);
+            ui.add(egui::Slider::new(&mut app.ops.beat_sensitivity, 0.0..=1.0).text(crate::localization::text("Sensitivity")));
+            crate::widgets::checkbox(ui, &mut app.ops.beat_separate, crate::localization::text("Separate clips at detected beats"));
+            crate::widgets::checkbox(ui, &mut app.ops.beat_set_tempo, crate::localization::text("Set the session tempo from the beats"));
+            ui.horizontal(|ui| {
+                let analyze = ui.add_enabled(range.is_some(), egui::Button::new(crate::localization::text("Analyze"))).clicked();
+                let apply =
+                    ui.add_enabled(range.is_some(), egui::Button::new(egui::RichText::new(crate::localization::text("Apply")).strong())).clicked();
+                if let Some((start, end)) = range.filter(|_| analyze || apply) {
+                    let r = app.run(
+                        "event.beat_detective",
+                        json!({
+                            "start": start, "end": end, "sensitivity": app.ops.beat_sensitivity,
+                            "separate": apply && app.ops.beat_separate, "set_tempo": apply && app.ops.beat_set_tempo,
+                        }),
+                    );
+                    app.ops.beat_result = r.map_or_else(|e| e, |v| v.to_string());
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(crate::localization::text("Identify Beat: selection (or up to the cursor) is"));
+                ui.add(egui::DragValue::new(&mut app.ops.identify_bars).range(1..=64))
+                    .accessible_name(crate::localization::text("Identify beat bars"));
+                ui.label(crate::localization::text("bar(s)"));
+                if ui.button(crate::localization::text("Set Tempo")).clicked() {
+                    let r = app.run("event.identify_beat", json!({"bars": app.ops.identify_bars}));
+                    app.ops.beat_result = r.map_or_else(|e| e, |v| v.to_string());
+                }
+            });
+            if !app.ops.beat_result.is_empty() {
+                let s = app.ops.beat_result.clone();
+                ui.label(egui::RichText::new(clip(s, 300)).small());
+            }
+        });
+    app.ui.show_beat_detective = open;
+}
+
+/// Command the Tempo Operations Apply button sends. Stretch uses `factor = start / end`
+/// so a lower end BPM lengthens the selection (`event.tempo_stretch` has no `end_bpm`).
+pub(crate) fn tempo_ops_apply(curve: &str, start_bpm: f64, end_bpm: f64) -> (&'static str, Value) {
+    let start = if start_bpm.is_finite() { start_bpm.max(1.0) } else { 1.0 };
+    let end = if end_bpm.is_finite() { end_bpm.max(1.0) } else { 1.0 };
+    match curve {
+        "constant" => ("event.tempo_constant", json!({"bpm": start_bpm})),
+        "parabolic" => ("event.tempo_parabolic", json!({"start_bpm": start_bpm, "end_bpm": end_bpm})),
+        "s-curve" => ("event.tempo_s_curve", json!({"start_bpm": start_bpm, "end_bpm": end_bpm})),
+        "scale" => ("event.tempo_scale", json!({"factor": end / start})),
+        "stretch" => ("event.tempo_stretch", json!({"factor": start / end})),
+        _ => ("event.tempo_linear", json!({"start_bpm": start_bpm, "end_bpm": end_bpm})),
+    }
+}
+
+/// Tempo Operations window: choose a curve and start/end tempo, then dispatch its command using the edit selection.
+/// Constant sends only the start BPM; without a nonempty range, its command defaults to sample zero.
+fn tempo_ops(app: &mut SoundApp, ctx: &egui::Context) {
+    let mut open = app.ui.show_tempo_ops;
+    if !open {
+        return;
+    }
+    egui::Window::new(crate::localization::text("Tempo Operations"))
+        .id(egui::Id::unique("Tempo Operations"))
+        .open(&mut open)
+        .default_size(vec2(360.0, 200.0))
+        .show(ctx, |ui| {
+            egui::ComboBox::from_label(crate::localization::text("Curve")).selected_text(crate::localization::text(&app.ops.tempo_curve)).show_ui(
+                ui,
+                |ui| {
+                    for c in ["constant", "linear", "parabolic", "s-curve", "scale", "stretch"] {
+                        ui.selectable_value(&mut app.ops.tempo_curve, c.to_string(), crate::localization::text(c));
+                    }
+                },
+            );
+            ui.add(egui::DragValue::new(&mut app.ops.tempo_start).range(5.0..=999.0).prefix(crate::localization::text("start bpm ")))
+                .accessible_name(crate::localization::text("Start tempo (BPM)"));
+            ui.add(egui::DragValue::new(&mut app.ops.tempo_end).range(5.0..=999.0).prefix(crate::localization::text("end bpm ")))
+                .accessible_name(crate::localization::text("End tempo (BPM)"));
+            ui.label(
+            egui::RichText::new(crate::localization::text(
+                "Applies across the edit selection (constant: at the insertion point; scale: factor = end / start; stretch: factor = start / end).",
+            ))
+            .small(),
+        );
+            if app.ops.tempo_curve == "scale" && app.engine.session().edit.selection.is_empty() {
+                ui.label(egui::RichText::new(crate::localization::text("Nothing is selected: changes every tempo of the session.")).small());
+            }
+            if ui.button(egui::RichText::new(crate::localization::text("Apply")).strong()).clicked() {
+                let (id, p) = tempo_ops_apply(&app.ops.tempo_curve, app.ops.tempo_start, app.ops.tempo_end);
+                let r = app.run(id, p);
+                result_line(ui, &r);
+            }
+        });
+    app.ui.show_tempo_ops = open;
+}
+
+/// Time Operations window: insert a duration in seconds at the selection start, cut the edit selection, change the
+/// meter, or move the song start to the selection start.
+fn time_ops(app: &mut SoundApp, ctx: &egui::Context) {
+    let mut open = app.ui.show_time_ops;
+    if !open {
+        return;
+    }
+    egui::Window::new(crate::localization::text("Time Operations"))
+        .id(egui::Id::unique("Time Operations"))
+        .open(&mut open)
+        .default_size(vec2(360.0, 200.0))
+        .show(ctx, |ui| {
+            egui::ComboBox::from_label(crate::localization::text("Operation")).selected_text(crate::localization::text(&app.ops.time_op)).show_ui(
+                ui,
+                |ui| {
+                    for c in ["insert", "cut", "change meter", "move song start"] {
+                        ui.selectable_value(&mut app.ops.time_op, c.to_string(), crate::localization::text(c));
+                    }
+                },
+            );
+            match app.ops.time_op.as_str() {
+                "change meter" => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut app.ops.meter_num).range(1..=64))
+                            .accessible_name(crate::localization::text("Meter numerator"));
+                        ui.label(crate::localization::text("/"));
+                        let den = egui::ComboBox::from_id_salt("den").selected_text(app.ops.meter_den.to_string()).show_ui(ui, |ui| {
+                            for d in [2u32, 4, 8, 16] {
+                                ui.selectable_value(&mut app.ops.meter_den, d, d.to_string());
+                            }
+                        });
+                        den.response.accessible_name(crate::localization::text("Meter denominator"));
+                    });
+                }
+                "insert" => {
+                    ui.add(egui::DragValue::new(&mut app.ops.time_seconds).range(0.0..=3600.0).suffix(" s"))
+                        .accessible_name(crate::localization::text("Time (seconds)"));
+                }
+                _ => {
+                    ui.label(egui::RichText::new(crate::localization::text("Uses the edit selection.")).small());
+                }
+            }
+            if ui.button(egui::RichText::new(crate::localization::text("Apply")).strong()).clicked() {
+                let at = app.engine.session().edit.selection.start;
+                let r = match app.ops.time_op.as_str() {
+                    "insert" => app.run("event.insert_time", json!({"start": at, "length": {"seconds": app.ops.time_seconds}})),
+                    "cut" => app.run("event.cut_time", json!({})),
+                    "change meter" => app.run("event.meter", json!({"numerator": app.ops.meter_num, "denominator": app.ops.meter_den, "at": at})),
+                    _ => app.run("event.move_song_start", json!({"to": at})),
+                };
+                result_line(ui, &r);
+            }
+        });
+    app.ui.show_time_ops = open;
+}
+
+fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
+    let mut open = app.ui.show_midi_ops;
+    if !open {
+        return;
+    }
+    egui::Window::new(crate::localization::text("MIDI Operations"))
+        .id(egui::Id::unique("MIDI Operations"))
+        .open(&mut open)
+        .default_size(vec2(360.0, 220.0))
+        .show(ctx, |ui| {
+            egui::ComboBox::from_label(crate::localization::text("Operation")).selected_text(crate::localization::text(&app.ops.midi_op)).show_ui(
+                ui,
+                |ui| {
+                    for c in ["quantize", "transpose", "change velocity", "flatten performance", "restore performance"] {
+                        ui.selectable_value(&mut app.ops.midi_op, c.to_string(), crate::localization::text(c));
+                    }
+                },
+            );
+            match app.ops.midi_op.as_str() {
+                "quantize" => {
+                    egui::ComboBox::from_label(crate::localization::text("Grid")).selected_text(app.ops.quant_grid.clone()).show_ui(ui, |ui| {
+                        for g in ["1/4", "1/8", "1/8t", "1/16", "1/16t", "1/32"] {
+                            ui.selectable_value(&mut app.ops.quant_grid, g.to_string(), g);
+                        }
+                    });
+                    ui.add(egui::Slider::new(&mut app.ops.quant_strength, 0.0..=100.0).text(crate::localization::text("Strength %")));
+                    ui.add(egui::Slider::new(&mut app.ops.quant_swing, 0.0..=100.0).text(crate::localization::text("Swing %")));
+                }
+                "transpose" => {
+                    ui.add(egui::Slider::new(&mut app.ops.transpose, -48..=48).text(crate::localization::text("Semitones")));
+                }
+                "change velocity" => {
+                    ui.add(egui::Slider::new(&mut app.ops.velocity_add, -127..=127).text(crate::localization::text("Add")));
+                }
+                _ => {}
+            }
+            ui.label(egui::RichText::new(crate::localization::text("Applies to the selected MIDI clips (or those under the selection).")).small());
+            if ui.button(egui::RichText::new(crate::localization::text("Apply")).strong()).clicked() {
+                let r = match app.ops.midi_op.as_str() {
+                    "quantize" => app
+                        .run("event.quantize", json!({"grid": app.ops.quant_grid, "strength": app.ops.quant_strength, "swing": app.ops.quant_swing})),
+                    "transpose" => app.run("event.transpose", json!({"semitones": app.ops.transpose})),
+                    "change velocity" => app.run("event.change_velocity", json!({"add": app.ops.velocity_add})),
+                    "flatten performance" => app.run("event.flatten_performance", json!({})),
+                    _ => app.run("event.restore_performance", json!({})),
+                };
+                result_line(ui, &r);
+            }
+        });
+    app.ui.show_midi_ops = open;
+}
+
+fn rtp(app: &mut SoundApp, ctx: &egui::Context) {
+    let mut open = app.ui.show_rtp;
+    if !open {
+        return;
+    }
+    let targets = app.engine.target_tracks();
+    sync_rtp_form(&mut app.ops, app.engine.session(), targets, ctx.dragged_id().is_some());
+    egui::Window::new(crate::localization::text("MIDI Real-Time Properties"))
+        .id(egui::Id::unique("MIDI Real-Time Properties"))
+        .open(&mut open)
+        .default_size(vec2(340.0, 200.0))
+        .show(ctx, |ui| {
+            ui.label(crate::localization::text("Non-destructive, applied at playback to the selected MIDI tracks."));
+            let mut changed = RtpChanged::default();
+            changed.velocity =
+                ui.add(egui::Slider::new(&mut app.ops.rtp_velocity, -127..=127).text(crate::localization::text("Velocity +"))).changed();
+            changed.transpose =
+                ui.add(egui::Slider::new(&mut app.ops.rtp_transpose, -48..=48).text(crate::localization::text("Transpose"))).changed();
+            changed.duration =
+                ui.add(egui::Slider::new(&mut app.ops.rtp_duration, 1.0..=400.0).text(crate::localization::text("Duration %"))).changed();
+            changed.delay = ui.add(egui::Slider::new(&mut app.ops.rtp_delay, -960..=960).text(crate::localization::text("Delay (ticks)"))).changed();
+            if let Some(p) = rtp_params(changed, &app.ops) {
+                let _ = app.engine.execute_merged("event.midi_rtp", &p, "rtp");
+            }
+            ui.horizontal(|ui| {
+                if ui.button(crate::localization::text("Write to Notes")).clicked() {
+                    let _ = app.run("track.write_midi_rtp", json!({}));
+                }
+                if ui.button(crate::localization::text("Clear")).clicked() {
+                    let _ = app.run("event.midi_rtp", json!({"clear": true}));
+                    app.ops.rtp_velocity = 0;
+                    app.ops.rtp_transpose = 0;
+                    app.ops.rtp_duration = 100.0;
+                    app.ops.rtp_delay = 0;
+                }
+            });
+        });
+    app.ui.show_rtp = open;
+}
+
+/// Which of the form's controls the user changed this frame.
+#[derive(Default, Clone, Copy)]
+struct RtpChanged {
+    velocity: bool,
+    transpose: bool,
+    duration: bool,
+    delay: bool,
+}
+
+/// A form change submits only the properties the user touched: the command stores each key it is
+/// sent, so sending untouched ones would overwrite the target's values with the form's (#444).
+fn rtp_params(changed: RtpChanged, ops: &OpsState) -> Option<Value> {
+    let mut p = serde_json::Map::new();
+    if changed.velocity {
+        p.insert("velocity".into(), json!(ops.rtp_velocity));
+    }
+    if changed.transpose {
+        p.insert("transpose".into(), json!(ops.rtp_transpose));
+    }
+    if changed.duration {
+        p.insert("duration".into(), json!(ops.rtp_duration));
+    }
+    if changed.delay {
+        p.insert("delay".into(), json!(ops.rtp_delay));
+    }
+    (!p.is_empty()).then_some(Value::Object(p))
+}
+
+/// Velocity, transpose, duration % and delay, as the form shows them.
+pub type RtpValues = (i64, i64, f64, i64);
+
+/// Fills the form from the tracks it edits whenever the targets or their stored values change
+/// (selection, undo, a command), so it never shows (and a control change never writes back) stale
+/// values (#444). A slider being dragged keeps its value until it is released.
+fn sync_rtp_form(ops: &mut OpsState, s: &soundcraft_model::Session, targets: Vec<soundcraft_model::TrackId>, dragging: bool) {
+    let values = rtp_form_values(s, &targets);
+    if ops.rtp_targets != targets || (ops.rtp_loaded != Some(values) && !dragging) {
+        let (velocity, transpose, duration, delay) = values;
+        ops.rtp_targets = targets;
+        ops.rtp_loaded = Some(values);
+        ops.rtp_velocity = velocity;
+        ops.rtp_transpose = transpose;
+        ops.rtp_duration = duration;
+        ops.rtp_delay = delay;
+    }
+}
+
+/// The values the form shows for `targets`: the first target's own Real-Time Properties, or the
+/// neutral defaults when nothing is selected.
+fn rtp_form_values(s: &soundcraft_model::Session, targets: &[soundcraft_model::TrackId]) -> RtpValues {
+    let Some(&t) = targets.first() else { return (0, 0, 100.0, 0) };
+    let value = |key: &str, d: f64| s.edit.value(&format!("rtp.{}.{key}", t.0), d);
+    (
+        value("velocity", 0.0).clamp(-127.0, 127.0) as i64,
+        value("transpose", 0.0).clamp(-127.0, 127.0) as i64,
+        value("duration", 100.0).clamp(1.0, 1000.0),
+        value("delay", 0.0).clamp(-1e7, 1e7) as i64,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_does_not_split_a_multibyte_char() {
+        // 'é' is 2 bytes, so byte 160 (and 300) falls inside one; slicing there used to panic.
+        let s = format!("a{}", "é".repeat(400));
+        for max in [160, 300] {
+            let cut = clip(s.clone(), max);
+            assert!(cut.len() < s.len() && cut.ends_with('…'), "{cut}");
+            assert!(s.starts_with(cut.trim_end_matches('…')));
+        }
+        assert_eq!(clip("short".to_string(), 160), "short");
+        assert_eq!(clip("é".repeat(160), 160), "é".repeat(160));
+    }
+
+    #[test]
+    fn stretch_uses_start_over_end_and_scale_uses_end_over_start() {
+        let (id, p) = tempo_ops_apply("stretch", 120.0, 60.0);
+        assert_eq!(id, "event.tempo_stretch");
+        assert!((p["factor"].as_f64().unwrap() - 2.0).abs() < 1e-9, "{p}");
+        let (_, p) = tempo_ops_apply("stretch", 120.0, 120.0);
+        assert!((p["factor"].as_f64().unwrap() - 1.0).abs() < 1e-9, "{p}");
+        let (id, p) = tempo_ops_apply("scale", 120.0, 60.0);
+        assert_eq!(id, "event.tempo_scale");
+        assert!((p["factor"].as_f64().unwrap() - 0.5).abs() < 1e-9, "{p}");
+        let (_, p) = tempo_ops_apply("stretch", f64::NAN, f64::INFINITY);
+        assert!((p["factor"].as_f64().unwrap() - 1.0).abs() < 1e-9, "{p}");
+        let (id, p) = tempo_ops_apply("linear", 100.0, 140.0);
+        assert_eq!(id, "event.tempo_linear");
+        assert_eq!(p["end_bpm"], 140.0);
+    }
+
+    /// Scale works on the edit selection, as the window says. Without one it changes the whole session, and the window
+    /// says that too.
+    #[test]
+    fn scale_changes_the_selection_and_the_window_says_when_it_changes_everything() {
+        use egui_kittest::kittest::Queryable;
+        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .build_ui_state(|ui, app: &mut SoundApp| tempo_ops(app, ui.ctx()), app);
+        h.state_mut().ui.show_tempo_ops = true;
+        let everything = "Nothing is selected: changes every tempo of the session.";
+        for (curve, selection, said) in [("linear", 0..0, false), ("scale", 0..0, true), ("scale", 48_000..96_000, false)] {
+            let app = h.state_mut();
+            app.ops = OpsState { tempo_curve: curve.into(), tempo_start: 120.0, tempo_end: 60.0, ..OpsState::default() };
+            app.engine.session_mut().edit.selection = soundcraft_time::Range::new(selection.start, selection.end);
+            h.run_steps(2);
+            assert_eq!(h.query_by_label(everything).is_some(), said, "{curve}, {selection:?}");
+        }
+        h.get_by_label("Apply").click();
+        h.run_steps(2);
+        let s = h.state().engine.session();
+        let bpm = |at: i64| s.tempo.tempo_at_tick(s.tempo.samples_to_ticks(at, s.sample_rate));
+        assert_eq!([bpm(0), bpm(48_000), bpm(480_000)], [120.0, 60.0, 120.0]);
+    }
+
+    /// One control moved: only its property is submitted, so the command cannot overwrite the
+    /// target's other Real-Time Properties with the form's values (#444).
+    #[test]
+    fn rtp_submits_only_the_property_that_changed() {
+        let ops = OpsState { rtp_velocity: 12, rtp_transpose: 7, rtp_duration: 50.0, rtp_delay: 480, ..OpsState::default() };
+        let only_velocity = RtpChanged { velocity: true, ..RtpChanged::default() };
+        assert_eq!(rtp_params(only_velocity, &ops), Some(json!({"velocity": 12})));
+        let only_duration = RtpChanged { duration: true, ..RtpChanged::default() };
+        assert_eq!(rtp_params(only_duration, &ops), Some(json!({"duration": 50.0})));
+        assert_eq!(rtp_params(RtpChanged::default(), &ops), None, "no control moved, no command");
+    }
+
+    /// The form reads the target's own values when the window opens or the selection changes.
+    #[test]
+    fn the_rtp_form_shows_the_target_tracks_values() {
+        let mut e = soundcraft_engine::Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument", "name": "Synth"})).unwrap();
+        let t = e.session().tracks.last().unwrap().id;
+        e.execute("event.midi_rtp", &json!({"track": t.0, "velocity": -12, "transpose": 7, "duration": 50.0, "delay": 480})).unwrap();
+        assert_eq!(rtp_form_values(e.session(), &[]), (0, 0, 100.0, 0), "no target: the neutral defaults");
+        assert_eq!(rtp_form_values(e.session(), &[t]), (-12, 7, 50.0, 480));
+    }
+
+    /// Undo keeps the same targets but changes their stored values: the form follows.
+    #[test]
+    fn the_rtp_form_follows_an_undo_on_the_same_targets() {
+        let mut e = soundcraft_engine::Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument", "name": "Synth"})).unwrap();
+        let t = e.session().tracks.last().unwrap().id;
+        let mut ops = OpsState::default();
+        sync_rtp_form(&mut ops, e.session(), vec![t], false);
+        e.execute("event.midi_rtp", &json!({"track": t.0, "velocity": -12})).unwrap();
+        sync_rtp_form(&mut ops, e.session(), vec![t], false);
+        assert_eq!(ops.rtp_velocity, -12);
+        e.execute("edit.undo", &json!({})).unwrap();
+        sync_rtp_form(&mut ops, e.session(), vec![t], false);
+        assert_eq!(ops.rtp_velocity, 0, "the form kept the undone value");
+    }
+}

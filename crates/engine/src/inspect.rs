@@ -58,8 +58,8 @@ fn track_json(e: &Engine, t: &Track, full: bool) -> Value {
         "automation_mode": t.mixer.automation_mode.label(), "inserts": inserts, "sends": sends,
         "clips": t.clips().iter().map(|c| clip_json(e, c)).collect::<Vec<_>>(),
         "playlist": t.playlist().map(|p| p.name.clone()), "playlists": t.playlists.len(),
-        "hidden": t.hidden, "inactive": t.inactive, "view": t.view, "height": t.height.label(),
-        "automation": t.automation.iter().filter(|l| !l.points.is_empty()).map(|l| json!({"param": l.param.label(), "points": if full { json!(l.points) } else { json!(l.points.len()) }})).collect::<Vec<_>>(),
+        "hidden": t.hidden, "inactive": t.inactive, "view": t.view, "height": t.height.label(), "shown_height": e.shown_height(t).label(),
+        "automation": t.automation.iter().filter(|l| !l.points.is_empty()).map(|l| json!({"param": soundcraft_model::auto_param_label(&l.param), "points": if full { json!(l.points) } else { json!(l.points.len()) }})).collect::<Vec<_>>(),
     });
     if let Some(i) = &t.instrument {
         v["instrument"] = json!(i.plugin);
@@ -75,7 +75,7 @@ pub fn session(e: &Engine, full: bool) -> Value {
     json!({
         "name": s.name, "path": e.path, "dirty": e.is_dirty(), "sample_rate": s.sample_rate.hz(), "bit_depth": s.bit_depth,
         "frame_rate": s.frame_rate.label(), "tempo": s.tempo.tempos(), "meter": s.tempo.meters(), "main_format": s.main_format().label(),
-        "length_samples": s.content_end(),
+        "length_samples": s.content_end(), "comments": s.comments,
         "tracks": s.tracks.iter().map(|t| track_json(e, t, full)).collect::<Vec<_>>(),
         "busses": s.busses.iter().map(|b| json!({"id": b.id, "name": b.name, "format": b.format.label()})).collect::<Vec<_>>(),
         "markers": s.markers.iter().map(|m| json!({"id": m.id, "number": m.number, "name": m.name, "kind": m.kind, "start": m.start, "end": m.end})).collect::<Vec<_>>(),
@@ -115,7 +115,7 @@ pub fn session_text(e: &Engine) -> String {
     out.push_str(&format!("SESSION NAME:\t{}\nSAMPLE RATE:\t{}\nBIT DEPTH:\t{:?}\nTIMECODE FORMAT:\t{}\n# OF AUDIO TRACKS:\t{}\n# OF AUDIO CLIPS:\t{}\n# OF AUDIO FILES:\t{}\n\n",
         s.name, s.sample_rate.hz(), s.bit_depth, s.frame_rate.label(),
         s.tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Audio).count(),
-        s.tracks.iter().map(|t| t.clips().len()).sum::<usize>(), s.sources.len()));
+        s.tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Audio).map(|t| t.clips().len()).sum::<usize>(), s.sources.len()));
     out.push_str("F I L E S  I N  S E S S I O N\nFilename\tLocation\n");
     for src in &s.sources {
         out.push_str(&format!("{}\t{}\n", src.name, src.path));
@@ -155,6 +155,26 @@ pub fn session_text(e: &Engine) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn session_text_counts_only_audio_track_clips() {
+        let mut e = Engine::default();
+        let t = e.execute("track.new", &json!({"kind": "midi"})).unwrap()["tracks"][0].clone();
+        e.execute("midi.new_clip", &json!({"track": t, "start": 0, "length": 48000})).unwrap();
+        let text = session_text(&e);
+        assert!(text.contains("# OF AUDIO CLIPS:\t0\n"), "{text}");
+
+        let demo = crate::demo::demo_engine();
+        let n: usize = demo.session().tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Audio).map(|t| t.clips().len()).sum();
+        assert!(session_text(&demo).contains(&format!("# OF AUDIO CLIPS:\t{n}\n")));
+    }
+
+    #[test]
+    fn the_session_tells_its_comments() {
+        let mut e = Engine::default();
+        e.execute("session.comments", &json!({"comments": "Mix 2"})).unwrap();
+        assert_eq!(session(&e, false)["comments"], "Mix 2");
+    }
 
     #[test]
     fn sources_report_whether_audio_is_loaded() {

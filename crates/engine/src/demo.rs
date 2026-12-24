@@ -2,8 +2,9 @@
 //! a 24-bar groove at 104 BPM with drums, bass, keys, pad, lead, a reverb aux and a master.
 
 use crate::Engine;
-use soundcraft_audio_io::{AudioBuffer, FileFormat};
+use craft_audio::AudioBuffer;
 use soundcraft_midi::{Note, Sequence};
+use soundcraft_model::FileFormat;
 use soundcraft_model::{ChannelFormat, Clip, Fade, FadeShape, Insert, MarkerKind, Route, SendSlot, Session, TrackKind};
 use soundcraft_time::{SampleRate, TICKS_PER_QUARTER};
 
@@ -201,10 +202,14 @@ fn lead_sequence() -> Sequence {
     seq
 }
 
+/// The demo session's sample rate, whatever rate a new session asks for.
+pub const SAMPLE_RATE: SampleRate = SampleRate::HZ_48000;
+
 /// Build the demo session.
 pub fn demo_session() -> Session {
-    let sr = SampleRate::HZ_48000;
+    let sr = SAMPLE_RATE;
     let mut s = Session::new("Midnight Groove", sr);
+    crate::new_session_view(&mut s);
     let _ = s.tempo.set_tempo(0, BPM);
     let srf = sr.as_f64();
     let bar = beat_len(srf) * 4;

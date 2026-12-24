@@ -1,4 +1,4 @@
-//! Subtractive Synth: 16-voice polyphonic, two PolyBLEP oscillators, resonant state-variable
+//! Subtractive Synth: 16-voice polyphonic, two PolyBLEP oscillators (or white/pink noise), resonant state-variable
 //! low-pass (TPT form) with its own ADSR, amp ADSR, optional glide.
 
 use crate::osc::{Osc, Waveform};
@@ -7,6 +7,8 @@ use crate::util::{Smoother, frames_in, ms_to_samples, note_hz, sane_channels, sa
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain};
 
 pub(crate) const MAX_EVENTS: usize = 512;
+/// Time constant for a retriggered voice's change of velocity.
+const VELOCITY_GLIDE_MS: f32 = 3.0;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum EventKind {
@@ -39,11 +41,28 @@ impl EventQueue {
         Self { ev: Vec::with_capacity(MAX_EVENTS) }
     }
 
+    /// Queue an event for the next block. A full queue drops it, unless it ends notes (a note
+    /// off, all notes off, the sustain pedal going up): a release takes the place of the last
+    /// queued event that is not one, because a dropped release leaves a voice on for good while
+    /// a dropped note-on or controller is only missed. Should the queue hold nothing but
+    /// releases, the last one becomes All Notes Off, which covers the new one too.
     pub(crate) fn push(&mut self, offset: usize, kind: EventKind) {
         if self.ev.len() < MAX_EVENTS {
             self.ev.push(Event { offset, kind });
-        } else {
+            return;
+        }
+        let releases = |k: &EventKind| matches!(k, EventKind::Off(_) | EventKind::AllOff | EventKind::Sustain(false));
+        if !releases(&kind) {
             log::warn!("instrument event queue full; dropping event");
+            return;
+        }
+        match self.ev.iter_mut().rev().find(|e| !releases(&e.kind)) {
+            Some(e) => *e = Event { offset, kind },
+            None => {
+                if let Some(last) = self.ev.last_mut() {
+                    last.kind = EventKind::AllOff;
+                }
+            }
         }
     }
 
@@ -57,13 +76,16 @@ impl EventQueue {
     }
 }
 
-const WAVES: &[&str] = &["Saw", "Square", "Sine", "Triangle"];
+/// Append new waves at the end: saved sessions store the index.
+const WAVES: &[&str] = &["Saw", "Square", "Sine", "Triangle", "White Noise", "Pink Noise"];
 
 fn wave(i: usize) -> Waveform {
     match i {
         1 => Waveform::Square,
         2 => Waveform::Sine,
         3 => Waveform::Triangle,
+        4 => Waveform::WhiteNoise,
+        5 => Waveform::PinkNoise,
         _ => Waveform::Saw,
     }
 }
@@ -210,6 +232,9 @@ impl Svf {
 struct Voice {
     note: u8,
     vel: f32,
+    /// Where `vel` is heading: a retriggered, still-sounding voice glides to
+    /// its new velocity instead of jumping, which would click.
+    vel_target: f32,
     freq: f32,
     target: f32,
     osc1: Osc,
@@ -228,6 +253,7 @@ impl Voice {
         Self {
             note: 0,
             vel: 0.0,
+            vel_target: 0.0,
             freq: 440.0,
             target: 440.0,
             osc1: Osc::new(seed),
@@ -256,6 +282,8 @@ pub struct SubtractiveSynth {
     amp_rates: AdsrRates,
     filt_rates: AdsrRates,
     glide_coef: f32,
+    /// Per-sample coefficient for a velocity change on a sounding voice.
+    vel_coef: f32,
     last_freq: Option<f32>,
     counter: u64,
     level: Smoother,
@@ -285,6 +313,7 @@ impl SubtractiveSynth {
             amp_rates: AdsrRates::default(),
             filt_rates: AdsrRates::default(),
             glide_coef: 0.0,
+            vel_coef: 0.0,
             last_freq: None,
             counter: 0,
             level: Smoother::new(0.5),
@@ -303,6 +332,7 @@ impl SubtractiveSynth {
         self.filt_rates = AdsrRates::new(v(12), v(13), v(14) / 100.0, v(15), sr);
         let glide = v(16);
         self.glide_coef = if glide < 0.5 { 0.0 } else { crate::util::time_coef(glide / 3.0, sr) };
+        self.vel_coef = crate::util::time_coef(VELOCITY_GLIDE_MS, sr);
         self.level.set(db_to_gain(v(18)));
         self.cutoff.set(v(5));
     }
@@ -339,7 +369,11 @@ impl SubtractiveSynth {
         if let Some(v) = self.voices.get_mut(idx) {
             let was_active = v.active();
             v.note = note;
-            v.vel = (1.0 - sens) + sens * f32::from(vel.min(127)) / 127.0;
+            v.vel_target = (1.0 - sens) + sens * f32::from(vel.min(127)) / 127.0;
+            // A fresh voice starts at its velocity; a sounding one glides there.
+            if !was_active {
+                v.vel = v.vel_target;
+            }
             v.target = freq;
             v.freq = if was_active && glide { v.freq } else { start };
             if !was_active {
@@ -423,6 +457,7 @@ impl SubtractiveSynth {
             } else {
                 v.freq = v.target;
             }
+            v.vel = v.vel_target + (v.vel - v.vel_target) * self.vel_coef;
             let a = v.amp.next(&self.amp_rates);
             let fe = v.filt.next(&self.filt_rates);
             let s1 = v.osc1.next(w1, v.freq * bend / sr);
@@ -525,5 +560,54 @@ impl Plugin for SubtractiveSynth {
 
     fn all_notes_off(&mut self) {
         self.events.push(0, EventKind::AllOff);
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn a_full_event_queue_still_takes_releases() {
+        let mut q = EventQueue::new();
+        for _ in 0..MAX_EVENTS {
+            q.push(7, EventKind::Bend(1.0));
+        }
+        // Not a release: dropped. Releases: each takes the place of a queued bend.
+        q.push(9, EventKind::On(60, 100));
+        q.push(11, EventKind::Off(60));
+        q.push(12, EventKind::Sustain(false));
+        q.push(13, EventKind::AllOff);
+        assert_eq!(q.ev.len(), MAX_EVENTS, "never grows on the audio thread");
+        assert!(!q.ev.iter().any(|e| matches!(e.kind, EventKind::On(..))));
+        let kept: Vec<usize> = q.ev.iter().filter(|e| !matches!(e.kind, EventKind::Bend(_))).map(|e| e.offset).collect();
+        assert_eq!(kept.len(), 3);
+        assert!([11, 12, 13].iter().all(|o| kept.contains(o)), "{kept:?}");
+        // Nothing but releases queued: the new one is covered by an All Notes Off.
+        let mut q = EventQueue::new();
+        for n in 0..MAX_EVENTS {
+            q.push(0, EventKind::Off((n % 100) as u8));
+        }
+        q.push(0, EventKind::Off(120));
+        assert!(matches!(q.ev.last().map(|e| e.kind), Some(EventKind::AllOff)));
+    }
+
+    #[test]
+    fn a_note_off_behind_a_flood_of_controllers_still_ends_the_note() {
+        let mut synth = crate::create("subtractive_synth").unwrap();
+        synth.prepare(48_000.0, 512, 2);
+        let mut io = vec![vec![0.0f32; 512]; 2];
+        synth.note_on(0, 60, 100);
+        synth.process(&mut io, 512);
+        assert!(io[0].iter().any(|x| x.abs() > 0.01));
+        for _ in 0..MAX_EVENTS + 100 {
+            synth.midi(0, [0xE0, 0, 64]);
+        }
+        synth.note_off(0, 60);
+        for _ in 0..200 {
+            io.iter_mut().for_each(|c| c.fill(0.0));
+            synth.process(&mut io, 512);
+        }
+        assert!(io[0].iter().all(|x| x.abs() < 1e-4), "the voice was left on");
     }
 }
