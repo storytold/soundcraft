@@ -274,13 +274,19 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     let typing = in_window && ctx.text_edit_focused();
     let search_before = app.ui.show_search;
     let mut may_edit = false;
+    // A click, or Enter or Space for the focused control (the a-z button gives the Keyboard Focus back), earlier in
+    // the pass: the widgets run after this and may move the focus, or end the list's, so the keys after it are no
+    // longer the list's.
+    let mut list_ends = false;
     // The presses seen so far that stay in the input, for `take_key` to step over.
     let mut kept: Vec<(Key, Modifiers)> = Vec::new();
     for (n, event) in events.iter().copied().enumerate() {
         let Some((key, physical, mods, repeat)) = event else {
             may_edit = true;
+            list_ends = true;
             continue;
         };
+        list_ends |= wants_keys && matches!(key, Key::Enter | Key::Space);
         // A shortcut that opened a dialog holding back the shortcuts (Ctrl+S asking where to save
         // a new session) ends the pass: the keys after it belong to that dialog, not to the session
         // behind it, and the focus state read above no longer applies.
@@ -294,6 +300,21 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             }
             break;
+        }
+        // Single keys go to the Clip List or the Groups list while it has the Keyboard Focus. Asked for each key,
+        // as the one before may have opened a dialog.
+        if let Some(c) = crate::panels::list_focus::typed(key, mods)
+            && !transport
+            && !list_ends
+            && !covered(app, ctx)
+            && let Some(list) = crate::panels::list_focus::focused_list(app, ctx)
+            && (c != '-' || list == crate::panels::list_focus::List::Clips)
+        {
+            if !repeat {
+                crate::panels::list_focus::type_into(app, ctx, list, c);
+            }
+            take_key(ctx, key, mods, kept.iter().filter(|press| **press == (key, mods)).count());
+            continue;
         }
         let undoes = history_command(key, mods, mac).is_some();
         let history = (note_grid || panner) && undoes;
@@ -316,8 +337,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             kept.push((key, mods));
             continue;
         }
+        let bracket = bracket_typing_plus(key, physical, mods, mac);
         let ran = if repeat {
-            repeating_command(key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
+            repeating_command(bracket.unwrap_or(key), mods, mac).map(|(id, params)| app.run(id, params)).is_some()
         } else if let Some(id) = legacy_clipboard_command(key, mods, windows) {
             if !crate::menus::invoke_shortcut_dialog(app, id) {
                 let _ = app.run(id, json!({}));
@@ -327,6 +349,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             fixed(app, key, mods, mac)
                 || registered(app, key, mods, mac)
                 || shifted_symbol_base(key, physical, mods).is_some_and(|base| registered(app, base, mods, mac))
+                || bracket.is_some_and(|key| fixed(app, key, mods, mac) || registered(app, key, mods, mac))
         };
         // The focused control keeps the focus, but not a key that ran a shortcut: it must not act
         // on it too (Space must not also press a focused button). A key no shortcut uses stays
@@ -514,6 +537,17 @@ fn shifted_symbol_base(key: Key, physical: Option<Key>, mods: Modifiers) -> Opti
                     | Key::Backtick
             )
     })
+}
+
+/// The bracket key a Cmd or Ctrl chord is meant for on a layout that types + in its place (#1441).
+/// egui names a key by the character it types when it has a [`Key`] for it, else by its place on a
+/// US keyboard. On German, Spanish and Italian keyboards the key in ]'s place types +, so Cmd+]
+/// (Zoom In) never fired there, while ü, è or a dead key in ['s place already arrives as [. A
+/// command of Cmd++'s own comes first.
+fn bracket_typing_plus(key: Key, physical: Option<Key>, mods: Modifiers, mac: bool) -> Option<Key> {
+    physical
+        .filter(|p| key == Key::Plus && mods.command && matches!(p, Key::OpenBracket | Key::CloseBracket))
+        .filter(|_| command_for(key, mods, mac).is_none() && ui_command_for(key, mods, mac).is_none())
 }
 
 /// The command a host auto-repeat of this chord runs: whatever [`zoom_key`] gives, else a registry
