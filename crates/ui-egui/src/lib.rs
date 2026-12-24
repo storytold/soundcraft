@@ -24,6 +24,7 @@ pub mod credits;
 pub mod dialogs;
 pub mod docking;
 pub mod edit_window;
+mod export;
 pub mod fonts;
 pub mod framework;
 pub mod icons;
@@ -831,6 +832,8 @@ pub struct SoundApp {
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.
     /// A discarded layout pass must not mistake its already-drained queue for a gesture end.
     editor_poll_due: bool,
+    /// Reports drained by a detached export, still owed to the next ordinary editor poll.
+    export_edits: Vec<export::PendingEdit>,
     /// Tests supply drained editor reports at the native polling boundary without an audio device.
     #[cfg(test)]
     editor_poll_fixture: Option<EditorPollFixture>,
@@ -865,6 +868,10 @@ pub struct SoundApp {
     /// and colour assertions in one test can never straddle another test's palette change.
     #[cfg(test)]
     _palette_lock: theme::TestPaletteGuard,
+    #[cfg(test)]
+    captured_states_for_test: Option<soundcraft_playback::PluginStates>,
+    #[cfg(test)]
+    captured_generation_for_test: Option<(TrackId, usize, u64)>,
     /// Test-only count of synthetic batches acknowledged by a pass that received their events.
     #[cfg(test)]
     synthetic_applied_batches: u32,
