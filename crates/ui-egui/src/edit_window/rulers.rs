@@ -53,7 +53,7 @@ fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     painter.add(Shape::line(pts, Stroke::new(1.5, Color32::from_rgb(140, 230, 160))));
     painter.text(pos2(tl.min.x + 4.0, row.min.y + 8.0), Align2::LEFT_CENTER, format!("{hi:.0}"), regular(9.0), Color32::from_rgb(120, 160, 130));
     painter.text(pos2(tl.min.x + 4.0, row.max.y - 8.0), Align2::LEFT_CENTER, format!("{lo:.0}"), regular(9.0), Color32::from_rgb(120, 160, 130));
-    let resp = ui.interact(row, ui.scope_id().with("tempo_editor"), Sense::click());
+    let resp = ui.interact(row, ui.scope_id().with("tempo_editor"), Sense::CLICK);
     if resp.clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
@@ -579,6 +579,14 @@ fn pin(x: f32, top: f32, bottom: f32) -> Vec<egui::Pos2> {
     ]
 }
 
+/// A timebase or key ruler, for the pointer only: a key did nothing on it, so it is no Tab stop. Screen readers get the name
+/// drawn beside it.
+fn named_ruler(ui: &Ui, row: Rect, at: egui::Id, id: &str) -> egui::Response {
+    let resp = ui.interact(row, at, Sense::CLICK | Sense::DRAG);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, crate::localization::text(ruler_label(id))));
+    resp
+}
+
 /// Draw each enabled ruler and handle its clicks and double-clicks against the visible sample range.
 pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect, rulers: &[String]) {
     let t = Tokens::current();
@@ -642,7 +650,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                     painter.line_segment([pos2(x, row.min.y + 2.0), pos2(x, row.max.y - 2.0)], Stroke::new(2.0, Color32::from_rgb(200, 180, 240)));
                     painter.text(pos2(x + 5.0, row.center().y), Align2::LEFT_CENTER, k, bold(11.0), Color32::from_rgb(236, 230, 250));
                 }
-                let resp = ui.interact(row, ui.scope_id().with("key_ruler"), Sense::click());
+                let resp = named_ruler(ui, row, ui.scope_id().with("key_ruler"), id);
                 if resp.double_clicked()
                     && let Some(p) = resp.interact_pointer_pos()
                 {
@@ -658,7 +666,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                     soundcraft_time::FrameRate::Fps25
                 };
                 timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len() }, TimeFormat::Timecode, alt);
-                let resp = ui.interact(row, ui.scope_id().with(("ruler", id.as_str())), Sense::click_and_drag());
+                let resp = named_ruler(ui, row, ui.scope_id().with(("ruler", id.as_str())), id);
                 locate_or_select(app, ui, &s, tl, &resp);
             }
             "markers" | "markers2" | "markers3" | "markers4" | "markers5" | "chords" => {
@@ -667,7 +675,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             _ => {
                 if let Some(f) = fmt {
                     timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len() }, f, s.frame_rate);
-                    let resp = ui.interact(row, ui.scope_id().with(("ruler", id.as_str())), Sense::click_and_drag());
+                    let resp = named_ruler(ui, row, ui.scope_id().with(("ruler", id.as_str())), id);
                     locate_or_select(app, ui, &s, tl, &resp);
                 }
             }

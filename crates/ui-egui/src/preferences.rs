@@ -837,7 +837,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let window_height = preferences_window_height(screen.height());
     let body_height = (PREFERENCES_BODY_HEIGHT - 24.0 - (PREFERENCES_WINDOW_HEIGHT - window_height)).max(136.0);
     egui::Area::new(egui::Id::unique("preferences_modal_blocker")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
-        ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+        ui.allocate_exact_size(screen.size(), egui::Sense::CLICK | egui::Sense::DRAG);
     });
 
     let mut window = egui::Window::new(crate::localization::text("SoundCraft Preferences"))
