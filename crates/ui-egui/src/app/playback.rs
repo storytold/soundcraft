@@ -673,9 +673,10 @@ impl SoundApp {
         // still covers the whole punch, and the extra input is trimmed off with the punch range.
         // The input also hands over what it captured only in its callbacks: the take waits, too,
         // until it holds the input that covers the punch end as the take is placed.
-        // A MIDI-only pass records no audio take, and Loop Record has no punch-out to cover:
-        // nothing to wait for.
-        let audio_punch = self.punch.is_some() && self.take_plan.as_ref().is_some_and(|p| !p.takes.is_empty() && p.pass.is_none());
+        // Loop Record waits as well: its last round reaches the input a round trip after Stop,
+        // and every finished round is kept whole (`punch_frames` counts them all).
+        // A MIDI-only pass records no audio take: nothing to wait for.
+        let audio_punch = self.punch.is_some() && self.take_plan.as_ref().is_some_and(|p| !p.takes.is_empty());
         let rate = self.engine.session().sample_rate.as_f64();
         let output = self.player.as_ref().and_then(|p| p.output_latency());
         let input = self.recorder.as_ref().and_then(|r| r.input_latency());
@@ -6140,7 +6141,8 @@ mod tests {
         app.advance_test_clock(std::time::Duration::ZERO);
         let frames = app.punch_frames();
         app.engine.transport.playing = false;
-        app.finish_recording();
+        let midi_pass = app.end_capture();
+        app.finish_recording(midi_pass);
         app.advance_test_clock(std::time::Duration::from_millis(4));
         let waiting = app.poll_take_tail().is_some();
         if waiting {
