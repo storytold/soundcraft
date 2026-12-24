@@ -580,7 +580,8 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
 /// malformed, repeated or out-of-range index, a value that is not a whole number, or more than
 /// one of `set`, `add` and `values` is refused and changes nothing. Returns `indices`, where each
 /// edited note sits after the re-sort, in the order the request named them, and `moved`,
-/// `[old, new]` for every note (edited or not) whose index changed.
+/// `[old, new]` for every note (edited or not) whose index changed. The notes are put in order by
+/// start and pitch with a stable sort, so notes that start together on one pitch keep their order.
 fn notes_velocity(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.notes_velocity";
     let id = clip_id(p, CMD)?;
@@ -633,7 +634,10 @@ fn notes_velocity(e: &mut Engine, p: &Value) -> Result<Value> {
         n.velocity = v.clamp(1, 127) as u8;
         edited.push(i);
     }
-    let new_of = sort_notes_by(seq, |a| (a.start, a.pitch, a.channel, a.length));
+    // Velocity and the tie-breakers channel and length stay out of the key: notes that start together
+    // on one pitch keep their stored order, whatever it is, so the last one (the one a synth plays,
+    // and the step shows) is still the last after the edit, as in `midi.step_set`.
+    let new_of = sort_notes_by(seq, |a| (a.start, a.pitch));
     let after: Vec<usize> = edited.iter().filter_map(|&i| new_of.get(i).copied()).collect();
     let moved: Vec<[usize; 2]> = new_of.iter().enumerate().filter(|(old, new)| old != *new).map(|(old, &new)| [old, new]).collect();
     Ok(json!({"changed": after.len(), "indices": after, "moved": moved, "note_map": [note_map(id, new_of.iter().copied().map(Some))]}))
@@ -1071,6 +1075,21 @@ mod tests {
         assert_eq!(r["indices"][0].as_u64(), Some(0), "{r}");
         assert_eq!(vel_at(&mut e, 0), Some(76));
         assert_eq!(vel_at(&mut e, 1), Some(100));
+    }
+
+    #[test]
+    fn notes_velocity_keeps_the_stored_order_of_notes_that_start_together() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        // A session from outside can store tied notes out of channel/length order.
+        let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
+        seq.notes = [120, 480, 240].map(|length| Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length }).to_vec();
+        let r = e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [2], "set": 90})).unwrap();
+        assert_eq!(r["indices"][0].as_u64(), Some(2), "the edited note keeps its place: {r}");
+        assert!(r["moved"].as_array().is_some_and(Vec::is_empty), "no note changed places: {r}");
+        let lengths: Vec<i64> = seq_ref(&e, ClipId(clip), "test").unwrap().notes.iter().map(|n| n.length).collect();
+        assert_eq!(lengths, [120, 480, 240], "the stored order is kept");
     }
 
     #[test]
