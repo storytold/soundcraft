@@ -58,8 +58,12 @@ pub struct TimeShift {
     p: Params,
     sr: f32,
     lines: Vec<DelayLine>,
+    /// The delay that plays, and the one a crossfade is moving to.
     cur: usize,
     target: usize,
+    /// The delay that is set. A crossfade under way ends before one to a newer delay begins:
+    /// changing where it is heading would step.
+    wanted: usize,
     fade: usize,
 }
 
@@ -71,7 +75,7 @@ impl Default for TimeShift {
 
 impl TimeShift {
     pub fn new() -> Self {
-        Self { p: Params::new(&SHIFT_PARAMS), sr: 48_000.0, lines: Vec::new(), cur: 0, target: 0, fade: 0 }
+        Self { p: Params::new(&SHIFT_PARAMS), sr: 48_000.0, lines: Vec::new(), cur: 0, target: 0, wanted: 0, fade: 0 }
     }
 
     fn delay_samples(&self) -> usize {
@@ -80,13 +84,7 @@ impl TimeShift {
     }
 
     fn update(&mut self) {
-        let d = self.delay_samples();
-        if d != self.target {
-            if self.fade == 0 {
-                self.fade = XFADE;
-            }
-            self.target = d;
-        }
+        self.wanted = self.delay_samples();
     }
 }
 
@@ -108,8 +106,9 @@ impl Plugin for TimeShift {
 
     fn reset(&mut self) {
         self.lines.iter_mut().for_each(DelayLine::clear);
-        self.target = self.delay_samples();
-        self.cur = self.target;
+        self.wanted = self.delay_samples();
+        self.target = self.wanted;
+        self.cur = self.wanted;
         self.fade = 0;
     }
 
@@ -117,6 +116,10 @@ impl Plugin for TimeShift {
         let ch = self.lines.len().min(io.len());
         let frames = frames_in(io, frames, ch);
         for n in 0..frames {
+            if self.fade == 0 && self.wanted != self.cur {
+                self.target = self.wanted;
+                self.fade = XFADE;
+            }
             let t = if self.fade > 0 { 1.0 - self.fade as f32 / XFADE as f32 } else { 1.0 };
             for c in 0..ch {
                 let (Some(buf), Some(line)) = (io.get_mut(c), self.lines.get_mut(c)) else { continue };
@@ -135,7 +138,7 @@ impl Plugin for TimeShift {
     }
 
     fn tail_samples(&self) -> usize {
-        self.target
+        self.wanted
     }
 }
 

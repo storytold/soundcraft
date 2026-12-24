@@ -399,6 +399,26 @@ fn time_shift_delays() {
 }
 
 #[test]
+fn a_moving_time_shift_does_not_step() {
+    let mut p = create("time_shift").unwrap();
+    p.prepare(SR, 64, 1);
+    let tone = sine(100.0, 0.5, 48_000);
+    let mut out = Vec::new();
+    for (i, block) in tone.chunks(64).enumerate() {
+        // The delay grows for half a second, a little at every block.
+        p.set_param("delay_ms", 100.0 + i.min(375) as f32 * 0.5);
+        let mut io = vec![block.to_vec()];
+        p.process(&mut io, block.len());
+        out.extend_from_slice(&io[0]);
+    }
+    let steepest = |x: &[f32]| x.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+    assert!(steepest(&out[10_000..]) < 3.0 * steepest(&tone), "a step of {} in a tone that moves by {}", steepest(&out[10_000..]), steepest(&tone));
+    // It ends at the delay that was set last.
+    let delay = ((100.0 + 187.5) * SR / 1000.0) as usize;
+    assert!((40_000..48_000).all(|i| (out[i] - tone[i - delay]).abs() < 1e-6));
+}
+
+#[test]
 fn dc_removal_removes_dc() {
     let mut p = prepared("dc_offset_removal");
     let out = run(p.as_mut(), &[vec![0.3; 96_000]]);
