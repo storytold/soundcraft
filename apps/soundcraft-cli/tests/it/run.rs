@@ -360,7 +360,7 @@ fn run_command_failures() {
     // A window command (#2242) says it needs the window rather than that it is unknown.
     assert_fails(
         &invoke(&["run", "--cmd", "window.plugin"]),
-        "window.plugin: `window.plugin` is not available: it needs the open SoundCraft window: run it through `soundcraft-cli mcp` while SoundCraft is open",
+        "window.plugin: `window.plugin` is not available: it needs the open SoundCraft window: run it through `soundcraft-cli app` while SoundCraft is open",
     );
     assert_fails(&invoke(&["run", "--in", "nope.scraft"]), &format!("nope.scraft: {}", not_found()));
     assert_fails(&invoke(&["run", "--in=nope.scraft"]), &format!("nope.scraft: {}", not_found()));

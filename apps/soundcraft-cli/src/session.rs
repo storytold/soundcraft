@@ -12,7 +12,7 @@ fn execute(e: &mut Engine, id: &str, params: &Value) -> Result<Value, EngineErro
     if soundcraft_engine::cmd::needs_window(id) {
         return Err(EngineError::Disabled(
             id.to_owned(),
-            "it needs the open SoundCraft window: run it through `soundcraft-cli mcp` while SoundCraft is open".into(),
+            "it needs the open SoundCraft window: run it through `soundcraft-cli app` while SoundCraft is open".into(),
         ));
     }
     e.execute(id, params)
