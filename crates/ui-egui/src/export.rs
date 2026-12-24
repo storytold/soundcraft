@@ -1,7 +1,7 @@
 //! File exports overlay existing live-state captures on a detached document.
 //! Only captures for the current live slot generation are carried into an export.
 use crate::SoundApp;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use soundcraft_engine::{Engine, io::BOUNCE_STEMS_ID};
 use soundcraft_model::TrackId;
 
@@ -13,16 +13,36 @@ impl SoundApp {
     pub(crate) fn export_engine(&self) -> Engine {
         let states = self.export_states();
         let mut copy = detached_engine(&self.engine, states);
-        // The plugin state alone does not include parameters still held by the session: these
-        // override the state on load. Overlay pending editor values on the copy, not the live
-        // session, and use the same generation/value check as a normal save.
+        self.overlay_held_params(&mut copy);
+        copy
+    }
+
+    // The plugin state alone does not include parameters still held by the session: these
+    // override the state on load. Overlay pending editor values on the copy, not the live
+    // session, and use the same generation/value check as a normal save.
+    fn overlay_held_params(&self, copy: &mut Engine) {
+        let mut held: Vec<(TrackId, Map<String, Value>)> = Vec::new();
         for entry in self.editor_instrument_params.iter().filter(|entry| self.queued_param_matches_session(entry)) {
-            let params = json!({"track": entry.track.0, "slot": "instrument", "params": {(entry.param.as_str()): entry.value}});
-            if let Err(error) = copy.execute("mix.insert_params", &params) {
-                log::warn!("export: held instrument value skipped; retaining saved value: {error}");
+            let value = (entry.param.clone(), json!(entry.value));
+            match held.iter_mut().find(|(track, _)| *track == entry.track) {
+                Some((_, values)) => values.extend([value]),
+                None => held.push((entry.track, Map::from_iter([value]))),
             }
         }
-        copy
+        // One write per track, as a normal save makes: every write copies the session.
+        for (track, values) in held {
+            let mut write =
+                |values: &Map<String, Value>| copy.execute("mix.insert_params", &json!({"track": track.0, "slot": "instrument", "params": values}));
+            if write(&values).is_ok() {
+                continue;
+            }
+            // One refused value must not drop the track's others.
+            for value in values {
+                if let Err(error) = write(&Map::from_iter([value])) {
+                    log::warn!("export: held instrument value skipped; retaining saved value: {error}");
+                }
+            }
+        }
     }
 
     fn export_states(&self) -> soundcraft_playback::PluginStates {

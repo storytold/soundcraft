@@ -1946,15 +1946,16 @@ fn same_path(a: &Path, b: &Path) -> bool {
     a == b || matches!((full(a), full(b)), (Ok(x), Ok(y)) if x == y)
 }
 
-/// Compare Save Copy's destination even when the open session file was moved or deleted.
+/// Compare Save Copy's destination even when the open session file or its folder was moved or deleted.
 pub(crate) fn same_save_destination(open: &Path, destination: &Path) -> bool {
-    fn parent_and_leaf(path: &Path) -> Option<PathBuf> {
-        let parent = path.parent()?;
-        let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-        Some(parent.canonicalize().ok()?.join(path.file_name()?.to_ascii_lowercase()))
+    // The deepest folder that exists, resolved, then the rest of the path, ignoring ASCII case.
+    fn resolved(path: &Path) -> Option<PathBuf> {
+        let path = std::path::absolute(path).ok()?;
+        let (folder, found) = path.ancestors().skip(1).find_map(|folder| Some((folder, folder.canonicalize().ok()?)))?;
+        Some(found.join(path.strip_prefix(folder).ok()?.as_os_str().to_ascii_lowercase()))
     }
 
-    same_path(open, destination) || matches!((parent_and_leaf(open), parent_and_leaf(destination)), (Some(a), Some(b)) if a == b)
+    same_path(open, destination) || matches!((resolved(open), resolved(destination)), (Some(a), Some(b)) if a == b)
 }
 
 /// Store `bytes` as the first of `<stem>.wav`, `<stem>_01.wav`, … in `dir` that is free or already

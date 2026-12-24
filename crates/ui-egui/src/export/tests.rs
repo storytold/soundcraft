@@ -458,3 +458,37 @@ fn save_copy_refuses_case_variant_of_missing_open_session() {
     assert!(!alias.exists());
     assert!(!active.exists());
 }
+
+#[test]
+fn save_copy_refuses_the_open_session_when_its_folder_is_missing() {
+    let dir = Folder::new();
+    let (mut app, _) = fixture();
+    let folder = dir.path("Song");
+    app.run("session.save_as", json!({"path":folder.join("Open.scraft")})).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    for alias in ["Song/open.scraft", "song/Open.scraft"] {
+        let error = app.run("session.save_copy", json!({"path":dir.path(alias),"replace":true})).unwrap_err();
+        assert!(error.contains("other than the open session"), "{alias}: {error}");
+    }
+    assert!(!folder.exists());
+    app.run("session.save_copy", json!({"path":folder.join("Different.scraft")})).unwrap();
+    assert!(folder.join("Different.scraft").is_file());
+}
+
+#[test]
+fn export_snapshot_keeps_a_tracks_held_values_when_one_is_refused() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+    let param = |engine: &Engine, id: &str| engine.session().track(keys).unwrap().instrument.as_ref().unwrap().params.get(id).copied();
+    app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
+    for (id, value) in [("cutoff", 440.0), ("no-such-parameter", 1.0)] {
+        app.editor_instrument_params.push(crate::QueuedInstrumentParam {
+            track: keys,
+            param: id.into(),
+            value,
+            session_at_queue: param(&app.engine, id),
+            generation: app.engine.state_generation(keys, soundcraft_mix::INSTRUMENT_SLOT),
+        });
+    }
+    assert_eq!(param(&app.export_engine(), "cutoff"), Some(440.0));
+}
