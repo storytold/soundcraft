@@ -1147,7 +1147,7 @@ mod apply_params_tests {
                 return ParamAdmission::Retry;
             }
             if let Some(budget) = &self.block_budget
-                && budget.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_err()
+                && budget.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_err()
             {
                 return ParamAdmission::Retry;
             }
