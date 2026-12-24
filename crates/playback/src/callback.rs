@@ -1545,7 +1545,9 @@ impl Side {
         e.open()?;
         if !was_open {
             let heard = self.heard.entry(key).or_default();
-            // `closed_unread` stays: an edit made before the window closed can still be on its way.
+            // An edit made before the window closed can still be on its way while no blocks run. Playing, it has come,
+            // and what is reported now is the window's own.
+            heard.closed_unread &= !self.playing;
             (heard.opened, heard.was_settled) = (Some(std::time::Instant::now()), false);
         }
         self.refused.remove(&key);
