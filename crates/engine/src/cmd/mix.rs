@@ -2125,7 +2125,9 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     // linked faders do; linked send mute takes the same state. Empty sibling slots stay empty.
     let (dl, dp) = (out.level_db - old_level, out.pan - old_pan);
     let members = group_members(s, t, Some(slot));
-    for (id, db) in levels.into_iter().filter(|(id, _)| members.contains(id)) {
+    // Without a level of its own the call moves none of the others either.
+    let moves = p.get("db").and_then(Value::as_f64).is_some();
+    for (id, db) in levels.into_iter().filter(|(id, _)| moves && members.contains(id)) {
         if let Some(Some(x)) = s.track_mut(id).and_then(|tr| tr.mixer.sends.get_mut(slot)) {
             x.level_db = db;
         }

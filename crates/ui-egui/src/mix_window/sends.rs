@@ -345,12 +345,13 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-/// Moves a send held with the mouse. Grabbed while playing, the linked sends whose automation is written along move from
-/// the level they play, as grouped faders do: their stored level can be far from their curve.
+/// Moves a send held with the mouse. When it is grabbed, the linked sends whose automation is written along move from
+/// the level they play, as grouped faders do: their stored level can be far from their curve. Also before Play, as the
+/// send may still be held then.
 pub(crate) fn move_send_fader(app: &mut SoundApp, id: TrackId, slot: usize, db: f32) {
     let held = matches!(app.gesture, Some(crate::Gesture::SendFader { track, slot: s }) if track == id && s == slot);
     let position = app.position();
-    let levels: Vec<_> = if app.is_playing() && !held {
+    let levels: Vec<_> = if !held {
         super::ridden_members(app, id, Some(slot))
             .filter(|t| t.mixer.automation_mode == soundcraft_model::AutomationMode::Touch || !app.touched_sends.contains(&(t.id, slot)))
             .filter_map(|t| {
