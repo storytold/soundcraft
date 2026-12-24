@@ -42,6 +42,56 @@ fn checked_blocks(s: &Session, track: TrackId, range: Range, label: &str, render
     Ok(())
 }
 
+/// A plugin that put out NaN or infinity while it was rendered: the mixer silences that block and
+/// leaves the plugin out of the rest.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct FailedPlugin {
+    pub plugin: String,
+    pub track: String,
+    /// The stems it is missing from, by file name (none for a bounce to one file).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// Tells two of the same name apart.
+    #[serde(skip)]
+    pub place: (TrackId, usize),
+}
+
+/// Adds the plugins `slots` names in `s` to `failed`, each once.
+pub(crate) fn note_failed_plugins(failed: &mut Vec<FailedPlugin>, s: &Session, slots: &[(TrackId, usize)]) {
+    for (track, slot) in slots {
+        let Some(t) = s.track(*track) else { continue };
+        let insert =
+            if *slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(*slot).and_then(Option::as_ref) };
+        let Some(insert) = insert else { continue };
+        let plugin = crate::cmd::clap::plugin_info(&insert.plugin).map_or(insert.plugin.as_str(), |p| p.name);
+        let one = FailedPlugin { plugin: plugin.into(), track: t.name.clone(), files: Vec::new(), place: (*track, *slot) };
+        if !failed.contains(&one) {
+            failed.push(one);
+        }
+    }
+}
+
+/// Puts `failed` in a command's answer, by name and as a sentence in `warning` (after one already there).
+pub(crate) fn report_failed_plugins(reply: &mut serde_json::Value, failed: &[FailedPlugin]) {
+    let name = |f: &FailedPlugin| match f.files.as_slice() {
+        [] => format!("{} on {}", f.plugin, f.track),
+        files => format!("{} on {} (in {})", f.plugin, f.track, files.join(", ")),
+    };
+    let text = match failed {
+        [] => return,
+        [one] => format!("{} put out invalid audio, so the rest was rendered without it", name(one)),
+        many => {
+            let names: Vec<String> = many.iter().map(name).collect();
+            format!("{} plugins put out invalid audio, so the rest was rendered without them: {}", many.len(), names.join(", "))
+        }
+    };
+    reply["warning"] = match reply["warning"].as_str() {
+        Some(other) => format!("{other}; {text}").into(),
+        None => text.into(),
+    };
+    reply["failed_plugins"] = serde_json::json!(failed);
+}
+
 /// Refuses `cmd` when the audio of `c` is missing. It would render as silence, and that silence would
 /// stand in for the clip even once its file is back.
 pub(crate) fn refuse_missing_clip(s: &Session, cmd: &str, c: &Clip) -> Result<()> {
@@ -226,8 +276,9 @@ fn move_curve(lane: &mut AutomationLane, moves: &[(Samples, Samples)]) {
     lane.points = moved;
 }
 
-/// Commit a track's inserts into a new audio track (Track › Commit).
-pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
+/// Commit a track's inserts into a new audio track (Track › Commit). Plugins that drop out of the
+/// render are added to `failed`.
+pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) -> Result<Option<TrackId>> {
     let s = e.session();
     let Some(tr) = s.track(t) else { return Ok(None) };
     // A MIDI track with an instrument of its own sounds as an instrument track does.
@@ -265,17 +316,20 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
     }
     let name = format!("{}.cm", tr.name);
     let late = std::cell::RefCell::new(Vec::new());
+    let slots = std::cell::RefCell::new(Vec::new());
     let run = |out: &mut RenderOut| {
         let mut render = soundcraft_mix::PreFaderRender::new(s, t, range);
         checked_blocks(s, t, range, &tr.name, || {
             while let Some((block, n)) = render.next_block() {
                 out(block, n)?;
             }
+            slots.replace(render.failed_plugins());
             late.replace(render.into_late());
             Ok(())
         })
     };
     let audio = render_audio(s, RenderFolder::for_session(e).as_ref(), &Render { name: &name, channels: fmt.channels(), frames, run: &run })?;
+    note_failed_plugins(failed, s, &slots.into_inner());
     let (mixer, mut automation) = (tr.mixer.clone(), tr.automation.clone());
     automation.retain(|lane| !matches!(lane.param, AutoParam::Plugin { slot, .. } if slot != u8::MAX));
     // The mixer reads a curve where its sound comes from on the timeline (docs/send-automation.md). Where the clip is
