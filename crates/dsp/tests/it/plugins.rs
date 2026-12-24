@@ -337,6 +337,7 @@ fn a_pitch_shifter_back_at_no_shift_plays_the_sound_as_it_was() {
         p.set_param("semitones", 0.0);
         out.extend(run(p.as_mut(), &[noise[first..].to_vec()]).remove(0));
         let late = p.latency();
+        assert!(out[72_000..96_000].iter().all(|s| s.is_finite()), "after {shifted} blocks: not a number in the output");
         let off = (72_000..96_000).fold(0.0f32, |m, i| m.max((out[i] - noise[i - late]).abs()));
         assert!(off < 1e-4, "after {shifted} blocks: {off} off");
     }
