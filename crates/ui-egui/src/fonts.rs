@@ -113,6 +113,9 @@ const HAN: &[(&str, u32)] = &[
     ("/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc", 0),
     ("/usr/share/fonts/truetype/arphic/uming.ttc", 0),
 ];
+/// Key signs: the Control and Option signs a Mac writes its shortcuts with, which the faces above do not all have.
+#[cfg(target_os = "macos")]
+const SYMBOLS: &[(&str, u32)] = &[("/System/Library/Fonts/LucidaGrande.ttc", 0), ("/System/Library/Fonts/Apple Symbols.ttf", 0)];
 /// Font files larger than this are skipped: egui keeps the whole file in memory.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_FONT_BYTES: u64 = 64 << 20;
@@ -305,6 +308,10 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(g) = load_georgian(system_fonts) {
         add_fallback(&mut fonts, "system-georgian", g);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(symbols) = load(SYMBOLS, "", None, system_fonts) {
+        add_fallback(&mut fonts, "system-symbols", symbols);
     }
     fonts
 }

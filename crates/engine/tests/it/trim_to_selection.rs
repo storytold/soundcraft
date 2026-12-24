@@ -112,7 +112,6 @@ fn a_start_pulled_back_out_brings_its_clip_gain_back() {
     for (cmd, params) in [
         ("edit.trim_clip", json!({"clip": id.0, "start": 400})),
         ("edit.trim_start_to_insertion", json!({"tracks": [track.0], "at": 400})),
-        ("edit.trim_start_to_fill_selection", json!({"clips": [id.0], "start": 400, "end": 1_000})),
         ("edit.separate", json!({"tracks": [track.0], "at": 400})),
     ] {
         let mut e = Engine::new(whole.session().clone());
@@ -125,8 +124,14 @@ fn a_start_pulled_back_out_brings_its_clip_gain_back() {
         if right.id != id {
             e.execute("edit.clear", &json!({"tracks": [track.0], "start": 0, "end": 400})).unwrap();
         }
-        e.execute("edit.trim_clip", &json!({"clip": right.id.0, "start": 0})).unwrap();
-        assert_eq!(gains(&e, right.id), level, "{cmd}");
+        for (back, params) in [
+            ("edit.trim_clip", json!({"clip": right.id.0, "start": 0})),
+            ("edit.trim_start_to_fill_selection", json!({"clips": [right.id.0], "start": 0, "end": 1_000})),
+        ] {
+            let mut e = Engine::new(e.session().clone());
+            e.execute(back, &params).unwrap();
+            assert_eq!(gains(&e, right.id), level, "{cmd}, then {back}");
+        }
     }
 }
 
