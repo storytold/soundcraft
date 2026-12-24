@@ -3216,6 +3216,58 @@ fn a_pass_started_and_ended_by_the_commands_of_one_callback_keeps_what_was_playe
     assert!(rec.is_empty(), "{rec:?}");
 }
 
+/// The whole callback at work: a keyboard and an input being recorded over a loop, meters read by
+/// the UI or held by it, the transport, a fader and the speed moved, and device buffers of
+/// several sizes. Once each has happened, the callback's buffers stay where they are.
+#[test]
+fn the_callback_keeps_its_buffers_where_they_are() {
+    use soundcraft_model::{ChannelFormat, Route, TrackKind};
+    let (mut st, tx, feed, mut s, _) = keyboard_session();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let mixer = &mut s.track_mut(t).unwrap().mixer;
+    mixer.input = Route::Hardware("In 1".into());
+    mixer.input_monitor = true;
+    let ring = record::InputRing::new(1, 48_000);
+    tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
+    let shared = Arc::clone(&st.shared);
+    let (mut ui, mut rec) = (MeterSnapshot::default(), Vec::new());
+    let mut out = vec![0.0f32; 4096];
+    let mut round = |st: &mut AudioState, n: u8| {
+        s.track_mut(t).unwrap().mixer.volume_db = -f32::from(n);
+        tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), None)).unwrap();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 3000)) }).unwrap();
+        for len in [1024, 4096, 128, 666] {
+            ring.push(&[0.5; 2048]);
+            for key in 0..40 {
+                feed.receive(0, &[0x90, 40 + key, 100]);
+                feed.receive(0, &[0x80, 40 + key, 0]);
+            }
+            st.fill(&mut out[..len], 2);
+            let held = shared.meters.lock().unwrap();
+            st.fill(&mut out[..len], 2);
+            drop(held);
+            shared.speed.store(500, Ordering::Relaxed);
+            st.fill(&mut out[..len], 2);
+            shared.speed.store(1000, Ordering::Relaxed);
+            take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui);
+            feed.take_recorded(&mut rec);
+        }
+        tx.send(Cmd::Locate(500)).unwrap();
+        tx.send(Cmd::Stop).unwrap();
+        tx.send(Cmd::Recording(false, 0)).unwrap();
+        st.fill(&mut out, 2);
+        st.places()
+    };
+    round(&mut st, 0);
+    let before = round(&mut st, 1);
+    for n in 2..20 {
+        assert_eq!(round(&mut st, n), before, "round {n}");
+    }
+    assert!(!rec.is_empty(), "the keyboard was recorded");
+    assert!(ui.tracks.get(&t).is_some_and(|m| m.peaks.iter().any(|p| *p > 0.0)), "the input was heard");
+}
+
 #[test]
 fn the_output_latency_is_the_last_plausible_report_of_the_stream() {
     let latency = latency::ReportedLatency::default();
@@ -3420,6 +3472,25 @@ fn a_pass_ended_on_the_fly_ends_where_it_was_heard() {
     feed.take_recorded(&mut rec);
     assert_eq!(rec.iter().map(|e| e.at).collect::<Vec<_>>(), [3072 - 480]);
     assert_eq!(feed.stopped_at(pass), Some(3072 - 480), "the stop is where the player was");
+    assert_eq!(feed.stopped_rendered_at(pass), Some(3072), "and the render position of the same moment");
+}
+
+#[test]
+fn a_pass_that_played_to_its_end_says_the_transport_got_there() {
+    // Playback stops by itself at 2048; the player still hears an output latency short of it.
+    let (mut st, tx, feed) = latent_keyboard_session(480);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: Some(2048), looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    for _ in 0..3 {
+        st.fill(&mut out, 2);
+    }
+    let pass = feed.end_pass();
+    tx.send(Cmd::Recording(false, pass)).unwrap();
+    st.fill(&mut out, 2);
+    assert!(feed.captured(pass));
+    assert_eq!(feed.stopped_at(pass), Some(2048 - 480), "heard an output latency short of the end");
+    assert_eq!(feed.stopped_rendered_at(pass), Some(2048), "the transport got to the end");
 }
 
 #[test]
@@ -3882,12 +3953,60 @@ fn a_synth_that_is_slow_to_start_has_started_before_the_audio_thread_gets_it() {
     let mut s = soundcraft_model::Session::default();
     let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
     s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:org.soundcraft.test.menu_isolation_b"));
-    let began = std::time::Instant::now();
     let mut live = side.prepare(&s, &StateGenerations::new()).pop().expect("the test plugin loads").plugin;
-    let making = began.elapsed();
-    let began = std::time::Instant::now();
+    // This one's state ends with how often it has started.
+    let mut state = live.state_reader().expect("it gives its state");
+    let mut starts = move || state.save_state().and_then(|s| s.last().copied());
+    assert_eq!(starts(), Some(1), "started when it was made");
     gain_of(live.as_mut());
-    assert!(began.elapsed() * 2 < making, "the first block took {:?}, making it {making:?}", began.elapsed());
+    assert_eq!(starts(), Some(1), "its first block for the audio thread doesn't start it again");
+}
+
+/// Arming a frozen track lets MIDI input change its plugins as soon as the audio thread has the
+/// session, so what they held is read before it can: from a session sent on its own, from one that
+/// takes the place of a waiting one, and from a plugin that comes with it.
+#[test]
+fn what_a_frozen_plugin_holds_is_read_before_the_audio_thread_can_have_the_armed_track() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    for waiting in [false, true] {
+        let (tx, rx) = channel();
+        let mut side = Side::new(48_000.0, channel().1);
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        let track = s.track_mut(t).unwrap();
+        track.mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+        track.frozen = true;
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        let slot = side.last_publication().unwrap();
+        if !waiting {
+            side.seal_publication();
+        }
+        // The first session was sent; nothing newer may be there when the plugin is read.
+        assert!(rx.try_recv().is_ok());
+        side.states.insert(
+            (t, 0),
+            Box::new(move || {
+                let armed = |s: &Arc<Session>| s.tracks.iter().any(|t| t.mixer.record_arm);
+                let late = rx.try_recv().is_ok() || slot.lock().unwrap().session.as_ref().is_some_and(armed);
+                Some(vec![u8::from(late)])
+            }),
+        );
+        s.track_mut(t).unwrap().mixer.record_arm = true;
+        assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+        assert_eq!(side.take_untouched(), [(t, 0, vec![0])], "waiting: {waiting}");
+    }
+    // A new plugin's settings are read with the plan, which comes before anything is sent.
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let track = s.track_mut(t).unwrap();
+    track.mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    track.frozen = true;
+    track.mixer.record_arm = true;
+    let held = side.held_when_planned(&s).remove(0).expect("read with the plan");
+    side.prepare(&s, &StateGenerations::new());
+    assert_eq!(side.take_untouched(), [(t, 0, held)], "given once");
 }
 
 #[test]

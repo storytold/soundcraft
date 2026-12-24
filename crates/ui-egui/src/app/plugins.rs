@@ -70,6 +70,13 @@ impl SoundApp {
     /// now hold: their instance failed to give it, or it couldn't be stored (too large, say). A
     /// state not stored because the slot was given another since isn't a failure.
     pub(crate) fn capture_plugin_states_checked(&mut self) -> Vec<(soundcraft_model::TrackId, usize)> {
+        #[cfg(test)]
+        if let Some(states) = &self.captured_states_for_test {
+            let failed = self.store_plugin_states(states.clone());
+            let queued = self.queued_instrument_tracks();
+            self.persist_queued_instrument_params(&queued);
+            return failed;
+        }
         let mut failed = Vec::new();
         self.store_untouched_states();
         if let Some(p) = &self.player {
@@ -113,24 +120,26 @@ impl SoundApp {
     }
 
     /// Whether what this slot's instance reports can't be an edit: nobody touched it.
-    fn untouched(&self, t: TrackId, slot: usize) -> bool {
+    pub(crate) fn untouched(&self, t: TrackId, slot: usize) -> bool {
         self.player.as_ref().is_some_and(|p| !p.touched(t, slot))
     }
 
     /// As [`Self::capture_plugin_states`], for `slots` only, with the edits made in their editors
-    /// that the next poll would have stored.
-    pub(crate) fn capture_plugin_states_of(&mut self, slots: &[(TrackId, usize)]) {
+    /// that the next poll would have stored. Returns the slots whose state was read but couldn't be stored.
+    pub(crate) fn capture_plugin_states_of(&mut self, slots: &[(TrackId, usize)]) -> Vec<(TrackId, usize)> {
         if slots.is_empty() {
-            return;
+            return Vec::new();
         }
         self.editor_poll_due = true;
         self.apply_editor_edits();
+        let mut unstored = Vec::new();
         if let Some(p) = &self.player {
             let states = p.capture_states_of(slots);
-            let _ = self.store_plugin_states(states);
+            unstored = self.store_plugin_states(states);
         }
         let queued: Vec<TrackId> = slots.iter().filter(|(_, slot)| *slot == soundcraft_mix::INSTRUMENT_SLOT).map(|(t, _)| *t).collect();
         self.persist_queued_instrument_params(&queued);
+        unstored
     }
 
     /// Stores states read from live instances, returning the slots whose state couldn't be stored.
@@ -201,7 +210,7 @@ impl SoundApp {
     /// The session still holds the instrument and the value recorded when `entry` was queued. A
     /// mismatch means a later command replaced the instrument or wrote the parameter; flushing the
     /// editor value would overwrite that command.
-    fn queued_param_matches_session(&self, entry: &QueuedInstrumentParam) -> bool {
+    pub(crate) fn queued_param_matches_session(&self, entry: &QueuedInstrumentParam) -> bool {
         self.engine.state_generation(entry.track, soundcraft_mix::INSTRUMENT_SLOT) == entry.generation
             && self.session_instrument_param(entry.track, &entry.param) == entry.session_at_queue
     }
@@ -230,7 +239,7 @@ impl SoundApp {
     }
 
     /// The state generation the live instance in this slot was made for.
-    fn live_generation(&self, track: TrackId, slot: usize) -> Option<u64> {
+    pub(crate) fn live_generation(&self, track: TrackId, slot: usize) -> Option<u64> {
         #[cfg(test)]
         if let Some(live) = self.live_generation_fixture {
             return Some(live);
@@ -242,16 +251,22 @@ impl SoundApp {
     /// parameter replaces `value` and keeps the session value recorded the first time, as long as
     /// the instrument has not been replaced since (same state generation). After a replacement the
     /// old entry is dropped and the new one records the current session value.
-    fn queue_editor_instrument_param(&mut self, track: TrackId, param: String, value: f32) {
-        let Some(current) = self.session_instrument_param(track, &param) else { return };
+    pub(crate) fn editor_instrument_param(&self, track: TrackId, param: String, value: f32) -> Option<QueuedInstrumentParam> {
+        let current = self.session_instrument_param(track, &param)?;
         let generation = self.engine.state_generation(track, soundcraft_mix::INSTRUMENT_SLOT);
         let session_at_queue = self
             .editor_instrument_params
             .iter()
             .find(|e| e.track == track && e.param == param && e.generation == generation)
             .map_or(Some(current), |e| e.session_at_queue);
-        self.editor_instrument_params.retain(|e| e.track != track || e.param != param);
-        self.editor_instrument_params.push(QueuedInstrumentParam { track, param, value, session_at_queue, generation });
+        Some(QueuedInstrumentParam { track, param, value, session_at_queue, generation })
+    }
+
+    fn queue_editor_instrument_param(&mut self, track: TrackId, param: String, value: f32) {
+        if let Some(entry) = self.editor_instrument_param(track, param, value) {
+            self.editor_instrument_params.retain(|e| e.track != track || e.param != entry.param);
+            self.editor_instrument_params.push(entry);
+        }
     }
 
     /// Stores queued held parameters for `tracks` with `mix.insert_params` (slot `"instrument"`).
@@ -358,14 +373,19 @@ impl SoundApp {
         if !std::mem::take(&mut self.editor_poll_due) {
             return;
         }
+        let mut reports = self.take_export_edits();
         #[cfg(test)]
         if let Some(poll) = self.editor_poll_fixture.as_mut() {
             let (edits, states, missed) = poll(&mut self.editor_states);
-            self.finish_editor_capture(edits, states, &missed);
+            reports.extend(edits);
+            self.finish_editor_capture(reports, states, &missed);
             return;
         }
         self.store_untouched_states();
         let Some(p) = &self.player else {
+            if !reports.is_empty() {
+                self.store_editor_changes(reports, Vec::new());
+            }
             // No live plugin left to read. The queued values are still edits the session holds.
             let queued = self.queued_instrument_tracks();
             self.persist_queued_instrument_params(&queued);
@@ -373,10 +393,11 @@ impl SoundApp {
             self.panel_corrections.clear();
             return;
         };
+        reports.extend(p.idle());
         let mut changed = p.changed_states();
         changed.extend(p.take_settled().into_iter().filter(|k| !changed.contains(k)).collect::<Vec<_>>());
         let (edits, states, missed) =
-            editor_changes(&mut self.editor_states, p.idle(), changed, |(t, slot)| !p.editor_open(t, slot), |due| p.capture_states_of(due));
+            editor_changes(&mut self.editor_states, reports, changed, |(t, slot)| !p.editor_open(t, slot), |due| p.capture_states_of(due));
         self.finish_editor_capture(edits, states, &missed);
     }
 

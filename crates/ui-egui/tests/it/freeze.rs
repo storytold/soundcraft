@@ -229,6 +229,35 @@ fn only_a_change_somebody_made_in_a_plugin_unfreezes_its_track() {
     assert!(!is_frozen(app, "Kick"), "changed in its editor");
 }
 
+/// Save Copy, a bounce and stems work on a copy of the song, which must stay frozen where the song does.
+#[test]
+fn a_saved_copy_is_frozen_where_the_song_is() {
+    let mut app = opened("copy", |e| freeze(e, &["Kick", "Snare"]));
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let dir = std::env::temp_dir().join(format!("soundcraft-freeze-copies-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let in_copy = |app: &mut SoundApp, name: &str| {
+        let path = dir.join(name).join("Copy.scraft");
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+        app.run("session.save_copy", json!({"path": path})).unwrap();
+        let mut copy = soundcraft_engine::Engine::default();
+        copy.execute("session.open", &json!({"path": path})).unwrap();
+        ["Kick", "Snare"].map(|t| copy.session().track_by_name(t).unwrap().frozen)
+    };
+    gives(&app, "Kick", Some("the same, written differently"));
+    report(&app, "Snare", vec![("7".into(), 0.5001)]);
+    assert_eq!(in_copy(&mut app, "untouched"), [true, true], "nobody changed anything");
+
+    report(&app, "Kick", Vec::new());
+    app.player().unwrap().open_editor(kick, 0).unwrap();
+    app.capture_plugin_states();
+    assert_eq!(in_copy(&mut app, "looked at"), [true, true], "opening its editor changes nothing");
+    gives(&app, "Kick", Some("another sound"));
+    assert_eq!(in_copy(&mut app, "changed"), [false, true], "the render holds the sound from before");
+    assert!(is_frozen(&app, "Kick"), "a copy leaves the song as it is");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_change_that_could_not_be_read_at_first_still_unfreezes() {
     let mut app = opened("unread", |e| freeze(e, &["Kick"]));

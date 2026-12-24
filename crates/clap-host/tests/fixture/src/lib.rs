@@ -8,6 +8,7 @@
 //!   to the velocity of the held note (0 when none), switching at the event's sample offset. A
 //!   MIDI CC 7 (volume) sets the constant to its value / 127. Automatable param 12 "Volume"
 //!   (0..2, default 1) scales the output. `reset` leaves the note sounding.
+//!   No fixture activates at a sample rate above 768 kHz.
 //!
 //! - `org.soundcraft.test.wide16`, `.wide17ports`, `.wide65ch`: effects advertising wide layouts
 //!   (16 ports of 64 channels, 17 ports of 2 channels, one port of 65 channels per direction).
@@ -122,8 +123,9 @@ struct Fx {
     plugin: clap_plugin,
     host: *const clap_host,
     synth: bool,
-    /// Starting to process takes 300 ms.
-    slow_start: bool,
+    /// The saved state ends with how often it has started to process.
+    tells_starts: bool,
+    starts: u8,
     /// The input port is mono (the output stays stereo).
     mono_in: bool,
     /// `(ports per direction, channels per port)` for the wide fixtures.
@@ -183,8 +185,12 @@ unsafe extern "C" fn destroy(p: *const clap_plugin) {
 
 unsafe extern "C" fn activate(p: *const clap_plugin, sr: f64, min: u32, max: u32) -> bool {
     let f = unsafe { fx(p) };
-    if f.active || !(sr > 0.0) || min == 0 || max < min {
+    if f.active || !(sr > 0.0 && sr <= 768_000.0) || min == 0 || max < min {
         return false;
+    }
+    // Slow, as real plugins are: blocks that come meanwhile must not play the dry input.
+    if f.gain != 1.0 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     f.active = true;
     f.latency = latency_for(f.mode);
@@ -206,9 +212,7 @@ unsafe extern "C" fn deactivate(p: *const clap_plugin) {
 unsafe extern "C" fn start_processing(p: *const clap_plugin) -> bool {
     let f = unsafe { fx(p) };
     assert!(f.active, "start_processing while inactive");
-    if f.slow_start {
-        std::thread::sleep(std::time::Duration::from_millis(300));
-    }
+    f.starts += 1;
     f.processing = true;
     true
 }
@@ -531,7 +535,8 @@ unsafe extern "C" fn state_save(p: *const clap_plugin, stream: *const clap_ostre
     // Write in two pieces to exercise appending.
     let a = unsafe { (s.write.unwrap())(stream, bytes.as_ptr().cast(), 5) };
     let b = unsafe { (s.write.unwrap())(stream, bytes[5..].as_ptr().cast(), 11) };
-    a == 5 && b == 11
+    let told = !f.tells_starts || unsafe { (s.write.unwrap())(stream, (&raw const f.starts).cast(), 1) } == 1;
+    a == 5 && b == 11 && told
 }
 
 unsafe extern "C" fn state_load(p: *const clap_plugin, stream: *const clap_istream) -> bool {
@@ -549,7 +554,7 @@ unsafe extern "C" fn state_load(p: *const clap_plugin, stream: *const clap_istre
             break;
         }
     }
-    if got != 16 {
+    if got != 16 + usize::from(f.tells_starts) {
         return false;
     }
     let gain = f64::from_le_bytes(bytes[..8].try_into().unwrap());
@@ -651,7 +656,7 @@ unsafe extern "C" fn get_extension(p: *const clap_plugin, id: *const c_char) -> 
         &LATENCY as *const _ as *const c_void
     } else if id == CLAP_EXT_NOTE_PORTS && synth {
         &NOTES as *const _ as *const c_void
-    } else if id == CLAP_EXT_STATE && !synth {
+    } else if id == CLAP_EXT_STATE && (!synth || unsafe { fx(p) }.tells_starts) {
         &STATE as *const _ as *const c_void
     } else if id == CLAP_EXT_GUI && !synth {
         &GUI as *const _ as *const c_void
@@ -749,7 +754,8 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         gui_thread: None,
         gui_visible: false,
         gui_edit_pending: false,
-        slow_start: id == c"org.soundcraft.test.menu_isolation_b",
+        tells_starts: id == c"org.soundcraft.test.menu_isolation_b",
+        starts: 0,
         offline: false,
     });
     let raw = Box::into_raw(b);

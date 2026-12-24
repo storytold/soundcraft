@@ -141,7 +141,7 @@ pub(crate) fn guarded_block(fault: &Fault, shared: &Shared, out: &mut [f32], fil
 pub(crate) type PublicationSlot = Mutex<Publication>;
 
 pub(crate) struct Publication {
-    session: Option<Arc<Session>>,
+    pub(crate) session: Option<Arc<Session>>,
     instances: Vec<PreparedInstance>,
     failed: Vec<(TrackId, usize)>,
     auditions: Option<Auditions>,
@@ -643,6 +643,25 @@ impl AudioState {
         (f64::from(self.shared.speed.load(Ordering::Relaxed)) / 1000.0).clamp(0.1, 4.0)
     }
 
+    /// Where the buffers the callback renders and meters with are and how much room they have, for
+    /// tests that none grows or is replaced. The mix engine's strips are checked in its crate.
+    #[cfg(test)]
+    pub(crate) fn places(&self) -> Vec<(usize, usize)> {
+        fn place<T>(v: &Vec<T>) -> (usize, usize) {
+            (v.as_ptr() as usize, v.capacity())
+        }
+        let shared = self.shared.meters.lock().unwrap();
+        let mut out = vec![place(&self.pending), place(&self.midi_pending), place(&self.mix.midi), place(&self.mix.input)];
+        out.extend(self.pending.iter().chain(&self.mix.input).map(place));
+        for (main, tracks) in [(&self.mix.main_meter, &self.mix.meters), (&self.unsent.main, &self.unsent.tracks), (&shared.main, &shared.tracks)] {
+            let mut tracks: Vec<_> = tracks.iter().collect();
+            tracks.sort_by_key(|(id, _)| **id);
+            out.push(place(&main.peaks));
+            out.extend(tracks.iter().map(|(_, m)| place(&m.peaks)));
+        }
+        out
+    }
+
     /// How far behind `pos` the playhead the player hears is: the output latency the stream
     /// reports (from a callback to when its first frame is heard), in session frames at the
     /// transport speed `speed`. The next frame out is the one at `pos` (to within a frame when the
@@ -1137,7 +1156,7 @@ impl AudioState {
             let pass = Pass { begun: pass.begun || std::mem::take(&mut self.midi_started), wraps: owed, reach, ..pass };
             let heard = self.capture_midi(callback, age_speed, pass);
             if let Some(feed) = &feed {
-                feed.capture_done(ended, heard);
+                feed.capture_done(ended, heard, pass.pos);
             }
             // The pass is over: rounds it rendered but nobody heard are not in its take.
             self.midi_wraps = 0;
@@ -1808,6 +1827,9 @@ impl Side {
     pub(crate) fn publish_session(&mut self, tx: &Sender<Cmd>, session: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) -> bool {
         self.collect_garbage();
         let mut plan = self.plan(&session, gens);
+        // Before the audio thread can have the session: from then on a MIDI input it arms changes the
+        // plugins, and what they held until now is read here. Freezing and arming are plain edits too.
+        self.note_frozen(plan.frozen.clone(), plan.plays_input.clone());
         let tracks = session.tracks.iter().map(|t| t.id).collect();
         let gone: Vec<_> = self.tracks.difference(&tracks).copied().collect();
         // Keep only a plain edit in the most recent pending slot. A rate change, new
@@ -1829,8 +1851,6 @@ impl Side {
             }
             drop(pending);
             drop(old);
-            // Freezing a track and arming one are plain edits too.
-            self.note_frozen(plan.frozen, plan.plays_input);
             self.tracks = tracks;
             return true;
         }
@@ -1861,6 +1881,12 @@ impl Side {
             .iter()
             .filter_map(|s| s.try_lock().ok())
             .fold((0, 0), |(engines, plugins), p| (engines + usize::from(p.old_mix.is_some()), plugins + p.retired.len() + p.synced_retired.len()))
+    }
+
+    /// What the new plugins of `s` held when they were planned, before anything is sent.
+    #[cfg(test)]
+    pub(crate) fn held_when_planned(&mut self, s: &Session) -> Vec<Option<Vec<u8>>> {
+        self.plan(s, &StateGenerations::new()).handles.into_iter().map(|h| h.held).collect()
     }
 
     /// The tests exercise the same plan and install path without a running audio peer.
@@ -1938,6 +1964,7 @@ impl Side {
                 id: spec.id.clone(),
                 ch: spec.ch,
                 generation,
+                held: None,
                 impulse: impulse.map(Arc::downgrade),
                 editor: None,
                 state: None,
@@ -1958,6 +1985,9 @@ impl Side {
                 slot.editor = plugin.editor();
                 slot.state = plugin.state_reader();
                 slot.refused = refused_state;
+                if !refused_state && plan.frozen.contains(&spec.track) && plan.plays_input.contains(&spec.track) {
+                    slot.held = slot.state.as_mut().and_then(|r| r.save_state());
+                }
                 plan.instances.push(PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id, ch: spec.ch, plugin });
             }
             plan.handles.push(slot);
@@ -1985,6 +2015,10 @@ impl Side {
             }
             if slot.refused {
                 self.refused.insert(slot.key);
+            }
+            if let Some(held) = slot.held {
+                self.untouched.push((slot.key.0, slot.key.1, held));
+                self.touched.insert(slot.key);
             }
         }
         self.note_frozen(plan.frozen, plan.plays_input);
@@ -2015,6 +2049,8 @@ struct PreparedSlot {
     id: String,
     ch: usize,
     generation: u64,
+    /// What a plugin that a MIDI input can change from the start held before that, on a frozen track.
+    held: Option<Vec<u8>>,
     impulse: Option<Weak<soundcraft_model::SourceAudio>>,
     editor: Option<Box<dyn PluginEditor>>,
     state: Option<Box<dyn PluginStateReader>>,

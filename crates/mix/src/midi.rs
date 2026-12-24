@@ -1,6 +1,6 @@
 use super::clips::Key;
 use super::live_midi::LiveNotes;
-use super::strip::{PluginSlot, Strip};
+use super::strip::{HELD_NOTES, PluginSlot, Strip};
 use super::{ClipContent, CtrlKind, Range, SampleSource, Samples, Session, SourceAudio, Track};
 use std::sync::Arc;
 
@@ -157,7 +157,7 @@ pub(crate) fn schedule_notes(
                         } else {
                             inst.plugin.note_off(at, n.pitch);
                         }
-                    } else if !off_here && !held.contains(&n.pitch) && held.len() < 128 {
+                    } else if !off_here && !held.contains(&n.pitch) && held.len() < HELD_NOTES {
                         // A note that also ends in this block is not held past it.
                         held.push(n.pitch);
                     }

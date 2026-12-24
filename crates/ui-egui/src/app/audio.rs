@@ -165,6 +165,59 @@ impl SoundApp {
         out
     }
 
+    /// The state the session holds in each of `slots`.
+    pub(super) fn plugin_states_in(&self, slots: &[(soundcraft_model::TrackId, usize)]) -> StoredStates {
+        let mut states = self.stored_plugin_states();
+        states.retain(|at, _| slots.contains(at));
+        states
+    }
+
+    /// Notes the states a width change just stored from live plugins, with what the session held there `before`.
+    pub(super) fn keep_replaced_states(&mut self, before: StoredStates) {
+        let slots: Vec<_> = before.keys().copied().collect();
+        for (at, read) in self.plugin_states_in(&slots) {
+            if let (Some(was), Some(read)) = (before.get(&at), read)
+                && was.as_ref() != Some(&read)
+            {
+                self.replaced_states.insert(at, (read, was.clone()));
+            }
+        }
+    }
+
+    /// Hands the player the session. A plugin made for another width can refuse the state read from the one before it:
+    /// it is made again from the state that one replaced, which the session then holds too.
+    pub(super) fn update_player_session(&mut self) {
+        self.give_player_session();
+        let Some(p) = &self.player else { return };
+        let refused: Vec<_> = self.replaced_states.keys().copied().filter(|&(t, slot)| p.state_refused(t, slot)).collect();
+        let held = self.plugin_states_in(&refused);
+        let mut restored = false;
+        for (at, now) in held {
+            // Noted for longer: Undo can bring the state read back to a plugin that refuses it at any width.
+            if let Some((read, was)) = self.replaced_states.get(&at)
+                && now.as_ref() == Some(read)
+            {
+                let was = was.clone();
+                self.restore_plugin_state(at, was.as_deref());
+                restored = true;
+            }
+        }
+        if restored {
+            self.give_player_session();
+        }
+    }
+
+    fn give_player_session(&mut self) {
+        self.last_rev = self.engine.revision;
+        self.last_gen_count = self.engine.state_generation_count();
+        // Auditions that changed with the session (an insert moved while auditioned) go in the
+        // same message, so playback never pairs the new session with the old slots.
+        let auditions = self.audition_changes();
+        if let Some(p) = &self.player {
+            p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
+        }
+    }
+
     /// Takes back the states read for the new device (`polled` from the editors, then `captured`,
     /// which the session holds now) in each slot whose instance in `player` refuses them: the
     /// session and its Undo and Redo snapshots hold the state from `before` again, or none where
@@ -182,12 +235,15 @@ impl SoundApp {
             if captured.get(&(t, slot)) == Some(was) {
                 continue;
             }
-            let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { serde_json::json!("instrument") } else { serde_json::json!(slot) };
-            let state = was.as_deref().map(soundcraft_model::b64::encode);
-            let params = serde_json::json!({"track": t.0, "slot": slot, "state": state});
-            if let Err(e) = self.engine.execute("mix.insert_state", &params) {
-                log::warn!("restoring plugin state (mix.insert_state): {e}");
-            }
+            self.restore_plugin_state((t, slot), was.as_deref());
+        }
+    }
+
+    fn restore_plugin_state(&mut self, (t, slot): (soundcraft_model::TrackId, usize), was: Option<&[u8]>) {
+        let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { serde_json::json!("instrument") } else { serde_json::json!(slot) };
+        let params = serde_json::json!({"track": t.0, "slot": slot, "state": was.map(soundcraft_model::b64::encode)});
+        if let Err(e) = self.engine.execute("mix.insert_state", &params) {
+            log::warn!("restoring plugin state (mix.insert_state): {e}");
         }
     }
 }
