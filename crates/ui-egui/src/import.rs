@@ -854,6 +854,7 @@ mod tests {
         settle(&mut app, &ctx);
         assert_eq!(app.engine.session().tracks.len(), 2, "what can be read is still imported");
         assert!(app.ui.status.contains("take.flac") && app.ui.status.contains("damaged"), "{}", app.ui.status);
+        assert_eq!(app.ui.announcement, app.ui.status, "screen readers hear the warning");
     }
 
     /// `tone_wav` as FLAC with a byte in the middle of its audio flipped.
@@ -1206,6 +1207,7 @@ mod tests {
         assert_eq!(app.engine.session().tracks.len(), 2);
         let status = &app.ui.status;
         assert!(status.contains("hurt-movie audio.flac: damaged"), "{status}");
+        assert_eq!(&app.ui.announcement, status, "screen readers hear the warning");
     }
 
     /// What the status line says of the result `file.import_video` gives: a soundtrack that could not be used is a
