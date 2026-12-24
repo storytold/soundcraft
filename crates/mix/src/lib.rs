@@ -104,7 +104,7 @@ pub use offline::{
 };
 pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
-use routing::{processing_order, solo_muted_tracks, structure_fingerprint};
+use routing::{Vcas, processing_order, solo_muted_tracks, structure_fingerprint};
 pub use routing::{reads_bus, solo_mutes};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
@@ -193,6 +193,8 @@ pub struct MixEngine {
     order: Vec<usize>,
     /// Whether the solo mutes each track of the session in this block.
     solo_muted: Vec<bool>,
+    /// The active VCA masters in this block.
+    vcas: Vcas,
     /// Current total compensation delay (samples) of the main mix: the slowest track and aux
     /// returns, and the master faders' inserts.
     pub latency: usize,
@@ -289,6 +291,7 @@ impl MixEngine {
             synced: (0, 0, 0),
             order: Vec::new(),
             solo_muted: Vec::new(),
+            vcas: Vcas::default(),
             latency: 0,
             track_latency: 0,
             aux_fed: Vec::new(),
@@ -524,6 +527,9 @@ impl MixEngine {
     /// Bring plugin instances in line with the session (creates/destroys as needed). Allocates;
     /// call outside the realtime thread when the document changes, or let `render` do it.
     pub fn sync(&mut self, s: &Session) {
+        self.vcas.reserve(s);
+        self.solo_muted.clear();
+        self.solo_muted.reserve(s.tracks.len());
         let mb = self.max_block;
         let main_ch = main_channels(s);
         let fmt = s.main_format();
@@ -684,8 +690,9 @@ impl MixEngine {
         let frames = frames.min(self.max_block);
         self.begin_block(s, pos, frames);
         stream::next_render_round();
-        let blk = Block { pos, frames, soloed_out: false };
-        solo_muted_tracks(s, &mut self.solo_muted);
+        let blk = Block { pos, frames, soloed_out: false, vca: None };
+        self.vcas.find(s);
+        solo_muted_tracks(s, &self.vcas, &mut self.solo_muted);
         let armed_input = self.armed_input(pos, frames);
         self.drop_silent_auditions(s);
         let order = std::mem::take(&mut self.order);
@@ -708,10 +715,10 @@ impl MixEngine {
         }
         let busses = std::mem::take(&mut self.busses);
         let live_in = self.live_input(armed_input);
-        let solo_muted = &self.solo_muted;
+        let (solo_muted, vcas) = (&self.solo_muted, &self.vcas);
         run_strips(&mut work, |(i, st)| {
             if let Some(t) = s.tracks.get(*i) {
-                let blk = Block { soloed_out: solo_muted.get(*i).copied().unwrap_or(false), ..blk };
+                let blk = Block { soloed_out: solo_muted.get(*i).copied().unwrap_or(false), vca: vcas.index_of(t), ..blk };
                 process_strip(s, t, st, &busses, &live_in, blk);
             }
         });
@@ -891,7 +898,7 @@ impl MixEngine {
         let armed_input = self.armed_input(pos, frames);
         for (i, t) in order.iter().filter_map(|&i| Some((i, s.tracks.get(i)?))).filter(|(_, t)| is_live(t) && is_aux(t)) {
             let Some(mut st) = self.strips.remove(&t.id) else { continue };
-            let blk = Block { soloed_out: self.solo_muted.get(i).copied().unwrap_or(false), ..blk };
+            let blk = Block { soloed_out: self.solo_muted.get(i).copied().unwrap_or(false), vca: self.vcas.index_of(t), ..blk };
             if st.scratch.len() < self.max_block {
                 st.scratch.resize(self.max_block, 0.0);
             }

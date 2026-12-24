@@ -470,6 +470,23 @@ fn an_inactive_vca_leaves_its_members_alone() {
     }
 }
 
+#[test]
+fn a_member_follows_its_own_vca_after_the_vcas_are_moved() {
+    let (mut s, member) = session_with_dc(0.5, 4800);
+    let vcas: Vec<_> = (0..5).map(|_| s.add_track(TrackKind::Vca, ChannelFormat::Mono, None)).collect();
+    s.tracks.reverse();
+    let level = |s: &Session| render_range(s, Range::new(0, 4800), 512)[0][2000];
+    let alone = level(&s);
+    for v in &vcas {
+        s.track_mut(*v).unwrap().mixer.volume_db = -20.0;
+        for own in &vcas {
+            s.track_mut(member).unwrap().mixer.vca = Some(own.0);
+            assert_eq!(level(&s) < alone, own == v, "a member of {own:?}, with {v:?} turned down");
+        }
+        s.track_mut(*v).unwrap().mixer.volume_db = 0.0;
+    }
+}
+
 /// A member of a VCA that is not soloed itself, reaching an aux through its output or through a send, next to a
 /// track the solo mutes. Tracks: member, other, aux, VCA. The solo goes on the member, or on its VCA.
 fn member_through_aux(by_send: bool, solo_vca: bool) -> Session {
