@@ -1033,8 +1033,8 @@ struct Wanted {
     /// The block its clip starts in, and which one after it this is.
     first: u64,
     k: u64,
-    /// When it sounds, in seconds after playback starts. None for a clip that starts later and for
-    /// the loop start, which playback doesn't wait for.
+    /// When it sounds, in seconds after playback starts. None for the loop start, which playback
+    /// doesn't wait for.
     sounds: Option<f64>,
 }
 
@@ -1044,12 +1044,14 @@ static WAITING: Mutex<Waiting> =
 static WAITED: AtomicU64 = AtomicU64::new(0);
 
 impl Waiting {
-    /// Whether playback can start: every block left is read before it sounds, even when the disk
-    /// takes twice as long as it did so far. On a fast disk that is as soon as the blocks that
-    /// sound at once are there.
+    /// Whether playback can start: the first block of every clip near the place is there, and every
+    /// other one left is read before it sounds, even when the disk takes twice as long as it did so
+    /// far. On a fast disk that is as soon as the first blocks are there.
     fn ready(&self) -> bool {
         let each = 2.0 * self.took.as_secs_f64() / f64::from(self.reads.max(1));
-        self.reading == 0 && self.blocks.iter().map_while(|b| b.sounds).zip(1_u32..).all(|(sounds, n)| f64::from(n) * each < sounds)
+        let mut soon = self.blocks.iter().map_while(|b| Some((b.k, b.sounds?))).zip(1_u32..);
+        // A clip's first block is read whatever the others took: its file can be on a slower disk.
+        self.reading == 0 && soon.all(|((k, sounds), n)| k > 0 && f64::from(n) * each < sounds)
     }
 }
 
@@ -1132,8 +1134,8 @@ fn read_waiting() {
 struct Cued {
     stream: Arc<StreamedAudio>,
     block: u64,
-    /// When it and the next block sound, in seconds after playback starts. None unless it is within a
-    /// block after the first position.
+    /// When it and the next block sound, in seconds after playback starts. None unless the clip
+    /// is near the first position.
     sounds: Option<[f64; 2]>,
 }
 
@@ -1208,7 +1210,7 @@ fn cue(s: &soundcraft_model::Session, positions: &[soundcraft_time::Samples]) ->
             .map(|(_, n, wait, stream, frame, stretch)| {
                 let left = (STREAM_BLOCK as u64 - frame % STREAM_BLOCK as u64) as f64 * stretch;
                 let secs = |frames: f64| frames / s.sample_rate.as_f64();
-                let sounds = (n == 0 && wait <= STREAM_BLOCK as i64).then(|| [secs(wait as f64), secs(wait as f64 + left)]);
+                let sounds = (n == 0).then(|| [secs(wait as f64), secs(wait as f64 + left)]);
                 Cued { stream, block: frame / STREAM_BLOCK as u64, sounds }
             })
             .collect()
@@ -2808,5 +2810,42 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// Clips on a hard disk that start a moment after Play, each from a file of its own, are there when they sound.
+    #[test]
+    fn clips_that_start_soon_after_play_are_there_in_time() {
+        let _cues = cue_round();
+        let _own = own_budget(STREAM_CACHE_DEFAULT);
+        // What sounds at Play is on the hard disk too, or on a fast one.
+        let late = [(false, 90, 800), (true, 40, 300)].map(|(fast, later, after)| {
+            let opened = Arc::new(AtomicBool::new(false));
+            let mut s = Session::default();
+            let mut streams = Vec::new();
+            for n in 0..10 + later {
+                let (opened, slow) = (Arc::clone(&opened), !(fast && n < 10));
+                let samples = move |at: u64, len| {
+                    if slow && opened.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(if at == 0 { 14 } else { 2 }));
+                    }
+                    Ok(vec![0.5; len])
+                };
+                let audio = open_streamed_mono(Path::new("take.mxf"), 48_000, 40 * STREAM_BLOCK as u64, samples, None).unwrap();
+                streams.push(streamed(&audio).unwrap());
+                s.pool.insert(SourceId(n), audio);
+                let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+                let start = if n < 10 { 0 } else { after * 48 };
+                let clip = Clip::audio(s.new_clip_id(), "take", SourceId(n), 0, start, block_offset(20));
+                s.track_mut(t).unwrap().playlist_mut().unwrap().clips = vec![clip];
+            }
+            opened.store(true, Ordering::Relaxed);
+            let round = cue_streams_soon(&s, &[0]);
+            while !streams_cued(round) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(after as u64));
+            streams.iter().filter(|st| st.cached(0).is_none()).count()
+        });
+        assert_eq!(late, [0, 0], "clips whose audio isn't there when they start");
     }
 }
