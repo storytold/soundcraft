@@ -121,9 +121,12 @@ impl SoundApp {
     pub(crate) fn run_detached_export(&mut self, id: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         self.take_editor_edits_for_export();
         let result = self.export_engine().execute(id, params).map_err(|error| error.to_string());
-        if let Err(error) = &result {
-            self.ui.status = crate::localization::error_text(error);
-            log::warn!("{id}: {error}");
+        match &result {
+            Ok(reply) => self.say_warning(id, reply),
+            Err(error) => {
+                self.ui.status = crate::localization::error_text(error);
+                log::warn!("{id}: {error}");
+            }
         }
         result
     }
