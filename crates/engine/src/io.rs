@@ -3261,7 +3261,7 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
 /// place. A source whose file is in another folder (a missing one still looked for in the folder the
 /// session was saved from) keeps no name here.
 fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
-    // The versions share most of their files, and each is looked up once.
+    // The versions share most of their files.
     let mut paths = std::collections::HashSet::new();
     for s in std::iter::once(e.session()).chain(e.kept_docs()) {
         // An older version can be from before Save As, with its files beside the session it was then,
@@ -3280,7 +3280,13 @@ fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
             };
         }
     }
-    paths.into_iter().filter(|path| in_audio_files(dir, path)).filter_map(|path| file_name(&path)).collect()
+    // Hundreds of files share a folder, and looking one up goes to the disk.
+    let mut folders = std::collections::HashMap::new();
+    let mut here = |path: &str| {
+        let folder = path.rsplit_once(['/', '\\']).map_or("", |(folder, _)| folder);
+        *folders.entry(folder.to_owned()).or_insert_with(|| in_audio_files(dir, path))
+    };
+    paths.into_iter().filter(|path| here(path)).filter_map(|path| file_name(&path)).collect()
 }
 
 /// Whether `file`, a path a session stores (a relative one is taken from `dir`, the session's
