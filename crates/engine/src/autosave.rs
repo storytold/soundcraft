@@ -2394,4 +2394,43 @@ mod tests {
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A take recorded after that Undo is a file in the new folder, and one of the same name is in the old one.
+    #[test]
+    fn a_take_recorded_after_the_undo_stays_itself() {
+        let dir = Gone(folder("autosave-undone-then-recorded"));
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        let first = dir.0.join("First/Song.scraft");
+        crate::io::save_session(&mut e, &first.to_string_lossy()).unwrap();
+        let before = e.session_arc();
+        e.session_mut().comments = "an edit".into();
+        e.push_undo("Edit", before);
+        let second = dir.0.join("Second/Song.scraft");
+        crate::io::save_session(&mut e, &second.to_string_lossy()).unwrap();
+        backdate(&second);
+        e.undo();
+        // The take, as Stop places it: its full path in the new folder.
+        let wav = |level: f32| {
+            let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 4_800]] };
+            craft_audio::encode(&audio, &EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32)).unwrap()
+        };
+        std::fs::write(dir.0.join("First/Audio Files/Vox_01.wav"), wav(0.75)).unwrap();
+        let take = dir.0.join("Second/Audio Files/Vox_01.wav");
+        std::fs::write(&take, wav(-0.25)).unwrap();
+        record(&mut e, -0.25);
+        let src = &mut e.session_mut().sources[1];
+        (src.path, src.unsaved) = (take.to_string_lossy().into_owned(), false);
+
+        for round in 0..3 {
+            let root = dir.0.join(format!("Autosave {round}"));
+            let mut a = Autosave::create(&root, "Song").unwrap();
+            a.write(e.session(), e.path.as_deref(), None).unwrap();
+            drop(a);
+            let mut r = Engine::default();
+            assert_eq!(recover(&mut r, &leftovers(&root)[0]).unwrap(), Vec::<String>::new());
+            assert_eq!(levels(&r), [0.5, -0.25], "recovery {round}");
+            e = r;
+        }
+    }
 }
