@@ -89,6 +89,12 @@ pub fn remaining_decoded_audio(s: &Session) -> u64 {
     DecodedAudioUse::from_session(s).remaining()
 }
 
+/// What of `room` goes to audio that can play from disk too. The last quarter of the limit is kept for
+/// what has to be in memory: an impulse response, a sample, a compressed file.
+pub(super) fn room_beside_disk(room: u64) -> u64 {
+    room.saturating_sub(session_audio_limit() / 4)
+}
+
 /// `max` samples, or `room` when that is less, with why audio past it is refused.
 pub(crate) fn limit_within(room: u64, max: usize, why: &'static str) -> (usize, &'static str) {
     match usize::try_from(room) {
@@ -512,6 +518,7 @@ pub fn decode_import(path: &str, rate: u32, room: u64) -> Result<DecodedImport> 
 /// decoded into memory exactly as [`decode_import`] does; a file that does not say how long it is
 /// is decoded a block at a time into memory until it outgrows the limit, and then into the file.
 pub fn decode_import_into(path: &str, rate: u32, room: u64, large: Option<&LargeImport>) -> Result<DecodedImport> {
+    let room = if large.is_some() { room_beside_disk(room) } else { room };
     let limit = limit_within(room, import_limit(), "");
     let name = Path::new(path).file_name().and_then(OsStr::to_str).unwrap_or("Audio");
     let key = file_key(Path::new(path));

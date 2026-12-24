@@ -1,7 +1,7 @@
 use super::bundle::save_session_bundle;
 #[cfg(test)]
 use super::import::add_source;
-use super::import::{DecodedAudioUse, MAX_IMPORT_SAMPLES, at_rate, decode_whole, limit_within, relink_videos_saved_to};
+use super::import::{DecodedAudioUse, MAX_IMPORT_SAMPLES, at_rate, decode_whole, limit_within, relink_videos_saved_to, room_beside_disk};
 use super::overviews::Overviews;
 use super::{
     Arc, Engine, EngineError, OsStr, Path, PathBuf, Result, Session, Source, SourceAudio, file_key, read_file, read_session_text, stored_path,
@@ -315,7 +315,7 @@ pub(crate) struct Hold {
 impl Hold {
     /// How many samples a file that can play from disk has to hold to do so.
     pub(super) fn stream_from(self) -> Option<u64> {
-        (!self.whole).then(|| stream_min_samples().min(self.room.saturating_add(1)))
+        (!self.whole).then(|| stream_min_samples().min(room_beside_disk(self.room).saturating_add(1)))
     }
 }
 
@@ -2162,6 +2162,53 @@ mod open_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `count` mono WAVs of `len` samples and then `last`, beside a session file that names them.
+    fn past_the_limit(
+        tag: &str,
+        count: usize,
+        len: usize,
+        last: Option<(&str, craft_audio::EncodeFormat)>,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("soundcraft-past-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; len]] };
+        let mut s = Session::default();
+        let mut add = |name: &str, format| {
+            std::fs::write(dir.join(name), craft_audio::encode(&audio, &EncodeOptions::new(format)).unwrap()).unwrap();
+            add_source(&mut s, name, audio.clone(), Some(name), FileFormat::Wav);
+        };
+        (0..count).for_each(|i| add(&format!("{i}.wav"), craft_audio::EncodeFormat::Wav));
+        if let Some((name, format)) = last {
+            add(name, format);
+        }
+        let path = dir.join("Song.scraft");
+        std::fs::write(&path, s.to_json().unwrap()).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn past_the_limit_an_impulse_response_still_loads() {
+        let (dir, path) = past_the_limit("ir", 3, 48_000, Some(("room.wav", craft_audio::EncodeFormat::Wav)));
+        let _room = crate::io::SessionAudioLimit::set(100_000);
+        let mut e = Engine::default();
+        assert_eq!(open_session(&mut e, &path).unwrap(), Vec::<String>::new());
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute("mix.insert", &serde_json::json!({"track": t, "plugin": "ir_reverb", "slot": 0})).unwrap();
+        let r = e.execute("mix.impulse_load", &serde_json::json!({"track": t, "slot": 0, "path": dir.join("room.wav")}));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    #[test]
+    fn past_the_limit_a_file_that_cannot_stream_opens() {
+        let (dir, path) = past_the_limit("flac", 3, 48_000, Some(("last.flac", craft_audio::EncodeFormat::Flac)));
+        let _room = crate::io::SessionAudioLimit::set(100_000);
+        let missing = open_session(&mut Engine::default(), &path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(missing, Vec::<String>::new());
+    }
+
     /// #882. Three sources of one file count once; the file that no longer fits in memory plays from
     /// disk instead of going missing, still does after Save As, and one that can't is named.
     #[test]
@@ -2193,7 +2240,7 @@ mod open_tests {
         };
         let (e, missing) = opened(3 * 480);
         assert_eq!((from_disk(&e), missing.len()), (vec![Some(false); 5], 0));
-        let (mut e, missing) = opened(480);
+        let (mut e, missing) = opened(700);
         assert_eq!(from_disk(&e), [Some(false), Some(false), Some(false), Some(true), None]);
         assert!(missing.len() == 1 && missing[0].contains("c.flac") && missing[0].contains("too large"), "{missing:?}");
         save_session(&mut e, &dir.join("Other/Song.scraft").to_string_lossy()).unwrap();
