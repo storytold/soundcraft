@@ -1315,6 +1315,29 @@ fn a_fade_with_no_room_beside_the_one_before_becomes_a_cut() {
     assert_eq!(short, [[0.0, 10.0, 0.0, 0.0, 6.0], [4.0, 10.0, 10.0, 6.0, 0.0], [10.0, 18.0, 22.0, 0.0, 0.0]]);
 }
 
+/// A clip as short as each of the fades on its two sides: their cut points meet in its middle, and the clips
+/// beside it do too.
+#[test]
+fn a_clip_wholly_under_two_fades_is_left_out_and_the_rest_comes_in() {
+    use craft_aaf::model::{CItem, CTransition};
+    use craft_aaf::time::{FrameRate, Tick};
+    let fade = || CItem::Transition(CTransition { len: Tick::from_units(6, 25), cut: Tick::from_units(3, 25), effect: "constant_power".into() });
+    let f = DocAaf::new();
+    f.write(&craft_aaf::model::Document {
+        compositions: vec![sound_composition("Fades", FrameRate::FPS_25, vec![cut(0, 0, 10), fade(), cut(0, 19200, 6), fade(), cut(0, 38400, 10)])],
+        sources: vec![f.source("Embedded", 96000, true)],
+        ..Default::default()
+    });
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    let report = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    let clips = e.session().tracks[0].clips();
+    assert_eq!(clips.iter().map(|c| [c.start, c.end(), c.source_offset()].map(|n| n / 1920)).collect::<Vec<_>>(), [[0, 7, 0], [7, 14, 23]]);
+    for warnings in [&p["warnings"], &report["warnings"]] {
+        assert!(warnings.to_string().contains("left out (1 occurrences)"), "{warnings}");
+    }
+}
+
 /// The preview and the import say a transition becomes an equal-power fade, or a second gain line on
 /// one edit is bypassed, only for tracks that have one.
 #[test]

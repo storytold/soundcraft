@@ -205,11 +205,13 @@ fn open(path: &str, media_dir: &str) -> Result<Option<Opened>> {
 /// that name no other curve become equal-power fades, and of several gain lines on one edit only
 /// the outermost is kept. Pan and plugins are effects, which the reader already reports.
 fn approximations<'a>(media: &Media, tracks: impl IntoIterator<Item = &'a CTrack>, warnings: &mut Vec<String>) {
-    let (mut transitions, mut lines, mut cuts) = (0usize, 0usize, 0usize);
+    let (mut transitions, mut lines, mut cuts, mut covered) = (0usize, 0usize, 0usize, 0usize);
     for track in tracks {
         let hard = hard_cuts(&track.items);
         cuts += hard.len();
         for (i, item) in track.items.iter().enumerate() {
+            let (head, tail) = cut_from(&track.items, &hard, i);
+            covered += usize::from(matches!(item, CItem::Clip(c) if c.len.0 > 0 && head.checked_add(tail) == Some(c.len.0)));
             match item {
                 CItem::Transition(t) if !hard.contains(&i) && media.fade_shape(&t.effect) == FadeShape::EqualPower => transitions += 1,
                 CItem::Clip(c) if several_lines(media.document(), c) => lines += 1,
@@ -219,6 +221,9 @@ fn approximations<'a>(media: &Media, tracks: impl IntoIterator<Item = &'a CTrack
     }
     if cuts > 0 {
         warnings.push(format!("Fades that don't fit in their clip beside its other fade become hard cuts ({cuts} occurrences)"));
+    }
+    if covered > 0 {
+        warnings.push(format!("Clips that lie wholly under two such fades are left out ({covered} occurrences)"));
     }
     if transitions > 0 {
         warnings.push(format!("Sound transitions become equal-power fades ({transitions} occurrences)"));
@@ -532,6 +537,15 @@ fn trims(t: &CTransition) -> (i64, i64) {
     (t.len.0.max(0) - cut, cut)
 }
 
+/// What the transitions beside the clip at `i` that become cuts take of its start and of its end.
+fn cut_from(items: &[CItem], hard: &HashSet<usize>, i: usize) -> (i64, i64) {
+    let cut = |at: Option<usize>| match at.filter(|at| hard.contains(at)).and_then(|at| items.get(at)) {
+        Some(CItem::Transition(t)) => trims(t),
+        _ => (0, 0),
+    };
+    (cut(i.checked_sub(1)).1, cut(i.checked_add(1)).0)
+}
+
 struct Leaf<'a> {
     index: usize,
     first: i64,
@@ -693,11 +707,7 @@ fn check_track<'a>(reader: &'a Media, sr: u32, t: &'a CTrack) -> Result<CheckedT
         if let CItem::Clip(c) = item {
             let mut l = leaf(doc, c, sr)?;
             // A cut in the place of a transition takes a part of the clips on both sides.
-            let cut = |at: Option<usize>| match at.filter(|at| hard.contains(at)).and_then(|at| t.items.get(at)) {
-                Some(CItem::Transition(t)) => trims(t),
-                _ => (0, 0),
-            };
-            let (head, tail) = (cut(i.checked_sub(1)).1, cut(i.checked_add(1)).0);
+            let (head, tail) = cut_from(&t.items, &hard, i);
             let exact = Tick(c.len.0.saturating_sub(head).saturating_sub(tail));
             if exact.0 < 0 {
                 return Err(bad("transition exceeds clip duration"));
@@ -706,6 +716,11 @@ fn check_track<'a>(reader: &'a Media, sr: u32, t: &'a CTrack) -> Result<CheckedT
             let begins = pos.0.checked_add(head).ok_or_else(overflow)?;
             let ends = end.0.checked_sub(tail).ok_or_else(overflow)?;
             let (start, stop) = (samples(Tick(begins), sr), samples(Tick(ends), sr));
+            if head.saturating_add(tail) > 0 && start == stop {
+                // The cuts on its two sides meet, so the clips beside it do too.
+                pos = end;
+                continue;
+            }
             if head > 0 {
                 l.skip(head, sr)?;
             }
