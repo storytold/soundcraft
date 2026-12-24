@@ -503,10 +503,15 @@ impl GuiLink {
         wait
     }
 
-    /// Whether this thread is inside a call into the plugin negotiating a user resize: it can't be
-    /// destroyed before that returned.
-    pub(super) fn negotiating_here(&self) -> bool {
-        self.lock().sizer.as_ref().is_some_and(|s| s.negotiating_here())
+    /// Whether a call into the plugin is still going, so it can't be destroyed yet: this thread negotiates
+    /// a user resize with it, or its editor is in use (the plugin can run a nested event loop while its
+    /// GUI is destroyed, and that can get here: waiting for the lock would never end).
+    pub(super) fn busy(&self) -> bool {
+        match self.inner.try_lock() {
+            Ok(g) => g.sizer.as_ref().is_some_and(|s| s.negotiating_here()),
+            Err(std::sync::TryLockError::Poisoned(g)) => g.into_inner().sizer.as_ref().is_some_and(|s| s.negotiating_here()),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        }
     }
 
     /// Called by the instance before it destroys the plugin.
@@ -678,6 +683,20 @@ mod tests {
         let mut finished: Vec<&str> = (0..2).filter_map(|_| done.recv_timeout(Duration::from_secs(10)).ok()).collect();
         finished.sort_unstable();
         assert_eq!(finished, vec!["drop", "resize"], "the drop and the resize deadlocked, or the drop never waited for the sizer");
+    }
+
+    /// `gui.destroy` runs under the link's lock, and a nested event loop in it can ask whether the plugin may go.
+    #[test]
+    fn a_plugin_whose_editor_is_in_use_is_busy() {
+        let link = Arc::new(GuiLink::default());
+        assert!(!link.busy());
+        let (tx, answer) = std::sync::mpsc::channel();
+        let held = link.lock();
+        let asked = link.clone();
+        std::thread::spawn(move || tx.send(asked.busy()));
+        assert_eq!(answer.recv_timeout(std::time::Duration::from_secs(10)), Ok(true), "it doesn't wait for the lock");
+        drop(held);
+        assert!(!link.busy());
     }
 
     #[test]

@@ -536,10 +536,15 @@ impl EditorLink {
         wait
     }
 
-    /// Whether this thread is inside a call into the view negotiating a resize: the plugin can't be
-    /// terminated before that returned.
-    pub(super) fn negotiating_here(&self) -> bool {
-        self.lock().frame.as_ref().is_some_and(|f| f.sizer.negotiating_here())
+    /// Whether a call into the plugin is still going, so it can't be terminated yet: this thread negotiates
+    /// a resize with its view, or its editor is in use (the plugin can run a nested event loop while its
+    /// view is removed, and that can get here: waiting for the lock would never end).
+    pub(super) fn busy(&self) -> bool {
+        match self.inner.try_lock() {
+            Ok(g) => g.frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()),
+            Err(std::sync::TryLockError::Poisoned(g)) => g.into_inner().frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        }
     }
 
     /// Called by the instance before it terminates: closes the editor and cuts the handles off.
