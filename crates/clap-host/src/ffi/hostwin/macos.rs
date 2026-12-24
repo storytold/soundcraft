@@ -221,7 +221,7 @@ impl HostWindow {
 
     /// The window is open: not closed by the user. (Before the delegate is set, the window's
     /// own visibility.)
-    pub fn is_visible(&self) -> bool {
+    pub fn is_open(&self) -> bool {
         self.get().is_some_and(|w| if self.delegate.is_null() { w.isVisible() } else { !self.closed.load(Ordering::Relaxed) })
     }
 
