@@ -1140,8 +1140,9 @@ impl Out {
             // fixed name in it is safe. Opened like any new file, it gets the normal creation mode
             // (filtered by umask), which it keeps at publication.
             let staged = dir.path().join("bounce");
+            let staged = tempfile::TempPath::try_from_path(staged)?;
             let opened = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&staged)?;
-            let file = tempfile::NamedTempFile::from_parts(opened, tempfile::TempPath::from_path(staged));
+            let file = tempfile::NamedTempFile::from_parts(opened, staged);
             crate::file_access::check_write(file.path()).map_err(std::io::Error::other)?;
             Ok(Out::File(std::io::BufWriter::with_capacity(1 << 20, file), dir))
         }
