@@ -278,9 +278,6 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // the pass: the widgets run after this and may move the focus, or end the list's, so the keys after it are no
     // longer the list's.
     let mut list_ends = false;
-    // Enter or Space for the focused control earlier in the pass: it presses or opens, after this runs (a selector's
-    // menu, say), so a chord after it is not the session's: the menu is not open yet for `covered` to see.
-    let mut control_acts = false;
     // The presses seen so far that stay in the input, for `take_key` to step over.
     let mut kept: Vec<(Key, Modifiers)> = Vec::new();
     for (n, event) in events.iter().copied().enumerate() {
@@ -290,8 +287,6 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             continue;
         };
         list_ends |= wants_keys && matches!(key, Key::Enter | Key::Space);
-        // A Space that runs play or stop here is taken from the control (above), so it acts on nothing.
-        control_acts |= wants_keys && (key == Key::Enter || key == Key::Space && !(transport && space_runs_a_command(mods, mac)));
         // A shortcut that opened a dialog holding back the shortcuts (Ctrl+S asking where to save
         // a new session) ends the pass: the keys after it belong to that dialog, not to the session
         // behind it, and the focus state read above no longer applies.
@@ -325,7 +320,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         let chord = passes_focus(key, mods);
         let passes = chord && chords && !covered(app, ctx) || transport && key == Key::Space || history;
         let fields = (mods.command || mods.ctrl || mods.alt) && key != Key::Space || clipboard_chord(key, mods, windows).is_some();
-        if wants_keys && !passes || focused && may_edit && fields && !history || control_acts && chord && !history {
+        if wants_keys && !passes || focused && may_edit && fields && !history {
             may_edit |= !chord;
             kept.push((key, mods));
             continue;
