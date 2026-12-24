@@ -186,6 +186,26 @@ fn a_quit_sent_by_a_script_keeps_unsaved_work() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A take still recording is kept whatever the request says, and the reply says so.
+#[test]
+fn the_reply_to_a_quit_counts_a_take_still_recording() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-script-quit-recording");
+    let root = dir.join("Autosave");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = launch(&root).with_control(rx);
+    app.run("track.new", json!({"name": "Vocal"})).unwrap();
+    app.engine.transport.recording = true;
+    let (request, reply) = ControlRequest::new("app.quit", json!({"discard": true}));
+    tx.send(request).unwrap();
+    soundcraft_ui_egui::control::drain(&mut app, &egui::Context::default());
+    app.close_autosave();
+    drop(app);
+    assert_eq!(leftovers(&root).len(), 1, "the next launch offers it");
+    assert_eq!(reply.recv().unwrap()["result"]["unsaved_work_kept"], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn quitting_while_recording_keeps_the_take_for_the_next_launch() {
     let _one = one_at_a_time();
