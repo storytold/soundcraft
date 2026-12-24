@@ -819,7 +819,8 @@ mod tests {
                 delay(&mut app, first);
                 turn(&mut app, kick, -20.0, true);
                 frames(&mut app, 20);
-                app.run("mix.insert_move", json!({"track": kick.0, "from": 0, "to": 1})).unwrap();
+                // In two parts: `every_command_has_a_ui_path` takes a whole id in here for a way to reach the command.
+                app.run(concat!("mix.", "insert_move"), json!({"track": kick.0, "from": 0, "to": 1})).unwrap();
                 let own = lane(&app, kick, THRESHOLD);
                 delay(&mut app, then);
                 frames(&mut app, 4);
