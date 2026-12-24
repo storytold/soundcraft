@@ -1679,6 +1679,49 @@ fn embedded_audio_at_another_rate_is_converted() {
     assert_sine(&s.pool.get(source.id).unwrap().buffer.channels[0]);
 }
 
+/// Audio converted to the song's rate keeps its edits' gain lines and fades: they come in as they do
+/// from the same song whose audio has that rate already, from an AAF and from an OMF.
+#[test]
+fn gain_lines_and_fades_on_converted_audio_stay_where_they_are() {
+    use craft_aaf::model::{CItem, CTransition, Document, Gain};
+    use craft_aaf::time::{FrameRate, Tick};
+    let song = |rate: u32, omf: bool| {
+        let f = DocAaf::new();
+        let mut source = f.source("Take", 1, true);
+        (source.sample_rate, source.length) = (rate, Tick::from_units(4, 1));
+        source.embedded = Some(sine(rate, 4 * rate as usize).iter().flat_map(|v| ((v * 32767.0) as i16).to_le_bytes()).collect());
+        let fade = |frames: i64, effect: &str| {
+            CItem::Transition(CTransition { len: Tick::from_units(frames, 25), cut: Tick::from_units(frames / 2, 25), effect: effect.into() })
+        };
+        let line = Gain::Varying { linear: true, points: vec![(Tick::ZERO, 1.0), (Tick::from_units(10, 25), 0.1), (Tick::from_units(50, 25), 0.8)] };
+        let items = vec![with_gain(cut(0, 4800, 50), line), fade(4, "linear"), cut(0, 9600, 50), fade(6, "constant_power"), cut(0, 19_200, 50)];
+        let doc = Document { compositions: vec![sound_composition("Song", FrameRate::FPS_25, items)], sources: vec![source], ..Default::default() };
+        let path = if omf {
+            write_omf(&f, &doc)
+        } else {
+            f.write(&doc);
+            f.path()
+        };
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": path, "media_dir": f.dir})).unwrap();
+        assert_eq!(!converted(&p["warnings"]).is_empty(), rate != 48_000, "{p}");
+        e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+        let s = e.session();
+        let clips = s.tracks[0].clips();
+        assert_sine(&s.pool.get(clips[0].source().unwrap()).unwrap().buffer.channels[0]);
+        let gain = |c: &soundcraft_model::Clip| (0..=c.length).step_by(1200).map(|at| c.gain_db + c.env_db_at(at)).collect::<Vec<_>>();
+        clips.iter().map(|c| (c.start, c.length, c.source_offset(), c.fade_in, c.fade_out, gain(c))).collect::<Vec<_>>()
+    };
+    for omf in [false, true] {
+        let same = song(48_000, omf);
+        assert!(same[0].5.iter().any(|db| (db + 20.0).abs() < 0.3), "the line's low point: {:?}", same[0].5);
+        assert!(same[0].4.len > 0 && same[1].3.len > 0 && same[2].3.len > 0);
+        for rate in [96_000, 44_100] {
+            assert_eq!(song(rate, omf), same, "{rate} Hz, omf {omf}");
+        }
+    }
+}
+
 /// The names of the files the warnings say were converted.
 fn converted(warnings: &Value) -> Vec<String> {
     let said = warnings.as_array().unwrap().iter().filter_map(Value::as_str);
