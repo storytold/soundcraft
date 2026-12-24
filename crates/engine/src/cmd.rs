@@ -91,7 +91,7 @@ mod panic_probe {
 #[cfg(test)]
 pub(crate) use clap::leave_out_system_plugin_folders;
 pub use clip_more::is_looped;
-pub use event_more::BEAT_ANALYSIS_MAX_MINUTES;
+pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS};
 pub use file::bounce_job;
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
