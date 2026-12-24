@@ -1,4 +1,4 @@
-use super::settled::{LiveValues, settled_values};
+use super::settled::{LiveValues, insert, settled_values};
 use super::strip::strip_channels;
 use super::{Plugin, SampleSource, Session, TrackId, main_channels};
 use soundcraft_model::{Insert, SourceId};
@@ -132,6 +132,16 @@ impl NewInstance {
     pub fn has(&mut self, values: &[(&'static str, f32)]) {
         let values = values.iter().map(|(id, v)| ((*id).to_string(), *v)).collect();
         self.values = Arc::new(LiveValues::new(self.plugin.info().params, values));
+    }
+
+    /// Notes the plugin's own values, which it gets back when the session no longer stores one. For a
+    /// parameter this slot of `s` stores, its own is the one the instance it replaces had (`before`):
+    /// the state this one was made from can hold the stored value.
+    pub fn keep_own(&mut self, s: &Session, track: TrackId, slot: usize, before: Option<&LiveValues>) {
+        let Some(ins) = s.track(track).and_then(|t| insert(t, slot)) else { return };
+        if let Some(values) = Arc::get_mut(&mut self.values) {
+            values.note_own(self.plugin.as_ref(), ins, before);
+        }
     }
 
     /// Notes which of the values stored for this slot of `s` the plugin has from the state stored

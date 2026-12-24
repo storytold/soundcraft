@@ -147,9 +147,10 @@ impl SoundApp {
         let polled = self.stored_plugin_states();
         self.capture_plugin_states();
         let captured = self.stored_plugin_states();
+        let own = self.player.as_ref().map(Player::own_values).unwrap_or_default();
         self.retire_player();
         let player = reopen(&mut self.player, &self.ui.audio, || {
-            Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
+            Player::in_place_of(own, self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
         });
         self.restore_refused_plugin_states(&player, &before, &polled, &captured);
         self.attach_midi(&player);

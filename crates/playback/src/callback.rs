@@ -1537,6 +1537,8 @@ pub(crate) struct Side {
     /// The values of instances that went, until the audio thread let go of them too: it must not
     /// be the one to free them.
     old_values: Vec<Arc<soundcraft_mix::LiveValues>>,
+    /// While the first session is handed over: what the player before this one knew.
+    pub(crate) before: OwnValues,
     garbage: Receiver<Vec<Box<dyn Plugin>>>,
     #[cfg(test)]
     old_sessions: Option<Receiver<Arc<Session>>>,
@@ -1571,7 +1573,19 @@ pub(crate) struct Heard {
     closed_unread: bool,
 }
 
+/// The own values of a player's plugins, for the player that replaces it: see [`super::Player::own_values`].
+#[derive(Default)]
+pub struct OwnValues(HashMap<(TrackId, usize), (String, u64, Arc<soundcraft_mix::LiveValues>)>);
+
 impl Side {
+    pub(crate) fn own_values(&self) -> OwnValues {
+        let of = |(key, v): (&(TrackId, usize), &Arc<soundcraft_mix::LiveValues>)| {
+            let (id, ..) = self.shadow.get(key)?;
+            Some((*key, (id.clone(), self.made_for.get(key).copied().unwrap_or(0), Arc::clone(v))))
+        };
+        OwnValues(self.values.iter().filter_map(of).collect())
+    }
+
     pub(crate) fn new(rate: f32, garbage: Receiver<Vec<Box<dyn Plugin>>>) -> Side {
         Side {
             shadow: HashMap::new(),
@@ -1585,6 +1599,7 @@ impl Side {
             values: HashMap::new(),
             captured: HashMap::new(),
             old_values: Vec::new(),
+            before: OwnValues::default(),
             garbage,
             #[cfg(test)]
             old_sessions: None,
@@ -1967,6 +1982,15 @@ impl Side {
                 // state or, with none, its defaults.
                 let again = soundcraft_mix::InstanceSpec { state: was.state.clone(), ..spec.clone() };
                 made = soundcraft_mix::create_spec_instance(&again, s, rate, BLOCK).or(made);
+            }
+            if let Some(m) = &mut made {
+                let (id, was) = (spec.id.as_str(), generation);
+                let here = self.shadow.get(&key).filter(|(had, ..)| had == id && self.made_for.get(&key).copied().unwrap_or(0) == was);
+                let before = match here {
+                    Some(_) => self.values.get(&key),
+                    None => self.before.0.get(&key).filter(|(had, made_for, _)| had == id && *made_for == was).map(|(.., v)| v),
+                };
+                m.keep_own(s, spec.track, spec.slot, before.map(Arc::as_ref));
             }
             let mut slot = PreparedSlot {
                 key,

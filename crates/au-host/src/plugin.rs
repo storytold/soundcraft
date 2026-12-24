@@ -498,8 +498,10 @@ mod tests {
         p.prepare(48_000.0, 512, 2);
         let sent = |p: &AuPlugin| p.host_values().map(|(id, _)| id).collect::<Vec<_>>();
         assert!(sent(&p).is_empty(), "{:?}", sent(&p));
-        assert!(p.set_param("4242", 700.0));
-        assert_eq!(sent(&p), [4242], "a value the session set is sent again");
+        assert!(!p.set_param("4242", 700.0));
+        assert!(sent(&p).is_empty(), "the unit doesn't take it");
+        assert!(p.set_param("0", 700.0));
+        assert_eq!(sent(&p), [0], "a value the session set is sent again");
         let state = p.save_state().unwrap();
         assert!(p.load_state(&state));
         assert!(sent(&p).is_empty(), "a loaded state replaces what was set before");

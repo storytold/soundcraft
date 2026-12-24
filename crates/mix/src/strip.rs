@@ -151,11 +151,17 @@ impl PluginSlot {
         }
     }
 
-    /// Takes what is known of the stored values the plugin has from its state.
+    /// Takes what is known of the stored values the plugin has from its state, and of its own values
+    /// for them.
     fn take_values(&mut self, values: Arc<LiveValues>) {
         for (k, v) in &values.in_state {
             if let Some(state) = plugin_param_index(self, k).and_then(|p| self.params.get_mut(p)) {
                 state.in_state = Some(*v);
+            }
+        }
+        for (k, v) in &values.own_before {
+            if let Some(state) = plugin_param_index(self, k).and_then(|p| self.params.get_mut(p)) {
+                state.own = Own::Value(*v);
             }
         }
         self.values = values;
@@ -1195,7 +1201,8 @@ fn give_back(slot: &mut PluginSlot, param: usize) -> bool {
 /// audio thread may have changed it (see [`crate::MixEngine::give_own`]). A value the plugin did not
 /// report is not made up.
 pub(crate) fn give_own(slot: &mut PluginSlot, id: &str) {
-    let Some(state) = plugin_param_index(slot, id).and_then(|p| slot.params.get(p)).filter(|p| p.hold.is_none()) else { return };
+    let Some(param) = plugin_param_index(slot, id) else { return };
+    let Some(state) = slot.params.get(param).filter(|p| p.hold.is_none()) else { return };
     let own = match state.own {
         Own::Value(v) => Some(v),
         Own::Untouched => slot.plugin.param(id).filter(|v| v.is_finite()),
@@ -1203,6 +1210,13 @@ pub(crate) fn give_own(slot: &mut PluginSlot, id: &str) {
     };
     if let Some(v) = own {
         slot.plugin.set_param(id, v);
+        // Still stored in the next session (Undo and Redo in one frame): it is sent again.
+        if let Some(state) = slot.params.get_mut(param) {
+            state.in_state = None;
+        }
+        if let Some((_, last)) = slot.applied.iter_mut().find(|(p, _)| *p == param) {
+            *last = f32::NAN;
+        }
     }
 }
 
@@ -1533,6 +1547,56 @@ mod apply_params_tests {
             l.set_point(0, v);
         }
         l
+    }
+
+    /// An Undo and a Redo in one frame, as two requests of a script can be: the mixer never gets the
+    /// session without the value, only the request in between. Also for a value that came with the
+    /// plugin's state.
+    #[test]
+    fn a_value_redone_before_the_next_session_is_there_again() {
+        struct Shared(f32, Arc<Mutex<f32>>);
+        impl Plugin for Shared {
+            fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+                soundcraft_dsp::plugin_info("gain").unwrap()
+            }
+            fn prepare(&mut self, _sr: f32, _mb: usize, _ch: usize) {}
+            fn reset(&mut self) {}
+            fn set_param(&mut self, _id: &str, v: f32) -> bool {
+                self.0 = v;
+                *self.1.lock().unwrap() = v;
+                true
+            }
+            fn param(&self, _id: &str) -> Option<f32> {
+                Some(self.0)
+            }
+            fn process(&mut self, _io: &mut [Vec<f32>], _frames: usize) {}
+        }
+        let (own, stored) = (0.8, -7.0);
+        for in_state in [false, true] {
+            let mut s = Session::default();
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+            let tr = s.track(t).unwrap();
+            let has = Arc::new(Mutex::new(if in_state { stored } else { own }));
+            let plugin = Shared(*has.lock().unwrap(), Arc::clone(&has));
+            let mut slot = PluginSlot::test_instance("gain".into(), 2, Box::new(plugin));
+            if in_state {
+                let mut values = LiveValues::new(slot.plugin.info().params, vec![("gain".into(), stored)]);
+                values.own_before = vec![("gain", own)];
+                slot.take_values(Arc::new(values));
+            }
+            let mut ins = Insert::new("gain");
+            ins.params.insert("gain".into(), stored);
+            apply_params(&mut slot, &ins, tr, 0, 0);
+            assert_eq!(*has.lock().unwrap(), stored);
+            give_own(&mut slot, "gain");
+            assert_eq!(*has.lock().unwrap(), own);
+            apply_params(&mut slot, &ins, tr, 0, 0);
+            let redone = *has.lock().unwrap();
+            ins.params.clear();
+            apply_params(&mut slot, &ins, tr, 0, 0);
+            let undone = *has.lock().unwrap();
+            assert_eq!((redone, undone), (stored, own), "in the state: {in_state} (after Redo, after Undo again)");
+        }
     }
 
     #[test]

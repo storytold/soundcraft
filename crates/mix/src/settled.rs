@@ -10,9 +10,9 @@
 //! state nothing is noted about (from an older version, a preset or a script).
 
 use super::instances::INSTRUMENT_SLOT;
-use soundcraft_dsp::ParamInfo;
+use soundcraft_dsp::{ParamInfo, Plugin};
 use soundcraft_model::{Insert, Session, Track, TrackId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// What the flags that note such values start with. The state's hash follows, 16 digits and a dot,
@@ -67,12 +67,19 @@ pub struct LiveValues {
     /// The bits of the stored value each of `params` last played with, or [`UNKNOWN`]: it was not
     /// given one, has yet to play with the one it was given, or automation drives it.
     played: Box<[AtomicU32]>,
+    /// The plugin's own value of each parameter that reports one: what it had when it was made,
+    /// before anything was sent to it. For those in `own_before`, what an instance before it had.
+    own: HashMap<&'static str, f32>,
+    /// The stored parameters whose own value this instance can't tell: the state it was made from
+    /// can hold the stored value already.
+    pub(crate) own_before: Vec<(&'static str, f32)>,
 }
 
 impl LiveValues {
     /// For an instance with these parameters, made from a state that holds the values `in_state`.
     pub(crate) fn new(params: &'static [ParamInfo], in_state: Vec<(String, f32)>) -> Self {
-        let values = LiveValues { played: params.iter().map(|_| AtomicU32::new(UNKNOWN)).collect(), params, in_state };
+        let played = params.iter().map(|_| AtomicU32::new(UNKNOWN)).collect();
+        let values = LiveValues { played, params, in_state, ..Default::default() };
         for (k, v) in &values.in_state {
             if let Some(i) = params.iter().position(|p| p.id == k) {
                 values.note(i, Some(*v));
@@ -87,6 +94,16 @@ impl LiveValues {
         }
     }
 
+    /// Notes the own values of `plugin`, just made for `ins` in place of the instance `before` is of.
+    pub(crate) fn note_own(&mut self, plugin: &dyn Plugin, ins: &Insert, before: Option<&LiveValues>) {
+        let finite = |v: &f32| v.is_finite();
+        self.own = self.params.iter().filter_map(|p| Some((p.id, plugin.param(p.id).filter(finite)?))).collect();
+        let Some(before) = before else { return };
+        let stored = self.params.iter().filter(|p| ins.params.contains_key(p.id));
+        self.own_before = stored.filter_map(|p| Some((p.id, *before.own.get(p.id)?))).collect();
+        self.own.extend(self.own_before.iter().copied());
+    }
+
     /// The stored values the instance has played with. Ask before reading its state: the state
     /// then holds at least those.
     pub fn played(&self) -> Vec<(&'static str, f32)> {
@@ -95,7 +112,7 @@ impl LiveValues {
     }
 }
 
-fn insert(t: &Track, slot: usize) -> Option<&Insert> {
+pub(crate) fn insert(t: &Track, slot: usize) -> Option<&Insert> {
     if slot == INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() }
 }
 
