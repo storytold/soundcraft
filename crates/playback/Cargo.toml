@@ -26,6 +26,10 @@ cpal = { workspace = true, features = ["wasm-bindgen"] }
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 midir.workspace = true
 
+# The audio threads ask Windows for real-time priority, so a busy computer doesn't hold them up.
+[target.'cfg(windows)'.dependencies]
+cpal = { workspace = true, features = ["realtime"] }
+
 [features]
 # ASIO on Windows (cpal's ASIO host). Off by default: building it downloads Steinberg's ASIO SDK
 # (its own licence) and needs LLVM (libclang) for the bindings. `cargo build -p soundcraft --features asio`.
@@ -33,6 +37,8 @@ asio = ["cpal/asio"]
 
 [dev-dependencies]
 serde_json.workspace = true
+# The test CLAP plugin (crates/clap-host/tests/fixture), for live-instance tests.
+soundcraft-clap-host.workspace = true
 
 [lints]
 workspace = true

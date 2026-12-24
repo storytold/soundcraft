@@ -1,12 +1,24 @@
 /// Returns the Brazilian Portuguese translation for a source-language UI string.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
+        "AAF with embedded audio" => "AAF com áudio incorporado",
+        "Type: AAF • external PCM WAV" => "Tipo: AAF • WAV PCM externo",
+        "Cannot import: {}" => "Não é possível importar: {}",
+        "{tracks} new tracks • {sources} audio sources" => "{tracks} novas faixas • {sources} fontes de áudio",
+        "Multichannel" => "Multicanal",
+        "Unspecified" => "Não especificado",
+        "Copy full sources when saving" => "Copiar as fontes completas ao salvar",
+        "Clips retain all available audio before and after each edit." => "Os clipes mantêm todo o áudio disponível antes e depois de cada corte.",
+        "Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations." => {
+            "O ganho estático dos clipes e as durações das transições são importados. Consulte os avisos de importação sobre efeitos e aproximações."
+        }
         "Expanded folder. Clips are shown on their tracks." => "Pasta expandida. Os clipes são exibidos em suas faixas.",
         "Collapsed folder. No clips on the active playlists." => "Pasta recolhida. Não há clipes nas listas de reprodução ativas.",
         "Collapsed folder. No clips in view." => "Pasta recolhida. Nenhum clipe à vista.",
         "From {start} to {end}." => "De {start} a {end}.",
         "Collapsed folder. Clips play at these times. {times}" => "Pasta recolhida. Os clipes são reproduzidos nestes intervalos. {times}",
         "{name} clip preview" => "{name}, prévia dos clipes",
+        "{} track name" => "{}, nome da faixa",
         "+ Marker" => "+ Marcador",
         "+ Selection" => "+ Seleção",
         "+" => "+",
@@ -32,7 +44,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "An open-source digital audio workstation from the ArtCraft team." => {
             "Uma estação de trabalho de áudio digital de código aberto da equipe ArtCraft."
         }
+        "Analyses the captured range on the selected tracks." => "Analisa o intervalo capturado nas faixas selecionadas.",
         "Analyses the edit selection on the selected tracks." => "Analisa a seleção de edição nas faixas selecionadas.",
+        "Analyze at most {minutes} minutes at a time." => "Analise no máximo {minutes} minutos por vez.",
         "Analyze" => "Analisar",
         "Appearance" => "Aparência",
         "Applies across the edit selection (constant: at the insertion point; scale: factor = end / start; stretch: factor = start / end)." => {
@@ -319,6 +333,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Count Off" => "Contagem inicial",
         "Meter" => "Compasso",
         "Tempo" => "Andamento",
+        "Tap" => "Tap",
+        "Tap Tempo" => "Tap Tempo",
+        "Click on the beat to set the tempo" => "Clique em cada batida para definir o andamento",
         "MIDI in: all" => "Entrada MIDI: todas",
         "MIDI EDITOR" => "EDITOR MIDI",
         "Velocity" => "Velocidade",
@@ -436,6 +453,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Calibration Mode" => "Modo de calibração",
         "Can't Redo" => "Não é possível refazer",
         "Can't Undo" => "Não é possível desfazer",
+        "Capture Selection" => "Capturar seleção",
+        "Captured analysis range from {start} to {end} samples." => "Intervalo de análise capturado de {start} a {end} amostras.",
         "Capture..." => "Capturar...",
         "Cascade" => "Em cascata",
         "Center Playhead" => "Centralizar cursor de reprodução",
@@ -561,6 +580,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Glide to Current" => "Deslizar para o atual",
         "Group" => "Grupo",
         "Group..." => "Agrupar...",
+        "Groups resumed" => "Grupos retomados",
+        "Groups suspended" => "Grupos suspensos",
         "HEAT" => "HEAT",
         "Halve Edit" => "Reduzir edição pela metade",
         "Hardware..." => "Hardware...",
@@ -622,6 +643,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Machine Track Arming" => "Armar faixa da máquina",
         "Machine Track Arming Profiles..." => "Perfis de armação de faixa da máquina...",
         "Main Counter" => "Contador principal",
+        "Make Active" => "Ativar",
         "Make Inactive" => "Desativar",
         "Marker Controls" => "Controles de marcadores",
         "Marker Displays" => "Exibições de marcadores",
@@ -992,10 +1014,16 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "No sample" => "Nenhuma amostra",
         "{}: missing" => "{}: ausente",
         "none" => "nenhum",
+        "no playback engine running" => "nenhum mecanismo de reprodução em execução",
+        "no audio device" => "nenhum dispositivo de áudio",
+        "not measured in the browser" => "não medida no navegador",
+        "waiting for the first device callback" => "aguardando o primeiro callback do dispositivo",
         // Formatted messages. Placeholders mirror the English source so the same arguments fill
         // them; `localized_format!` selects the template at run time.
         "Active audio ends at {seconds:.2} seconds" => "O áudio ativo termina em {seconds:.2} segundos",
         "Active plugin instances: {plugins}" => "Instâncias de plugins ativas: {plugins}",
+        "Audio load: {} of {:.1} ms" => "Carga de áudio: {} de {:.1} ms",
+        "Audio load: not measured ({why})" => "Carga de áudio: não medida ({why})",
         "Audio: {}" => "Áudio: {}",
         "AudioSuite · {title}" => "AudioSuite · {title}",
         "Bouncing {name}" => "Renderizando {name}",
@@ -1013,12 +1041,14 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Session media: {} files, {:.1} MB in memory (32-bit float)" => {
             "Mídia da sessão: {} arquivos, {:.1} MB na memória (ponto flutuante de 32 bits)"
         }
+        "Late callbacks (dropouts): {} · worst {}" => "Callbacks atrasados (falhas): {} · pior {}",
         "Tracks: {}" => "Faixas: {}",
         "UI frame time: {:.1} ms" => "Tempo do quadro da interface: {:.1} ms",
         "Undo steps: {}" => "Etapas para desfazer: {}",
         "Value in {suffix}" => "Valor em {suffix}",
         "Version {}" => "Versão {}",
         "{bars} bars" => "{bars} compassos",
+        "peak {}" => "pico {}",
         "{} contributors · {} commits" => "{} colaboradores · {} commits",
         "@{}: {} PRs, {} commits, +{} / −{} lines (Δ {}), +{} / −{} binary assets, {} – {}" => {
             "@{}: {} PRs, {} commits, +{} / −{} linhas (Δ {}), +{} / −{} recursos binários, {} – {}"
@@ -1108,6 +1138,11 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Purple" => "Roxo",
         "Pink" => "Rosa",
         "Another memory location already has this number." => "Outra localização de memória já tem este número.",
+        "Enter a start and an end in samples, with the end after the start." => {
+            "Informe o início e o fim em amostras. O fim deve ser posterior ao início."
+        }
+        "The start cannot be negative." => "O início não pode ser negativo.",
+        "The end cannot be beyond {max} samples." => "O fim não pode passar de {max} amostras.",
         "The start is not a position." => "O início não é uma posição.",
         "The end is not a position." => "O fim não é uma posição.",
         "The end is before the start." => "O fim está antes do início.",
@@ -1616,6 +1651,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Imported {name}" => "Importado: {name}",
         "Opened {name}" => "Aberto: {name}",
         "Opened {name} ({missing} missing media)" => "Aberto: {name} ({missing} mídias ausentes)",
+        "{name} ({n})" => "{name} ({n})",
         "Redo {l}" => "Refazer: {l}",
         "Saved preset {clean}" => "Preset salvo: {clean}",
         "Undo {l}" => "Desfazer: {l}",
@@ -1687,6 +1723,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{} volume" => "Volume de {}",
         "{name} · Send {letter}" => "{name} · Envio {letter}",
         "{name} send level" => "Nível de envio de {name}",
+        "Suspend All Groups" => "Suspender todos os grupos",
         "Type to search preferences" => "Digite para pesquisar as preferências",
         "{name} loaded into the sampler" => "{name} carregado no sampler",
         "SoundCraft Preferences" => "Preferências do SoundCraft",
@@ -1825,6 +1862,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "French" => "Francês",
         "Spanish" => "Espanhol",
         "Simplified Chinese" => "Chinês simplificado",
+        "Finnish" => "Finlandês",
         "key:Space" => "Espaço",
         "key:Up" => "Cima",
         "key:Down" => "Baixo",
@@ -1850,6 +1888,15 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Fit to Window" => "Ajustar à janela",
         "Follow Session Settings" => "Seguir as configurações da sessão",
         "Function Tool Tips" => "Dicas de função das ferramentas",
+        "Show unavailable settings" => "Mostrar configurações indisponíveis",
+        "Choose the app's light or dark appearance, or follow the system setting." => {
+            "Escolha a aparência clara ou escura do aplicativo ou siga a configuração do sistema."
+        }
+        "Reduce optional animation and decoration during playback or all the time." => {
+            "Reduza animações e enfeites opcionais durante a reprodução ou o tempo todo."
+        }
+        "Set how many recent edits can be undone." => "Defina quantas edições recentes podem ser desfeitas.",
+        "Choose the starting level for new sends in the Mix window." => "Escolha o nível inicial dos novos envios na janela Mix.",
         "Gain Reduction Meter Type" => "Tipo de medidor de redução de ganho",
         "General Color" => "Cor geral",
         "Global MIDI Playback Offset" => "Deslocamento global da reprodução MIDI",
@@ -2110,8 +2157,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "♩ = {bpm:.2}   {n}/{d}" => "♩ = {bpm:.2}   {n}/{d}",
         "{n} ch" => "{n} canais",
         "{b}-bit" => "{b} bits",
-        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · right-click for options" => {
-            "Envio {which} para {name}: {db} dB\nClique para abrir o fader do envio · arraste na vertical para ajustar · {fine_drag} ou Shift-arraste para controle fino · Alt-clique para 0 dB · clique com o botão direito para opções"
+        "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · {mute_key}-click to mute · right-click for options" => {
+            "Envio {which} para {name}: {db} dB\nClique para abrir o fader do envio · arraste na vertical para ajustar · {fine_drag} ou Shift-arraste para controle fino · Alt-clique para 0 dB · clique com {mute_key} para silenciar · clique com o botão direito para opções"
         }
         "1 {what}" => "1 {what}",
         "{n} {what}s" => "{n} {what}s",
@@ -2241,7 +2288,8 @@ error_templates! {
     "`{name}` has no parameter(s): {list}" => "`{name}` não tem o(s) parâmetro(s): {list}",
     "`{name}` is not a Video track" => "`{name}` não é uma pista de vídeo",
     "`{name}` is not a built-in instrument" => "`{name}` não é um instrumento interno",
-    "`{name}` is used by {n} clip{plural} on the timeline; pass `with_clips: true` to remove them too" => "`{name}` é usado por {n} clipe{plural} na linha do tempo; passe `with_clips: true` para removê-los também",
+    "`{name}` is used by 1 clip on the timeline; pass `with_clips: true` to remove it too" => "`{name}` é usado por 1 clipe na linha do tempo; passe `with_clips: true` para removê-lo também",
+    "`{name}` is used by {n} clips on the timeline; pass `with_clips: true` to remove them too" => "`{name}` é usado por {n} clipes na linha do tempo; passe `with_clips: true` para removê-los também",
     "a bus named `{name}` exists" => "já existe um bus chamado `{name}`",
     "a group named `{name}` already exists" => "já existe um grupo chamado `{name}`",
     "a group needs at least one track" => "um grupo precisa de pelo menos uma pista",
@@ -2330,7 +2378,7 @@ error_templates! {
     "score too large: over {n} bytes" => "partitura grande demais: mais de {n} bytes",
     "select MIDI clips" => "selecione clipes MIDI",
     "select a MIDI or instrument track" => "selecione uma pista MIDI ou de instrumento",
-    "select a VCA master" => "selecione um VCA master",
+    "select an active VCA master" => "selecione um VCA master ativo",
     "select a clip" => "selecione um clipe",
     "select a clip in the Clip List, or pass `clips`" => "selecione um clipe na Lista de clipes ou informe `clips`",
     "select a range on the timeline" => "selecione um intervalo na linha do tempo",

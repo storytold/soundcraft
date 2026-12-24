@@ -2,7 +2,7 @@
 //!
 //! - [`Backend`]: something that answers control-protocol methods (`engine.execute`,
 //!   `session.inspect`, `ui.*`…). [`Headless`] runs an in-process engine; [`Remote`] talks to a
-//!   running app's `--control` port, or the agents channel of the open window ([`Remote::agents`]).
+//!   running app's `--control` port ([`Remote::control`], signed in with the run's token), or the agents channel of the open window ([`Remote::agents`]).
 //! - [`agents::Live`]: plain `soundcraft-cli mcp`. Before every call it looks for the open window
 //!   that lets agents in (its own Let AI agents use this window setting, or the ArtCraft Launcher's switch with the suite's
 //!   `AI-MCP` flag), and otherwise uses a [`Headless`] engine.
@@ -16,6 +16,8 @@
 pub mod agents;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod args;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod control_token;
 pub mod mcp;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod profile;
@@ -77,6 +79,9 @@ impl Headless {
         match method {
             "engine.execute" | "command" => {
                 let id = params.get("command").or_else(|| params.get("id")).and_then(Value::as_str).ok_or("`command` required")?;
+                if soundcraft_engine::cmd::needs_window(id) {
+                    return Err(format!("`{id}` {}", if self.no_window { NO_WINDOW } else { NEEDS_APP }));
+                }
                 let p = params.get("params").cloned().unwrap_or(json!({}));
                 let r = self.engine.execute(id, &p).map_err(|e| e.to_string());
                 // Headless has no audio engine: drop transport requests but keep the playhead.
@@ -170,7 +175,7 @@ pub enum RemoteError {
     /// The request is longer than the agents channel accepts; it wasn't sent.
     #[error("the request is larger than the {max} bytes the SoundCraft window accepts from agents; nothing was sent: split it into smaller calls")]
     TooLarge { max: usize },
-    /// The challenge sign-in on the agents channel failed; the request wasn't sent.
+    /// The challenge sign-in failed, or there is no token to sign in with; the request wasn't sent.
     #[error("{0}")]
     SignIn(String),
 }
@@ -207,10 +212,21 @@ pub struct Remote {
     next_id: u64,
     /// How long a request waits for its reply.
     read_timeout: Duration,
-    /// The agent token of the window's agents channel; `None` for `--control`, which has none.
+    /// The token the connection signs in with: the agents channel's, or a `--control` run's
+    /// ([`control_token`]).
     token: Option<String>,
     /// The longest request line the app accepts; `None`: the app's own limit decides.
     max_request: Option<usize>,
+    /// The `--control` port whose run's token each new connection signs in with ([`Self::control`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    control_port: Option<u16>,
+    /// The file that holds that token, when the person named one (`--token-file`).
+    #[cfg(not(target_arch = "wasm32"))]
+    control_token_file: Option<std::path::PathBuf>,
+    /// When the app last answered on the open connection: a `--control` connection idle for long
+    /// enough is dropped, as the app closes it without telling us.
+    #[cfg(not(target_arch = "wasm32"))]
+    last_reply: Option<std::time::Instant>,
 }
 
 /// The app answers within 90 s (it replies `timeout` itself after that), so a longer silence
@@ -220,7 +236,29 @@ const READ_TIMEOUT: Duration = Duration::from_secs(120);
 impl Remote {
     /// A client for the app at `target`; it connects on the first request.
     pub fn new(target: &ControlTarget) -> Self {
-        Remote { addr: target.to_string(), conn: None, next_id: 1, read_timeout: READ_TIMEOUT, token: None, max_request: None }
+        Remote {
+            addr: target.to_string(),
+            conn: None,
+            next_id: 1,
+            read_timeout: READ_TIMEOUT,
+            token: None,
+            max_request: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            control_port: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            control_token_file: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_reply: None,
+        }
+    }
+
+    /// A running app's `--control` channel at `target`. Each connection signs in through the
+    /// challenge handshake with the token the app's current run keeps, from `token_file` when
+    /// given ([`control_token::candidates`], read when connecting, so a restarted app's new token is
+    /// picked up).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn control(target: &ControlTarget, token_file: Option<std::path::PathBuf>) -> Self {
+        Remote { control_port: Some(target.port), control_token_file: token_file, ..Remote::new(target) }
     }
 
     /// The open window's agents channel on `127.0.0.1:port`, signed in with `token` (from the
@@ -234,20 +272,47 @@ impl Remote {
             read_timeout: READ_TIMEOUT,
             token: Some(token),
             max_request: Some(craft_automation::security::MAX_REQUEST_BYTES),
+            control_port: None,
+            control_token_file: None,
+            last_reply: None,
         };
         r.connection()?;
         Ok(r)
     }
 
-    /// The open connection, connecting (and on the agents channel signing in) first when there is
-    /// none.
+    /// The open connection, connecting (and signing in, on a channel with a token) first when
+    /// there is none.
     fn connection(&mut self) -> Result<&mut Connection, RemoteError> {
+        // The app closes a `--control` connection that has been idle for `IDLE_CLOSE`, without a
+        // reply, and a write to it still succeeds: so it is not used after half that, and the
+        // call goes out on a new connection, never lost with the old one.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.control_port.is_some() && self.last_reply.is_some_and(|at| at.elapsed() >= control_token::IDLE_CLOSE / 2) {
+            self.conn = None;
+        }
         if self.conn.is_none() {
+            // The token files are read before connecting, so reading them doesn't use up the
+            // app's sign-in deadline; a missing one is reported after the connection, so an app
+            // that isn't running still says so first.
+            #[cfg(not(target_arch = "wasm32"))]
+            let tokens = match (&self.token, self.control_port) {
+                (Some(token), _) => Ok(control_token::Candidates { tokens: vec![token.clone()], unread: vec![] }),
+                (None, Some(port)) => control_token::candidates(self.control_token_file.as_deref(), profile::config_dir().as_deref(), port),
+                (None, None) => Ok(control_token::Candidates { tokens: vec![], unread: vec![] }),
+            };
             #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
             let mut conn = connect(&self.addr, self.read_timeout)?;
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(token) = &self.token {
-                sign_in(&mut conn, &self.addr, token)?;
+            {
+                let found = tokens.map_err(RemoteError::SignIn)?;
+                if !found.tokens.is_empty() {
+                    let mut hint = if self.control_port.is_some() { control_token::WHERE_THE_TOKEN_IS.to_owned() } else { String::new() };
+                    if !found.unread.is_empty() {
+                        // A token file that couldn't be read may have been the current one.
+                        hint = format!("{hint}. Token files that could not be read: {}", found.unread.join("; "));
+                    }
+                    conn = sign_in_with_any(conn, &self.addr, self.read_timeout, &found.tokens, &hint)?;
+                }
             }
             self.conn = Some(conn);
         }
@@ -267,6 +332,10 @@ impl Remote {
         writeln!(w, "{line}").map_err(|e| (e.into(), false))?;
         let mut buf = String::new();
         r.read_line(&mut buf).map_err(|e| (e.into(), true))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.last_reply = Some(std::time::Instant::now());
+        }
         if buf.is_empty() {
             return Err((RemoteError::Closed, true));
         }
@@ -337,27 +406,45 @@ fn connect(addr: &str, read_timeout: Duration) -> Result<Connection, RemoteError
     })
 }
 
+/// Signs `conn` in with the first of `tokens` the app proves it holds. A token it can't prove is
+/// another run's: nothing was sent with it, so the next one is tried on a new connection (the app
+/// still waits on the old one). `hint` ends the message when none fits.
+#[cfg(not(target_arch = "wasm32"))]
+fn sign_in_with_any(mut conn: Connection, addr: &str, read_timeout: Duration, tokens: &[String], hint: &str) -> Result<Connection, RemoteError> {
+    for (i, token) in tokens.iter().enumerate() {
+        if i > 0 {
+            conn = connect(addr, read_timeout)?;
+        }
+        if sign_in(&mut conn, addr, token)? {
+            return Ok(conn);
+        }
+    }
+    let hint = if hint.is_empty() { String::new() } else { format!(". {hint}") };
+    Err(RemoteError::SignIn(format!("{addr} could not prove it holds SoundCraft's token; nothing was sent to it{hint}")))
+}
+
 /// The challenge handshake on a fresh agents-channel connection: `auth.challenge` with our nonce,
 /// check the app's proof, then send ours. Nothing derived from the token goes to a listener that
-/// can't prove it holds it.
+/// can't prove it holds it. `Ok(false)`: the app couldn't prove it holds `token` (it holds
+/// another), and nothing was sent.
 #[cfg(not(target_arch = "wasm32"))]
-fn sign_in(conn: &mut Connection, addr: &str, token: &str) -> Result<(), RemoteError> {
+fn sign_in(conn: &mut Connection, addr: &str, token: &str) -> Result<bool, RemoteError> {
     use craft_automation::security::{self, ProofRole};
     let failed = |e: security::AutomationError| RemoteError::SignIn(e.to_string());
     let client_nonce = security::generate_nonce().map_err(failed)?;
     let challenge = handshake_step(conn, security::CHALLENGE_METHOD, json!({"clientNonce": client_nonce}))?
-        .map_err(|e| RemoteError::SignIn(format!("{addr} refused challenge authentication ({e}); the agent token was not used")))?;
+        .map_err(|e| RemoteError::SignIn(format!("{addr} refused challenge authentication ({e}); the token was not used")))?;
     let field = |key: &str| challenge.get(key).and_then(Value::as_str).filter(|v| security::is_hex256(v)).map(str::to_owned);
     let (Some(server_nonce), Some(server_proof)) = (field("serverNonce"), field("serverProof")) else {
-        return Err(RemoteError::SignIn(format!("{addr} answered the challenge without a proof; the agent token was not used")));
+        return Err(RemoteError::SignIn(format!("{addr} answered the challenge without a proof; the token was not used")));
     };
     if !security::proof_matches(token, ProofRole::Server, &client_nonce, &server_nonce, &server_proof) {
-        return Err(RemoteError::SignIn(format!("{addr} could not prove it holds SoundCraft's agent token; nothing was sent to it")));
+        return Ok(false);
     }
     let proof = security::handshake_proof(token, ProofRole::Client, &client_nonce, &server_nonce).map_err(failed)?;
     handshake_step(conn, security::AUTH_METHOD, json!({"proof": proof}))?
-        .map_err(|e| RemoteError::SignIn(format!("SoundCraft refused the agent token: {e}")))?;
-    Ok(())
+        .map_err(|e| RemoteError::SignIn(format!("SoundCraft refused the token: {e}")))?;
+    Ok(true)
 }
 
 /// One handshake request (id 0) and its reply: `Err` when the connection failed, `Ok(Err)` when
@@ -404,6 +491,61 @@ impl Backend for Remote {
 mod tests {
     use super::*;
 
+    /// A listener that signs connections in with `token`, as the app does, and answers each
+    /// signed-in request with `null`; one thread per connection, since a client that can't use a
+    /// token leaves its connection waiting.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn signing_in_app(token: String) -> String {
+        use craft_automation::security::{AuthStep, ServerHandshake};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for sock in listener.incoming().flatten() {
+                let token = token.clone();
+                std::thread::spawn(move || {
+                    let mut out = sock.try_clone().unwrap();
+                    let mut handshake = ServerHandshake::new();
+                    let mut signed_in = false;
+                    for line in BufReader::new(sock).lines().map_while(Result::ok) {
+                        if signed_in {
+                            let id = serde_json::from_str::<Value>(&line).ok().and_then(|v| v.get("id").cloned());
+                            let _ = writeln!(out, "{}", json!({"id": id, "ok": true, "result": null}));
+                            continue;
+                        }
+                        let (reply, step) = handshake.reply(&line, &token);
+                        let _ = writeln!(out, "{reply}");
+                        match step {
+                            AuthStep::Challenged => {}
+                            AuthStep::Rejected => return,
+                            AuthStep::Authenticated => signed_in = true,
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// When the newest token is another run's (a file whose time is off after a clock change), the
+    /// next one is tried; when none fits, the message says where the app keeps its token.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_token_the_app_does_not_hold_is_passed_over_for_the_next() {
+        let token = craft_automation::security::generate_token().unwrap();
+        let stale = craft_automation::security::generate_token().unwrap();
+        let addr = signing_in_app(token.clone());
+        let timeout = Duration::from_secs(5);
+        let conn = connect(&addr, timeout).unwrap();
+        let (mut w, mut r) = sign_in_with_any(conn, &addr, timeout, &[stale.clone(), token], "where").unwrap();
+        writeln!(w, "{}", json!({"id": 1, "method": "ping"})).unwrap();
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        assert!(line.contains("\"ok\":true"), "{line}");
+        let conn = connect(&addr, timeout).unwrap();
+        let e = sign_in_with_any(conn, &addr, timeout, &[stale], "where").map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("where"), "{e}");
+    }
+
     #[test]
     fn headless_executes_and_inspects() {
         let mut h = Headless::new(Engine::default());
@@ -413,6 +555,18 @@ mod tests {
         assert_eq!(s["tracks"].as_array().map(Vec::len), Some(2));
         assert!(h.call("ui.click", json!({})).is_err());
         assert!(h.call("nope", json!({})).is_err());
+    }
+
+    /// A window command (#2242's `window.plugin`) says it needs the window, not that it is unknown; a
+    /// mistyped `window.*` id is still unknown.
+    #[test]
+    fn headless_window_commands_say_they_need_the_window() {
+        let mut h = Headless::new(Engine::default());
+        let e = h.call("engine.execute", json!({"command": "window.plugin", "params": {"track": 1, "slot": 0}})).unwrap_err();
+        assert!(e.contains("needs the open SoundCraft window"), "{e}");
+        // A typo is not a window command: it stays an unknown command.
+        let e = h.call("engine.execute", json!({"command": "window.plguin"})).unwrap_err();
+        assert!(e.contains("unknown command"), "{e}");
     }
 
     #[test]

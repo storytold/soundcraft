@@ -1,10 +1,20 @@
-use super::{MeterDisplay, OutputTrouble, Player, SoundApp, Trouble};
+use super::{Engine, MeterDisplay, OutputTrouble, Player, SoundApp, Trouble};
+
+/// The state each plugin slot of a session holds (`None` for a slot with none).
+type StoredStates = std::collections::BTreeMap<(soundcraft_model::TrackId, usize), Option<Vec<u8>>>;
+
+pub(super) fn install_live_plugins(engine: &mut Engine, player: &Player) {
+    engine.set_live_plugins(Some(player.live_plugins()));
+}
 
 impl SoundApp {
-    /// Whether the meters are live: while playing, and while armed or input-monitored tracks are heard.
+    /// Whether the meters are live: while playing, and while monitored inputs are heard (input-monitored
+    /// tracks, and armed ones with Options > Monitor Input on Record-Enabled Tracks).
     pub(crate) fn meters_live(&self) -> bool {
+        let s = self.engine.session();
+        let armed_heard = soundcraft_mix::monitors_armed_input(s);
         self.engine.transport.playing
-            || (self.recorder.is_some() && self.engine.session().tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm))
+            || (self.recorder.is_some() && s.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard)))
             || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
     }
 
@@ -18,19 +28,13 @@ impl SoundApp {
         }
         self.ui.audio = cfg;
         let at = self.position();
-        if let Some(p) = &self.player {
-            p.stop();
-            // The old player's plugin instances go away with it; their editor windows must be
-            // closed here, on the main thread, or they would stay on screen orphaned.
-            p.close_editors();
-        }
         // The input reopens on the next record or monitor with the new choice.
         self.recorder = None;
         self.recorder_failed = false;
-        let player = reopen(&mut self.player, &self.ui.audio, || soundcraft_playback::Player::with_config(self.engine.session_arc(), &self.ui.audio));
-        self.attach_midi(&player);
+        let player = self.reopen_player();
         player.locate(at);
-        self.player = Some(player);
+        self.set_player(Some(player));
+        self.sync_live_audio();
         Ok(())
     }
 
@@ -74,7 +78,7 @@ impl SoundApp {
         };
         let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
         if recording || playing {
-            self.stop_play();
+            self.stop_play_unasked();
         }
         self.ui.status = if recording {
             crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then)
@@ -99,7 +103,7 @@ impl SoundApp {
             return;
         };
         if recording {
-            self.stop_play();
+            self.stop_play_unasked();
         }
         let (what, then) = match trouble {
             Trouble::Device(what) => {
@@ -119,17 +123,72 @@ impl SoundApp {
     /// Reopen the audio devices, keeping a take in progress.
     pub fn reconnect_audio(&mut self) {
         if self.is_playing() || self.engine.transport.recording {
-            self.stop_play();
-        }
-        if let Some(p) = &self.player {
-            // Its plugin editors go with it; closed here, on the main thread (see `apply_audio_config`).
-            p.close_editors();
+            self.stop_play_unasked();
         }
         self.recorder = None;
         self.recorder_failed = false;
-        let player = reopen(&mut self.player, &self.ui.audio, || Player::with_config(self.engine.session_arc(), &self.ui.audio));
+        let player = self.reopen_player();
+        self.set_player(Some(player));
+        self.sync_live_audio();
+    }
+
+    /// A player on the device of `ui.audio`, for [`Self::set_player`]. The old one is retired first:
+    /// [`reopen`] may drop it before the new device opens (ASIO), and `set_player` then has no old
+    /// player left to close the editors of.
+    fn reopen_player(&mut self) -> Player {
+        // A plugin can give a state that a new instance of it refuses: note what the session holds
+        // before anything is read, the editors included.
+        let before = self.stored_plugin_states();
+        // The new player makes its plugins from the stored states and parameters.
+        self.editor_poll_due = true;
+        self.apply_editor_edits();
+        let polled = self.stored_plugin_states();
+        self.capture_plugin_states();
+        let captured = self.stored_plugin_states();
+        self.retire_player();
+        let player = reopen(&mut self.player, &self.ui.audio, || {
+            Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
+        });
+        self.restore_refused_plugin_states(&player, &before, &polled, &captured);
         self.attach_midi(&player);
-        self.player = Some(player);
+        player
+    }
+
+    /// The state each plugin slot of the session holds now.
+    fn stored_plugin_states(&self) -> StoredStates {
+        let mut out = StoredStates::new();
+        for t in &self.engine.session().tracks {
+            let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(slot, i)| Some((slot, i.as_ref()?)));
+            let instrument = t.instrument.as_ref().map(|i| (soundcraft_mix::INSTRUMENT_SLOT, i));
+            out.extend(inserts.chain(instrument).map(|(slot, i)| ((t.id, slot), i.state_bytes())));
+        }
+        out
+    }
+
+    /// Takes back the states read for the new device (`polled` from the editors, then `captured`,
+    /// which the session holds now) in each slot whose instance in `player` refuses them: the
+    /// session and its Undo and Redo snapshots hold the state from `before` again, or none where
+    /// there was none, and the player makes the instance again from it on the next frame.
+    fn restore_refused_plugin_states(&mut self, player: &Player, before: &StoredStates, polled: &StoredStates, captured: &StoredStates) {
+        for (&(t, slot), was) in before {
+            if !player.state_refused(t, slot) {
+                continue;
+            }
+            for read in [polled, captured].into_iter().filter_map(|states| states.get(&(t, slot))?.as_deref()) {
+                if was.as_deref() != Some(read) {
+                    self.engine.replace_state_in_history(t, slot, read, was.as_deref());
+                }
+            }
+            if captured.get(&(t, slot)) == Some(was) {
+                continue;
+            }
+            let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { serde_json::json!("instrument") } else { serde_json::json!(slot) };
+            let state = was.as_deref().map(soundcraft_model::b64::encode);
+            let params = serde_json::json!({"track": t.0, "slot": slot, "state": state});
+            if let Err(e) = self.engine.execute("mix.insert_state", &params) {
+                log::warn!("restoring plugin state (mix.insert_state): {e}");
+            }
+        }
     }
 }
 
