@@ -906,7 +906,7 @@ impl MixEngine {
         self.write_output(s, blk, out);
         // A reverb on an aux or a master rings on after the auditioned track itself is silent.
         if self.auditioning() {
-            let peak = strip::loudest(&self.main, frames);
+            let peak = strip::loudest(&self.main, frames).max(strip::loudest(&self.physical, frames));
             self.strips.values_mut().filter(|st| st.live.auditioning()).for_each(|st| st.live.hear(peak));
         }
     }

@@ -5007,6 +5007,33 @@ fn a_release_reaches_an_audition_on_a_track_made_inactive() {
     assert!(audition_peak(&mut eng, &s, &[], 400) < 1e-4, "the note came back with the track");
 }
 
+/// The reverb is on an aux that returns to a named output path, so the main mix doesn't have it.
+#[test]
+fn a_reverb_on_an_output_path_rings_out_after_an_audition() {
+    let mut s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    s.outputs.push(soundcraft_model::OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Stereo });
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let mixer = &mut s.track_mut(aux).unwrap().mixer;
+    (mixer.input, mixer.output) = (Route::Bus(bus), Route::Hardware("Phones".into()));
+    let mut plate = Insert::new("plate_reverb");
+    plate.params.insert("decay".into(), 10.0);
+    plate.params.insert("mix".into(), 100.0);
+    mixer.inserts[0] = Some(plate);
+    s.track_mut(t).unwrap().mixer.sends[0] = Some(soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Bus(bus)) });
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_hardware_channels(4);
+    audition_peak(&mut eng, &s, &[Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } }], 40);
+    audition_peak(&mut eng, &s, &[Audition { track: t, event: AuditionEvent::Off { note: 60 } }], 1);
+    let mut last = 1.0;
+    while eng.auditioning() {
+        audition_peak(&mut eng, &s, &[], 1);
+        last = peak(&eng.hardware_output()[2]);
+    }
+    assert!(last <= AUDITION_SILENT, "the reverb is cut at {last}");
+}
+
 #[test]
 fn live_midi_honours_the_track_input_device_and_channel() {
     let mut s = synth_session(-6.0);
