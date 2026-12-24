@@ -21,6 +21,7 @@ const ALLOWED_ITEM_OVERRIDES: &[(&str, &str, &str)] = &[
     ("crates/au-host/src/lib.rs", "mod", "ffi"),
     ("crates/clap-host/src/lib.rs", "mod", "ffi"),
     ("crates/vst3-host/src/lib.rs", "mod", "ffi"),
+    ("crates/clap-host/tests/editor_main_thread.rs", "fn", "a_dropped_plugin_leaves_no_message_behind"),
     ("crates/vst3-host/tests/common/mod.rs", "fn", "set_fixture_activation_mode"),
     ("crates/vst3-host/tests/common/mod.rs", "fn", "set_fixture_echo_memory"),
     ("crates/vst3-host/tests/common/mod.rs", "fn", "take_fixture_calls"),
