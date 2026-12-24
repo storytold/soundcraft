@@ -278,6 +278,7 @@ fn add_recording_in(
     // stream registers it under the lock the audio thread reads every stream through, and a
     // buffer it can't take that lock for plays silence. Once stopped, a long take streams.
     let stream = !e.transport.playing;
+    let recorded: Vec<PathBuf> = takes.iter().map(|(_, path)| path.clone()).collect();
     let mut tracks: Vec<(TrackId, Vec<PathBuf>)> = Vec::new();
     for (tid, path) in takes {
         match tracks.iter_mut().find(|(t, _)| *t == tid) {
@@ -355,6 +356,7 @@ fn add_recording_in(
             unused.extend(skipped);
         }
     }
+    soundcraft_mix::forget_recorded(&recorded);
     if !out.is_empty() {
         e.push_undo("Record", before);
     }
@@ -1238,6 +1240,33 @@ mod record_tests {
         place_recording(&mut e, &plan, vec![(vox, path.clone())]);
         assert!(last_take(&e).1, "a punched take plays from its file too");
         assert_eq!(passes(&e, vox), [vec![("Vox_01".into(), 5_000, 4_000, 4_000)]]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A take's overview summed up while it was recorded is used when it is placed, and let go of
+    /// when the file is too short to play from disk.
+    #[test]
+    fn a_placed_take_uses_the_overview_made_while_it_was_recorded() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-recorded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = ["Vox_01.wav", "Vox_01-2.wav"].map(|name| dir.join("Audio Files").join(name));
+        for (path, frames) in paths.iter().zip([20_000, 1_000]) {
+            write_take(path, frames);
+            let samples = craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap().1.channels.remove(0);
+            soundcraft_mix::RecordedOverview::new(1).unwrap().push(&samples).unwrap().keep(path, 48_000);
+        }
+        let _threshold = super::super::session::StreamThreshold::set(1 << 12);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let placed = add_recording(&mut e, 1_000, paths.iter().map(|path| (vox, path.clone())).collect(), None);
+        assert_eq!(placed.len(), 2);
+        let used = |name: &str| {
+            let src = e.session().sources.iter().find(|src| src.name == name).unwrap();
+            soundcraft_mix::streamed(e.session().pool.get(src.id).unwrap()).map(|take| take.overview_loaded())
+        };
+        assert_eq!((used("Vox_01"), used("Vox_01-2")), (Some(true), None), "placing the long file read it again");
+        let short = soundcraft_mix::open_streamed(&paths[1], 48_000, 1).unwrap().unwrap();
+        assert!(!soundcraft_mix::streamed(&short).unwrap().overview_loaded(), "the short file's overview is still kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
