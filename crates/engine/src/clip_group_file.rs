@@ -8,7 +8,7 @@ use crate::{Engine, EngineError, Result};
 use craft_audio::EncodeOptions;
 use serde::{Deserialize, Serialize};
 use soundcraft_model::FileFormat;
-use soundcraft_model::{Clip, ClipContent, ClipId, SourceId, TrackId, TrackKind};
+use soundcraft_model::{Clip, ClipContent, ClipId, Session, SourceId, TrackId, TrackKind};
 use soundcraft_time::{Range, Samples};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,87 @@ struct GroupFile {
     lanes: Vec<Vec<Clip>>,
     /// Source id (as written) → audio file path relative to the group file.
     audio: BTreeMap<u64, String>,
+    /// Clip id (as written) → what the session keeps beside the clip. Files from before this have none.
+    #[serde(default)]
+    beside: BTreeMap<u64, Beside>,
+}
+
+/// What a session keeps beside a clip, by its id, and the beats that a MIDI clip covers.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Beside {
+    /// The Clip Effects, by the name of the setting.
+    #[serde(default)]
+    effects: BTreeMap<String, f64>,
+    #[serde(default)]
+    effects_bypassed: bool,
+    /// The performance that Restore Performance goes back to.
+    #[serde(default)]
+    performance: Option<soundcraft_midi::Sequence>,
+    /// Where a MIDI clip starts and ends, in ticks from the start of the group. Its notes count ticks, so at another tempo
+    /// it needs another length to hold them.
+    #[serde(default)]
+    ticks: Option<(f64, f64)>,
+}
+
+impl Beside {
+    /// What `s` keeps beside `c`, which is in a group that starts at `origin`.
+    fn of(s: &Session, c: &Clip, origin: Samples) -> Beside {
+        let prefix = format!("clip_fx.{}.", c.id.0);
+        let effects = s.edit.values.range(prefix.clone()..).map_while(|(key, value)| Some((key.strip_prefix(&prefix)?.to_string(), *value)));
+        let tick = |at| s.tempo.samples_to_ticks_f(at, s.sample_rate);
+        Beside {
+            effects: effects.collect(),
+            effects_bypassed: s.edit.flag(&format!("clip_fx.bypass.{}", c.id.0)),
+            performance: s.midi_originals.get(&c.id.0).cloned(),
+            ticks: matches!(c.content, ClipContent::Midi { .. }).then(|| (tick(c.start) - tick(origin), tick(c.end()) - tick(origin))),
+        }
+    }
+
+    /// Puts it beside `clip` in `s`.
+    fn give(self, s: &mut Session, clip: ClipId) {
+        let finite = self.effects.into_iter().filter(|(_, value)| value.is_finite());
+        s.edit.values.extend(finite.map(|(setting, value)| (format!("clip_fx.{}.{setting}", clip.0), value)));
+        if self.effects_bypassed {
+            s.edit.set_flag(&format!("clip_fx.bypass.{}", clip.0), true);
+        }
+        if let Some(performance) = self.performance {
+            s.midi_originals.insert(clip.0, performance);
+        }
+    }
+}
+
+/// Puts a MIDI clip of a group at `at` on the beats it had there, `ticks` from the start of the group, so all its notes
+/// are inside it. A track that keeps to samples also keeps the time its clip starts at. Nothing moves at the same tempo.
+fn on_its_beats(c: &mut Clip, ticks: (f64, f64), at: Samples, on_bars: bool, s: &Session) {
+    let origin = s.tempo.samples_to_ticks_f(at, s.sample_rate);
+    let place = |tick: f64| {
+        let whole = tick.floor();
+        let [before, after] = [0, 1].map(|n| s.tempo.tick_to_samples((whole as i64).saturating_add(n), s.sample_rate));
+        soundcraft_time::to_samples(before as f64 + (tick - whole) * after.saturating_sub(before) as f64)
+    };
+    // From a file, so any number can be there.
+    if !(ticks.0.is_finite() && ticks.1.is_finite() && ticks.0 < ticks.1) {
+        return;
+    }
+    let first = if on_bars { origin + ticks.0 } else { s.tempo.samples_to_ticks_f(c.start, s.sample_rate) };
+    let start = if on_bars { place(first) } else { c.start };
+    let end = place(first + ticks.1 - ticks.0);
+    // Rounding alone can make a sample of difference.
+    if start.abs_diff(c.start) <= 1 && end.abs_diff(c.end()) <= 1 {
+        return;
+    }
+    let was = c.length.max(1);
+    (c.start, c.length) = (start, end.saturating_sub(start).max(1));
+    let scale = c.length as f64 / was as f64;
+    let scaled = |x: Samples| soundcraft_time::to_samples(x as f64 * scale);
+    for x in [&mut c.fade_in.len, &mut c.fade_out.len, &mut c.sync_point] {
+        *x = scaled(*x);
+    }
+    let mut free = Samples::MIN;
+    for (x, _) in &mut c.gain_env {
+        *x = scaled(*x).max(free);
+        free = x.saturating_add(1);
+    }
 }
 
 /// Write the clips `ids` (grouped by track) to `path`. Returns the number of clips written.
@@ -54,11 +135,12 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
     let stem = p.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Clip Group").to_string();
     let audio_dir_name = format!("{} Audio", crate::io::sanitize_name(&stem));
     let audio_dir = p.with_file_name(&audio_dir_name);
-    let mut audio = BTreeMap::new();
+    let (mut audio, mut beside) = (BTreeMap::new(), BTreeMap::new());
     let mut out_lanes = Vec::new();
     for (_, v) in lanes {
         let mut lane = Vec::new();
         for mut c in v {
+            beside.insert(c.id.0, Beside::of(s, &c, start));
             c.start -= start;
             if let ClipContent::Audio { source, .. } = c.content
                 && let std::collections::btree_map::Entry::Vacant(slot) = audio.entry(source.0)
@@ -78,7 +160,7 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
         }
         out_lanes.push(lane);
     }
-    let file = GroupFile { format: FORMAT.into(), version: 1, sample_rate: s.sample_rate.hz(), length: end - start, lanes: out_lanes, audio };
+    let file = GroupFile { format: FORMAT.into(), version: 1, sample_rate: s.sample_rate.hz(), length: end - start, lanes: out_lanes, audio, beside };
     let text = serde_json::to_string_pretty(&file).map_err(|err| EngineError::Io(err.to_string()))?;
     crate::io::write_path(&p, text)?;
     Ok(n)
@@ -146,7 +228,7 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
     if file.format != FORMAT {
         return Err(EngineError::BadParams(id.into(), "not a SoundCraft clip group file".into()));
     }
-    if file.lanes.iter().map(|l| l.len().max(1)).sum::<usize>() > MAX_CLIPS || file.audio.len() > MAX_CLIPS {
+    if file.lanes.iter().map(|l| l.len().max(1)).sum::<usize>() > MAX_CLIPS || file.audio.len() > MAX_CLIPS || file.beside.len() > MAX_CLIPS {
         return Err(EngineError::BadParams(id.into(), "clip group file has too many clips".into()));
     }
     // Only audio and MIDI clips are imported, so a lane that has none takes no track.
@@ -200,6 +282,7 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
             }
         };
         let target_kind = s.track(target).map(|t| t.kind);
+        let on_bars = s.track(target).is_some_and(|t| t.ticks_timebase);
         let mut prepared = Vec::new();
         let mut replaced = Vec::new();
         let mut lane = lane;
@@ -215,16 +298,23 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
             } else if !matches!(c.content, ClipContent::Midi { .. }) || !target_kind.is_some_and(TrackKind::is_midi) {
                 continue;
             }
+            let beside = file.beside.remove(&c.id.0).unwrap_or_default();
             c.id = s.new_clip_id();
             c.start = c.start.max(0);
             let end = crate::edit::clip_at_rate(&mut c, file.sample_rate, s);
             c.start = at.saturating_add(c.start);
+            let mut end = at.saturating_add(end);
+            if let Some(ticks) = beside.ticks.filter(|_| !c.is_audio()) {
+                on_its_beats(&mut c, ticks, at, on_bars, s);
+                end = c.end();
+            }
             c.group = Some(group_id);
             // The file does not hold the Auto Rename schemes of the session it came from.
             c.auto_name = None;
             c.sanitize();
+            beside.give(s, c.id);
             placed.push(c.id);
-            replaced.push(Range::new(c.start, at.saturating_add(end).max(c.end())));
+            replaced.push(Range::new(c.start, end.max(c.end())));
             prepared.push(c);
         }
         // Clear what was already on the track first, then add the whole lane at once, so clips of

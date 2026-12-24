@@ -1,0 +1,130 @@
+//! What Export Clip Groups writes comes back whole through Import Clip Groups.
+
+use serde_json::{Value, json};
+use soundcraft_engine::Engine;
+use soundcraft_engine::demo::demo_engine;
+use soundcraft_model::{Clip, ClipContent, ClipId, Session};
+
+/// The clips of the track called `name`.
+fn clips(e: &Engine, name: &str) -> Vec<Clip> {
+    e.session().track_by_name(name).unwrap().clips().to_vec()
+}
+
+/// Exports `ids` from `e` as a clip group at `path`.
+fn export(e: &mut Engine, path: &std::path::Path, ids: &[ClipId]) {
+    let ids: Vec<u64> = ids.iter().map(|c| c.0).collect();
+    e.execute("file.export_clip_groups", &json!({"path": path, "clips": ids})).unwrap();
+}
+
+/// The clips that the import which answered `r` placed.
+fn placed(e: &Engine, r: &Value) -> Vec<Clip> {
+    r["clips"].as_array().unwrap().iter().map(|id| e.session().find_clip(ClipId(id.as_u64().unwrap())).unwrap().1.clone()).collect()
+}
+
+/// The ticks at which `c` starts and ends.
+fn beats(s: &Session, c: &Clip) -> [f64; 2] {
+    [c.start, c.end()].map(|at| s.tempo.samples_to_ticks_f(at, s.sample_rate))
+}
+
+/// The notes of `c` that start inside it, as they are played.
+fn heard(s: &Session, c: &Clip) -> usize {
+    let [start, end] = beats(s, c);
+    match &c.content {
+        ClipContent::Midi { sequence } => sequence.notes.iter().filter(|n| start + (n.start as f64) < end).count(),
+        _ => 0,
+    }
+}
+
+#[test]
+fn a_clip_group_brings_the_clip_effects_along() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kick.scgrp");
+    let mut e = demo_engine();
+    let kick = clips(&e, "Kick")[0].id;
+    e.execute("clip.effects_set", &json!({"clips": [kick.0], "params": {"gain": -12.0}})).unwrap();
+    e.execute("clip.effects_bypass", &json!({"clips": [kick.0]})).unwrap();
+    assert!(e.session().edit.flag(&format!("clip_fx.bypass.{}", kick.0)));
+    export(&mut e, &path, &[kick]);
+
+    let mut n = Engine::default();
+    let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
+    let id = placed(&n, &r)[0].id.0;
+    assert_eq!(n.session().edit.values.get(&format!("clip_fx.{id}.gain")), Some(&-12.0));
+    assert!(n.session().edit.flag(&format!("clip_fx.bypass.{id}")));
+    n.execute("edit.undo", &json!({})).unwrap();
+    assert!(!n.session().edit.values.keys().any(|key| key.starts_with("clip_fx.")), "Undo takes them away again");
+}
+
+#[test]
+fn a_clip_group_brings_the_original_midi_performance_along() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.scgrp");
+    let mut e = demo_engine();
+    let keys = clips(&e, "Keys")[0].id;
+    let mut s = e.session().clone();
+    let ClipContent::Midi { sequence } = clips(&e, "Keys")[0].content.clone() else { panic!("a MIDI clip") };
+    s.midi_originals.insert(keys.0, sequence.clone());
+    e.replace_session(s);
+    export(&mut e, &path, &[keys]);
+
+    let mut n = Engine::default();
+    let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
+    assert_eq!(n.session().midi_originals.get(&placed(&n, &r)[0].id.0), Some(&sequence));
+}
+
+#[test]
+fn the_midi_of_a_clip_group_keeps_its_beats_and_all_its_notes_at_another_tempo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.scgrp");
+    let mut e = demo_engine();
+    e.execute("edit.separate", &json!({"tracks": ["Keys"], "start": 600_000, "end": 600_000})).unwrap();
+    let was = clips(&e, "Keys");
+    assert!(was.len() > 1);
+    export(&mut e, &path, &was.iter().map(|c| c.id).collect::<Vec<_>>());
+    let from = e.session();
+    let origin = beats(from, &was[0])[0];
+
+    for (bpm, rate) in [(60.0, 48_000), (200.0, 48_000), (60.0, 96_000)] {
+        let mut n = Engine::default();
+        n.execute("session.new", &json!({"sample_rate": rate})).unwrap();
+        n.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+        let at = i64::from(rate) * 4;
+        let r = n.execute("file.import_clip_groups", &json!({"path": path, "at": at})).unwrap();
+        let here = placed(&n, &r);
+        assert_eq!(here.len(), was.len());
+        let s = n.session();
+        let start = s.tempo.samples_to_ticks_f(at, s.sample_rate);
+        for (was, is) in was.iter().zip(&here) {
+            assert_eq!(heard(s, is), heard(from, was), "the same notes play at {bpm} BPM");
+            for (was, is) in beats(from, was).iter().zip(beats(s, is)) {
+                assert!((was - origin - (is - start)).abs() < 0.2, "{was} is at {is} at {bpm} BPM and {rate} Hz");
+            }
+        }
+        assert!(here.windows(2).all(|c| c[0].end() == c[1].start), "clips that touched still do");
+    }
+}
+
+/// At the same tempo not even a sample changes, and a file from before the clips' settings were in it still comes in.
+#[test]
+fn a_clip_group_comes_back_the_same_and_older_files_still_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("both.scgrp");
+    let mut e = demo_engine();
+    let was = [clips(&e, "Kick")[0].clone(), clips(&e, "Keys")[0].clone()];
+    let first = was.iter().map(|c| c.start).min().unwrap();
+    export(&mut e, &path, &was.each_ref().map(|c| c.id));
+    let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for older in [false, true] {
+        if older {
+            file.as_object_mut().unwrap().remove("beside").unwrap();
+            std::fs::write(&path, file.to_string()).unwrap();
+        }
+        let at = 5_000_001;
+        let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": at, "track": "Kick"})).unwrap();
+        let here = placed(&e, &r);
+        for (was, is) in was.iter().zip(&here) {
+            assert_eq!((is.start - at, is.length), (was.start - first, was.length));
+        }
+        e.execute("edit.undo", &json!({})).unwrap();
+    }
+}
