@@ -374,18 +374,22 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     Ok(json!({"clips": n, "length": range.len()}))
 }
 
-/// Remove `r` from a track, closing the gap in Shuffle mode; automation follows when `follow`. Outside
-/// Shuffle the range keeps a straight line between the curve's values at its edges. A locked clip
-/// stays where it is (see [`ops::clear_range`]), and so does the automation over it. A locked clip in
-/// the range also keeps Shuffle from closing the gap, so then the range is flattened as outside
-/// Shuffle: the parts it leaves keep their edge values and the curve into the clip plays as before.
+/// Remove `r` from a track, closing the gap in Shuffle mode; automation follows when `follow`: the range keeps a
+/// straight line between the curve's values at its edges, and where Shuffle closes the gap, what moves up keeps its
+/// values. A locked clip stays where it is (see [`ops::clear_range`]), and so does the automation over it.
 fn cut_track(s: &mut Session, t: TrackId, r: soundcraft_time::Range, sh: bool, follow: bool) {
-    if follow && (!sh || ops::holds_locked(s, t, r)) {
-        ops::flatten_unlocked(s, t, r.start, r.end);
-    } else if follow && let Some(tr) = s.track_mut(t) {
-        for l in &mut tr.automation {
-            l.clear_range(r.start, r.end);
+    if follow && sh && !ops::holds_locked(s, t, r) && s.track(t).is_some_and(|t| t.clips().iter().all(|c| c.end() <= r.end)) {
+        // Nothing comes after the range, so only what's before it keeps its values. A point left at the start would
+        // move with the room Paste makes there, and bend the curve that comes back.
+        let edge = r.start.saturating_sub(1);
+        for l in s.track_mut(t).into_iter().flat_map(|t| &mut t.automation) {
+            let before = l.value_at(edge, 0.0);
+            if l.clear_range(r.start, r.end) > 0 && r.start > 0 {
+                l.set_point(edge, before);
+            }
         }
+    } else if follow {
+        ops::flatten_unlocked(s, t, r.start, r.end);
     }
     ops::clear_range(s, t, r, sh);
 }
