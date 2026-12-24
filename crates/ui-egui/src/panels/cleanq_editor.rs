@@ -220,6 +220,8 @@ struct Editor {
     wheel_rest: f32,
     /// When the wheel last moved in a run that didn't begin on a node: such a run scrolls, and turns no Q.
     scrolled: Option<f64>,
+    /// The wheel's movement on a node before its way is clear, and when it last moved.
+    begun: Option<(Vec2, f64)>,
     /// The engine's count of inserts retaken as of last frame (see `Engine::inserts_retaken`).
     moves: u64,
     /// The newest parameter edit read as of last frame (see `Engine::insert_edits_since`).
@@ -248,6 +250,7 @@ impl Default for Editor {
             wheel_run: 0,
             wheel_rest: 0.0,
             scrolled: None,
+            begun: None,
             moves: 0,
             edits: 0,
             curves: Vec::new(),

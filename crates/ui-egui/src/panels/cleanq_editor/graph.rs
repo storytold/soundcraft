@@ -209,8 +209,10 @@ pub(super) fn interact(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor
         }
     }
     // A run of the wheel that no node took scrolls the view, and may carry a node under the pointer.
-    if st.wheel.is_none() && wheel_moved(ui) != Vec2::ZERO {
-        st.scrolled = Some(ui.input(|i| i.time));
+    let now = ui.input(|i| i.time);
+    let unclear = st.begun.is_some_and(|(way, at)| at == now && way.length() < CLEAR_WAY);
+    if st.wheel.is_none() && !unclear && wheel_moved(ui) != Vec2::ZERO {
+        st.scrolled = Some(now);
     }
     // Alt held on a node solos its band until the button comes up: whenever no button is down,
     // so a release the window missed does not leave it held.
@@ -218,6 +220,9 @@ pub(super) fn interact(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor
         audition(app, cx, None);
     }
 }
+
+/// A swipe's movement, in notches, before it counts as up and down or sideways: its first points lean any way.
+const CLEAR_WAY: f32 = 0.1;
 
 /// The wheel's movement this frame, in notches: whole ones, however many came; a trackpad's points add up to notches.
 fn wheel_moved(ui: &Ui) -> Vec2 {
@@ -325,6 +330,7 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
     if st.focus_node == Some(slot) {
         st.focus_node = None;
         resp.request_focus();
+        resp.scroll_to_me(None);
     }
     if resp.gained_focus() {
         select(st, Some(slot));
@@ -391,10 +397,17 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
     // The wheel over the node turns its Q; a run of turns over one node is one undo step.
     // A run that began beside the node scrolls until it rests (a trackpad's momentum included), and so does one that
     // begins sideways.
-    let wheel = wheel_moved(ui);
-    let scrolls = st.wheel.is_none() && (wheel.x.abs() > wheel.y.abs() || st.scrolled.is_some_and(|at| ui.input(|i| i.time) - at <= WHEEL_PAUSE));
+    let now = ui.input(|i| i.time);
+    let mut wheel = wheel_moved(ui);
+    let turned = wheel != Vec2::ZERO;
+    let scrolls = st.wheel.is_none() && st.scrolled.is_some_and(|at| now - at <= WHEEL_PAUSE);
     if resp.hovered() && !scrolls {
-        let moved = wheel.y;
+        if st.wheel.is_none() && turned {
+            wheel += st.begun.filter(|(_, at)| now - at <= WHEEL_PAUSE).map_or(Vec2::ZERO, |(way, _)| way);
+            st.begun = Some((wheel, now));
+        }
+        let turns = st.wheel.is_some() || wheel.length() >= CLEAR_WAY && wheel.y.abs() >= wheel.x.abs();
+        let moved = if turns { wheel.y } else { 0.0 };
         if moved != 0.0 {
             // Movement short of a notch over another node does not count toward this one.
             if st.wheel.is_some_and(|(s, _)| s != slot) {
@@ -411,12 +424,13 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
             }
             let qv = (b.q * Q_STEP.powf(f64::from(notches))).clamp(0.025, 40.0);
             params_merged(app, cx, &[(bp(slot, cq::F_Q), qv as f32)], &wheel_key(st, slot));
-            st.wheel = Some((slot, ui.input(|i| i.time)));
+            st.wheel = Some((slot, now));
         }
-        // The wheel is the node's: the window under it does not scroll, nor in the passes that smooth a notch out.
-        if st.wheel.is_some_and(|(s, _)| s == slot) {
-            ui.ctx().input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
-        }
+    }
+    // The wheel is the node's: the window under it does not scroll, nor in the passes that smooth a notch out, also when
+    // the pointer has left the node by then.
+    if st.wheel.is_some_and(|(s, _)| s == slot) && (resp.hovered() || !turned) {
+        ui.ctx().input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
     }
     if resp.has_focus() {
         node_keys(app, ui, cx, st, &b, &resp);
@@ -446,10 +460,13 @@ fn node_keys(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: &Band
                 let k = if key == Key::ArrowRight { octaves } else { -octaves };
                 freq = (freq * 2f64.powf(k)).clamp(FREQ_MIN, BAND_FREQ_MAX);
                 params(app, cx, &[(bp(slot, cq::F_FREQ), freq as f32)]);
+                st.focus_node = Some(slot);
             }
             Key::ArrowUp | Key::ArrowDown if b.has_gain() => {
                 gain = (gain + if key == Key::ArrowUp { db } else { -db }).clamp(-30.0, 30.0);
                 step_ending_sweep(app, cx, st, slot, (bp(slot, cq::F_GAIN), gain as f32));
+                // The view follows the node.
+                st.focus_node = Some(slot);
             }
             Key::PageUp | Key::PageDown => {
                 q = (q * Q_STEP.powf(if key == Key::PageUp { 1.0 } else { -1.0 })).clamp(0.025, 40.0);

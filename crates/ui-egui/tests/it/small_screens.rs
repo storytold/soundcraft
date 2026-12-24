@@ -221,3 +221,63 @@ fn a_floating_panel_larger_than_the_screen_shows_inside_it() {
     assert!(search(&small).width() < search(&wide).width());
     assert_eq!(saved(&small), saved(&wide), "the saved size stays");
 }
+
+/// A swipe's first points lean any way: one that goes down turns the Q.
+#[test]
+fn a_swipe_down_that_starts_a_little_sideways_turns_the_q() {
+    let mut h = cleanq_with_a_band(0.0);
+    let (at, before) = (node(&h), q(&h));
+    h.hover_at(at);
+    h.run_steps(1);
+    wheel(&h, egui::MouseWheelUnit::Point, vec2(2.0, -1.0));
+    for _ in 0..30 {
+        h.run_steps(1);
+        wheel(&h, egui::MouseWheelUnit::Point, vec2(0.0, -12.0));
+    }
+    h.run_steps(1);
+    assert_ne!(q(&h), before);
+}
+
+/// The other way round: a sideways swipe whose first points go down still leaves the Q alone.
+#[test]
+fn a_sideways_swipe_that_starts_a_little_down_leaves_the_q_alone() {
+    let mut h = cleanq_with_a_band(0.0);
+    let (at, before) = (node(&h), q(&h));
+    h.hover_at(at);
+    h.run_steps(1);
+    wheel(&h, egui::MouseWheelUnit::Point, vec2(-1.0, -2.0));
+    for _ in 0..30 {
+        h.run_steps(1);
+        wheel(&h, egui::MouseWheelUnit::Point, vec2(-12.0, -3.0));
+    }
+    h.run_steps(1);
+    assert_eq!(q(&h), before);
+}
+
+/// The arrow keys take a focused node below the edge of the screen: the view follows.
+#[test]
+fn the_view_follows_a_band_the_arrow_keys_move() {
+    let mut h = cleanq_with_a_band(0.0);
+    h.get_by_role_and_label(Role::Slider, "Band 1").focus();
+    h.run_steps(2);
+    for _ in 0..30 {
+        h.key_press(egui::Key::ArrowDown);
+        h.run_steps(2);
+    }
+    h.run_steps(20);
+    assert!(node(&h).y < SMALL.y, "{:?}", node(&h));
+}
+
+/// A notch over a node is all the node's, also when the pointer leaves it before the notch is smoothed out.
+#[test]
+fn a_notch_on_a_node_does_not_scroll_after_the_pointer_left_it() {
+    let mut h = cleanq_with_a_band(0.0);
+    let at = node(&h);
+    h.hover_at(at);
+    h.run_steps(1);
+    wheel(&h, egui::MouseWheelUnit::Line, vec2(0.0, -1.0));
+    h.step();
+    h.hover_at(at + vec2(-80.0, 0.0));
+    h.run_steps(20);
+    assert_eq!(node(&h), at);
+}
