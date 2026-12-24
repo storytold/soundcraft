@@ -228,8 +228,9 @@ pub(crate) fn place(app: &mut SoundApp, params: Value, prepared: Prepared) {
 
 /// Whether `decoded`, read while its file hovered, plays the original although the open session is saved
 /// and would have its own copy of a file that was picked: the original may be on a card about to be ejected.
+/// Also whether it holds a long file in memory that is converted to play from disk when it is picked.
 fn lacks_copy(app: &SoundApp, decoded: &soundcraft_engine::io::DecodedImport) -> bool {
-    decoded.plays_original() && app.engine.path.is_some()
+    decoded.held_long() || decoded.plays_original() && app.engine.path.is_some()
 }
 
 /// Places `job`'s file from its audio, decoded already.
@@ -601,6 +602,29 @@ mod tests {
             let played = soundcraft_mix::streamed(s.pool.get(s.sources[0].id).unwrap()).expect("plays from disk");
             assert!(played.path().starts_with(&folder), "plays {}", played.path().display());
         }
+    }
+
+    /// A long file at another rate is held in memory for its ghost. Dropped, it is converted to play from disk, as
+    /// when it is picked.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_long_file_at_another_rate_plays_from_disk_when_dropped() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let rate = app.engine.session().sample_rate.hz();
+        let buf = craft_audio::AudioBuffer { sample_rate: rate / 2, channels: vec![vec![0.25; 4_500_000]] };
+        let wav = dir.path().join("long.wav");
+        std::fs::write(&wav, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        app.run("session.save", json!({"path": dir.path().join("s.soundcraft")})).unwrap();
+        let decoded = soundcraft_engine::io::decode_import(wav.to_str().unwrap(), rate).unwrap();
+        assert!(decoded.held_long());
+        place(&mut app, json!({"path": wav, "at": 480}), Prepared::Ready(Box::new(decoded)));
+        settle(&mut app, &ctx);
+        assert!(app.ui.status.starts_with("Imported long.wav"), "{}", app.ui.status);
+        let s = app.engine.session();
+        let played = soundcraft_mix::streamed(s.pool.get(s.sources[0].id).unwrap()).expect("plays from disk");
+        assert!(played.path().starts_with(dir.path().join("Audio Files")), "plays {}", played.path().display());
     }
 
     /// Cancel lets go of a dropped file that is waiting for the decode started for its ghost, as of any other
