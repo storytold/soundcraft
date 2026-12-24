@@ -55,11 +55,21 @@ impl Level<'_> {
         }
     }
 
-    /// The lane's first breakpoint after `pos`. Up to it, the level is linear in time.
+    /// The first frame after `pos` where the level may stop being linear in time: the lane's next
+    /// breakpoint. The lane holds its first value up to its first breakpoint's frame, and reads that
+    /// value there even when a second breakpoint shares the timestamp, so the frame after the first
+    /// breakpoint also starts a new stretch.
     fn next_point(&self, pos: Samples) -> Option<Samples> {
         match self {
             Level::Fixed(_) => None,
-            Level::Lane(l, _) => l.points.get(l.points.partition_point(|p| p.at <= pos)).map(|p| p.at),
+            Level::Lane(l, _) => {
+                let first = l.points.first()?;
+                if pos <= first.at {
+                    // Nothing follows the last frame there is.
+                    return first.at.checked_add(1);
+                }
+                l.points.get(l.points.partition_point(|p| p.at <= pos)).map(|p| p.at)
+            }
             Level::Ramp { to, .. } => (*to > pos).then_some(*to),
         }
     }
@@ -108,7 +118,10 @@ pub(crate) fn volume_level(t: &Track) -> Level<'_> {
 
 /// Calls `f(i, j, d0, d1)` for each stretch `i..=j` of the block at `pos` over which the sum of
 /// `levels` is linear in dB, with its values at `i` and `j`. Lanes are linear between breakpoints,
-/// so a stretch ends at the next breakpoint or at the block's last frame.
+/// so a stretch ends at the frame before the next breakpoint (see [`Level::next_point`]), or at the
+/// block's last frame. The breakpoint's frame starts the next stretch: two breakpoints at one
+/// timestamp make the lane jump there, and the frames before it hold the earlier value instead of
+/// ramping to the later one. That holds at the lane's first timestamp too.
 fn for_each_segment(levels: &[Level<'_>], pos: Samples, frames: usize, mut f: impl FnMut(usize, usize, f32, f32)) {
     let db = |at: Samples| levels.iter().map(|l| l.at(at)).sum::<f32>();
     let last = frames.saturating_sub(1);
@@ -119,7 +132,7 @@ fn for_each_segment(levels: &[Level<'_>], pos: Samples, frames: usize, mut f: im
             .iter()
             .filter_map(|l| l.next_point(at))
             .min()
-            .map_or(last, |k| usize::try_from(k.saturating_sub(pos)).map_or(last, |j| j.min(last)));
+            .map_or(last, |k| usize::try_from(k.saturating_sub(pos).saturating_sub(1)).map_or(last, |j| j.min(last)));
         f(i, j, db(at), db(pos.saturating_add(j as i64)));
         i = j + 1;
     }
@@ -191,6 +204,9 @@ fn gain(db: f32, max_db: f32) -> f32 {
 /// Fader gain over the block at `pos`, read at every frame: multiplies `buf`'s channels by the
 /// gain of the sum of `levels` (dB, at most `max_db`).
 pub(crate) fn apply_gain(levels: &[Level<'_>], pos: Samples, frames: usize, max_db: f32, buf: &mut [Vec<f32>]) {
+    if levels.is_empty() {
+        return;
+    }
     for_each_segment(levels, pos, frames, |i, j, d0, d1| {
         for c in buf.iter_mut() {
             if let Some(x) = c.get_mut(i..=j) {
@@ -248,6 +264,38 @@ pub(crate) fn pan_segment(t: &Track, pos: Samples, start: usize, frames: usize) 
     let at = here.div_euclid(PAN_STEP).saturating_mul(PAN_STEP);
     let left = usize::try_from(at.saturating_add(PAN_STEP).saturating_sub(here)).unwrap_or(1).max(1);
     (at, start.saturating_add(left).min(frames))
+}
+
+/// The gain of a send for the block of `frames` at `pos`. Automation that moves within the block comes along instead,
+/// for [`with_level`]: the gain is 1 then.
+pub(crate) fn send_gain(t: &Track, i: usize, base: f32, pos: Samples, frames: usize) -> (f32, Option<Level<'_>>) {
+    match send_level_ramp(t, i, pos, frames) {
+        Some(level) => (1.0, Some(level)),
+        None => (db_to_gain(send_level(t, i, base, pos)), None),
+    }
+}
+
+/// What a send taps, with a level that moves within the block on a copy of it in `buf`.
+pub(crate) fn with_level<'a>(level: Option<Level<'_>>, pos: Samples, frames: usize, tap: &'a [Vec<f32>], buf: &'a mut [Vec<f32>]) -> &'a [Vec<f32>] {
+    let Some(level) = level else { return tap };
+    copy_with_gain(&[level], pos, frames, crate::SEND_LEVEL_MAX_DB, tap, buf);
+    buf.get(..tap.len()).unwrap_or_default()
+}
+
+/// The automation of a send's level, when it moves within the block of `frames` at `pos`. Otherwise [`send_level`]
+/// holds for the whole block.
+fn send_level_ramp(t: &Track, i: usize, pos: Samples, frames: usize) -> Option<Level<'_>> {
+    let lane = t.lane(&AutoParam::SendLevel(u8::try_from(i).unwrap_or(0))).filter(|_| t.mixer.automation_mode.reads())?;
+    let level = Level::Lane(lane, 0.0);
+    let last = pos.saturating_add(i64::try_from(frames.saturating_sub(1)).unwrap_or(i64::MAX));
+    let (from, to) = (lane.points.partition_point(|p| p.at <= pos), lane.points.partition_point(|p| p.at <= last));
+    // The level as [`send_level`] holds it: a lane below the silent floor or above the fader's top
+    // is one gain, wherever it goes there.
+    let held_at = |db: f32| db.clamp(soundcraft_dsp::MIN_DB, crate::SEND_LEVEL_MAX_DB);
+    let start = held_at(level.at(pos));
+    // A recorded fader leaves many breakpoints on one value.
+    let held = lane.points.get(from..to).unwrap_or_default().iter().all(|p| held_at(p.value) == start);
+    (!held || held_at(level.at(last)) != start).then_some(level)
 }
 
 pub(crate) fn send_level(t: &Track, i: usize, base: f32, pos: Samples) -> f32 {
