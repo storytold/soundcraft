@@ -1192,7 +1192,11 @@ impl AudioState {
             drop(quiet);
         }
         self.midi_started = false;
-        self.midi_started_at = None;
+        // A pass read together with its Stop has not started: that still holds when its end is read
+        // by a later callback.
+        if self.playing || !self.recording {
+            self.midi_started_at = None;
+        }
         self.finish_publication_sync();
         // A command may have installed a session at another sample rate: the audio is rendered
         // at the rate that is there now, at the same speed.
