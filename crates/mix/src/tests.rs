@@ -703,7 +703,7 @@ fn a_block_that_reaches_a_breakpoint_at_the_last_timestamp_ends() {
     let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Volume);
     lane.points = [(i64::MAX, -6.0), (i64::MAX, 0.0)].iter().map(|&(at, value)| soundcraft_model::AutomationPoint { at, value }).collect();
     let mut buf = vec![vec![1.0; 8]];
-    apply_gain(&[Level::Lane(&lane, 0.0)], i64::MAX - 5, 8, f32::INFINITY, &mut buf);
+    apply_gain(&[Level::Lane(&lane, 0.0)], (i64::MAX - 5).into(), 8, f32::INFINITY, &mut buf);
     let gain = db_to_gain(-6.0);
     assert!(buf[0].iter().all(|x| (x - gain).abs() < 1e-5), "{:?}", buf[0]);
 }
@@ -3019,6 +3019,44 @@ fn clicks_through(plugin: LateLatency) -> Vec<usize> {
     impulse_at(&out)
 }
 
+/// How long the plugins of an Aux and a Master take is noted before they run, so that the rest of the mix waits for them
+/// in the same block. An automated delay has one value in both places.
+#[test]
+fn the_mix_waits_as_long_as_the_plugins_of_an_aux_and_a_master_take() {
+    for on_master in [false, true] {
+        let (mut s, t) = session_with_dc(0.5, 9_600);
+        let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        let on = if on_master { master } else { aux };
+        let late = || {
+            let mut insert = Insert::new("compressor");
+            insert.params.insert("lookahead".into(), 5.0);
+            Some(insert)
+        };
+        let source = &mut s.track_mut(t).unwrap().mixer;
+        source.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+        source.inserts[0] = late();
+        let target = s.track_mut(on).unwrap();
+        target.mixer.inserts[..2].fill(late());
+        let lane = target.lane_mut(&AutoParam::Plugin { slot: 1, param: "lookahead".into() });
+        lane.set_point(999, 0.0);
+        lane.set_point(1_000, 5.0);
+        let mut mixer = MixEngine::new(48_000.0, 64);
+        let mut out = vec![vec![0.0; 64]; 2];
+        let mut waits = Vec::new();
+        for block in 0..50 {
+            mixer.render(&s, block * 64, 64, &mut out);
+            let takes = |id| mixer.strips[&id].plugins.iter().flatten().map(|p| p.plugin.latency()).sum::<usize>();
+            assert_eq!(mixer.latency, takes(t) + takes(on), "on the Master: {on_master}, block {block}");
+            waits.push(mixer.latency);
+        }
+        waits.dedup();
+        assert_eq!(waits, [480, 720], "on the Master: {on_master}");
+    }
+}
+
 /// A plugin whose latency settles in two steps (it changes again on the first block rendered a
 /// second time) still lines up: the render starts over until no latency changes.
 #[test]
@@ -4645,11 +4683,17 @@ fn the_lfe_low_pass_forgets_what_it_filtered_before_the_track_was_inactive() {
 }
 
 /// Mute automation silences the filtered LFE feed with the rest of the track, to the sample,
-/// on the output and on a send.
+/// on the output and on a send, and behind an insert that delays the track.
 #[test]
 fn the_lfe_low_pass_does_not_ring_into_a_mute_automation_gate() {
-    let build = |send: bool, mute: bool| {
+    let build = |send: bool, late: bool, mute: bool| {
         let (mut s, t) = surround_session_with_sine(60.0, 4_800);
+        if late {
+            let mut insert = Insert::new("compressor");
+            insert.params.insert("ratio".into(), 1.0);
+            insert.params.insert("lookahead".into(), 5.0);
+            s.track_mut(t).unwrap().mixer.inserts[0] = Some(insert);
+        }
         let pan = SurroundPan { lfe_db: 0.0, ..SurroundPan::default() };
         if send {
             let bus = s.add_bus("Sub", ChannelFormat::Surround51);
@@ -4671,15 +4715,15 @@ fn the_lfe_low_pass_does_not_ring_into_a_mute_automation_gate() {
         }
         s
     };
-    for send in [false, true] {
-        let open = render_range(&build(send, false), Range::new(0, 4_800), 512);
+    for (send, late) in [(false, false), (true, false), (false, true), (true, true)] {
+        let open = render_range(&build(send, late, false), Range::new(0, 4_800), 512);
         for block in [64, 512] {
-            let gated = render_range(&build(send, true), Range::new(0, 4_800), block);
-            assert_eq!(gated[3][..1_000], open[3][..1_000], "send {send}, block {block}: before the mute");
+            let gated = render_range(&build(send, late, true), Range::new(0, 4_800), block);
+            assert_eq!(gated[3][..1_000], open[3][..1_000], "send {send}, late {late}, block {block}: before the mute");
             let peak = |x: &[f32]| x.iter().fold(0.0f32, |a, v| a.max(v.abs()));
-            assert!(peak(&open[3][1_000..2_000]) > 0.1, "send {send}: unmuted, the LFE plays: {}", peak(&open[3][1_000..2_000]));
-            assert!(gated[3][1_000..2_000].iter().all(|x| *x == 0.0), "send {send}, block {block}: silent while muted");
-            assert!(peak(&gated[3][2_000..]) > 0.1, "send {send}, block {block}: back after the mute");
+            assert!(peak(&open[3][1_000..2_000]) > 0.1, "send {send}, late {late}: unmuted, the LFE plays: {}", peak(&open[3][1_000..2_000]));
+            assert!(gated[3][1_000..2_000].iter().all(|x| *x == 0.0), "send {send}, late {late}, block {block}: silent while muted");
+            assert!(peak(&gated[3][2_000..]) > 0.1, "send {send}, late {late}, block {block}: back after the mute");
         }
     }
 }
