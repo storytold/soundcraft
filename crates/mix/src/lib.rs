@@ -597,10 +597,11 @@ impl MixEngine {
             }
             // An inactive track is left out of every block, so nothing settles its LFE feeds:
             // they forget here what they filtered, and none of it rings on when it is active
-            // again. The feeds' buffers are sized here too, not in the first block that
-            // filters.
+            // again. Its faders forget their levels, too. The feeds' buffers are sized here as
+            // well, not in the first block that filters.
             if t.inactive {
                 strip.lfe.reset();
+                strip.forget_faders();
             } else if lfe_hz > 0.0 {
                 strip.lfe.prepare(t.mixer.sends.len(), mb);
             }
@@ -610,7 +611,6 @@ impl MixEngine {
             // the blocks forgets what it played before.
             if !is_live(t) {
                 strip.forget_delay();
-                strip.forget_faders();
             } else {
                 strip.align.reserve(ch);
                 strip.pre.resize_with(ch, || Vec::with_capacity(mb));

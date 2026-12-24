@@ -149,6 +149,7 @@ fn played(mut s: Session, blocks: &[(usize, Edit<'_>)]) -> Vec<Vec<Vec<f32>>> {
     let mut mixer = MixEngine::new(48_000.0, BLOCK);
     let render = |(number, edit): &(usize, Edit<'_>)| {
         edit(&mut s);
+        mixer.adopt(Vec::new()); // The player hands every edit over like this, and the mixer syncs to it.
         let mut out = vec![vec![0.0; BLOCK]; s.main_format().channels()];
         mixer.render(&s, (number * BLOCK) as i64, BLOCK, &mut out);
         out

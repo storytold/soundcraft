@@ -3948,6 +3948,7 @@ fn a_master_or_vca_fader_move_between_blocks_ramps_too() {
         let unity = out[0][511];
         assert!(unity > 0.1, "{kind:?}: {unity}");
         s.track_mut(fader).unwrap().mixer.volume_db = -12.0;
+        mixer.adopt(Vec::new()); // The player hands every edit over like this, and the mixer syncs to it.
         mixer.render(&s, 512, 512, &mut out);
         let quiet = unity * db_to_gain(-12.0);
         assert!((out[0][0] - unity).abs() < 1e-5, "{kind:?}: {}", out[0][0]);
