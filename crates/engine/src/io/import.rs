@@ -749,8 +749,8 @@ impl WavSink {
 /// the audio stays within [`import_limit`] it is kept in memory, and the result is what an
 /// in-memory decode gives; past that (or from the first block when `hold` is false) everything is
 /// converted to `rate` and written to a WAV file in `large.dir`, never holding more than a few
-/// blocks, and the audio plays from that file (its path is returned). A failure or a cancel
-/// removes the part written.
+/// blocks, and the audio plays from that file (its path is returned). A failure, a cancel or a file
+/// that ends before its length removes the part written.
 #[cfg(not(target_arch = "wasm32"))]
 fn decode_streaming(
     path: &Path,
@@ -774,12 +774,16 @@ fn decode_streaming(
     let mut held: Vec<Vec<f32>> = Vec::new();
     let mut sink: Option<WavSink> = None;
     let (mut width, mut damaged) = (0usize, 0u64);
+    // The frames that the file held when it was opened and that are still to come. PCM alone says so exactly.
+    let pcm = matches!(info.container, craft_audio::Container::Wav | craft_audio::Container::Aiff) && info.codec == craft_audio::CodecId::Pcm;
+    let mut left = if pcm && dec.length_known() { info.frames } else { 0 };
     let cancelled = || large.cancel.load(std::sync::atomic::Ordering::Relaxed);
     let run = (|| -> Result<()> {
         while let Some(b) = dec.next_block().map_err(|e| io(e.to_string()))? {
             if cancelled() {
                 return Err(io(CANCELLED.into()));
             }
+            left = left.saturating_sub(b.frames() as u64);
             if width == 0 {
                 if b.channels.is_empty() {
                     continue;
@@ -812,6 +816,10 @@ fn decode_streaming(
             if let Some(s) = sink.as_mut() {
                 s.push(&block).map_err(io)?;
             }
+        }
+        // The length of a file whose drive went away can read as 0, which looks like the end of the audio.
+        if left > 0 {
+            return Err(io("the file ended early; check that its drive is still connected".into()));
         }
         Ok(())
     })();
