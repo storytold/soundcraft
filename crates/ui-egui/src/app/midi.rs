@@ -95,6 +95,7 @@ impl SoundApp {
     pub(crate) fn finish_midi_take(&mut self, range: Range, with_audio: bool, confirmed: bool, pass: MidiPass) -> (usize, Option<String>) {
         let Some(m) = &self.midi_inputs else { return (0, None) };
         let feed = m.feed();
+        let known = self.midi_take.len();
         feed.take_recorded(&mut self.midi_take);
         // Events the audio thread could not hand over (this thread fell behind).
         let uncollected = self.midi_take_lost.saturating_add(u64::from(feed.take_recorded_lost()));
@@ -105,6 +106,12 @@ impl SoundApp {
         let inputs = std::mem::take(&mut self.midi_take_inputs);
         let take = soundcraft_engine::io::add_midi_recording_from(&mut self.engine, range, pass, &events, &devices, &inputs, with_audio);
         if let Some(w) = &self.autosaver {
+            // What was played since the last frame, too: until the clips are autosaved its file is all there is.
+            let stopped = match pass {
+                MidiPass::Loop { stopped, .. } => stopped.unwrap_or(range.start),
+                MidiPass::Linear => range.end,
+            };
+            w.midi_played(events.get(known..).unwrap_or_default().to_vec(), stopped);
             w.midi_placed();
         }
         (take.clips.len(), midi_take_problem(take.gaps, uncollected, confirmed))
