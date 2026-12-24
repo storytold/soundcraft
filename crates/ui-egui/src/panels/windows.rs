@@ -549,7 +549,7 @@ fn configurations(app: &mut SoundApp, ctx: &egui::Context) {
                 if ui.button(format!("{}  {name}", i + 1)).clicked()
                     && let Err(error) = recall_configuration(app, v)
                 {
-                    app.ui.status = crate::localized_format!("Window configuration could not be restored: {error}", error = error);
+                    app.ui.say(crate::localized_format!("Window configuration could not be restored: {error}", error = error));
                 }
                 if crate::widgets::close_button(ui, "Remove configuration").clicked() {
                     app.ui.configurations.remove(i);
@@ -784,7 +784,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         Some((from, draft)) => {
             if draft != from && draft != app.ui.audio {
                 let note = crate::localization::text(REPLACED_EDITS);
-                app.ui.status = note.to_string();
+                app.ui.say(note.to_string());
                 ctx.data_mut(|d| d.insert_temp(replaced_id, true));
             }
             app.ui.audio.clone()
@@ -929,7 +929,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         audio_systems(ctx, true, waiting);
     }
     if apply && let Err(e) = app.apply_audio_config(draft.clone()) {
-        app.ui.status = e;
+        app.ui.say(e);
     }
     if open {
         ctx.data_mut(|d| d.insert_temp(draft_id, (app.ui.audio.clone(), draft)));

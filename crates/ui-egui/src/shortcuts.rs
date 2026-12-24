@@ -615,7 +615,7 @@ fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
             return false;
         }
         // Nothing is open here, and what is selected in the tracks isn't what the pointer is on.
-        app.ui.status = crate::localization::text("Select a MIDI clip.").into();
+        app.ui.say(crate::localization::text("Select a MIDI clip.").into());
         return true;
     };
     if id == "edit.select_all" {

@@ -71,6 +71,7 @@ impl SoundApp {
             autosaved_rev: 0,
             leftovers: Vec::new(),
             panic_rev: 0,
+            autosave_failure_heard: None,
             preset_dir: None,
             last_autosave: None,
             dialogs: dialogs::Dialogs::default(),

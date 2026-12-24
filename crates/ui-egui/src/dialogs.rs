@@ -880,7 +880,7 @@ fn bounce_file_row(app: &mut SoundApp, ui: &mut egui::Ui, path: &mut String, for
                         *format = picked;
                     }
                 }
-                Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+                Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
             }
         }
     });
@@ -958,7 +958,7 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
                     params["paths"] = json!(texts);
                     return Some((cmd.to_string(), params));
                 }
-                Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+                Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
             }
         } else {
             picked = files.pop();
@@ -1001,7 +1001,7 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
     }
     match picked.as_deref().map(unicode) {
         Some(Ok(text)) => *path = text.to_owned(),
-        Some(Err(e)) => app.ui.status = crate::localization::error_text(&e.to_string()),
+        Some(Err(e)) => app.ui.say(crate::localization::error_text(&e.to_string())),
         None => {}
     }
     let file = soundcraft_engine::io::written_file(cmd, path);
@@ -1450,7 +1450,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                                 }
                                 None => keep = false,
                             }
-                            app.ui.status = refusal.to_owned();
+                            app.ui.say(refusal.to_owned());
                         }
                     }
                     *shown = drawn;
@@ -1475,7 +1475,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                             action = Some(("track.playlist_delete_unused".into(), params));
                         } else {
                             keep = false;
-                            app.ui.status = crate::localization::text("The unused playlists changed since the list opened; nothing was deleted.").to_owned();
+                            app.ui.say(crate::localization::text("The unused playlists changed since the list opened; nothing was deleted.").to_owned());
                         }
                     }
                 }

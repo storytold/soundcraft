@@ -1220,7 +1220,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.arrange_tile" | "window.arrange_tile_h" | "window.arrange_tile_v" | "window.arrange_cascade" => {
             if let Err(error) = crate::docking::arrange(app) {
-                app.ui.status = crate::localized_format!("Panel windows could not be arranged: {error}", error = error);
+                app.ui.say(crate::localized_format!("Panel windows could not be arranged: {error}", error = error));
             }
             app.arrange_request = true;
             json!({})

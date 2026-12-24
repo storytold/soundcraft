@@ -103,12 +103,14 @@ pub(crate) fn finish(app: &mut SoundApp) {
     let answer = app.framework_dialogs.take::<HostedShortcuts>();
     if by_agent() && (changed || answer.is_some() && edited(app)) {
         open(app, keymap::on_mac(app));
-        app.ui.status = if changed {
-            text("An agent tried to change a keyboard shortcut. Only you can change them.")
-        } else {
-            text("An agent tried to close Keyboard Shortcuts over your changes. Only you can accept or cancel them.")
-        }
-        .to_owned();
+        app.ui.say(
+            if changed {
+                text("An agent tried to change a keyboard shortcut. Only you can change them.")
+            } else {
+                text("An agent tried to close Keyboard Shortcuts over your changes. Only you can accept or cancel them.")
+            }
+            .to_owned(),
+        );
         return;
     }
     if changed {

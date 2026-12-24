@@ -307,7 +307,7 @@ impl SoundApp {
                 && !p.editor_open(track, slot)
                 && let Err(e) = p.open_editor(track, slot)
             {
-                self.ui.status = crate::localization::error_text(&e);
+                self.ui.say(crate::localization::error_text(&e));
             }
             return;
         }

@@ -884,7 +884,7 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
         if edit { std::mem::replace(&mut app.ui.docking, edit_default()) } else { std::mem::replace(&mut app.ui.mix_docking, mix_default()) };
     let before_sync = workspace.clone();
     if let Err(error) = (if edit { validate(&workspace) } else { validate_mix(&workspace) }).and_then(|()| sync(&mut workspace, app, edit, here)) {
-        app.ui.status = crate::localized_format!("Panel layout could not be restored: {error}", error = error);
+        app.ui.say(crate::localized_format!("Panel layout could not be restored: {error}", error = error));
         workspace = if edit { edit_default() } else { mix_default() };
         let _ = sync(&mut workspace, app, edit, here);
     }
@@ -913,7 +913,7 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
     store(app, workspace, edit);
     for action in output.actions.into_iter().chain(output.requested) {
         if let Err(error) = command_for(app, &DockCommand::Layout(action), edit) {
-            app.ui.status = crate::localized_format!("Panel move was not applied: {error}", error = error);
+            app.ui.say(crate::localized_format!("Panel move was not applied: {error}", error = error));
         }
     }
 }

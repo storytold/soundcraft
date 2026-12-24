@@ -59,7 +59,7 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         Ok(p) => p,
         Err(e) => {
             log::warn!("{e}");
-            app.ui.status = crate::localization::error_text(&e.to_string());
+            app.ui.say(crate::localization::error_text(&e.to_string()));
             return;
         }
     };
@@ -113,7 +113,7 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
             app.document_replaced();
             app.ui.say(opened(&name, missing.len(), take_note));
         }
-        Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+        Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
     }
 }
 

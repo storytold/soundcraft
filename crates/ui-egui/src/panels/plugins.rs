@@ -150,7 +150,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         if open {
                             p.close_editor(tid, slot);
                         } else if let Err(e) = p.open_editor(tid, slot) {
-                            app.ui.status = format!("{}: {}", info.name, crate::localization::error_text(&e.to_string()));
+                            app.ui.say(format!("{}: {}", info.name, crate::localization::error_text(&e.to_string())));
                         }
                     }
                 }
@@ -759,10 +759,10 @@ fn preset_menu(
         if ui.button(crate::localization::text("Save")).clicked() {
             let body = json!({"format": "soundcraft-plugin-preset", "plugin": info.id, "params": ins.params});
             let saved = save_preset_as(&dir, &name, &body);
-            app.ui.status = match &saved {
+            app.ui.say(match &saved {
                 Ok(clean) => crate::localized_format!("Saved preset {clean}", clean = clean),
                 Err(e) => crate::localized_format!("Could not save the preset: {e}", e = e),
-            };
+            });
             if let Ok(clean) = saved {
                 let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": {}, "preset": clean}));
                 // Saving again updates this preset, also when the name typed had to be changed.

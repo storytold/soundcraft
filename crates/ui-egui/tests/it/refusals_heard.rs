@@ -1,4 +1,4 @@
-//! Why a command was refused is shown on the status line, away from the focus: screen readers hear it too (#1899), once.
+//! Why something was refused or failed is shown on the status line, away from the focus: screen readers hear it too (#1899), once.
 
 use egui::accesskit::{Live, Role};
 use egui::{Event, Key, Modifiers, vec2};
@@ -157,4 +157,28 @@ fn a_refusal_that_is_said_where_it_happened_is_not_said_again() {
     h.run_steps(2);
     press(&mut h, Key::Enter);
     assert_eq!(saying(&h, "cannot use the template").len(), 1, "{}", h.state().ui.status);
+}
+
+/// A disk that can't be written fails again after every edit: screen readers hear of it once, not over and over.
+#[test]
+fn a_failing_autosave_is_heard_once() {
+    let blocked = std::env::temp_dir().join(format!("soundcraft-autosave-heard-{}", std::process::id()));
+    std::fs::write(&blocked, "a file where the autosave folder should be").unwrap();
+    let mut h = harness(demo_engine(), |app| app.autosave_dir = Some(blocked.clone()));
+    let before = h.state().ui.announcements;
+    for edit in 0..3 {
+        h.state_mut().run("track.new", json!({"kind": "audio"})).unwrap();
+        h.state_mut().ui.status = "Something else".into();
+        for _ in 0..200 {
+            h.run_steps(1);
+            if h.state().ui.status.starts_with("Autosave failed") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        h.run_steps(10);
+        assert_eq!(saying(&h, "Autosave failed").len(), 1, "edit {edit}: {}", h.state().ui.status);
+        assert_eq!(h.state().ui.announcements, before + 1, "edit {edit}");
+    }
+    std::fs::remove_file(&blocked).unwrap();
 }

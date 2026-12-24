@@ -226,6 +226,6 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     });
     if cancel {
         app.bounce = None;
-        app.ui.status = crate::localization::text("Bounce cancelled").into();
+        app.ui.say(crate::localization::text("Bounce cancelled").into());
     }
 }

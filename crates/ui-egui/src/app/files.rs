@@ -63,7 +63,7 @@ impl SoundApp {
     /// plugins' own state reaches the session every two minutes (`autosave`).
     pub(super) fn autosave_changes(&mut self) {
         if let Some(e) = self.autosaver.as_ref().and_then(soundcraft_engine::autosave::Autosaver::failure) {
-            self.ui.status = crate::localized_format!("Autosave failed: {e}", e = e);
+            self.say_autosave_failed(e);
         }
         if self.autosave_dir.is_none() || self.engine.revision == self.autosaved_rev {
             return;
@@ -74,6 +74,17 @@ impl SoundApp {
             self.release_autosave(false);
         } else if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
+        }
+    }
+
+    /// Shows that autosave failed. Screen readers hear it once: a disk that stays unwritable fails again after every edit.
+    fn say_autosave_failed(&mut self, e: impl std::fmt::Display) {
+        let message = crate::localized_format!("Autosave failed: {e}", e = e);
+        if self.autosave_failure_heard.as_ref() == Some(&message) {
+            self.ui.status = message;
+        } else {
+            self.autosave_failure_heard = Some(message.clone());
+            self.ui.say(message);
         }
     }
 
@@ -89,8 +100,10 @@ impl SoundApp {
         self.queue_autosave(root.to_path_buf());
         let Some(w) = &self.autosaver else { return false };
         let written = w.flush();
-        if let Err(e) = &written {
-            self.ui.status = crate::localized_format!("Autosave failed: {e}", e = e);
+        match &written {
+            // It works again, so the next failure is news.
+            Ok(()) => self.autosave_failure_heard = None,
+            Err(e) => self.say_autosave_failed(e),
         }
         written.is_ok()
     }
@@ -174,20 +187,20 @@ impl SoundApp {
         }
         self.panic_rev = self.engine.revision;
         let saved = self.engine.is_dirty() && self.write_autosave();
-        self.ui.status = if saved {
+        self.ui.say(if saved {
             crate::localization::text(
                 "SoundCraft hit an internal error (see the log). Your changes were autosaved: save them, then restart SoundCraft.",
             )
             .into()
         } else {
             crate::localization::text("SoundCraft hit an internal error (see the log). Restart SoundCraft to be safe.").into()
-        };
+        });
     }
 
     /// Replace the open session with unsaved work an earlier run left behind.
     pub fn recover(&mut self, left: &soundcraft_engine::autosave::Leftover) {
         if self.engine.transport.recording {
-            self.ui.status = crate::localization::text("Stop recording before recovering other work.").into();
+            self.ui.say(crate::localization::text("Stop recording before recovering other work.").into());
             return;
         }
         let Ok((keep_current_take, take_note)) = self.preserve_unplaced_take() else { return };
@@ -240,7 +253,7 @@ impl SoundApp {
                 if let Some(note) = take_note {
                     status = format!("{status} {note}");
                 }
-                self.ui.status = status;
+                self.ui.say(status);
             }
             Err(e) => {
                 let mut status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e);
@@ -248,7 +261,7 @@ impl SoundApp {
                 if let Some(note) = take_note {
                     status = format!("{status} {note}");
                 }
-                self.ui.status = status;
+                self.ui.say(status);
             }
         }
     }

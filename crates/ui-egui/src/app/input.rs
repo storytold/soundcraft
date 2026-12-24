@@ -194,7 +194,7 @@ impl SoundApp {
                         let r = self.run("mix.sampler_load", json!({"track": track.0, "path": path}));
                         self.sample_loaded(track, path, r);
                     }
-                    Err(e) => self.ui.status = crate::localization::error_text(&e.to_string()),
+                    Err(e) => self.ui.say(crate::localization::error_text(&e.to_string())),
                 }
             } else {
                 self.sample_reads.push(sampler_window::SampleRead { track, file });
@@ -209,7 +209,7 @@ impl SoundApp {
             Ok(path) => {
                 let _ = self.run("mix.impulse_load", json!({"track": track.0, "slot": slot, "path": path}));
             }
-            Err(e) => self.ui.status = crate::localization::error_text(&e.to_string()),
+            Err(e) => self.ui.say(crate::localization::error_text(&e.to_string())),
         }
     }
 }
