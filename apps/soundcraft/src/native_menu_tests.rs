@@ -15,6 +15,11 @@ fn others() -> OtherViewports {
     OtherViewports { paste_text: || Some("pasted".to_owned()), ..Default::default() }
 }
 
+/// The same while a text field has the keyboard in the other window.
+fn others_typing() -> OtherViewports {
+    OtherViewports { text_focused: true.into(), ..others() }
+}
+
 fn mix() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("mix")
 }
@@ -75,17 +80,27 @@ fn key_equivalents_reach_the_focused_mix_window_once() {
 
 #[test]
 fn paste_in_the_mix_window_inserts_the_pasteboard_text() {
-    let others = others();
+    let others = others_typing();
     route_keys(&others, &mut input(egui::ViewportId::ROOT, false), vec![PASTE]);
     let mut focused = input(mix(), true);
     others.raw_input(&egui::Context::default(), &mut focused);
     assert_eq!(focused.events, vec![egui::Event::Paste("pasted".to_owned())]);
 }
 
+/// With no text field to type in, ⌘V is the session's paste, so it has to arrive as the key.
+#[test]
+fn paste_in_another_window_without_a_text_field_stays_a_key() {
+    let others = others();
+    route_keys(&others, &mut input(egui::ViewportId::ROOT, false), vec![PASTE]);
+    let mut focused = input(mix(), true);
+    others.raw_input(&egui::Context::default(), &mut focused);
+    assert_eq!(focused.events, pressed(PASTE));
+}
+
 #[test]
 fn paste_in_the_mix_window_is_cleaned_like_the_main_windows() {
     let paste = |paste_text: fn() -> Option<String>| {
-        let others = OtherViewports { paste_text, ..Default::default() };
+        let others = OtherViewports { paste_text, ..others_typing() };
         route_keys(&others, &mut input(egui::ViewportId::ROOT, false), vec![PASTE]);
         let mut focused = input(mix(), true);
         others.raw_input(&egui::Context::default(), &mut focused);

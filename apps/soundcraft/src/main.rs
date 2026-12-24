@@ -482,7 +482,7 @@ fn main() -> eframe::Result {
     }
     // The menu bar's key equivalents for the Mix window, whose input the app's hook doesn't see.
     #[cfg(target_os = "macos")]
-    let other_viewports = Arc::new(native_menu::OtherViewports::default());
+    let other_viewports = std::sync::Arc::new(native_menu::OtherViewports::default());
     #[cfg(target_os = "macos")]
     {
         options.viewport_hooks = Some(other_viewports.clone());

@@ -92,11 +92,13 @@ pub struct OtherViewports {
     pub(crate) paste_text: fn() -> Option<String>,
     /// Whether one of these windows had input that can change what the menu shows ([`acts`]).
     pub(crate) acted: AtomicBool,
+    /// Whether a text field has the keyboard in the one that has it, at the last `sync`.
+    pub(crate) text_focused: AtomicBool,
 }
 
 impl Default for OtherViewports {
     fn default() -> Self {
-        Self { waiting: Mutex::default(), paste_text: pasteboard_text, acted: AtomicBool::new(false) }
+        Self { waiting: Mutex::default(), paste_text: pasteboard_text, acted: AtomicBool::new(false), text_focused: AtomicBool::new(false) }
     }
 }
 
@@ -119,8 +121,9 @@ impl eframe::ViewportHooks for OtherViewports {
         let keys = std::mem::take(&mut *self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         for (_, key, modifiers) in keys.into_iter().filter(|(at, ..)| now.duration_since(*at) <= KEY_WAIT) {
             self.acted.store(true, Ordering::Relaxed);
-            // The bare ⌘V. egui's `command_only` lets Control through.
-            if key == egui::Key::V && modifiers.command_only() && !modifiers.ctrl {
+            // The bare ⌘V in a text field. egui's `command_only` lets Control through. With no field
+            // to type in it stays a key like the others, which pastes clips.
+            if self.text_focused.load(Ordering::Relaxed) && key == egui::Key::V && modifiers.command_only() && !modifiers.ctrl {
                 // As a key it would become a paste request (`shortcuts::clipboard_keys`), which eframe
                 // runs only in a frame that paints its window by itself. An immediate viewport never
                 // has one, so the text goes into the input here, cleaned as egui-winit cleans the
@@ -356,8 +359,9 @@ impl NativeMenu {
         let now = std::time::Instant::now();
         // A text field in the window that has the keyboard: the main window's, or another one's
         // (egui keeps focus per window, and a field keeps it while its window is in the back).
-        let text_focused =
-            (self.ctx.input(|i| i.focused) && self.ctx.text_edit_focused()) || (app.ui.mix_separate && app.text_focused_in_other_window);
+        let elsewhere = app.ui.mix_separate && app.text_focused_in_other_window;
+        self.others.text_focused.store(elsewhere, Ordering::Relaxed);
+        let text_focused = (self.ctx.input(|i| i.focused) && self.ctx.text_edit_focused()) || elsewhere;
         let label_selected = self.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
         if (text_focused, label_selected) == (self.text_focused, self.label_selected)
             && self.last_sync.is_some_and(|t| now.duration_since(t) < SYNC_EVERY)
