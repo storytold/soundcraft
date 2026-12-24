@@ -4,8 +4,9 @@
 #   nix build          # → ./result/bin/soundcraft, ./result/bin/soundcraft-cli
 #
 # Kept in step with the release workflow (.github/workflows/release.yml) and packaging/:
-#   * `Cargo.lock` drives the dependencies (`cargoLock`), so there is no vendorHash to bump. The
-#     git sources (storytold/craft-libs) are fetched at the revision the lock file pins;
+#   * `Cargo.lock` drives the dependencies (`cargoLock`), so there is no vendorHash to bump. The git
+#     sources (craft-libs, egui, winit, ...) are fetched at the revision it pins
+#     (`allowBuiltinFetchGit`);
 #   * the desktop file, hicolor icons, MIME types and AppStream metadata are the same files the
 #     .deb/.rpm ship (packaging/linux/), so `apt` and NixOS users see one identical SoundCraft;
 #   * `doCheck` is off: the test suite needs corpora and a GPU the Nix sandbox cannot provide
@@ -26,6 +27,7 @@
   rustPlatform,
   pkg-config,
   makeWrapper,
+  installShellFiles,
   # Windowing/GPU libraries: needed at build time by the crates that link them, at run time by the
   # ones that open them with dlopen() (see `runtimeLibs`), and by the dev shell (flake.nix).
   wayland,
@@ -42,6 +44,8 @@
   dbus,
   # Audio: cpal links ALSA, which reaches PipeWire/PulseAudio through the ALSA plug-ins.
   alsa-lib,
+  # The media catalog (craft-media-catalog) links the system SQLite.
+  sqlite,
   # Validates the desktop file and the AppStream metadata we install (as CI does).
   desktop-file-utils,
   appstream,
@@ -96,7 +100,11 @@ rustPlatform.buildRustPackage {
     # The Nix files are not part of the build: editing them must not rebuild any Rust.
     filter =
       path: _type:
-      !(builtins.elem (baseNameOf path) [
+      let
+        # Relative to the source root, so only the top-level Nix files are dropped.
+        rel = lib.removePrefix "${toString root}/" (toString path);
+      in
+      !(builtins.elem rel [
         "flake.nix"
         "flake.lock"
         "nix"
@@ -132,10 +140,18 @@ rustPlatform.buildRustPackage {
     mv Cargo.lock.new Cargo.lock
   '';
 
+  # soundcraft-cli's man pages and shell completions, written by the example the .deb/.rpm use. A separate
+  # cargo run, so its dev-dependencies' features are not unified into the binaries.
+  postBuild = lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
+    cargo run --release --locked --offline --target ${stdenv.hostPlatform.rust.rustcTargetSpec} \
+      -p soundcraft-cli --example man-and-completions -- "$NIX_BUILD_TOP/cli-docs"
+  '';
+
   strictDeps = true;
 
   nativeBuildInputs = [
     pkg-config
+    installShellFiles
   ]
   ++ lib.optionals isLinux [
     makeWrapper
@@ -154,6 +170,7 @@ rustPlatform.buildRustPackage {
     libxi
     libxrandr
     alsa-lib
+    sqlite
   ];
 
   postInstall = ''
@@ -162,20 +179,28 @@ rustPlatform.buildRustPackage {
     install -Dm644 packaging/linux/${appId}.mime.xml $out/share/mime/packages/${appId}.xml
     mkdir -p $out/share/icons
     cp -r assets/app-icon/hicolor $out/share/icons/
+    # In the tree for include_bytes! only; package.sh leaves it out of the packages too.
+    rm -f $out/share/icons/hicolor/*/apps/${appId}-nightly.png
     install -d $out/share/metainfo
     substitute packaging/linux/${appId}.metainfo.xml.in \
       $out/share/metainfo/${appId}.metainfo.xml \
       --subst-var-by VERSION ${version} \
       --subst-var-by DATE ${buildDate}
 
+    if [ -d "$NIX_BUILD_TOP/cli-docs" ]; then
+      installManPage "$NIX_BUILD_TOP"/cli-docs/*.1
+      installShellCompletion --cmd soundcraft-cli \
+        --bash "$NIX_BUILD_TOP/cli-docs/soundcraft-cli.bash" \
+        --zsh "$NIX_BUILD_TOP/cli-docs/_soundcraft-cli" \
+        --fish "$NIX_BUILD_TOP/cli-docs/soundcraft-cli.fish"
+    fi
+
     # Licences for everything embedded in the binaries.
     doc=$out/share/doc/soundcraft
-    for f in README.md LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md assets/ATTRIBUTION.md; do
+    for f in README.md LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md assets/*/OFL*.txt assets/*/LICENSE-*.txt; do
       if [ -f "$f" ]; then install -Dm644 "$f" "$doc/$(basename "$f")"; fi
     done
-    for f in assets/fonts/OFL-*.txt; do
-      if [ -f "$f" ]; then install -Dm644 "$f" "$doc/$(basename "$f")"; fi
-    done
+    if [ -d licenses ]; then cp -r licenses $doc/; fi
   ''
   + lib.optionalString isLinux ''
     desktop-file-validate $out/share/applications/${appId}.desktop
@@ -204,9 +229,10 @@ rustPlatform.buildRustPackage {
     license = with lib.licenses; [
       mit
       asl20
+      ofl
     ];
     sourceProvenance = with lib.sourceTypes; [ fromSource ];
-    platforms = lib.platforms.linux ++ lib.platforms.darwin;
+    platforms = lib.platforms.linux;
     # `nix run` and the desktop entry both start the GUI.
     mainProgram = "soundcraft";
   };

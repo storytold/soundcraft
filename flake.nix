@@ -1,8 +1,8 @@
 {
-  description = "SoundCraft — digital audio workstation, a free alternative to Pro Tools, in pure Rust";
+  description = "SoundCraft: open-source digital audio workstation in Rust";
 
   inputs = {
-    # SoundCraft needs edition 2024 and rustc ≥ 1.90, so the flake tracks unstable. Consumers on a
+    # SoundCraft needs edition 2024 and rustc ≥ 1.95, so the flake tracks unstable. Consumers on a
     # release channel can retarget it: `inputs.soundcraft.inputs.nixpkgs.follows = "nixpkgs";`
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   };
@@ -18,7 +18,6 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "aarch64-darwin"
       ];
 
       # The AppStream metadata carries a release date. The flake source's own commit date is
@@ -60,6 +59,7 @@
           default = {
             type = "app";
             program = lib.getExe self.packages.${system}.soundcraft;
+            meta.description = self.packages.${system}.soundcraft.meta.description;
           };
         }
       );
