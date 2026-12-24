@@ -367,6 +367,27 @@ fn a_reverb_size_that_moves_sounds_the_same_at_every_block_size() {
     }
 }
 
+/// A bounce glides to the Size, Play starts at it. After the glide both are the same reverb.
+#[test]
+fn a_reverb_reaches_the_size_that_is_set() {
+    for id in ["room_reverb", "plate_reverb"] {
+        let click = |glide: bool| {
+            let mut p = prepared(id);
+            p.set_param("size", 100.0);
+            if !glide {
+                p.reset();
+            }
+            // Nothing until the glide is over, then a click.
+            let mut x = vec![0.0; 6 * 48_000];
+            x[4 * 48_000] = 1.0;
+            run(p.as_mut(), &[x.clone(), x]).remove(0)
+        };
+        let (bounce, play) = (click(true), click(false));
+        let apart = bounce.iter().zip(&play).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(apart < 1e-3 * peak(&play[4 * 48_000 + 100..]), "{id}: {apart} apart");
+    }
+}
+
 #[test]
 fn delay_repeats_at_time() {
     let mut p = prepared("mod_delay");
