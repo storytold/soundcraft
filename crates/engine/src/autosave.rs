@@ -352,7 +352,7 @@ fn saved_name(file: &Path) -> Option<String> {
 /// it may have been saved since (or its length can't be told), the recovery has no file and Save
 /// asks where. Returns the media that couldn't be loaded.
 pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
-    recover_with_status(e, left).map(|(missing, _)| missing)
+    recover_with_status(e, left, &claim(left)?).map(|(missing, _)| missing)
 }
 
 /// Why a recovery keeps the plan of a recording: a take in a Media Folder couldn't be placed, and
@@ -371,10 +371,9 @@ pub enum PlanKept {
 /// the original plan, and why. Its mount point can exist even while its drive is away, and the
 /// drive can go between repairing a take and reading it to place it.
 ///
-/// Hold its [`claim`] until [`retire`], so that no other window recovers it too. Refused when `left`
-/// was recovered since it was listed.
-pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<String>, Option<PlanKept>)> {
-    if is_kept(&left.dir) {
+/// `held` is the [`claim`] on `left`. Hold it until [`retire`], so that no other window recovers it too.
+pub fn recover_with_status(e: &mut Engine, left: &Leftover, held: &Claim) -> Result<(Vec<String>, Option<PlanKept>)> {
+    if held.dir != left.dir {
         return Err(gone());
     }
     let mut r = Engine::default();
@@ -1141,14 +1140,10 @@ mod tests {
         let mut autosave = Autosave::create(&root.path().join("Autosave"), "Song").unwrap();
         std::fs::write(&origin, e.session().to_json().unwrap()).unwrap();
         autosave.write(e.session(), origin.to_str(), None).unwrap();
+        let dir = autosave.dir.clone();
+        drop(autosave);
         let mut recovered = Engine::default();
-        let left = Leftover {
-            dir: autosave.dir.clone(),
-            name: "Song".into(),
-            origin: origin.to_str().map(str::to_owned),
-            saved: SystemTime::now(),
-            recording: false,
-        };
+        let left = Leftover { dir, name: "Song".into(), origin: origin.to_str().map(str::to_owned), saved: SystemTime::now(), recording: false };
         assert!(recover(&mut recovered, &left).unwrap().is_empty());
         assert_eq!(recovered.session().sources[0].path, "Audio Files/Take.wav");
         let source = &recovered.session().sources[0];
@@ -1399,7 +1394,7 @@ mod tests {
 
         let mut failed = engine();
         FAIL_TAKE_READS.set(true);
-        let recovered = recover_with_status(&mut failed, &left);
+        let recovered = recover_with_status(&mut failed, &left, &claim(&left).unwrap());
         FAIL_TAKE_READS.set(false);
         let (missing, keep_plan) = recovered.unwrap();
         assert!(keep_plan.is_some(), "the plan is kept to place the take later");
@@ -1407,7 +1402,7 @@ mod tests {
         assert!(failed.session().sources.is_empty() && clips(&failed).is_empty());
 
         let mut retried = engine();
-        assert_eq!(recover_with_status(&mut retried, &left).unwrap(), (Vec::<String>::new(), None));
+        assert_eq!(recover_with_status(&mut retried, &left, &claim(&left).unwrap()).unwrap(), (Vec::<String>::new(), None));
         assert_eq!(clips(&retried), [(120, 1_000)], "placed once, where it was recorded");
         let s = retried.session();
         assert_eq!(s.sources.len(), 1);
@@ -1457,7 +1452,7 @@ mod tests {
 
         let mut first = engine();
         AWAY_FOR_NEXT_PART.set(Some((media.clone(), away.clone(), reconnect)));
-        let recovered = recover_with_status(&mut first, &left);
+        let recovered = recover_with_status(&mut first, &left, &claim(&left).unwrap());
         AWAY_FOR_NEXT_PART.set(None);
         let (missing, keep_plan) = recovered.unwrap();
         assert!(media.is_dir() && !away.exists());
@@ -1470,7 +1465,11 @@ mod tests {
             assert!(missing.len() == 1 && missing[0].contains("isn't available"), "{missing:?}");
             assert_eq!(clips(&first), [(120, 1_200)]);
             let mut retried = engine();
-            assert_eq!(recover_with_status(&mut retried, &left).unwrap(), (Vec::<String>::new(), None), "the take ends after its second part");
+            assert_eq!(
+                recover_with_status(&mut retried, &left, &claim(&left).unwrap()).unwrap(),
+                (Vec::<String>::new(), None),
+                "the take ends after its second part"
+            );
             retried
         };
         assert_eq!(clips(&retried), [(120, 1_200), (1_320, 400)], "each part once, where it was recorded");
@@ -1544,7 +1543,7 @@ mod tests {
         let left = leftovers(&root).remove(0);
         assert!(left.recording, "the autosave after Stop holds the plan");
         let mut r = engine();
-        assert_eq!(recover_with_status(&mut r, &left).unwrap(), (Vec::<String>::new(), None));
+        assert_eq!(recover_with_status(&mut r, &left, &claim(&left).unwrap()).unwrap(), (Vec::<String>::new(), None));
         assert_eq!(clips(&r, vox), [(120, 1_200), (1_320, 400)], "the rest of the take, where it was recorded");
         assert_eq!(clips(&r, gtr), [(120, 500)], "what Stop placed isn't placed again");
         let s = r.session();
@@ -1604,12 +1603,12 @@ mod tests {
         drop(w);
         let left = leftovers(&root).remove(0);
         // A first recovery publishes the take.
-        assert_eq!(recover_with_status(&mut engine(), &left).unwrap(), (Vec::<String>::new(), None));
+        assert_eq!(recover_with_status(&mut engine(), &left, &claim(&left).unwrap()).unwrap(), (Vec::<String>::new(), None));
         assert!(!take.exists());
 
         let mut r = engine();
         REFUSE_PUBLICATION.set(true);
-        let recovered = recover_with_status(&mut r, &left);
+        let recovered = recover_with_status(&mut r, &left, &claim(&left).unwrap());
         REFUSE_PUBLICATION.set(false);
         assert_eq!(recovered.unwrap(), (Vec::<String>::new(), None));
         let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
@@ -1943,13 +1942,13 @@ mod tests {
             assert!(claim(&stale).is_err() && leftovers(&root.0).is_empty());
             assert_eq!(discard(&stale), Err(NotDiscarded::Held));
             let mut r = Engine::default();
-            assert_eq!(recover_with_status(&mut r, &left).unwrap().0.len(), usize::from(damaged));
+            assert_eq!(recover_with_status(&mut r, &left, &held).unwrap().0.len(), usize::from(damaged));
             retire(held, r.session()).unwrap();
             assert_eq!(left.dir.exists(), damaged);
             assert!(claim(&stale).is_err());
             let mut second = Engine::default();
             second.execute("track.new", &json!({"name": "Mine"})).unwrap();
-            assert!(recover_with_status(&mut second, &stale).is_err());
+            assert!(recover(&mut second, &stale).is_err());
             assert!(second.session().track_by_name("Mine").is_some(), "the open session stays");
             assert_eq!(discard(&stale), if damaged { Err(NotDiscarded::Kept) } else { Ok(()) });
             assert_eq!(left.dir.exists(), damaged);

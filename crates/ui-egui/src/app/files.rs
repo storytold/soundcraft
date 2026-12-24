@@ -197,7 +197,7 @@ impl SoundApp {
         if !keep_current_take {
             self.close_autosave();
         }
-        match soundcraft_engine::autosave::recover_with_status(&mut self.engine, left) {
+        match soundcraft_engine::autosave::recover_with_status(&mut self.engine, left, &claim) {
             Ok((missing, keep_plan)) => {
                 if keep_current_take {
                     self.release_autosave(true);
