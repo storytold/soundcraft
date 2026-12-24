@@ -1182,6 +1182,24 @@ impl WavSink {
     }
 }
 
+/// The file an import reads, at the length it had when it was opened. Once its drive went away its length reads
+/// as 0, and the decoders take that for the end of the audio, or for damage that they fill with silence.
+#[cfg(not(target_arch = "wasm32"))]
+struct AsOpened(super::OpenFile, u64);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl craft_audio::ByteSource for AsOpened {
+    fn len(&self) -> u64 {
+        self.1
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let was_there = offset.checked_add(buf.len() as u64).is_some_and(|end| end <= self.1);
+        self.0.read_at(offset, buf).map_err(|e| {
+            if was_there { std::io::Error::other(format!("the file ended early; check that its drive is still connected ({e})")) } else { e }
+        })
+    }
+}
+
 /// Decodes the file at `path` a block at a time for a session at `rate`. While the audio stays
 /// within `hold` samples at `rate` (and [`import_limit`] at its own) it is kept in memory, and the
 /// result is what an in-memory decode gives; past that (or from the first block when `hold` is 0) everything is
@@ -1199,8 +1217,9 @@ fn decode_streaming(
     let io = |e: String| EngineError::Io(format!("{name}: {e}"));
     let file = super::open_read(path)?;
     let ext = path.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
-    let mut dec =
-        craft_audio::Decoder::open(Arc::new(file), ext.as_deref(), &craft_audio::DecodeOptions::default()).map_err(|e| io(e.to_string()))?;
+    let len = file.metadata().map_err(|e| io(e.to_string()))?.len();
+    let mut dec = craft_audio::Decoder::open(Arc::new(AsOpened(file, len)), ext.as_deref(), &craft_audio::DecodeOptions::default())
+        .map_err(|e| io(e.to_string()))?;
     let mut info = dec.info().clone();
     let from = info.sample_rate;
     if from == 0 {
@@ -1211,16 +1230,12 @@ fn decode_streaming(
     let mut held: Vec<Vec<f32>> = Vec::new();
     let mut sink: Option<WavSink> = None;
     let (mut width, mut damaged) = (0usize, 0u64);
-    // The frames that the file held when it was opened and that are still to come. PCM alone says so exactly.
-    let pcm = matches!(info.container, craft_audio::Container::Wav | craft_audio::Container::Aiff) && info.codec == craft_audio::CodecId::Pcm;
-    let mut left = if pcm && dec.length_known() { info.frames } else { 0 };
     let cancelled = || large.cancel.load(std::sync::atomic::Ordering::Relaxed);
     let run = (|| -> Result<()> {
         while let Some(b) = dec.next_block().map_err(|e| io(e.to_string()))? {
             if cancelled() {
                 return Err(io(CANCELLED.into()));
             }
-            left = left.saturating_sub(b.frames() as u64);
             if width == 0 {
                 if b.channels.is_empty() {
                     continue;
@@ -1253,10 +1268,6 @@ fn decode_streaming(
             if let Some(s) = sink.as_mut() {
                 s.push(&block).map_err(io)?;
             }
-        }
-        // The length of a file whose drive went away can read as 0, which looks like the end of the audio.
-        if left > 0 {
-            return Err(io("the file ended early; check that its drive is still connected".into()));
         }
         Ok(())
     })();
