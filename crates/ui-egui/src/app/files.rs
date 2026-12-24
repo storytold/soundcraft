@@ -182,19 +182,31 @@ impl SoundApp {
         };
     }
 
-    /// Replace the open session with unsaved work an earlier run left behind.
+    /// Replace the open session with unsaved work an earlier run left behind. Unsaved changes in the
+    /// open one go to its autosave first; when they can't be written there, nothing is replaced.
     pub fn recover(&mut self, left: &soundcraft_engine::autosave::Leftover) {
         if self.engine.transport.recording {
             self.ui.status = crate::localization::text("Stop recording before recovering other work.").into();
             return;
         }
-        let Ok((keep_current_take, take_note)) = self.preserve_unplaced_take() else { return };
-        if !keep_current_take {
+        let Ok((mut keep_current, take_note)) = self.preserve_unplaced_take() else { return };
+        if !keep_current && self.autosave_dir.is_some() && self.has_unsaved_changes() {
+            self.capture_plugin_states();
+            if !self.write_autosave() {
+                self.ui.status = crate::localization::text(
+                    "Couldn't keep the open session's unsaved changes, so nothing was recovered. Save the open session, then recover again.",
+                )
+                .into();
+                return;
+            }
+            keep_current = true;
+        }
+        if !keep_current {
             self.close_autosave();
         }
         match soundcraft_engine::autosave::recover_with_status(&mut self.engine, left) {
             Ok((missing, keep_plan)) => {
-                if keep_current_take {
+                if keep_current {
                     self.release_autosave(true);
                 }
                 self.document_replaced();
