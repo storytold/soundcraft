@@ -279,6 +279,8 @@ pub struct Dialogs {
     after_save: Option<(String, Value)>,
     /// Import Audio's choice to link its file instead of copying it.
     link_audio: bool,
+    /// The bit depth Export Clips as Files writes.
+    pub clip_bit_depth: String,
     /// The Media Folder Import Audio copies its file to, instead of into the session.
     import_folder: Option<std::path::PathBuf>,
     /// A session the browser read while the open one had changes, waiting for `SaveChanges`.
@@ -727,7 +729,10 @@ impl Dialogs {
                 Dialog::Loop { by: LoopBy::Count, count: 4, length: length.clone(), format, start: clip.start, filled: (length, exact) }
             }
             _ => match path_dialog(id, &home, &name) {
-                Some(d) => d,
+                Some(d) => {
+                    self.clip_bit_depth = "24".into();
+                    d
+                }
                 None => return false,
             },
         };
@@ -908,6 +913,15 @@ fn import_folder(_: &mut SoundApp, _: &mut egui::Ui) -> Option<std::path::PathBu
     None
 }
 
+fn bit_depth_combo(ui: &mut egui::Ui, bit_depth: &mut String) {
+    let selected = crate::localized_format!("{b}-bit", b = bit_depth);
+    egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(selected).show_ui(ui, |ui| {
+        for b in ["16", "24", "32f"] {
+            ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
+        }
+    });
+}
+
 /// The path prompt's form; the command to run once it is confirmed.
 fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut String, key: &str, enter: bool) -> Option<(String, Value)> {
     let label = if key == "dir" { crate::localization::text("Folder path") } else { crate::localization::text("File path") };
@@ -922,6 +936,10 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
         } else if let Some(folder) = import_folder(app, ui) {
             params["media_folder"] = json!(folder);
         }
+    }
+    if cmd == "file.export_clips" {
+        bit_depth_combo(ui, &mut app.dialogs.clip_bit_depth);
+        params["bit_depth"] = json!(app.dialogs.clip_bit_depth);
     }
     let mut picked = None;
     // Import Audio picks several files at once; every other open dialog takes one.
@@ -1059,7 +1077,17 @@ fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
         (!names.is_empty()).then_some(names)
     };
     if cmd == "file.export_clips" {
-        app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
+        let dir = v["dir"].as_str().unwrap_or_default();
+        app.ui.say(if v["clipped"].as_u64().unwrap_or(0) == 0 {
+            crate::localized_format!("Exported {} clip(s) to {}", v["written"], dir)
+        } else {
+            crate::localized_format!(
+                "Exported {} clip(s) to {}. Cut off at full scale: {}. Choose 32f-bit to keep the level.",
+                v["written"],
+                dir,
+                v["clipped"]
+            )
+        });
     } else if let Some(names) = names("incomplete_samples") {
         // A preset saved without its sampler's audio says so, rather than look complete.
         app.ui.say(crate::localized_format!("Saved without the sampler's sample, which has no audio in this session: {}", names));
@@ -1323,11 +1351,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                                 ui.selectable_value(format, f, f.container().name());
                             }
                         });
-                        egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(format!("{bit_depth}-bit")).show_ui(ui, |ui| {
-                            for b in ["16", "24", "32f"] {
-                                ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
-                            }
-                        });
+                        bit_depth_combo(ui, bit_depth);
                     });
                     ui.horizontal(|ui| {
                         let label = ui.label(crate::localization::text("Sample Rate"));
@@ -1664,7 +1688,15 @@ fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -
         return d.floats();
     }
     match run_then(app, cmd, params) {
-        Ok(v) => report(app, cmd, &v),
+        Ok(v) => {
+            // A save that couldn't copy a file asks for it back and for another save: closing or replacing the
+            // session now would hide that, and lose the audio the next save needs.
+            if cmd.starts_with("session.save") && v["warning"].is_string() {
+                app.dialogs.after_save = None;
+                app.dialogs.pending_session = None;
+            }
+            report(app, cmd, &v);
+        }
         Err(e) => {
             app.ui.status = crate::localization::error_text(&e);
             // A floating window (Strip Silence) stays open as it does on success, so the selection or settings can be
@@ -2329,6 +2361,53 @@ mod tests {
         assert!(app.dialogs.open.is_none());
         assert!(app.dialogs.after_save.is_none());
         assert_eq!(app.engine.session().tracks.len(), tracks);
+    }
+
+    /// A save that couldn't copy a linked file keeps the session open with its warning. Once the file is back, the
+    /// same answer saves and closes.
+    #[test]
+    fn a_save_with_a_warning_does_not_go_on_to_close_the_session() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-warned-close-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("away.wav");
+        let tone = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] };
+        let bytes = craft_audio::encode(&tone, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.run("file.import_audio", json!({"paths": [file.to_string_lossy()], "link": true})).unwrap();
+        app.run("session.save_as", json!({"path": dir.join("Song/Song.scraft").to_string_lossy()})).unwrap();
+        // The link names another network share, which the saved session can't open.
+        let share = r"\\studio-nas\loops\away.wav";
+        let disk = soundcraft_mix::open_streamed(&file, 48_000, 0).unwrap().expect("a WAV plays from disk");
+        let s = app.engine.session_mut();
+        s.sources[0].path = share.into();
+        let id = s.sources[0].id;
+        s.pool.insert(id, disk);
+
+        let save_and_close = |app: &mut SoundApp| {
+            app.dialogs.open = Some(Dialog::SaveChanges { then: ("session.close".into(), json!({})) });
+            let enter = key(egui::Key::Enter, egui::Modifiers::NONE);
+            let mut release = enter.clone();
+            if let egui::Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            for events in [vec![], vec![], vec![enter], vec![release]] {
+                dialog_frame(&ctx, app, events);
+            }
+        };
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(1 << 10).unwrap();
+        save_and_close(&mut app);
+        assert_eq!(app.engine.session().sources.len(), 1, "the session stays open");
+        assert!(app.ui.status.starts_with(share), "{}", app.ui.status);
+        assert!(app.dialogs.open.is_none() && app.dialogs.after_save.is_none());
+
+        std::fs::write(&file, &bytes).unwrap();
+        save_and_close(&mut app);
+        assert!(app.engine.session().sources.is_empty(), "nothing was left out, so it closes: {}", app.ui.status);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Windows and Linux chords cover every editable field and row action.

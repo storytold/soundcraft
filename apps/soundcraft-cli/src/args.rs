@@ -271,6 +271,9 @@ impl Command {
             Self::Convert(a) if !a.in_place && same_file(&a.input, &a.output) => {
                 Err(OutputError::ReplacesInput { output: "<OUT>", input: "<IN> file", path: a.output.clone() })
             }
+            Self::Convert(a) if a.in_place && same_file(&a.input, &a.output) && other_hard_link(&a.input, &a.output) => {
+                Err(OutputError::HardLinkOfInput { output: "<OUT>", input: "<IN> file", path: a.output.clone() })
+            }
             Self::Run(a) => a.engine.check_outputs(None),
             Self::Script(a) => a.engine.check_outputs(Some(&a.file)),
             Self::Info(_)
@@ -325,6 +328,13 @@ impl EngineArgs {
         {
             return Err(OutputError::ReplacesInput { output: "--save", input: "--in session", path: save.clone() });
         }
+        if let Some(save) = &save
+            && self.in_place
+            && replaces_input(save)
+            && self.input.as_ref().is_some_and(|input| other_hard_link(input, save))
+        {
+            return Err(OutputError::HardLinkOfInput { output: "--save", input: "--in session", path: save.clone() });
+        }
         // `--save x` writes the file `x` when there is one, which a bounce to `x` makes before the save.
         let bounced = |save: &&PathBuf| self.bounce.as_ref().is_some_and(|bounce| same_file(bounce, save));
         match [&save, &self.save].into_iter().flatten().find(bounced) {
@@ -343,6 +353,53 @@ fn same_file(a: &Path, b: &Path) -> bool {
         return a.is_file() && b.is_file() && same_file::is_same_file(a, b).unwrap_or(false);
     }
     matches!((destination(a), destination(b)), (Some(a), Some(b)) if a == b)
+}
+
+/// Whether `output`, which is the same file as `input`, is another hard link to it: writing renames
+/// a new file over `output`, so `input` would keep its old contents. Symbolic links are followed.
+fn other_hard_link(input: &Path, output: &Path) -> bool {
+    let (Ok(input), Ok(output)) = (input.canonicalize(), output.canonicalize()) else { return false };
+    !same_name(&input, &output) && has_other_names(&output)
+}
+
+/// Whether two canonical paths are one name in one folder. The folders are compared by identity,
+/// since a bind mount gives one folder two canonical paths. Equal paths need no such comparison.
+fn same_name(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(a_folder), Some(b_folder)) = (a.parent(), b.parent()) else { return false };
+    a.file_name() == b.file_name() && same_folder(a_folder, b_folder)
+}
+
+/// Whether two folders are one, by device and inode: reading their metadata needs no permission to
+/// read the folders, which opening them does.
+#[cfg(unix)]
+fn same_folder(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (a.metadata(), b.metadata()) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// Whether two folders are one, by the identity the platform gives them.
+#[cfg(not(unix))]
+fn same_folder(a: &Path, b: &Path) -> bool {
+    same_file::is_same_file(a, b).unwrap_or(false)
+}
+
+/// Unix can give one name back in the case it was typed, on a volume that ignores case: only a
+/// link count above one makes two spellings two names.
+#[cfg(unix)]
+fn has_other_names(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| std::os::unix::fs::MetadataExt::nlink(&m) > 1)
+}
+
+/// Elsewhere a canonical path is spelt as the folder has it.
+#[cfg(not(unix))]
+fn has_other_names(_path: &Path) -> bool {
+    true
 }
 
 /// With `in_place`, an `output` that is a symbolic link to `input` resolved to the file it names.
@@ -371,6 +428,8 @@ fn destination(path: &Path) -> Option<PathBuf> {
 pub(crate) enum OutputError {
     #[error("{output} {} is the {input}, which it would replace: choose another file, or pass --in-place", .path.display())]
     ReplacesInput { output: &'static str, input: &'static str, path: PathBuf },
+    #[error("{output} {} is another hard link to the {input}, which would be left as it was: name the {input} itself", .path.display())]
+    HardLinkOfInput { output: &'static str, input: &'static str, path: PathBuf },
     #[error("--bounce {} is the --in session, which it would replace with audio: choose another file", .0.display())]
     BounceReplacesInput(PathBuf),
     #[error("{output} {} is the script file, which it would replace: choose another file", .path.display())]
