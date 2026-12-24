@@ -172,3 +172,40 @@ fn import_midi_at_a_position_moves_the_files_tempo_and_meter_with_its_notes() {
     assert_eq!(clip.start, at, "the notes land at `at`");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #3432: with `at` inside a tick and a file at another tempo, the notes and the file's tempo
+/// change still start on one tick, and the clip stays within half a tick of `at`.
+#[test]
+fn import_midi_inside_a_tick_starts_the_notes_on_the_files_first_tempo_change() {
+    let smf = soundcraft_midi::Smf {
+        format: 1,
+        tracks: vec![soundcraft_midi::SmfTrack {
+            name: "Fast".into(),
+            sequence: soundcraft_midi::Sequence {
+                notes: vec![soundcraft_midi::Note { pitch: 60, velocity: 100, start: 0, length: 960, channel: 0, release_velocity: 64 }],
+                ..Default::default()
+            },
+        }],
+        tempos: vec![(0, 1000.0)],
+        ..Default::default()
+    };
+    let dir = std::env::temp_dir().join(format!("soundcraft-import-midi-inside-a-tick-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("fast.mid");
+    std::fs::write(&path, soundcraft_midi::write_smf(&smf).unwrap()).unwrap();
+
+    let mut e = Engine::default();
+    let sr = e.session().sample_rate;
+    let tick = e.session().tempo.tick_to_samples(1, sr);
+    let at = e.session().tempo.tick_to_samples(9_600, sr) + tick / 2 - 1;
+    assert_ne!(e.session().tempo.tick_to_samples(e.session().tempo.samples_to_ticks(at, sr), sr), at, "`at` falls inside a tick");
+    e.execute("file.import_midi", &json!({"path": path.to_string_lossy(), "at": at})).unwrap();
+
+    let s = e.session();
+    let clip = &s.tracks.last().unwrap().clips()[0];
+    let first = s.tempo.samples_to_ticks(clip.start, sr);
+    assert_eq!(s.tempo.tempo_at_tick(first), 1000.0, "the notes start at the file's tempo");
+    assert_ne!(s.tempo.tempo_at_tick(first - 1), 1000.0, "and its tempo change starts on the same tick");
+    assert!(clip.start.abs_diff(at) * 2 <= tick.unsigned_abs(), "the clip stays within half a tick of `at`: {} vs {at}", clip.start);
+    let _ = std::fs::remove_dir_all(&dir);
+}
