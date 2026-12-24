@@ -3,6 +3,7 @@
 mod armed_input_monitoring;
 mod bounce;
 mod clap_e2e;
+mod cleanq_solo;
 mod commit_multichannel;
 mod consolidate_selection;
 mod crossfade_handles;
@@ -11,6 +12,7 @@ mod edit_modes;
 mod fader_merge_full_history;
 mod float_source_preservation;
 mod folder_moves;
+mod groups_menu;
 mod heal_safety;
 mod hostile_files;
 mod hostile_params;

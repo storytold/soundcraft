@@ -95,8 +95,14 @@ fn drag_window(h: &mut Harness<SoundApp>, t: TrackId, slot: usize, by: egui::Vec
 fn a_click_shows_the_plugin_in_the_one_reusable_window() {
     let mut h = harness();
     let (vox, gtr) = (track(&h, "Vox"), track(&h, "Gtr"));
-    // Gtr's A gets the built-in effect with the most parameters, so its window is the tallest.
-    let big = soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument).max_by_key(|p| p.params.len()).unwrap().id;
+    // Gtr's A gets the built-in effect with the most parameters in its list, so its window is the
+    // tallest. CleanQ shows its own fixed-size editor instead of a list.
+    let big = soundcraft_dsp::plugins()
+        .iter()
+        .filter(|p| !p.is_instrument && !matches!(p.view(), Some(soundcraft_dsp::PluginView::CleanQ)))
+        .max_by_key(|p| p.params.len())
+        .unwrap()
+        .id;
     h.state_mut().engine.execute("mix.insert", &json!({"track": "Gtr", "slot": 0, "plugin": big})).unwrap();
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
     assert_eq!(open(&h), vec![(vox, 0)]);
@@ -325,11 +331,16 @@ fn an_instrument_slot_reuses_and_closes_its_window() {
         );
     h.run_steps(4);
     let keys = (track(&h, "Keys"), soundcraft_mix::INSTRUMENT_SLOT);
-    click(&mut h, "Instrument for Keys", Modifiers::NONE);
+    // The slot's name starts with the instrument it shows, then says whose slot it is.
+    let click_slot = |h: &mut Harness<SoundApp>, mods: Modifiers| {
+        h.get_by_label_contains("Instrument for Keys").click_modifiers(mods);
+        h.run_steps(4);
+    };
+    click_slot(&mut h, Modifiers::NONE);
     assert_eq!(open(&h), vec![keys], "a click opened the instrument's window, not the picker");
-    click(&mut h, "Instrument for Keys", Modifiers::NONE);
+    click_slot(&mut h, Modifiers::NONE);
     assert!(open(&h).is_empty(), "the next click closed it");
-    click(&mut h, "Instrument for Keys", Modifiers::SHIFT);
+    click_slot(&mut h, Modifiers::SHIFT);
     assert!(title(&h, "Keys · Instrument").unwrap().contains("kept"));
 }
 

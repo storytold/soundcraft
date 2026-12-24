@@ -2756,6 +2756,41 @@ fn cleanq_bands_are_set_through_the_parameter_commands() {
     assert!((boosted - 12.0).abs() < 1.0, "a +12 dB bell on the tone: {boosted} dB");
 }
 
+/// A value an insert only passed through between two reads is still listed, and once the oldest
+/// unread edit has been dropped the list says it can't tell.
+#[test]
+fn insert_edits_keep_values_passed_through_and_say_when_some_were_dropped() {
+    let (mut e, t) = tone_session(&[]);
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "cleanq"})).unwrap();
+    let (seen, _) = e.insert_edits_since(t, 0, 0);
+    e.execute("mix.insert_params", &json!({"track": t.0, "slot": 0, "params": {"b01_on": 2.0}})).unwrap();
+    e.execute("mix.insert_params", &json!({"track": t.0, "slot": 0, "params": {"b01_on": 0.0}})).unwrap();
+    e.execute("mix.insert_params", &json!({"track": t.0, "slot": 0, "params": {"b01_on": 2.0}})).unwrap();
+    let (newest, list) = e.insert_edits_since(t, 0, seen);
+    assert!(list.unwrap().contains(&("b01_on", 0.0)), "the freed band is listed");
+    assert!(e.insert_edits_since(t, 1, seen).1.unwrap().is_empty(), "another slot's edits are not");
+    for i in 0..=crate::MAX_INSERT_EDITS {
+        e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "output_gain", "value": -(i as f64 % 7.0) - 1.0})).unwrap();
+    }
+    assert!(e.insert_edits_since(t, 0, newest).1.is_none(), "too many to tell");
+}
+
+/// An insert moved onto one set exactly like it is still another insert: a view working on either
+/// slot learns that its insert is gone.
+#[test]
+fn moving_an_insert_onto_one_set_alike_retakes_the_slot() {
+    let (mut e, t) = tone_session(&[]);
+    for slot in [0, 1] {
+        e.execute("mix.insert", &json!({"track": t.0, "slot": slot, "plugin": "cleanq"})).unwrap();
+    }
+    let seen = [0, 1].map(|s| e.inserts_retaken(t, s));
+    e.execute("mix.insert_move", &json!({"track": t.0, "from": 0, "to": 1})).unwrap();
+    let swapped = [0, 1].map(|s| e.inserts_retaken(t, s));
+    assert!(swapped[0] != seen[0] && swapped[1] != seen[1], "both slots swapped");
+    e.execute("mix.insert_transfer", &json!({"track": t.0, "slot": 0, "to_slot": 1, "copy": true})).unwrap();
+    assert_ne!(e.inserts_retaken(t, 1), swapped[1], "the slot dropped on");
+}
+
 /// Three tracks; `used[t]` lists the slots that hold a plugin on track `t`.
 fn bypass_session(used: [&[usize]; 3]) -> (Engine, Vec<TrackId>) {
     let mut s = Session::default();
@@ -3123,6 +3158,31 @@ fn a_malformed_copy_flag_moves_and_copies_nothing() {
         assert_eq!((lanes(&e, "Vox", 0), lanes(&e, "Gtr", 1)), lanes_before);
         assert_eq!(e.undo_history(), undo_before);
     }
+}
+
+/// Undo, Redo and a cancelled gesture retake only the inserts they change: a view working on
+/// another slot is left alone.
+#[test]
+fn undo_and_redo_retake_only_the_inserts_they_change() {
+    let (mut e, t) = tone_session(&[]);
+    for slot in [0, 1] {
+        e.execute("mix.insert", &json!({"track": t.0, "slot": slot, "plugin": "cleanq"})).unwrap();
+    }
+    let seen = [0, 1].map(|s| e.inserts_retaken(t, s));
+    e.execute("mix.pan", &json!({"track": t.0, "pan": 0.25})).unwrap();
+    assert!(e.undo());
+    assert!(e.redo());
+    assert_eq!([0, 1].map(|s| e.inserts_retaken(t, s)), seen, "a pan change taken back and made again touches no insert");
+    e.execute("mix.insert_remove", &json!({"track": t.0, "slot": 1})).unwrap();
+    let removed = [0, 1].map(|s| e.inserts_retaken(t, s));
+    assert!(removed[1] != seen[1] && removed[0] == seen[0]);
+    assert!(e.undo());
+    let undone = [0, 1].map(|s| e.inserts_retaken(t, s));
+    assert!(undone[1] != removed[1], "the removed insert came back: slot 1 is retaken");
+    assert_eq!(undone[0], removed[0], "slot 0 is not");
+    assert!(e.redo());
+    assert!(e.inserts_retaken(t, 1) != undone[1]);
+    assert_eq!(e.inserts_retaken(t, 0), undone[0]);
 }
 
 /// A mono aux with a reverb plays the reverb in stereo, in the undo step of the insert (#1977).
