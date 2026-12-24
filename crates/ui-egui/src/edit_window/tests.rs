@@ -6757,8 +6757,41 @@ fn bodies_in_row(h: &Harness<SoundApp>, i: usize, x0: f32) -> Vec<(Rect, Color32
 /// Where the current clip drag will leave `clip`: its track and start.
 fn move_landing(h: &Harness<SoundApp>, clip: ClipId) -> (TrackId, Samples) {
     let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("not moving") };
-    let (_, t, start) = super::drag::move_landings(&drag.plan, drag.delta, drag.copy).into_iter().find(|l| l.0 == clip).expect("the clip moves");
-    (t, start)
+    let (_, t, there) = super::drag::move_landings(&drag.plan, drag.delta, drag.copy).into_iter().find(|l| l.0 == clip).expect("the clip moves");
+    (t, there.start)
+}
+
+#[test]
+fn a_midi_clip_dragged_with_another_one_lands_on_the_bar_it_was_dropped_on() {
+    // Two bars at 120 bpm on a track that counts in bars and beats. From 8 s on the tempo is 60.
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+    e.execute("track.timebase", &json!({"tracks": ["Keys"], "ticks": true})).unwrap();
+    e.execute("event.tempo", &json!({"bpm": 60, "at": 384_000})).unwrap();
+    let [a, b] = [0, 96_000].map(|at| {
+        let r = e.execute("midi.new_clip", &json!({"track": "Keys", "start": at, "length": 96_000})).unwrap();
+        ClipId(r["clip"].as_u64().unwrap())
+    });
+    e.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    e.execute("edit.mode", &json!({"mode": "grid"})).unwrap();
+    e.execute("view.zoom_set", &json!({"samples_per_px": 1000})).unwrap();
+    e.execute("view.scroll", &json!({"to": 0})).unwrap();
+    e.execute("edit.select", &json!({"clips": [a.0, b.0]})).unwrap();
+    let mut h = harness_with(e);
+    h.run_steps(2);
+    // The second clip is grabbed and dropped on bar 6, at 12 s.
+    let from = pos2(clip_x(&h, 96_000) + 40.0, row(&h, 0).center().y);
+    let to = pos2(clip_x(&h, 576_000) + 40.0, from.y);
+    hold_drag(&mut h, from, to);
+    let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("not moving") };
+    let mut shown = super::drag::move_landings(&drag.plan, drag.delta, drag.copy);
+    shown.sort_by_key(|l| l.0.0);
+    assert_eq!(shown[1].2.start, 576_000, "shown on the bar line");
+    h.drop_at(to);
+    h.step();
+    let s = h.state().engine.session();
+    let landed = [a, b].map(|c| s.find_clip(c).unwrap().1.range());
+    assert_eq!([shown[0].2, shown[1].2], landed, "both land where the drag showed them, as long as it showed them");
 }
 
 #[test]

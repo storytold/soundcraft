@@ -10,8 +10,9 @@ use soundcraft_time::{Samples, TimeFormat, format_length};
 
 #[derive(Debug, Clone)]
 pub enum Target {
-    /// Clips moving together, or copied with `copy`; the fields follow the earliest.
-    Clips { clips: Vec<ClipId>, track: Option<TrackId>, copy: bool },
+    /// Clips moving together, or copied with `copy`; the fields follow the earliest. A drag places the clip `anchor`,
+    /// the one it took, and the others keep their distance from it.
+    Clips { clips: Vec<ClipId>, track: Option<TrackId>, copy: bool, anchor: Option<ClipId> },
     /// The edge of a clip the Trim tool took.
     Trim { clip: ClipId, start: bool },
     /// An audio file dropped from the Clip List.
@@ -41,7 +42,7 @@ impl Spot {
     pub fn clips(s: &Session, clips: Vec<ClipId>, track: Option<TrackId>, delta: Samples) -> Option<Spot> {
         let c = first_movable(s, &clips)?;
         let stamp = c.source().and_then(|id| s.source(id)).map(|src| recorded_at(s, src.time_reference).saturating_add(c.source_offset()));
-        Some(Spot::new(s, Target::Clips { clips, track, copy: false }, c.start.saturating_add(delta), c.length, c.sync_point, stamp))
+        Some(Spot::new(s, Target::Clips { clips, track, copy: false, anchor: None }, c.start.saturating_add(delta), c.length, c.sync_point, stamp))
     }
 
     /// Whether OK copies the clips instead of moving them.
@@ -53,6 +54,14 @@ impl Spot {
     pub fn copying(mut self, copy: bool) -> Spot {
         if let Target::Clips { copy: c, .. } = &mut self.target {
             *c = copy;
+        }
+        self
+    }
+
+    /// The same clips, placed by the clip `anchor` instead of the earliest.
+    pub fn around(mut self, anchor: Option<ClipId>) -> Spot {
+        if let Target::Clips { anchor: a, .. } = &mut self.target {
+            *a = anchor;
         }
         self
     }
@@ -102,7 +111,7 @@ impl Spot {
     /// The command OK runs; None when nothing would change.
     pub fn command(&self, s: &Session) -> Option<(String, Value)> {
         Some(match &self.target {
-            Target::Clips { clips, track, copy } => {
+            Target::Clips { clips, track, copy, anchor } => {
                 let first = first_movable(s, clips)?.start;
                 let by = self.start.saturating_sub(first);
                 if by == 0 && track.is_none() {
@@ -111,6 +120,9 @@ impl Spot {
                 let mut p = json!({"clips": clips.iter().map(|c| c.0).collect::<Vec<_>>(), "by": by});
                 if let Some(t) = track {
                     p["track"] = json!(t.0);
+                }
+                if let Some(c) = anchor {
+                    p["anchor"] = json!(c.0);
                 }
                 if *copy {
                     p["copy"] = json!(true);

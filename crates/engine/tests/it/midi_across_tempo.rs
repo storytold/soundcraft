@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
-use soundcraft_model::{AutoParam, Clip, ClipContent};
+use soundcraft_model::{AutoParam, Clip, ClipContent, ClipId};
 
 const SECOND: i64 = 48_000;
 /// Where the slow part starts.
@@ -138,6 +138,31 @@ fn a_nudge_at_the_start_of_the_song_keeps_the_selection() {
     let before = clips(&e, 0);
     e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
     assert_eq!((e.session().edit.selection, clips(&e, 0)), (soundcraft_time::Range::new(0, SECOND), before));
+}
+
+/// Two clips on a track that counts in bars and beats: the one the move goes by lands exactly there, the other keeps its
+/// distance in beats, and neither goes before the start of the session.
+#[test]
+fn clips_keep_their_beats_from_the_clip_the_move_goes_by() {
+    for copy in [false, true] {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+        e.execute("track.timebase", &json!({"tracks": ["Keys"], "ticks": true})).unwrap();
+        // 60 bpm from bar 1, 120 bpm from 8 s on.
+        e.execute("event.tempo", &json!({"bpm": 60, "at": 0})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 120, "at": 384_000})).unwrap();
+        let ids = [480_000, 576_000]
+            .map(|at| e.execute("midi.new_clip", &json!({"track": "Keys", "start": at, "length": 96_000})).unwrap()["clip"].clone());
+        let ticks = |e: &Engine, at| e.session().tempo.samples_to_ticks(at, e.session().sample_rate);
+        for (to, lands) in [(288_000, 288_000), (100_000, 192_000)] {
+            let r = e.execute("edit.move_clips", &json!({"clips": ids, "to": to, "anchor": ids[1], "copy": copy})).unwrap();
+            let now: Vec<_> = if copy { r["clips"].as_array().unwrap().clone() } else { ids.to_vec() };
+            let starts: Vec<i64> = now.iter().map(|c| e.session().find_clip(ClipId(c.as_u64().unwrap())).unwrap().1.start).collect();
+            assert_eq!(starts[1], lands, "copy {copy}, to {to}");
+            assert_eq!(ticks(&e, starts[1]) - ticks(&e, starts[0]), ticks(&e, 576_000) - ticks(&e, 480_000), "copy {copy}, to {to}: {starts:?}");
+            e.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
 }
 
 /// The end of the clip meets the next one: it doesn't cover it with the length it gets at the slower tempo.

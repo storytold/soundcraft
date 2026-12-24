@@ -399,9 +399,43 @@ pub(super) struct DragPlan {
     pub(super) moving: Vec<MovingClip>,
     clips: Vec<ClipId>,
     mode: EditMode,
-    floor: Option<Samples>,
     moving_ids: Vec<ClipId>,
     grabbed: Option<Clip>,
+    /// The clip a drag places when that is not the earliest: the one that was grabbed, except in Shuffle, where the
+    /// earliest takes a slot, and in Spot, where the dialog asks for its place.
+    anchor: Option<ClipId>,
+    /// Outside Shuffle, how the drop places the clips.
+    time: Option<LandingTime>,
+}
+
+/// What a drop outside Shuffle places the moving clips by, as `edit.move_clips` does: MIDI clips fit the tempo where
+/// they land.
+#[derive(Debug)]
+struct LandingTime {
+    tempo: soundcraft_time::TempoMap,
+    sr: soundcraft_time::SampleRate,
+    /// Where the clip that goes exactly as far as the drag starts.
+    origin: Samples,
+    /// The moving clips, in the order of [`DragPlan::moving`].
+    clips: Vec<ops::Moving>,
+}
+
+impl LandingTime {
+    fn new(s: &Session, moving: &[MovingClip], anchor: Option<ClipId>, dest: &[(TrackId, TrackId)]) -> LandingTime {
+        let clips = moving.iter().map(|c| {
+            let midi = s.track(c.track).is_some_and(|t| t.kind.is_midi());
+            let on_bars = s.track(ops::lands(dest, c.track)).is_some_and(|t| t.ticks_timebase);
+            ops::Moving { range: Range::new(c.start, c.start.saturating_add(c.length)), midi, on_bars }
+        });
+        let origin = moving.iter().filter(|c| anchor.is_none_or(|a| a == c.id)).map(|c| c.start).min().unwrap_or(0);
+        LandingTime { tempo: s.tempo.clone(), sr: s.sample_rate, origin, clips: clips.collect() }
+    }
+
+    fn landings(&self, delta: Samples) -> Vec<Range> {
+        let t = ops::TimeCtx { tempo: &self.tempo, sr: self.sr };
+        let delta = ops::limited_together(t, &self.clips, self.origin, delta);
+        self.clips.iter().map(|c| ops::landing(t, *c, self.origin, delta)).collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -411,6 +445,13 @@ pub(super) struct MovingClip {
     pub(super) start: Samples,
     pub(super) length: Samples,
     visible: bool,
+}
+
+impl MovingClip {
+    /// Its range when it starts at `start`, as long as it is.
+    fn at(&self, start: Samples) -> Range {
+        Range::new(start, start.saturating_add(self.length))
+    }
 }
 
 fn movable_clips<'a>(s: &'a Session, ids: &'a HashSet<ClipId>) -> impl Iterator<Item = MovingClip> + 'a {
@@ -493,8 +534,10 @@ fn build_plan(s: &Session, clips: &[ClipId], group_companions: bool, (from, to):
     let moving_ids = moving.iter().map(|c| c.id).collect();
     let mine: Vec<&Clip> = s.track(from).map(|t| t.clips().iter().filter(movable).collect()).unwrap_or_default();
     let grabbed = mine.iter().rev().find(|c| c.range().contains(grab_at)).or_else(|| mine.iter().min_by_key(|c| c.start)).map(|c| (*c).clone());
-    let floor = (s.edit.edit_mode != EditMode::Shuffle).then(|| moving.iter().map(|clip| clip.start).min()).flatten();
-    DragPlan { dest, groups, copy_groups, moving, clips: clips.to_vec(), mode: s.edit.edit_mode, floor, moving_ids, grabbed }
+    let first = moving.iter().map(|c| c.start).min();
+    let anchor = grabbed.as_ref().filter(|c| Some(c.start) != first && !matches!(s.edit.edit_mode, EditMode::Shuffle | EditMode::Spot)).map(|c| c.id);
+    let time = (s.edit.edit_mode != EditMode::Shuffle).then(|| LandingTime::new(s, &moving, anchor, dest.as_deref().unwrap_or_default()));
+    DragPlan { dest, groups, copy_groups, moving, clips: clips.to_vec(), mode: s.edit.edit_mode, moving_ids, grabbed, anchor, time }
 }
 
 impl DragPlan {
@@ -505,17 +548,19 @@ impl DragPlan {
 }
 
 /// Where each moving clip of `plan` lands when dragged by `delta`: its id, the track it goes to
-/// and its new start, as `edit.move_clips` places it, or its copy with `copy` (in Shuffle, on the
+/// and its new place, as `edit.move_clips` puts it, or its copy with `copy` (in Shuffle, on the
 /// target track's nearest slot; elsewhere no further left than takes the earliest clip to zero, and straight up or down no change in time).
 /// Empty when the clips cannot land on the target.
-pub(super) fn move_landings(plan: &DragPlan, delta: Samples, copy: bool) -> Vec<(ClipId, TrackId, Samples)> {
+pub(super) fn move_landings(plan: &DragPlan, delta: Samples, copy: bool) -> Vec<(ClipId, TrackId, Range)> {
     let Some(dest) = &plan.dest else { return Vec::new() };
     // No move on the same track is no edit at all: the drop runs nothing, even in Shuffle where
     // a clip off a slot would otherwise be drawn on the nearest one.
     if delta == 0 && dest.is_empty() {
-        return plan.moving.iter().map(|clip| (clip.id, clip.track, clip.start)).collect();
+        return plan.moving.iter().map(|clip| (clip.id, clip.track, clip.at(clip.start))).collect();
     }
-    let delta = plan.floor.map_or(delta, |first| ops::limited_shift(delta, first));
+    if let Some(time) = &plan.time {
+        return plan.moving.iter().zip(time.landings(delta)).map(|(clip, there)| (clip.id, ops::lands(dest, clip.track), there)).collect();
+    }
     plan.moving
         .iter()
         .map(|clip| {
@@ -524,21 +569,21 @@ pub(super) fn move_landings(plan: &DragPlan, delta: Samples, copy: bool) -> Vec<
             let start = plan.slots(copy).iter().find(|g| g.0 == d).map_or(start.saturating_add(delta), |(_, first, slots)| {
                 ops::nearest_slot(slots, first.saturating_add(delta)).saturating_add(start - first)
             });
-            (id, d, start)
+            (id, d, clip.at(start))
         })
         .collect()
 }
 
-/// What the ghost of a clip drag draws: each moving clip with the track and start it lands on
+/// What the ghost of a clip drag draws: each moving clip with the track and place it lands on
 /// (see [`move_landings`]), leaving out a copy that would land on its own clip, which the drop
 /// doesn't make (see `ops::shuffle_copy`). The lanes and the landing outlines both use it.
-pub(super) fn ghost_landings(drag: &ClipDrag) -> impl Iterator<Item = (MovingClip, TrackId, Samples)> + '_ {
+pub(super) fn ghost_landings(drag: &ClipDrag) -> impl Iterator<Item = (MovingClip, TrackId, Range)> + '_ {
     drag.plan
         .moving
         .iter()
         .zip(move_landings(&drag.plan, drag.delta, drag.copy))
-        .filter(|(clip, (_, d, start))| !(drag.copy && *d == clip.track && *start == clip.start))
-        .map(|(clip, (_, d, start))| (*clip, d, start))
+        .filter(|(clip, (_, d, there))| !(drag.copy && *d == clip.track && there.start == clip.start))
+        .map(|(clip, (_, d, there))| (*clip, d, there))
 }
 
 /// The moving clips of a clip drag that land on `track`, each a copy placed where the drop will
@@ -547,14 +592,14 @@ pub(super) fn ghost_landings(drag: &ClipDrag) -> impl Iterator<Item = (MovingCli
 pub(super) fn move_lane_preview(app: &SoundApp, s: &Session, track: TrackId, view: Range) -> Vec<Clip> {
     let Some(Gesture::MoveClips(drag)) = &app.gesture else { return Vec::new() };
     let mut out = Vec::new();
-    for (clip, d, start) in ghost_landings(drag) {
-        let (id, from, len) = (clip.id, clip.track, clip.length);
-        if d != track || !Range::new(start, start.saturating_add(len)).overlaps(&view) {
+    for (clip, d, there) in ghost_landings(drag) {
+        let (id, from) = (clip.id, clip.track);
+        if d != track || !there.overlaps(&view) {
             continue;
         }
         let Some(c) = s.track(from).and_then(|t| t.clips().iter().find(|c| c.id == id)) else { continue };
         let mut c = c.clone();
-        c.start = start;
+        (c.start, c.length) = (there.start, there.len());
         out.push(c);
     }
     // In the order the playlist sorts them on release.
@@ -620,7 +665,8 @@ fn drop_clips(app: &mut SoundApp, drag: &ClipDrag) {
         refuse_drop(app, crate::localization::text("The drop was cancelled: the clips changed while you dragged them.").to_owned());
         return;
     }
-    let spot = Spot::clips(s, grabbed_first(s, &plan.clips, from), (to != from).then_some(to), delta).map(|spot| spot.copying(drag.copy));
+    let spot = Spot::clips(s, grabbed_first(s, &plan.clips, from), (to != from).then_some(to), delta)
+        .map(|spot| spot.copying(drag.copy).around(plan.anchor));
     spot_or_run(app, spot);
 }
 
@@ -663,7 +709,7 @@ mod tests {
         s.tracks[0].playlist_mut().unwrap().clips.push(Clip::audio(id, "early", SourceId(7), 100, -100, 1000));
         let plan = super::build_plan(s, &[id], false, (from, to), 50);
         for copy in [false, true] {
-            assert_eq!(super::move_landings(&plan, 0, copy), [(id, to, -100)], "copy: {copy}");
+            assert_eq!(super::move_landings(&plan, 0, copy), [(id, to, super::Range::new(-100, 900))], "copy: {copy}");
         }
     }
 }
