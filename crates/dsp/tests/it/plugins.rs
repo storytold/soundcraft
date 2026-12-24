@@ -371,20 +371,23 @@ fn a_reverb_size_that_moves_sounds_the_same_at_every_block_size() {
 #[test]
 fn a_reverb_reaches_the_size_that_is_set() {
     for id in ["room_reverb", "plate_reverb"] {
-        let click = |glide: bool| {
-            let mut p = prepared(id);
-            p.set_param("size", 100.0);
-            if !glide {
-                p.reset();
-            }
-            // Nothing until the glide is over, then a click.
-            let mut x = vec![0.0; 6 * 48_000];
-            x[4 * 48_000] = 1.0;
-            run(p.as_mut(), &[x.clone(), x]).remove(0)
-        };
-        let (bounce, play) = (click(true), click(false));
-        let apart = bounce.iter().zip(&play).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
-        assert!(apart < 1e-3 * peak(&play[4 * 48_000 + 100..]), "{id}: {apart} apart");
+        for rate in [48_000usize, 96_000, 192_000] {
+            let click = |glide: bool| {
+                let mut p = create(id).unwrap();
+                p.prepare(rate as f32, BLOCK, 2);
+                p.set_param("size", 100.0);
+                if !glide {
+                    p.reset();
+                }
+                // Nothing until the glide is over, then a click.
+                let mut x = vec![0.0; 6 * rate];
+                x[4 * rate] = 1.0;
+                run(p.as_mut(), &[x.clone(), x]).remove(0)
+            };
+            let (bounce, play) = (click(true), click(false));
+            let apart = bounce.iter().zip(&play).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(apart < 1e-3 * peak(&play[4 * rate + 100..]), "{id} at {rate} Hz: {apart} apart");
+        }
     }
 }
 
