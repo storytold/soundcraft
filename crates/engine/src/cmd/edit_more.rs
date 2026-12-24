@@ -496,6 +496,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
             let pos = at.saturating_add(c.start);
             let ClipContent::Midi { sequence } = &mut c.content else {
                 c.id = s.new_clip_id();
+                cb.give_effects(s, std::slice::from_ref(source), &[c.id]);
                 c.start = pos;
                 ops::place_clip(s, *t, c);
                 placed += 1;
@@ -548,6 +549,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         c.length = want_end.min(limit.unwrap_or(Samples::MAX)).saturating_sub(pos);
                     }
                     c.id = s.new_clip_id();
+                    cb.give_effects(s, std::slice::from_ref(source), &[c.id]);
                     c.start = pos;
                     ops::place_clip(s, *t, c);
                     placed += 1;
@@ -716,22 +718,20 @@ fn snap(e: &mut Engine, p: &Value, next: bool) -> Result<Value> {
     let mut order: Vec<(ClipId, Samples)> = ids.iter().filter_map(|id| s.find_clip(*id).map(|(_, c)| (*id, c.start))).collect();
     // Snap the clip nearest the destination first so neighbours stay put.
     order.sort_by_key(|x| if next { -x.1 } else { x.1 });
-    let mut moved = 0;
-    for (id, _) in order {
-        let Some((t, c)) = s.find_clip(id).map(|(t, c)| (t, c.clone())) else { continue };
+    let order: Vec<ClipId> = order.into_iter().map(|(id, _)| id).collect();
+    // Each clip snaps against where the ones before it have landed; their automation is read first.
+    let moved = ops::move_clips_in_turn(s, &order, |s, id| {
+        let (t, c) = s.find_clip(id)?;
         // Selected neighbours are real destinations. Ignoring them made Snap to Next
         // pile every selected clip onto the same later clip, and Snap to Previous
         // leave the gap between the selected clips in place.
-        let others = s.track(t).map(|tr| tr.clips().iter().filter(|x| x.id != id).cloned().collect::<Vec<_>>()).unwrap_or_default();
-        let delta = if next {
+        let others = s.track(t).map(|tr| tr.clips().iter().filter(|x| x.id != id).collect::<Vec<_>>()).unwrap_or_default();
+        if next {
             others.iter().filter(|x| x.start >= c.end()).map(|x| x.start).min().map(|st| st - c.end())
         } else {
-            others.iter().filter(|x| x.end() <= c.start).map(Clip::end).max().map(|en| en - c.start)
-        };
-        if let Some(d) = delta.filter(|d| *d != 0) {
-            moved += ops::move_clips(s, &[id], d, &[]);
+            others.iter().filter(|x| x.end() <= c.start).map(|x| x.end()).max().map(|en| en - c.start)
         }
-    }
+    });
     Ok(json!({"moved": moved}))
 }
 
@@ -757,7 +757,7 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
                 let mut clips: Vec<Clip> =
                     if dest == Dest::Duplicate { s.track(*t).map(|tr| tr.clips().to_vec()).unwrap_or_default() } else { Vec::new() };
                 for c in &mut clips {
-                    c.id = s.new_clip_id();
+                    c.id = crate::clip_effects::id_for_copy(s, c.id);
                 }
                 let Some(tr) = s.track_mut(*t) else { continue };
                 let name = format!("{}.{:02}", tr.name, tr.playlists.len() + 1);
@@ -772,7 +772,7 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
             tr.active_playlist = idx;
         }
         for mut c in clips {
-            c.id = s.new_clip_id();
+            c.id = crate::clip_effects::id_for_copy(s, c.id);
             c.start = c.start.saturating_add(r.start);
             ops::place_clip(s, *t, c);
         }

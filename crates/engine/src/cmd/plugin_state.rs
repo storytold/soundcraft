@@ -43,7 +43,11 @@ fn slot_param(p: &Value) -> Result<Option<usize>> {
 }
 
 fn stored_insert(e: &Engine, track: soundcraft_model::TrackId, slot: Option<usize>) -> Option<&soundcraft_model::Insert> {
-    let tr = e.session().track(track)?;
+    insert_in(e.session(), track, slot)
+}
+
+fn insert_in(s: &soundcraft_model::Session, track: soundcraft_model::TrackId, slot: Option<usize>) -> Option<&soundcraft_model::Insert> {
+    let tr = s.track(track)?;
     match slot {
         Some(i) => tr.mixer.inserts.get(i).and_then(Option::as_ref),
         None => tr.instrument.as_ref(),
@@ -55,6 +59,25 @@ fn insert_mut(s: &mut soundcraft_model::Session, track: soundcraft_model::TrackI
     match slot {
         Some(i) => tr.mixer.inserts.get_mut(i).and_then(Option::as_mut),
         None => tr.instrument.as_mut(),
+    }
+}
+
+impl Engine {
+    /// Gives each Undo and Redo snapshot in which this slot's plugin (an insert index or
+    /// `soundcraft_mix::INSTRUMENT_SLOT`) holds the state `refused` the state `usable` instead
+    /// (`None`: no state). For a state read from a live instance and then refused by a new one, so
+    /// that no undo step taken meanwhile brings it back. The document itself is left as it is.
+    pub fn replace_state_in_history(&mut self, track: soundcraft_model::TrackId, slot: usize, refused: &[u8], usable: Option<&[u8]>) {
+        let slot = (slot != soundcraft_mix::INSTRUMENT_SLOT).then_some(slot);
+        let Some(plugin) = stored_insert(self, track, slot).map(|i| i.plugin.clone()) else { return };
+        // With what a gesture's step displaced, which cancelling the gesture puts back.
+        let displaced = self.merge_start.iter_mut().flat_map(|m| m.redo.iter_mut().chain(&mut m.evicted));
+        for h in self.undo.iter_mut().chain(&mut self.redo).chain(displaced) {
+            let holds = insert_in(&h.doc, track, slot).is_some_and(|i| i.plugin == plugin && i.state_bytes().as_deref() == Some(refused));
+            if holds && let Some(ins) = insert_mut(std::sync::Arc::make_mut(&mut h.doc), track, slot) {
+                ins.set_state_bytes(usable.unwrap_or_default());
+            }
+        }
     }
 }
 
@@ -159,9 +182,7 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
                 }
             }
         };
-        if let Some(retained) = e.merge_snapshot_mut() {
-            apply_state(retained);
-        } else {
+        if !e.update_merge_snapshot(apply_state) {
             apply_state(std::sync::Arc::make_mut(&mut before));
             e.push_undo("Set Plugin Parameters", before);
         }
@@ -177,6 +198,28 @@ mod tests {
     use crate::Engine;
     use serde_json::json;
     use soundcraft_model::b64;
+
+    #[test]
+    fn a_refused_state_is_taken_out_of_undo_and_redo() {
+        for usable in [Some(&b"usable"[..]), None] {
+            let mut e = Engine::default();
+            e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+            let t = e.session().tracks[0].id;
+            e.execute("mix.instrument", &json!({"track": t.0, "plugin": "subtractive_synth"})).unwrap();
+            let refused = b64::encode(b"refused");
+            // A parameter stored with the state makes a step whose snapshot holds that state.
+            e.execute("mix.insert_state", &json!({"track": t.0, "slot": "instrument", "state": refused, "params": {"cutoff": 44.0}})).unwrap();
+            e.execute("track.rename", &json!({"track": t.0, "name": "Lead"})).unwrap();
+            assert!(e.undo());
+            e.replace_state_in_history(t, soundcraft_mix::INSTRUMENT_SLOT, b"refused", usable);
+            let state = |e: &Engine| e.session().track(t).unwrap().instrument.as_ref().unwrap().state_bytes();
+            assert_eq!(state(&e).as_deref(), Some(&b"refused"[..]), "the document is left as it is");
+            assert!(e.redo());
+            assert_eq!(state(&e).as_deref(), usable, "Redo");
+            assert!(e.undo() && e.undo());
+            assert_eq!(state(&e).as_deref(), usable, "Undo");
+        }
+    }
 
     #[test]
     fn stores_and_clears_state_without_undo() {
@@ -320,6 +363,32 @@ mod tests {
         assert_eq!(ins.params.get("cutoff").copied(), Some(1000.0), "undo restores the pre-gesture parameter");
         assert_eq!(ins.state_bytes().as_deref(), Some(&b"new-state"[..]), "undo keeps the captured state");
         assert_eq!(e.session().track(audio).unwrap().mixer.inserts[0].as_ref().unwrap().params.get("gain").copied(), gain_before);
+    }
+
+    #[test]
+    fn rolling_back_a_gesture_with_a_zoom_cancel_keeps_state_captured_after_it() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+        let inst = e.session().tracks[0].id;
+        e.execute("mix.instrument_param", &json!({"track": inst.0, "param": "cutoff", "value": 1000.0})).unwrap();
+        e.execute("mix.insert_state", &json!({"track": inst.0, "slot": "instrument", "state": b64::encode(b"old-state")})).unwrap();
+        e.execute("track.new", &json!({})).unwrap();
+        let audio = e.session().tracks.last().unwrap().id;
+        e.execute("mix.insert", &json!({"track": audio.0, "plugin": "gain", "slot": 0})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [audio.0], "start": 0, "end": 4000})).unwrap();
+        e.execute("view.zoom_toggle", &json!({})).unwrap();
+        let undo = e.undo_history();
+
+        e.execute_merged("mix.insert_param", &json!({"track": audio.0, "slot": 0, "param": "gain", "value": -6.0}), "param").unwrap();
+        e.execute_merged("view.zoom_toggle_cancel", &json!({}), "param").unwrap();
+        let p = json!({"track": inst.0, "slot": "instrument", "state": b64::encode(b"new-state"), "params": {"cutoff": 44.0}});
+        e.execute_merged("mix.insert_state", &p, "param").unwrap();
+
+        assert!(e.cancel_merge("param"));
+        assert_eq!(e.undo_history(), undo);
+        let ins = e.session().track(inst).unwrap().instrument.clone().unwrap();
+        assert_eq!(ins.params.get("cutoff").copied(), Some(1000.0), "the rollback restores the pre-gesture parameter");
+        assert_eq!(ins.state_bytes().as_deref(), Some(&b"new-state"[..]), "the rollback keeps the captured state");
     }
 
     #[test]
