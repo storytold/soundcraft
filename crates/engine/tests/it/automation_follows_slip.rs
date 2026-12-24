@@ -496,6 +496,23 @@ fn clearing_a_clip_by_id_leaves_the_curve_under_a_locked_clip_it_overlaps() {
     }
 }
 
+/// A cut of one clip of an overlapping pair takes only the breakpoints it removes: the one under the clip that stays
+/// stays with that clip, and the clipboard doesn't carry it to a paste.
+#[test]
+fn a_named_cut_carries_no_breakpoint_from_under_a_clip_that_stays() {
+    for mode in ["slip", "shuffle"] {
+        let (mut e, t, ids) = setup_pair([0, 1]);
+        run(&mut e, "edit.mode", json!({"mode": mode}));
+        let under = (PAIR[1].0, PAIR[0].1);
+        assert!(points(&e, t).iter().any(|p| (under.0..under.1).contains(&p.0)), "{mode}: a breakpoint lies under both clips");
+        run(&mut e, "edit.cut", json!({"clips": [ids[1].0]}));
+        assert!(points(&e, t).iter().any(|p| (under.0..under.1).contains(&p.0)), "{mode}: the breakpoint under the clip that stays stays");
+        let carried: Vec<i64> = e.clipboard.automation.iter().flatten().flat_map(|l| l.points.iter().map(|p| p.at + PAIR[1].0)).collect();
+        assert!(carried.iter().all(|at| !(under.0..under.1).contains(at)), "{mode}: the clipboard carries {carried:?}");
+        assert!(carried.iter().any(|at| *at >= under.1), "{mode}: the breakpoint past the clip that stays is carried: {carried:?}");
+    }
+}
+
 #[test]
 fn a_move_over_a_locked_clip_leaves_the_curve_under_it_alone() {
     // A clip moved so that its tail lands on the start of a locked clip writes its curve only
