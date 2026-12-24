@@ -305,11 +305,17 @@ impl Player {
         let trouble = self.fault.trouble(stalled);
         if trouble.is_some() {
             self.stop_preview();
-        } else if stalled || self.fault.failed.load(Ordering::Relaxed) || self.fault.gone.load(Ordering::Relaxed) {
+        } else if stalled || self.output_stopped() {
             // Told before; this preview was started since.
             self.shared.preview.fail("the audio output stopped: use Reconnect audio device in Setup › Playback Engine");
         }
         trouble
+    }
+
+    /// Whether the output is known to have stopped for good: a bug in the engine, or the device
+    /// went away. Only a new player makes sound again.
+    pub fn output_stopped(&self) -> bool {
+        self.fault.failed.load(Ordering::Relaxed) || self.fault.gone.load(Ordering::Relaxed)
     }
 
     /// How the realtime path has kept up since the output opened or the last

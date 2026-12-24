@@ -17,7 +17,15 @@ pub use list::Column;
 use overview::Overview;
 use reader::Reader;
 use serde_json::json;
+use soundcraft_engine::file_access;
 use std::path::{Path, PathBuf};
+
+/// The folders that may be read from: an agent's, or `None` for the person, who may read all.
+type Roots = Option<std::sync::Arc<file_access::AutomationRoots>>;
+
+fn same(a: &Roots, b: &Roots) -> bool {
+    a.as_ref().map(std::sync::Arc::as_ptr) == b.as_ref().map(std::sync::Arc::as_ptr)
+}
 
 /// The Workspace window's choices, kept while the app runs.
 #[derive(Default)]
@@ -25,6 +33,12 @@ pub struct WorkspacePanel {
     /// Whether the window was open in the last frame.
     open: bool,
     selected: Option<PathBuf>,
+    /// The chosen one is a folder, whatever its name ends in.
+    folder: bool,
+    /// The folder the choices are for, as in `UiState::workspace_dir`.
+    dir: String,
+    /// What whoever made the last choice may read: threads look into the files for as long as it stands.
+    roots: Roots,
     /// The list takes the keyboard when it is next drawn: the folder it had it in was left.
     focus_list: bool,
     /// The folder shown is empty, so the way back up takes the keyboard for the list.
@@ -78,6 +92,18 @@ pub(super) fn follow(app: &mut SoundApp) {
         w.details.leave();
         w.overview.leave();
         (w.order, w.listed) = Default::default();
+        (w.focus_list, w.focus_up) = (false, false);
+    }
+    follow_folder(app);
+}
+
+/// Notices that a command or a recalled configuration turned to another folder.
+pub(crate) fn follow_folder(app: &mut SoundApp) {
+    if app.workspace.dir != app.ui.workspace_dir {
+        // (at once: a request would also end a preview asked for since)
+        app.stop_preview();
+        let dir = app.ui.workspace_dir.clone();
+        turn_to(app, dir);
     }
 }
 
@@ -90,9 +116,17 @@ fn stop(app: &mut SoundApp) {
 /// Shows `dir` from the next frame on.
 pub(super) fn go_to(app: &mut SoundApp, dir: String) {
     stop(app);
+    turn_to(app, dir);
+}
+
+/// Begins anew with `dir`: nothing is chosen or searched for in it.
+fn turn_to(app: &mut SoundApp, dir: String) {
+    let w = &mut app.workspace;
+    w.dir.clone_from(&dir);
+    w.selected = None;
+    w.search.clear();
+    w.roots = file_access::current();
     app.ui.workspace_dir = dir;
-    app.workspace.selected = None;
-    app.workspace.search.clear();
 }
 
 /// The parent-folder button takes the keyboard after a step into an empty folder.
@@ -102,17 +136,28 @@ pub(super) fn up_button(app: &mut SoundApp, up: &egui::Response) {
     }
 }
 
+/// Chooses `path` for whoever clicked it, also when another had chosen it before.
+fn click(app: &mut SoundApp, path: &Path, is_dir: bool) {
+    let (w, roots) = (&mut app.workspace, file_access::current());
+    if w.selected.as_deref() == Some(path) && !same(&w.roots, &roots) {
+        w.roots = roots;
+        w.overview.leave();
+    }
+    choose(app, path, is_dir);
+}
+
 /// Chooses `path`, and plays it when that is asked for (Auto Play).
-fn choose(app: &mut SoundApp, path: &Path) {
+fn choose(app: &mut SoundApp, path: &Path, is_dir: bool) {
     if app.workspace.selected.as_deref() == Some(path) {
         return;
     }
     stop(app);
-    app.workspace.selected = Some(path.to_owned());
+    let w = &mut app.workspace;
+    (w.selected, w.folder, w.roots) = (Some(path.to_owned()), is_dir, file_access::current());
     // Going through a folder downloads nothing: a file kept online is played by hand. The list may not know of
     // it yet, so the preview looks too.
     let online = app.workspace.details.get(path).is_some_and(|d| d.online());
-    if app.ui.workspace_auto_play && is_audio(path) && !online && !busy(app) {
+    if app.ui.workspace_auto_play && !is_dir && is_audio(path) && !online && !busy(app) {
         preview_with(app, path, 0.0, false);
     }
 }
@@ -171,7 +216,8 @@ pub(super) fn path_and_search(app: &mut SoundApp, ui: &mut Ui, dir: &str) {
 
 /// Everything under the path: the list, the player and the hint.
 pub(super) fn content(app: &mut SoundApp, ui: &mut Ui, dir: &str, listing: Option<WorkspaceListing>) {
-    if app.workspace.details.show(dir) {
+    let roots = app.workspace.roots.clone();
+    if app.workspace.details.show(dir, &roots) {
         // What is known of its files begins anew, so all of them have to be asked for again.
         app.workspace.order = list::Order::default();
     }
@@ -186,7 +232,7 @@ pub(super) fn content(app: &mut SoundApp, ui: &mut Ui, dir: &str, listing: Optio
         ui.label(egui::RichText::new(text("Reading the folder…")).small());
         ui.add_space((ui.available_height() - below).max(0.0));
     }
-    let audio = app.workspace.selected.clone().filter(|p| is_audio(p));
+    let audio = app.workspace.selected.clone().filter(|p| !app.workspace.folder && is_audio(p));
     waveform(app, ui, audio.as_deref());
     bar(app, ui, audio.as_deref());
     ui.label(egui::RichText::new(text("Double-click to import audio/MIDI at the insertion point or open a session.")).small());
@@ -226,7 +272,8 @@ fn waveform(app: &mut SoundApp, ui: &mut Ui, audio: Option<&Path>) {
     let known = app.workspace.details.get(path);
     // A file kept online is downloaded by reading it: that waits until it is played.
     let fetch = app.workspace.previewing.as_deref() == Some(path) && app.workspace.downloading;
-    app.workspace.overview.show(path, known.as_ref().and_then(|d| d.stamp), fetch, ui.ctx());
+    let (w, stamp) = (&mut app.workspace, known.as_ref().and_then(|d| d.stamp));
+    w.overview.show(path, stamp, fetch, &w.roots, ui.ctx());
     let online = known.as_ref().is_some_and(Details::online);
     let length = app.workspace.overview.with(overview::Peaks::length).or(known.and_then(|d| d.length)).filter(|n| *n > 0.0);
     let at = position(app, path);
@@ -401,6 +448,9 @@ fn preview_with(app: &mut SoundApp, path: &Path, at: f64, download: bool) {
         Err(e) => return app.ui.say(crate::localization::error_text(&e.to_string())),
     };
     match app.run("file.preview_audio", json!({"path": path, "at": at, "download": download})) {
+        Ok(r) if r["sent"] == false && app.player().is_some_and(|p| !p.silent) => {
+            app.ui.say(text("The audio output stopped. Use Reconnect audio device in Setup › Playback Engine.").to_owned());
+        }
         Ok(r) if r["sent"] == false => app.ui.say(text("There is no audio output to play the file on.").to_owned()),
         Ok(_) => {}
         // `run` put the reason on the status line.
@@ -416,6 +466,17 @@ const WHOLE: u64 = 256 << 20;
 #[cfg(not(target_arch = "wasm32"))]
 fn decoder(path: &Path, most: u64, wanted: impl Fn() -> bool + Send + Sync + 'static) -> Result<craft_audio::Decoder<'static>, String> {
     Ok(soundcraft_engine::io::PreviewSource::later(path).at_most(most).decoder(wanted)?.0)
+}
+
+/// Whether `error`, from [`decoder`], leaves the file without a fault.
+#[cfg(not(target_arch = "wasm32"))]
+fn sound_file(error: &str) -> bool {
+    soundcraft_engine::io::PreviewSource::sound_file(error)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn sound_file(_: &str) -> bool {
+    false
 }
 
 /// (the browser opens no files in place)

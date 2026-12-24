@@ -608,16 +608,26 @@ fn preview_audio(e: &mut Engine, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => 0.0,
         Some(v) => v.as_f64().filter(|at| *at >= 0.0).ok_or_else(|| bad("file.preview_audio", "`at` must be a number of seconds, 0 or more"))?,
     };
+    let download = match p.get("download") {
+        None | Some(Value::Null) => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad("file.preview_audio", "`download` must be true or false"))?,
+    };
     // Judged by where the transport will be once the requests before this one have run.
-    let stopping = e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Stop | crate::TransportRequest::Pause));
-    let starting = e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Record | crate::TransportRequest::HalfSpeed));
-    if super::midi::plays_on(e) || starting || (e.transport.recording && !stopping) {
+    use crate::TransportRequest as R;
+    let records = e.transport_requests.iter().fold(e.transport.recording, |records, r| match r {
+        R::HalfSpeed => true,
+        // (it ends a recording that runs)
+        R::Record => !records,
+        R::Stop | R::Pause | R::TogglePlay | R::ResetSession => false,
+        _ => records,
+    });
+    if super::midi::plays_on(e) || records {
         return Err(bad("file.preview_audio", "stop playback first"));
     }
     let file = std::path::Path::new(path);
     let now = !e.live_audio || crate::file_access::current().is_some();
     let source = if now { crate::io::PreviewSource::open(file)? } else { crate::io::PreviewSource::later(file) };
-    let source = source.downloading(p.get("download").and_then(Value::as_bool).unwrap_or(true));
+    let source = source.downloading(download);
     let mut reply = json!({"path": path, "sent": e.live_audio});
     if e.live_audio {
         e.preview = Some(source);

@@ -469,6 +469,10 @@ pub struct PreviewSource {
 /// Why a preview that may not download leaves a file alone.
 #[cfg(not(target_arch = "wasm32"))]
 const LEFT_ONLINE: &str = "this file is kept online";
+#[cfg(not(target_arch = "wasm32"))]
+const TOO_LARGE: &str = "too large to look into";
+#[cfg(not(target_arch = "wasm32"))]
+const NO_SOUND: &str = "no sound in this movie";
 
 #[cfg(not(target_arch = "wasm32"))]
 impl PreviewSource {
@@ -502,6 +506,12 @@ impl PreviewSource {
         error.ends_with(LEFT_ONLINE)
     }
 
+    /// Whether `error`, from [`PreviewSource::decoder`], only says that the file is larger than
+    /// [`PreviewSource::at_most`] allows, or a movie without sound: nothing is wrong with it.
+    pub fn sound_file(error: &str) -> bool {
+        error.ends_with(TOO_LARGE) || error.ends_with(NO_SOUND)
+    }
+
     pub fn downloads(&self) -> bool {
         self.download
     }
@@ -526,17 +536,35 @@ impl PreviewSource {
         };
         // The others may have to be held in memory whole only to be opened.
         let in_blocks = matches!(ext.as_deref(), Some("wav" | "wave" | "bwf" | "aif" | "aiff" | "aifc"));
-        if !in_blocks && craft_audio::ByteSource::len(&file) > self.most {
-            return Err(format!("{}: too large to look into", self.path.display()));
+        let large = craft_audio::ByteSource::len(&file) > self.most;
+        let too_large = || format!("{}: {TOO_LARGE}", self.path.display());
+        if large && !in_blocks {
+            return Err(too_large());
         }
         let source = std::sync::Arc::new(WhileWanted { file, wanted });
+        let mut form = [0; 12];
+        // (a file too short for it is not large; where it can't be read, opening the file says why)
+        let _ = craft_audio::ByteSource::read_at(&*source, 0, &mut form);
+        let aiff = form.starts_with(b"FORM");
+        if large && !(aiff && form.ends_with(b"AIFF")) {
+            // Compressed samples (ADPCM, A-law) are read whole in these formats too, plain AIFF aside: the header tells.
+            let start = FileStart(std::sync::Arc::clone(&source));
+            let plays = craft_audio::Decoder::open(start, ext.as_deref(), &craft_audio::DecodeOptions::default());
+            match plays.map(|dec| dec.info().codec == craft_audio::CodecId::Pcm) {
+                Ok(true) => {}
+                Ok(false) => return Err(too_large()),
+                // An AIFF-C may have its header at the end.
+                Err(_) if aiff => return Err(too_large()),
+                Err(e) => return Err(format!("{}: {e}", self.path.display())),
+            }
+        }
         // A movie says in its header that it has no sound; the decoder would read all of it to find out.
         let movie = matches!(ext.as_deref(), Some("mov" | "mp4" | "mkv" | "webm"));
         if movie {
             // A damaged one was read whole to learn that, so once is enough.
             let tracks = craft_audio::tracks_of(std::sync::Arc::clone(&source), ext.as_deref());
             if tracks.map_err(|e| format!("{}: {e}", self.path.display()))?.is_empty() {
-                return Err(format!("{}: no sound in this movie", self.path.display()));
+                return Err(format!("{}: {NO_SOUND}", self.path.display()));
             }
         }
         let dec = craft_audio::Decoder::open(source, ext.as_deref(), &craft_audio::DecodeOptions::default())
@@ -571,6 +599,21 @@ impl<F: Fn() -> bool> craft_audio::ByteSource for WhileWanted<F> {
             at += piece.len() as u64;
         }
         Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The first part of a file, as if there were no more: enough for its header.
+struct FileStart<S>(std::sync::Arc<S>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S: craft_audio::ByteSource> craft_audio::ByteSource for FileStart<S> {
+    fn len(&self) -> u64 {
+        self.0.len().min(16 << 20)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.0.read_at(offset, buf)
     }
 }
 

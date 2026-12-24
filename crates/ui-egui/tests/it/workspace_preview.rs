@@ -276,6 +276,40 @@ fn auto_play_plays_what_is_chosen_but_not_what_a_folder_begins_with() {
     assert!(!sounding(&h), "going into a folder plays nothing");
 }
 
+#[test]
+fn a_folder_named_like_a_file_is_no_file() {
+    let (mut h, dir) = workspace(1);
+    std::fs::create_dir(dir.path().join("Loops.wav")).unwrap();
+    until(&mut h, |h| h.query_by_label("Loops.wav, folder").is_some());
+    click(&mut h, Role::Button, "Auto Play");
+    let said = h.state().ui.status.clone();
+    click(&mut h, Role::ListBoxOption, "Loops.wav, folder");
+    assert!(!sounding(&h) && h.state().ui.status == said, "{}", h.state().ui.status);
+    assert!(h.get_by_role_and_label(Role::Button, "Preview").accesskit_node().is_disabled());
+}
+
+#[test]
+fn a_command_that_turns_to_another_folder_ends_the_preview_and_the_search() {
+    let (mut h, dir) = workspace(60);
+    std::fs::copy(dir.path().join("Bass.wav"), dir.path().join("Drums/Kick.wav")).unwrap();
+    preview(&mut h, "Bass.wav");
+    h.get_by_role_and_label(Role::TextInput, "Search this folder").focus();
+    h.run_steps(2);
+    h.event(egui::Event::Text("bass".to_owned()));
+    h.run_steps(2);
+    let drums = dir.path().join("Drums");
+    h.state_mut().run("ui.set", serde_json::json!({"workspace_dir": drums})).unwrap();
+    until(&mut h, |h| h.query_by_role_and_label(Role::ListBoxOption, "Kick.wav").is_some());
+    assert!(!sounding(&h));
+    assert!(h.get_by_role_and_label(Role::Button, "Preview").accesskit_node().is_disabled(), "nothing is chosen there yet");
+    // One asked for right after the change plays.
+    let app = h.state_mut();
+    app.run("ui.set", serde_json::json!({"workspace_dir": dir.path()})).unwrap();
+    app.run("file.preview_audio", serde_json::json!({"path": dir.path().join("Bass.wav")})).unwrap();
+    h.run_steps(3);
+    assert!(sounding(&h), "{}", h.state().ui.status);
+}
+
 /// Thousands of files don't slow the window: only the rows on screen are drawn, and the last one is reached all the same.
 #[test]
 fn a_folder_of_thousands_draws_only_what_shows() {

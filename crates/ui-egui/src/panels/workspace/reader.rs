@@ -1,6 +1,8 @@
 //! Reads something about each file of the Workspace window's folder on a thread, the files on screen
 //! first, so a long folder, a slow drive or a damaged file holds up no frame.
 
+use super::Roots;
+use soundcraft_engine::file_access;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,6 +101,8 @@ impl<T> Shared<T> {
 /// What a thread finds out about the files of one folder at a time.
 pub(super) struct Reader<T> {
     dir: String,
+    /// What may be read of it.
+    roots: Roots,
     /// Held by each thread for as long as it runs. Those of folders that were left end soon, unless
     /// the drive doesn't answer.
     threads: Arc<()>,
@@ -107,7 +111,7 @@ pub(super) struct Reader<T> {
 
 impl<T> Default for Reader<T> {
     fn default() -> Self {
-        Reader { dir: String::new(), threads: Arc::default(), shared: Arc::default() }
+        Reader { dir: String::new(), roots: None, threads: Arc::default(), shared: Arc::default() }
     }
 }
 
@@ -118,19 +122,20 @@ impl<T> Drop for Reader<T> {
 }
 
 impl<T: FromFile> Reader<T> {
-    /// Turns to folder `dir`; what was known of another is dropped. Says whether it was another.
-    pub fn show(&mut self, dir: &str) -> bool {
-        let other = self.dir != dir;
+    /// Turns to folder `dir`, read as far as `roots` allow; what was known of another, or under
+    /// others, is dropped. Says whether that was so.
+    pub fn show(&mut self, dir: &str, roots: &Roots) -> bool {
+        let other = self.dir != dir || !super::same(&self.roots, roots);
         if other {
             // The threads that still run count on.
-            *self = Reader { dir: dir.to_owned(), threads: Arc::clone(&self.threads), shared: Arc::default() };
+            *self = Reader { dir: dir.to_owned(), roots: roots.clone(), threads: Arc::clone(&self.threads), shared: Arc::default() };
         }
         other
     }
 
     /// Gives up what is being read, until a folder is shown again.
     pub fn leave(&mut self) {
-        self.show("");
+        self.show("", &None);
     }
 
     /// The folder was listed again, so its files may have changed.
@@ -174,8 +179,9 @@ impl<T: FromFile> Reader<T> {
             return;
         }
         let (shared, ctx, threads) = (Arc::clone(&self.shared), ctx.clone(), Arc::clone(&self.threads));
+        let roots = self.roots.clone();
         let work = move || {
-            work(&shared, &ctx);
+            file_access::confine(roots.as_ref(), || work(&shared, &ctx));
             drop(threads);
             ctx.request_repaint();
         };
@@ -261,7 +267,7 @@ mod tests {
         std::fs::write(&good, wav(2, 2)).unwrap();
         std::fs::write(&bad, "not audio").unwrap();
         let (mut reader, ctx) = (Reader::<Details>::default(), egui::Context::default());
-        reader.show("a");
+        reader.show("a", &None);
         let both = [good.as_path(), bad.as_path()];
         let ask = |reader: &Reader<Details>| reader.want(both.into_iter(), &ctx);
         ask(&reader);
@@ -284,10 +290,39 @@ mod tests {
         ask(&reader);
         until("the change was not noticed", || reader.get(&good).is_some_and(|d| d.length == Some(3.0) && d.channels == Some(1)));
         let threads = Arc::clone(&reader.threads);
-        assert!(reader.show("b") && !reader.show("b"));
+        assert!(reader.show("b", &None) && !reader.show("b", &None));
         assert_eq!(reader.get(&good), None, "another folder starts empty");
         reader.leave();
         assert!(Arc::ptr_eq(&threads, &reader.threads), "threads that hang are counted also after the window was closed");
+    }
+
+    #[test]
+    fn a_folder_an_agent_chose_is_read_only_as_far_as_the_agent_may_read() {
+        let (dir, allowed) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let path = dir.path().join("Take.wav");
+        std::fs::write(&path, wav(2, 2)).unwrap();
+        let (mut reader, ctx) = (Reader::<Details>::default(), egui::Context::default());
+        let agent = file_access::AutomationRoots::new(&[allowed.path()], &[]).unwrap();
+        for (roots, length) in [(&agent, None), (&None, Some(2.0))] {
+            assert!(reader.show("a", roots));
+            reader.want(std::iter::once(path.as_path()), &ctx);
+            until("the details never came", || reader.get(&path).is_some());
+            let d = reader.get(&path).unwrap();
+            assert!(d.length == length && d.trouble.is_none(), "{d:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_with_nothing_to_hear_is_told_from_a_damaged_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (movie, broken) = (dir.path().join("Shot.mov"), dir.path().join("Long.wav"));
+        std::fs::write(&movie, soundcraft_video::synth::prores_mov(2).unwrap()).unwrap();
+        std::fs::write(&broken, "not audio").unwrap();
+        // (larger than is looked into; most of it takes no room on the disk)
+        std::fs::OpenOptions::new().write(true).open(&broken).unwrap().set_len(super::super::WHOLE + 1).unwrap();
+        let read = |path: &Path| Details::read(path, Stamp::of(path), || true);
+        assert_eq!(read(&movie).trouble, None);
+        assert!(read(&broken).trouble.is_some());
     }
 
     #[test]
@@ -307,7 +342,7 @@ mod tests {
         let path = dir.path().join("Take.wav");
         std::fs::write(&path, wav(1, 1)).unwrap();
         let (mut reader, ctx) = (Reader::<Details>::default(), egui::Context::default());
-        reader.show("a");
+        reader.show("a", &None);
         reader.want_all(std::iter::once(path.as_path()), true);
         reader.want(std::iter::empty(), &ctx);
         until("the thread never ended", || !reader.shared.state().running);

@@ -80,28 +80,30 @@ impl Column {
     fn key(self, d: &Details) -> Option<SortKey> {
         match self {
             Column::Name => None,
-            Column::Length => d.length.map(|s| SortKey::Number((s * 1000.0) as u128)),
+            Column::Length => d.length.map(|s| SortKey::Number((s * 1000.0) as i128)),
             Column::Format => (!d.format.is_empty()).then(|| SortKey::Text(d.format.clone())),
             Column::Rate => d.rate.map(|n| SortKey::Number(n.into())),
             Column::Channels => d.channels.map(|n| SortKey::Number(n.into())),
-            Column::Date => {
-                let since = d.stamp?.time?.duration_since(std::time::UNIX_EPOCH).ok()?;
-                Some(SortKey::Number(since.as_millis()))
-            }
+            Column::Date => Some(SortKey::Number(millis(d.stamp?.time?))),
         }
     }
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum SortKey {
-    Number(u128),
+    Number(i128),
     Text(String),
+}
+
+/// Milliseconds from the start of 1970, below 0 before it.
+fn millis(time: std::time::SystemTime) -> i128 {
+    let whole = |d: std::time::Duration| i128::try_from(d.as_millis()).unwrap_or(i128::MAX);
+    time.duration_since(std::time::UNIX_EPOCH).map_or_else(|before| -whole(before.duration()), whole)
 }
 
 /// The day of `time` where the user is.
 fn date(time: std::time::SystemTime) -> Option<String> {
-    let since = time.duration_since(std::time::UNIX_EPOCH).ok()?;
-    let utc = chrono::DateTime::from_timestamp(i64::try_from(since.as_secs()).ok()?, 0)?;
+    let utc = chrono::DateTime::from_timestamp_millis(i64::try_from(millis(time)).ok()?)?;
     Some(utc.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
 }
 
@@ -301,12 +303,15 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
         to = Some(0);
     }
     // Where the keyboard is, a file is chosen, also when Tab brought it there.
-    if let Some((path, ..)) = to.or(focused).and_then(entry) {
-        // Going into a folder is no wish to hear its first file.
-        let auto_play = app.ui.workspace_auto_play;
+    if let Some((path, _, is_dir)) = to.or(focused).and_then(entry) {
+        // Going into a folder is no wish to hear its first file, which is chosen for whoever went there.
+        let (auto_play, roots) = (app.ui.workspace_auto_play, app.workspace.roots.clone());
         app.ui.workspace_auto_play = auto_play && !entered;
-        choose(app, path);
+        choose(app, path, *is_dir);
         app.ui.workspace_auto_play = auto_play;
+        if entered {
+            app.workspace.roots = roots;
+        }
     }
     // Held down, Enter opens one thing, not one for each repeat.
     let enter = ui.input(|i| {
@@ -359,7 +364,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
                 opened = Some((path, *is_dir));
             } else if r.clicked() {
                 r.request_focus();
-                chosen = Some(path);
+                chosen = Some((path, *is_dir));
             }
             if details.online() && !*is_dir {
                 r.on_hover_text(super::kept_online());
@@ -370,8 +375,8 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
     });
     let file = |i: usize| entry(i).filter(|e| !e.2).map(|e| e.0.as_path());
     app.workspace.details.want(seen.filter_map(file), ui.ctx());
-    if let Some(path) = chosen {
-        choose(app, path);
+    if let Some((path, is_dir)) = chosen {
+        super::click(app, path, is_dir);
     }
     if let Some((path, is_dir)) = opened {
         open(app, path, is_dir);
@@ -472,6 +477,15 @@ mod tests {
         assert_eq!(names("", Column::Length, false), "Drums Loops Bass.wav c.wav a.wav d.mid");
         assert_eq!(names("", Column::Length, true), "Drums Loops a.wav c.wav Bass.wav d.mid");
         assert_eq!(names(" BASS", Column::Length, false), "Bass.wav");
+    }
+
+    #[test]
+    fn a_date_before_1970_shows_and_sorts_before_the_others() {
+        let day = std::time::Duration::from_secs(86_400);
+        let at = |time| Details { stamp: Some(super::super::reader::Stamp { size: 1, time: Some(time), online: false }), ..Details::default() };
+        let (old, new) = (at(std::time::UNIX_EPOCH - 400 * day), at(std::time::UNIX_EPOCH + 400 * day));
+        assert!(Column::Date.key(&old) < Column::Date.key(&new) && Column::Date.key(&old).is_some());
+        assert!(Column::Date.cell(&old).starts_with("1968"), "{}", Column::Date.cell(&old));
     }
 
     #[test]

@@ -978,9 +978,10 @@ impl SoundApp {
         }
     }
 
-    /// `midi.audition` tells its callers whether a note can be heard: not with the silent clock.
+    /// `midi.audition` and `file.preview_audio` tell their callers whether anything can be heard: not
+    /// with the silent clock, nor once the output has stopped.
     pub(crate) fn sync_live_audio(&mut self) {
-        self.engine.live_audio = self.player.as_ref().is_some_and(|p| !p.silent);
+        self.engine.live_audio = self.player.as_ref().is_some_and(|p| !p.silent && !p.output_stopped());
     }
 
     /// Send the auditions `midi.audition` queued to the player now, without waiting for the next
@@ -1061,6 +1062,8 @@ impl SoundApp {
         let Some(p) = self.player.as_ref().filter(|p| !p.is_playing()) else {
             return self.ui.say(crate::localization::text("Stop playback to listen to a file.").to_owned());
         };
+        // Before the first of it is heard.
+        self.set_preview_sound(p);
         match p.preview(at, move |wanted| source.decoder(wanted)) {
             Ok(()) => {
                 self.ui.say(previewing(&path));
@@ -1075,7 +1078,7 @@ impl SoundApp {
     #[cfg(target_arch = "wasm32")]
     fn start_preview(&mut self, _: f64) {}
 
-    fn stop_preview(&mut self) {
+    pub(crate) fn stop_preview(&mut self) {
         if let Some(p) = &self.player {
             p.stop_preview();
         }
@@ -1084,10 +1087,15 @@ impl SoundApp {
         }
     }
 
+    /// The Workspace window's level and Loop, for the preview under way and the next.
+    fn set_preview_sound(&self, p: &soundcraft_playback::Player) {
+        p.set_preview(crate::panels::workspace::gain(self.ui.workspace_volume), self.ui.workspace_loop);
+    }
+
     /// Notices that the preview ended by itself: it played to its end, failed, or playback began.
     fn follow_preview(&mut self) {
         if let Some(p) = &self.player {
-            p.set_preview(crate::panels::workspace::gain(self.ui.workspace_volume), self.ui.workspace_loop);
+            self.set_preview_sound(p);
         }
         if self.player.as_ref().is_some_and(|p| p.preview_status().is_some()) {
             return;
@@ -1117,6 +1125,8 @@ impl SoundApp {
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
         self.sync_live_audio();
+        // A preview among the requests is for the folder a command turned to before it.
+        crate::panels::workspace::follow_folder(self);
         let mut reqs = std::mem::take(&mut self.engine.transport_requests).into_iter();
         // Auditions go after the session update that follows ([`Self::forward_auditions`]): the
         // track they sound on may be new in it. A Play, Stop or Locate the player gets meanwhile

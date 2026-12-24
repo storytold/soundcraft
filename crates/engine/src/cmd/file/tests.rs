@@ -1712,6 +1712,9 @@ fn previewing_a_file_leaves_the_session_and_undo_alone() {
     for at in [json!(-1), json!("2")] {
         assert!(e.execute("file.preview_audio", &json!({"path": flac, "at": at})).is_err());
     }
+    for download in [json!("false"), json!(0)] {
+        assert!(e.execute("file.preview_audio", &json!({"path": flac, "download": download})).is_err());
+    }
     let r = e.execute("file.preview_audio", &json!({"path": flac, "at": 0.25})).unwrap();
     assert_eq!(r["sent"], true);
     assert!(
@@ -1754,6 +1757,78 @@ fn previewing_a_file_leaves_the_session_and_undo_alone() {
     (e.transport_requests, e.transport.playing) = (Vec::new(), false);
     e.execute("transport.play", &json!({})).unwrap();
     assert!(e.execute("file.preview_audio", &json!({"path": flac})).is_err());
+    use crate::TransportRequest as R;
+    let range = R::PlayRange(soundcraft_time::Range::new(0, 48_000));
+    for (asked, plays) in [(vec![range], false), (vec![R::Record], false), (vec![R::Record, R::Stop], true), (vec![R::Stop, R::Record], false)] {
+        let said = format!("{asked:?}");
+        e.transport_requests = asked;
+        assert_eq!(e.execute("file.preview_audio", &json!({"path": flac})).is_ok(), plays, "{said}");
+    }
+    (e.transport_requests, e.transport.playing, e.transport.recording) = (vec![R::TogglePlay], true, true);
+    assert!(e.execute("file.preview_audio", &json!({"path": flac})).is_ok(), "the take has ended by then");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// WAV files are read a block at a time however large they are, but not those with compressed samples.
+#[test]
+fn only_a_large_wav_that_plays_in_blocks_is_looked_into() {
+    let dir = fresh_dir("preview-large-wav");
+    let path = dir.join("Long.wav");
+    let (large, most) = (128u32 << 20, 16u64 << 20);
+    // PCM, then A-law, and a file that is no audio at all. Nearly all of each takes no room on the disk.
+    for (tag, bits, opens, fault) in [(1u16, 16u16, true, false), (6, 8, false, false), (0, 0, false, true)] {
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((large - 8).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(18u32.to_le_bytes());
+        for v in [tag, 1] {
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes.extend(8_000u32.to_le_bytes());
+        bytes.extend((8_000 * u32::from(bits) / 8).to_le_bytes());
+        for v in [bits / 8, bits, 0] {
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes.extend(b"data");
+        bytes.extend((large - 46).to_le_bytes());
+        if fault {
+            bytes.fill(b'?');
+        }
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(large.into()).unwrap();
+        let pieces = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let count = std::sync::Arc::clone(&pieces);
+        let opened = crate::io::PreviewSource::later(&path).at_most(most).decoder(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        });
+        // (each is of a megabyte at most)
+        assert!(pieces.load(std::sync::atomic::Ordering::Relaxed) < 64, "{tag}: read whole");
+        assert_eq!(opened.is_ok(), opens, "{tag}");
+        if let Err(e) = opened {
+            assert_eq!(crate::io::PreviewSource::sound_file(&e), !fault, "{e}");
+        }
+    }
+    // An AIFF may say what it holds at its end.
+    let path = dir.join("Long.aif");
+    let audio = craft_audio::AudioBuffer { sample_rate: 8_000, channels: vec![vec![0.5; 100]] };
+    let aiff = craft_audio::encode(&audio, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Aiff)).unwrap();
+    let at = aiff.windows(4).position(|w| w == b"COMM").unwrap();
+    let mut comm = aiff[at..at + 26].to_vec();
+    let sound = 32u32 << 20;
+    comm[10..14].copy_from_slice(&((sound - 8) / 3).to_be_bytes());
+    let mut bytes = b"FORM".to_vec();
+    bytes.extend((sound + 38).to_be_bytes());
+    bytes.extend(b"AIFFSSND");
+    bytes.extend(sound.to_be_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+    use std::io::{Seek, Write};
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.seek(std::io::SeekFrom::Start(20 + u64::from(sound))).unwrap();
+    file.write_all(&comm).unwrap();
+    drop(file);
+    let opened = crate::io::PreviewSource::later(&path).at_most(most).decoder(|| true);
+    assert_eq!(opened.unwrap().0.info().frames, u64::from((sound - 8) / 3));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
