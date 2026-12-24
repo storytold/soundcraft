@@ -1069,7 +1069,11 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     for t in tracks {
         let Some(idx) = s.track_index(t) else { continue };
         let Some(mut nt) = s.tracks.get(idx).cloned() else { continue };
+        let trim = soundcraft_model::volume_trim_enabled(s, &nt);
         nt.id = soundcraft_model::TrackId(s.alloc());
+        if trim {
+            s.edit.set_flag(&format!("{}{}", soundcraft_model::VOLUME_TRIM_PREFIX, nt.id.0), true);
+        }
         nt.name = s.unique_track_name(&format!("{}.dup", nt.name));
         if !pl {
             for p in &mut nt.playlists {

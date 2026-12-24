@@ -3335,8 +3335,25 @@ fn write_trim_renders_the_original_ride_and_exits_in_one_edit() {
     let ride = rendered(e.session());
     assert!((rms_db(&base, &ride) - 3.0).abs() < 0.01);
     e.execute("mix.volume_trim", &json!({"track":id.0,"enabled":false})).unwrap();
+    assert!(rendered(e.session()).iter().zip(&ride).all(|(a, b)| (a - b).abs() < 1e-6));
     assert!(e.session().track(id).unwrap().lane(&crate::cmd::trim_param()).is_none());
     assert!(e.undo());
     assert_eq!(crate::inspect::track(&e, id).unwrap()["volume_trim_enabled"], true);
     assert_eq!(rendered(e.session()), ride);
+}
+
+#[test]
+fn trim_vca_attenuation_does_not_make_a_clipped_fold_safe() {
+    let max = soundcraft_model::AutoParam::Volume.range().1;
+    let (mut e, id) = tone_session(&[(0, 0.0), (4096, max), (8192, 0.0)]);
+    e.execute("track.new", &json!({"name":"Control","kind":"vca"})).unwrap();
+    let v = e.session().track_by_name("Control").unwrap().id;
+    e.session_mut().track_mut(id).unwrap().mixer.vca = Some(v.0);
+    e.session_mut().track_mut(v).unwrap().mixer.volume_db = -10.0;
+    e.execute("mix.volume_trim", &json!({"track":id.0,"enabled":true})).unwrap();
+    e.execute("automation.set_point", &json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+    let before = rendered(e.session());
+    assert!(e.execute("mix.volume_trim", &json!({"track":id.0,"enabled":false})).is_err());
+    assert_eq!(rendered(e.session()), before);
+    assert!(e.session().track(id).unwrap().lane(&crate::cmd::trim_param()).is_some());
 }

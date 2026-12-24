@@ -273,6 +273,12 @@ pub struct PreferencesState {
 }
 
 impl PreferencesState {
+    pub(crate) fn forget_session_policy(&mut self) {
+        if let Some(draft) = &mut self.draft {
+            draft.coalesce_edited = false;
+        }
+    }
+
     /// Drops unapplied values and search text when the window is closed by any route.
     pub(crate) fn discard_draft(&mut self) {
         self.draft = None;
@@ -1795,6 +1801,20 @@ mod tests {
     }
 
     /// Choosing 0 dB for Sends Default to applies on OK and is discarded on Cancel (#1423).
+    #[test]
+    fn trim_policy_draft_does_not_follow_a_new_session() {
+        let mut h = preferences_harness(egui::vec2(1280.0, 1000.0));
+        h.state_mut().ui.preferences_page = PreferencesPage::Mixing;
+        h.run_steps(4);
+        h.get_by_label("Manually").click();
+        h.run_steps(2);
+        h.state_mut().run("session.new", serde_json::json!({})).unwrap();
+        h.run_steps(3);
+        h.get_by_label("OK").click();
+        h.run_steps(2);
+        assert_eq!(soundcraft_engine::cmd::trim_policy_name(h.state().engine.session()), "exit");
+    }
+
     #[test]
     fn trim_policy_is_available_in_mixing_and_applies_only_on_ok() {
         for (button, expected) in [("OK", "manual"), ("Cancel", "exit")] {

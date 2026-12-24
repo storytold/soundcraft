@@ -1481,8 +1481,9 @@ pub(crate) fn trim_readout(app: &mut SoundApp, track: &Track, ui: &mut Ui, r: Re
 
 /// Sample the displayed level before grabbing the fader switches it to its stored value.
 pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, db: f32) {
-    commit_volume(app, id, db);
-    app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
+    if commit_volume(app, id, db) {
+        app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
+    }
 }
 
 /// Mix, Output and Edit controls use the same group movement and undo key. While stopped,
@@ -1490,18 +1491,24 @@ pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, d
 /// The group follows the move from the level on screen, except when the stored level already is
 /// the target: a repeated reset on a playing Read track, whose fader goes back to the ride, then
 /// leaves the rest of the group where it is.
-pub(crate) fn commit_volume(app: &mut SoundApp, id: TrackId, db: f32) {
+pub(crate) fn commit_volume(app: &mut SoundApp, id: TrackId, db: f32) -> bool {
     if app.adjust_volume_trim(id, db) {
-        return;
+        return true;
     }
-    let Some(track) = app.engine.session().track(id) else { return };
+    let Some(track) = app.engine.session().track(id) else { return false };
     let offset = separate_offset(track, app.position());
-    let db = (db - offset).clamp(-144.0, 12.0);
+    let db = db - offset;
+    if !(-144.0..=12.0).contains(&db) {
+        app.ui.say(crate::localization::text("That level is outside the fader range with the current Trim offset. Adjust Trim first.").into());
+        return false;
+    }
     let from = if track.mixer.volume_db == db { track.mixer.volume_db } else { mixer_display_volume_db(app, track, id) - offset };
     let params = json!({"track": id.0, "db": db, "group_from_db": from});
-    if app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0)).is_ok() && !app.is_playing() {
+    let applied = app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0)).is_ok();
+    if applied && !app.is_playing() {
         app.stopped_volume_overrides.insert(id);
     }
+    applied
 }
 
 /// Volume readout, kind label and name plate.

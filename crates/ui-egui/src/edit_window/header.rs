@@ -855,7 +855,11 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             ui.scope_id().with(("vol", id.0)),
             &vol_name,
             &vol_text,
-            if trimming { crate::mix_window::trim_hint() } else { "Volume: click for a fader, Alt-click for 0 dB" },
+            if trimming {
+                crate::localization::text("Trim: click for the offset fader. Use Mix for numeric entry or reset.")
+            } else {
+                "Volume: click for a fader, Alt-click for 0 dB"
+            },
         );
         let pan_resp = pannable.then(|| {
             readout_button(

@@ -785,14 +785,21 @@ fn volume_trim(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "volume trim requires an audio, aux or instrument track"));
     }
     let fold = !enabled && trim_policy_name(e.session()) == "exit";
+    if fold {
+        check_trim_fold(e, cmd, &tracks, true)?;
+    }
     let s = e.session_mut();
     for id in tracks {
         let key = format!("{}{}", soundcraft_model::VOLUME_TRIM_PREFIX, id.0);
-        if fold
-            && s.track(id).is_some_and(|t| soundcraft_model::volume_trim_enabled(s, t))
-            && let Some(t) = s.track_mut(id)
-        {
-            fold_trim(t);
+        let leaving = !enabled && s.track(id).is_some_and(|t| soundcraft_model::volume_trim_enabled(s, t));
+        if leaving && let Some(t) = s.track_mut(id) {
+            if fold {
+                fold_trim(t);
+            }
+            // As at Stop, leave the next pass reading the ride until a grab.
+            if t.mixer.automation_mode == soundcraft_model::AutomationMode::Write {
+                t.mixer.automation_mode = soundcraft_model::AutomationMode::Latch;
+            }
         }
         s.edit.set_flag(&key, enabled);
         if let Some(t) = s.track_mut(id)
@@ -802,6 +809,35 @@ fn volume_trim(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"enabled":enabled}))
+}
+
+// Linear lanes reach their extrema at the union of their breakpoints.
+// Check every selected track before removing any offsets, before VCA gain.
+fn check_trim_fold(e: &Engine, cmd: &str, ids: &[soundcraft_model::TrackId], enabled_only: bool) -> Result<()> {
+    let s = e.session();
+    let (min, max, _) = AutoParam::Volume.range();
+    for id in ids {
+        let Some(t) = s.track(*id) else { continue };
+        if enabled_only && !soundcraft_model::volume_trim_enabled(s, t) {
+            continue;
+        }
+        let Some(trim) = t.lane(&trim_param()).filter(|l| !l.points.is_empty()) else { continue };
+        let base = t.lane(&AutoParam::Volume);
+        let fader = t.mixer.volume_db;
+        for p in trim.points.iter().chain(base.into_iter().flat_map(|l| &l.points)) {
+            let value = base.map_or(fader, |l| l.value_at(p.at, fader)) + trim.value_at(p.at, 0.0);
+            if !(min..=max).contains(&value) {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "Cannot combine Trim on {} at sample {}: the result is outside the volume lane range. Offset kept separate.",
+                        t.name, p.at
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn fold_trim(tr: &mut Track) -> bool {
@@ -815,6 +851,7 @@ fn fold_trim(tr: &mut Track) -> bool {
 
 fn coalesce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.coalesce_trim", p)?;
+    check_trim_fold(e, "track.coalesce_trim", &tracks, false)?;
     let s = e.session_mut();
     let mut n = 0;
     for t in &tracks {

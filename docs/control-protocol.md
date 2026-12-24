@@ -151,6 +151,8 @@ Use `mix.volume_trim` with `{"track":"Vocal","enabled":true}` to move an audio, 
 
 `mix.trim_coalesce` accepts `{"policy":"exit"}` (the default), `{"policy":"pass"}` or `{"policy":"manual"}`. These combine the offset with volume on leaving Trim, after each pass or only on `track.coalesce_trim`. Use `track.clear_trim_automation` to discard the offset. The session saves both settings. Check `trim_coalesce` and each track's `volume_trim_enabled` in `session.inspect`.
 
+Leaving Write Trim switches to Latch so the next pass reads the existing ride until a fader grab. A fold outside the volume lane range fails for the whole selection and keeps the separate offsets, even if VCA attenuation would bring the output in range. During a live pass, finish writing before scripting edits to its Trim lane or changing a linked automation mode.
+
 ## Positions and references
 
 - Tracks: id (number) or name (`"Kick"`).

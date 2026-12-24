@@ -23,10 +23,18 @@ impl SoundApp {
         let clear = id == "track.clear_trim_automation";
         let fold = id == "track.coalesce_trim";
         let lane_clear = id == "automation.clear" && matches!(params["param"].as_str(), None | Some("volume_trim" | "plugin:255:trim"));
-        if !matches!(id, "mix.volume_trim" | "mix.automation_mode") && !clear && !fold && !lane_clear {
+        let writer = id == "track.trim_automation_write"
+            || (matches!(id, "automation.set_point" | "automation.write_range")
+                && params["param"]
+                    .as_str()
+                    .is_some_and(|p| p == "volume_trim" || soundcraft_model::parse_auto_param(p) == Some(super::volume_trim_param())));
+        if !writer && !matches!(id, "mix.volume_trim" | "mix.automation_mode") && !clear && !fold && !lane_clear {
             return Ok(Vec::new());
         }
         let mut tracks = soundcraft_engine::cmd::tracks_required(&self.engine, id, params).map_err(|e| e.to_string())?;
+        if id == "mix.automation_mode" {
+            tracks = tracks.into_iter().flat_map(|t| soundcraft_engine::cmd::grouped_ids(self.engine.session(), t, "automation_mode")).collect();
+        }
         if clear || fold || lane_clear {
             let range = lane_clear.then(|| soundcraft_engine::cmd::range_param(&self.engine, id, params)).transpose().map_err(|e| e.to_string())?;
             let param = super::volume_trim_param();
@@ -51,7 +59,25 @@ impl SoundApp {
                 self.reset_trim_offset(track);
             }
         }
-        if matches!(id, "mix.volume_trim" | "mix.automation_mode" | "edit.undo" | "edit.redo" | "track.delete") {
+        if matches!(id, "mix.volume_trim" | "mix.automation_mode" | "edit.undo" | "edit.redo" | "track.delete" | "track.duplicate") {
+            if matches!(id, "edit.undo" | "edit.redo" | "track.delete") {
+                // Undo can rewind the allocator. Retire missing participants now,
+                // before a new track can claim their IDs on the next command.
+                let s = self.engine.session();
+                let alive = |id: TrackId| s.track(id).is_some();
+                let pass = &mut self.write_pass;
+                pass.writing.retain(|(id, _), _| alive(*id));
+                pass.began.retain(|(id, _), _| alive(*id));
+                pass.levels.retain(|(id, _), _| alive(*id));
+                pass.returning.retain(|((id, _), _, _)| alive(*id));
+                pass.send_gens.retain(|(id, _), _| alive(*id));
+                pass.parked.retain(|(id, _, _), _| alive(*id));
+                self.touched.retain(|id| alive(*id));
+                self.touched_sends.retain(|(id, _)| alive(*id));
+                if matches!(self.gesture, Some(crate::Gesture::Fader { track, .. } | crate::Gesture::SendFader { track, .. }) if !alive(track)) {
+                    self.gesture = None;
+                }
+            }
             if matches!(id, "edit.undo" | "edit.redo") {
                 self.trim_entries.clear();
                 self.volume_trim.values_mut().for_each(|db| *db = 0.0);

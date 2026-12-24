@@ -30,6 +30,7 @@ mod midi_overlaps;
 mod midi_range;
 mod midi_set;
 mod mix;
+pub use mix::grouped_ids;
 pub(crate) mod more_util;
 mod options;
 mod param_key;
