@@ -7,7 +7,7 @@
 //! are re-pointed before each render.
 
 use soundcraft_dsp::Transport;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
@@ -29,6 +29,7 @@ const MAX_COMPONENTS: usize = 4096;
 const MAX_VALUE_STRINGS: CFIndex = 256;
 /// Largest state blob accepted or produced.
 const MAX_STATE: usize = 64 << 20;
+const CF_NUMBER_SINT64: CFIndex = 4;
 /// Longest CFString converted (bytes).
 const MAX_STRING: CFIndex = 4096;
 /// Most parameter edits queued between two editor idles (extra edits are dropped).
@@ -502,6 +503,9 @@ unsafe extern "C" {
     fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
     fn CFStringGetCString(s: CFTypeRef, buffer: *mut c_char, size: CFIndex, encoding: u32) -> u8;
     fn CFStringCreateWithBytes(alloc: CFTypeRef, bytes: *const u8, count: CFIndex, encoding: u32, is_external_representation: u8) -> CFTypeRef;
+    fn CFDictionaryGetValue(d: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFNumberGetValue(n: CFTypeRef, number_type: CFIndex, value: *mut i64) -> u8;
     fn CFArrayGetCount(a: CFTypeRef) -> CFIndex;
     fn CFArrayGetValueAtIndex(a: CFTypeRef, i: CFIndex) -> CFTypeRef;
     fn CFDataCreate(alloc: CFTypeRef, bytes: *const u8, length: CFIndex) -> CFTypeRef;
@@ -555,9 +559,15 @@ pub struct RawComponent {
     pub version: u32,
 }
 
-/// Every component of type `ty` that can be instantiated synchronously.
+fn component_query(ty: u32, apple_only: Option<&OsStr>) -> AudioComponentDescription {
+    let manufacturer = if apple_only == Some(OsStr::new("1")) { u32::from_be_bytes(*b"appl") } else { 0 };
+    AudioComponentDescription { component_type: ty, component_manufacturer: manufacturer, ..Default::default() }
+}
+
+/// Every synchronous component of type `ty` admitted by the process's discovery policy.
 pub fn components(ty: u32) -> Vec<RawComponent> {
-    let desc = AudioComponentDescription { component_type: ty, ..Default::default() };
+    let apple_only = std::env::var_os("SOUNDCRAFT_AU_APPLE_ONLY");
+    let desc = component_query(ty, apple_only.as_deref());
     let mut out = Vec::new();
     let mut comp: AudioComponent = ptr::null_mut();
     for _ in 0..MAX_COMPONENTS {
@@ -579,7 +589,11 @@ pub fn components(ty: u32) -> Vec<RawComponent> {
         };
         let full = if ns == 0 { cf_string(name) } else { String::new() };
         release(name);
-        if ds != 0 || d.component_type != ty || d.component_flags & K_AUDIO_COMPONENT_FLAG_REQUIRES_ASYNC != 0 {
+        if ds != 0
+            || d.component_type != ty
+            || (desc.component_manufacturer != 0 && d.component_manufacturer != desc.component_manufacturer)
+            || d.component_flags & K_AUDIO_COMPONENT_FLAG_REQUIRES_ASYNC != 0
+        {
             continue;
         }
         out.push(RawComponent { ty, subtype: d.component_sub_type, manufacturer: d.component_manufacturer, name: full, version });
@@ -1044,28 +1058,61 @@ impl Instance {
     /// Restores a blob from [`StateLink::save_state`] (hostile input: parsed by CoreFoundation,
     /// must be a dictionary, and the unit validates it).
     pub fn load_state(&self, bytes: &[u8]) -> bool {
-        if bytes.is_empty() || bytes.len() > MAX_STATE {
-            return false;
-        }
-        // SAFETY: `bytes` is a live slice of `len` bytes (copied by CFDataCreate).
-        let data = unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex) };
-        if data.is_null() {
-            return false;
-        }
-        let mut err: CFTypeRef = ptr::null();
-        // SAFETY: `data` is a live CFData; the format out pointer may be null; `err` is local.
-        let plist = unsafe { CFPropertyListCreateWithData(ptr::null(), data, 0, ptr::null_mut(), &mut err) };
-        release(err);
-        release(data);
-        if plist.is_null() {
-            return false;
-        }
-        // SAFETY: `plist` is a live CF object we own.
-        let is_dict = unsafe { CFGetTypeID(plist) == CFDictionaryGetTypeID() };
-        let st = if is_dict { self.set_property(PROP_CLASS_INFO, SCOPE_GLOBAL, 0, &plist) } else { -50 };
+        let Some(plist) = class_info(bytes) else { return false };
+        let st = self.set_property(PROP_CLASS_INFO, SCOPE_GLOBAL, 0, &plist);
         release(plist);
         st == 0
     }
+}
+
+/// The property list dictionary in `bytes`, which the caller releases.
+fn class_info(bytes: &[u8]) -> Option<CFTypeRef> {
+    if bytes.is_empty() || bytes.len() > MAX_STATE {
+        return None;
+    }
+    // SAFETY: `bytes` is a live slice of `len` bytes (copied by CFDataCreate).
+    let data = unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex) };
+    if data.is_null() {
+        return None;
+    }
+    let mut err: CFTypeRef = ptr::null();
+    // SAFETY: `data` is a live CFData; the format out pointer may be null; `err` is local.
+    let plist = unsafe { CFPropertyListCreateWithData(ptr::null(), data, 0, ptr::null_mut(), &mut err) };
+    release(err);
+    release(data);
+    if plist.is_null() {
+        return None;
+    }
+    // SAFETY: `plist` is a live CF object we own.
+    if unsafe { CFGetTypeID(plist) == CFDictionaryGetTypeID() } {
+        return Some(plist);
+    }
+    release(plist);
+    None
+}
+
+/// The type, subtype and manufacturer codes a `ClassInfo` names (`AudioUnitProperties.h`: `kAUPresetTypeKey` and on).
+pub fn preset_codes(bytes: &[u8]) -> Option<[u32; 3]> {
+    let plist = class_info(bytes)?;
+    let codes = ["type", "subtype", "manufacturer"].map(|key| {
+        // SAFETY: CoreFoundation copies the live UTF-8 byte slice into a new CFString.
+        let name = unsafe { CFStringCreateWithBytes(ptr::null(), key.as_ptr(), key.len() as CFIndex, CF_STRING_ENCODING_UTF8, 0) };
+        if name.is_null() {
+            return None;
+        }
+        let mut code = 0i64;
+        // SAFETY: `plist` is a live dictionary and `name` a live string; the value is borrowed from `plist`, checked to
+        // be a number before it is read, and `code` is the 64-bit integer `CF_NUMBER_SINT64` asks for.
+        let read = unsafe {
+            let value = CFDictionaryGetValue(plist, name);
+            !value.is_null() && CFGetTypeID(value) == CFNumberGetTypeID() && CFNumberGetValue(value, CF_NUMBER_SINT64, &mut code) != 0
+        };
+        release(name);
+        read.then_some(code as u32)
+    });
+    release(plist);
+    let [ty, subtype, manufacturer] = codes;
+    Some([ty?, subtype?, manufacturer?])
 }
 
 /// Current global-scope value. `unit` must still be alive for the call: an [`Instance`] uses its
@@ -1929,5 +1976,26 @@ mod tests {
         }
         e.forget(0);
         assert_eq!(e.take(), vec![(3, 0.5)]);
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::component_query;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn apple_only_is_selected_before_catalog_lookup() {
+        const APPLE: u32 = u32::from_be_bytes(*b"appl");
+        // These are sample descriptions, not installed components. No AudioToolbox calls are needed.
+        let fixture_manufacturers = [APPLE, u32::from_be_bytes(*b"TEST")];
+        for ty in crate::SUPPORTED_TYPES {
+            let default = component_query(ty, None);
+            assert_eq!((default.component_type, default.component_manufacturer), (ty, 0));
+            let isolated = component_query(ty, Some(OsStr::new("1")));
+            let admitted = fixture_manufacturers.map(|m| isolated.component_manufacturer == m);
+            assert_eq!((isolated.component_type, admitted), (ty, [true, false]));
+            assert_eq!(component_query(ty, Some(OsStr::new("0"))).component_manufacturer, 0);
+        }
     }
 }

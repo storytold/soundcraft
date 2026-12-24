@@ -95,6 +95,26 @@ fn header_keys_freeze_silence_and_show_automation() {
     assert_eq!(h.state().ui.window, MainWindow::Edit);
 }
 
+/// A stereo track pans each channel, and each panner has an automation lane of its own to pick (#2850).
+#[test]
+fn the_track_view_menu_offers_a_lane_for_each_panner() {
+    // The mix doesn't pan a master fader or a VCA.
+    for (kind, format, stereo) in [("audio", "mono", false), ("audio", "stereo", true), ("master", "stereo", false), ("vca", "stereo", false)] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"name": "Pad", "kind": kind, "format": format})).unwrap();
+        let (mut h, _, _) = header_harness(app, "Pad", "medium", "view.edit_io");
+        let selector = h.get_by_label("Track view for Pad").rect().center();
+        click(&mut h, selector);
+        assert!(h.query_by_label("pan").is_some(), "{format} {kind}: the menu didn't open");
+        let right = h.query_by_label("pan 2").map(|entry| entry.rect().center());
+        assert_eq!(right.is_some(), stereo, "{format} {kind}: a lane for the right panner is offered only where there is one");
+        if let Some(right) = right {
+            click(&mut h, right);
+            assert_eq!(AutoParam::parse(&track(&h, "Pad").view), Some(AutoParam::Pan(1)), "the picked view is the right panner's");
+        }
+    }
+}
+
 /// From the Edit window's insert column, clicking a plugin opens it, Cmd-click bypasses it, right-click changes or
 /// removes it through the menu and an empty slot adds a plugin.
 #[test]
@@ -638,6 +658,19 @@ fn alt_click_on_the_io_readouts_resets_volume_and_pan() {
 }
 
 #[test]
+fn alt_click_shows_unity_on_a_stopped_read_track_already_stored_at_unity() {
+    let (mut h, id, row) = harness("Kick", "medium", "view.edit_io");
+    h.state_mut().run("mix.volume", json!({"track": id.0, "db": 0.0})).unwrap();
+    h.state_mut().run("mix.automation_mode", json!({"track": id.0, "mode": "read"})).unwrap();
+    h.state_mut().run("automation.set_point", json!({"track": id.0, "param": "volume", "at": 0, "value": -12.0})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label("Kick volume -12.0").is_some());
+    press(&mut h, vol_at(row), PointerButton::Primary, ALT);
+    assert!(h.query_by_label("Kick volume 0.0").is_some());
+    assert_eq!(kick(&h).lane(&AutoParam::Volume).unwrap().value_at(0, 0.0), -12.0);
+}
+
+#[test]
 fn alt_click_on_a_stereo_tracks_pan_resets_both_panners_in_one_step() {
     let (mut h, id, row) = harness("Pad", "medium", "view.edit_io");
     for (index, pan) in [(0, -0.25), (1, 0.75)] {
@@ -784,12 +817,37 @@ fn a_track_on_a_surround_output_keeps_a_text_only_pan() {
     assert_eq!(undo_steps(&h), before);
 }
 
-/// The Instruments column has the MIDI input of an instrument track, the one its Input selector in the I/O column has (#1921).
+/// The Instruments column has a slot on the tracks whose strip has one in the Mix window: a MIDI track picks an
+/// instrument of its own there too, and one held by an insert shows as that insert.
 #[test]
-fn an_instrument_tracks_midi_input_is_picked_in_the_instruments_column() {
+fn the_instruments_column_has_a_slot_on_every_track_that_can_have_an_instrument() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    for (name, kind) in [("Keys", "instrument"), ("Seq", "midi"), ("Bass", "midi"), ("Vox", "audio")] {
+        app.run("track.new", json!({"name": name, "kind": kind})).unwrap();
+    }
+    let bass = app.engine.session().track_by_name("Bass").unwrap().id;
+    let instrument = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
+    // `mix.insert` refuses an instrument now; a session saved before it did can still hold one.
+    app.engine.session_mut().track_mut(bass).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(instrument.id));
+    let (h, ..) = header_harness(app, "Keys", "medium", "view.edit_instruments");
+    let slots = ["Instrument for Keys", "Instrument for Seq", "Instrument for Bass", "Insert A for Bass", "Instrument for Vox", "Insert A for Vox"];
+    // A filled slot's name starts with its plugin's name, so the slots are found by the end of it.
+    let shown: Vec<_> = slots.into_iter().filter(|slot| h.query_all_by_label_contains(slot).next().is_some()).collect();
+    assert_eq!(shown, ["Instrument for Keys", "Instrument for Seq", "Insert A for Bass"]);
+}
+
+/// The Instruments column has the MIDI input of an instrument or MIDI track, the one its Input selector in the I/O column has (#1921).
+#[test]
+fn a_tracks_midi_input_is_picked_in_the_instruments_column() {
+    for kind in ["instrument", "midi"] {
+        picks_the_midi_input(kind);
+    }
+}
+
+fn picks_the_midi_input(kind: &str) {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Pad".into()]));
-    for (name, kind) in [("Keys", "instrument"), ("Vox", "audio")] {
+    for (name, kind) in [("Keys", kind), ("Vox", "audio")] {
         app.run("track.new", json!({"name": name, "kind": kind})).unwrap();
     }
     app.run("view.edit_io", json!({})).unwrap();
@@ -805,6 +863,6 @@ fn an_instrument_tracks_midi_input_is_picked_in_the_instruments_column() {
         click(&mut h, at);
     }
     for name in ["MIDI input for Keys", "Input for Keys"] {
-        assert_eq!(shown(&h, name).as_deref(), Some("Pad ch 10"), "{name}");
+        assert_eq!(shown(&h, name).as_deref(), Some("Pad ch 10"), "{kind}: {name}");
     }
 }

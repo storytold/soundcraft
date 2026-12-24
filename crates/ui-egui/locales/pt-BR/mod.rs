@@ -580,6 +580,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Glide to Current" => "Deslizar para o atual",
         "Group" => "Grupo",
         "Group..." => "Agrupar...",
+        "Groups resumed" => "Grupos retomados",
+        "Groups suspended" => "Grupos suspensos",
         "HEAT" => "HEAT",
         "Halve Edit" => "Reduzir edição pela metade",
         "Hardware..." => "Hardware...",
@@ -1721,6 +1723,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{} volume" => "Volume de {}",
         "{name} · Send {letter}" => "{name} · Envio {letter}",
         "{name} send level" => "Nível de envio de {name}",
+        "Suspend All Groups" => "Suspender todos os grupos",
         "Type to search preferences" => "Digite para pesquisar as preferências",
         "{name} loaded into the sampler" => "{name} carregado no sampler",
         "SoundCraft Preferences" => "Preferências do SoundCraft",
@@ -1859,6 +1862,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "French" => "Francês",
         "Spanish" => "Espanhol",
         "Simplified Chinese" => "Chinês simplificado",
+        "Finnish" => "Finlandês",
         "key:Space" => "Espaço",
         "key:Up" => "Cima",
         "key:Down" => "Baixo",
@@ -1884,6 +1888,15 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Fit to Window" => "Ajustar à janela",
         "Follow Session Settings" => "Seguir as configurações da sessão",
         "Function Tool Tips" => "Dicas de função das ferramentas",
+        "Show unavailable settings" => "Mostrar configurações indisponíveis",
+        "Choose the app's light or dark appearance, or follow the system setting." => {
+            "Escolha a aparência clara ou escura do aplicativo ou siga a configuração do sistema."
+        }
+        "Reduce optional animation and decoration during playback or all the time." => {
+            "Reduza animações e enfeites opcionais durante a reprodução ou o tempo todo."
+        }
+        "Set how many recent edits can be undone." => "Defina quantas edições recentes podem ser desfeitas.",
+        "Choose the starting level for new sends in the Mix window." => "Escolha o nível inicial dos novos envios na janela Mix.",
         "Gain Reduction Meter Type" => "Tipo de medidor de redução de ganho",
         "General Color" => "Cor geral",
         "Global MIDI Playback Offset" => "Deslocamento global da reprodução MIDI",
