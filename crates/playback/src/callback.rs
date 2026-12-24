@@ -140,12 +140,19 @@ pub(crate) fn guarded_block(fault: &Fault, shared: &Shared, out: &mut [f32], fil
 /// to send newly retired resources into a second, possibly full, channel.
 pub(crate) type PublicationSlot = Mutex<Publication>;
 
-/// A routing change may also remove a plan. After adoption this holds the old
-/// graph until the control thread releases the containing publication.
+/// A routing change may also remove a plan.
 struct PathChange(Option<PreparedPathPdc>);
+
+/// Until a block renders, only the latest change needs to be installed. A
+/// contended return slot can defer retirement, never adoption of the next plan.
+enum PathTransfer {
+    Pending(PathChange),
+    Retired(PreparedPathPdc),
+}
 
 pub(crate) struct Publication {
     path: Option<PathChange>,
+    retired_path: Option<PreparedPathPdc>,
     session: Option<Arc<Session>>,
     instances: Vec<PreparedInstance>,
     failed: Vec<(TrackId, usize)>,
@@ -162,7 +169,7 @@ pub(crate) struct Publication {
 impl Publication {
     #[cfg(test)]
     pub(crate) fn retains_path(&self) -> bool {
-        self.session.is_none() && self.path.as_ref().is_some_and(|p| p.0.is_some())
+        self.retired_path.is_some()
     }
 
     fn new(
@@ -175,6 +182,7 @@ impl Publication {
     ) -> Self {
         Self {
             path,
+            retired_path: None,
             session: Some(session),
             instances,
             failed,
@@ -205,6 +213,7 @@ pub(crate) struct AudioState {
     rounds_ahead: u8,
     playing: bool,
     rendered_since_reset: bool,
+    path_transfer: Option<(PathTransfer, Arc<PublicationSlot>)>,
     end: Option<Samples>,
     looped: Option<Range>,
     /// The block just rendered (planar, main channels), before it joins `line`.
@@ -362,6 +371,7 @@ impl AudioState {
             rounds_ahead: 0,
             playing: false,
             rendered_since_reset: false,
+            path_transfer: None,
             end: None,
             looped: None,
             pending: vec![vec![0.0; BLOCK]; nch],
@@ -578,14 +588,14 @@ impl AudioState {
             Ok(p) => p,
             Err(TryLockError::WouldBlock | TryLockError::Poisoned(_)) => return false,
         };
-        self.install_publication(&mut publication);
+        self.install_publication(&mut publication, &slot);
         drop(publication);
         self.sync_publication = Some(slot);
         self.pending_publication = None;
         true
     }
 
-    fn install_publication(&mut self, publication: &mut Publication) {
+    fn install_publication(&mut self, publication: &mut Publication, slot: &Arc<PublicationSlot>) {
         let Some(session) = publication.session.take() else { return };
         let rate_changed = (session.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5;
         let layout_changed = session.main_format() != self.session.main_format();
@@ -603,11 +613,18 @@ impl AudioState {
             self.mix.midi_ports = self.midi.as_ref().map(|f| Arc::clone(f.ports()));
             self.drop_waiting();
         }
-        if let Some(path) = &mut publication.path {
-            path.0 = self.mix.replace_path_pdc(path.0.take());
-            if self.playing && self.rendered_since_reset && !layout_changed {
-                self.mix.warm_path_pdc_on_edit();
-            }
+        if layout_changed {
+            self.rendered_since_reset = false;
+        }
+        // Leave the last rendered history in the mixer until the next render,
+        // even across transport boundaries and callbacks that only drain audio.
+        if let Some(path) = publication.path.take()
+            && let Some((previous, _)) = self.path_transfer.replace((PathTransfer::Pending(path), Arc::clone(slot)))
+        {
+            publication.path = Some(match previous {
+                PathTransfer::Pending(change) => change,
+                PathTransfer::Retired(old) => PathChange(Some(old)),
+            });
         }
         self.mix.adopt_from(&mut publication.instances);
         self.mix.unload_from(&publication.failed);
@@ -625,6 +642,26 @@ impl AudioState {
         self.unsent.forget(&publication.gone);
         self.forget_shared.extend_from_slice(&publication.gone);
         self.forget_meters();
+    }
+
+    fn install_render_path(&mut self) {
+        let Some((transfer, slot)) = self.path_transfer.take() else { return };
+        let old = match transfer {
+            PathTransfer::Pending(change) => {
+                let old = self.mix.replace_path_pdc(change.0);
+                if self.playing && self.rendered_since_reset {
+                    self.mix.warm_path_pdc_on_edit();
+                }
+                let Some(old) = old else { return };
+                old
+            }
+            PathTransfer::Retired(old) => old,
+        };
+        if let Ok(mut publication) = slot.try_lock() {
+            publication.retired_path = Some(old);
+        } else {
+            self.path_transfer = Some((PathTransfer::Retired(old), slot));
+        }
     }
 
     /// As on main, only synchronize the final installed document. Confirm a MIDI
@@ -1077,6 +1114,7 @@ impl AudioState {
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
         self.mix.punch = self.punch;
+        self.install_render_path();
         self.mix.render(&self.session, self.next, n, &mut self.pending);
         self.rendered_since_reset = self.playing;
         // The block played the auditions.
@@ -1193,6 +1231,11 @@ impl AudioState {
             drop(quiet);
         }
         self.midi_started = false;
+        // A stopped transport might never ask for a block. Release the
+        // publication now when no uninterrupted playback history is at stake.
+        if !self.playing || !self.rendered_since_reset {
+            self.install_render_path();
+        }
         self.finish_publication_sync();
         // A command may have installed a session at another sample rate: the audio is rendered
         // at the rate that is there now, at the same speed.

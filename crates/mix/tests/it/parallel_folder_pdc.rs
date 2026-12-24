@@ -503,3 +503,43 @@ fn routes_ignored_by_the_mixer_do_not_disable_path_compensation() {
     assert_eq!(peaks(&out[0], true), [MARKER]);
     assert_eq!(peaks(&out[1], true), [MARKER]);
 }
+
+#[test]
+fn wrapping_and_unwrapping_a_late_return_keeps_main_on_time() {
+    // MaxFairwinds' live folder edit, with a changing reference across both transitions.
+    for kind in [TrackKind::Folder, TrackKind::Aux] {
+        let mut s = Session::default();
+        let vox = click(&mut s, "Left", SourceId(902), 0);
+        click(&mut s, "Right", SourceId(903), 1);
+        let signal: Vec<f32> = (0..FRAMES).map(|i| 0.125 + (i % 509) as f32 / 4096.).collect();
+        let buffer = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.; FRAMES], signal.clone()] };
+        s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(buffer)));
+        let input = s.add_bus("Input", ChannelFormat::Stereo);
+        let outer = s.add_bus("Outer", ChannelFormat::Stereo);
+        s.track_mut(vox).unwrap().mixer.output = Route::Bus(input);
+        let late = node(&mut s, kind, "Late", input, Route::Main);
+        s.track_mut(late).unwrap().mixer.inserts[0] = Some(lookahead(5.0));
+        let original = s.clone();
+        let mut mix = MixEngine::new(48_000.0, 64);
+        mix.set_path_pdc_controlled();
+        mix.replace_path_pdc(PreparedPathPdc::prepare(&s, 64));
+        let mut out = vec![vec![0.0; 64]; 2];
+        let mut wrong = Vec::new();
+        for pos in (0..3072).step_by(64) {
+            if pos == 1024 {
+                node(&mut s, TrackKind::Folder, "Outer", outer, Route::Main);
+                s.track_mut(late).unwrap().mixer.output = Route::Bus(outer);
+            } else if pos == 2048 {
+                s = original.clone();
+            }
+            if matches!(pos, 1024 | 2048) {
+                mix.replace_path_pdc(PreparedPathPdc::prepare(&s, 64));
+                mix.warm_path_pdc_on_edit();
+            }
+            mix.render(&s, pos as i64, 64, &mut out);
+            assert_eq!(mix.latency, 240);
+            wrong.extend((pos..pos + 64).filter(|&n| n >= 240 && (out[1][n - pos] - signal[n - 240]).abs() > 1e-5));
+        }
+        assert!(wrong.is_empty(), "{} misplaced samples from {:?} to {:?}", wrong.len(), wrong.first(), wrong.last());
+    }
+}

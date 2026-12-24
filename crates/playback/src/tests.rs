@@ -4624,3 +4624,81 @@ fn path_pdc_replacements_do_not_wait_for_previous_retirement() {
     side.collect_garbage();
     assert!(previous.upgrade().is_none());
 }
+
+#[test]
+fn live_path_edits_preserve_pending_and_incoming_transients() {
+    use soundcraft_model::{Route, SendSlot, TrackKind};
+    for moving in [false, true] {
+        let mut right = vec![0.; 8192];
+        right[2 * BLOCK - 32] = 0.125;
+        right[2 * BLOCK + 16] = 0.25;
+        let (mut s, _, reference, _) = pdc_session(right);
+        if moving {
+            s.tracks[2].mixer.inserts[0] = s.tracks[3].mixer.inserts[0].take();
+            let mut send = SendSlot::new(Route::Bus(s.busses[1].id));
+            send.level_db = -6.0;
+            s.track_mut(reference).unwrap().mixer.sends[0] = Some(send);
+        }
+        let run = |edit, contend, copy| {
+            let (tx, rx) = channel();
+            let (gtx, grx) = channel();
+            let mut side = Side::new(48_000.0, grx);
+            let start = Arc::new(s.clone());
+            let mut state = AudioState::new(rx, test_shared(), Arc::clone(&start), 48_000.0, gtx);
+            assert!(side.publish_session(&tx, Arc::clone(&start), &StateGenerations::new(), None));
+            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+            let mut out = vec![0.0f32; 2 * BLOCK];
+            state.fill(&mut out, 2);
+            state.fill(&mut out, 2);
+            if edit {
+                let mut changed = s.clone();
+                if moving {
+                    let sends = &mut changed.track_mut(reference).unwrap().mixer.sends;
+                    if copy {
+                        sends[1] = sends[0].clone();
+                    } else {
+                        sends.swap(0, 1);
+                    }
+                } else {
+                    changed.tracks.retain(|t| t.kind != TrackKind::Aux);
+                }
+                assert!(side.publish_session(&tx, Arc::new(changed), &StateGenerations::new(), None));
+            }
+            side.seal_publication();
+            tx.send(Cmd::Recording(false, 0)).unwrap();
+            if edit && !moving {
+                assert!(side.publish_session(&tx, start, &StateGenerations::new(), None));
+            }
+            let slot = side.last_publication().unwrap();
+            if contend {
+                // Drain commands without requesting a render. The UI then
+                // briefly holds the consumed slot while the callback plays.
+                state.fill(&mut [], 2);
+                let guard = slot.lock().unwrap();
+                state.fill(&mut out, 2);
+                assert!(!guard.retains_path());
+            } else {
+                state.fill(&mut out, 2);
+            }
+            let mut samples = out.clone();
+            state.fill(&mut out, 2);
+            samples.extend(out);
+            if edit {
+                assert!(slot.lock().unwrap().retains_path());
+            }
+            samples.as_chunks::<2>().0.iter().enumerate().filter_map(|(i, x)| (x[1].abs() > 1e-4).then_some((i, x[1]))).collect::<Vec<_>>()
+        };
+        let control = run(false, false, false);
+        assert_eq!(control.iter().map(|p| p.0).collect::<Vec<_>>(), [208, 256]);
+        for contend in [false, true] {
+            assert_eq!(run(true, contend, false), control, "moving={moving}, contend={contend}");
+        }
+        if moving {
+            let copied = run(true, false, true);
+            assert_eq!(copied.len(), 2);
+            assert_eq!(copied[0], control[0], "a copy cannot take the original's pending pulse");
+            assert_eq!(copied[1].0, control[1].0);
+            assert!(copied[1].1 > control[1].1, "the new send contributes exactly on time");
+        }
+    }
+}

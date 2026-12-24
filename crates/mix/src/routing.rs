@@ -31,7 +31,7 @@ pub(crate) fn structure_fingerprint(s: &Session) -> usize {
         }
         // Compensation edges are addressed by slot, including holes left by a move.
         for slot in &t.mixer.sends {
-            slot.as_ref().map(|send| &send.target).hash(&mut h);
+            slot.as_ref().map(|send| (&send.target, send.pre_fader)).hash(&mut h);
         }
         t.instrument.as_ref().map(|x| x.plugin.as_str()).hash(&mut h);
         let sample = t.instrument.as_ref().and_then(|x| x.sample);
