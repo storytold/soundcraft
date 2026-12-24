@@ -740,15 +740,22 @@ mod record_tests {
         let playlists = &e.session().track(vox).unwrap().playlists;
         let lengths: Vec<i64> = playlists.iter().flat_map(|p| p.clips.iter()).filter(|c| c.id == kept).map(|c| c.length).collect();
         assert_eq!(lengths, vec![4_800], "the first take is still on its playlist");
-        // Choosing the first playlist again during the next pass, by name or with Toggle Recent
-        // Playlist, waits for Stop too.
+        // Choosing the first playlist again during the next pass, by name, with Toggle Recent
+        // Playlist or Show Target Playlist, or switching to a new or duplicated one, waits for Stop too.
         e.transport.recording = true;
-        for (id, params) in
-            [("track.playlist_select", json!({"tracks": [vox.0], "index": 0})), ("track.toggle_recent_playlist", json!({"tracks": [vox.0]}))]
-        {
+        let one = json!({"tracks": [vox.0]});
+        for (id, params) in [
+            ("track.playlist_select", json!({"tracks": [vox.0], "index": 0})),
+            ("track.toggle_recent_playlist", one.clone()),
+            ("track.show_target_playlist", one.clone()),
+            ("track.playlist_new", one.clone()),
+            ("track.playlist_duplicate", one),
+        ] {
+            assert!(e.blocked_while_recording(id), "{id}: the menu item is greyed out");
             assert!(matches!(e.execute(id, &params), Err(EngineError::Disabled(_, _))), "{id} waits for Stop");
         }
-        assert_eq!(e.session().track(vox).unwrap().active_playlist, 1);
+        let track = e.session().track(vox).unwrap();
+        assert_eq!((track.active_playlist, track.playlists.len()), (1, 2));
         e.transport.recording = false;
         let _ = std::fs::remove_dir_all(&dir);
     }
