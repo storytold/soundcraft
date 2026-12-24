@@ -55,8 +55,8 @@ In the window an agent's files stay inside the agent folders: the folders saved 
 on), or `Documents/ArtCraft/Agents/SoundCraft` for one left empty. Every file a command reads or
 writes, what its queued input runs and a screenshot path go through the same checks as the
 automation roots [below](#confining-file-access), and nothing is written in SoundCraft's settings
-folder. An agent can't change the agent settings or patch UI state with `ui.set`, since UI paths
-can affect later file reads outside the agent folders. Unlike the separate read and write roots, the
+folder. An agent can't change the agent settings or the person's keyboard shortcuts (nor by input it
+sends to their dialogs; it can't close the shortcuts dialog over changes the person made there either), or patch UI state with `ui.set`, since UI paths can affect later file reads outside the agent folders. Unlike the separate read and write roots, the
 write folder is readable too: an agent may open files already in it even when they lie outside the
 read folder.
 
@@ -208,7 +208,7 @@ files it was given rather than guarding against other software on the computer.
 | `execute` | Run one command with JSON params. |
 | `batch` | Run up to 1000 commands in order (`keep_going` optional). Larger batches return `isError: true` before executing any command. Any failed call makes the tool result `isError: true`; with `keep_going` the remaining calls still run and every result is listed. |
 | `inspect_session` | Verify work: tracks, clips, mixer, plugins, sends, automation, markers, selection; each `sources[]` entry includes `loaded` (decoded audio in the pool). |
-| `new_session`, `open_session`, `save_session` | Session files (`.scraft`, audio in `Audio Files/`). `new_session` starts blank, from the demo, or from a saved template's path (its tracks, routing and settings, no clips, at its own sample rate). `open_session` returns `missing`: the media files that could not be loaded, or that hold less audio than the session saved for them (empty when nothing is missing). `save_session` won't save over another existing file unless `replace` is true. |
+| `new_session`, `open_session`, `save_session` | Session files (`.scraft`, audio in `Audio Files/`). `new_session` starts blank, from the demo, or from a saved template's path (its tracks, routing and settings, no clips, at its own sample rate). `open_session` returns `missing`: the media files that could not be loaded, or that hold less audio than the session saved for them (empty when nothing is missing), and refuses to replace a dirty open session unless `replace` is true. `save_session` won't save over another existing file unless `replace` is true. |
 | `import_audio` | WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF onto a new or existing track. Takes either `path` or `paths` (a list), not both; `at`; `track`; `new_tracks`; `link` (play the files from where they are instead of copying them); and `media_folder` (copy them into that Media Folder instead of the session). By default each file goes onto a new track of its own; `new_tracks: false` uses the selected audio track unless `track` is given. An existing track accepts one file, so several files with `track` or `new_tracks: false` are refused. |
 | `bounce_mix` | Render to WAV/AIFF/FLAC; returns peak dBFS and integrated LUFS. `normalize` peaks at -0.1 dBFS; `target_lufs` (with `true_peak_ceiling_db`, default -1) normalizes the loudness instead, and the true peak never ends over that ceiling (audio too short, quiet or silent to measure is not normalized, only lowered to the ceiling when it is over it), and gives a `warning` when the ceiling kept it short of the target, when the written file still measures off target, or when the audio is silent, too short or too quiet to measure. |
 | `parity` | Feature-parity report. |
