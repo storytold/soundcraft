@@ -136,13 +136,49 @@ impl SoundApp {
         // The new player makes its plugins from the stored states and parameters.
         self.editor_poll_due = true;
         self.apply_editor_edits();
+        let before = self.stored_plugin_states();
         self.capture_plugin_states();
         self.retire_player();
         let player = reopen(&mut self.player, &self.ui.audio, || {
             Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
         });
+        self.restore_refused_plugin_states(&player, before);
         self.attach_midi(&player);
         player
+    }
+
+    /// The state each third-party plugin slot of the session holds now.
+    fn stored_plugin_states(&self) -> Vec<(soundcraft_model::TrackId, usize, Vec<u8>)> {
+        let mut out = Vec::new();
+        for t in &self.engine.session().tracks {
+            let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(slot, i)| Some((slot, i.as_ref()?)));
+            let instrument = t.instrument.as_ref().map(|i| (soundcraft_mix::INSTRUMENT_SLOT, i));
+            out.extend(inserts.chain(instrument).filter_map(|(slot, i)| Some((t.id, slot, i.state_bytes()?))));
+        }
+        out
+    }
+
+    /// Gives back the state `before` a slot held when `player`'s instance for it refused the state
+    /// read just now: the session then keeps the one that plugin accepted, and the player makes the
+    /// instance again from it on the next frame.
+    fn restore_refused_plugin_states(&mut self, player: &Player, before: Vec<(soundcraft_model::TrackId, usize, Vec<u8>)>) {
+        for (t, slot, state) in before {
+            if !player.state_refused(t, slot) {
+                continue;
+            }
+            let now = self.engine.session().track(t).and_then(|tr| {
+                let ins = if slot == soundcraft_mix::INSTRUMENT_SLOT { tr.instrument.as_ref() } else { tr.mixer.inserts.get(slot)?.as_ref() };
+                ins?.state_bytes()
+            });
+            if now.as_deref() == Some(state.as_slice()) {
+                continue;
+            }
+            let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { serde_json::json!("instrument") } else { serde_json::json!(slot) };
+            let params = serde_json::json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&state)});
+            if let Err(e) = self.engine.execute("mix.insert_state", &params) {
+                log::warn!("restoring plugin state (mix.insert_state): {e}");
+            }
+        }
     }
 }
 

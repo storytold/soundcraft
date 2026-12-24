@@ -1464,8 +1464,14 @@ impl Side {
     }
 
     /// `specs`, where a plugin to be made again only because its track has another width goes on from
-    /// its settings of now, which the stored state can be behind.
-    fn with_live_settings(&mut self, mut specs: Vec<soundcraft_mix::InstanceSpec>, gens: &StateGenerations) -> Vec<soundcraft_mix::InstanceSpec> {
+    /// its settings of now, which the stored state can be behind. Also the stored states those
+    /// replace, for a plugin that refuses the settings of now.
+    fn with_live_settings(
+        &mut self,
+        mut specs: Vec<soundcraft_mix::InstanceSpec>,
+        gens: &StateGenerations,
+    ) -> (Vec<soundcraft_mix::InstanceSpec>, HashMap<(TrackId, usize), Vec<u8>>) {
+        let mut stored = HashMap::new();
         for spec in &mut specs {
             let key = (spec.track, spec.slot);
             let rewidened = self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch != spec.ch)
@@ -1473,11 +1479,12 @@ impl Side {
             if rewidened
                 && !self.refused.contains(&key)
                 && let Some(state) = self.states.get_mut(&key).and_then(|r| r.save_state())
+                && let Some(was) = spec.state.replace(state)
             {
-                spec.state = Some(state);
+                stored.insert(key, was);
             }
         }
-        specs
+        (specs, stored)
     }
 
     /// Creates the instances `s` needs that are made off the audio thread (third-party plugins, and
@@ -1497,7 +1504,7 @@ impl Side {
             self.rate = sr;
         }
         let specs = soundcraft_mix::instance_specs(s);
-        let specs = self.with_live_settings(specs, gens);
+        let (specs, stored) = self.with_live_settings(specs, gens);
         self.forget_stale(&specs, true);
         let mut out = Vec::new();
         for spec in specs {
@@ -1519,7 +1526,14 @@ impl Side {
             let was_live = self.shadow.get(&key).is_some_and(|(id, ch, made)| *made && *id == spec.id && *ch == spec.ch);
             self.forget(key);
             self.made_for.insert(key, generation);
-            let made = soundcraft_mix::create_spec_instance(&spec, s, sr, BLOCK);
+            let mut made = soundcraft_mix::create_spec_instance(&spec, s, sr, BLOCK);
+            if made.as_ref().is_some_and(|m| m.refused_state)
+                && let Some(was) = stored.get(&key)
+            {
+                // The plugin refused its settings of now: it starts from the state the session holds.
+                let again = soundcraft_mix::InstanceSpec { state: Some(was.clone()), ..spec.clone() };
+                made = soundcraft_mix::create_spec_instance(&again, s, sr, BLOCK).or(made);
+            }
             if let Some(impulse) = impulse {
                 self.impulses.insert(key, Arc::downgrade(impulse));
             }

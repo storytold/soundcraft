@@ -102,3 +102,14 @@ fn a_track_duplicated_without_inserts_leaves_its_plugins_settings_alone() {
     assert_eq!(stored(&app, track), before);
     assert_ne!(before, Some(live));
 }
+
+/// A plugin that gives a state it then refuses doesn't take the usable one the session held.
+#[test]
+fn a_new_audio_device_keeps_the_stored_state_a_plugin_refuses_the_settings_for() {
+    let (mut app, track, live) = app_with_a_plugin_ahead_of_the_session();
+    let before = stored(&app, track);
+    assert_ne!(before, Some(live));
+    app.player().unwrap().set_state_reader(track, 0, Box::new(|| Some(vec![0xff; 16])));
+    app.reconnect_audio();
+    assert_eq!(stored(&app, track), before);
+}
