@@ -102,6 +102,44 @@ mod tests {
         (e, t)
     }
 
+    /// A movie's number only means something in the session it came from: pasted into a session whose
+    /// same number is another movie, the clip must bring its own along (issue #3412).
+    #[test]
+    fn a_paste_into_another_session_shows_the_copied_movie() {
+        let shown = |e: &Engine, t, at| {
+            let s = e.session();
+            let clip = s.track(t).unwrap().clips().iter().find(|c| c.start == at).unwrap();
+            let ClipContent::Video { source, .. } = clip.content else { panic!("a video clip") };
+            s.video(source).map(|v| v.path.clone())
+        };
+        let (mut e, from) = video_engine();
+        let clip = e.session().track(from).unwrap().clips()[0].clone();
+        let copied = shown(&e, from, clip.start);
+        e.execute("edit.copy", &json!({"tracks": [from], "start": clip.start, "end": clip.end()})).unwrap();
+        // The same session holds the movie already.
+        e.execute("edit.paste", &json!({"tracks": [from], "at": 200_000})).unwrap();
+        assert_eq!((shown(&e, from, 200_000), e.session().videos.len()), (copied.clone(), 1));
+
+        let (mut other, t) = video_engine();
+        other.session_mut().videos[0].path = "/nonexistent/other.mov".into();
+        assert_eq!(other.session().videos[0].id, e.session().videos[0].id, "both sessions gave their movie the same number");
+        let own = shown(&other, t, clip.start);
+        other.clipboard = e.clipboard.clone();
+        other.execute("edit.paste", &json!({"tracks": [t], "at": 200_000})).unwrap();
+        assert_eq!(shown(&other, t, 200_000), copied, "the pasted clip shows its own movie");
+        assert_eq!(shown(&other, t, clip.start), own, "the session's own clip keeps its movie");
+        // Pasting again finds the movie already there; after Undo took it out, a paste brings it along again.
+        let n = other.session().videos.len();
+        other.execute("edit.paste", &json!({"tracks": [t], "at": 400_000})).unwrap();
+        assert_eq!((shown(&other, t, 400_000), other.session().videos.len()), (copied.clone(), n));
+        for _ in 0..2 {
+            other.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert!(other.session().videos.len() < n);
+        other.execute("edit.paste", &json!({"tracks": [t], "at": 400_000})).unwrap();
+        assert_eq!(shown(&other, t, 400_000), copied);
+    }
+
     #[test]
     fn offset_moves_the_picture_and_undoes() {
         let (mut e, t) = video_engine();
