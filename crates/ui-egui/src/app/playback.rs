@@ -2485,8 +2485,8 @@ mod tests {
         let _ = std::fs::remove_file(&take);
     }
 
-    /// Play Selection while playing waits for the disk. What was changed just before, a mute for one, has reached the audio
-    /// thread by then, so it is heard while the files are read.
+    /// Play Selection while playing waits for the disk. What was changed just before, a mute for one, has been sent to the
+    /// audio thread by then, so it is heard while the files are read.
     #[test]
     fn a_mute_is_sent_before_play_selection_waits_for_the_disk() {
         let dir = tempfile::tempdir().unwrap();
@@ -2528,7 +2528,53 @@ mod tests {
         app.handle_transport(0.0);
         let holders = watched.lock().unwrap().1.clone();
         assert!(!holders.is_empty(), "the restart reads the file first");
-        assert!(holders.iter().all(|n| *n > 1), "the audio thread has the muted session by then: {holders:?}");
+        assert!(holders.iter().all(|n| *n > 1), "the muted session was sent to the audio thread by then: {holders:?}");
+    }
+
+    /// Record pressed over a selection that moved before the press was handled starts where it was asked to, and the
+    /// files are read for that place, not for the selection there is now.
+    #[test]
+    fn a_record_asked_with_another_selection_reads_the_files_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(dir.path().to_path_buf());
+        let long = dir.path().join("long.wav");
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 480_000]] };
+        std::fs::write(&long, craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+        app.run("file.import_audio", json!({"path": long, "link": true})).unwrap();
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        app.run("mix.record_arm", json!({"value": true})).unwrap();
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        // Where this thread reads.
+        let read = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (reads, window) = (read.clone(), std::thread::current().id());
+        let audio = soundcraft_mix::open_streamed_mono(
+            &long,
+            48_000,
+            480_000,
+            move |at, n| {
+                if std::thread::current().id() != window {
+                    return Err("only this thread reads".into());
+                }
+                reads.lock().unwrap().push(at as Samples);
+                Ok(vec![0.0; n])
+            },
+            None,
+        )
+        .unwrap();
+        let s = app.engine.session_mut();
+        let source = s.sources[0].id;
+        s.pool.insert(source, audio);
+        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+        // (opening the file read it too)
+        read.lock().unwrap().clear();
+        app.run("edit.select", json!({"start": 0, "end": 0})).unwrap();
+        let asked = Range::new(384_000, 432_000);
+        app.start_recording(Some(asked));
+        assert!(app.engine.transport.recording && app.record_start == asked.start, "the pass starts where it was asked to");
+        let read = read.lock().unwrap().clone();
+        assert!(!read.is_empty(), "the files are read first");
+        assert!(read.iter().all(|at| *at > 0), "only from there on: {read:?}");
     }
 
     /// A take is placed where the transport starts, so what the input hears while the files that play
