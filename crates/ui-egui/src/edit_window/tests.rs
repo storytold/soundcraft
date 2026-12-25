@@ -1055,6 +1055,18 @@ fn drag_for(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
             let from = ruler_point(&h, 50.0);
             (h, from, from + vec2(120.0, 0.0))
         }
+        "a folder's block" | "a selection over a folder's block" => {
+            let mut engine = soundcraft_engine::demo::demo_engine();
+            let folder = engine.execute("track.move_to_new_folder", &json!({"tracks": ["Kick", "Snare", "Hats"]})).unwrap()["folder"].clone();
+            engine.execute("track.folder_toggle", &json!({"track": folder, "open": false})).unwrap();
+            engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+            engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
+            let h = harness_with(engine);
+            let row = row(&h, row_ids(&h).iter().position(|id| folder == json!(id.0)).unwrap());
+            let half = if what == "a folder's block" { 8.0 } else { -8.0 };
+            let from = pos2(timeline(&h).min.x + 100.0, row.center().y + half);
+            (h, from, from + vec2(60.0, 0.0))
+        }
         "the gain of a clip cut off at the view's edge" => {
             let (mut h, icon, _) = drag_for("a clip's gain");
             let tl = timeline(&h);
@@ -1370,7 +1382,7 @@ fn wheel(right: f32) -> egui::Event {
 /// The view may change with the press or before the pointer has gone far enough for a drag.
 #[test]
 fn a_drag_is_of_what_was_pressed_when_the_view_changes_before_it_begins() {
-    let lanes = ["a selection", "a zoom", "a breakpoint", "a clip's start", "a clip's end", "a clip", "a clip's gain"];
+    let lanes = ["a selection", "a zoom", "a breakpoint", "a clip's start", "a clip's end", "a clip", "a clip's gain", "a folder's block"];
     let rulers = ["a range on a ruler", "a marker", "a tempo change"];
     let at_the_edge = ["the gain of a clip cut off at the view's edge", "a marker by its name at the view's edge"];
     let changed = |what: &str, view: &str| {
@@ -1406,7 +1418,7 @@ fn a_drag_is_of_what_was_pressed_when_the_view_changes_before_it_begins() {
     };
     let views = [
         ("scrolled", [&lanes[..], &rulers, &at_the_edge].concat()),
-        ("scrolled down", vec!["a fade", "a clip's gain"]),
+        ("scrolled down", vec!["a fade", "a clip's gain", "a selection over a folder's block"]),
         ("scrolled with the press", vec!["a marker by its name at the view's edge"]),
         ("zoomed in", vec!["a clip's gain", "a tempo change"]),
     ];

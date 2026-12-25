@@ -510,16 +510,16 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     if app.edit_layout.middle_pan_frame {
         return;
     }
-    if track.is_folder() && !track.folder_open && super::folder_block::interaction(app, ui, &resp, track, lane, tl) {
-        return;
-    }
-    let s = app.engine.session_arc();
-    let tool = s.edit.tool;
-    let auto_view = soundcraft_model::parse_auto_param(&track.view);
     // A drag is of what was under its press, so the lane is looked at as it was then.
     let press = ui.input(|i| i.pointer.press_origin()).filter(|_| resp.drag_started());
+    let s = app.engine.session_arc();
     let (then, up) = if press.is_some() { app.edit_layout.at_press(&app.engine) } else { (Arc::clone(&s), 0.0) };
     let lane = lane.translate(vec2(0.0, up));
+    if track.is_folder() && !track.folder_open && super::folder_block::interaction(app, ui, &resp, track, lane, tl, &then) {
+        return;
+    }
+    let tool = s.edit.tool;
+    let auto_view = soundcraft_model::parse_auto_param(&track.view);
     let gain_icons_visible = auto_view.is_none();
     let gain_icon_at = |q: Pos2| {
         let c = clip_at(track, sample_at(&then, tl, q.x).max(0)).filter(|_| gain_icons_visible)?;
