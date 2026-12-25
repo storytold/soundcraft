@@ -759,6 +759,8 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// The copy this engine saved last, kept only after [`Engine::keep_saved_copy`].
+    saved_copy: Option<io::SavedCopy>,
     /// A session read off the UI thread, waiting for its `session.open` (see `offer_session`).
     offered_session: Option<io::LoadedSession>,
     /// The movie the app's import queue handed over for the `file.import_video` it runs next ([`Engine::offer_movie`]).
@@ -973,6 +975,7 @@ impl Engine {
             messages_total: 0,
             last_selection: None,
             imports: Vec::new(),
+            saved_copy: None,
             offered_session: None,
             movie: None,
             live_plugins: None,
@@ -1178,6 +1181,12 @@ impl Engine {
     pub(crate) fn runtime_session_mut(&mut self) -> &mut Session {
         self.revision = self.revision.wrapping_add(1);
         Arc::make_mut(&mut self.doc)
+    }
+
+    /// For an engine that runs an export in place of the open one: keeps what Save Session Copy In
+    /// writes, for [`io::follow_saved_copy`].
+    pub fn keep_saved_copy(&mut self) {
+        self.saved_copy = Some(io::SavedCopy::default());
     }
 
     /// The versions of the session Undo and Redo can bring back.

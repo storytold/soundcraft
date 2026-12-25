@@ -65,7 +65,7 @@ pub(crate) use render::{missing_audio, note_failed_plugins, refuse_missing_clip,
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::save_session_copy_to;
 pub(crate) use session::{SourceReader, cut_short, followed_from, frames_to_save, linked, open_session_linked, still_write_again};
-pub use session::{open_session, save_copy, save_session, save_session_copy};
+pub use session::{follow_saved_copy, open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
 // ─── Checked file access ──────────────────────────────────────────────────────────────────────
@@ -2300,6 +2300,13 @@ fn clip_file(dir: &str, stem: &str, ext: &str, names: &mut ClipNames, on_disk: i
 
 /// The audio files a save made, by their path from the session's folder.
 type NewFiles = std::collections::HashMap<String, NewFile>;
+
+/// The last session copy an engine saved: its session file and the audio files it made.
+#[derive(Default)]
+pub(crate) struct SavedCopy {
+    file: PathBuf,
+    given: NewFiles,
+}
 
 /// The audio written to a file, and the sources it was written for.
 struct NewFile {
@@ -5474,8 +5481,8 @@ mod export_replacement_tests {
     fn saving_over_a_readonly_session_changes_nothing_beside_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = readonly_file(dir.path(), "readonly.scraft");
-        let e = crate::Engine::default();
-        let refused = save_session_copy(&e, path.to_str().unwrap());
+        let mut e = crate::Engine::default();
+        let refused = save_session_copy(&mut e, path.to_str().unwrap());
         assert!(refused.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"old contents");
         assert!(!dir.path().join("Backups").exists(), "a backup was made for a save that was refused");
