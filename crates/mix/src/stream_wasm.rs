@@ -7,8 +7,12 @@ pub const STREAM_BLOCK: usize = 1 << 15;
 pub const STREAM_CACHE_BLOCKS: usize = 32;
 pub const STREAM_CACHE_MIN: u64 = 128 << 20;
 pub const STREAM_CACHE_MAX: u64 = 64 << 30;
-pub const STREAM_CACHE_DEFAULT: u64 = 1 << 30;
+const STREAM_CACHE_DEFAULT: u64 = 1 << 30;
 pub const OVERVIEW_FRAMES: usize = 256;
+
+pub fn stream_cache_default() -> u64 {
+    STREAM_CACHE_DEFAULT
+}
 
 pub fn stream_cache_limit() -> u64 {
     STREAM_CACHE_DEFAULT

@@ -6831,6 +6831,7 @@ dependencies = [
  "soundcraft-model",
  "soundcraft-time",
  "soundcraft-vst3-host",
+ "sysinfo",
 ]
 
 [[package]]

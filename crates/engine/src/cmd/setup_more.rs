@@ -68,14 +68,14 @@ pub fn specs() -> Vec<CommandSpec> {
             |e, p| engine_settings(e, p, "setup.playback_engine")
         ),
         cmd!(noundo "setup.disk_allocation", "Disk Allocation...", ["Setup"], None, "{path?, track?} — the record folder for the session, or for one track", always, disk_allocation),
-        cmd!(noundo "setup.disk_cache", "Disk Cache", [], None, "{limit_mb?: 128..=65536, or null for the default} — the most memory all files played from disk may keep together; kept for the app, not the session. Returns limit_mb, used_mb and, after a change, saved", always, crate::disk_cache::command),
+        cmd!(noundo "setup.disk_cache", "Disk Cache", [], None, "{limit_mb?: 128..=65536, or null for the default, which goes by how much memory the computer has} — the most memory all files played from disk may keep together; kept for the app, not the session. Returns limit_mb, used_mb and, after a change, saved", always, crate::disk_cache::command),
         cmd!(noundo "setup.peripherals", "Peripherals...", ["Setup"], None, "{settings?: {name: number|bool|string}} — control surface / sync device settings", always, peripherals),
         cmd!(
             "setup.io",
             "I/O...",
             ["Setup"],
             None,
-            "{action?: list|create_bus|rename_bus|delete_bus|create_output|rename_output|delete_output, name?, new_name?, format?: stereo, first_channel?: 0} — a bus or output may not take a name track routing reads as a built-in route (none, no input, no output, main, out 1-2, master, any case); only the first output path, the main output, may take main, out 1-2 or master",
+            "{action?: list|create_bus|rename_bus|delete_bus|create_output|set_output|rename_output|delete_output|default_outputs, name?, new_name?, format?: stereo, first_channel?: 0, channels?: device outputs (default_outputs)} — a bus or output may not take a name track routing reads as a built-in route (none, no input, no output, main, out 1-2, master, any case); only the first output path, the main output, may take main, out 1-2 or master, and it cannot be deleted",
             always,
             io_setup
         ),
@@ -329,6 +329,11 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
     if action == "list" {
         return Ok(io_state(e.session()));
     }
+    if action == "default_outputs" {
+        let channels = usize::try_from(i64_or(p, "channels", 0).clamp(0, soundcraft_mix::MAX_HARDWARE_CHANNELS as i64)).unwrap_or(0);
+        default_outputs(e.session_mut(), channels);
+        return Ok(io_state(e.session()));
+    }
     let requested_name = str_param(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| bad(id, "`name` required"))?;
     let name = requested_name.trim().to_string();
     let name =
@@ -372,6 +377,7 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
             if s.bus_by_name(&name).is_some() {
                 return Err(bad(id, format!("a bus named `{name}` exists")));
             }
+            check_name_free_of_outputs(s, &name)?;
             s.add_bus(&name, format);
         }
         "rename_bus" => {
@@ -383,6 +389,7 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
             if s.busses.iter().any(|b| b.id != bid && b.name.eq_ignore_ascii_case(&to)) {
                 return Err(bad(id, format!("a bus named `{to}` exists")));
             }
+            check_name_free_of_outputs(s, &to)?;
             if let Some(b) = s.busses.iter_mut().find(|b| b.id == bid) {
                 b.name = to;
             }
@@ -396,31 +403,45 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
             if s.outputs.iter().any(|o| o.name.eq_ignore_ascii_case(&name)) {
                 return Err(bad(id, format!("an output named `{name}` exists")));
             }
-            let first = i64_or(p, "first_channel", 0).clamp(0, 1023) as u16;
+            check_name_free_of_busses(s, &name)?;
+            let first = output_first_channel(i64_or(p, "first_channel", 0), format)?;
             s.outputs.push(OutputPath { name, first_channel: first, format });
         }
         "rename_output" => {
             let to = new_name.ok_or_else(|| bad(id, "`new_name` required"))?;
-            let at = s.outputs.iter().position(|o| o.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(id, format!("no output `{name}`")))?;
+            let index = s.outputs.iter().position(|o| o.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(id, format!("no output `{name}`")))?;
             // Two outputs with one name would be one path to every track naming it; a change of case alone is fine.
-            if s.outputs.iter().enumerate().any(|(i, o)| i != at && o.name.eq_ignore_ascii_case(&to)) {
+            if s.outputs.iter().enumerate().any(|(i, o)| i != index && o.name.eq_ignore_ascii_case(&to)) {
                 return Err(bad(id, format!("an output named `{to}` exists")));
             }
-            let o = s.outputs.get_mut(at).ok_or_else(|| bad(id, format!("no output `{name}`")))?;
-            let old = std::mem::replace(&mut o.name, to.clone());
+            check_name_free_of_busses(s, &to)?;
+            let old = std::mem::replace(&mut s.outputs[index].name, to.clone());
             // Tracks name their output as it was typed; the path is found without regard to case.
-            for t in &mut s.tracks {
-                if matches!(&t.mixer.output, Route::Hardware(h) if h.eq_ignore_ascii_case(&old)) {
-                    t.mixer.output = Route::Hardware(to.clone());
-                }
+            rename_output_routes(s, &old, Some(&to));
+        }
+        "set_output" => {
+            let (index, output) = s
+                .outputs
+                .iter_mut()
+                .enumerate()
+                .find(|(_, o)| o.name.eq_ignore_ascii_case(&name))
+                .ok_or_else(|| bad(id, format!("no output `{name}`")))?;
+            let first = i64_or(p, "first_channel", i64::from(output.first_channel));
+            let format = if p.get("format").is_some() { format } else { output.format };
+            if index == 0 && format != output.format {
+                return Err(bad(id, "use Main output format to change the main mix width"));
             }
+            output.first_channel = output_first_channel(first, format)?;
+            output.format = format;
         }
         "delete_output" => {
-            let before = s.outputs.len();
-            s.outputs.retain(|o| !o.name.eq_ignore_ascii_case(&name));
-            if s.outputs.len() == before {
-                return Err(bad(id, format!("no output `{name}`")));
+            let index = s.outputs.iter().position(|o| o.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(id, format!("no output `{name}`")))?;
+            if index == 0 {
+                return Err(bad(id, "the main output path cannot be deleted"));
             }
+            let path = s.outputs.remove(index);
+            // The track outputs and sends on the deleted path are reset to No Output.
+            rename_output_routes(s, &path.name, None);
         }
         other => return Err(bad(id, format!("unknown action `{other}`"))),
     }
@@ -429,6 +450,117 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         e.replace_send(t, slot);
     }
     Ok(state)
+}
+
+/// Whether a track output or send uses the output path `name`.
+fn output_in_use(s: &Session, name: &str) -> bool {
+    let uses = |route: &Route| matches!(route, Route::Hardware(path) if path.eq_ignore_ascii_case(name));
+    s.tracks.iter().any(|t| uses(&t.mixer.output) || t.mixer.sends.iter().flatten().any(|send| uses(&send.target)))
+}
+
+/// Point every track output and send on the output path `old` at `new`, or at no output.
+fn rename_output_routes(s: &mut Session, old: &str, new: Option<&str>) {
+    for t in &mut s.tracks {
+        let routes = std::iter::once(&mut t.mixer.output).chain(t.mixer.sends.iter_mut().flatten().map(|send| &mut send.target));
+        for route in routes {
+            if matches!(route, Route::Hardware(path) if path.eq_ignore_ascii_case(old)) {
+                *route = new.map_or(Route::None, |new| Route::Hardware(new.to_string()));
+            }
+        }
+    }
+}
+
+/// The Output page's Default: delete the paths no track output or send uses, give a path in use on
+/// an interface pair that pair's default name ("Out 5-6"), put the main path back on channels 1-2
+/// as "Out 1-2" (see [`restore_main_name`]), and make a stereo path for every further pair of the device's `channels`
+/// outputs. A path in use with no default name (a mono or wider path, or one off the pairs) stays.
+/// The paths are then in channel order, the main path first.
+fn default_outputs(s: &mut Session, channels: usize) {
+    let mut kept = Vec::new();
+    let format = s.main_format();
+    let paths = std::mem::take(&mut s.outputs);
+    for (index, path) in paths.into_iter().enumerate() {
+        if index == 0 {
+            kept.push(OutputPath { first_channel: 0, ..path });
+        } else if output_in_use(s, &path.name) {
+            kept.push(path);
+        }
+    }
+    // A session saved with no output paths gets its main path back first, on channels 1-2, so
+    // the pairs below start after it and none of them becomes the main path.
+    if kept.is_empty() {
+        kept.push(OutputPath { name: "Out 1-2".into(), first_channel: 0, format });
+    }
+    s.outputs = kept;
+    restore_main_name(s);
+    for index in 1..s.outputs.len() {
+        let path = &s.outputs[index];
+        let first = usize::from(path.first_channel);
+        if path.format.channels() != 2 || first % 2 != 0 {
+            continue;
+        }
+        let name = format!("Out {}-{}", first + 1, first + 2);
+        if s.outputs.iter().any(|other| other.name.eq_ignore_ascii_case(&name)) || s.bus_by_name(&name).is_some() {
+            continue;
+        }
+        let old = std::mem::replace(&mut s.outputs[index].name, name.clone());
+        rename_output_routes(s, &old, Some(&name));
+    }
+    for first in (2..channels.saturating_sub(1)).step_by(2) {
+        let name = format!("Out {}-{}", first + 1, first + 2);
+        let covered = s
+            .outputs
+            .iter()
+            .any(|path| path.name.eq_ignore_ascii_case(&name) || (usize::from(path.first_channel) == first && path.format.channels() == 2));
+        if !covered && s.bus_by_name(&name).is_none() {
+            s.outputs.push(OutputPath { name, first_channel: first as u16, format: ChannelFormat::Stereo });
+        }
+    }
+    // A path kept in use may have held "Out 1-2" until the renames above.
+    restore_main_name(s);
+    if let Some(paths) = s.outputs.get_mut(1..) {
+        paths.sort_by_key(|path| path.first_channel);
+    }
+}
+
+/// Default's "Out 1-2" for the main path, unless a bus or another path holds that name (one name,
+/// one route): the main path then keeps its name. Its track outputs and sends follow the rename.
+fn restore_main_name(s: &mut Session) {
+    let name = "Out 1-2";
+    if let Some(main) = s.outputs.first()
+        && !main.name.eq_ignore_ascii_case(name)
+        && !s.outputs.iter().skip(1).any(|other| other.name.eq_ignore_ascii_case(name))
+        && s.bus_by_name(name).is_none()
+    {
+        let old = std::mem::replace(&mut s.outputs[0].name, name.into());
+        rename_output_routes(s, &old, Some(name));
+    }
+}
+
+/// Routes name busses and output paths alike (`track.output`), so one name cannot be both.
+fn check_name_free_of_busses(s: &Session, name: &str) -> Result<()> {
+    if s.bus_by_name(name).is_some() {
+        return Err(bad("setup.io", format!("a bus named `{name}` exists")));
+    }
+    Ok(())
+}
+
+fn check_name_free_of_outputs(s: &Session, name: &str) -> Result<()> {
+    if s.outputs.iter().any(|o| o.name.eq_ignore_ascii_case(name)) {
+        return Err(bad("setup.io", format!("an output named `{name}` exists")));
+    }
+    Ok(())
+}
+
+fn output_first_channel(first: i64, format: ChannelFormat) -> Result<u16> {
+    let width = format.channels();
+    if first < 0
+        || first.saturating_add(width as i64) > soundcraft_mix::MAX_HARDWARE_CHANNELS as i64
+        || !(1..=soundcraft_mix::MAX_CHANNELS).contains(&width)
+    {
+        return Err(bad("setup.io", "output path is outside the supported channel range"));
+    }
+    Ok(first as u16)
 }
 
 /// Whether `rename_bus` or `rename_output` would give the path the name it has, with no other
@@ -757,17 +889,28 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         for plugin in crate::track_plugins_mut(&mut tr) {
             plugin.sample = plugin.sample.and_then(|sid| map.get(&sid.0).copied());
         }
-        // Busses are matched by name (created when missing).
-        let remap = |s: &mut Session, r: &Route| -> Route {
+        // Busses are matched by name (created when missing); output paths by `import_output_route`.
+        // A donor bus missing here whose name an output path holds is not created (one name, one
+        // route); it is reported in `missing` and becomes no route, as an unavailable path does.
+        let track = tr.name.clone();
+        let remap = |s: &mut Session, r: &Route, missing: &mut Vec<String>| -> Route {
             match r {
-                Route::Bus(b) => other.bus(*b).map_or(Route::None, |ob| Route::Bus(s.add_bus(&ob.name, ob.format))),
+                Route::Bus(b) => other.bus(*b).map_or(Route::None, |ob| {
+                    if s.bus_by_name(&ob.name).is_none() && s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(&ob.name)) {
+                        missing.push(format!("{track}: bus `{}` has the name of an output path in this session", ob.name));
+                        return Route::None;
+                    }
+                    Route::Bus(s.add_bus(&ob.name, ob.format))
+                }),
                 x => x.clone(),
             }
         };
-        tr.mixer.input = remap(s, &tr.mixer.input);
-        tr.mixer.output = remap(s, &tr.mixer.output);
+        tr.mixer.input = remap(s, &tr.mixer.input, &mut missing);
+        let output = remap(s, &tr.mixer.output, &mut missing);
+        tr.mixer.output = import_output_route(s, &other, &track, output, &mut missing);
         for slot in tr.mixer.sends.iter_mut().flatten() {
-            slot.target = remap(s, &slot.target);
+            let target = remap(s, &slot.target, &mut missing);
+            slot.target = import_output_route(s, &other, &track, target, &mut missing);
         }
         let pos = s.tracks.iter().position(|t| t.kind == TrackKind::Master).unwrap_or(s.tracks.len());
         out.push(tr.id);
@@ -783,6 +926,32 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     s.edit.selected_tracks = out.clone();
     Ok(json!({"tracks": out, "sources": map.len(), "missing": missing}))
+}
+
+/// A donor track's route to the output path `name` in this session, as Import Session Data
+/// brings its busses: the donor's main path is the main output here, the same path here is used,
+/// a path missing here is copied from the donor, and anything else (a different path of that
+/// name, a bus of that name, or a name the donor has no path for) is reported in `missing` and
+/// becomes no output, so it is never routed silently.
+fn import_output_route(s: &mut Session, donor: &Session, track: &str, route: Route, missing: &mut Vec<String>) -> Route {
+    let Route::Hardware(name) = &route else { return route };
+    if donor.outputs.first().is_some_and(|main| main.name.eq_ignore_ascii_case(name)) {
+        return Route::Main;
+    }
+    let donor_path = donor.outputs.iter().skip(1).find(|path| path.name.eq_ignore_ascii_case(name));
+    let local = s.outputs.iter().find(|path| path.name.eq_ignore_ascii_case(name));
+    match (local, donor_path) {
+        (Some(local), Some(donor)) if local.first_channel == donor.first_channel && local.format == donor.format => {
+            return Route::Hardware(local.name.clone());
+        }
+        (None, Some(donor)) if s.bus_by_name(name).is_none() && super::track::built_in_route(name).is_none() => {
+            s.outputs.push(donor.clone());
+            return Route::Hardware(donor.name.clone());
+        }
+        _ => {}
+    }
+    missing.push(format!("{track}: output path `{name}` is unavailable or different in this session"));
+    Route::None
 }
 
 #[cfg(test)]
@@ -850,6 +1019,185 @@ mod tests {
         assert!(e.can_undo());
     }
 
+    /// Default on the Output page: paths not in use are deleted, paths in use on an interface
+    /// pair get that pair's default name back, the main path is "Out 1-2" on channels 1-2 again,
+    /// and a stereo path is made for every further pair of the device's outputs. One undo step.
+    #[test]
+    fn default_restores_the_output_paths_of_the_device() {
+        let mut e = Engine::default();
+        for name in ["Vox", "Keys"] {
+            e.execute("track.new", &json!({"name": name, "format": "mono"})).unwrap();
+        }
+        let io = |e: &mut Engine, args: Value| e.execute("setup.io", &args).unwrap();
+        io(&mut e, json!({"action": "rename_output", "name": "Out 1-2", "new_name": "Monitors"}));
+        io(&mut e, json!({"action": "set_output", "name": "Monitors", "first_channel": 2}));
+        io(&mut e, json!({"action": "create_output", "name": "Phones", "first_channel": 4}));
+        io(&mut e, json!({"action": "create_output", "name": "Spare", "first_channel": 6}));
+        io(&mut e, json!({"action": "create_output", "name": "Talkback", "format": "mono", "first_channel": 9}));
+        e.execute("track.output", &json!({"track": "Vox", "output": "Phones"})).unwrap();
+        e.execute("mix.send", &json!({"track": "Keys", "slot": 0, "output": "Talkback"})).unwrap();
+        let before = e.session().outputs.clone();
+
+        let r = io(&mut e, json!({"action": "default_outputs", "channels": 10}));
+        let names: Vec<String> = e.session().outputs.iter().map(|path| path.name.clone()).collect();
+        assert_eq!(names, ["Out 1-2", "Out 3-4", "Out 5-6", "Out 7-8", "Out 9-10", "Talkback"], "in channel order: {r}");
+        assert_eq!(e.session().outputs[0].first_channel, 0, "the main path is back on channels 1-2");
+        let path = |e: &Engine, name: &str| e.session().outputs.iter().find(|path| path.name == name).cloned().unwrap();
+        assert_eq!((path(&e, "Out 9-10").first_channel, path(&e, "Out 9-10").format), (8, ChannelFormat::Stereo));
+        assert_eq!(e.session().track_by_name("Vox").unwrap().mixer.output, Route::Hardware("Out 5-6".into()), "renamed with its tracks");
+        assert_eq!(
+            e.session().track_by_name("Keys").unwrap().mixer.sends[0].as_ref().map(|send| send.target.clone()),
+            Some(Route::Hardware("Talkback".into())),
+            "a mono path in use has no default name and stays"
+        );
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(e.session().outputs, before, "one undo step");
+        // With no device known, only the paths change; no pair paths are made.
+        io(&mut e, json!({"action": "default_outputs"}));
+        assert_eq!(e.session().outputs.len(), 3);
+    }
+
+    /// Default gives the main path "Out 1-2" back with its track outputs and sends, as it does
+    /// the other paths, and makes no path with a bus's name (one name, one route).
+    #[test]
+    fn default_renames_the_main_path_with_its_routes_and_never_onto_a_bus() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+        e.execute("setup.io", &json!({"action": "rename_output", "name": "Out 1-2", "new_name": "Monitors"})).unwrap();
+        e.execute("mix.new_bus", &json!({"name": "Out 3-4"})).unwrap();
+        // A route by the main path's name (an older session, or a hand-edited one).
+        let vox = e.session().track_by_name("Vox").unwrap().id;
+        e.session_mut().track_mut(vox).unwrap().mixer.output = Route::Hardware("Monitors".into());
+        e.execute("setup.io", &json!({"action": "default_outputs", "channels": 6})).unwrap();
+        let s = e.session();
+        let names: Vec<_> = s.outputs.iter().map(|path| path.name.as_str()).collect();
+        assert_eq!(names, ["Out 1-2", "Out 5-6"], "the bus keeps its name to itself");
+        assert_eq!(s.track_by_name("Vox").unwrap().mixer.output, Route::Hardware("Out 1-2".into()));
+    }
+
+    /// The main path may take back a name routing reads as the main mix, never one it reads as
+    /// no output.
+    #[test]
+    fn the_main_path_cannot_take_a_no_output_name() {
+        let mut e = Engine::default();
+        let rename = |e: &mut Engine, from: &str, to: &str| e.execute("setup.io", &json!({"action": "rename_output", "name": from, "new_name": to}));
+        for word in ["none", "No Output", "no input"] {
+            assert!(rename(&mut e, "Out 1-2", word).is_err(), "{word}");
+        }
+        assert_eq!(e.session().outputs[0].name, "Out 1-2");
+        rename(&mut e, "Out 1-2", "Monitors").unwrap();
+        rename(&mut e, "Monitors", "out 1-2").unwrap();
+        assert_eq!(e.session().outputs[0].name, "out 1-2");
+    }
+
+    /// Import Session Data does not make a bus with the name of an output path here: the route
+    /// to that donor bus is reported and left with no route, as a conflicting path is.
+    #[test]
+    fn import_session_data_makes_no_bus_with_an_output_path_name() {
+        let dir = std::env::temp_dir().join(format!("sc-import-bus-name-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = Engine::default();
+        donor.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+        donor.execute("mix.new_bus", &json!({"name": "Cue"})).unwrap();
+        donor.execute("mix.send", &json!({"track": "Vox", "slot": 0, "bus": "Cue"})).unwrap();
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let mut e = Engine::default();
+        e.execute("setup.io", &json!({"action": "create_output", "name": "CUE", "first_channel": 2})).unwrap();
+        let r = e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+        let s = e.session();
+        assert!(s.busses.is_empty(), "{:?}", s.busses);
+        let send = s.track_by_name("Vox").unwrap().mixer.sends[0].clone().unwrap();
+        assert_eq!(send.target, Route::None);
+        assert!(r["missing"].to_string().contains("Cue"), "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Deleting an output path resets the track outputs and sends on it to No Output, so they
+    /// neither stay silent under
+    /// a name nothing lists nor come back on a later path of that name. One undo step.
+    #[test]
+    fn deleting_an_output_path_resets_its_tracks_and_sends_to_no_output() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Phones", "first_channel": 2})).unwrap();
+        e.execute("track.output", &json!({"track": "Vox", "output": "Phones"})).unwrap();
+        e.execute("mix.send", &json!({"track": "Vox", "output": "Phones", "level_db": -6.0})).unwrap();
+        e.execute("setup.io", &json!({"action": "delete_output", "name": "phones"})).unwrap();
+        let vox = e.session().track_by_name("Vox").unwrap();
+        assert_eq!(vox.mixer.output, Route::None);
+        let send = vox.mixer.sends[0].as_ref().expect("the send stays, with no output");
+        assert_eq!((&send.target, send.level_db), (&Route::None, -6.0));
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Phones", "first_channel": 4})).unwrap();
+        assert_eq!(e.session().track_by_name("Vox").unwrap().mixer.output, Route::None);
+        e.execute("edit.undo", &json!({})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        let vox = e.session().track_by_name("Vox").unwrap();
+        assert_eq!(vox.mixer.output, Route::Hardware("Phones".into()));
+        assert_eq!(vox.mixer.sends[0].as_ref().unwrap().target, Route::Hardware("Phones".into()));
+    }
+
+    /// A route names a bus or an output path, so New Bus refuses an output path's name.
+    #[test]
+    fn a_new_bus_cannot_take_an_output_path_name() {
+        let mut e = Engine::default();
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Bus 1", "first_channel": 2})).unwrap();
+        assert!(e.execute("mix.new_bus", &json!({"name": "BUS 1"})).is_err());
+        assert!(e.session().busses.is_empty());
+    }
+
+    /// Nor does a track input by an output path's name make a bus; it is refused.
+    #[test]
+    fn a_track_input_cannot_make_a_bus_with_an_output_path_name() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Phones", "first_channel": 2})).unwrap();
+        assert!(e.execute("track.input", &json!({"track": "Vox", "input": "phones"})).is_err());
+        assert!(e.session().busses.is_empty());
+        e.execute("track.input", &json!({"track": "Vox", "input": "Drums"})).unwrap();
+        assert!(e.session().bus_by_name("Drums").is_some(), "any other name still makes a bus");
+    }
+
+    /// Import Session Data brings a donor track's output path along, as it does its busses: a
+    /// path missing here is copied, the same path here is used, and a different one, or a name
+    /// the donor has no path for, is reported and left with no output, never routed silently.
+    #[test]
+    fn import_session_data_carries_output_paths_and_reports_conflicts() {
+        let dir = std::env::temp_dir().join(format!("sc-import-outputs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = Engine::default();
+        for name in ["Vox", "Keys", "Gtr"] {
+            donor.execute("track.new", &json!({"name": name, "format": "mono"})).unwrap();
+        }
+        donor.execute("setup.io", &json!({"action": "create_output", "name": "Phones", "first_channel": 2})).unwrap();
+        donor.execute("setup.io", &json!({"action": "create_output", "name": "Cue", "first_channel": 4})).unwrap();
+        donor.execute("setup.io", &json!({"action": "create_output", "name": "Out 9-10", "first_channel": 8})).unwrap();
+        donor.execute("track.output", &json!({"track": "Vox", "output": "Phones"})).unwrap();
+        donor.execute("mix.send", &json!({"track": "Vox", "output": "Out 9-10"})).unwrap();
+        donor.execute("track.output", &json!({"track": "Keys", "output": "Cue"})).unwrap();
+        donor.execute("track.output", &json!({"track": "Gtr", "output": "Phones"})).unwrap();
+        crate::io::save_session(&mut donor, &path).unwrap();
+        // A donor saved by an older build can name a path it does not have (Vox's output).
+        let text = std::fs::read_to_string(&path).unwrap().replacen("\"Hardware\": \"Phones\"", "\"Hardware\": \"Gone\"", 1);
+        std::fs::write(&path, &text).unwrap();
+        let mut e = Engine::default();
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Cue", "first_channel": 6})).unwrap();
+        let r = e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+        let s = e.session();
+        let output = |name: &str| s.track_by_name(name).unwrap().mixer.output.clone();
+        assert_eq!(output("Vox"), Route::None, "the donor has no path `Gone`");
+        let send = s.track_by_name("Vox").unwrap().mixer.sends[0].clone().unwrap();
+        assert_eq!(send.target, Route::Hardware("Out 9-10".into()));
+        assert_eq!(output("Keys"), Route::None, "`Cue` is on other channels here");
+        assert_eq!(output("Gtr"), Route::Hardware("Phones".into()));
+        let paths: Vec<_> = s.outputs.iter().map(|path| (path.name.as_str(), path.first_channel)).collect();
+        assert_eq!(paths, [("Out 1-2", 0), ("Cue", 6), ("Out 9-10", 8), ("Phones", 2)]);
+        let missing = r["missing"].to_string();
+        assert!(missing.contains("Gone") && missing.contains("Cue"), "{missing}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn io_rename_bus_keeps_whitespace_identity_and_undo() {
         let mut e = crate::demo::demo_engine();
@@ -912,13 +1260,23 @@ mod tests {
         assert_eq!(super::super::track::parse_route(s, "Master Out"), Route::Hardware("Master Out".into()));
     }
 
+    /// The main output path cannot be deleted, so the main mix always has a path. A session saved
+    /// with no output paths (an older build allowed deleting the last one) may create its first
+    /// path under a main-route name; later paths still may not take one.
     #[test]
-    fn io_recreates_the_main_output_under_a_main_name_after_the_last_is_deleted() {
+    fn the_main_output_path_cannot_be_deleted() {
         let mut e = crate::demo::demo_engine();
-        for o in e.session().outputs.iter().map(|o| o.name.clone()).collect::<Vec<_>>() {
-            e.execute("setup.io", &json!({"action": "delete_output", "name": o})).unwrap();
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Phones", "first_channel": 2})).unwrap();
+        let main = e.session().outputs[0].name.clone();
+        let before = e.session().outputs.clone();
+        for name in [main.clone(), main.to_uppercase()] {
+            assert!(e.execute("setup.io", &json!({"action": "delete_output", "name": name})).is_err(), "{name}");
         }
-        assert!(e.session().outputs.is_empty());
+        assert_eq!(e.session().outputs, before, "a refused delete changes nothing");
+        e.execute("setup.io", &json!({"action": "delete_output", "name": "Phones"})).unwrap();
+        assert_eq!(e.session().outputs.len(), 1, "other paths can be deleted");
+
+        e.session_mut().outputs.clear();
         e.execute("setup.io", &json!({"action": "create_output", "name": "Main"})).unwrap();
         assert_eq!(e.session().outputs[0].name, "Main");
         // Only that first path may: a later output still may not take a main-route name.
@@ -927,9 +1285,20 @@ mod tests {
             assert!(err.contains("reserved"), "{word}: {err}");
         }
         // An empty list does not open the no-route words to the first path.
-        e.execute("setup.io", &json!({"action": "delete_output", "name": "Main"})).unwrap();
+        e.session_mut().outputs.clear();
         assert!(e.execute("setup.io", &json!({"action": "create_output", "name": "No Output"})).is_err());
         assert!(e.session().outputs.is_empty());
+    }
+
+    /// Default on a session saved with no output paths makes the main path on channels 1-2
+    /// first; the device's other pairs follow it.
+    #[test]
+    fn default_with_no_output_paths_puts_the_main_path_on_channels_1_2() {
+        let mut e = Engine::default();
+        e.session_mut().outputs.clear();
+        e.execute("setup.io", &json!({"action": "default_outputs", "channels": 4})).unwrap();
+        let paths: Vec<_> = e.session().outputs.iter().map(|path| (path.name.as_str(), path.first_channel)).collect();
+        assert_eq!(paths, [("Out 1-2", 0), ("Out 3-4", 2)]);
     }
 
     #[test]
