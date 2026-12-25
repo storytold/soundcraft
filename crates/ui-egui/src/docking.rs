@@ -478,7 +478,12 @@ pub(crate) fn in_front(app: &crate::SoundApp, panel: Panel) -> bool {
     if sync(&mut workspace, app, edit, None).is_err() {
         return false;
     }
-    let layout = workspace.layout();
+    shows(workspace.layout(), panel)
+}
+
+/// Whether `panel` is drawn in `layout`: open and not behind another tab, or the active tab of a group in a collapsed
+/// column, which the layout calls open and shows in a flyout.
+fn shows(layout: &Layout<Panel>, panel: Panel) -> bool {
     match layout.panel_state(&panel) {
         PanelState::Front => true,
         PanelState::Open => {
@@ -556,7 +561,7 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
     }
     // A picker that isn't drawn can't have the keyboard: the mark its last draw left must not hold Escape back.
     let other = layout_shown(app, !edit).then(|| if edit { app.ui.mix_docking.layout() } else { app.ui.docking.layout() });
-    let in_front = |p: Panel| layout.panel_state(&p) == PanelState::Front || other.is_some_and(|l| l.panel_state(&p) == PanelState::Front);
+    let in_front = |p: Panel| shows(layout, p) || other.is_some_and(|l| shows(l, p));
     let (browser, slot) = (in_front(Panel::PluginBrowser), in_front(Panel::PluginSlot));
     app.plugin_browser.line_focused &= browser;
     app.plugin_slot.item_focused &= slot;

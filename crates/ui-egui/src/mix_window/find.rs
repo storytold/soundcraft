@@ -270,6 +270,8 @@ pub(crate) fn heading(app: &mut SoundApp, ui: &mut Ui, room: Rect) {
         }
     } else if crate::widgets::icon_button(ui, BUTTON, "search", false, "Find strips").clicked() {
         (app.mix_find.open, app.mix_find.focus) = (true, true);
+        // From a flyout: its column opens, as a panel only in icons counts as out of sight.
+        reveal(app);
         ui.ctx().request_repaint();
     }
     if let Some(into) = spilled {

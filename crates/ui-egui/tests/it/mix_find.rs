@@ -356,3 +356,22 @@ fn asked_for_without_words_the_field_takes_the_keyboard() {
     h.run_steps(3);
     assert_eq!(strips(&h), ["Bass"]);
 }
+
+/// The panel then flies out over the strips, which counts as out of sight: the search opens its column.
+#[test]
+fn find_works_from_a_tracks_column_collapsed_to_icons() {
+    use craft_behavior::dock::{Action, Permissions};
+    let mut h = mix();
+    let collapse = Action::set_iconic(soundcraft_ui_egui::docking::Panel::Tracks, true);
+    h.state_mut().ui.mix_docking.apply(collapse, false, |_| Permissions::default()).unwrap();
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Button, "Tracks and Groups").click();
+    h.run_steps(8);
+    h.get_by_role_and_label(Role::Button, "Find strips").click();
+    h.run_steps(4);
+    h.event(Event::Text("kick".into()));
+    h.run_steps(4);
+    assert_eq!(strips(&h), ["Kick"]);
+    key(&mut h, Key::Escape);
+    assert_eq!(strips(&h), ALL);
+}

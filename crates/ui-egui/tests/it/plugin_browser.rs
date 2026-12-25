@@ -333,3 +333,29 @@ fn down_reaches_the_last_line_of_a_list_longer_than_the_window() {
     assert_eq!(h.state().plugin_browser.selected.as_deref(), Some(last.as_str()), "the selection follows the keyboard to the end");
     assert_eq!(focused(&h), Some(plugin_browser::line_id(&last, None)), "and so does egui's focus");
 }
+
+/// In the flyout of a column collapsed to icons too, where the layout never has the panel in front.
+#[test]
+fn escape_returns_to_the_search_in_a_collapsed_columns_flyout() {
+    use craft_behavior::dock::{Action, Permissions};
+    use soundcraft_ui_egui::{docking::Panel, plugin_slot};
+    for (command, panel, icon, field) in [
+        ("window.plugin_browser", Panel::PluginBrowser, "Plugin Browser", plugin_browser::search_id()),
+        ("ui.plugin_slot", Panel::PluginSlot, "Insert Plugin", plugin_slot::search_id()),
+    ] {
+        let mut h = harness(app(true));
+        h.state_mut().run(command, json!({})).unwrap();
+        h.state_mut().plugin_browser.side = Side::All;
+        h.run_steps(4);
+        h.state_mut().ui.docking.apply(Action::set_iconic(panel, true), false, |_| Permissions::default()).unwrap();
+        h.run_steps(4);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, icon).click();
+        h.run_steps(8);
+        h.ctx.memory_mut(|m| m.request_focus(field));
+        h.run_steps(2);
+        press(&mut h, Key::ArrowDown);
+        assert!(focused(&h).is_some_and(|line| line != field), "{icon}: a line has the focus");
+        press(&mut h, Key::Escape);
+        assert_eq!(focused(&h), Some(field), "{icon}");
+    }
+}
