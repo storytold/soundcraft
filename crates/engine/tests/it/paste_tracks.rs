@@ -355,6 +355,32 @@ fn merge_midi_at_the_end_of_a_muted_clip_is_heard_after_it() {
     assert!(after.contains(&(60, 8640)), "the note after it is heard: {after:?}");
 }
 
+/// A note that plays on a muted clip stays out of the clip that starts where it ends, or a few samples after it.
+#[test]
+fn merge_midi_notes_on_a_muted_clip_stay_out_of_the_clip_after_it() {
+    // The muted clip ends on no tick, and the tick 7680 plays inside it at sample 192_000.
+    let (_, _, _, after) = merged_over(&[(96_000, 192_001, 74, true, false), (192_001, 288_000, 72, false, false)]);
+    assert!(!after.contains(&(60, 7680)), "a note on the muted clip is silent: {after:?}");
+    for next in [192_004, 192_005] {
+        let (e, onto, _, _) = merged_over(&[(96_000, 192_004, 74, true, false), (next, 288_000, 72, false, false)]);
+        let ticks = |muted: bool| -> usize {
+            let clips = e.session().track(onto).unwrap().clips();
+            let tempo = &e.session().tempo;
+            let sr = e.session().sample_rate;
+            clips
+                .iter()
+                .filter(|c| c.muted == muted)
+                .map(|c| {
+                    let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { return 0 };
+                    let base = tempo.samples_to_ticks(c.start, sr);
+                    sequence.notes.iter().filter(|n| n.pitch == 60 && base + n.start == 7680).count()
+                })
+                .sum()
+        };
+        assert_eq!((ticks(true), ticks(false)), (1, 0), "the note at tick 7680 goes into the muted clip only (next clip at {next})");
+    }
+}
+
 /// A pasted note that lasts past the start of the next clip is cut there, also when the clip it starts in lies over it.
 #[test]
 fn merge_midi_cuts_a_note_where_the_next_clip_starts_when_they_overlap() {

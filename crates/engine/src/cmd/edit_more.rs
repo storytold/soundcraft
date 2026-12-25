@@ -577,9 +577,17 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                     let pasted = std::mem::take(sequence);
                     // The tick where each clip takes over. A note that plays just before a muted one stays out of it.
                     let mut starts = Vec::with_capacity(hosts.len());
+                    // The end of the muted clip before this one: a note that plays on it stays in it, also when this
+                    // clip starts at or after that end and its nearest tick plays inside the muted one.
+                    let mut muted_end = None;
                     for &(id, start) in &hosts {
-                        let muted = s.find_clip(id).is_some_and(|(_, h)| h.muted);
-                        let tick = if muted { first_tick_from(&tempo, sr, start) } else { tempo.samples_to_ticks(start, sr) };
+                        let found = s.find_clip(id).map(|(_, h)| (h.muted, h.end()));
+                        let muted = found.is_some_and(|(muted, _)| muted);
+                        let mut tick = if muted { first_tick_from(&tempo, sr, start) } else { tempo.samples_to_ticks(start, sr) };
+                        if let Some(end) = muted_end.filter(|end| start >= *end) {
+                            tick = tick.max(first_tick_from(&tempo, sr, end));
+                        }
+                        muted_end = found.filter(|(muted, _)| *muted).map(|(_, end)| end);
                         starts.push(tick.max(starts.last().copied().unwrap_or(tick)));
                     }
                     for (i, (hid, _)) in hosts.iter().enumerate() {
@@ -593,7 +601,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                             // A note at or after the muted clip's end is the next clip's: the nearest tick can play inside it.
                             let after = first_tick_from(&tempo, sr, h.end());
                             beside.push((Range::new(h.end(), end), after, to));
-                            to = after;
+                            to = after.min(to);
                             end = h.end();
                         }
                         let longer = end > h.end();
