@@ -52,6 +52,46 @@ fn import_audio_places_audio_offered_by_a_worker() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The app reads a session on a worker thread and hands it over; the command then only puts it in
+/// place, the same as when it reads the file itself.
+#[test]
+fn session_open_places_a_session_read_by_a_worker() {
+    use crate::io::{OpenProgress, OpenRequest};
+    let dir = std::env::temp_dir().join(format!("sc-open-offered-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (song, other) = (dir.join("Song.scraft"), dir.join("Other.scraft"));
+    crate::demo::demo_engine().execute("session.save", &json!({"path": song})).unwrap();
+    Engine::default().execute("session.save", &json!({"path": other})).unwrap();
+    let mut plain = Engine::default();
+    let expected = plain.execute("session.open", &json!({"path": song})).unwrap();
+
+    let mut e = Engine::default();
+    let (request, progress) = (OpenRequest::new(&e, &song), std::sync::Arc::new(OpenProgress::default()));
+    assert_eq!((progress.sources(), progress.fraction()), (None, 0.0));
+    let watched = std::sync::Arc::clone(&progress);
+    let loaded = std::thread::spawn(move || request.read(&watched)).join().unwrap().unwrap();
+    assert!(progress.sources().is_some_and(|(done, all)| done == all && all > 0));
+    assert_eq!(progress.fraction(), 1.0);
+    e.offer_session(loaded);
+    // Another session's file is read, not swapped for the one offered.
+    e.execute("session.open", &json!({"path": other})).unwrap();
+    assert!(e.session().tracks.is_empty());
+    std::fs::write(&song, b"not a session").unwrap();
+    assert_eq!(e.execute("session.open", &json!({"path": song})).unwrap(), expected);
+    assert_eq!(e.session().tracks, plain.session().tracks);
+    assert_eq!((&e.path, &e.session().folder), (&plain.path, &plain.session().folder));
+    assert!(e.session().sources.iter().all(|x| e.session().pool.contains(x.id)));
+    assert!(!e.is_dirty());
+    // Taken once: the next open reads the (now broken) file.
+    assert!(e.execute("session.open", &json!({"path": song})).is_err());
+
+    let progress = OpenProgress::default();
+    progress.cancel();
+    let stopped = OpenRequest::new(&e, &other).read(&progress).err().unwrap().to_string();
+    assert!(stopped.contains("cancelled"), "{stopped}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn import_audio_refuses_a_non_audio_target() {
     let dir = std::env::temp_dir().join(format!("sc-import-non-audio-target-{}", std::process::id()));
@@ -644,6 +684,50 @@ fn import_surround_creates_a_matching_track() {
             }
         }
     }
+}
+
+#[test]
+fn an_imported_file_gets_a_track_with_the_speakers_it_names() {
+    let imported = |mask: u32, channels: usize| {
+        let layout = craft_audio::ChannelLayout::from_mask_and_channels(mask, u16::try_from(channels).unwrap());
+        let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 32]; channels] };
+        let bytes = craft_audio::encode(&buf, &EncodeOptions::default().with_layout(layout)).unwrap();
+        let mut e = Engine::default();
+        crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, None, 0).unwrap();
+        e.session().tracks[0].format
+    };
+    // A WAV file names one speaker per channel, except those of Ambisonics and the .6 beds. 6.1 is
+    // also what seven channels without names are read as, so it isn't taken at its word.
+    let named = |f: &ChannelFormat| f.channel_mask().count_ones() as usize == f.channels() && *f != ChannelFormat::Surround61;
+    for format in ChannelFormat::ALL.into_iter().filter(named) {
+        assert_eq!(imported(format.channel_mask(), format.channels()), format, "as a bounce in this format is written");
+    }
+    // A bed with its surrounds named as sides is no format of its own, with or without heights.
+    assert_eq!(imported(0x60F, 6), ChannelFormat::Surround51);
+    assert_eq!(imported(0x560F, 8), ChannelFormat::Atmos512);
+    assert_eq!(imported(0x2_D60F, 10), ChannelFormat::Atmos514);
+}
+
+/// Export Clips and Save name a file's speakers from its channel count alone: seven are named as 6.1.
+#[test]
+fn a_7_0_clip_comes_back_as_7_0() {
+    let dir = std::env::temp_dir().join(format!("sc-7-0-back-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let layout = craft_audio::ChannelLayout::from_mask(ChannelFormat::Surround70.channel_mask());
+    let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 4_800]; 7] };
+    std::fs::write(dir.join("bed.wav"), craft_audio::encode(&buf, &EncodeOptions::default().with_layout(layout)).unwrap()).unwrap();
+    let mut e = Engine::default();
+    let clip = e.execute("file.import_audio", &json!({"path": dir.join("bed.wav")})).unwrap()["imported"][0]["clip"].clone();
+    e.execute("file.export_clips", &json!({"dir": dir.join("Out"), "clips": [clip]})).unwrap();
+    e.execute("session.save_as", &json!({"path": dir.join("Song.scraft")})).unwrap();
+    for folder in ["Out", "Audio Files"] {
+        let file = std::fs::read_dir(dir.join(folder)).unwrap().next().unwrap().unwrap().path();
+        e.execute("file.import_audio", &json!({"path": file})).unwrap();
+    }
+    let formats: Vec<_> = e.session().tracks.iter().map(|t| t.format).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(formats, [ChannelFormat::Surround70; 3], "the import, its export, its file in the session");
 }
 
 #[test]
