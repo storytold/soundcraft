@@ -154,3 +154,25 @@ fn a_paste_clears_the_gaps_between_its_clips() {
     e.execute("edit.paste", &json!({"tracks": [b.0], "at": 10_000})).unwrap();
     assert!(spans(&e).contains(&whole[0]), "{:?}", spans(&e));
 }
+
+/// A clip that Repeat to Fill clears out of a pause, or before the end of the range, leaves the clip selection too.
+#[test]
+fn repeat_to_fill_drops_the_clips_it_clears_from_the_selection() {
+    let mut s = Session::default();
+    let a = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A"));
+    let b = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("B"));
+    for (t, start, len) in [(a, 1_000, 1_000), (a, 4_000, 1_000), (b, 0, 100_000)] {
+        let id = s.new_clip_id();
+        ops::place_clip(&mut s, t, Clip::audio(id, "c", SourceId(1), 0, start, len));
+    }
+    // Clips of B that lie in the pause between the repeats, and in the one after the last repeat.
+    let (mid, tail) = (s.new_clip_id(), s.new_clip_id());
+    ops::place_clip(&mut s, b, Clip::audio(mid, "m", SourceId(1), 0, 12_500, 500));
+    ops::place_clip(&mut s, b, Clip::audio(tail, "t", SourceId(1), 0, 21_500, 100));
+    let kept = s.track(b).unwrap().clips()[0].id;
+    s.edit.selected_clips = vec![kept, mid, tail];
+    let mut e = Engine::new(s);
+    e.execute("edit.copy", &json!({"tracks": [a.0], "start": 0, "end": 6_000})).unwrap();
+    e.execute("edit.paste_repeat_to_fill", &json!({"tracks": [b.0], "start": 10_000, "end": 22_000})).unwrap();
+    assert_eq!(e.session().edit.selected_clips, [kept]);
+}

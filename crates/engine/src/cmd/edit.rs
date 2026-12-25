@@ -634,6 +634,8 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
             ops::clear_range(s, *t, soundcraft_time::Range::new(end, filled), false);
         }
     }
+    // The pasted spans and the cleared pauses can remove selected clips.
+    retain_existing_clip_selection(s);
     e.clipboard = cb;
     Ok(json!({"repeats": n}))
 }
