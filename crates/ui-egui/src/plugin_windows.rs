@@ -226,7 +226,7 @@ impl SoundApp {
         let plugin = slot_plugin(self, at).unwrap_or_default();
         let name = crate::mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |info| info.name);
         let status = format!("{name}: {reason}");
-        self.ui.status = status;
+        self.ui.say(status);
     }
 
     /// Closes `at`'s plugin window, if open, and sends focus back to the slot it was opened from.

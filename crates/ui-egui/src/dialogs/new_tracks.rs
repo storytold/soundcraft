@@ -47,6 +47,15 @@ impl Default for NewTrackRow {
 }
 
 impl NewTrackRow {
+    /// Changes the row's kind. A timebase that is the old kind's default becomes the new kind's; another one was chosen
+    /// and stays.
+    fn set_kind(&mut self, next: TrackKind) {
+        if TrackKind::from_id(&self.kind).is_some_and(|old| self.timebase == default_timebase(old)) {
+            self.timebase = default_timebase(next).to_string();
+        }
+        set_new_track_kind(&mut self.kind, &mut self.name, next);
+    }
+
     /// Builds one `track.new` row without values belonging to hidden controls.
     fn params(&self) -> Value {
         let mut params = json!({"count": self.count, "kind": self.kind, "name": self.name});
@@ -150,7 +159,7 @@ impl NewTracks {
                         let kinds: Vec<TrackKind> = picker_kinds().map(|(_, k)| k).collect();
                         let index = kinds.iter().position(|k| k.id() == row.kind).unwrap_or(0);
                         if let Some(next) = kinds.get(cycle_index(index, kinds.len(), forward)) {
-                            set_new_track_kind(&mut row.kind, &mut row.name, *next);
+                            row.set_kind(*next);
                         }
                     }
                     _ => return true,
@@ -230,7 +239,7 @@ impl NewTracks {
                                 }
                                 previous = Some(group);
                                 if ui.selectable_label(row.kind == k.id(), crate::localization::text(k.label())).clicked() {
-                                    set_new_track_kind(&mut row.kind, &mut row.name, k);
+                                    row.set_kind(k);
                                 }
                             }
                         })
@@ -372,6 +381,11 @@ fn has_timebase(kind: &str) -> bool {
     !matches!(TrackKind::from_id(kind), Some(TrackKind::Video))
 }
 
+/// The timebase a new track of this kind has when `track.new` is given none.
+fn default_timebase(kind: TrackKind) -> &'static str {
+    if kind.is_midi() { "ticks" } else { "samples" }
+}
+
 /// Moves one position through a circular choice list in either direction.
 fn cycle_index(index: usize, len: usize, forward: bool) -> usize {
     if forward {
@@ -495,6 +509,45 @@ mod tests {
                 assert_eq!((row.kind.as_str(), row.name.as_str()), (want.id(), want.default_name()), "{key:?} step {i}");
             }
         }
+    }
+
+    /// A track made in this window has the timebase that `track.new` gives its kind by itself: ticks for MIDI and
+    /// instrument tracks.
+    #[test]
+    fn a_kind_chosen_in_the_list_or_with_the_keys_brings_its_own_timebase() {
+        for (kind, keys) in TrackKind::ALL.into_iter().flat_map(|kind| [(kind, false), (kind, true)]) {
+            let mut h = harness();
+            if keys {
+                let steps = expected_order().iter().cycle().skip_while(|k| **k != TrackKind::Audio).position(|k| *k == kind).unwrap();
+                for _ in 0..steps {
+                    chord(&mut h, Modifiers { command: true, mac_cmd: true, ..Default::default() }, Key::ArrowDown);
+                }
+            } else {
+                h.get_by_value("Audio Track").click();
+                h.run_steps(2);
+                // Where the list is shorter than its rows, a click on a row that is cut off misses.
+                h.get_by_role_and_label(Role::Button, kind.label()).scroll_to_me();
+                h.run_steps(4);
+                h.get_by_role_and_label(Role::Button, kind.label()).click();
+                h.run_steps(2);
+            }
+            h.get_by_role_and_label(Role::Button, "Create").click();
+            h.run_steps(2);
+            h.state_mut().engine.execute("track.new", &json!({"kind": kind.id()})).unwrap();
+            let made: Vec<_> = h.state().engine.session().tracks.iter().map(|t| (t.kind, t.ticks_timebase)).collect();
+            assert_eq!(made[0], made[1], "{}, with the keys: {keys}", kind.label());
+        }
+    }
+
+    /// A timebase chosen for the row stays when its kind changes.
+    #[test]
+    fn a_chosen_timebase_stays_when_the_kind_changes() {
+        let mut h = harness();
+        let cmd = Modifiers { command: true, mac_cmd: true, ..Default::default() };
+        chord(&mut h, Modifiers { alt: true, ..cmd }, Key::ArrowDown);
+        assert_eq!(tracks(&h).rows[0].timebase, "ticks", "chosen for an audio track");
+        chord(&mut h, cmd, Key::ArrowDown);
+        assert_eq!((tracks(&h).rows[0].kind.as_str(), tracks(&h).rows[0].timebase.as_str()), ("aux", "ticks"));
     }
 
     /// Every selectable label retains its column's maximum measured width.

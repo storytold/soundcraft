@@ -67,6 +67,10 @@ const INSTRUMENT_WARM_UP_SECONDS: f64 = 0.25;
 /// milliseconds after its first block.
 const INSTRUMENT_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How long hosted inserts run on silence before a render, in seconds: long enough for a plugin that
+/// glides to a new value to arrive.
+const INSERT_SETTLE_SECONDS: f64 = 0.5;
+
 /// [`render_range`] or [`render_bus`] of any length, a block at a time.
 pub struct RangeRender {
     eng: MixEngine,
@@ -126,12 +130,14 @@ impl RangeRender {
         }
     }
 
-    /// Warms the instruments up, then gives the plugins main-thread time, so what they queued
-    /// while processing is delivered before the block that follows. True when that changed a
-    /// latency.
+    /// Warms the instruments up and lets the inserts settle on their first values, then gives the
+    /// plugins main-thread time, so what they queued while processing is delivered before the block
+    /// that follows. True when that changed a latency.
     fn warm_up(&mut self, s: &Session) -> bool {
-        self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
-        self.eng.idle_plugins()
+        let changed = self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
+        let range = Range::new(self.start, self.start.saturating_add(i64::try_from(self.total).unwrap_or(i64::MAX)));
+        let settled = self.eng.settle_inserts(s, self.bus, range, INSERT_SETTLE_SECONDS);
+        self.eng.idle_plugins() || changed || settled
     }
 
     /// Renders one more block of the mix of `s` (the session given to [`RangeRender::new`]) and
@@ -145,15 +151,15 @@ impl RangeRender {
         // No UI idle loop reaches a bounce: before the warm-up or first block renders anything,
         // sync the fresh engine (its plugins only come into existence here) and flush each
         // plugin's UI-thread work, so a queued VST3 connection message is delivered first (#1358).
-        // The warm-up processes the instruments, so flush again before the first block. The
+        // The warm-up processes instruments and inserts, so flush again before the first block. The
         // post-block `idle_plugins` below then carries every later block, the last included.
         // Drive the render on the host's registered UI thread, as the app's bounce slices and
         // the CLI do: anywhere else the delivery stays queued.
         let mut warm_up_changed_latency = false;
         if self.done == 0 {
             self.eng.ensure_synced(s);
-            self.eng.idle_plugins();
-            warm_up_changed_latency = self.warm_up(s);
+            warm_up_changed_latency = self.eng.idle_plugins();
+            warm_up_changed_latency |= self.warm_up(s);
         }
         self.render(s, self.start + self.done as i64, n);
         // Hosted plugins may only find their latency once they process, and apply it when they

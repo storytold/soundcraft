@@ -15,10 +15,10 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let shown = ins.map(shown_name);
     // A filled slot's name starts with the plugin name it shows.
     let whose = crate::localized_format!("Instrument for {}", track.name);
-    let name = shown.as_ref().map_or_else(|| whose.clone(), |(name, _)| format!("{name}, {whose}"));
+    let name = shown.map_or_else(|| whose.clone(), |name| format!("{name}, {whose}"));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
     match shown {
-        Some((name, color)) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, name, color, None),
+        Some(name) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, name, t.text, None),
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
     }
     let used = ins.is_some();
@@ -85,10 +85,9 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Instrument(id));
 }
 
-/// What the slot of `plugin` shows, and in which colour: its short name, or its id, dimmed, when it isn't installed here.
-pub(crate) fn shown_name(plugin: &soundcraft_model::Insert) -> (&str, Color32) {
-    let t = Tokens::current();
-    plugin_info(&plugin.plugin).map_or((plugin.plugin.as_str(), t.text_dim), |info| (info.short_name, t.text))
+/// What the slot of `plugin` shows: its short name, or its id when it isn't installed here.
+pub(crate) fn shown_name(plugin: &soundcraft_model::Insert) -> &str {
+    plugin_info(&plugin.plugin).map_or(plugin.plugin.as_str(), |info| info.short_name)
 }
 
 /// The whole name of `plugin`, for a hover text: its id when it isn't installed here.
@@ -132,7 +131,12 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
                 p.rect(field, 1.0, fill, Stroke::new(1.0, border), StrokeKind::Inside);
             }
             if let Some(letter) = letter {
-                let ink = if pre_fader && !muted { t.text_dark } else { color };
+                // A muted pre-fader letter stands on black, whatever the slot under it.
+                let ink = match (pre_fader, muted) {
+                    (true, false) => t.text_dark,
+                    (true, true) => t.mute,
+                    _ => color,
+                };
                 p.text(pos2(r.min.x + 2.5, r.center().y), Align2::LEFT_CENTER, letter, bold(NAME_SIZE), ink);
             } else {
                 let at = at + vec2(0.0, 0.5);
@@ -168,8 +172,8 @@ pub(super) fn used_slot(p: &egui::Painter, r: Rect, faces: [Color32; 2], mark: M
         let well = level_icon(r);
         p.rect_filled(well, 1.0, Color32::BLACK);
         let inner = well.shrink(1.0);
-        p.rect_filled(inner, 0.0, Color32::from_rgb(36, 38, 8));
-        p.rect_filled(inner.with_min_y(inner.max.y - inner.height() * k.clamp(0.0, 1.0)), 0.0, Color32::from_rgb(51, 49, 11));
+        p.rect_filled(inner, 0.0, t.readouts.level);
+        p.rect_filled(inner.with_min_y(inner.max.y - inner.height() * k.clamp(0.0, 1.0)), 0.0, t.readouts.level_fill);
         text.max.x = well.min.x - 1.0;
     }
     let g = p.layout_no_wrap(name.to_string(), bold(NAME_SIZE), color);
@@ -194,8 +198,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     let resp = ui.interact(r, ui.scope_id().with(("ins", id.0, slot)), super::insert_drag::sense(ins.is_some()));
     // A short track's square is all mark: it stays one button, with the list on right-click.
     let dot = (ins.is_some() && r.width() >= COMPACT_SLOT).then(|| insert_dot(ui, track, slot, r));
-    let info = ins.as_ref().and_then(|i| plugin_info(&i.plugin));
-    let name = ins.as_ref().map(|i| info.map_or(i.plugin.as_str(), |p| p.short_name)).unwrap_or_default();
+    let name = ins.as_ref().map(shown_name).unwrap_or_default();
     resp.widget_info(|| {
         let mut w = egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Insert {} for {}", slot_letter(slot), track.name));
         w.current_text_value = ins
@@ -207,8 +210,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
         Some(i) => {
             let faces = if i.bypass { t.slot_bypassed } else { t.slot_face };
-            let color = if info.is_some() { t.text } else { t.text_dim };
-            used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None);
+            used_slot(ui.painter(), r, faces, Mark::Dot, name, t.text, None);
         }
     }
     let used = ins.is_some();

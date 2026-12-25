@@ -226,6 +226,17 @@ pub(crate) fn named_text_field(resp: egui::Response, name: &str) -> egui::Respon
     resp
 }
 
+/// Give the slider `resp` the value the window shows for it ("On", "-6 dB"): without it a screen reader reads the bare
+/// number.
+pub(crate) fn say_value(resp: &Response, shown: impl FnOnce() -> String) {
+    let _ = resp.ctx.accesskit_node_builder(resp.id, |node| {
+        // While its number box has the focus, `resp` is that box, which says what is typed in it.
+        if node.role() == egui::accesskit::Role::Slider {
+            node.set_value(shown());
+        }
+    });
+}
+
 /// A toolbar button with an icon; `on` draws the blue selected state.
 pub fn icon_button(ui: &mut Ui, size: egui::Vec2, icon: &str, on: bool, tip: &str) -> Response {
     let t = Tokens::current();
@@ -273,8 +284,11 @@ pub fn text_toggle(ui: &mut Ui, size: egui::Vec2, text: &str, on: bool, on_color
     let t = Tokens::current();
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, tip));
-    key(ui.painter(), r, &resp, if on { on_color } else { key_fill(&resp) });
-    let col = if on { t.text_on(on_color) } else { t.text };
+    // A see-through accent is blended with the panel colour here: the key also sits on other colours, such as the
+    // toolbar's, and its letters must read there too.
+    let lit = crate::theme::composite(on_color, t.panel_bg);
+    key(ui.painter(), r, &resp, if on { lit } else { key_fill(&resp) });
+    let col = if on { t.text_on(lit) } else { t.text };
     ui.painter().text(r.center(), Align2::CENTER_CENTER, text, bold((size.y * 0.62).clamp(8.0, 13.0)), col);
     resp.on_hover_text(tip)
 }
@@ -282,20 +296,14 @@ pub fn text_toggle(ui: &mut Ui, size: egui::Vec2, text: &str, on: bool, on_color
 /// Record-enable button (red dot); the caller owns track arming and command dispatch.
 pub fn rec_toggle(ui: &mut Ui, size: egui::Vec2, on: bool, tip: &str) -> Response {
     let t = Tokens::current();
-    let style = button_style(t.rec, Color32::from_rgb(218, 112, 106), 2);
+    let style = button_style(t.rec, t.rec_light, 2);
     let resp = IconButton::new(tip, size, &style).selected(on).single_shape_frame().show(ui, |ui, r, tint| {
         key_light(ui.painter(), r.shrink(1.0));
         let rad = size.y * 0.24;
         if on {
             ui.painter().circle_filled(r.center(), rad, tint);
         } else {
-            rounded_vgradient(
-                ui.painter(),
-                Rect::from_center_size(r.center(), Vec2::splat(2.0 * rad)),
-                2.0 * rad,
-                tint,
-                Color32::from_rgb(176, 76, 72),
-            );
+            rounded_vgradient(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(2.0 * rad)), 2.0 * rad, tint, t.rec_deep);
         }
         ui.painter().circle_stroke(r.center(), rad, Stroke::new(1.0, Color32::from_black_alpha(90)));
     });
@@ -335,6 +343,11 @@ pub(crate) struct SelectorLabels<'a> {
 /// A selector whose accessible name is unique (for example per track), with its current value
 /// published separately in the accessibility tree.
 pub(crate) fn selector_box_named(ui: &mut Ui, width: f32, height: f32, text: &str, color: Color32, labels: SelectorLabels<'_>) -> Response {
+    selector_box_hovering(ui, width, height, text, [color; 2], labels)
+}
+
+/// [`selector_box_named`] whose text is `colors[0]`, or `colors[1]` while the pointer is on it.
+pub(crate) fn selector_box_hovering(ui: &mut Ui, width: f32, height: f32, text: &str, colors: [Color32; 2], labels: SelectorLabels<'_>) -> Response {
     let t = Tokens::current();
     // `text` and `value` can be user-defined route or group names (a bus called "Read"), so they
     // are shown unchanged. Callers pass every label already translated.
@@ -348,6 +361,7 @@ pub(crate) fn selector_box_named(ui: &mut Ui, width: f32, height: f32, text: &st
         info
     });
     key(ui.painter(), r, &resp, key_fill(&resp));
+    let color = colors[usize::from(resp.hovered())];
     let tr = Rect::from_min_max(pos2(r.max.x - height * 0.8, r.min.y), r.max);
     icons::draw(ui.painter(), tr.shrink(height * 0.15), "triangle_down", t.text_dim);
     let text_rect = Rect::from_min_max(r.min + vec2(3.0, 1.0), pos2(tr.left() - 2.0, r.bottom() - 1.0));
@@ -976,20 +990,21 @@ pub fn surround_panner(
     }
     let to_screen = |x: f32, y: f32| pos2(c.x + x * half, c.y - y * half);
     let painter = ui.painter_at(r.expand(1.0));
-    painter.rect(r, CornerRadius::same(2), Color32::from_rgb(14, 18, 22), Stroke::new(1.0, Color32::from_rgb(70, 74, 80)), StrokeKind::Inside);
-    let grid = Stroke::new(1.0, Color32::from_rgb(38, 44, 50));
+    let colours = t.surround;
+    painter.rect(r, CornerRadius::same(2), colours.panner, Stroke::new(1.0, colours.panner_edge), StrokeKind::Inside);
+    let grid = Stroke::new(1.0, colours.panner_grid);
     painter.line_segment([to_screen(-1.0, 0.0), to_screen(1.0, 0.0)], grid);
     painter.line_segment([to_screen(0.0, -1.0), to_screen(0.0, 1.0)], grid);
     painter.rect_stroke(Rect::from_two_pos(to_screen(-1.0, -1.0), to_screen(1.0, 1.0)), 0.0, grid, StrokeKind::Middle);
     // "Front" marker.
-    painter.line_segment([pos2(c.x - 5.0, r.min.y + 2.0), pos2(c.x + 5.0, r.min.y + 2.0)], Stroke::new(2.0, Color32::from_rgb(90, 110, 130)));
+    painter.line_segment([pos2(c.x - 5.0, r.min.y + 2.0), pos2(c.x + 5.0, r.min.y + 2.0)], Stroke::new(2.0, colours.front));
     for s in speakers {
         let (x, y) = if s.height { (s.x * 0.55, s.y * 0.55) } else { (s.x, s.y) };
         let p = to_screen(x, y);
         if s.height {
-            painter.circle_stroke(p, 2.5, Stroke::new(1.0, Color32::from_rgb(150, 150, 170)));
+            painter.circle_stroke(p, 2.5, Stroke::new(1.0, colours.height_mark));
         } else {
-            painter.circle_filled(p, 3.0, Color32::from_rgb(170, 170, 176));
+            painter.circle_filled(p, 3.0, colours.speaker_mark);
         }
         if size >= 70.0 && !s.height {
             let inward = vec2(-(x.signum() * if x.abs() > 0.5 { 1.0 } else { 0.0 }), if y.abs() > 0.5 { y.signum() } else { 0.0 });
@@ -1001,9 +1016,9 @@ pub fn surround_panner(
     let pp = to_screen(px, py);
     let div = edit.divergence.unwrap_or(divergence);
     if div > 0.01 {
-        painter.circle(pp, 5.0 + div * half, Color32::from_rgba_unmultiplied(80, 160, 230, 28), Stroke::new(1.0, Color32::from_rgb(70, 130, 190)));
+        painter.circle(pp, 5.0 + div * half, colours.spread, Stroke::new(1.0, colours.spread_edge));
     }
-    painter.circle(pp, 5.0, t.counter_text, Stroke::new(1.0, Color32::BLACK));
+    painter.circle(pp, 5.0, colours.puck, Stroke::new(1.0, Color32::BLACK));
     if resp.has_focus() || depth.has_focus() {
         focus_ring(ui.painter(), r);
     }
@@ -1026,11 +1041,11 @@ pub fn surround_panner(
         }
         let track = Rect::from_min_max(pos2(sr.min.x + 16.0, sr.center().y - 2.0), pos2(sr.max.x - 2.0, sr.center().y + 2.0));
         ui.painter().text(pos2(sr.min.x + 1.0, sr.center().y), Align2::LEFT_CENTER, label, regular(8.0), t.text_dim);
-        ui.painter().rect_filled(track, 1.0, Color32::from_rgb(24, 26, 30));
+        ui.painter().rect_filled(track, 1.0, colours.rail);
         ui.painter().rect_filled(
             Rect::from_min_max(track.min, pos2(track.min.x + track.width() * v.clamp(0.0, 1.0), track.max.y)),
             1.0,
-            t.counter_text,
+            colours.puck,
         );
         let mut pointer = None;
         if sresp.double_clicked() {
