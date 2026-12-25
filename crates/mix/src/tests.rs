@@ -3218,6 +3218,34 @@ fn offline_renders_follow_a_latency_reported_after_the_first_block() {
     }
 }
 
+/// A fader that opens only after the range ends doesn't make its track heard in the range, even when another
+/// track's latency makes the render run on past the range's end.
+#[test]
+fn a_fader_that_opens_in_the_latency_flush_is_not_heard() {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    let n = 4096;
+    s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; n]; 2] })));
+    let mut tracks = Vec::new();
+    for _ in 0..2 {
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let cid = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "tone", SourceId(903), 0, 0, n as i64));
+        tracks.push(t);
+    }
+    let (late, shut) = (tracks[0], tracks[1]);
+    s.track_mut(late).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.late"));
+    let point = |at: i64, value: f32| soundcraft_model::AutomationPoint { at, value };
+    s.track_mut(shut).unwrap().lane_mut(&AutoParam::Volume).points = vec![point(0, -144.0), point(n as i64 - 1, -144.0), point(n as i64, 0.0)];
+    let mut r = RangeRender::new(&s, None, Range::new(0, n as i64), 512);
+    r.engine().set_external_instances(true);
+    r.engine().adopt(vec![PreparedInstance { track: late, slot: 0, id: "clap:test.late".into(), ch: 2, plugin: Box::new(LateLatency::new(240)) }]);
+    while r.next_block(&s).is_some() {}
+    assert!(r.rendered().end > n as i64, "the render runs on past the range");
+    let heard = r.tracks_heard(&s);
+    assert!(heard.contains(&late) && !heard.contains(&shut), "{heard:?}");
+}
+
 /// A delay whose length changes while it plays, as `latency` says: like a look-ahead being turned.
 struct MovingDelay {
     inner: Box<dyn Plugin>,

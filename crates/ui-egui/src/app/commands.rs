@@ -402,7 +402,7 @@ impl SoundApp {
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
                 }
-                bounce::explain_failed_plugins(self, &v);
+                bounce::explain_what_is_missing(self, &v);
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
                     "edit.paste" => self.announce_paste(&v),

@@ -82,12 +82,10 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
                 done.peak_db,
                 done.lufs
             );
+            let missing: Vec<(&str, &str)> = done.missing_audio.iter().map(|m| (m.audio.as_str(), m.track.as_str())).collect();
             let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();
-            match failed_plugins(&failed) {
-                // First, so a narrow window doesn't cut it off.
-                Some(failed) => format!("{failed} {bounced}"),
-                None => bounced,
-            }
+            // First, so a narrow window doesn't cut it off.
+            [missing_audio(&missing), failed_plugins(&failed), Some(bounced)].into_iter().flatten().collect::<Vec<_>>().join(" ")
         }
         Err(e) => crate::localization::error_text(&e.to_string()),
     };
@@ -174,12 +172,43 @@ fn failed_plugins(failed: &[(&str, &str)]) -> Option<String> {
     }
 }
 
-/// Puts the plugins that a command's `reply` says dropped out of what it rendered on the status line.
-pub(crate) fn explain_failed_plugins(app: &mut SoundApp, reply: &Value) {
-    let named = reply["failed_plugins"].as_array().into_iter().flatten();
-    let failed: Vec<(&str, &str)> = named.filter_map(|f| Some((f["plugin"].as_str()?, f["track"].as_str()?))).collect();
-    if let Some(status) = failed_plugins(&failed) {
-        app.ui.say(status);
+/// The status line about audio (each with its track) that a bounce was rendered without.
+fn missing_audio(missing: &[(&str, &str)]) -> Option<String> {
+    match missing {
+        [] => None,
+        [(name, track)] => Some(crate::localized_format!(
+            "The audio file of {name} on {track} is missing, so this was rendered without it.",
+            name = name,
+            track = track
+        )),
+        many => {
+            let named = many.iter().take(soundcraft_engine::io::NAMED_MISSING_AUDIO);
+            let names: Vec<String> = named.map(|(name, track)| crate::localized_format!("{name} on {track}", name = name, track = track)).collect();
+            let more = many.len().saturating_sub(names.len());
+            let mut names = names.join(", ");
+            if more > 0 {
+                names = crate::localized_format!("{names} and {count} more", names = names, count = more);
+            }
+            Some(crate::localized_format!(
+                "{count} audio files are missing, so this was rendered without them: {names}.",
+                count = many.len(),
+                names = names
+            ))
+        }
+    }
+}
+
+/// Puts what a command's `reply` says is missing from what it rendered on the status line.
+pub(crate) fn explain_what_is_missing(app: &mut SoundApp, reply: &Value) {
+    let listed = |list: &str, name: &str| -> Vec<(&str, &str)> {
+        let all = reply[list].as_array().into_iter().flatten();
+        all.filter_map(|x| Some((x[name].as_str()?, x["track"].as_str()?))).collect()
+    };
+    let missing = missing_audio(&listed("missing_audio", "audio"));
+    let failed = failed_plugins(&listed("failed_plugins", "plugin"));
+    let status: Vec<String> = [missing, failed].into_iter().flatten().collect();
+    if !status.is_empty() {
+        app.ui.say(status.join(" "));
     }
 }
 
