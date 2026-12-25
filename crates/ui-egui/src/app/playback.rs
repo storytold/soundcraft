@@ -5551,6 +5551,30 @@ mod tests {
         assert_eq!(app.engine.session().edit.selection, Range::new(48_000, 96_000));
     }
 
+    /// A cancelled take whose file couldn't be deleted is gone from the autosave by the time Cancel
+    /// returns: a crash right after must not bring the take back on the next launch.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_that_leaves_a_file_takes_the_plan_out_of_the_autosave_at_once() {
+        let take = take_file("cancel-autosave-left", 48_000);
+        let dir = take.parent().unwrap().to_path_buf();
+        // A folder with a file in it where the take is: removing it as a file fails for every user, root too.
+        std::fs::remove_file(&take).unwrap();
+        std::fs::create_dir(&take).unwrap();
+        std::fs::write(take.join("held"), "x").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = recording_into(&take, None);
+        app.autosave_dir = Some(root.path().to_path_buf());
+        app.queue_autosave(root.path().to_path_buf());
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        let plans = || std::fs::read_dir(root.path()).unwrap().flatten().filter(|d| d.path().join("recording.json").is_file()).count();
+        assert_eq!(plans(), 1, "the take is in the autosave while it records");
+        press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
+        assert!(take.exists() && app.ui.status.contains("take.wav"), "{}", app.ui.status);
+        assert_eq!(plans(), 0, "no take plan is left in the autosave");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A take file that cannot be removed is reported, not passed over: the take is still not
     /// placed, and the status line names the file.
     #[cfg(unix)]
