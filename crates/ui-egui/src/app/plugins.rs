@@ -96,19 +96,35 @@ impl SoundApp {
     }
 
     /// As [`Self::capture_plugin_states`], for `slots` only, with the edits made in their editors
-    /// that the next poll would have stored.
-    pub(crate) fn capture_plugin_states_of(&mut self, slots: &[(TrackId, usize)]) {
+    /// that the next poll would have stored. Returns the slots whose live state the session doesn't now hold, as
+    /// [`Self::capture_plugin_states_checked`] does. With `all_or_none`, none is stored when one of them is too large, or
+    /// can't be read while the session holds a state for it.
+    pub(crate) fn capture_plugin_states_of(&mut self, slots: &[(TrackId, usize)], all_or_none: bool) -> Vec<(TrackId, usize)> {
         if slots.is_empty() {
-            return;
+            return Vec::new();
         }
         self.editor_poll_due = true;
         self.apply_editor_edits();
+        let mut unstored = Vec::new();
         if let Some(p) = &self.player {
-            let states = p.capture_states_of(slots);
-            let _ = self.store_plugin_states(states);
+            let (states, unread) = p.capture_states_of_checked(slots);
+            let held = |t, slot| p.state_generation(t, slot).is_none_or(|g| g == self.engine.state_generation(t, slot));
+            let unread: Vec<(TrackId, usize)> = unread.into_iter().filter(|(t, slot)| held(*t, *slot)).collect();
+            // Some plugins never give their settings: one the session holds none for has none to lose.
+            let stored = all_or_none.then(|| self.plugin_states_in(&unread));
+            unstored.extend(unread.into_iter().filter(|at| stored.as_ref().is_none_or(|s| s.get(at).is_some_and(Option::is_some))));
+            if all_or_none {
+                let too_large = states.iter().filter(|(t, slot, data)| data.len() > soundcraft_model::b64::MAX_DECODED_BYTES && held(*t, *slot));
+                unstored.extend(too_large.map(|(t, slot, _)| (*t, *slot)));
+                if !unstored.is_empty() {
+                    return unstored;
+                }
+            }
+            unstored.extend(self.store_plugin_states(states));
         }
         let queued: Vec<TrackId> = slots.iter().filter(|(_, slot)| *slot == soundcraft_mix::INSTRUMENT_SLOT).map(|(t, _)| *t).collect();
         self.persist_queued_instrument_params(&queued);
+        unstored
     }
 
     /// Stores states read from live instances, returning the slots whose state couldn't be stored.

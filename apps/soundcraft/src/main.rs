@@ -27,6 +27,8 @@ mod launch_profile;
 mod logging;
 #[cfg(target_os = "macos")]
 mod native_menu;
+#[cfg(all(test, target_os = "macos"))]
+mod native_menu_tests;
 mod nightly_session;
 mod process_identity;
 mod switch;
@@ -118,6 +120,11 @@ impl eframe::App for App {
     /// Forward raw input to the shared app hook so scripted gestures and host-key protection behave like the desktop
     /// shell.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // First: the app's hook finds its scripted keys by their place after the host's input.
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &mut self.3 {
+            menu.raw_input(raw);
+        }
         #[cfg(any(target_os = "macos", windows))]
         drag_pointer::feed(ctx, raw);
         self.0.raw_input_hook(ctx, raw);
@@ -126,6 +133,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
         self.0.guarded(|app| app.ui(ui));
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &mut self.3 {
+            menu.after_ui(&mut self.0);
+        }
     }
     fn on_exit(&mut self) {
         if let Some(mut bounce) = self.0.bounce.take()
@@ -479,6 +490,13 @@ fn main() -> eframe::Result {
     if let Some(icon) = app_icon() {
         options.viewport = options.viewport.with_icon(icon);
     }
+    // The menu bar's key equivalents for the Mix window, whose input the app's hook doesn't see.
+    #[cfg(target_os = "macos")]
+    let other_viewports = std::sync::Arc::new(native_menu::OtherViewports::default());
+    #[cfg(target_os = "macos")]
+    {
+        options.viewport_hooks = Some(other_viewports.clone());
+    }
     // Before eframe creates the wgpu instance: on Windows DirectX 12 with FXC, or wgpu's OpenGL
     // backend when no DirectX 12 adapter but Windows' software renderer exists (see graphics.rs).
     #[cfg(target_os = "windows")]
@@ -600,7 +618,7 @@ fn main() -> eframe::Result {
         }
         // If the system menu bar cannot be built, keep the egui menu bar rather than fail to start.
         #[cfg(target_os = "macos")]
-        let menu = match native_menu::NativeMenu::new(&app, &cc.egui_ctx) {
+        let menu = match native_menu::NativeMenu::new(&app, &cc.egui_ctx, other_viewports) {
             Ok(m) => {
                 app.native_menu_bar = true;
                 Some(m)

@@ -595,6 +595,35 @@ mod tests {
         app.run("track.new", json!({})).unwrap();
     }
 
+    /// The OK an agent presses in a position form meanwhile is refused with the reason, not with what the status line said
+    /// before, and closing the form takes only the reason away.
+    #[test]
+    fn a_position_form_an_agent_answers_meanwhile_says_why_it_is_refused() {
+        use egui_kittest::kittest::Queryable;
+        let saved = Saved::new("position-form");
+        let mut app = app();
+        crate::menus::invoke_menu(&mut app, "setup.video_sync_offset", "Setup > Video Sync Offset...");
+        let mut h = harness(app);
+        h.run_steps(4);
+        assert_eq!(h.state().dialogs.open_name(), Some("video_sync_offset"));
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.event(egui::Event::Text("3".into()));
+        h.run_steps(2);
+        let _reading = start(h.state_mut(), &saved.song());
+        h.state_mut().ui.status = "Saved Song".into();
+        h.state_mut().remote_request = true;
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").click_accesskit();
+        h.run_steps(4);
+        let app = h.state_mut();
+        app.remote_request = false;
+        assert_eq!(app.dialogs.open_name(), Some("video_sync_offset"), "the form stays");
+        assert!(app.ui.status.contains("being opened"), "{}", app.ui.status);
+        assert_eq!(app.ui.announcement, app.ui.status);
+        app.dialogs.open = None;
+        h.run_steps(2);
+        assert_eq!(h.state().ui.status, "", "the reason went with the form");
+    }
+
     /// A new request, not the answer to the question, reads the session for itself.
     #[test]
     fn only_the_answer_takes_the_session_read_before_the_question() {
