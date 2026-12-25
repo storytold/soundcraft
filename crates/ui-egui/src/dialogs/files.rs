@@ -9,6 +9,10 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     {
         return false;
     }
+    // Refused while another session is being opened: the command says so, there is nothing to ask.
+    if id != "app.quit" && (app.opening.busy() || (app.remote_request && app.opening.pending())) {
+        return false;
+    }
     if app.engine.transport.recording {
         app.stop_play_unasked();
     }
@@ -44,7 +48,7 @@ pub fn run_or_ask(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
     if ask_to_save(app, id, &params) {
         return Ok(Value::Null);
     }
-    app.run(id, params)
+    crate::opening::run(app, id, params)
 }
 
 /// A path the engine needs as text (its commands take `"path": string`) that is not valid Unicode.
@@ -67,8 +71,11 @@ pub fn unicode(path: &std::path::Path) -> Result<&str, NotUnicode> {
 
 /// Opens a dropped, picked or command-line file by its extension: a session opens (asking to save
 /// first), an AAF or OMF opens the Session Data window, MIDI imports, and anything else imports as audio, decoded in the background so a long
-/// file doesn't freeze the window (#597). A name that is not valid Unicode goes on the status line.
+/// file doesn't freeze the window (#597). While a session is being opened, the file waits for it. A name that is not valid Unicode goes on the status line.
 pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
+    if app.opening.hold(path) {
+        return;
+    }
     let p = match unicode(path) {
         Ok(p) => p,
         Err(e) => {
@@ -145,15 +152,15 @@ pub(crate) fn opened(name: &str, missing: usize, take_note: Option<String>) -> S
     }
 }
 
-/// A path prompt for any command whose parameters start with a required `path` or `dir` (plus
-/// Print Score, whose path is optional), with a default file name from the command.
+/// A path prompt for any command whose parameters start with a required `path` or `dir` (plus Print
+/// Score and Session Info as Text, whose path is optional), with a default file name from the command.
 pub fn takes_path(id: &str) -> bool {
     path_key(id).is_some()
 }
 
 fn path_key(id: &str) -> Option<&'static str> {
     let spec = soundcraft_engine::command_specs().iter().find(|c| c.id == id)?;
-    if spec.params.starts_with("{path?") && id != "file.print_score" {
+    if spec.params.starts_with("{path?") && !matches!(id, "file.print_score" | "file.export_session_text") {
         None
     } else if spec.params.starts_with("{path") {
         Some("path")

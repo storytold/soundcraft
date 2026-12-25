@@ -267,6 +267,17 @@ fn bounce_does_not_publish_when_recording_is_queued_in_the_same_frame() {
     assert!(app.bounce.is_none());
     assert!(!path.exists());
     assert!(app.ui.status.contains("before recording"));
+    // Return to Zero turns a queued Record into RecordInto; that take cancels the bounce as well.
+    soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
+    assert!(app.bounce.is_some());
+    app.ui.status.clear();
+    app.engine.transport_requests.clear();
+    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::RecordInto(soundcraft_time::Range::new(0, 48_000)));
+    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::ReturnToZero);
+    soundcraft_ui_egui::bounce::step(app, &egui::Context::default());
+    assert!(app.bounce.is_none());
+    assert!(!path.exists());
+    assert!(app.ui.status.contains("before recording"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
