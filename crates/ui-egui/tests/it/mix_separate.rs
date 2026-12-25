@@ -210,6 +210,20 @@ fn keys_that_edit_clips_work_in_edit_only() {
     }
 }
 
+/// Over the MIDI editor, Cut is about the clip open there. The pointer in the Mix window isn't, wherever it is.
+#[test]
+fn cut_in_the_mix_window_takes_the_clips_selected_in_edit() {
+    let mut w = Windows::new();
+    w.app.run("window.midi_editor", json!({"value": true})).unwrap();
+    w.app.run("edit.select", json!({"tracks": ["Kick"], "start": 0, "end": 48_000 * 600})).unwrap();
+    w.frames(4);
+    let editor = w.ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("soundcraft-midi-body"))).expect("the MIDI editor is drawn");
+    w.click(mix());
+    w.frame(vec![Event::PointerMoved(editor.center())]);
+    w.press(Modifiers::COMMAND, Key::X);
+    assert!(w.kick_clips().is_empty(), "{:?}", w.app.ui.status);
+}
+
 #[test]
 fn a_text_field_in_the_separate_mix_window_keeps_its_keys() {
     let mut w = Windows::new();

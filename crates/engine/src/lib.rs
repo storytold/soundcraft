@@ -93,6 +93,13 @@ pub fn register_plugin_ui_thread() {
     soundcraft_vst3_host::register_ui_thread();
 }
 
+/// Lets go of the third-party plugins that were dropped on another thread, such as that of an audio
+/// stream that ended late: they wait for the UI thread. Call it there, once per frame.
+pub fn release_dropped_plugins() {
+    soundcraft_clap_host::release_dropped();
+    soundcraft_vst3_host::release_dropped();
+}
+
 /// Shuts the third-party plugin hosts down, running the module exit of every plugin binary they
 /// loaded. Call it at the end of `main`, once every plugin instance (mixer, player) is gone: a
 /// plugin that has been used can crash when its module exit only runs from an exit handler. It also
@@ -354,17 +361,16 @@ impl Clipboard {
         }
     }
 
-    /// The clipboard tracks that a paste onto `dest` tracks places clips from: the destination
-    /// tracks take them in turn, starting over when there are more of them.
-    fn placed_tracks(&self, dest: usize) -> std::collections::BTreeSet<usize> {
-        let n = self.tracks.len();
-        if n == 0 { Default::default() } else { (0..dest).map(|i| i % n).collect() }
+    /// The clipboard tracks that a paste onto `dest` tracks places clips from: they go to the
+    /// destination tracks one to one.
+    fn placed_tracks(&self, dest: usize) -> std::ops::Range<usize> {
+        0..dest.min(self.tracks.len())
     }
 
     /// The sources of the audio clips that a paste onto `dest` tracks places, of those that start
     /// less than `until` after the paste point.
     fn placed_sources(&self, dest: usize, until: Samples) -> std::collections::BTreeSet<soundcraft_model::SourceId> {
-        self.placed_tracks(dest).into_iter().flat_map(|i| self.tracks[i].iter().filter(|c| c.start < until).filter_map(Clip::source)).collect()
+        self.placed_tracks(dest).flat_map(|i| self.tracks[i].iter().filter(|c| c.start < until).filter_map(Clip::source)).collect()
     }
 
     /// Why the audio that a paste onto `dest` tracks places can't go into `s`, the session of the

@@ -196,10 +196,12 @@ pub fn session_view_id(edit: bool) -> egui::Id {
 /// Declares the session view `id`, drawn in this pass, as the window's document canvas. With nothing focused it is
 /// the window's key target: the edit chords, the clipboard events and the edit-mode keys stay in egui's input for
 /// SoundCraft's shortcuts, as do the arrows, Enter and the page keys. Tab and Shift+Tab stop at the view; with
-/// `keeps_tab` the focused view keeps them in egui's input, else they move on from it.
-pub(crate) fn host_canvas(ctx: &egui::Context, id: egui::Id, keeps_tab: bool) {
+/// `keeps_tab` and `keeps_shift_tab` the focused view keeps each in egui's input, else it moves on from it. The Shift of
+/// the press itself counts, also when it changed in the same frame.
+pub(crate) fn host_canvas(ctx: &egui::Context, id: egui::Id, (keeps_tab, keeps_shift_tab): (bool, bool)) {
     const KEYS: KeyUse = KeyUse::CANVAS.with_edits(EditSet::ALL).with_claims(&EDIT_MODE_KEYS);
     let keys = if keeps_tab { KEYS.with_keep(KeepKeys::Tab) } else { KEYS };
+    let keys = if keeps_shift_tab { keys } else { keys.with_shift_tab_leaves() };
     craft_ui::runtime::focus::host_canvas(ctx, id, keys);
 }
 
