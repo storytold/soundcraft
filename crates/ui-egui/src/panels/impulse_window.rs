@@ -12,10 +12,12 @@ use soundcraft_model::{Insert, TrackId};
 /// The built-in IR Reverb's plugin id.
 pub const REVERB: &str = "ir_reverb";
 
-/// What the window says about the response in `ins`: its name, length, width and rate, that its
-/// audio is missing, or that there is none.
-pub fn response_line(app: &SoundApp, ins: &Insert) -> String {
+/// What the window says about the response in `ins` on track `tid`: its name, length, width and
+/// rate, that its audio is missing, or that there is none.
+pub fn response_line(app: &SoundApp, tid: TrackId, ins: &Insert) -> String {
     let s = app.engine.session();
+    let main = soundcraft_mix::main_channels(s);
+    let stereo_track = s.track(tid).is_some_and(|t| soundcraft_mix::strip_processing_format(t, main).channels() == 2);
     let source = ins.sample.and_then(|id| s.source(id));
     let audio = ins.sample.and_then(|id| s.pool.get(id));
     match (source, audio) {
@@ -25,6 +27,8 @@ pub fn response_line(app: &SoundApp, ins: &Insert) -> String {
             let width = match a.buffer.num_channels() {
                 1 => "mono".to_string(),
                 2 => "stereo".to_string(),
+                4 if stereo_track => crate::localization::text("true stereo (LL, LR, RL, RR)").to_string(),
+                4 => crate::localization::text("true stereo, which only a stereo track plays in full").to_string(),
                 n => format!("{n} ch"),
             };
             format!("{} · {secs:.2} s · {width} · {:.1} kHz", src.name, f64::from(rate) / 1000.0)
@@ -59,7 +63,7 @@ pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
             let _ = app.run("mix.impulse_clear", json!({"track": tid.0, "slot": slot}));
         }
     });
-    let line = response_line(app, ins);
+    let line = response_line(app, tid, ins);
     let said = ui.label(egui::RichText::new(line).font(mono(11.0)).color(Tokens::current().text_dim));
     // A screen reader hears the new response when one is loaded or cleared.
     ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));

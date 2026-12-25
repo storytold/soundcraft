@@ -151,6 +151,78 @@ fn an_audio_file_dropped_on_the_window_becomes_the_response() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// One mono file of a true-stereo set: a click half a second long at 48 kHz.
+fn part(path: &Path, sample_rate: u32) {
+    let mut one = vec![0.0_f32; 24_000];
+    one[480] = 0.8;
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int24);
+    std::fs::write(path, craft_audio::encode(&AudioBuffer { sample_rate, channels: vec![one] }, &opts).unwrap()).unwrap();
+}
+
+/// Drops `files` together on the open window.
+fn drop_together(h: &mut Harness<'_, SoundApp>, files: &[PathBuf]) {
+    let (r, ..) = h.state().impulse_drop_targets[0];
+    h.state_mut().synthetic.push(Event::PointerMoved(r.center()));
+    for _ in 0..3 {
+        step(h);
+    }
+    for file in files {
+        h.input_mut().dropped_files.push(Arc::new(Dropped(file.clone())));
+    }
+    for _ in 0..4 {
+        step(h);
+    }
+}
+
+#[test]
+fn a_true_stereo_set_dropped_together_becomes_one_response() {
+    let dir = std::env::temp_dir().join(format!("sc-impulse-window-set-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = ["R.R", "R.L", "L.R", "L.L"].map(|end| dir.join(format!("hall.{end}.wav")));
+    files.iter().for_each(|f| part(f, 48_000));
+    let (mut h, kick) = harness(None);
+    let sources = h.state().engine.session().sources.len();
+    drop_together(&mut h, &files);
+    assert_eq!(loaded(&h, kick).as_deref(), Some("hall"));
+    assert_eq!(h.state().engine.session().sources.len(), sources + 1);
+    assert!(h.state_mut().take_dropped_files().is_empty(), "the other three were not left for the shell to import");
+    // The Kick is mono, so the window says that it doesn't get all of the room; a stereo track does.
+    let _ = h.get_by_label("hall · 0.50 s · true stereo, which only a stereo track plays in full · 48.0 kHz");
+    let app = h.state();
+    let s = app.engine.session();
+    let reverb = s.track(kick).unwrap().mixer.inserts[0].clone().unwrap();
+    let pad = s.track_by_name("Pad").unwrap().id;
+    let line = soundcraft_ui_egui::panels::impulse_window::response_line(app, pad, &reverb);
+    assert_eq!(line, "hall · 0.50 s · true stereo (LL, LR, RL, RR) · 48.0 kHz");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The files of a refused set are no more clips than those of one that loads. What else was dropped
+/// with it, another set too, is left to the shell as ever.
+#[test]
+fn a_refused_true_stereo_set_is_not_left_to_the_import_and_other_files_are() {
+    let dir = std::env::temp_dir().join(format!("sc-impulse-window-refused-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(format!("{name}.wav"));
+    let mut files = ["hall.L.L", "cave.L.L", "hall.L.R", "speech", "cave.L.R", "hall.R.R"].map(file).to_vec();
+    files.iter().for_each(|f| part(f, 48_000));
+    let (mut h, kick) = harness(None);
+    let others = ["cave.L.L", "speech", "cave.L.R"].map(file);
+    // One of the four is missing, then it is there at another sample rate.
+    for why in ["lacks hall.R.L.wav", "96000 Hz"] {
+        drop_together(&mut h, &files);
+        assert_eq!(loaded(&h, kick), None);
+        assert!(h.state().ui.status.contains(why), "{}", h.state().ui.status);
+        let left: Vec<PathBuf> = h.state_mut().take_dropped_files().iter().map(|f| f.path().to_path_buf()).collect();
+        assert_eq!(left, others, "{why}");
+        part(&file("hall.R.L"), 96_000);
+        files.push(file("hall.R.L"));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn the_picture_dims_what_length_leaves_out() {
     let mut ins = soundcraft_model::Insert::new("ir_reverb");
