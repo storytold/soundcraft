@@ -4,6 +4,9 @@ use super::midi::{MAX_MIDI_METERS, MAX_MIDI_TEMPOS, MAX_MIDI_TRACKS, import_midi
 use super::{AudioBuffer, Clip, ClipContent, Engine, EngineError, FileFormat, Range, Result, Samples, Session, TrackId, TrackKind};
 use soundcraft_model::{AutoParam, AutomationLane, AutomationPoint, Mixer};
 
+use soundcraft_model::SourceId;
+use std::collections::HashSet;
+
 /// Render one track and reject unreadable streamed media before replacing or exporting audio.
 pub(crate) fn render_track_checked(
     s: &Session,
@@ -18,6 +21,114 @@ pub(crate) fn render_track_checked(
         return Err(EngineError::Io(format!("{label}: a streamed source could not be read")));
     }
     Ok(audio)
+}
+
+/// A plugin that put out NaN or infinity while it was rendered: the mixer silences that block and
+/// leaves the plugin out of the rest.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct FailedPlugin {
+    pub plugin: String,
+    pub track: String,
+    /// The stems it is missing from, by file name (none for a bounce to one file).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// Tells two of the same name apart.
+    #[serde(skip)]
+    pub place: (TrackId, usize),
+}
+
+/// Adds the plugins `slots` names in `s` to `failed`, each once.
+pub(crate) fn note_failed_plugins(failed: &mut Vec<FailedPlugin>, s: &Session, slots: &[(TrackId, usize)]) {
+    for (track, slot) in slots {
+        let Some(t) = s.track(*track) else { continue };
+        let insert =
+            if *slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(*slot).and_then(Option::as_ref) };
+        let Some(insert) = insert else { continue };
+        let plugin = crate::cmd::clap::plugin_info(&insert.plugin).map_or(insert.plugin.as_str(), |p| p.name);
+        let one = FailedPlugin { plugin: plugin.into(), track: t.name.clone(), files: Vec::new(), place: (*track, *slot) };
+        if !failed.contains(&one) {
+            failed.push(one);
+        }
+    }
+}
+
+/// Audio that a render had to leave out because its file is missing: a clip's, or a plugin's sample.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MissingAudio {
+    pub audio: String,
+    pub track: String,
+    /// Tells two of the same name apart.
+    #[serde(skip)]
+    pub place: (TrackId, SourceId),
+}
+
+/// The missing audio of `s` that the tracks in `heard` would have played over `range`, each file once a track.
+pub(crate) fn missing_audio(s: &Session, heard: &HashSet<TrackId>, range: Range) -> Vec<MissingAudio> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for t in s.tracks.iter().filter(|t| heard.contains(&t.id)) {
+        // The track's notes sound its MIDI Track Offset later, so its MIDI clips are heard where that shifts them to.
+        let offset = soundcraft_mix::midi_offset(s, t);
+        let shifted = Range::new(range.start.saturating_sub(offset), range.end.saturating_sub(offset));
+        let plays = |c: &&Clip| !c.muted && c.range().overlaps(if matches!(c.content, ClipContent::Midi { .. }) { &shifted } else { &range });
+        // A plugin's sample is heard only while its track plays something; a track without a playlist is fed by others.
+        let sounding = !t.kind.has_playlist() || t.clips().iter().any(|c| plays(&c));
+        let samples = crate::track_plugins(t).filter(|plugin| sounding && plugin.active && !plugin.bypass).filter_map(|plugin| plugin.sample);
+        let clips = t.clips().iter().filter(plays).filter_map(Clip::source);
+        for source in clips.chain(samples).filter(|source| s.pool.get(*source).is_none()) {
+            let place = (t.id, source);
+            if seen.insert(place) {
+                let audio = s.source(source).map_or_else(|| format!("source {}", source.0), |x| x.name.clone());
+                out.push(MissingAudio { audio, track: t.name.clone(), place });
+            }
+        }
+    }
+    out
+}
+
+/// How many missing files a sentence names. A drive that isn't plugged in can hold hundreds.
+pub const NAMED_MISSING_AUDIO: usize = 3;
+
+/// Puts `missing` in a command's answer, by name and as a sentence in `warning` (after one already there).
+pub(crate) fn report_missing_audio(reply: &mut serde_json::Value, missing: &[MissingAudio]) {
+    let text = match missing {
+        [] => return,
+        [one] => format!("the audio file of {} on {} is missing, so this was rendered without it", one.audio, one.track),
+        many => {
+            let names: Vec<String> = many.iter().take(NAMED_MISSING_AUDIO).map(|m| format!("{} on {}", m.audio, m.track)).collect();
+            let more = many.len().saturating_sub(NAMED_MISSING_AUDIO);
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            format!("{} audio files are missing, so this was rendered without them: {}{more}", many.len(), names.join(", "))
+        }
+    };
+    add_warning(reply, text);
+    reply["missing_audio"] = serde_json::json!(missing);
+}
+
+/// Adds `text` to the `warning` of a command's answer, after one already there.
+fn add_warning(reply: &mut serde_json::Value, text: String) {
+    reply["warning"] = match reply["warning"].as_str() {
+        Some(other) => format!("{other}; {text}").into(),
+        None => text.into(),
+    };
+}
+
+/// Puts `failed` in a command's answer, by name and as a sentence in `warning` (after one already there).
+pub(crate) fn report_failed_plugins(reply: &mut serde_json::Value, failed: &[FailedPlugin]) {
+    let name = |f: &FailedPlugin| match f.files.as_slice() {
+        [] => format!("{} on {}", f.plugin, f.track),
+        files => format!("{} on {} (in {})", f.plugin, f.track, files.join(", ")),
+    };
+    let text = match failed {
+        [] => return,
+        [one] => format!("{} put out invalid audio, so the rest was rendered without it", name(one)),
+        many => {
+            let names: Vec<String> = many.iter().map(name).collect();
+            format!("{} plugins put out invalid audio, so the rest was rendered without them: {}", many.len(), names.join(", "))
+        }
+    };
+    add_warning(reply, text);
+    reply["failed_plugins"] = serde_json::json!(failed);
 }
 
 /// Refuses `cmd` when the audio of `c` is missing. It would render as silence, and that silence would
@@ -203,8 +314,9 @@ fn move_curve(lane: &mut AutomationLane, moves: &[(Samples, Samples)]) {
     lane.points = moved;
 }
 
-/// Commit a track's inserts into a new audio track (Track › Commit).
-pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
+/// Commit a track's inserts into a new audio track (Track › Commit). Plugins that drop out of the
+/// render are added to `failed`.
+pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) -> Result<Option<TrackId>> {
     let s = e.session();
     let Some(tr) = s.track(t) else { return Ok(None) };
     // A MIDI track with an instrument of its own sounds as an instrument track does.
@@ -241,11 +353,14 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
         return Err(EngineError::BadParams("track.commit".into(), format!("a sample is unavailable for a plug-in on `{}`", tr.name)));
     }
     let mut late = Vec::new();
+    let mut slots = Vec::new();
     let audio = render_track_checked(s, t, range, &tr.name, |s, t, range| {
         let render = soundcraft_mix::render_track_pre_fader(s, t, range);
         late = render.late;
+        slots = render.failed;
         render.audio
     })?;
+    note_failed_plugins(failed, s, &slots);
     if audio.len() != fmt.channels() || audio.iter().any(|channel| channel.len() != frames) {
         return Err(EngineError::Io("track commit did not render the complete channel format and range".into()));
     }

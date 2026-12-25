@@ -154,7 +154,7 @@ impl HostWindow {
     /// question asked there.
     pub fn set_aside(&self, _aside: bool) {}
 
-    pub fn is_visible(&self) -> bool {
+    pub fn is_open(&self) -> bool {
         let Some(x) = x().filter(|_| on_main_thread()) else { return false };
         x.pump();
         self.shown.load(Ordering::Relaxed) && !x.closed().contains(&self.id)
