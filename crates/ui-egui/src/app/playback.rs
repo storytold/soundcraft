@@ -5132,6 +5132,8 @@ mod tests {
         let _ = std::fs::remove_file(&take);
         assert_eq!(clips.len(), 1, "the take is placed");
         assert_eq!((clips[0].start, clips[0].end()), (48_000, 60_000), "to where the jump ended the pass");
+        // Placed by the record offset as at Stop: +480 places the take 480 later.
+        assert_eq!(clips[0].source_offset(), 47_520, "the take keeps its placement");
     }
 
     /// Play Edit and Half-Speed Playback start over from the selection, and end the pass as a jump
@@ -5148,6 +5150,113 @@ mod tests {
             let _ = std::fs::remove_file(&take);
             assert_eq!(clips.len(), 1, "{request:?}: the take is placed");
             assert_eq!((clips[0].start, clips[0].end()), (48_000, 60_000), "{request:?}: to where the restart ended the pass");
+        }
+    }
+
+    /// A Return to Zero that ends a punch with a tail finishes the take before it moves, cut where
+    /// the pass ended and placed by the record offset of the punch-out.
+    #[test]
+    fn a_take_ended_by_return_to_zero_in_its_tail_is_cut_where_the_pass_ended() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let take = std::env::temp_dir().join(format!("soundcraft-rtz-tail-take-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        std::fs::write(
+            &take,
+            craft_audio::encode(&craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 96_480]] }, &opts).unwrap(),
+        )
+        .unwrap();
+        // -480 samples: a 10 ms tail, and the take placed 480 samples earlier.
+        app.ui.record_offset = -480;
+        app.record_start = 0;
+        app.punch = Some(Range { start: 48_000, end: 96_000 });
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: None,
+            punch: app.punch,
+            placement_offset: 480,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+        });
+        app.advance_test_clock(std::time::Duration::ZERO);
+        app.start_play(0, None, None);
+        app.engine.transport.recording = true;
+        app.engine.transport.position = 70_000;
+        app.engine.transport_requests.push(TransportRequest::ReturnToZero);
+        app.handle_transport(0.0);
+        assert!(!app.engine.transport.recording && !app.is_playing() && app.position() == 0);
+        assert!(app.take_tail.is_none(), "the take is finished before the transport moves");
+        let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+        let _ = std::fs::remove_file(&take);
+        assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(48_000, 70_000)], "cut where the pass ended");
+    }
+
+    /// A Stop inside a punch with an audio take in its tail: the MIDI take ends where the pass
+    /// stopped, also when the transport is located elsewhere before the tail is in.
+    #[test]
+    fn a_locate_during_a_punch_tail_leaves_the_midi_take_where_the_pass_stopped() {
+        use soundcraft_playback::midi::MidiInputs;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        app.run("track.new", json!({"name": "Vox", "format": "mono"})).unwrap();
+        app.run("mix.record_arm", json!({"tracks": ["Keys"], "value": true})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        app.run("edit.select", json!({"tracks": ["Keys"], "start": 192_000, "end": 384_000})).unwrap();
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        app.handle_transport(0.5);
+        assert!(app.engine.transport.recording && app.punch.is_some() && app.engine.transport.position > 200_000);
+        play_note(&mut app, 200_000);
+        let audio = app.engine.session().tracks[1].id;
+        let take = std::env::temp_dir().join(format!("soundcraft-midi-tail-take-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let buffer = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 48_000]] };
+        std::fs::write(&take, craft_audio::encode(&buffer, &opts).unwrap()).unwrap();
+        app.take_plan.as_mut().unwrap().takes.push(soundcraft_engine::io::Take { track: audio, path: take.clone(), channels: 1 });
+        // A 10 ms tail.
+        app.ui.record_offset = -480;
+        app.advance_test_clock(std::time::Duration::ZERO);
+        let stopped = app.engine.transport.position;
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert!(app.take_tail.is_some(), "the punch takes in its tail");
+        app.run("transport.locate", json!({"at": 300_000})).unwrap();
+        app.handle_transport(0.0);
+        app.advance_test_clock(std::time::Duration::from_millis(10));
+        assert_eq!(app.poll_take_tail(), None);
+        let _ = std::fs::remove_file(&take);
+        assert_eq!(takes(&app), [(192_000, stopped, 1)], "the MIDI take ends where the pass stopped");
+    }
+
+    /// A punch recorded at half speed keeps its whole take at a locate and at Stop: the input
+    /// takes in more than the playhead moves, so the playhead says nothing about where it ends.
+    #[test]
+    fn a_half_speed_punch_keeps_its_whole_take_at_a_locate_and_at_stop() {
+        for request in ["transport.locate", "transport.stop"] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            let take = std::env::temp_dir().join(format!("soundcraft-half-speed-punch-{}.wav", std::process::id()));
+            let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+            let buffer = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 96_000]] };
+            std::fs::write(&take, craft_audio::encode(&buffer, &opts).unwrap()).unwrap();
+            app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+            app.run("transport.half_speed", json!({})).unwrap();
+            app.handle_transport(0.0);
+            app.record_start = 0;
+            app.punch = Some(Range::new(0, 192_000));
+            app.plan_recording(vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }], None);
+            app.engine.transport.recording = true;
+            app.handle_transport(0.5);
+            let params = if request == "transport.locate" { json!({"at": 0}) } else { json!({}) };
+            app.run(request, params).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            app.settle_take_tail();
+            let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+            let _ = std::fs::remove_file(&take);
+            assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(0, 96_000)], "{request}");
         }
     }
 
