@@ -20,6 +20,13 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
 
 /// Runs `id`, unless it asks to save first (`ask_to_save`).
 pub fn run_or_ask(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
+    // The in-window application menu uses this path rather than invoke_menu.
+    if id == "app.quit" && crate::bounce::defer_close(app) {
+        return Ok(Value::Null);
+    }
+    if let Some(result) = crate::bounce::publication_command(app, id) {
+        return result;
+    }
     if ask_to_save(app, id, &params) {
         return Ok(Value::Null);
     }
@@ -124,15 +131,15 @@ pub(crate) fn opened(name: &str, missing: usize, take_note: Option<String>) -> S
     }
 }
 
-/// A path prompt for any command whose parameters start with a required `path` or `dir` (plus
-/// Print Score, whose path is optional), with a default file name from the command.
+/// A path prompt for any command whose parameters start with a required `path` or `dir` (plus Print
+/// Score and Session Info as Text, whose path is optional), with a default file name from the command.
 pub fn takes_path(id: &str) -> bool {
     path_key(id).is_some()
 }
 
 fn path_key(id: &str) -> Option<&'static str> {
     let spec = soundcraft_engine::command_specs().iter().find(|c| c.id == id)?;
-    if spec.params.starts_with("{path?") && id != "file.print_score" {
+    if spec.params.starts_with("{path?") && !matches!(id, "file.print_score" | "file.export_session_text") {
         None
     } else if spec.params.starts_with("{path") {
         Some("path")

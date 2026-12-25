@@ -293,6 +293,8 @@ pub struct Dialogs {
     strip_rectangles: StripRectangles,
     /// True while a dialog was drawn on the previous frame.
     shown: bool,
+    /// Existing Bounce destination announced on the previous frame, if any.
+    bounce_replace_announced: Option<std::path::PathBuf>,
     /// The control that opened the dialog, which takes the keyboard focus back when it closes.
     return_focus: Option<egui::Id>,
     /// The group an open Create Group dialog copies: its OK makes the copy, with the group's other settings.
@@ -969,6 +971,7 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
             | "session.save_copy"
             | "session.save_template"
             | "file.export_selected_tracks_as_session"
+            | "file.export_session_text"
             | "file.export_sibelius"
             | "file.print_score"
             | "file.export_clip_groups"
@@ -1072,10 +1075,6 @@ fn strip_silence_form(
 
 /// Puts what a dialog's command did on the status line, where its result says more than "done".
 fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
-    let names = |key: &str| {
-        let names = v[key].as_array().map(|m| m.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-        (!names.is_empty()).then_some(names)
-    };
     if cmd == "file.export_clips" {
         let dir = v["dir"].as_str().unwrap_or_default();
         app.ui.say(if v["clipped"].as_u64().unwrap_or(0) == 0 {
@@ -1088,20 +1087,12 @@ fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
                 v["clipped"]
             )
         });
-    } else if let Some(names) = names("incomplete_samples") {
-        // A preset saved without its sampler's audio says so, rather than look complete.
-        app.ui.say(crate::localized_format!("Saved without the sampler's sample, which has no audio in this session: {}", names));
-    } else if v["unverified_sample"] == true {
-        // A preset older than its sample's description can't say which audio it was.
-        app.ui.say(
-            crate::localization::text(
-                "This preset was saved before presets recorded their sample, so the Sampler loads without it: load the sample again",
-            )
-            .to_string(),
-        );
-    } else if let Some(names) = names("missing_samples") {
-        // A preset whose sampler sample isn't in this session says which to load again.
-        app.ui.say(crate::localized_format!("The sampler's sample isn't in this session: load {} again", names));
+    } else if (v["incomplete_samples"].is_array() || v["missing_samples"].is_array())
+        && let Some(warning) = v["warning"].as_str()
+    {
+        // A track preset saved or loaded without audio one of its plugins plays (the Sampler's
+        // sample, an IR Reverb's impulse response) says which, rather than look complete.
+        app.ui.say(crate::localization::error_text(warning));
     }
 }
 
@@ -1182,6 +1173,7 @@ fn show_clip_gain(
 /// With no dialog open, forget the last one and give the keyboard focus back to the control that opened it.
 fn no_dialog_open(app: &mut SoundApp, ctx: &egui::Context) {
     app.dialogs.shown = false;
+    app.dialogs.bounce_replace_announced = None;
     app.dialogs.duplicate_of = None;
     if let Some(opener) = app.dialogs.return_focus.take() {
         ctx.memory_mut(|m| m.request_focus(opener));
@@ -1273,6 +1265,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     // On the first frame a dialog is drawn, clear the keyboard focus a widget outside it may still hold, and ignore Enter:
     // an Enter in that frame is the one that opened the dialog from a menu item or the command palette.
     let first_frame = !std::mem::replace(&mut app.dialogs.shown, true);
+    if first_frame || !matches!(d, Dialog::Bounce { .. }) {
+        app.dialogs.bounce_replace_announced = None;
+    }
     if first_frame {
         ctx.memory_mut(|m| {
             m.stop_text_input();
@@ -1376,8 +1371,17 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     );
                     let p = bounce_path(path, *format);
                     let replace = !cfg!(target_arch = "wasm32") && std::fs::symlink_metadata(&p).is_ok();
+                    // A change away from focus (including editing the path) must be heard, not just painted.
+                    let previous = &mut app.dialogs.bounce_replace_announced;
                     if replace {
-                        ui.label(crate::localized_format!("“{}” already exists. Do you want to replace it?", p.file_name().unwrap_or_default().to_string_lossy()));
+                        let warning = crate::localized_format!("“{}” already exists. Do you want to replace it?", p.file_name().unwrap_or_default().to_string_lossy());
+                        if previous.as_ref() != Some(&p) {
+                            announce(ctx, warning.clone(), Politeness::Polite);
+                            *previous = Some(p.clone());
+                        }
+                        ui.label(warning);
+                    } else if previous.take().is_some() {
+                        announce(ctx, crate::localization::text("Bounce is available."), Politeness::Polite);
                     }
                     if buttons(ui, if replace { "Replace" } else { "Bounce" }, enter && !replace) {
                         let mut params = json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f", "replace": replace});
@@ -1450,7 +1454,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         } else {
                             // Something replaced the named tracks while the question was open: delete nothing.
                             keep = false;
-                            app.ui.status = crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned();
+                            app.ui.say(crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned());
                         }
                     }
                 }
@@ -1579,6 +1583,14 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 Dialog::SaveChanges { then } => {
                     let name = &app.engine.session().name;
                     let revert = then.0 == "session.revert";
+                    // Discarding here is the whole point: carry `replace: true` so `session.open` doesn't refuse it (#2027).
+                    let discard = || {
+                        let mut params = then.1.clone();
+                        if let (true, Value::Object(map)) = (then.0 == "session.open", &mut params) {
+                            map.insert("replace".into(), json!(true));
+                        }
+                        (then.0.clone(), params)
+                    };
                     if revert || cfg!(target_arch = "wasm32") {
                         let (question, ok) = if revert {
                             (crate::localized_format!("Revert “{name}” to its last saved version?", name = name), "Revert")
@@ -1587,14 +1599,14 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         };
                         ui.label(crate::localized_format!("{question} Your changes will be lost.", question = question));
                         if buttons(ui, ok, false) {
-                            action = Some(then.clone());
+                            action = Some(discard());
                         }
                     } else {
                         ui.label(crate::localized_format!("Save changes to “{name}” before closing?", name = name));
                         ui.separator();
                         ui.horizontal(|ui| {
                             if ui.button(crate::localization::text("Don't Save")).clicked() {
-                                action = Some(then.clone());
+                                action = Some(discard());
                             }
                             if buttons(ui, "Save", enter) {
                                 save_first = Some(then.clone());
@@ -1650,8 +1662,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.dialogs.after_save = Some(then);
     }
     if let Some(params) = bounce_params {
-        keep = false;
-        crate::bounce::start(app, &params);
+        keep = !crate::bounce::start(app, &params);
     }
     if let Some((cmd, params)) = &action
         && !confirmed
@@ -1663,6 +1674,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
         keep = run_dialog_action(app, &d, &cmd, params);
+    }
+    // A publication began before the save: it is refused, so what waited on it is dropped. Say so.
+    if saving && crate::bounce::publishing(app) && app.dialogs.after_save.take().is_some() {
+        app.ui.say(crate::localization::text("Wait for the bounce to finish publishing: nothing was saved and the session stays open").to_owned());
     }
     if saving
         && let Some((then, params)) = app.dialogs.after_save.take()
@@ -1685,6 +1700,11 @@ fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -
     if cmd == "file.import_audio" {
         // Decoded in the background so a long file doesn't freeze the app (#597).
         crate::import::start(app, params);
+        return d.floats();
+    }
+    if cmd == "file.import_video" {
+        // Read, and its soundtrack decoded, in the background too (#2252).
+        crate::import::start_video(app, params);
         return d.floats();
     }
     match run_then(app, cmd, params) {
@@ -1719,6 +1739,12 @@ fn number_params(cmd: &str, key: &str, value: f64) -> Value {
 fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, String> {
     if cmd == OPEN_PENDING {
         open_pending_session(app);
+        return Ok(Value::Null);
+    }
+    // Save Changes can be answered after a publication began: the quit waits for it, like a window close.
+    if cmd == "app.quit" && crate::bounce::defer_close(app) {
+        // Don't Save was the answer: the quit that follows the write doesn't ask again.
+        app.bounce_close_decided = true;
         return Ok(Value::Null);
     }
     app.run(cmd, params)
@@ -1863,7 +1889,7 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
         ui.ctx().memory_mut(|m| m.data.remove::<Vec<String>>(list_key));
     }
     if let Some(n) = chosen {
-        match app.run("track.group_attributes_load_preset", json!({"path": dir.join(format!("{n}.json")).to_string_lossy()})) {
+        match app.run_quietly("track.group_attributes_load_preset", json!({"path": dir.join(format!("{n}.json")).to_string_lossy()})) {
             Ok(v) => {
                 let loaded: Vec<&str> = v["attributes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 for (flag, on) in flags.iter_mut().zip(attribute_flags(&loaded)) {
@@ -1876,8 +1902,7 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
                 });
             }
             Err(err) => {
-                app.ui.status = crate::localization::error_text(&err);
-                let said = crate::localization::text("Could not load the preset").to_owned();
+                let said = format!("{}: {}", crate::localization::text("Could not load the preset"), crate::localization::error_text(&err));
                 ui.ctx().memory_mut(|m| m.data.insert_temp(outcome_key, said));
             }
         }
@@ -2353,6 +2378,31 @@ mod tests {
         assert!(app.dialogs.open.is_none());
         assert!(app.dialogs.after_save.is_none());
         assert_eq!(app.engine.session().tracks.len(), tracks);
+    }
+
+    /// Don't Save, answered while the mix is being written, quits once it is written: the question is not asked again.
+    #[test]
+    fn dont_save_answered_during_publication_quits_without_asking_again() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.run("track.new", json!({})).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        crate::bounce::start(&mut app, &json!({"path": dir.path().join("Mix.wav"), "start": 0, "end": 1024}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !app.bounce.as_ref().is_some_and(|job| job.is_publishing()) {
+            assert!(app.bounce.is_some() && std::time::Instant::now() < deadline, "{}", app.ui.status);
+            crate::bounce::step(&mut app, &ctx);
+        }
+        assert!(run_then(&mut app, "app.quit", json!({})).is_ok());
+        assert!(!app.quit_requested, "the quit waits for the write");
+        let mut closed = false;
+        while app.bounce.is_some() {
+            assert!(std::time::Instant::now() < deadline, "{}", app.ui.status);
+            let out = ctx.run_logic(&egui::RawInput::default(), |ctx| crate::bounce::step(&mut app, ctx));
+            closed |= out.viewport_commands.get(&egui::ViewportId::ROOT).is_some_and(|v| v.iter().any(|c| matches!(c, egui::ViewportCommand::Close)));
+        }
+        assert!(closed, "the close was not sent after the write");
+        assert!(app.quit_requested, "the answer was ignored: the window would ask again");
     }
 
     /// Windows and Linux chords cover every editable field and row action.

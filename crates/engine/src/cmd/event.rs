@@ -7,8 +7,8 @@ use super::{
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_midi::ops::{DurationOp, QuantizeOptions, VelocityOp};
-use soundcraft_model::{ClipContent, MarkerKind, Session};
-use soundcraft_time::{MeterEvent, Samples, TICKS_PER_QUARTER, TempoMap, TimeError};
+use soundcraft_model::{ClipContent, ClipId, MarkerKind, Session};
+use soundcraft_time::{MeterEvent, Range, SampleRate, Samples, TICKS_PER_QUARTER, TempoMap, TimeError};
 use std::sync::Arc;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Quantize...",
             ["Event", "MIDI Operations"],
             Some("Alt+0"),
-            "{grid?: 1/16 | ticks, strength?: 100, swing?: 0, clips?} — 960 ticks per quarter note",
+            "{grid?: 1/16 | ticks, strength?: 100, swing?: 0, clips?} — 960 ticks per quarter note → {notes, note_map, left_in_place?}; left_in_place counts the notes kept where they were because their grid line is outside the clip, and is left out when it is 0",
             has_selection,
             quantize
         ),
@@ -305,6 +305,7 @@ fn insert_time(e: &mut Engine, p: &Value) -> Result<Value> {
             *at = at.saturating_add(r.len());
         }
     }
+    move_song_start_with(s, r.start, r.start, r.len());
     move_tempo_and_meter(s, r.start, r.start, r.end).map_err(|err| bad("event.insert_time", err.to_string()))?;
     Ok(json!({"inserted": r.len()}))
 }
@@ -379,6 +380,17 @@ fn set_meter_near(map: &mut TempoMap, tick: i64, earliest: i64, meter: MeterEven
     map.set_meter(target.saturating_add(half_a_bar), meter.numerator, meter.denominator)
 }
 
+/// Song Start marks where the song begins, so it goes along when time is put in or cut out before it: at `from` or
+/// later it moves by `by`, and one inside the time that was cut out, `start` to `from`, goes to the cut. Otherwise the
+/// next Move Song Start would count from a place the song isn't at.
+fn move_song_start_with(s: &mut Session, start: Samples, from: Samples, by: Samples) {
+    let at = s.edit.value("song.start", 0.0).max(0.0) as Samples;
+    let to = if at >= from { at.saturating_add(by) } else { at.min(start) }.max(0);
+    if to != at {
+        s.edit.values.insert("song.start".into(), to as f64);
+    }
+}
+
 fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
     let r = range_param(e, "event.cut_time", p)?;
     if r.is_empty() {
@@ -396,6 +408,7 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
+    move_song_start_with(s, r.start, r.end, -r.len());
     s.markers.retain(|m| !r.contains(m.start));
     for m in &mut s.markers {
         if m.start >= r.end {
@@ -407,17 +420,46 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
             m.end = r.start;
         }
     }
+    // The music after the cut keeps its key: the last change taken out goes to the cut, unless the music before it is
+    // in that key already or another change lands there.
+    let key_at = |s: &Session, at: i64| s.key_signatures.iter().filter(|(from, _)| *from < at).max_by_key(|(from, _)| *from).cloned();
+    let (before, last) = (key_at(s, r.start), key_at(s, r.end));
     s.key_signatures.retain(|(at, _)| !r.contains(*at));
     for (at, _) in &mut s.key_signatures {
         if *at >= r.end {
             *at -= r.len();
         }
     }
+    if let Some((_, key)) = last
+        && before.is_none_or(|(_, was)| was != key)
+        && !s.key_signatures.iter().any(|(at, _)| *at == r.start)
+    {
+        s.key_signatures.push((r.start, key));
+        s.key_signatures.sort_by_key(|(at, _)| *at);
+    }
     move_tempo_and_meter(s, r.start, r.end, r.start).map_err(|err| bad("event.cut_time", err.to_string()))?;
     Ok(json!({"removed": r.len()}))
 }
 
 fn midi_op(e: &mut Engine, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) -> Result<Value> {
+    midi_op_in_clip(e, p, |notes, _| f(notes))
+}
+
+/// Where a clip is on the timeline, and the real-time delay its track plays it with, in ticks.
+#[derive(Clone, Copy)]
+struct ClipPlace {
+    range: Range,
+    delay: i64,
+}
+
+impl ClipPlace {
+    fn of(s: &Session, id: ClipId) -> Option<Self> {
+        s.find_clip(id).map(|(track, clip)| Self { range: clip.range(), delay: soundcraft_mix::rtp_delay(s, track) })
+    }
+}
+
+/// [`midi_op`] for an operation that also needs to know where the clip plays.
+fn midi_op_in_clip(e: &mut Engine, p: &Value, mut f: impl FnMut(&mut [soundcraft_midi::Note], ClipPlace)) -> Result<Value> {
     let mut ids = clip_ids_param(e, p);
     // Each clip once: a clip the selection names twice would otherwise get the operation twice.
     let mut seen = std::collections::HashSet::new();
@@ -426,10 +468,11 @@ fn midi_op(e: &mut Engine, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) 
     let mut n = 0;
     let mut maps = Vec::new();
     for id in ids {
+        let Some(place) = ClipPlace::of(s, id) else { continue };
         if let Some(c) = s.find_clip_mut(id)
             && let ClipContent::Midi { sequence } = &mut c.content
         {
-            f(&mut sequence.notes);
+            f(&mut sequence.notes, place);
             let new_of = super::midi::sort_tracked(sequence);
             maps.push(super::midi::note_map(id, new_of.into_iter().map(Some)));
             n += sequence.notes.len();
@@ -464,7 +507,45 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
         swing: (f32_or(p, "swing", 0.0) / 100.0).clamp(0.0, 1.0),
         ..QuantizeOptions::default()
     };
-    midi_op(e, p, move |n| soundcraft_midi::ops::quantize(n, &opts))
+    let (tempo, sr) = (e.session().tempo.clone(), e.session().sample_rate);
+    let mut stayed = 0;
+    let mut reply = midi_op_in_clip(e, p, |notes, clip| stayed += quantize_in_clip(notes, clip, &tempo, sr, &opts))?;
+    if stayed > 0 {
+        reply["left_in_place"] = json!(stayed);
+    }
+    Ok(reply)
+}
+
+/// Quantizes the notes of a clip to the session's beat: the grid counts from the start of the bar the clip begins in, as
+/// a clip can begin anywhere in a bar after a split, a trim or a recording. One that begins less than half a grid step
+/// ahead of a bar counts from that bar. A note the grid would take out of the clip, before its start or where it does not
+/// play, stays where it is, and so do the notes the clip hides past its end. Returns how many notes that play stayed.
+fn quantize_in_clip(notes: &mut [soundcraft_midi::Note], clip: ClipPlace, tempo: &TempoMap, sr: SampleRate, opts: &QuantizeOptions) -> usize {
+    let start = tempo.samples_to_ticks(clip.range.start, sr);
+    let bar = tempo.bar_beat_at_tick(start).bar;
+    let next = tempo.bar_start_tick(bar.saturating_add(1));
+    let (into_bar, to_next) = (start.saturating_sub(tempo.bar_start_tick(bar)), next.saturating_sub(start));
+    // Counted from the next bar the clip begins before 0, where notes can't be: two steps on, the grid is the same.
+    let into_bar = if to_next < into_bar.min(opts.grid_ticks / 2) { opts.grid_ticks.saturating_mul(2).saturating_sub(to_next) } else { into_bar };
+    let plays = |n: &soundcraft_midi::Note| {
+        tempo.tick_to_samples(start.saturating_add(soundcraft_mix::delayed_tick(n.start, clip.delay)), sr) < clip.range.end
+    };
+    let before = notes.to_vec();
+    for n in notes.iter_mut() {
+        n.start = n.start.saturating_add(into_bar);
+    }
+    soundcraft_midi::ops::quantize(notes, opts);
+    let mut stayed = 0;
+    for (n, old) in notes.iter_mut().zip(&before) {
+        n.start = n.start.saturating_sub(into_bar);
+        let played = plays(old);
+        // As the mixer does, a note before the clip's start plays at it; a grid line there is outside the clip all the same.
+        if !played || n.start < 0 || !plays(n) {
+            stayed += usize::from(played);
+            *n = *old;
+        }
+    }
+    stayed
 }
 
 fn velocity(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -886,6 +967,42 @@ mod tests {
                 assert!(meters[2].tick - meters[1].tick >= meters[1].ticks_per_bar(), "{what}");
             }
         }
+    }
+
+    /// Move Song Start counts from where the song starts, which time put in or cut out before it moves.
+    #[test]
+    fn song_start_goes_along_with_time_before_it() {
+        let mut e = crate::Engine::default();
+        let track = e.session_mut().add_track(soundcraft_model::TrackKind::Midi, soundcraft_model::ChannelFormat::Mono, None);
+        e.session_mut().track_mut(track).unwrap().ticks_timebase = true;
+        e.execute("midi.new_clip", &json!({"track": track.0, "start": 0, "length": 48_000})).unwrap();
+        // The song starts with the clip.
+        let starts = |e: &crate::Engine| {
+            let s = e.session();
+            (s.track(track).unwrap().clips()[0].start, s.edit.value("song.start", 0.0) as i64)
+        };
+        let run = |e: &mut crate::Engine, command: &str, params: serde_json::Value| {
+            let before = starts(e);
+            e.execute(command, &params).unwrap();
+            let after = starts(e);
+            assert!(e.undo());
+            assert_eq!(starts(e), before, "undo of {command}");
+            assert!(e.redo());
+            assert_eq!(starts(e), after, "redo of {command}");
+            after
+        };
+        assert_eq!(run(&mut e, "event.insert_time", json!({"start": 0, "length": 96_000})), (96_000, 96_000));
+        assert_eq!(run(&mut e, "event.move_song_start", json!({"to": 192_000})), (192_000, 192_000));
+        assert_eq!(run(&mut e, "event.insert_time", json!({"start": 48_000, "length": 1_000})), (193_000, 193_000));
+        assert_eq!(run(&mut e, "event.insert_time", json!({"start": 200_000, "length": 1_000})), (193_000, 193_000));
+        assert_eq!(run(&mut e, "event.cut_time", json!({"start": 1_000, "end": 94_000})), (100_000, 100_000));
+        assert_eq!(run(&mut e, "event.move_song_start", json!({"to": 0})), (0, 0));
+        // Time before the timeline has no song in it.
+        run(&mut e, "event.cut_time", json!({"start": -1_000, "end": -500}));
+        assert_eq!(starts(&e).1, 0);
+        // A cut over the start: the song starts at the cut.
+        run(&mut e, "event.move_song_start", json!({"to": 96_000}));
+        assert_eq!(run(&mut e, "event.cut_time", json!({"start": 90_000, "end": 100_000})), (90_000, 90_000));
     }
 
     /// A cut that starts inside a bar and ends in another meter puts that meter back at the next bar line after the
