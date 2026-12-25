@@ -1,7 +1,7 @@
 //! End to end: build the test CLAP plugin in `tests/fixture` (a cdylib outside the workspace),
 //! install it as a `.clap` in a temp folder, then scan → instantiate → process → params → notes.
 
-use soundcraft_dsp::{Category, Unit};
+use soundcraft_dsp::{Category, ParamAdmission, Unit};
 
 use crate::common::fixture_dir;
 
@@ -12,7 +12,7 @@ const SYNTH: &str = "clap:org.soundcraft.test.synth";
 fn scan_lists_both_fixture_plugins() {
     let dir = fixture_dir();
     let found = soundcraft_clap_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 8);
+    assert_eq!(found.len(), 9);
     let g = found.iter().find(|d| d.id == GAIN).unwrap();
     assert_eq!(g.name, "Fixture Gain");
     assert_eq!(g.vendor, "SoundCraft tests");
@@ -79,7 +79,8 @@ fn gain_processes_audio_and_follows_params() {
     let mut io = vec![vec![0.5f32; 256], vec![-0.25f32; 256]];
     p.process(&mut io, 256);
     assert!(io[0].iter().all(|&x| (x - 0.5).abs() < 1e-6));
-    assert!(p.set_param("7", 2.0));
+    assert_eq!(p.admit_param("not-a-param", 1.0), ParamAdmission::Rejected);
+    assert_eq!(p.admit_param("7", 2.0), ParamAdmission::Accepted);
     assert!(!p.set_param("9", 1.0), "hidden params are not exposed");
     assert!(!p.set_param("Gain", 1.0), "ids are CLAP numbers");
     assert!(p.set_param("7", 5.0), "clamped");
@@ -223,15 +224,15 @@ fn a_synth_that_was_off_plays_only_the_notes_after_it_is_back() {
 #[test]
 fn layouts_beyond_the_host_limits_are_rejected_not_truncated() {
     fixture_dir();
-    // Control: exactly at the limits (16 ports of 64 channels) activates and gets its full layout.
+    // Control: 16 ports of 64 channels, the most a port may have, activates and gets its full layout.
     let mut p = soundcraft_clap_host::create("clap:org.soundcraft.test.wide16").unwrap();
     p.prepare(44_100.0, 64, 2);
     assert_eq!(p.latency(), 3);
     let mut io = vec![vec![0.5f32; 64]; 2];
     p.process(&mut io, 64);
     assert!(io.iter().flatten().all(|&x| x == 1.0), "16x64 layout delivered as advertised: {:?}", &io[0][..4]);
-    // 17 ports, or a 65-channel port: never activated, never processed with a cut-down layout.
-    for id in ["clap:org.soundcraft.test.wide17ports", "clap:org.soundcraft.test.wide65ch"] {
+    // 65 ports, or a 65-channel port: never activated, never processed with a cut-down layout.
+    for id in ["clap:org.soundcraft.test.wide65ports", "clap:org.soundcraft.test.wide65ch"] {
         let mut p = soundcraft_clap_host::create(id).unwrap();
         p.prepare(44_100.0, 64, 2);
         assert_eq!(p.latency(), 0, "{id}: not activated");
@@ -239,6 +240,17 @@ fn layouts_beyond_the_host_limits_are_rejected_not_truncated() {
         p.process(&mut io, 64);
         assert!(io.iter().flatten().all(|&x| x == 0.5), "{id}: the plugin never ran: {:?}", &io[0][..4]);
     }
+}
+
+/// Big mixers and samplers have dozens of ports. Only the main one is heard, but the plugin must load and play.
+#[test]
+fn a_plugin_with_dozens_of_ports_plays() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create("clap:org.soundcraft.test.wide49ports").unwrap();
+    p.prepare(44_100.0, 64, 2);
+    let mut io = vec![vec![0.5f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io.iter().flatten().all(|&x| x == 1.0), "it ran, with a buffer for every port: {:?}", &io[0][..4]);
 }
 
 #[test]

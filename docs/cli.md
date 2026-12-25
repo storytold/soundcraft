@@ -54,6 +54,13 @@ Synth to other tracks. The WAV contains the resulting session mix. With neither 
 release or effects to decay, add `--start 0 --end 12.5`, replacing `12.5` with an end time in seconds
 that extends far enough past the last note.
 
+## Commands that need the open window
+
+There is no audio device here, so nothing can play or record. The commands that start playback or
+recording (`transport.play`, `transport.record`, `edit.play_timeline` and so on) fail and say they need
+the open window, as `window.plugin` does. `soundcraft-cli app` sends them to a running app. To render
+a session without the window, use `--bounce`.
+
 ## Output and exit codes
 
 Results go to standard output, as JSON where a program is meant to read them. `info` (on an audio
@@ -103,6 +110,9 @@ files are never overwritten by this fallback.
 link stays. An output that is another hard link to the input is refused (exit 2), since writing it
 would replace that name only and leave the input as it was: name the input itself. An existing file
 that is not an input is replaced without asking.
+
+`--save a.scraft` first writes `a.scraft.tmp` beside it, removing a leftover of that name. A script,
+`--in` session or `--bounce` output with that name is refused, with or without `--in-place`.
 
 ## Environment variables
 
