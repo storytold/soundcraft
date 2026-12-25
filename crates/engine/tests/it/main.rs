@@ -22,6 +22,7 @@ mod heal_safety;
 mod hostile_files;
 mod hostile_params;
 mod hostile_sessions;
+mod import_midi;
 mod long_renders;
 mod media_catalog;
 mod merge_to_stereo;
