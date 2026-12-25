@@ -655,7 +655,9 @@ pub(crate) fn preset_file(dir: &std::path::Path, name: &str, write: bool) -> std
     Ok(file)
 }
 
-pub(crate) fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value) -> std::io::Result<()> {
+/// Writes the preset `name`. Without `replace`, one of that name stays as it is, also one that another window saves at
+/// the same moment, and the error is [`std::io::ErrorKind::AlreadyExists`].
+fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value, replace: bool) -> std::io::Result<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -678,15 +680,17 @@ pub(crate) fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::
         return Err(error);
     }
     drop(file);
+    let moved = if replace { std::fs::rename(&staged, &target) } else { rename_preset(&staged, &target) };
     // A failed move leaves no staged copy behind, so the next save can stage again.
-    std::fs::rename(&staged, &target).inspect_err(|_| {
+    moved.inspect_err(|_| {
         let _ = std::fs::remove_file(&staged);
     })
 }
 
-/// `typed` as the name of a preset's file, without its `.json`.
+/// `typed` as the name of a preset's file, without its `.json`. A name that was cut doesn't end in the space that was in
+/// its middle: typed again, it would lose it and be another preset's.
 pub(crate) fn preset_name(typed: &str) -> String {
-    soundcraft_engine::io::fit_name(&soundcraft_engine::io::sanitize_name(typed), ".json").to_owned()
+    soundcraft_engine::io::fit_name(&soundcraft_engine::io::sanitize_name(typed), ".json").trim_end().to_owned()
 }
 
 /// Saves a preset under the name that was typed, or as near as a file can have it (`AUX` as `_AUX`), and returns that
@@ -694,11 +698,12 @@ pub(crate) fn preset_name(typed: &str) -> String {
 /// another's.
 pub(crate) fn save_preset_as(dir: &std::path::Path, typed: &str, body: &serde_json::Value) -> Result<String, String> {
     let name = preset_name(typed);
-    if name != soundcraft_engine::io::name_part(typed) && std::fs::symlink_metadata(dir.join(format!("{name}.json"))).is_ok() {
-        return Err(crate::localized_format!("{preset} already exists", preset = name));
+    let own = name == soundcraft_engine::io::name_part(typed);
+    match save_preset(dir, &name, body, own) {
+        Ok(()) => Ok(name),
+        Err(e) if !own && e.kind() == std::io::ErrorKind::AlreadyExists => Err(crate::localized_format!("{preset} already exists", preset = name)),
+        Err(e) => Err(e.to_string()),
     }
-    save_preset(dir, &name, body).map_err(|e| e.to_string())?;
-    Ok(name)
 }
 
 /// Renames a preset file without ever replacing one at `to`, even one that appears meanwhile: linked under the new
@@ -882,6 +887,14 @@ mod tests {
         assert!(cut.len() + ".json".len() <= 255 && save(&"か".repeat(99), 8).is_err());
         assert_eq!(save(&cut, 9), Ok(cut.clone()), "saved again under its own name");
         assert_eq!(level(&cut), 9);
+        // Cut right after a space: the name it got is one it keeps.
+        let cut = save(&format!("{} き", "き".repeat(83)), 10).unwrap();
+        assert_eq!(cut, "き".repeat(83));
+        assert_eq!(save(&cut, 11), Ok(cut.clone()), "saved again under its own name");
+        assert_eq!(level(&cut), 11);
+        let taken = save(&"か".repeat(99), 12).unwrap_err();
+        assert!(taken.ends_with("already exists"), "{taken}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp")).count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
