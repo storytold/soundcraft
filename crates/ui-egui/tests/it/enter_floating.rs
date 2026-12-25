@@ -104,3 +104,51 @@ fn preferences_holds_the_focus_until_it_closes() {
     assert!(!h.state().ui.show_preferences, "Escape closes it");
     assert_eq!(focus_layer(&h), session, "the session has the focus again");
 }
+
+#[test]
+fn a_window_picked_in_search_takes_no_focus_until_tab() {
+    let mut h = harness();
+    let session = focus_layer(&h);
+    h.state_mut().run("window.search", json!({})).unwrap();
+    h.run_steps(4);
+    h.event(egui::Event::Text("Automation".into()));
+    h.run_steps(4);
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    h.run_steps(4);
+    assert!(h.state().ui.show_automation, "Search opened the window");
+    assert_eq!(focus_layer(&h), session, "without the focus");
+    press(&mut h, Modifiers::NONE, Key::Tab);
+    assert_ne!(focus_layer(&h), session, "Tab goes into it");
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    press(&mut h, Modifiers::NONE, Key::Space);
+    assert!(h.state().engine.transport.playing, "Space plays");
+}
+
+#[test]
+fn the_question_before_quitting_takes_enter_over_preferences() {
+    let mut h = harness();
+    h.state_mut().run("track.new", json!({"name": "Vocal"})).unwrap();
+    h.state_mut().run("setup.preferences", json!({})).unwrap();
+    h.run_steps(4);
+    soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "app.quit", "File > Quit");
+    h.run_steps(4);
+    assert_eq!(h.state().dialogs.open_name(), Some("save_changes"));
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), Some("path"), "Enter saves, which asks for a file name");
+}
+
+/// Strip Silence leaves the session usable, so it leaves the focus to Preferences too.
+#[test]
+fn preferences_holds_the_focus_with_strip_silence_open() {
+    let mut h = harness();
+    h.state_mut().run("edit.select_all", json!({})).unwrap();
+    press(&mut h, Modifiers::COMMAND, Key::U);
+    let before = focus_layer(&h);
+    h.state_mut().run("setup.preferences", json!({})).unwrap();
+    h.run_steps(4);
+    assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"));
+    let window = focus_layer(&h);
+    assert!(window.is_some() && window != before, "Preferences has the focus");
+    press(&mut h, Modifiers::NONE, Key::Tab);
+    assert_eq!(focus_layer(&h), window, "and Tab stays in it");
+}

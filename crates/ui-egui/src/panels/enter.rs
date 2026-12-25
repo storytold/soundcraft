@@ -63,8 +63,10 @@ pub(super) fn end(ctx: &Context, mut drawn: Vec<LayerId>) {
     if let Some((window, first)) = &mut state.offered {
         *first = first_control(ctx, *window);
     }
-    // With nothing focused the runtime takes the Tab itself, for the first control of the Edit window.
-    let taken = focused.filter(|id| state.nothing_focused && state.offered.is_some_and(|(window, _)| layer(*id) != Some(window)));
+    // With nothing focused the runtime takes the Tab itself, for the first control of the Edit window. The session view
+    // takes the focus back without a Tab, as after Search closed.
+    let from_nothing = state.nothing_focused && crate::framework::widget_has_keyboard(ctx);
+    let taken = focused.filter(|id| from_nothing && state.offered.is_some_and(|(window, _)| layer(*id) != Some(window)));
     if let (Some(_), Some((window, Some(first)))) = (taken, state.offered) {
         state.offered = None;
         state.entered = Some((window, None));

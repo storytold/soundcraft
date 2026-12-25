@@ -814,6 +814,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         discard_drafts(app);
         return;
     }
+    // A question over this window, as before quitting, has the focus until it is answered. Strip Silence floats beside it.
+    let holds_focus = app.dialogs.open.as_ref().is_none_or(crate::dialogs::Dialog::floats);
 
     let mut draft = app.preferences.draft.unwrap_or_else(|| PreferencesDraft::from_live(app));
     draft.sync_unedited_from_live(app);
@@ -910,7 +912,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let ok = ui.add_sized([80.0, 24.0], egui::Button::new(crate::localization::text("OK")).fill(Tokens::current().accent_dark));
             // The default button has the focus until the user moves it, so Enter applies as it does without a focus. A
             // key still held from opening the window answers nothing.
-            if !crate::dialogs::focus_is_in_dialog(ui.ctx(), ui.layer_id()) {
+            if holds_focus && !crate::dialogs::focus_is_in_dialog(ui.ctx(), ui.layer_id()) {
                 ok.request_focus();
             }
             if ok.has_focus() {
@@ -928,7 +930,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         });
     });
     if let Some(shown) = shown {
-        crate::dialogs::modal(ctx, &shown.response, egui::accesskit::Role::Dialog);
+        if holds_focus {
+            crate::dialogs::modal(ctx, &shown.response, egui::accesskit::Role::Dialog);
+        }
         crate::widgets::show_title_button_focus(ctx, &shown.response);
         let rect = shown.response.rect;
         if rect.min.x.is_finite() && rect.min.y.is_finite() {
