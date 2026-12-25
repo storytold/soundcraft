@@ -82,6 +82,7 @@ impl SoundApp {
         } else {
             crate::localized_format!("Cannot play: “{name}” is not running. Use Reconnect audio device in Setup › Playback Engine.", name = name)
         };
+        let text = self.with_shown_stop_note(text);
         self.ui.status = text.clone();
         self.lost_refusal = Some((text, recording));
     }
@@ -2496,6 +2497,41 @@ mod tests {
             app.handle_transport(0.0);
             assert!(!app.is_playing());
             assert!(app.ui.status.starts_with("Cannot record"), "Record, then Play: {}", app.ui.status);
+        }
+    }
+
+    /// A take ended by a start that a lost output refuses: what Stop found wrong with its file stays in the status, behind
+    /// the refusal and behind the report of the lost output that follows it.
+    #[test]
+    fn a_refused_start_still_names_the_file_of_the_take_it_ended() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-refused-start-note-{}", std::process::id()));
+        for request in [TransportRequest::PlayFrom(0), TransportRequest::PlaySelection] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("Vox_01.wav");
+            // 1 s in a header that isn't quite the recorder's, 1.9 s in the file.
+            let mut header = soundcraft_engine::io::take_header(&path, 48_000, 1, 48_000).unwrap();
+            header[20] = 1;
+            std::fs::write(&path, [header, vec![0; 4 * 91_200]].concat()).unwrap();
+            let mut app = armed_on_lost_output(false);
+            let track = app.engine.session().tracks[0].id;
+            app.take_plan = Some(soundcraft_engine::io::Recording {
+                start: 0,
+                pass: None,
+                punch: Some(Range { start: 72_000, end: 120_000 }),
+                rate: 48_000,
+                takes: vec![soundcraft_engine::io::Take { track, path: path.clone(), channels: 1 }],
+            });
+            (app.engine.transport.playing, app.engine.transport.recording, app.engine.transport.position) = (true, true, 91_200);
+            app.engine.transport_requests.push(request.clone());
+            app.handle_transport(0.0);
+            let refused = app.ui.status.clone();
+            app.watch_output();
+            let there = path.exists();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(there && !app.engine.transport.recording, "{request:?}: the take ended and its file is kept");
+            assert!(refused.contains("“UFX” is not running") && refused.contains("Vox_01.wav"), "{request:?}: {refused}");
+            assert!(app.ui.status.contains("“UFX” is unavailable") && app.ui.status.contains("Vox_01.wav"), "{request:?}: {}", app.ui.status);
         }
     }
 

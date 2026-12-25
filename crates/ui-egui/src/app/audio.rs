@@ -99,9 +99,9 @@ impl SoundApp {
             let stopped = crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then);
             self.with_stop_note(stopped)
         } else if playing {
-            crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then)
+            self.with_shown_stop_note(crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then))
         } else {
-            crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then)
+            self.with_shown_stop_note(crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then))
         };
     }
 
@@ -154,6 +154,17 @@ impl SoundApp {
             }
         }
         stopped
+    }
+
+    /// `next`, a status about to replace the one shown, with what that one still says about a take's files or writing it:
+    /// a start refused on a lost output, or the report of the loss, can follow right behind the end of a take.
+    pub(super) fn with_shown_stop_note(&self, mut next: String) -> String {
+        for (shown, said) in &self.stop_note {
+            if self.ui.status.contains(said.as_str()) && !next.contains(said.as_str()) {
+                next = format!("{next} {shown}");
+            }
+        }
+        next
     }
 
     /// Reopen the audio devices, keeping a take in progress.
