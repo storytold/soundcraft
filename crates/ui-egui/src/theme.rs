@@ -1089,7 +1089,7 @@ fn steps_for(text: Color32, surface: Color32) -> Tokens {
 
 /// SoundCraft's theme with `look` applied, and the shades that follow it.
 pub(crate) fn theme_in_force(look: &crate::look::CustomLook) -> ThemeDef {
-    controls_follow_panel(crate::look::theme_with(builtin_theme(), look))
+    controls_follow_panel(crate::look::theme_with(builtin_theme(), look), look)
 }
 
 /// A button's face beside the picked Panel colour of `t`: dim text reads on it, and it stands out from the panels and
@@ -1113,7 +1113,7 @@ fn button_beside(t: &Tokens, base: &Tokens) -> Color32 {
 /// `theme` with buttons and text fields in a shade of a picked Panel colour. They are craft-theme tokens the
 /// customization window doesn't offer, so they are pinned here, where craft-ui's widgets get them too. A mode whose
 /// Panel colour is SoundCraft's own stays exactly as it is.
-fn controls_follow_panel(mut theme: ThemeDef) -> ThemeDef {
+fn controls_follow_panel(mut theme: ThemeDef, look: &crate::look::CustomLook) -> ThemeDef {
     for (mode, table) in [(Mode::Dark, Tokens::DARK), (Mode::Light, Tokens::LIGHT)] {
         let (t, _) = resolve_palette(&theme, mode);
         if t.panel_bg == table.panel_bg {
@@ -1131,9 +1131,11 @@ fn controls_follow_panel(mut theme: ThemeDef) -> ThemeDef {
             (ColorToken::LineControlEdge, step(base.button_border)),
         ];
         // A light panel in Dark, or a dark one in Light, needs the other mode's selected rows too, unless they are picked.
-        if t.row_selected == table.row_selected && base.row_selected != table.row_selected {
+        if look.color(mode, ColorToken::StateSelected).is_none() && base.row_selected != table.row_selected {
             let [row] = readable([base.row_selected], t.text_dim, t.panel_bg, 0.0);
-            shades.push((ColorToken::StateSelected, row));
+            // On a panel of about the row's own colour the row would not show: there it is a shade of the panel.
+            let hidden = contrast_ratio(row, t.panel_bg) < 1.1;
+            shades.push((ColorToken::StateSelected, if hidden { selected_lane(t.panel_bg, t.text_dim, mode) } else { row }));
         }
         for (token, color) in shades {
             match crate::look::pinned(&theme, mode, token, color) {
@@ -1642,7 +1644,7 @@ mod tests {
         for (token, color) in picks {
             look.set(mode, *token, Some(*color));
         }
-        let theme = controls_follow_panel(crate::look::theme_with(builtin_theme(), &look));
+        let theme = theme_in_force(&look);
         (resolve_palette(&theme, mode).0, theme)
     }
 
@@ -1736,9 +1738,23 @@ mod tests {
             let mine = rgb([200, 40, 40]);
             let (t, _) = picked(mode, &[picks[0], picks[1], picks[2], (ColorToken::StateSelected, mine)]);
             assert_eq!(t.row_selected, mine, "{mode:?}: a picked row colour stays");
+            let (t, _) = picked(mode, &[picks[0], picks[1], picks[2], (ColorToken::StateSelected, own.row_selected)]);
+            assert_eq!(t.row_selected, own.row_selected, "{mode:?}: also when it is SoundCraft's own");
             let near = Color32::from_rgb(own.panel_bg.r(), own.panel_bg.g() + 6, own.panel_bg.b());
             let (t, _) = picked(mode, &[(ColorToken::SurfacePanel, near)]);
             assert_eq!(t.row_selected, own.row_selected, "{mode:?}: a panel of the mode's own kind keeps its rows");
+        }
+    }
+
+    #[test]
+    fn a_selected_row_shows_on_a_panel_of_its_own_color() {
+        for (mode, panel, other) in [(Mode::Dark, "#b0c4de", Tokens::LIGHT), (Mode::Light, "#3a4a66", Tokens::DARK)] {
+            let panel = crate::look::parse_color(panel).unwrap();
+            let (t, _) =
+                picked(mode, &[(ColorToken::SurfacePanel, panel), (ColorToken::TextNormal, other.text), (ColorToken::TextMuted, other.text_dim)]);
+            let ratio = contrast_ratio(t.row_selected, panel);
+            assert!(ratio >= 1.1, "{mode:?}: the selected row is {ratio:.2} from the panel");
+            assert!(contrast_ratio(t.text, t.row_selected) >= 4.5, "{mode:?}: its name reads");
         }
     }
 
