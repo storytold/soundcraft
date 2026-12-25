@@ -12,17 +12,23 @@ pub use x11::{PLATFORM_TYPE, on_main_thread};
 /// The Wayland window type.
 pub const WAYLAND_TYPE: *const c_char = vst3::Steinberg::kPlatformTypeWaylandSurfaceID;
 
-/// The window types offered to a view, most preferred first.
-pub fn platform_types() -> Vec<*const c_char> {
-    ordered(wayland::offers_title_bars())
+/// The window types a view supports (`supports`), most preferred first. The compositor is only
+/// asked about title bars when the view supports both types, so a view without Wayland never
+/// waits on it.
+pub fn platform_types(supports: impl Fn(*const c_char) -> bool) -> Vec<*const c_char> {
+    ordered(supports, wayland::offers_title_bars)
 }
 
 /// Wayland first only where the compositor draws title bars: without one (GNOME) the window can't
 /// be moved or closed by its frame, so a view that also supports X11 gets an X11 window, which
 /// has one. A view that supports only Wayland still gets a Wayland window, bare or not.
-fn ordered(wayland_title_bars: bool) -> Vec<*const c_char> {
-    let x11 = PLATFORM_TYPE.into_iter();
-    if wayland_title_bars { std::iter::once(WAYLAND_TYPE).chain(x11).collect() } else { x11.chain(std::iter::once(WAYLAND_TYPE)).collect() }
+fn ordered(supports: impl Fn(*const c_char) -> bool, wayland_title_bars: impl FnOnce() -> bool) -> Vec<*const c_char> {
+    let x11: Vec<_> = PLATFORM_TYPE.into_iter().filter(|&p| supports(p)).collect();
+    if !supports(WAYLAND_TYPE) {
+        return x11;
+    }
+    let wayland = std::iter::once(WAYLAND_TYPE);
+    if x11.is_empty() || wayland_title_bars() { wayland.chain(x11).collect() } else { x11.into_iter().chain(wayland).collect() }
 }
 
 /// Whether a view attached with `platform` goes into a Wayland window.
@@ -144,16 +150,25 @@ pub fn wayland_display() -> *mut c_void {
 mod tests {
     use super::*;
 
-    /// Without title bars from the compositor, a view that supports both window types gets X11;
-    /// with them, Wayland. Either way both are offered, so a view supporting one still opens.
+    /// Without title bars from the compositor, a view that supports both window types gets X11
+    /// first; with them, Wayland. The compositor is asked only for such a view.
     #[test]
     fn x11_comes_first_where_wayland_windows_get_no_title_bar() {
+        let x11 = PLATFORM_TYPE.unwrap();
         let at = |list: &[*const c_char], p: *const c_char| list.iter().position(|&q| q == p);
         for bars in [false, true] {
-            let list = ordered(bars);
-            let (wl, x) = (at(&list, WAYLAND_TYPE), at(&list, PLATFORM_TYPE.unwrap()));
+            let list = ordered(|_| true, || bars);
+            let (wl, x) = (at(&list, WAYLAND_TYPE), at(&list, x11));
             assert!(wl.is_some() && x.is_some(), "both types are offered");
             assert_eq!(wl < x, bars, "Wayland comes first exactly when it has title bars");
         }
+        let asked = std::cell::Cell::new(false);
+        let bars = || {
+            asked.set(true);
+            true
+        };
+        assert_eq!(ordered(|p| p == x11, bars), [x11], "an X11-only view gets X11");
+        assert_eq!(ordered(|p| p == WAYLAND_TYPE, bars), [WAYLAND_TYPE], "a Wayland-only view gets Wayland");
+        assert!(!asked.get(), "the compositor isn't asked for a view that supports one type");
     }
 }

@@ -84,9 +84,10 @@ pub struct Objects {
 /// (a trait, so tests can stand in for a window without a compositor). Main thread only.
 pub trait Parent: Send + Sync {
     fn objects(&self) -> Objects;
-    /// Gives the window a buffer of `w`×`h`; on an error it keeps its size.
+    /// Gives the window a buffer of `w`×`h`; on an error it keeps its size. Going back to the size
+    /// before, until `commit`, needs no new buffer.
     fn resize(&self, w: f64, h: f64) -> Result<(), String>;
-    /// Commits the window, which places (or moves) the plugin's subsurface.
+    /// Commits the window, which places (or moves) the plugin's subsurface, and settles its size.
     fn commit(&self);
 }
 
@@ -304,7 +305,7 @@ impl Shared {
             d.set_mode(deco::Mode::ServerSide);
             d
         });
-        let window = Window { surface, xdg, top, decoration, buffer: Mutex::new(None), flags, shown: AtomicBool::new(false) };
+        let window = Window { surface, xdg, top, decoration, buffers: Mutex::default(), flags, shown: AtomicBool::new(false) };
         window.top.set_min_size(width, height);
         window.top.set_max_size(width, height);
         window.surface.commit();
@@ -328,8 +329,18 @@ impl Shared {
     /// fixes its size for the compositor (plugins resize through the frame), then commits.
     fn paint(&mut self, w: &Window, width: i32, height: i32) -> Result<(), String> {
         let qh = self.queue.handle();
-        let shm = self.globals.shm.as_ref().ok_or("no Wayland shared memory")?;
-        let buffer = black_buffer(shm, width, height, &qh)?;
+        let mut buffers = w.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        // Going back to the size shown before reuses its buffer.
+        let buffer = match buffers.spare.take() {
+            Some((b, size)) if size == (width, height) => b,
+            spare => {
+                if let Some((b, _)) = spare {
+                    b.destroy();
+                }
+                let shm = self.globals.shm.as_ref().ok_or("no Wayland shared memory")?;
+                black_buffer(shm, width, height, &qh)?
+            }
+        };
         w.top.set_min_size(width, height);
         w.top.set_max_size(width, height);
         // Without it the window is the box around our surface and the plugin's subsurface,
@@ -338,24 +349,15 @@ impl Shared {
         w.surface.attach(Some(&buffer), 0, 0);
         w.surface.damage(0, 0, width, height);
         w.surface.commit();
-        // The old buffer is released once the new one is committed.
-        if let Some(old) = w.buffer.lock().unwrap_or_else(PoisonError::into_inner).replace(buffer) {
-            old.destroy();
-        }
+        // The old buffer is kept until the resize is settled (`commit`), or reused to go back.
+        buffers.spare = buffers.shown.replace((buffer, (width, height)));
+        drop(buffers);
         self.dispatch()
     }
 
     fn destroy(&mut self, w: &Window) {
-        if let Some(d) = &w.decoration {
-            d.destroy();
-        }
-        w.top.destroy();
-        w.xdg.destroy();
         let id = w.surface.id();
-        w.surface.destroy();
-        if let Some(b) = w.buffer.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            b.destroy();
-        }
+        w.destroy_objects();
         self.globals.keys.retain(|(s, _)| *s != id);
         if self.globals.focus.as_ref() == Some(&id) {
             self.globals.focus = None;
@@ -390,14 +392,49 @@ fn dims(w: f64, h: f64) -> (i32, i32) {
 }
 
 /// A window's objects, shared by its [`HostWindow`] and the frame of the view in it.
+/// A window's buffers and their sizes: the one it shows, and during a resize the one it showed
+/// before, so that a view refusing the new size gets its window back without a new buffer (an
+/// allocation that could fail and leave the window at the refused size).
+#[derive(Default)]
+struct Buffers {
+    shown: Option<(wl_buffer::WlBuffer, (i32, i32))>,
+    spare: Option<(wl_buffer::WlBuffer, (i32, i32))>,
+}
+
+impl Buffers {
+    fn drop_spare(&mut self) {
+        if let Some((b, _)) = self.spare.take() {
+            b.destroy();
+        }
+    }
+}
+
 struct Window {
     surface: wl_surface::WlSurface,
     xdg: xdg_surface::XdgSurface,
     top: xdg_toplevel::XdgToplevel,
     decoration: Option<deco::ZxdgToplevelDecorationV1>,
-    buffer: Mutex<Option<wl_buffer::WlBuffer>>,
+    buffers: Mutex<Buffers>,
     flags: Arc<WindowFlags>,
     shown: AtomicBool,
+}
+
+impl Window {
+    /// Asks the compositor to destroy the window's objects. Needs only the connection, which
+    /// plugins keep open, not our queue: a window still goes once the queue has failed.
+    fn destroy_objects(&self) {
+        if let Some(d) = &self.decoration {
+            d.destroy();
+        }
+        self.top.destroy();
+        self.xdg.destroy();
+        self.surface.destroy();
+        let mut buffers = self.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        buffers.drop_spare();
+        if let Some((b, _)) = buffers.shown.take() {
+            b.destroy();
+        }
+    }
 }
 
 impl Parent for Window {
@@ -421,6 +458,8 @@ impl Parent for Window {
         if !on_main_thread() {
             return;
         }
+        // The size is settled: the buffer of the one before is no longer needed.
+        self.buffers.lock().unwrap_or_else(PoisonError::into_inner).drop_spare();
         self.surface.commit();
         let _ = with_shared(|sh| {
             let _ = sh.queue.flush();
@@ -476,18 +515,26 @@ impl HostWindow {
         .unwrap_or_default()
     }
 
-    /// Destroys the window (on a failed connection there is nothing left to destroy).
+    /// Destroys the window. After our queue failed (a compositor that answered too late, say)
+    /// the window may still be shown, so its objects are destroyed all the same.
     pub fn close(self) {
         if !on_main_thread() {
             return;
         }
-        SHARED.with(|s| match s.try_borrow_mut() {
-            Ok(mut s) => {
-                if let State::Open(sh) = &mut *s {
-                    sh.destroy(&self.0);
+        SHARED.with(|s| {
+            match s.try_borrow_mut() {
+                Ok(mut s) => {
+                    if let State::Open(sh) = &mut *s {
+                        sh.destroy(&self.0);
+                        return;
+                    }
                 }
+                Err(_) => log::warn!("vst3: editor window closed while busy"),
             }
-            Err(_) => log::warn!("vst3: editor window closed while busy"),
+            self.0.destroy_objects();
+            if let Some(c) = conn() {
+                let _ = c.flush();
+            }
         });
     }
 }

@@ -223,16 +223,17 @@ impl IPlugFrameTrait for PlugFrame {
     }
 }
 
-/// The window types a view may be attached with here, most preferred first.
+/// The window types a view supports here (`supports`), most preferred first.
 #[cfg(target_os = "linux")]
-fn platform_types() -> Vec<*const std::ffi::c_char> {
-    window::platform_types()
+fn platform_types(supports: impl Fn(*const std::ffi::c_char) -> bool) -> Vec<*const std::ffi::c_char> {
+    window::platform_types(supports)
 }
 
-/// The window types a view may be attached with here (one, or none where editors aren't hosted).
+/// The window type a view may be attached with here, if it supports it (none where editors
+/// aren't hosted).
 #[cfg(not(target_os = "linux"))]
-fn platform_types() -> Vec<*const std::ffi::c_char> {
-    window::PLATFORM_TYPE.into_iter().collect()
+fn platform_types(supports: impl Fn(*const std::ffi::c_char) -> bool) -> Vec<*const std::ffi::c_char> {
+    window::PLATFORM_TYPE.into_iter().filter(|&p| supports(p)).collect()
 }
 
 /// Opens a host window for a view attached with `platform`.
@@ -341,12 +342,11 @@ impl EditorLink {
 
     /// The window types `view` supports here, most preferred first.
     fn supported_platforms(view: &ComPtr<sb::IPlugView>) -> Result<Vec<*const std::ffi::c_char>, String> {
-        let all = platform_types();
-        if all.is_empty() {
+        if window::PLATFORM_TYPE.is_none() {
             return Err("VST3 editors are not hosted on this platform yet".into());
         }
         // SAFETY: valid view; each type is a static NUL-terminated string.
-        let ok: Vec<_> = all.into_iter().filter(|&p| unsafe { view.isPlatformTypeSupported(p) } == sb::kResultTrue).collect();
+        let ok = platform_types(|p| unsafe { view.isPlatformTypeSupported(p) } == sb::kResultTrue);
         if ok.is_empty() {
             return Err("the editor does not support this platform's windows".into());
         }
@@ -410,10 +410,6 @@ impl EditorLink {
         }
         let view = EditorLink::create_view(g.controller.as_ref())?;
         let platforms = EditorLink::supported_platforms(&view)?;
-        let mut r = sb::ViewRect { left: 0, top: 0, right: 400, bottom: 300 };
-        // SAFETY: valid view; `r` is writable. On failure the default size stays.
-        unsafe { view.getSize(&mut r) };
-        let (w, h) = rect_size(&r);
         let controller = g.controller.clone();
         let g = &mut *g;
         // The first window type the view attaches to, in the order `platform_types` gives.
@@ -428,18 +424,17 @@ impl EditorLink {
                 }
                 Ok(v)
             },
-            |view, p| EditorLink::attach(g, view, p, title, (w, h)),
+            |view, p| EditorLink::attach(g, view, p, title),
         )
     }
 
-    /// Opens a host window of type `platform` and attaches `view` to it.
-    fn attach(
-        g: &mut EditorInner,
-        view: ComPtr<sb::IPlugView>,
-        platform: *const std::ffi::c_char,
-        title: &str,
-        (w, h): (f64, f64),
-    ) -> Attempt<ComPtr<sb::IPlugView>> {
+    /// Opens a host window of type `platform`, at the size `view` asks for, and attaches `view`
+    /// to it. The size is read from each view, since a fresh one may want another.
+    fn attach(g: &mut EditorInner, view: ComPtr<sb::IPlugView>, platform: *const std::ffi::c_char, title: &str) -> Attempt<ComPtr<sb::IPlugView>> {
+        let mut r = sb::ViewRect { left: 0, top: 0, right: 400, bottom: 300 };
+        // SAFETY: valid view; `r` is writable. On failure the default size stays.
+        unsafe { view.getSize(&mut r) };
+        let (w, h) = rect_size(&r);
         let mut win = match host_window(platform, title, w, h) {
             Ok(win) => win,
             Err(e) => return Attempt::NoWindow(e, view),
