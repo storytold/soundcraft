@@ -587,7 +587,7 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         if let Some(span) = span {
             draw_selection_edge(&painter, &t, lane, span);
         }
-        let resp = ui.interact(lane, ui.scope_id().with(("pl_lane", track.id.0, i)), Sense::click());
+        let resp = ui.interact(lane, ui.scope_id().with(("pl_lane", track.id.0, i)), Sense::CLICK);
         if resp.clicked()
             && let Some(p) = resp.interact_pointer_pos()
         {

@@ -613,6 +613,9 @@ pub struct SoundApp {
     /// drag in the track area) counts as moved: Stop leaves it there too.
     record_selection: Option<Range>,
     recorder_failed: bool,
+    /// What the last Stop found wrong with a take's files, or met writing it (each as the status shows it, and the
+    /// words that say it), for the status of a stop the app makes on its own.
+    stop_note: Vec<(String, String)>,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
     /// Key presses of this pass that wait for the panels (`shortcuts::run_after_panels`).
