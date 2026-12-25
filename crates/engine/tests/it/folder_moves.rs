@@ -591,7 +591,7 @@ fn an_imported_folder_that_gets_another_name_still_hears_its_tracks() {
 /// Here, the new bus of `Folder 1 1` would be `Folder 1 1 Bus`, which `T3` of the donor plays into.
 #[test]
 fn the_new_bus_of_an_imported_folder_has_no_name_that_the_donor_uses_for_another() {
-    for imports in [&[&["Folder 1", "T3"][..]][..], &[&["Folder 1"], &["T3"]]] {
+    for imports in [&[&["Folder 1", "T3"][..]][..], &[&["Folder 1"], &["T3"]], &[&["T3"], &["Folder 1"]]] {
         let (mut e, mut donor) = (Engine::default(), session());
         e.execute("track.new", &json!({"name": "Folder 1"})).unwrap();
         e.execute("track.input", &json!({"tracks": ["Folder 1"], "input": "Folder 1 Bus"})).unwrap();

@@ -803,9 +803,11 @@ fn import_busses(s: &mut Session, donor: &Session, tracks: &[(TrackId, TrackId)]
                 })
             };
             let donors = |name: &str| donor.busses.iter().any(|other| other.id != b && other.name.eq_ignore_ascii_case(name));
-            // A bus that was here before the import is matched by name. One that the import makes for another of the
-            // donor's busses is not the folder's.
-            let taken = |name: &str| heard(name) || (donors(name) && !s.bus_by_name(name).is_some_and(|bus| before.contains(&bus.id)));
+            // A bus that another of the donor's busses has the name of is matched by name only when it was here before
+            // the import and a track of this import plays into it. Otherwise nothing tells it from one that an earlier
+            // import made for another route, or that this import makes for one, and it is not the folder's.
+            let matched = |name: &str| s.bus_by_name(name).is_some_and(|bus| before.contains(&bus.id) && busses.values().any(|id| *id == bus.id));
+            let taken = |name: &str| heard(name) || (donors(name) && !matched(name));
             // The donor's name as long as it is free or nothing here hears that bus: the folder's tracks find it by that.
             let mut name = bus.name.clone();
             if here.name != there.name && super::track::bus_named_after(&name, &there.name) && heard(&name) {
