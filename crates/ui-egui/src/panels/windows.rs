@@ -269,15 +269,19 @@ fn metadata(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.show_metadata = open;
 }
 
+/// The MIDI Event List's title in English, which is also its id.
+pub(crate) const EVENT_LIST: &str = "MIDI Event List";
+
 /// MIDI Event List for the target clip: velocity is editable, start/pitch/length are read-only, and notes can be
 /// deleted.
 fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_event_list;
-    win(ctx, &mut open, "MIDI Event List", vec2(420.0, 360.0), |ui| {
+    win(ctx, &mut open, EVENT_LIST, vec2(420.0, 360.0), |ui| {
         let Some(cid) = crate::midi_editor::target_clip(app) else {
             ui.label(crate::localization::text("Select a MIDI clip."));
             return;
         };
+        app.midi.switch_clip(cid);
         let notes = match app.engine.session().find_clip(cid).map(|(_, c)| c.content.clone()) {
             Some(ClipContent::Midi { sequence }) => sequence.notes,
             _ => Vec::new(),
@@ -552,6 +556,12 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.custom_look = app.ui.custom_look.clone();
     // Language is a global preference like the theme: recalling a configuration keeps the current one.
     st.language = app.ui.language;
+    // What was opened or said since, and the devices in use now, are not part of a window layout.
+    st.recent_sessions = app.ui.recent_sessions.clone();
+    st.audio = app.ui.audio.clone();
+    st.midi_inputs_off = app.ui.midi_inputs_off.clone();
+    st.workspace_dir = app.ui.workspace_dir.clone();
+    st.status = app.ui.status.clone();
     st.show_preferences = app.ui.show_preferences;
     st.preferences_page = app.ui.preferences_page;
     st.show_unavailable_preferences = app.ui.show_unavailable_preferences;
