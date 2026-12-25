@@ -314,7 +314,8 @@ and our effort estimates are in [`ROADMAP.md`](ROADMAP.md); the full assessment 
 [`docs/gaps.md`](docs/gaps.md), and the menu-by-menu comparison in
 [`docs/parity-checklist.md`](docs/parity-checklist.md). Bug reports and wish lists are
 very welcome, in the issues or on Discord. To help test recording, follow the steps in
-[`docs/recording-tests.md`](docs/recording-tests.md).
+[`docs/recording-tests.md`](docs/recording-tests.md). To help test songs from other programs, see
+[`docs/exchange-tries`](docs/exchange-tries/README.md).
 
 ## Downloads
 

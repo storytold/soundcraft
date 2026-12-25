@@ -54,7 +54,7 @@ impl Options {
 
 /// How a `soundcraft-cli` process ended.
 #[derive(Debug, PartialEq)]
-enum Ended {
+pub(super) enum Ended {
     /// What it printed, a line for each command, and what it warned of.
     Fine(String, Vec<String>),
     /// Its own error message, and what it warned of.
@@ -63,15 +63,15 @@ enum Ended {
     TimedOut,
 }
 
-struct Runner {
-    cli: PathBuf,
+pub(super) struct Runner {
+    pub(super) cli: PathBuf,
     /// The run's folder: settings, sessions and renders.
-    dir: PathBuf,
-    timeout: Duration,
+    pub(super) dir: PathBuf,
+    pub(super) timeout: Duration,
 }
 
 impl Runner {
-    fn file(&self, name: &str) -> PathBuf {
+    pub(super) fn file(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
 
@@ -98,7 +98,7 @@ impl Runner {
     }
 
     /// Runs `c` for at most `timeout`. Its output goes through files: a full pipe can't stop it.
-    fn wait(&self, mut c: Command, timeout: Duration) -> Result<Ended, String> {
+    pub(super) fn wait(&self, mut c: Command, timeout: Duration) -> Result<Ended, String> {
         let (out, err) = (self.file("out.txt"), self.file("err.txt"));
         let create = |p: &Path| std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()));
         let mut child =
@@ -159,7 +159,7 @@ fn ended(status: ExitStatus, out: String, err: &str) -> Ended {
 /// What the command `id` answered in the output of a run. A plugin loaded in the process can print
 /// to the same stream, even without ending its line: the answer is the first `id: ` whose rest is
 /// the JSON of one line, wherever in the line it starts.
-fn answer(out: &str, id: &str) -> Result<Value, String> {
+pub(super) fn answer(out: &str, id: &str) -> Result<Value, String> {
     let marker = format!("{id}: ");
     let mut said = out.lines().filter_map(|l| l.find(&marker).map(|at| &l[at + marker.len()..]));
     let first = said.next().ok_or_else(|| format!("no answer from {id}"))?;
@@ -409,7 +409,7 @@ fn sound(channels: &[Vec<f32>]) -> String {
 }
 
 /// The largest difference between two renders; endless when one is longer or holds no number.
-fn far_apart(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
+pub(super) fn far_apart(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
     if a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.len() != b.len()) {
         return f32::INFINITY;
     }
@@ -449,7 +449,7 @@ fn lag(dry: &[Vec<f32>], wet: &[Vec<f32>]) -> String {
 }
 
 /// The channels of a 32-bit float WAV, as the bounce writes it.
-fn read_wav(path: &Path) -> Result<Vec<Vec<f32>>, String> {
+pub(super) fn read_wav(path: &Path) -> Result<Vec<Vec<f32>>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("the bounce can't be read: {e}"))?;
     parse_wav(&bytes).ok_or_else(|| "the bounce isn't a 32-bit float WAV".to_owned())
 }
@@ -553,7 +553,7 @@ const HEADER: &str =
     "| Plugin | Maker | Version | Format | Loads | Sound | Repeats | Setting | Reopens | Delay left |\n|---|---|---|---|---|---|---|---|---|---|\n";
 
 /// `soundcraft-cli` from an optimized build, built first when none was named.
-fn cli(named: Option<PathBuf>) -> Result<PathBuf, String> {
+pub(super) fn cli(named: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(cli) = named {
         return std::path::absolute(cli).map_err(|e| e.to_string());
     }
@@ -596,12 +596,12 @@ const RUNNING: &str = "running";
 /// What is in it, which tells a run's folder from somebody's own.
 const OURS: &str = "SoundCraft's plugin check made this folder and deletes it with everything in it.\n";
 /// The folder for the run's settings, in the run's folder.
-const SETTINGS: &str = "settings";
+pub(super) const SETTINGS: &str = "settings";
 
 /// Removes the folders in `dir` of runs that were stopped (Ctrl-C, a closed terminal) and couldn't
 /// do it themselves. One whose file is locked belongs to a run still going, and one whose file doesn't
 /// say it is ours is somebody's own, or a run's that is just starting: it writes that once it has the lock.
-fn remove_stopped_runs(dir: &Path) {
+pub(super) fn remove_stopped_runs(dir: &Path) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let work = entry.path();
         if !entry.file_name().to_string_lossy().starts_with("run-") || !entry.file_type().is_ok_and(|t| t.is_dir()) {
@@ -626,7 +626,7 @@ fn remove_stopped_runs(dir: &Path) {
 }
 
 /// Removes a run's folder, or says why it can't. What marks it as a run's goes last, so the next run tries again.
-fn remove_run(work: &Path) {
+pub(super) fn remove_run(work: &Path) {
     let remove = || -> std::io::Result<()> {
         for entry in std::fs::read_dir(work)? {
             let entry = entry?;
@@ -646,7 +646,7 @@ fn remove_run(work: &Path) {
 /// A new folder in `dir` for the run's own files. Never one that is there: that may be somebody's,
 /// or of a run still going, and an old scan would leave out a plugin that couldn't load then.
 /// The file that comes with it is its [`RUNNING`], locked until it is dropped.
-fn work_folder(dir: &Path) -> Result<(PathBuf, std::fs::File), String> {
+pub(super) fn work_folder(dir: &Path) -> Result<(PathBuf, std::fs::File), String> {
     for n in 1..1_000 {
         let work = dir.join(format!("run-{}-{n}", std::process::id()));
         match std::fs::create_dir(&work) {
