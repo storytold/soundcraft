@@ -134,6 +134,13 @@ impl Ring {
             }
             shifted |= mix(&mut output[prefix..frames], input);
         }
+        self.store(src, frames);
+        (shifted, direct_warmup)
+    }
+    /// Keep the last ringful of `src` as the newest history, without reading anything back.
+    fn store(&mut self, src: &[Vec<f32>], frames: usize) {
+        let capacity = self.capacity;
+        let width = capacity.min(Self::PAGE);
         let mut at = frames.saturating_sub(capacity);
         let mut write = (self.next + at) & (capacity - 1);
         while at < frames {
@@ -150,7 +157,6 @@ impl Ring {
         if self.valid == capacity - 1 {
             self.discard_input = false;
         }
-        (shifted, direct_warmup)
     }
     fn reset(&mut self) {
         // Invalidate history in constant time, but offline/explicit transport resets need real
@@ -375,6 +381,23 @@ impl PreparedPathPdc {
         }
         self.main = main;
         true
+    }
+
+    /// How much history a route that waits and has none yet can take from the strip's own delay
+    /// lines: the edge's delay, within what the ring keeps. `None` for an edge that has history
+    /// (or none to read), and for one whose input was dropped on purpose.
+    pub(crate) fn cold_delay(&self, edge: usize) -> Option<usize> {
+        let e = &self.edges[edge];
+        (e.ring.valid == 0 && !e.ring.discard_input && e.delay > 0).then(|| e.delay.min(e.ring.capacity - 1))
+    }
+    pub(crate) fn format(&self, edge: usize) -> ChannelFormat {
+        self.edges[edge].key.format
+    }
+    /// Take the first `frames` of the edge's scratch as the oldest history it holds.
+    pub(crate) fn prime(&mut self, edge: usize, frames: usize) {
+        let e = &mut self.edges[edge];
+        let channels = if e.ring.front_only { 2 } else { e.key.format.channels() };
+        e.ring.store(&self.scratch[..channels], frames);
     }
 
     pub(crate) fn bus(&self, id: BusId) -> Option<usize> {

@@ -619,3 +619,63 @@ fn expanding_the_plan_preserves_an_existing_send_when_lookahead_grows() {
     }
     assert!(wrong.is_empty(), "{} misplaced samples from {:?} to {:?}", wrong.len(), wrong.first(), wrong.last());
 }
+
+/// A late track and a reference with a changing signal, both into Main.
+fn late_and_changing_reference() -> (Session, TrackId, Vec<f32>) {
+    let mut s = Session::default();
+    let late = click(&mut s, "Late", SourceId(902), 0);
+    s.track_mut(late).unwrap().mixer.inserts[0] = Some(lookahead(5.0));
+    let reference = click(&mut s, "Reference", SourceId(903), 1);
+    let signal: Vec<f32> = (0..FRAMES).map(|i| 0.125 + (i % 509) as f32 / 4096.).collect();
+    let buffer = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.; FRAMES], signal.clone()] };
+    s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(buffer)));
+    (s, reference, signal)
+}
+
+/// Renders from the plan `prepare` gives after each edit, as playback does, and lists the frames
+/// of the right channel that differ from the reference signal 240 frames late.
+fn misplaced_after_edits(mut s: Session, signal: &[f32], edits: &[(usize, &dyn Fn(&mut Session))]) -> Vec<usize> {
+    let mut mix = MixEngine::new(48_000.0, 64);
+    mix.set_path_pdc_controlled();
+    mix.replace_path_pdc(PreparedPathPdc::prepare(&s, 64));
+    let mut out = vec![vec![0.0; 64]; 2];
+    let mut wrong = Vec::new();
+    for pos in (0..3072).step_by(64) {
+        if let Some((_, edit)) = edits.iter().find(|(at, _)| *at == pos) {
+            edit(&mut s);
+            mix.replace_path_pdc(PreparedPathPdc::prepare(&s, 64));
+            mix.warm_path_pdc_on_edit();
+        }
+        mix.render(&s, pos as i64, 64, &mut out);
+        wrong.extend((pos..pos + 64).filter(|&n| (out[1][n - pos] - n.checked_sub(240).map_or(0., |at| signal[at])).abs() > 1e-5));
+    }
+    wrong
+}
+
+#[test]
+fn moving_an_output_to_a_waiting_return_does_not_replay_or_drop_audio() {
+    let (mut s, reference, signal) = late_and_changing_reference();
+    let input = s.add_bus("Input", ChannelFormat::Stereo);
+    // Another late track feeds the folder, so the reference waits when it joins there as well.
+    let feeder = click(&mut s, "Feeder", SourceId(904), 0);
+    s.track_mut(feeder).unwrap().mixer.inserts[0] = Some(lookahead(5.0));
+    s.track_mut(feeder).unwrap().mixer.output = Route::Bus(input);
+    node(&mut s, TrackKind::Folder, "Folder", input, Route::Main);
+    let to_folder = move |s: &mut Session| s.track_mut(reference).unwrap().mixer.output = Route::Bus(input);
+    let to_main = move |s: &mut Session| s.track_mut(reference).unwrap().mixer.output = Route::Main;
+    let wrong = misplaced_after_edits(s, &signal, &[(1024, &to_folder), (2048, &to_main)]);
+    assert!(wrong.is_empty(), "{} misplaced samples from {:?} to {:?}", wrong.len(), wrong.first(), wrong.last());
+}
+
+#[test]
+fn leaving_the_feedback_fallback_keeps_unchanged_tracks_on_time() {
+    let (mut s, _, signal) = late_and_changing_reference();
+    let bus = s.add_bus("Loop", ChannelFormat::Stereo);
+    let aux = node(&mut s, TrackKind::Aux, "Loop", bus, Route::Main);
+    s.track_mut(aux).unwrap().mixer.sends[0] = Some(SendSlot::new(Route::Bus(bus)));
+    assert!(PreparedPathPdc::prepare(&s, 64).is_none());
+    let remove = move |s: &mut Session| s.track_mut(aux).unwrap().mixer.sends[0] = None;
+    let restore = move |s: &mut Session| s.track_mut(aux).unwrap().mixer.sends[0] = Some(SendSlot::new(Route::Bus(bus)));
+    let wrong = misplaced_after_edits(s, &signal, &[(1024, &remove), (2048, &restore)]);
+    assert!(wrong.is_empty(), "{} misplaced samples from {:?} to {:?}", wrong.len(), wrong.first(), wrong.last());
+}

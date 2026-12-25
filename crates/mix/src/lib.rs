@@ -223,6 +223,8 @@ pub struct MixEngine {
     path_pdc: Option<PreparedPathPdc>,
     path_pdc_controlled: bool,
     path_pdc_active: bool,
+    /// The path plan took over from the strip delay lines in this block (or started with them holding audio).
+    path_entering: bool,
     /// Live input for the next block (planar), set by the audio host for input monitoring.
     pub input: Vec<Vec<f32>>,
     /// Live MIDI input for the next block, set by the audio host: record-enabled and
@@ -318,6 +320,7 @@ impl MixEngine {
             path_pdc: None,
             path_pdc_controlled: false,
             path_pdc_active: false,
+            path_entering: false,
             input: Vec::new(),
             midi: Vec::new(),
             midi_ports: None,
@@ -883,6 +886,7 @@ impl MixEngine {
         // or the first block (and a one-block bounce probe) still sees zero.
         let was_path_active = self.path_pdc_active;
         self.path_pdc_active = plan.as_mut().is_some_and(|p| self.path_latencies(s, &work, blk, p));
+        self.path_entering = self.path_pdc_active && !was_path_active;
         if was_path_active
             && !self.path_pdc_active
             && let Some(p) = &mut plan
@@ -1270,7 +1274,10 @@ impl MixEngine {
     }
 
     /// Send, meter and pan a processed strip into the busses / main mix.
-    fn route_strip(&mut self, t: &Track, strip: &mut Strip, blk: Block, plan: Option<&mut PreparedPathPdc>) {
+    fn route_strip(&mut self, t: &Track, strip: &mut Strip, blk: Block, mut plan: Option<&mut PreparedPathPdc>) {
+        if let Some(p) = plan.as_deref_mut() {
+            self.prime_cold_edges(t, strip, blk, p);
+        }
         // Keep the preallocated legacy lines current even when path edges supply
         // the delay. A later fallback must never read pre-edit or empty history.
         if plan.is_some() {
@@ -1284,6 +1291,71 @@ impl MixEngine {
         strip.lfe.mutes.mark(strip.muted);
         self.route_strip_feeds(t, strip, blk, plan);
         strip.lfe.settle(blk.frames);
+    }
+
+    /// Routes that wait but have no history yet take the strip's own recent audio from its delay
+    /// lines, which the path plan keeps feeding: an output newly routed or moved to another
+    /// destination, and every route when the plan takes over from the strip delay lines. Without it
+    /// they would play their first frames early and again when the delay is over, or stay silent
+    /// for as long. A send that is new in a live edit has no earlier contribution and waits.
+    fn prime_cold_edges(&mut self, t: &Track, strip: &mut Strip, blk: Block, plan: &mut PreparedPathPdc) {
+        let channels = strip.buf.len();
+        if channels == 0 || strip.align.bufs.len() != channels {
+            return;
+        }
+        let src_fmt = strip_format(t, channels);
+        let clock = blk.clock(strip.send_post_age);
+        if let Some(edge) = plan.edge(t.id, 0) {
+            let dst_fmt = plan.format(edge);
+            let spec = PanSpec { stereo: pan_pair(t, channels, clock.at(0)), surround: t.mixer.surround.as_ref() };
+            let front = front_feed(t, channels, dst_fmt);
+            self.prime_edge(strip, plan, edge, Feed { pre_fader: false, src_fmt, dst_fmt, gain: 1.0, front }, &spec);
+        }
+        if !self.path_entering {
+            return;
+        }
+        for (i, snd) in t.mixer.sends.iter().enumerate() {
+            let Some(snd) = snd else { continue };
+            let Some(edge) = plan.edge(t.id, i + 1) else { continue };
+            if snd.mute || (strip.muted && !snd.pre_fader) {
+                continue;
+            }
+            let (gain, _) = send_gain(t, i, snd.level_db, blk.clock(if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age }), 1);
+            let stereo = if channels == 1 { [snd.pan, 0.0] } else { [-1.0, 1.0] };
+            let surround = snd.surround.as_ref().or(if snd.follow_main_pan { t.mixer.surround.as_ref() } else { None });
+            let spec = PanSpec { stereo, surround };
+            let feed = Feed { pre_fader: snd.pre_fader, src_fmt, dst_fmt: plan.format(edge), gain, front: false };
+            self.prime_edge(strip, plan, edge, feed, &spec);
+        }
+    }
+
+    fn prime_edge(&self, strip: &mut Strip, plan: &mut PreparedPathPdc, edge: usize, feed: Feed, spec: &PanSpec<'_>) {
+        let Feed { pre_fader, src_fmt, dst_fmt, gain, front } = feed;
+        let Some(wanted) = plan.cold_delay(edge) else { return };
+        let line = if pre_fader { &strip.align_pre } else { &strip.align };
+        let channels = line.bufs.len();
+        let total = wanted.min(line.held());
+        if total == 0 || channels == 0 || channels != strip.buf.len() || gain <= 0.0 {
+            return;
+        }
+        if strip.outbuf.len() != channels {
+            strip.outbuf.clear();
+            strip.outbuf.resize_with(channels, || Vec::with_capacity(self.max_block));
+        }
+        let lfe = (self.lfe_lowpass_hz > 0.0).then(|| lfe::split(src_fmt, channels, dst_fmt, dst_fmt.channels(), spec, self.pan_law)).flatten();
+        let m = match lfe {
+            Some(split) => split.rest,
+            None => build_matrix(src_fmt, channels, dst_fmt, dst_fmt.channels(), spec, self.pan_law),
+        };
+        let mut back = total;
+        while back > 0 {
+            let frames = back.min(self.max_block);
+            line.read_back(&mut strip.outbuf, back, frames);
+            let dst = plan.scratch(edge, frames, front);
+            apply_matrix(&strip.outbuf, frames, dst, &m, gain);
+            plan.prime(edge, frames);
+            back -= frames;
+        }
     }
 
     fn route_strip_feeds(&mut self, t: &Track, strip: &mut Strip, blk: Block, mut plan: Option<&mut PreparedPathPdc>) {
@@ -1447,7 +1519,7 @@ impl MixEngine {
             (Some(p), Some(edge)) => {
                 // Without surround pan, mono/stereo feeds only L/R in a speaker
                 // layout. Use the same stereo coefficients and keep the rest zero.
-                let front = src.len() <= 2 && t.mixer.surround.is_none() && matches!(dst_fmt.speakers(), [Speaker::L, Speaker::R, _, ..]);
+                let front = front_feed(t, src.len(), dst_fmt);
                 p.scratch(edge, frames, front)
             }
             _ => &mut *target,
@@ -1492,6 +1564,20 @@ impl MixEngine {
             age_target.include(age);
         }
     }
+}
+
+/// One route's tap and format, for priming its history from a strip's delay line.
+struct Feed {
+    pre_fader: bool,
+    src_fmt: ChannelFormat,
+    dst_fmt: ChannelFormat,
+    gain: f32,
+    front: bool,
+}
+
+/// Without surround pan, a mono or stereo output feeds only L/R of a speaker layout: the rest stays zero.
+fn front_feed(t: &Track, src_channels: usize, dst_fmt: ChannelFormat) -> bool {
+    src_channels <= 2 && t.mixer.surround.is_none() && matches!(dst_fmt.speakers(), [Speaker::L, Speaker::R, _, ..])
 }
 
 std::thread_local! {
