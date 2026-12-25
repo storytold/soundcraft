@@ -202,10 +202,14 @@ fn lead_sequence() -> Sequence {
     seq
 }
 
+/// The demo session's sample rate, whatever rate a new session asks for.
+pub const SAMPLE_RATE: SampleRate = SampleRate::HZ_48000;
+
 /// Build the demo session.
 pub fn demo_session() -> Session {
-    let sr = SampleRate::HZ_48000;
+    let sr = SAMPLE_RATE;
     let mut s = Session::new("Midnight Groove", sr);
+    crate::new_session_view(&mut s);
     let _ = s.tempo.set_tempo(0, BPM);
     let srf = sr.as_f64();
     let bar = beat_len(srf) * 4;
