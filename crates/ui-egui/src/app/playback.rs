@@ -2161,6 +2161,50 @@ mod tests {
         assert_eq!(announced, after);
     }
 
+    /// An older autosave that works while the one with the take's plan is still to come leaves the notice alone: quitting
+    /// isn't safe before the plan is on disk.
+    #[test]
+    fn stops_notice_waits_for_the_autosave_that_holds_the_take() {
+        let (mut app, dir) = app_whose_take_waits("older-save-after-stop", false);
+        let before = app.ui.status.clone();
+        let root = app.autosave_dir.clone().unwrap();
+        std::fs::remove_file(&root).unwrap();
+        app.queue_autosave(root.clone());
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        // (right after a write, so this one has to wait a second for its turn)
+        app.queue_autosave(root);
+        app.autosave_changes();
+        let older = (app.ui.status.clone(), app.take_unsaved);
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        app.autosave_changes();
+        let newest = (app.ui.status.clone(), app.take_unsaved);
+        app.close_autosave();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(older, (before, true));
+        assert!(newest.0.contains("open it again to recover the take.") && !newest.1, "{}", newest.0);
+    }
+
+    /// Stop's notice already said that the autosave failed: the same trouble a moment later, after another message, is
+    /// shown but not read out again.
+    #[test]
+    fn a_failure_stops_notice_said_is_not_announced_again() {
+        let (mut app, dir) = app_whose_take_waits("said-at-stop", false);
+        let before = app.ui.announcements;
+        app.ui.status = "Something else".into();
+        for _ in 0..300 {
+            app.autosave_changes();
+            if app.ui.status != "Something else" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let (status, announced) = (app.ui.status.clone(), app.ui.announcements);
+        app.close_autosave();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.contains("Autosave failed"), "{status}");
+        assert_eq!(announced, before);
+    }
+
     /// Stop whose autosave fails says to fix that before quitting, and the autosave is tried again
     /// with the next frame; Record, refused while the take waits, says the same until it is written, and
     /// retries the write itself.

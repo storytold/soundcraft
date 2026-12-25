@@ -82,7 +82,10 @@ impl SoundApp {
     pub(crate) fn autosave_changes(&mut self) {
         if self.autosaver.as_ref().is_some_and(soundcraft_engine::autosave::Autosaver::worked) {
             self.autosave_failure_heard = false;
-            self.waiting_take_saved();
+            // (an older write that worked, while the one with the take's plan is still to come, saves no take)
+            if self.autosaver.as_ref().is_some_and(soundcraft_engine::autosave::Autosaver::newest_saved) {
+                self.waiting_take_saved();
+            }
         }
         if let Some(e) = self.autosaver.as_ref().and_then(soundcraft_engine::autosave::Autosaver::failure) {
             // (Stop's notice says it already while it shows)
@@ -161,6 +164,7 @@ impl SoundApp {
             Ok(()) => {}
             Err(e) => {
                 if limit.is_some() {
+                    self.autosave_failure_heard = true;
                     self.ui.status = self.autosave_failure_status(e);
                 } else {
                     self.say_autosave_failed(e);
