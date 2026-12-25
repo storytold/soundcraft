@@ -85,6 +85,46 @@ pub(crate) fn velocity(app: &SoundApp) -> u8 {
     app.ui.midi_keyboard_velocity.clamp(1, 127)
 }
 
+/// `midi.keyboard_computer_keys`: what the window's Computer Keyboard switch, Z/X and C/V do,
+/// without the GUI. `"value"` switches the computer keys on or off, `"octave"` sets the lowest note
+/// they play (a C, 0 to 120: C-2 to C8) and `"velocity"` the velocity (1 to 127). With none of
+/// them it toggles the switch, as a click on it does. Replies with the state after the call.
+pub fn command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let switch = match p.get("value") {
+        None => None,
+        Some(v) => Some(v.as_bool().ok_or("`value` must be true or false")?),
+    };
+    let lowest = match p.get("octave") {
+        None => None,
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|n| *n <= u64::from(HIGHEST_OCTAVE) && n % 12 == 0)
+                .ok_or("`octave` must be the note number of a C, 0 (C-2) to 120 (C8)")? as u8,
+        ),
+    };
+    let level = match p.get("velocity") {
+        None => None,
+        Some(v) => Some(v.as_u64().filter(|v| (1..=127).contains(v)).ok_or("`velocity` must be 1 to 127")? as u8),
+    };
+    if switch.is_none() && lowest.is_none() && level.is_none() {
+        app.ui.midi_keyboard_computer_keys = !app.ui.midi_keyboard_computer_keys;
+    }
+    if let Some(v) = switch {
+        app.ui.midi_keyboard_computer_keys = v;
+    }
+    if let Some(o) = lowest {
+        app.ui.midi_keyboard_octave = o;
+    }
+    if let Some(v) = level {
+        app.ui.midi_keyboard_velocity = v;
+    }
+    Ok(serde_json::json!({
+        "value": app.ui.midi_keyboard_computer_keys,
+        "octave": octave(app),
+        "velocity": velocity(app),
+    }))
+}
+
 /// The notes the computer keys hold down now.
 pub(crate) fn held_notes(ctx: &egui::Context) -> Vec<u8> {
     ctx.data(|d| d.get_temp::<Held>(held_id())).map(|h| h.keys.iter().map(|(_, n)| *n).collect()).unwrap_or_default()

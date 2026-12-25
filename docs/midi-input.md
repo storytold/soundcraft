@@ -94,7 +94,13 @@ letters are not drawn on the keys.
   In, and the Commands Keyboard Focus keys among them, such as Z for Undo); keys with Cmd, Ctrl, Alt or Shift, and every other key (Space,
   Return), still run theirs. Switch it off to give the letters back to the shortcuts.
 - Held notes end when the switch goes off, the window closes, a text field or dialog takes the
-  keyboard, or SoundCraft loses focus.
+  keyboard, or SoundCraft loses focus. A key held with the mouse also ends when SoundCraft loses
+  focus, and the rest of that press plays nothing.
+- Screen readers announce the octave and velocity line when Z, X, C or V change it.
+- Without the GUI, `midi.keyboard_computer_keys` does what the switch, Z/X and C/V do:
+  `{"value": true}` switches the computer keys on, `{"octave": 72}` makes A play C4 (a C, 0 to
+  120), `{"velocity": 80}` sets the velocity (1 to 127); with none of them it toggles the switch.
+  It replies with the switch, octave and velocity.
 - While stopped a key also step-enters its note into the selected MIDI clip at the
   insertion point, as a click does. Keys held together go in as a chord, and the insertion point
   moves on when the last one comes up.

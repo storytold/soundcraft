@@ -475,3 +475,39 @@ fn a_clicked_key_ends_when_the_app_loses_focus() {
     pointer(&mut h, at, false);
     assert_eq!(last(&h).0, sent + 1, "the button coming up plays nothing more");
 }
+
+/// The octave and velocity line is a polite live region: a screen reader announces Z/X and C/V
+/// changes wherever the focus is.
+#[test]
+fn octave_and_velocity_changes_are_announced() {
+    let mut h = harness();
+    let shown = h.get_by_label("Octave: C3 · Velocity: 100");
+    assert_eq!(shown.accesskit_node().live(), egui::accesskit::Live::Polite);
+    tap(&mut h, Key::X);
+    tap(&mut h, Key::V);
+    let shown = h.get_by_label("Octave: C4 · Velocity: 110");
+    assert_eq!(shown.accesskit_node().live(), egui::accesskit::Live::Polite);
+}
+
+/// `midi.keyboard_computer_keys` does what the switch, Z/X and C/V do, without the GUI, and the
+/// computer keys then play at that octave and velocity. A refused call changes nothing.
+#[test]
+fn the_computer_keys_command_switches_and_sets_the_octave_and_velocity() {
+    let mut h = harness();
+    let run = |h: &mut AppHarness, p: serde_json::Value| h.state_mut().run("midi.keyboard_computer_keys", p);
+    assert_eq!(run(&mut h, json!({"value": false})).unwrap(), json!({"value": false, "octave": 60, "velocity": 100}));
+    h.run_steps(2);
+    assert_eq!(h.get_by_label("Computer Keyboard").accesskit_node().toggled(), Some(egui::accesskit::Toggled::False), "the switch shows off");
+    assert_eq!(run(&mut h, json!({})).unwrap()["value"], json!(true), "no parameter toggles it");
+    assert_eq!(run(&mut h, json!({"octave": 72, "velocity": 80})).unwrap(), json!({"value": true, "octave": 72, "velocity": 80}));
+    h.run_steps(2);
+    tap(&mut h, Key::A);
+    assert_eq!(last(&h), (2, 0x80, 72, 0), "A plays C4");
+    assert_eq!(h.state().midi_inputs.as_ref().unwrap().feed().activity().0, 2);
+    for bad in [json!({"value": 1}), json!({"octave": 61}), json!({"octave": 132}), json!({"velocity": 0}), json!({"value": false, "velocity": 200})]
+    {
+        assert!(run(&mut h, bad.clone()).is_err(), "{bad} is refused");
+    }
+    assert_eq!((h.state().ui.midi_keyboard_computer_keys, h.state().ui.midi_keyboard_velocity), (true, 80), "a refused call changes nothing");
+    assert!(soundcraft_ui_egui::menus::UI_COMMANDS.iter().any(|c| c.0 == "midi.keyboard_computer_keys"), "it is listed with the commands");
+}

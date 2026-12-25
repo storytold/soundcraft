@@ -60,6 +60,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.metadata", "Metadata Inspector", "Window > Metadata Inspector", None),
     ("window.event_list", "MIDI Event List", "Window > MIDI Event List", Some("Alt+=")),
     ("window.midi_keyboard", "MIDI Keyboard", "Window > MIDI Keyboard", Some("Shift+K")),
+    ("midi.keyboard_computer_keys", "MIDI Keyboard Computer Keys", "", None),
     ("window.step_grid", "Step Sequencer", "", None),
     ("window.workspace", "Workspace", "Window > New Workspace > Default", Some("Alt+I")),
     ("window.workspace_presets", "Workspace", "Window > New Workspace > Track Presets", None),
@@ -1073,23 +1074,20 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     if let Some(v) = crate::extra_windows::run(app, id, p) {
         return Some(Ok(v));
     }
-    if id == "ui.plugin_slot" {
-        return Some(plugin_slot_command(app, p));
-    }
-    if id == "ui.audio_device" {
-        return Some(crate::windows::audio_device_command(app, p));
-    }
-    if id == "ui.audio_load" {
-        return Some(crate::windows::audio_load_command(app, p));
-    }
-    // Menu clicks never get here: Setup › Playback Engine / Hardware open the window
-    // (`MENU_WINDOWS`). A programmatic call applies the open device instead.
-    if matches!(id, "setup.playback_engine" | "setup.hardware") {
-        return Some(crate::windows::setup_audio_command(app, id, p));
-    }
-    // The devices themselves, not only the session's list (#1753).
-    if id == "setup.midi_input_devices" {
-        return Some(app.midi_input_devices_command(p));
+    let handled = match id {
+        "ui.plugin_slot" => Some(plugin_slot_command(app, p)),
+        "midi.keyboard_computer_keys" => Some(crate::panels::midi_keyboard_keys::command(app, p)),
+        "ui.audio_device" => Some(crate::windows::audio_device_command(app, p)),
+        "ui.audio_load" => Some(crate::windows::audio_load_command(app, p)),
+        // Menu clicks never get here: Setup › Playback Engine / Hardware open the window
+        // (`MENU_WINDOWS`). A programmatic call applies the open device instead.
+        "setup.playback_engine" | "setup.hardware" => Some(crate::windows::setup_audio_command(app, id, p)),
+        // The devices themselves, not only the session's list (#1753).
+        "setup.midi_input_devices" => Some(app.midi_input_devices_command(p)),
+        _ => None,
+    };
+    if handled.is_some() {
+        return handled;
     }
     let toggle = |v: &mut bool| {
         *v = p.get("value").and_then(Value::as_bool).unwrap_or(!*v);

@@ -470,11 +470,13 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
             }
             switch.on_hover_text(crate::localization::text("Play notes from the computer keyboard: A to K play the octave, Z/X move it down/up, C/V lower/raise the velocity. While on, those keys do not run shortcuts."));
             app.ui.midi_keyboard_computer_keys = on;
-            ui.label(crate::localized_format!(
+            let shown = ui.label(crate::localized_format!(
                 "Octave: {} · Velocity: {}",
                 soundcraft_midi::note_name(keys::octave(app)),
                 keys::velocity(app)
             ));
+            // Z/X and C/V change it while the focus is elsewhere: a screen reader announces it.
+            ui.ctx().accesskit_node_builder(shown.id, |node| node.set_live(egui::accesskit::Live::Polite));
             // Switched off, the letters run shortcuts again (C copies, V pastes in Commands
             // Keyboard Focus): say so where the keys are typed.
             if !on {
