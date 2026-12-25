@@ -2,8 +2,9 @@
   description = "SoundCraft: open-source digital audio workstation in Rust";
 
   inputs = {
-    # SoundCraft needs edition 2024 and rustc ≥ 1.95, so the flake tracks unstable. Consumers on a
-    # release channel can retarget it: `inputs.soundcraft.inputs.nixpkgs.follows = "nixpkgs";`
+    # SoundCraft needs edition 2024 and rustc ≥ 1.95, so the flake tracks unstable. Consumers can
+    # retarget it with `inputs.soundcraft.inputs.nixpkgs.follows = "nixpkgs";`, but only to a nixpkgs
+    # whose rustc is 1.95 or newer: cargo refuses to build with an older one.
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   };
 
@@ -50,6 +51,7 @@
       );
 
       # `nixpkgs.overlays = [ inputs.soundcraft.overlays.default ]` → `pkgs.soundcraft` everywhere.
+      # It builds with that nixpkgs' rustc, not this flake's input, so that rustc must be 1.95 or newer.
       overlays.default = final: _prev: {
         soundcraft = final.callPackage ./nix/package.nix packageArgs;
       };
