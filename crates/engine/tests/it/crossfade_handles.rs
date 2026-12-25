@@ -227,3 +227,46 @@ fn a_fast_clip_whose_file_ends_inside_a_sample_s_span_counts_that_sample_as_hand
     let ca = e.session().find_clip(a).unwrap().1.clone();
     assert!(last_frame(&ca) < 1001, "A reads past its file: {ca:?}");
 }
+
+/// The later clip has the lower id, as when a clip is pasted in front of one that was there.
+fn pasted_in_front() -> (Engine, TrackId, [ClipId; 2]) {
+    let (mut e, t, [low, high]) = butted(1000, 1000);
+    for clip in &mut e.session_mut().track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips {
+        clip.id = if clip.id == low { high } else { low };
+    }
+    (e, t, [high, low])
+}
+
+/// Deletes the fades between clips that cover 0..2000 and checks that they still do, each in its place.
+fn assert_deleting_the_fades_leaves_no_hole(e: &mut Engine, t: TrackId, [a, b]: [ClipId; 2]) {
+    e.execute("edit.fades_delete", &json!({"tracks": [t.0], "start": 0, "end": 1500})).unwrap();
+    let clip = |id| e.session().find_clip(id).unwrap().1.range();
+    let (a, b) = (clip(a), clip(b));
+    assert_eq!((a.start, b.end), (0, 2000), "{a:?} {b:?}");
+    assert_eq!(a.end, b.start, "{a:?} {b:?}");
+}
+
+#[test]
+fn a_crossfade_over_a_whole_clip_can_be_deleted_again() {
+    let (mut e, t, [a, b]) = pasted_in_front();
+    e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 0, "end": 1500})).unwrap();
+    let order: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| c.id).collect();
+    e.session_mut().track_mut(t).and_then(|t| t.playlist_mut()).unwrap().sort();
+    let sorted: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| c.id).collect();
+    assert_eq!((&order, &sorted), (&vec![a, b], &vec![a, b]), "opening the saved song sorts the clips");
+    assert_deleting_the_fades_leaves_no_hole(&mut e, t, [a, b]);
+}
+
+/// Songs from before have crossfades whose clips start together.
+#[test]
+fn a_crossfade_whose_clips_start_together_can_be_deleted() {
+    let (mut e, t, [a, b]) = pasted_in_front();
+    let s = e.session_mut();
+    let first = s.find_clip_mut(a).unwrap();
+    first.length = 1500;
+    first.fade_out.len = 1500;
+    let second = s.find_clip_mut(b).unwrap();
+    *second = Clip::audio(b, "b", SourceId(2), 0, 0, 2000);
+    second.fade_in.len = 1500;
+    assert_deleting_the_fades_leaves_no_hole(&mut e, t, [a, b]);
+}

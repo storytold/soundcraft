@@ -82,6 +82,7 @@ mod tests {
                 meters: Mutex::default(),
                 output_latency: latency::ReportedLatency::default(),
                 audition: Default::default(),
+                preview: Default::default(),
             });
             let (tx, sent) = channel();
             let (to_callback, rx) = channel();
@@ -95,6 +96,7 @@ mod tests {
                 tx,
                 side: Arc::new(Mutex::new(Side::new(48_000.0, channel().1))),
                 _stream: None,
+                late: Mutex::new(None),
                 returned: channel().1,
                 clock: None,
                 held: Mutex::new(None),

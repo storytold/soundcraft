@@ -166,6 +166,24 @@ fn state_reader_reads_while_another_thread_renders() {
     assert!((q.param(cutoff.id).unwrap() - 500.0).abs() < 1.0, "{:?}", q.param(cutoff.id));
 }
 
+/// The app drops a report that may be an old one, and shows the session's value instead, only when the editor can show
+/// it (#3042).
+#[test]
+fn an_editor_takes_the_values_of_the_host_and_says_so() {
+    if !available(DELAY) {
+        return;
+    }
+    let mut p = soundcraft_au_host::instantiate(DELAY).unwrap();
+    let mut editor = p.editor().expect("AUDelay has a view");
+    let mix = p.info().params.first().unwrap();
+    editor.set_param(mix.id, 25.0);
+    assert!(editor.idle().is_empty(), "a value of the host is not reported back as an edit");
+    let mut copy = soundcraft_au_host::create(DELAY).unwrap();
+    assert!(copy.load_state(&p.save_state().unwrap()));
+    assert_eq!(copy.param(mix.id), Some(25.0), "the unit has the value");
+    assert!(editor.shows_host_values());
+}
+
 #[test]
 fn delay_runs_mono_stereo_and_odd_blocks() {
     if !available(DELAY) {
