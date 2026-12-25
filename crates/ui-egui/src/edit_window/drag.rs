@@ -1,10 +1,8 @@
-use super::automation::{automation_id, dragged_value, lane_range, plugin_range};
+use super::automation::{auto_value, automation_id, dragged_value, lane_range};
 use super::gain_line::SLIDE;
 use super::input::{new_midi_clip, snap};
 use super::layout::{lane_rect, rect, sample_at, x_of};
-use super::{
-    Arc, AutoParam, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2,
-};
+use super::{Arc, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -147,7 +145,16 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     if super::folder_block::drive(app, ctx, &s, tl, released.or(p)) {
         return;
     }
-    if released.is_some() || !ctx.input(|i| i.pointer.any_down()) {
+    let held = ctx.input(|i| i.pointer.any_down());
+    // A Pencil stroke is only a preview until a real release. Escape, even
+    // alongside that release, and losing the gesture without a release discard it.
+    if matches!(app.gesture, Some(Gesture::Pencil { .. })) && (crate::framework::take_escape(ctx) || released.is_none() && !held) {
+        app.gesture = None;
+        ctx.stop_dragging();
+        ctx.request_repaint();
+        return;
+    }
+    if released.is_some() || !held {
         // The pointer may have moved in the same input as the release: before it, and on after it.
         let p = released.or(p);
         // A move, or an Alt press or let-go, in the same input as the release still decides the
@@ -292,21 +299,17 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
         }
         Some(Gesture::Pencil { track, points }) => {
             if let Some(t) = s.track(*track)
-                && let Some(param) = soundcraft_model::parse_auto_param(&t.view)
+                && let Some(param) = super::automation::shown_automation(t)
                 && let Some((_, row)) = rows.iter().find(|(i, _)| *i == t.id.0)
             {
                 let lane = lane_rect(&s, t, rect(*row), tl);
-                let (lo, hi, _) = param.range();
-                let (lo, hi) = if matches!(param, AutoParam::Volume | AutoParam::SendLevel(_)) {
-                    (-60.0, 12.0)
-                } else if matches!(param, AutoParam::Plugin { .. }) {
-                    plugin_range(t, &param)
-                } else {
-                    (lo, hi)
-                };
-                let k = ((lane.max.y - 4.0 - p.y) / (lane.height() - 8.0)).clamp(0.0, 1.0);
-                if points.last().is_none_or(|(a, _)| (at - a).abs() as f64 > s.edit.zoom.samples_per_px * 3.0) {
-                    points.push((at, lo + (hi - lo) * k));
+                let at = at.min(soundcraft_time::MAX_POSITION - 1);
+                let value = auto_value(lane, lane_range(t, &param), p.y);
+                // Preserve vertical motion and close pointer samples; a horizontal
+                // distance threshold discards the latest point when drawing slowly.
+                if points.last().is_none_or(|&(a, v)| a != at || v != value) {
+                    points.push((at, value));
+                    ctx.request_repaint();
                 }
             }
         }
@@ -387,7 +390,7 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
         Some(Gesture::TrimEnd { clip, to, .. }) => trim_clip(app, clip, to, false),
         Some(Gesture::MidiClip { track, from, to }) => new_midi_clip(app, s, track, from, to),
         Some(Gesture::Pencil { track, points }) => {
-            if let Some(param) = s.track(track).and_then(|t| soundcraft_model::parse_auto_param(&t.view)) {
+            if let Some(param) = s.track(track).and_then(super::automation::shown_automation) {
                 write_stroke(app, track, &automation_id(&param), &points);
             }
         }
@@ -411,7 +414,16 @@ pub(super) fn stroke_curve(points: &[(Samples, f32)]) -> BTreeMap<Samples, f32> 
     let mut last = None;
     for &(at, value) in points {
         let from = last.replace(at).unwrap_or(at);
-        curve.retain(|t, _| *t <= from.min(at) || *t >= from.max(at));
+        // Monotone samples usually cross no earlier points. Look only in the
+        // traversed interval rather than rescanning the accumulated curve on
+        // each sample (the held Pencil also needs this function each frame).
+        if from != at {
+            use std::ops::Bound::Excluded;
+            let overwritten: Vec<_> = curve.range((Excluded(from.min(at)), Excluded(from.max(at)))).map(|(&t, _)| t).collect();
+            for t in overwritten {
+                curve.remove(&t);
+            }
+        }
         curve.insert(at, value);
     }
     curve

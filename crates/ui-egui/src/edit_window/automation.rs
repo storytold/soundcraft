@@ -3,12 +3,23 @@ use super::layout::{sample_at, x_of};
 use super::{Align2, AutoParam, Color32, Pos2, Rect, Samples, Session, Shape, Stroke, Tokens, Track, TrackKind, pos2, regular};
 use soundcraft_model::TrackPlugins;
 
-pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Track, p: &AutoParam, tl: Rect, lane: Rect) {
+pub(super) fn draw_automation(
+    painter: &egui::Painter,
+    s: &Session,
+    track: &Track,
+    p: &AutoParam,
+    tl: Rect,
+    lane: Rect,
+    stroke: Option<&[(Samples, f32)]>,
+) {
     let t = Tokens::current();
     let range = lane_range(track, p);
     let def = set_value(track, p);
     let yv = |v: f32| auto_y(lane, range, v);
-    let lanes = track.lane(p);
+    // Render the same replacement curve that will be written on release, without
+    // changing the document, audio automation or Undo history during the drag.
+    let preview = stroke.filter(|points| !points.is_empty()).map(|points| preview_stroke(track, p, points));
+    let lanes = preview.as_ref().or_else(|| track.lane(p));
     let pts: Vec<(f32, f32)> = match lanes {
         Some(l) if !l.points.is_empty() => {
             let mut v: Vec<(f32, f32)> = Vec::new();
@@ -35,6 +46,25 @@ pub(super) fn draw_automation(painter: &egui::Painter, s: &Session, track: &Trac
         }
     }
     painter.text(pos2(lane.min.x + 6.0, lane.min.y + 9.0), Align2::LEFT_CENTER, super::tracks::param_label(track, p), regular(10.0), t.text_dim);
+}
+
+/// Apply the same sorted, retrace-aware stroke and range clearing as the commit path.
+pub(super) fn preview_stroke(track: &Track, param: &AutoParam, points: &[(Samples, f32)]) -> soundcraft_model::AutomationLane {
+    let mut lane = track.lane(param).cloned().unwrap_or_else(|| soundcraft_model::AutomationLane::new(param.clone()));
+    // Once normalized, a stroke covers a single interval, including its endpoints.
+    // Build its points separately, retaining the same value bounds as the engine's
+    // set_point, then replace that interval once instead of scanning the whole
+    // existing lane for each new sample, on every frame of the drag.
+    let mut stroke = soundcraft_model::AutomationLane::new(param.clone());
+    for (at, value) in super::drag::stroke_curve(points) {
+        stroke.set_point(at, value);
+    }
+    if let Some((first, last)) = stroke.points.first().zip(stroke.points.last()) {
+        let from = lane.points.partition_point(|p| p.at < first.at);
+        let to = lane.points.partition_point(|p| p.at <= last.at);
+        drop(lane.points.splice(from..to, stroke.points));
+    }
+    lane
 }
 
 /// What a control is set to: a lane without automation runs there.
@@ -83,6 +113,12 @@ pub(super) fn dragged_value(lane: Rect, (lo, hi): (f32, f32), start: f32, up: f3
         return start;
     }
     (drawn + up * (hi - lo) / (lane.height() - 8.0)).clamp(lo, hi)
+}
+
+/// Map a Pencil position to the displayed lane range.
+pub(super) fn auto_value(lane: Rect, (lo, hi): (f32, f32), y: f32) -> f32 {
+    let k = ((lane.max.y - 4.0 - y) / (lane.height() - 8.0)).clamp(0.0, 1.0);
+    lo + (hi - lo) * k
 }
 
 /// The automation a track's lane draws: its view's, or volume on the tracks that always show it.
