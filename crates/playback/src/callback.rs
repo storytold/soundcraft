@@ -1558,13 +1558,15 @@ pub(crate) struct Heard {
     pub(crate) set: Option<std::time::Instant>,
     /// A value was set and nothing was read since: a frame can come later than `AFTER_SET`, and
     /// where the plugin hands its edits over with a block, so can the first one while stopped.
-    set_unread: bool,
+    /// Holds how many blocks had run by then: a bypassed plugin gets none, playing or not.
+    set_unread: Option<u64>,
     /// The plugin has reported something: the values it announces after loading are behind it.
     reported: bool,
     /// The window closed without a last report, and the plugin hands its edits over with a block:
     /// while the transport is stopped the next one can be a long time off. Opening the window
     /// again keeps it, until a report comes.
-    closed_unread: bool,
+    /// Holds how many blocks had run by then: after the next one nothing is on its way any more.
+    closed_unread: Option<u64>,
     /// The values the plugin had before its first block, read once an edit could be waiting for that
     /// block: what it then reports with the same value is what it loaded with, not that edit. A value
     /// leaves this list once the plugin reports another for it.
@@ -1711,12 +1713,14 @@ impl Side {
     pub(crate) fn editor_edits(&mut self) -> Vec<super::EditorEdit> {
         let mut out = Vec::new();
         for (&key, e) in &mut self.editors {
+            // Before the reports are read: those of every block counted here are among them.
+            let blocks = e.blocks_run();
             let mut edits = e.idle();
             let heard = self.heard.entry(key).or_default();
             let read_nothing = edits.is_empty();
             let now = std::time::Instant::now();
             // Not `playing`: a monitored input or a MIDI keyboard runs blocks while stopped.
-            if heard.start_ends.is_none() && e.has_run() {
+            if heard.start_ends.is_none() && blocks > 0 {
                 heard.start_ends = Some(now + AFTER_START);
             }
             let started = heard.start_ends.is_some_and(|at| at <= now);
@@ -1725,29 +1729,32 @@ impl Side {
             }
             heard.drop_start_values(&mut edits);
             let settled = heard.opened.is_none_or(|at| at.elapsed() >= OPENING);
-            // A slow first frame of the window can end after `OPENING`: what is read then came during it.
-            let settled = std::mem::replace(&mut heard.was_settled, settled) && settled;
             let is_open = e.is_open();
             if is_open && settled {
+                // On the first look after `OPENING`: a block can run before the next one.
                 heard.note_start(e.as_ref());
             }
+            // A slow first frame of the window can end after `OPENING`: what is read then came during it.
+            let settled = std::mem::replace(&mut heard.was_settled, settled) && settled;
             let set_unread = heard.set_unread;
-            let set_here = set_unread || heard.set.is_some_and(|at| at.elapsed() < AFTER_SET);
+            let set_here = set_unread.is_some() || heard.set.is_some_and(|at| at.elapsed() < AFTER_SET);
             // A plugin that hands its edits over with a block has nothing to read until one runs. Its
             // first report may be the values it loaded with: that one is waited for only when those
             // are known, or behind it.
             let past_start = started || heard.reported || heard.start.as_ref().is_some_and(|s| !s.is_empty());
-            let waits = set_unread && past_start && e.edits_come_with_a_block();
-            if waits && self.playing {
+            let waits = set_unread.filter(|_| past_start && e.edits_come_with_a_block());
+            if waits.is_some_and(|at| at != blocks) {
                 // Its blocks run now: what moved with the value comes in the next moment.
                 heard.set = Some(std::time::Instant::now());
             }
-            heard.set_unread = waits && !self.playing && read_nothing;
+            heard.set_unread = waits.filter(|&at| at == blocks && read_nothing);
             heard.reported |= !read_nothing;
             let unread = heard.closed_unread;
-            let from_window = ((is_open || heard.was_open) && settled) || unread;
+            let from_window = ((is_open || heard.was_open) && settled) || unread.is_some();
             // Kept while the window is open again: the report may still be due from before it closed.
-            heard.closed_unread = from_window && (unread || !is_open) && read_nothing && e.edits_come_with_a_block();
+            // Once a block has run, what it handed over is read: the next report is the plugin's own.
+            let due = from_window && (unread.is_some() || !is_open) && read_nothing && e.edits_come_with_a_block();
+            heard.closed_unread = due.then(|| unread.unwrap_or(blocks)).filter(|&at| at == blocks);
             if from_window || set_here {
                 out.extend(edits.into_iter().map(|(id, v)| (key.0, key.1, id, v)));
             }
@@ -1790,7 +1797,7 @@ impl Side {
         if let Some(e) = self.editors.get(&key) {
             let heard = self.heard.entry(key).or_default();
             heard.note_start(e.as_ref());
-            (heard.set, heard.set_unread) = (Some(std::time::Instant::now()), true);
+            (heard.set, heard.set_unread) = (Some(std::time::Instant::now()), Some(e.blocks_run()));
         }
     }
 
@@ -1802,7 +1809,9 @@ impl Side {
             let heard = self.heard.entry(key).or_default();
             // An edit made before the window closed can still be on its way while no blocks run. Playing, it has come,
             // and what is reported now is the window's own.
-            heard.closed_unread &= !self.playing;
+            if self.playing {
+                heard.closed_unread = None;
+            }
             (heard.opened, heard.was_settled) = (Some(std::time::Instant::now()), false);
         }
         self.refused.remove(&key);

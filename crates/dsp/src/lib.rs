@@ -422,10 +422,10 @@ pub trait PluginEditor: Send {
     fn edits_come_with_a_block(&self) -> bool {
         false
     }
-    /// Where [`Self::edits_come_with_a_block`]: whether a block has run since the plugin was loaded,
-    /// playing or for a monitored input.
-    fn has_run(&self) -> bool {
-        true
+    /// Where [`Self::edits_come_with_a_block`]: how many blocks have run since the plugin was loaded,
+    /// playing or for a monitored input. A bypassed plugin gets none.
+    fn blocks_run(&self) -> u64 {
+        1
     }
     /// Where [`Self::edits_come_with_a_block`]: every parameter's current value on the live instance,
     /// as `(param id, value)` in SoundCraft units. Main thread only; empty when it can't be read.

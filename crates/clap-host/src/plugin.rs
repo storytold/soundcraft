@@ -569,8 +569,8 @@ impl PluginEditor for ClapEditor {
         true
     }
 
-    fn has_run(&self) -> bool {
-        self.link.host().ran.load(Ordering::Relaxed)
+    fn blocks_run(&self) -> u64 {
+        self.link.host().blocks.load(Ordering::Acquire)
     }
 
     fn values(&self) -> Vec<(String, f32)> {

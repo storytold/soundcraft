@@ -464,7 +464,6 @@ impl Instance {
         // lists and their contexts and the transport live on this stack frame / in `self.raw`,
         // untouched until the call returns.
         let status = unsafe { process(self.plugin, &p) };
-        self.state.ran.store(true, Ordering::Relaxed);
         if !self.out_params.is_empty()
             && let Ok(mut edits) = self.state.edits.try_lock()
         {
@@ -476,6 +475,8 @@ impl Instance {
             }
         }
         self.out_params.clear();
+        // Counted once its reports can be read.
+        self.state.blocks.fetch_add(1, Ordering::Release);
         if status == CLAP_PROCESS_ERROR { Err(ClapError::Process("plugin reported a processing error".into())) } else { Ok(status) }
     }
 }
