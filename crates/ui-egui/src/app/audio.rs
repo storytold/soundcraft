@@ -58,6 +58,16 @@ impl SoundApp {
         }
     }
 
+    /// Says, as a take starts, which input it records from when that isn't the one expected: a take
+    /// from another microphone is only noticed afterwards.
+    pub(super) fn say_fallback_input(&mut self) {
+        let Some(r) = self.recorder.as_ref().filter(|r| r.fell_back) else { return };
+        self.ui.say(match &self.ui.audio.input {
+            Some(chosen) => crate::localized_format!("Recording from “{name}”: “{chosen}” is not connected.", name = r.device_name, chosen = chosen),
+            None => crate::localized_format!("Recording from “{name}”: the default audio input did not open.", name = r.device_name),
+        });
+    }
+
     /// Stop the transport, keeping a take in progress, when the audio output fails.
     pub(super) fn watch_output(&mut self) {
         let Some(p) = &self.player else { return };
@@ -89,7 +99,8 @@ impl SoundApp {
         self.ui.status = if recording && self.take_unread {
             self.stopped_with_take_unread(&cause, Some(then))
         } else if recording {
-            crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then)
+            let stopped = crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then);
+            self.with_stop_note(stopped)
         } else if playing {
             crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then)
         } else {
@@ -100,8 +111,8 @@ impl SoundApp {
         }
     }
 
-    /// Stop recording, keeping the take, when the input device or the disk fails, and say as soon
-    /// as a slow disk loses input.
+    /// Stop recording, keeping the take, when the input device, the disk or the take writer fails,
+    /// and say as soon as a slow disk loses input.
     pub(super) fn watch_input(&mut self) {
         // What a recording that ended before this check left to report is reported by it; a fault
         // after that is no longer the recording's, and says what it is.
@@ -126,7 +137,8 @@ impl SoundApp {
         self.input_failed(trouble);
     }
 
-    /// What [`Self::watch_input`] does once the input can't go on.
+    /// What [`Self::watch_input`] does once the input can't go on: ends a take whose input, disk or
+    /// writer failed, keeping it, and says why.
     pub(super) fn input_failed(&mut self, trouble: Trouble) {
         let recording = self.engine.transport.recording;
         if recording {
@@ -143,18 +155,20 @@ impl SoundApp {
                 reconnect = Some(then);
                 (what, then)
             }
-            Trouble::Disk(what) if !recording && self.take_unread && self.take_just_ended => {
+            Trouble::Disk(what) | Trouble::Bug(what) if !recording && self.take_unread && self.take_just_ended => {
                 // Another fault of the recording that just ended with a take it couldn't read back:
                 // its status says what becomes of the take, and "record again" would be refused.
                 log::warn!("audio input: {what}");
                 return;
             }
             Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again.")),
+            Trouble::Bug(what) => (what, crate::localization::text("Save the session, then record again.")),
         };
         self.ui.status = if recording && self.take_unread {
             self.stopped_with_take_unread(&what, reconnect)
         } else if recording {
-            crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then)
+            let stopped = crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then);
+            self.with_stop_note(stopped)
         } else {
             self.after_take_notice(crate::localized_format!("Audio input: {what} {then}", what = what, then = then))
         };
@@ -189,6 +203,18 @@ impl SoundApp {
             Some(how) if self.take_plan.is_none() || self.take_unsaved => format!("{notice} {how}"),
             _ => notice,
         }
+    }
+
+    /// `stopped`, the status of a stop the app made on its own, with what that Stop found wrong with a take's files
+    /// or met writing it, except what it says already.
+    pub(super) fn with_stop_note(&mut self, mut stopped: String) -> String {
+        for (shown, said) in std::mem::take(&mut self.stop_note) {
+            // (the cause of the stop is often the failure the writer met, which Stop reports too)
+            if !stopped.contains(said.as_str()) {
+                stopped = format!("{stopped} {shown}");
+            }
+        }
+        stopped
     }
 
     /// Reopen the audio devices, keeping a take in progress.
