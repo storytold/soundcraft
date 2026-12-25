@@ -26,6 +26,11 @@ pub(crate) fn convert(args: &ConvertArgs, out: &mut dyn Write) -> Result<(), Cli
     }
     let source_rate = buf.sample_rate;
     if let Some(rate) = rate {
+        // `resample` cuts its output off at this many samples per channel.
+        let cap = soundcraft_dsp::offline::MAX_OFFLINE_SAMPLES as u64;
+        if rate != source_rate && soundcraft_dsp::offline::converted_len(buf.frames() as u64, source_rate, rate) > cap {
+            return Err(ConvertError::TooLong { input: input.clone(), rate, secs: cap / u64::from(rate) }.into());
+        }
         buf.channels = soundcraft_dsp::offline::resample(&buf.channels, buf.sample_rate, rate);
         buf.sample_rate = rate;
     }

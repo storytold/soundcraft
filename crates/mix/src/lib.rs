@@ -93,7 +93,10 @@ mod stream;
 mod strip;
 mod threads;
 
-use automation::{Level, apply_gain_span, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_gain, transport_at, volume_level, with_level};
+use automation::{
+    Level, apply_gain_span, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_fader, send_gain, send_ramp, transport_at, volume_level,
+    with_level,
+};
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_channels,
     instance_specs, is_third_party, made_outside, param_text_on_this_thread,
@@ -540,7 +543,7 @@ impl MixEngine {
             }
             s.held.clear();
             s.chase = true;
-            s.fader_db = None;
+            s.forget_faders();
             s.live.clear();
             s.align.clear();
             s.align_pre.clear();
@@ -762,10 +765,11 @@ impl MixEngine {
             }
             // An inactive track is left out of every block, so nothing settles its LFE feeds:
             // they forget here what they filtered, and none of it rings on when it is active
-            // again. The feeds' buffers are sized here too, not in the first block that
-            // filters.
+            // again. Its faders forget their levels, too. The feeds' buffers are sized here as
+            // well, not in the first block that filters.
             if t.inactive {
                 strip.lfe.reset();
+                strip.forget_faders();
             } else if lfe_hz > 0.0 {
                 strip.lfe.prepare(t.mixer.sends.len(), mb);
             }
@@ -1046,7 +1050,7 @@ impl MixEngine {
                     st.held.clear();
                     st.chase = true;
                     st.live.clear();
-                    st.fader_db = None;
+                    st.forget_faders();
                 }
                 self.moved_to = pos;
             }
@@ -1450,6 +1454,8 @@ impl MixEngine {
         };
         let frames = blk.frames;
         for (i, snd) in t.mixer.sends.iter().enumerate() {
+            // For every slot, also one that isn't heard now: its fader may move meanwhile.
+            let ramp = strip.send_faders.get_mut(i).and_then(|before| send_ramp(before, send_fader(t, i), frames));
             let Some(snd) = snd else {
                 if let Some(line) = strip.send_extra.get_mut(i) {
                     line.clear();
@@ -1495,7 +1501,7 @@ impl MixEngine {
                 if mute.is_none() && snd.mute {
                     continue;
                 }
-                let (gain, moving) = send_gain(t, i, snd.level_db, clock, span.clone());
+                let (gain, moving) = send_gain(t, i, snd.level_db, ramp, clock, span.clone());
                 if gain <= 0.0 {
                     continue;
                 }
@@ -1528,7 +1534,7 @@ impl MixEngine {
                         feed.aim(route_number(&snd.target));
                         // The low-pass keeps what went through, so it hears the signal without the level.
                         feed.filter(lfe_hz, sample_rate, tap, span.clone(), &split.gains);
-                        apply_gain_span(moving.as_slice(), clock, span.clone(), SEND_LEVEL_MAX_DB, &mut feed.buf);
+                        apply_gain_span(moving.as_slice().as_flattened(), clock, span.clone(), SEND_LEVEL_MAX_DB, &mut feed.buf);
                         // A pre-fader send taps the strip before the mute and keeps sending.
                         if !snd.pre_fader
                             && let Some(muted) = muted_at(if live { 0 } else { strip.align.len + wait })
