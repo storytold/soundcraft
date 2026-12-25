@@ -284,13 +284,14 @@ impl Finder {
     /// allocating a decoded buffer or building a streamed waveform overview.
     pub(crate) fn load_aaf(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32) -> Result<Loaded> {
         let file = self.open_candidate(path)?;
-        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), Want::streamed(rate), Some(src.frames))?;
+        let how = How { aaf_frames: Some(src.frames), ..How::default() };
+        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), Want::streamed(rate), how)?;
         check_source(src, path, rate, loaded)
     }
 
     pub(crate) fn load_candidate(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, want: Want<'_>) -> Result<Loaded> {
         let file = self.open_candidate(path)?;
-        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), want, None)?;
+        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), want, How::default())?;
         check_source(src, path, want.rate, loaded)
     }
 
@@ -532,7 +533,28 @@ impl Want<'_> {
 /// even when there is no embedded identity to check or look up in the catalog.
 pub(crate) fn load(path: &Path, identity: Option<&MediaIdentity>, expected: Option<[u8; 32]>, want: Want<'_>) -> Result<Loaded> {
     file_access::check_read(path).map_err(error)?;
-    load_open(super::open_regular(path)?, path, identity, expected, want, None)
+    load_open(super::open_regular(path)?, path, identity, expected, want, How::default())
+}
+
+/// [`load`] for a file being imported, giving up (with an error) as soon as `stop` says to: a long
+/// file is read twice, for its digest and for its waveform.
+pub(crate) fn load_until(path: &Path, rate: u32, stop: &dyn Fn() -> bool) -> Result<Loaded> {
+    file_access::check_read(path).map_err(error)?;
+    load_open(super::open_regular(path)?, path, None, None, Want::streamed(rate), How { stop, ..How::default() })
+}
+
+/// How [`load_open`] reads a file, beside what is wanted of it.
+struct How<'a> {
+    /// The length an AAF gives for it.
+    aaf_frames: Option<u64>,
+    /// Asked between blocks: whether to give up.
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl Default for How<'_> {
+    fn default() -> Self {
+        How { aaf_frames: None, stop: &|| false }
+    }
 }
 
 fn load_open(
@@ -541,18 +563,19 @@ fn load_open(
     identity: Option<&MediaIdentity>,
     expected: Option<[u8; 32]>,
     Want { rate, whole, overviews }: Want<'_>,
-    aaf_frames: Option<u64>,
+    How { aaf_frames, stop }: How<'_>,
 ) -> Result<Loaded> {
     let fail = |why: &dyn std::fmt::Display| error(format!("{}: {why}", path.display()));
     let store = overviews.and_then(|o| Some((file.try_clone().ok()?, o.file_of(path))));
     let keep = store.as_ref().map(|(audio, store)| soundcraft_mix::Keep { audio, store });
-    let (verified, digest) = verified::Verified::new(file).map_err(|e| fail(&e))?;
+    let (verified, digest) = verified::Verified::new(file, stop).map_err(|e| fail(&e))?;
     if expected.is_some_and(|d| d != digest) {
         return Err(fail(&"its audio changed since the session was saved"));
     }
     let bytes = Arc::new(verified);
     let threshold = super::session::stream_min_samples();
     let other = "this is a different recording from the one the session used";
+    let mut decoded = None;
     let (audio, metadata) = match identity {
         Some(MediaIdentity::Mxf { file_package_umid, mxf_track_id, .. }) => {
             let file = mxf::open(&bytes).map_err(|e| fail(&e))?;
@@ -596,13 +619,13 @@ fn load_open(
         Some(MediaIdentity::BroadcastWave(_)) | None => {
             let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
             let mut dec = craft_audio::Decoder::open(bytes.clone(), ext.as_deref(), &Default::default()).map_err(|e| fail(&e))?;
-            let info = dec.info();
+            let info = dec.info().clone();
             if let Some(MediaIdentity::BroadcastWave(id)) = identity
                 && info.bwf.as_ref().and_then(|b| b.umid.as_deref()) != Some(id)
             {
                 return Err(fail(&other));
             }
-            let metadata = super::import::metadata(info, rate);
+            let metadata = super::import::metadata(&info, rate);
             let samples = info.frames.saturating_mul(u64::from(info.channels));
             if !whole
                 && info.channels <= soundcraft_mix::MAX_STREAM_CHANNELS
@@ -612,7 +635,7 @@ fn load_open(
                 && matches!(info.container, craft_audio::Container::Wav | craft_audio::Container::Aiff)
                 && info.codec == craft_audio::CodecId::Pcm
             {
-                let audio = soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec, keep)
+                let audio = soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec, soundcraft_mix::Scan { stop, keep })
                     .map_err(|e| fail(&e))?
                     .ok_or_else(|| fail(&"cannot stream recording"))?;
                 return Ok(Loaded { audio, digest, metadata });
@@ -628,6 +651,7 @@ fn load_open(
                     out.extend(samples);
                 }
             }
+            decoded = Some(info);
             (audio, metadata)
         }
     };
@@ -635,7 +659,11 @@ fn load_open(
     if audio.frames() == 0 {
         return Err(fail(&"no audio"));
     }
-    Ok(Loaded { audio: Arc::new(SourceAudio::new(audio)), digest, metadata })
+    let audio = Arc::new(SourceAudio::new(audio));
+    if let Some(info) = decoded {
+        super::in_memory::note(&audio, &info, rate);
+    }
+    Ok(Loaded { audio, digest, metadata })
 }
 
 /// [`load`] for a source of a session at `rate`: the recording must be as long and wide as the

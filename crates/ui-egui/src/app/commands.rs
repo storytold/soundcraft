@@ -173,6 +173,15 @@ impl SoundApp {
         }
     }
 
+    /// Says what an import or a save that went through could not do.
+    pub(crate) fn say_warning(&mut self, id: &str, result: &Value) {
+        let says =
+            matches!(id, "file.import_audio" | "session.save" | "session.save_as" | "session.save_copy" | "file.export_selected_tracks_as_session");
+        if let Some(why) = result["warning"].as_str().filter(|_| says) {
+            self.ui.say(crate::localization::error_text(why));
+        }
+    }
+
     /// After a command that would have replaced the session (`replacing`) failed: the open session stays, and so does
     /// the take `waiting` to be placed in it.
     fn keep_waiting_take(&mut self, replacing: bool, waiting: Option<soundcraft_engine::io::Recording>) {
@@ -449,6 +458,7 @@ impl SoundApp {
                     }
                 }
                 self.release_autosave_after(id, replacing, keep_take);
+                self.say_warning(id, &v);
                 if id == "app.quit" {
                     self.quit_requested = true;
                     // Only a quit sent by a request keeps unsaved work: `control` sets this again after.
