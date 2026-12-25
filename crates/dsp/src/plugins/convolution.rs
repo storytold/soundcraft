@@ -225,6 +225,11 @@ impl PreDelay {
         }
     }
 
+    /// The longest pre-delay that sounds now.
+    fn longest(&self) -> usize {
+        self.now.unwrap_or(0).max(if self.left > 0 { self.next } else { 0 })
+    }
+
     /// `n` samples have played, no more than were left of a crossfade under way.
     fn advance(&mut self, n: usize) {
         if self.left > 0 {
@@ -587,7 +592,8 @@ impl Plugin for ConvolutionReverb {
     }
 
     fn tail_samples(&self) -> usize {
-        if self.lanes.is_empty() { 0 } else { self.pre_delay() + self.played() }
+        // While the pre-delay moves, the ones on the way still sound.
+        if self.lanes.is_empty() { 0 } else { self.pre_delay().max(self.pre.longest()) + self.played() }
     }
 }
 
@@ -767,6 +773,26 @@ mod tests {
             assert!(steepest(&y) < 2.0 * steepest(&tone), "steps of {step} ms: {} in a tone that moves by {}", steepest(&y), steepest(&tone));
             let late = (ms * 48.0) as usize;
             close(&y[84_000..], &tone[84_000 - late..96_000 - late], 1e-4);
+        }
+    }
+
+    /// Whichever way the pre-delay moves, and wherever its crossfades are, nothing sounds after the tail.
+    #[test]
+    fn the_tail_covers_a_pre_delay_that_moves() {
+        for steps in [&[10.0, 0.0][..], &[0.0, 10.0], &[0.0, 10.0, 0.0]] {
+            for wait in [1, 100, 255, 256, 257] {
+                let mut r = reverb(vec![vec![1.0]], 48_000.0, 1);
+                r.set_param("pre_delay", steps[0]);
+                run(&mut r, &[vec![1.0; 1024]], 512);
+                for ms in &steps[1..] {
+                    r.set_param("pre_delay", *ms);
+                    run(&mut r, &[vec![1.0; wait]], 512);
+                }
+                let tail = r.tail_samples();
+                let after = run(&mut r, &[vec![0.0; 4096]], 512).remove(0);
+                let last = after.iter().rposition(|v| *v != 0.0).map_or(0, |at| at + 1);
+                assert!(last <= tail, "{steps:?} ms, {wait} samples each: heard for {last}, tail {tail}");
+            }
         }
     }
 
