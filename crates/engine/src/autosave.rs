@@ -537,10 +537,16 @@ impl Autosave {
         write_atomically(&self.dir.join(ORIGIN), origin.unwrap_or_default().as_bytes())?;
         write_atomically(&self.dir.join(SESSION), text.as_bytes())?;
         self.anchor = Some(anchor);
-        for (_, name) in std::mem::replace(&mut self.copies, copies).into_values() {
-            if !self.copies.values().any(|(_, kept)| *kept == name) {
-                let _ = std::fs::remove_file(audio_dir.join(name));
+        for (id, (audio, name)) in std::mem::replace(&mut self.copies, copies) {
+            if self.copies.values().any(|(_, kept)| *kept == name) {
+                continue;
             }
+            // Redo can bring back an import that plays its original, and this copy may be all that is left of it.
+            if !self.copies.contains_key(&id) && audio.upgrade().is_some_and(|a| soundcraft_mix::streamed(&a).is_some()) {
+                self.copies.insert(id, (audio, name));
+                continue;
+            }
+            let _ = std::fs::remove_file(audio_dir.join(name));
         }
         if let Some(r) = recording {
             let plan = serde_json::to_string(r).map_err(|err| EngineError::Io(err.to_string()))?;

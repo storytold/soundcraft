@@ -1954,6 +1954,30 @@ fn undo_after_the_first_save_plays_the_saved_copy() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An import that Redo brings back still has the autosave's copy: its original may be gone by then.
+#[test]
+fn an_import_brought_back_by_redo_still_has_the_autosaves_copy() {
+    let dir = fresh_dir("import-stream-redo");
+    let (wav, buf, _threshold) = long_wav(&dir);
+    let mut e = Engine::default();
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    let autosaver = crate::autosave::Autosaver::new(dir.join("Autosave"));
+    let autosave = |e: &Engine| {
+        autosaver.write(e.session_arc(), None, None);
+        autosaver.flush().unwrap();
+    };
+    autosave(&e);
+    std::fs::write(&wav, b"gone").unwrap();
+    assert!(e.undo());
+    autosave(&e);
+    assert!(e.redo());
+    let session = dir.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    assert!(e.execute("session.save", &json!({"path": session})).unwrap()["warning"].is_null());
+    assert!(same_samples(&only_stream(&e).decode_whole().unwrap(), &buf));
+    drop(autosaver);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// After Save As and Undo a long import plays the new session's copy. The autosave names that one, not the
 /// file in the first session's folder, which can be deleted now that the work was saved elsewhere.
 #[test]
