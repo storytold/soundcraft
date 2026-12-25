@@ -7359,6 +7359,26 @@ fn an_alt_drag_in_spot_mode_asks_where_and_then_copies() {
     assert_eq!(copies, 1, "and a copy of it lands where the dialog says");
 }
 
+/// A MIDI clip fits the tempo where it lands, so the End typed into the Spot dialog is where it ends there, not the Start less
+/// its length now.
+#[test]
+fn a_typed_spot_end_is_where_a_midi_clip_ends_at_a_slower_tempo() {
+    let slow = 8 * 48_000;
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+    e.execute("event.tempo", &json!({"bpm": 60, "at": slow})).unwrap();
+    let clip = e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "length": 96_000})).unwrap()["clip"].as_u64().unwrap();
+    let clip = soundcraft_model::ClipId(clip);
+    for end in [slow + 4 * 48_000, slow + 5 * 48_000 + 3] {
+        let mut spot = crate::spot::Spot::clips(e.session(), vec![clip], None, 0).unwrap();
+        spot.set(e.session(), 2, end);
+        let (command, params) = spot.command(e.session()).unwrap();
+        e.execute(&command, &params).unwrap();
+        let landed = e.session().find_clip(clip).unwrap().1.end();
+        assert!(landed <= end && end - landed <= 1, "it ends at {landed}, not at {end}");
+    }
+}
+
 #[test]
 fn a_second_identical_drop_is_announced_again() {
     let (mut h, a, _) = move_harness("slip");

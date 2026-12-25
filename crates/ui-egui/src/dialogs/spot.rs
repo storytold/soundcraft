@@ -4,14 +4,15 @@ use crate::theme::mono;
 use egui::{Id, RichText, TextEdit, Ui, vec2};
 use serde_json::{Value, json};
 use soundcraft_engine::cmd::MAX_POSITION;
-use soundcraft_engine::edit::first_movable;
+use soundcraft_engine::edit::{delta_for_end_at, destinations, first_movable};
 use soundcraft_model::{ClipId, Session, SourceId, TrackId};
 use soundcraft_time::{Samples, TimeFormat, format_length};
 
 #[derive(Debug, Clone)]
 pub enum Target {
     /// Clips moving together, or copied with `copy`; the fields follow the earliest. A drag places the clip `anchor`,
-    /// the one it took, and the others keep their distance from it.
+    /// the one it took, and the others keep their distance from it. A MIDI clip fits the tempo where it lands, so an End
+    /// typed in sets the Start that makes the clip end there at its length by then.
     Clips { clips: Vec<ClipId>, track: Option<TrackId>, copy: bool, anchor: Option<ClipId> },
     /// The edge of a clip the Trim tool took.
     Trim { clip: ClipId, start: bool },
@@ -88,7 +89,26 @@ impl Spot {
         }
     }
 
-    fn set(&mut self, field: usize, v: Samples) {
+    /// Where the earliest clip has to start for the clips to land with it ending at `end`: a MIDI clip fits the tempo where it
+    /// lands, so that is not `end` less the length it has now. None for other targets, or when no clip can move.
+    fn start_for_end(&self, s: &Session, end: Samples) -> Option<Samples> {
+        let Target::Clips { clips, track, anchor, .. } = &self.target else { return None };
+        // Where the tracks of the clips go, as `edit.move_clips` works it out from the first clip it finds.
+        let dest =
+            track.zip(clips.iter().find_map(|c| s.find_clip(*c))).and_then(|(to, (from, _))| destinations(s, clips, from, to)).unwrap_or_default();
+        let by = delta_for_end_at(s, clips, &dest, *anchor, end)?;
+        Some(first_movable(s, clips)?.start.saturating_add(by))
+    }
+
+    pub(crate) fn set(&mut self, s: &Session, field: usize, v: Samples) {
+        if field == 2
+            && let Some(start) = self.start_for_end(s, v)
+        {
+            // The clip's length there is what the End leaves from the Start.
+            self.start = start;
+            self.len = v.saturating_sub(start);
+            return;
+        }
         match (&self.target, field) {
             (Target::Trim { start: true, .. }, _) => {
                 self.len = self.start.saturating_add(self.len).saturating_sub(v);
@@ -156,7 +176,7 @@ fn spot_field_row(ui: &mut Ui, s: &Session, d: &mut Spot, i: usize, label: &str)
             && let Ok(v) = s.parse_position(&d.text[i], d.format)
             && (-MAX_POSITION..=MAX_POSITION).contains(&v)
         {
-            d.set(i, v);
+            d.set(s, i, v);
         }
         if std::mem::take(&mut d.fresh) {
             r.request_focus();

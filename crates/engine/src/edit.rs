@@ -49,13 +49,13 @@ impl TickSpan {
     /// The place of a clip that covers `range`, counted from `origin`.
     pub fn of(s: &Session, range: Range, origin: Samples) -> TickSpan {
         let ticks = |at| s.tempo.samples_to_ticks_f(at, s.sample_rate);
-        TickSpan { start: ticks(range.start) - ticks(origin), length: ticks(range.end) - ticks(range.start) }
+        TickSpan { start: ticks(range.start) - ticks(origin), length: whole_ticks(ticks(range.end) - ticks(range.start), range) }
     }
 
     /// The place of `range` at the tempos of `t`, counted from its start.
     pub(crate) fn between(t: TimeCtx<'_>, range: Range) -> TickSpan {
         let ticks = |at| t.tempo.samples_to_ticks_f(at, t.sr);
-        TickSpan { start: 0.0, length: ticks(range.end) - ticks(range.start) }
+        TickSpan { start: 0.0, length: whole_ticks(ticks(range.end) - ticks(range.start), range) }
     }
 
     /// How long it is in samples from `at` on, or `length` where that is the same but for a sample of rounding.
@@ -102,6 +102,16 @@ impl TickSpan {
         let end = unless_same(t.sample_at(from + self.length), moved.end).min(MAX_POSITION);
         Range::new(start, start.saturating_add(end.saturating_sub(start).max(1)))
     }
+}
+
+/// The `length` in ticks of a clip over `range`, as a whole number of ticks when it is within a sample of one. The end of a
+/// clip that lands at a faster tempo is rounded to a sample, which at a slower tempo is more than a sample: counted back from
+/// the rounded end, the clip would come back longer, and cut the one that touched it. Edges are kept on whole ticks, so
+/// moving a clip there and back gives the same clip.
+fn whole_ticks(length: f64, range: Range) -> f64 {
+    let whole = length.round();
+    let samples_per_tick = range.len() as f64 / length;
+    if whole >= 1.0 && (length - whole).abs() * samples_per_tick <= 1.0 { whole } else { length }
 }
 
 /// A clip of several that move together, as [`landing`] needs it: its range, whether it is MIDI and whether the track it
@@ -202,18 +212,79 @@ pub(crate) fn curve_with_notes<T>(
     (from, old): (TimeCtx<'_>, Samples),
     (to, new): (TimeCtx<'_>, Samples),
 ) {
-    let ticks = |t: TimeCtx<'_>, at| t.tempo.samples_to_ticks_f(at, t.sr);
-    let shift = ticks(to, new) - ticks(from, old);
-    place_points(points, at, |p| {
-        let there = to.sample_at(ticks(from, old.saturating_add(p)) + shift).saturating_sub(new);
-        // Not for a sample of rounding, as in `TickSpan::fit`.
-        if there.abs_diff(p) <= 1 { p } else { there }
-    });
+    place_points(points, at, note_place((from, old), (to, new)));
 }
 
-/// [`curve_with_notes`] for a whole curve over a MIDI clip ([`curve_over`]), which is as long as `new` afterwards.
-pub(crate) fn curve_for_clip(s: &Session, curve: &[AutomationPoint], from: (TimeCtx<'_>, Samples), new: Range) -> Vec<AutomationPoint> {
-    let mut out = curve.to_vec();
+/// Where a point goes that is `p` from the start of notes started at `old` at the tempos of `from`, once they start at
+/// `new` at the tempos of `to` (see [`curve_with_notes`]).
+fn note_place((from, old): (TimeCtx<'_>, Samples), (to, new): (TimeCtx<'_>, Samples)) -> impl Fn(Samples) -> Samples {
+    let shift = to.tempo.samples_to_ticks_f(new, to.sr) - from.tempo.samples_to_ticks_f(old, from.sr);
+    move |p| {
+        let there = to.sample_at(from.tempo.samples_to_ticks_f(old.saturating_add(p), from.sr) + shift).saturating_sub(new);
+        // Not for a sample of rounding, as in `TickSpan::fit`.
+        if there.abs_diff(p) <= 1 { p } else { there }
+    }
+}
+
+/// The ticks at which `tempo` changes, between `lo` and `hi`.
+fn tempo_changes(tempo: &TempoMap, lo: f64, hi: f64) -> impl Iterator<Item = f64> {
+    let events = tempo.tempos();
+    let first = events.partition_point(|e| (e.tick as f64) <= lo);
+    events.get(first..).unwrap_or_default().iter().map(|e| e.tick as f64).take_while(move |tick| *tick < hi).filter(|tick| *tick > 0.0)
+}
+
+/// `curve` of lane `param`, timed from the start of notes (see [`curve_with_notes`]), with a point added wherever the pace of
+/// time changes between two of its points: at a tempo change before the move, and at the time that is one after it. Linear
+/// in samples, a ramp over such a place would give the notes in the middle other values than they had. Each added point has
+/// the value the curve has there, so [`curve_with_notes`] can then move the points with the notes. Nothing is added where
+/// the notes keep their time, or for a lane that steps.
+pub(crate) fn with_tempo_points(
+    curve: &[AutomationPoint],
+    param: &AutoParam,
+    (from, old): (TimeCtx<'_>, Samples),
+    (to, new): (TimeCtx<'_>, Samples),
+) -> Vec<AutomationPoint> {
+    if curve.len() < 2 || matches!(param, AutoParam::Mute | AutoParam::SendMute(_)) {
+        return curve.to_vec();
+    }
+    let ticks = |at| from.tempo.samples_to_ticks_f(at, from.sr);
+    let shift = to.tempo.samples_to_ticks_f(new, to.sr) - ticks(old);
+    let place = note_place((from, old), (to, new));
+    let mut lane = AutomationLane::new(param.clone());
+    lane.points = curve.to_vec();
+    let (_, _, def) = param.range();
+    let mut out = Vec::with_capacity(curve.len());
+    for pair in curve.windows(2) {
+        let [a, b] = [pair[0], pair[1]];
+        out.push(a);
+        if b.at <= a.at {
+            continue;
+        }
+        let [lo, hi] = [a.at, b.at].map(|p| ticks(old.saturating_add(p)));
+        // Where the tempo changes, as the notes see it before the move and, from where they are after it, then.
+        let there = tempo_changes(to.tempo, lo + shift, hi + shift).map(|tick| tick - shift);
+        let mut cuts: Vec<Samples> = tempo_changes(from.tempo, lo, hi).chain(there).map(|tick| from.sample_at(tick).saturating_sub(old)).collect();
+        cuts.retain(|p| *p > a.at && *p < b.at);
+        cuts.sort_unstable();
+        cuts.dedup();
+        if [a.at, b.at].iter().chain(&cuts).all(|p| place(*p) == *p) {
+            continue;
+        }
+        out.extend(cuts.into_iter().map(|at| AutomationPoint { at, value: lane.value_at(at, def) }));
+    }
+    out.extend(curve.last().copied());
+    out
+}
+
+/// [`curve_with_notes`] for a whole curve of `param` over a MIDI clip ([`curve_over`]), which is as long as `new` afterwards.
+pub(crate) fn curve_for_clip(
+    s: &Session,
+    param: &AutoParam,
+    curve: &[AutomationPoint],
+    from: (TimeCtx<'_>, Samples),
+    new: Range,
+) -> Vec<AutomationPoint> {
+    let mut out = with_tempo_points(curve, param, from, (TimeCtx::of(s), new.start));
     curve_with_notes(&mut out, |p| &mut p.at, from, (TimeCtx::of(s), new.start));
     let last = new.len().saturating_sub(1).max(0);
     let end = out.last().map(|p| p.value);
@@ -867,6 +938,10 @@ fn automation_with_notes(s: &Session, c: &Clip, was: Samples, points: &mut Vec<(
     }
     let mut lanes: Vec<Vec<_>> = points.chunk_by(|a, b| a.0 == b.0).map(<[_]>::to_vec).collect();
     for lane in &mut lanes {
+        let Some(param) = lane.first().map(|(param, _)| param.clone()) else { continue };
+        let curve: Vec<AutomationPoint> = lane.iter().map(|(_, p)| *p).collect();
+        let curve = with_tempo_points(&curve, &param, (TimeCtx::of(s), was), (TimeCtx::of(s), c.start));
+        *lane = curve.into_iter().map(|p| (param.clone(), p)).collect();
         curve_with_notes(lane, |(_, p)| &mut p.at, (TimeCtx::of(s), was), (TimeCtx::of(s), c.start));
         // A point on the last samples of the clip can be rounded past its end. It still sets the value there.
         for (_, p) in lane.iter_mut() {
@@ -1451,6 +1526,37 @@ pub fn delta_to_end_at(s: &Session, track: TrackId, c: &Clip, end: Samples) -> S
     delta
 }
 
+/// How far [`move_clips_counted`] has to move clips `ids`, with `dest` and `anchor`, for the earliest of them that can move to
+/// end at `end` and not past it, with the length it gets there: a MIDI clip fits the tempo where it lands, so its end is not
+/// the start plus the length it has now. None when no clip can move.
+pub fn delta_for_end_at(s: &Session, ids: &[ClipId], dest: &[(TrackId, TrackId)], anchor: Option<ClipId>, end: Samples) -> Option<Samples> {
+    let c = first_movable(s, ids)?;
+    let mut delta = end.saturating_sub(c.end());
+    if !matches!(c.content, ClipContent::Midi { .. }) {
+        return Some(delta);
+    }
+    let on_bars = s.find_clip(c.id).and_then(|(t, _)| s.track(lands(dest, t))).is_some_and(|t| t.ticks_timebase);
+    let (origin, _) = limited_move(s, ids, 0, dest, anchor);
+    let (t, me) = (TimeCtx::of(s), Moving { range: c.range(), midi: true, on_bars });
+    let ticks = |at| t.tempo.samples_to_ticks_f(at, t.sr);
+    // Where the clip begins in ticks, for it to be as long as it is in ticks and end at `end`.
+    let begin = ticks(end) - TickSpan::between(t, c.range()).length;
+    delta = if on_bars {
+        t.sample_at(begin - (ticks(c.start) - ticks(origin))).saturating_sub(origin)
+    } else {
+        t.sample_at(begin).saturating_sub(c.start)
+    };
+    // Rounding may leave it a sample past `end`.
+    for _ in 0..4 {
+        let past = landing(t, me, origin, delta).end.saturating_sub(end);
+        if past <= 0 {
+            break;
+        }
+        delta = delta.saturating_sub(past);
+    }
+    Some(delta)
+}
+
 /// From the first start to the last end of those of clips `ids` that [`move_clips`] moves.
 pub fn movable_span(s: &Session, ids: &[ClipId]) -> Option<Range> {
     let ids: HashSet<ClipId> = ids.iter().copied().collect();
@@ -1504,7 +1610,7 @@ pub(crate) fn paste_curve(
     let from = TimeCtx { tempo, sr: *sr };
     if s.track(track).is_some_and(|t| t.ticks_timebase) {
         let now = Range::new(at, at.saturating_add(cb.range_at(s, at)));
-        let curve = curve_for_clip(s, &lane.points, (from, *origin), now);
+        let curve = curve_for_clip(s, param, &lane.points, (from, *origin), now);
         return write_curve_unlocked(s, track, param, at, now.len(), &curve, placed);
     }
     // The clips as they lie now, and right after the last one the rest behind it with its own curve. Past that the lane
@@ -1517,7 +1623,7 @@ pub(crate) fn paste_curve(
     for (was, now) in copied.iter().zip(pasted).filter(|(c, _)| midi(c)) {
         let there = shifted(now.range(), at);
         let old = curve_over(lane, was.start, was.end());
-        let mut curve = curve_for_clip(s, &old, (from, origin.saturating_add(was.start)), there);
+        let mut curve = curve_for_clip(s, param, &old, (from, origin.saturating_add(was.start)), there);
         if curve == old {
             continue;
         }
@@ -1536,9 +1642,16 @@ fn shifted(r: Range, delta: Samples) -> Range {
 }
 
 /// The curve that clip `id` had at `was`, for its place at `now`: under a MIDI clip it stays with the notes.
-fn moved_curve<'a>(s: &Session, id: ClipId, curve: &'a [AutomationPoint], was: Range, now: Range) -> std::borrow::Cow<'a, [AutomationPoint]> {
+fn moved_curve<'a>(
+    s: &Session,
+    id: ClipId,
+    param: &AutoParam,
+    curve: &'a [AutomationPoint],
+    was: Range,
+    now: Range,
+) -> std::borrow::Cow<'a, [AutomationPoint]> {
     if s.find_clip(id).is_some_and(|(_, c)| matches!(c.content, ClipContent::Midi { .. })) {
-        curve_for_clip(s, curve, (TimeCtx::of(s), was.start), now).into()
+        curve_for_clip(s, param, curve, (TimeCtx::of(s), was.start), now).into()
     } else {
         curve.into()
     }
@@ -1615,7 +1728,7 @@ pub fn move_clips_in_turn(s: &mut Session, order: &[ClipId], mut delta: impl FnM
         };
         for (param, curve) in lanes {
             let curve = part(curve, param, *all, (was.start, was.end));
-            let curve = part(&moved_curve(s, id, &curve, was, now), param, now, (from, until));
+            let curve = part(&moved_curve(s, id, param, &curve, was, now), param, now, (from, until));
             write_curve_unlocked(s, *t, param, from, until - from, &curve, &HashSet::new());
         }
     }
@@ -1686,7 +1799,7 @@ fn move_clips_with(
     for (t, id, was, lanes) in &curves {
         let now = s.find_clip(*id).map_or(shifted(*was, delta), |(_, c)| c.range());
         for (param, curve) in lanes.iter().filter(|(param, _)| !stays.contains(&(*t, param.clone()))) {
-            let curve = moved_curve(s, *id, curve, *was, now);
+            let curve = moved_curve(s, *id, param, curve, *was, now);
             write_curve_unlocked(s, lands(dest, *t), param, now.start, now.len(), &curve, &HashSet::new());
         }
     }
