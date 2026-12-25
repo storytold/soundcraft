@@ -217,6 +217,34 @@ fn a_curve_of_a_return_acts_where_it_is_drawn_when_a_mute_lane_let_nothing_into_
     assert_eq!(differs(&want, &got), None);
 }
 
+/// Two returns, of which one plays into the other, too, and is late. The mute lane shuts the send to the second one where
+/// its volume jumps. Playback has other blocks than a bounce, but sounds the same.
+#[test]
+fn a_mute_lane_on_a_send_sounds_the_same_in_a_bounce_as_in_playback() {
+    let mut m = mix();
+    let s = &mut m.session;
+    let reverb = Route::Bus(s.busses[0].id);
+    let bus = Route::Bus(s.add_bus("Echo", ChannelFormat::Stereo));
+    let echo = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Echo"));
+    let e = &mut s.track_mut(echo).unwrap().mixer;
+    (e.input, e.output, e.inserts[0]) = (bus.clone(), reverb, Some(delay(LATE)));
+    let cut = JUMP as i64 + 10;
+    let vox = s.track_mut(m.vox).unwrap();
+    vox.mixer.output = Route::None;
+    let mut send = SendSlot::new(bus);
+    send.level_db = 0.0;
+    vox.mixer.sends[1] = Some(send);
+    let mute = vox.lane_mut(&AutoParam::SendMute(0));
+    mute.set_point(0, 0.0);
+    mute.set_point(cut, 1.0);
+    let volume = s.track_mut(m.aux).unwrap().lane_mut(&AutoParam::Volume);
+    volume.set_point(cut - 1, -60.0);
+    volume.set_point(cut, 0.0);
+    let [played, bounced] = [BLOCK, 1_024].map(|block| render_range(s, Range::new(0, LEN as i64), block));
+    assert!(played[0][LEN - 1] > played[0][0] + 0.05, "the jump is heard");
+    assert_eq!(differs(&played, &bounced), None);
+}
+
 /// The level of a send is read at every sample, so it may move anywhere in a block, by any delay.
 #[test]
 fn a_moving_send_level_acts_where_it_is_drawn_behind_a_plugin_that_is_late() {

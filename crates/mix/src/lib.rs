@@ -915,7 +915,7 @@ impl MixEngine {
             st.clip_fx.retain(|&clip, _| clips::stored_clip_fx_params(s, clip).is_some());
         }
         for b in self.busses.values_mut() {
-            (b.age, b.resting_age) = (send_automation::SignalAge::Empty, send_automation::SignalAge::Empty);
+            (b.age, b.resting_age, b.fed) = (send_automation::SignalAge::Empty, send_automation::SignalAge::Empty, false);
             for c in b.buf.iter_mut() {
                 c.iter_mut().take(frames).for_each(|x| *x = 0.0);
             }
@@ -1177,10 +1177,8 @@ impl MixEngine {
             if gain <= 0.0 {
                 continue;
             }
-            // Held shut by its mute lane for the whole block, nothing goes in, as with a send muted without a lane.
-            if mute.as_ref().is_none_or(|mute| mute.opens(clock, frames)) {
-                dst.include(age, strip.resting);
-            }
+            // Held shut by its mute lane for the whole block, nothing goes in that the return could play later.
+            dst.include(age, strip.resting, mute.as_ref().is_none_or(|mute| mute.opens(clock, frames)));
             let src = with_level(moving, clock, frames, tap, &mut self.send_buf);
             let pan = (ordinary && src.len() == 1 && dst.fmt == ChannelFormat::Stereo)
                 .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(0)))
@@ -1266,7 +1264,7 @@ impl MixEngine {
             Route::Main => (&mut self.main, self.main_fmt),
             Route::Bus(b) => match self.busses.get_mut(b) {
                 Some(d) => {
-                    d.include(strip.send_post_age.delayed(strip.out_extra.len), strip.resting);
+                    d.include(strip.send_post_age.delayed(strip.out_extra.len), strip.resting, true);
                     (&mut d.buf, d.fmt)
                 }
                 None => return,

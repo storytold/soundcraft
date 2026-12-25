@@ -43,9 +43,10 @@ known contribution ages retain a shared source clock. A sum of differently delay
 has no single source age; mixed or overflowing age metadata retains the earlier render-position
 clock for these send readers. This preserves the existing mixed-routing policy and does not
 claim complete graph delay compensation. A send that is muted, or whose level is at the bottom,
-puts nothing into its bus, and neither does one that its mute lane holds shut for the whole
-block. While nothing goes into the bus of an Aux, or while the Aux has no input, it keeps the
-upstream age of what went in last, which it may still be playing. Where such an Aux plays into a
+puts nothing into its bus. One that its mute lane holds shut still counts with its age, so that
+the curves stay where they are when it opens and shuts, but the Aux doesn't keep that age. While
+nothing goes into the bus of an Aux, or while the Aux has no input, it keeps the upstream age of
+what went in last, which it may still be playing. Where such an Aux plays into a
 bus that gets other sound, too, only the age of the other sound counts. Sound that a processor
 on it makes by itself is read with that age, too. The age is zero until something goes in, and
 again after a stop or a locate and while the Aux is inactive: what a processor still holds then

@@ -119,7 +119,7 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
     track.mixer.inserts[0] = Some(soundcraft_model::Insert::new("gain"));
     let busses = HashMap::from([(
         bus,
-        BusBuf { fmt: ChannelFormat::Mono, buf: vec![vec![0.25; 16]], age: SignalAge::Known(u64::MAX), resting_age: SignalAge::Empty },
+        BusBuf { fmt: ChannelFormat::Mono, buf: vec![vec![0.25; 16]], age: SignalAge::Known(u64::MAX), resting_age: SignalAge::Empty, fed: true },
     )]);
     let mut aux_strip = Strip::new();
     aux_strip.buf = vec![vec![0.0; 16]];

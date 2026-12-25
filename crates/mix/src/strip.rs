@@ -23,12 +23,16 @@ pub(crate) struct BusBuf {
     pub(crate) age: SignalAge,
     /// The same for the Auxes that nothing goes into ([`Strip::resting`]). It counts while nothing else goes into the bus.
     pub(crate) resting_age: SignalAge,
+    /// Whether any of them lets sound in: a send that its mute lane holds shut doesn't.
+    pub(crate) fed: bool,
 }
 
 impl BusBuf {
-    /// Takes note of how late the sound is that a strip, `resting` or not, puts on the bus.
-    pub(crate) fn include(&mut self, age: SignalAge, resting: bool) {
-        if resting { self.resting_age.include(age) } else { self.age.include(age) }
+    /// Takes note of how late the sound is that a strip, `resting` or not, puts on the bus, or would if it were `open`.
+    pub(crate) fn include(&mut self, age: SignalAge, resting: bool, open: bool) {
+        let ages = if resting { &mut self.resting_age } else { &mut self.age };
+        ages.include(age);
+        self.fed |= open;
     }
 }
 
@@ -196,6 +200,8 @@ pub(crate) struct Strip {
     /// Sample ages of the selected send taps after their actual applied alignment.
     /// How late the sound was that the inserts got in the last block.
     pub(crate) input_age: SignalAge,
+    /// How late the sound was that went into an Aux last. It may still play that.
+    pub(crate) fed_age: SignalAge,
     /// An Aux that nothing goes into in this block: all it can play is what went in before.
     pub(crate) resting: bool,
     pub(crate) send_pre_age: SignalAge,
@@ -340,7 +346,7 @@ impl Strip {
     /// Empty the delay-compensation lines (no allocation), so what they hold is never played: the live input of a track that stopped hearing it.
     /// Nothing that came in late is left then.
     pub(crate) fn forget_delay(&mut self) {
-        self.input_age = SignalAge::Known(0);
+        (self.input_age, self.fed_age) = (SignalAge::Known(0), SignalAge::Known(0));
         self.align.clear();
         self.align_pre.clear();
         self.out_extra.clear();
@@ -381,6 +387,7 @@ impl Strip {
             clipbuf: Vec::new(),
             latency: 0,
             input_age: SignalAge::Known(0),
+            fed_age: SignalAge::Known(0),
             resting: false,
             send_pre_age: SignalAge::Known(0),
             send_post_age: SignalAge::Known(0),
@@ -628,7 +635,10 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
         && let Some(src) = busses.get(b)
     {
         strip.resting = src.age == SignalAge::Empty;
-        let input_age = src.age.input(src.resting_age.input(strip.input_age));
+        let input_age = src.age.input(src.resting_age.input(strip.fed_age));
+        if src.fed {
+            strip.fed_age = input_age;
+        }
         let (ns, nd) = (src.buf.len(), strip.buf.len());
         let dst_fmt = strip_format(t, nd);
         let m = if src.fmt == dst_fmt && ns == nd {
@@ -648,7 +658,7 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
     }
     // Without an input, it may still play what went in before.
     strip.resting = true;
-    strip.input_age
+    strip.fed_age
 }
 
 /// Render the track's instrument into the strip.
