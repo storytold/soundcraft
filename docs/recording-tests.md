@@ -122,12 +122,22 @@ are there, play the one on the track, and stop. You should hear only "third". To
 drag each from the **Clips** list onto the track at an empty bar after the old take, and play it: one
 holds only "first", the other only "second". Then undo those two drags. For step 5, look outside bars
 4 and 5 on the track's own playlist. To check the playlists too, turn on **Setup › Preferences ›
-Operation › Create New Playlists when Loop Recording** and record the three rounds again: "first" and
+Operation › Create New Playlists when Loop Recording**. Playing the rounds moved the selection, so
+select bars 4 and 5 again, as in step 1 of the table. Then record the three rounds again: "first" and
 "second" then get a playlist each, to play as above.
 
-**Waits on [#1770](https://github.com/storytold/soundcraft/pull/1770)**, with **Pre/Post-Roll** on: the
-pre-roll should play once, before the first round. Until then it doesn't play. Also after #1770, a last
-round you stop before its middle isn't kept.
+**With pre-roll.** Undo until the old take is whole again, and turn on **Options › Pre/Post-Roll**.
+Select bars 4 and 5 again, as in step 1 of the table, and record the rounds as in steps 2 and 3, but
+stop just after the third round starts, before its middle.
+
+| Do | You should see and hear |
+|---|---|
+| 1. Press Record and stay quiet for the first bar, then say "first" through the first round and "second" through the next. | It starts at bar 3 and you hear the old take. The pre-roll plays once, before the first round: when the loop jumps back to bar 4, it doesn't start at bar 3 again. |
+| 2. Stop just after the third round starts. | "Loop-recorded 2 take(s)". The third round, stopped before its middle, isn't kept. |
+| 3. Play the rounds as above. | The first holds only "first" and the second only "second". Neither holds the pre-roll bar. |
+
+**Waits on [#1770](https://github.com/storytold/soundcraft/pull/1770)**: until then the pre-roll doesn't
+play, and the last round is kept once it holds an eighth of the loop, so the message says 3 take(s).
 
 Undo until the old take is whole again, and turn **Loop Record** and **Pre/Post-Roll** off.
 
