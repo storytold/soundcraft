@@ -89,7 +89,7 @@ pub(crate) fn drop_insert(app: &mut SoundApp, from: InsertDrag, to: InsertDrag, 
         let ins = app.engine.session().track(to.track).and_then(|t| t.mixer.inserts.get(to.slot).cloned().flatten());
         ins.map(|i| super::plugin_info(&i.plugin).map_or(i.plugin.clone(), |p| p.short_name.to_string())).unwrap_or_default()
     };
-    app.run("mix.insert_transfer", params)?;
+    app.run_quietly("mix.insert_transfer", params)?;
     let (src, dst) = ((from.track, from.slot), (to.track, to.slot));
     let place = app.slot_place(dst);
     app.ui.status = if copy {

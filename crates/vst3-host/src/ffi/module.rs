@@ -1,5 +1,5 @@
 use super::editor::{EditorInner, EditorLink};
-use super::host::HostContext;
+use super::host::{ConnProxy, HostContext};
 use super::instance::Instance;
 use super::process::{EventList, ParamChanges};
 use super::{
@@ -139,9 +139,11 @@ mod cf {
 
 /// A libloading error with the system's reason. libloading's own text is only "dlopen failed"
 /// (or "dlsym failed", "LoadLibraryExW failed"); the reason (`dlerror`, the Windows error) is its
-/// source.
+/// source. On Windows, what that means comes first.
 fn with_reason(e: &libloading::Error) -> String {
     match std::error::Error::source(e) {
+        // (a loaded library without the plugin's entry isn't a plugin: its reason needs no advice)
+        Some(why) if matches!(e, libloading::Error::LoadLibraryExW { .. }) => crate::load_error::explained(format!("{e}: {why}")),
         Some(why) => format!("{e}: {why}"),
         None => e.to_string(),
     }
@@ -306,6 +308,20 @@ fn register_exit_hook() {
 }
 
 impl Bundle {
+    /// Lets the plugin handle what it posted to itself, before one of its instances goes (see
+    /// [`super::window::deliver_waiting`]). A bounce can make, run and drop an instance without the
+    /// app's message loop running in between.
+    #[cfg(windows)]
+    pub fn deliver_waiting_messages(&self) {
+        if !on_main_thread() {
+            return;
+        }
+        // SAFETY: every VST3 binary exports `GetPluginFactory` with this signature; only its address is used.
+        if let Ok(f) = unsafe { self._lib.get::<GetFactory>(b"GetPluginFactory\0") } {
+            super::window::deliver_waiting(*f as *const c_void);
+        }
+    }
+
     /// Whether `path` is loaded (and so kept loaded for the rest of the process).
     pub fn is_loaded(path: &Path) -> bool {
         loaded().lock().unwrap_or_else(PoisonError::into_inner).iter().any(|(p, _)| p == path)
@@ -337,7 +353,7 @@ impl Bundle {
 
     fn open(path: &Path, entered_on: EntryThread) -> Result<Bundle, Vst3Error> {
         let err = |m: String| Vst3Error::Load(path.display().to_string(), m);
-        let exe = scan::bundle_binary(path).ok_or_else(|| err("no loadable binary".into()))?;
+        let exe = scan::bundle_binary(path).ok_or_else(|| err(crate::load_error::no_binary(path)))?;
         let (lib, exit) = open_library(path, &exe).map_err(err)?;
         // The module entry ran: balance it before giving up on the module.
         let fail = |m: String| {
@@ -452,6 +468,9 @@ impl Bundle {
         let component = self.create::<sv::IComponent>(cid).ok_or_else(|| err("factory cannot create the component"))?;
         // SAFETY: fresh component; the host context outlives it (owned by the returned Instance).
         if !ok(unsafe { component.initialize(host_unknown) }) {
+            // It goes without `Instance`'s drop: what it already posted must not outlive it either.
+            #[cfg(windows)]
+            self.deliver_waiting_messages();
             return Err(err("component initialize failed"));
         }
         let mut inst = Instance {
@@ -494,21 +513,37 @@ impl Bundle {
                     inst.controller = Some(c);
                     inst.controller_initialized = true;
                 } else {
+                    #[cfg(windows)]
+                    self.deliver_waiting_messages();
                     log::warn!("vst3 {name}: controller initialize failed; parameters unavailable");
                 }
             }
         }
+        let mut conn = None;
         if let Some(c) = &inst.controller {
             if !inst.single
                 && let (Some(a), Some(b)) = (inst.component.cast::<sv::IConnectionPoint>(), c.cast::<sv::IConnectionPoint>())
             {
-                // SAFETY: both connection points are valid for as long as `inst` lives; they are
-                // disconnected in `Drop` before either side terminates.
-                unsafe {
-                    a.connect(b.as_ptr());
-                    b.connect(a.as_ptr());
+                // Connection proxies between the halves, as the SDK prescribes: a direct
+                // `connect` runs the receiver's `notify` on the sender's thread, and NI
+                // processors post once per `process` call, so their controllers did
+                // browser/database work on the audio thread and pinned every core (#1358).
+                let (to_ctrl, to_comp) = (ComWrapper::new(ConnProxy::default()), ComWrapper::new(ConnProxy::default()));
+                if let (Some(pa), Some(pb)) = (to_ctrl.as_com_ref::<sv::IConnectionPoint>(), to_comp.as_com_ref::<sv::IConnectionPoint>()) {
+                    // SAFETY: all four endpoints stay valid while `inst` lives; every link is
+                    // disconnected in `Drop` before either side terminates.
+                    unsafe {
+                        a.connect(pa.as_ptr());
+                        b.connect(pb.as_ptr());
+                        pa.connect(b.as_ptr());
+                        pb.connect(a.as_ptr());
+                    }
+                    // Nothing else knows this instance yet: what the halves say as they are
+                    // connected arrives now, before the controller's parameter list is read.
+                    EditorLink::deliver_conn_pair(&to_ctrl, &to_comp);
+                    inst.connections = Some((a, b));
+                    conn = Some((to_ctrl, to_comp));
                 }
-                inst.connections = Some((a, b));
             }
             inst.sync_controller_state();
             if let Some(h) = inst.host.as_com_ref::<sv::IComponentHandler>() {
@@ -517,7 +552,12 @@ impl Bundle {
             }
         }
         inst.editor = Arc::new(EditorLink {
-            inner: Mutex::new(EditorInner { component: Some(inst.component.clone()), controller: inst.controller.clone(), ..EditorInner::default() }),
+            inner: Mutex::new(EditorInner {
+                component: Some(inst.component.clone()),
+                controller: inst.controller.clone(),
+                conn,
+                ..EditorInner::default()
+            }),
         });
         Ok(inst)
     }

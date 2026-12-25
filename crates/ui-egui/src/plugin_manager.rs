@@ -337,7 +337,7 @@ fn group<R>(ui: &mut Ui, t: &Tokens, title: &str, add: impl FnOnce(&mut Ui) -> R
 /// Run a command and put any warning the engine queued meanwhile in the status line and the window.
 fn run_noted(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
     let before = app.engine.messages_total();
-    let r = app.run(id, params);
+    let r = app.run_quietly(id, params);
     let warnings: Vec<String> = app.engine.messages_since(before).to_vec();
     if let Some(last) = warnings.last() {
         app.ui.status.clone_from(last);
@@ -732,7 +732,9 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                         _ if new => (crate::localization::text("New").to_string(), t.text),
                         _ => (crate::localization::text("Scanned").to_string(), t.text),
                     };
-                    ui.label(egui::RichText::new(&label).font(regular(12.0)).color(colour)).on_hover_text(&label);
+                    let shown = egui::Label::new(egui::RichText::new(&label).font(regular(12.0)).color(colour));
+                    // (a label cut short would show its text in a second box of its own)
+                    ui.add(shown.show_tooltip_when_elided(false)).on_hover_text(&label);
                 });
                 row.col(|ui| {
                     if r.is_failed() {
