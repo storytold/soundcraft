@@ -15,6 +15,8 @@ fn agent_ui_state_mutations_are_refused_at_every_command_entry_point() {
         ("engine.execute", json!({"command": "ui.set", "params": {"show_about": true}})),
         ("command", json!({"command": "ui.set", "params": {"show_about": true}})),
         ("ui.menu.invoke", json!({"id": "ui.set"})),
+        ("engine.execute", json!({"command": "ui.shortcut", "params": {"command": "session.save", "shortcut": null}})),
+        ("ui.menu.invoke", json!({"id": "ui.shortcut"})),
     ];
     for (method, params) in requests {
         let error = agent_refuses(method, &params, &scope).expect_err(method);
@@ -36,12 +38,46 @@ fn direct_agent_ui_set_is_refused_before_mutation() {
     assert_eq!(app.ui.show_about, show_about_before, "the denied patch does not alter local UI state");
 }
 
+/// A changed key is easy to miss, and the next press would run another command as the person's own.
+#[test]
+fn an_agent_cannot_change_the_persons_shortcuts() {
+    let mut app = app();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let params = json!({"command": "ui.shortcut", "params": {"command": "session.save", "shortcut": "Cmd+Alt+K"}});
+    let mut ask = |scope: Option<&Arc<AgentScope>>| {
+        let (reply, _receiver) = channel();
+        let req = match scope {
+            Some(scope) => ControlRequest::for_agent("engine.execute".into(), params.clone(), reply, Arc::clone(scope)),
+            None => ControlRequest::new("engine.execute", params.clone()).0,
+        };
+        let result = handle(&mut app, &egui::Context::default(), &req).expect("the method replies immediately");
+        (result["ok"].clone(), app.ui.shortcuts.is_changed("session.save"))
+    };
+    assert_eq!(ask(Some(&scope)), (json!(false), false));
+    assert_eq!(ask(None), (json!(true), true), "the person's own channel can");
+}
+
 #[test]
 fn local_ui_state_command_remains_available() {
     let mut app = app();
     let result = crate::menus::run_ui_command(&mut app, "ui.set", &json!({"show_about": true}));
     assert!(result.is_some_and(|result| result.is_ok()));
     assert!(app.ui.show_about);
+}
+
+#[test]
+fn inspecting_the_ui_tells_an_agent_nothing_of_where_drives_are_mounted() {
+    let mut app = app();
+    app.ui.media_catalog.mounts.insert(PathBuf::from("/media/drive/audio"), PathBuf::from("/media/drive"));
+    let ctx = egui::Context::default();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let (reply, _receiver) = channel();
+    let agent = ControlRequest::for_agent("ui.inspect".into(), json!({}), reply, scope);
+    let seen = handle(&mut app, &ctx, &agent).expect("replies at once");
+    assert!(seen["result"]["ui"]["media_catalog"].get("mounts").is_none(), "{seen}");
+    let (own, _receiver) = ControlRequest::new("ui.inspect", json!({}));
+    let seen = handle(&mut app, &ctx, &own).expect("replies at once");
+    assert!(seen["result"]["ui"]["media_catalog"].get("mounts").is_some(), "the person's own channel sees it: {seen}");
 }
 
 /// A host frame with the given logical size and texture limit, native scale 1.0 and no events.
@@ -146,6 +182,36 @@ fn a_screenshot_completes_once_and_writes_one_file() {
     assert!(reply.try_recv().is_err(), "a late callback must not produce a second reply");
     assert_eq!(pending_shot_count(&a), 0);
     let _ = std::fs::remove_file(&path);
+}
+
+/// A capture taken before a bounce publishes is written when its file is not the one published, also for a
+/// client that may write only its own folder and read nothing: it can't be asked for again.
+#[test]
+fn a_capture_for_another_file_is_written_while_a_bounce_publishes() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    warm(&mut a, &ctx);
+    let dir = tempfile::tempdir().unwrap();
+    let shot = dir.path().join("shot.png");
+    let reply = request(&mut a, Some(&shot));
+    let out = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    let callback = take_callback(&out).expect("the request is issued from the UI pass");
+    let roots = AutomationRoots::new(&[], &[dir.path()]).unwrap().unwrap();
+    for pending in &mut a.pending_shots {
+        pending.roots = Some(roots.clone());
+    }
+    let mix = tempfile::tempdir().unwrap().keep().join("Mix.wav");
+    crate::bounce::start(&mut a, &json!({"path": mix, "start": 0, "end": 1024}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !a.bounce.as_ref().is_some_and(|job| job.is_publishing()) {
+        assert!(a.bounce.is_some() && std::time::Instant::now() < deadline, "{}", a.ui.status);
+        crate::bounce::step(&mut a, &ctx);
+    }
+    callback.complete(Arc::new(ColorImage::filled([800, 600], Color32::RED)));
+    drain_screenshots(&mut a, &ctx);
+    let v = reply.try_recv().expect("one reply");
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(shot.exists());
 }
 
 /// A callback after the deadline sends a timeout and must not create the requested file.
@@ -1090,6 +1156,74 @@ fn a_timed_out_track_drag_cancels_without_dropping_and_the_next_drag_works() {
     assert!(!ctx.input(|i| i.pointer.any_down()));
 }
 
+/// Windows and macOS report which mouse buttons are really down, and none is during a scripted drag.
+#[test]
+fn a_scripted_drag_lasts_until_its_release_where_the_system_reports_no_button_down() {
+    use craft_window::system::{FakeSystem, HeldButtons};
+    let (mut a, ctx) = (app(), egui::Context::default());
+    let system = Arc::new(FakeSystem::new());
+    system.set_buttons_held(Some(HeldButtons::NONE));
+    crate::framework::install_with(&ctx, craft_host::target::ShellInfo::default(), system).unwrap();
+    a.advance_test_clock(Duration::ZERO);
+    warm(&mut a, &ctx);
+    // A frame as the desktop app runs it: the runtime reads the system's buttons in `before_input`.
+    let app_frame = |a: &mut SoundApp, ctx: &egui::Context, mut raw: RawInput| {
+        a.raw_input_hook(ctx, &mut raw);
+        a.before_input(ctx, &raw);
+        let mut out = ctx.run_ui(raw, |ui| {
+            a.logic(ui.ctx());
+            a.ui(ui);
+        });
+        out.textures_delta.clear();
+    };
+    let order = |a: &SoundApp| a.engine.session().tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+    let before = order(&a);
+    let (first, third) = (a.edit_layout.rows[0].1, a.edit_layout.rows[2].1);
+    let params = json!({"x": first[0] + 40.0, "y": first[1] + 12.0, "to_x": first[0] + 40.0, "to_y": third[1], "steps": 6});
+
+    let (req, reply) = ControlRequest::new("ui.drag", params.clone());
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    for _ in 0..4 {
+        app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    assert!(ctx.input(|i| i.pointer.primary_down()), "the press holds while the pointer moves");
+    a.advance_test_clock(Duration::from_secs(16));
+    for _ in 0..3 {
+        app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    assert_eq!(reply.try_recv().unwrap()["ok"], false);
+    assert!(!ctx.input(|i| i.pointer.any_down()), "a timed-out drag leaves no button held");
+    assert_eq!(order(&a), before, "and drops nothing");
+
+    let (req, reply) = ControlRequest::new("ui.drag", params);
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    // Bounded like `deliver_gestures`: the frozen clock never expires a gesture that stays pending.
+    for _ in 0..MAX_SYNTHETIC_EVENTS + 16 {
+        if !gesture_pending(&a) {
+            break;
+        }
+        app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    let mut moved = before;
+    moved.swap(0, 1);
+    assert_eq!(order(&a), moved, "the track lands where the drag let go");
+
+    // Once the script is done, a press whose release the window missed ends as before.
+    let press =
+        egui::Event::PointerButton { pos: pos2(300.0, 300.0), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    let mut raw = raw_input(800.0, 600.0, 8192);
+    raw.events.push(press);
+    // The scripted gesture's grace, in which real pointer events are ignored, runs out first.
+    for _ in 0..8 {
+        app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    app_frame(&mut a, &ctx, raw);
+    assert!(ctx.input(|i| i.pointer.primary_down()));
+    app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    assert!(!ctx.input(|i| i.pointer.primary_down()));
+}
+
 /// Wheel scrolls use line units and report `wheel`; point scrolls use trackpad phases and report `trackpad`, both
 /// only after delivery.
 #[test]
@@ -1146,6 +1280,40 @@ fn menu_invoke_refuses_the_object_command() {
     assert_eq!(v["ok"], false, "{v}");
     assert!(v["error"].as_str().is_some_and(|e| e.contains("isn't available yet")), "{v}");
     assert_eq!(flags(&app), before, "no track's object flag changed");
+}
+
+/// The Object view leaf has no command of its own, so a request that names only its menu path, or
+/// gives an empty `id` beside it, still gets the reason it is not available.
+#[test]
+fn menu_invoke_gives_the_reason_for_the_object_leaf_without_a_command() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let path = "View > Mix Window Views > Object";
+    for params in [json!({"path": path}), json!({"path": path, "id": ""})] {
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", params.clone());
+        let v = handle(&mut app, &ctx, &req).expect("answered at once");
+        assert_eq!(v["ok"], false, "{params}: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("object routing isn't implemented")), "{params}: {v}");
+    }
+}
+
+/// Disk Allocation has no window, so `ui.menu.invoke` refuses it whether the caller names its
+/// command or its menu path, instead of answering that it was invoked.
+#[test]
+fn menu_invoke_refuses_disk_allocation_by_id_or_path() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let params = [
+        json!({"id": "setup.disk_allocation"}),
+        json!({"path": "Setup > Disk Allocation..."}),
+        json!({"path": "Setup > Disk Allocation...", "id": ""}),
+    ];
+    for params in params {
+        let (req, _reply) = ControlRequest::new("ui.menu.invoke", params.clone());
+        let v = handle(&mut app, &ctx, &req).expect("answered at once");
+        assert_eq!(v["ok"], false, "{params}: {v}");
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("no window")), "{params}: {v}");
+    }
 }
 
 /// `ui.menu.invoke` of a command that waits for the take being recorded fails with the engine's reason instead of

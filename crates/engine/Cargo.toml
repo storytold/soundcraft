@@ -13,6 +13,7 @@ soundcraft-interchange.workspace = true
 craft-score.workspace = true
 craft-xml.workspace = true
 soundcraft-time.workspace = true
+soundcraft-ltc.workspace = true
 craft-audio.workspace = true
 craft-scraft-format.workspace = true
 soundcraft-midi.workspace = true
@@ -49,6 +50,13 @@ tempfile = "3"
 cfb.workspace = true
 proptest.workspace = true
 zip.workspace = true
+
+# Peak memory, for the session benchmark and its test.
+[target.'cfg(windows)'.dev-dependencies]
+winsafe = { version = "0.0.29", features = ["psapi"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+nix = { version = "0.31", features = ["resource"] }
 
 [lints]
 workspace = true

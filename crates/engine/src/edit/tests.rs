@@ -273,8 +273,10 @@ fn heal_skips_clips_with_different_playback() {
 
 #[test]
 fn heal_keeps_each_side_gain_envelope() {
-    let cases: [(Vec<(Samples, f32)>, Vec<(Samples, f32)>); 4] = [
+    let cases: [(Vec<(Samples, f32)>, Vec<(Samples, f32)>); 5] = [
         (vec![(500, -3.0), (2500, -12.0)], vec![]),
+        // The right side starts at the level of the last point the left side keeps.
+        (vec![(500, 0.0), (2500, -12.0)], vec![]),
         (vec![], vec![(0, -6.0), (1000, 0.0)]),
         (vec![(0, 0.0), (1999, -20.0)], vec![(-100, 4.0), (300, -9.0)]),
         (vec![(500, -3.0), (2500, -12.0)], vec![(0, -9.75), (500, -12.0)]),
@@ -492,7 +494,7 @@ fn three_clips() -> (Session, TrackId, [ClipId; 3]) {
 #[test]
 fn shuffle_moves_reorder_clips_and_keep_the_silence() {
     let (mut s, t, [_, b, _]) = three_clips();
-    assert_eq!(shuffle_clips(&mut s, &[b], -900, &[]), Ok(1));
+    assert_eq!(shuffle_clips(&mut s, &[b], -900, &[]), Ok((1, 0)));
     assert_eq!(clips(&s, t), vec![(0, 2000, 1000), (2000, 1000, 0), (5000, 1000, 3000)]);
     let (mut s, t, [a, ..]) = three_clips();
     assert_eq!(shuffle_slot(&s, t, 900, &[a]), 0);
@@ -536,7 +538,7 @@ fn shuffle_leaves_locked_clips_and_what_follows_them_in_place() {
     assert_eq!(make_room(&mut s, t, 0, 2500), Err(NO_ROOM));
     assert_eq!(make_room(&mut s, t, 0, 2000), Ok(()));
     assert_eq!(clips(&s, t), vec![(2000, 1000, 0), (3000, 2000, 1000), (5000, 1000, 3000)]);
-    assert_eq!(shuffle_clips(&mut s, &[a2], 2500, &[]), Ok(1));
+    assert_eq!(shuffle_clips(&mut s, &[a2], 2500, &[]), Ok((1, 0)));
     assert_eq!(clips(&s, t)[2], (5000, 1000, 3000));
     let (mut s, t, _) = three_clips();
     s.find_clip_mut(c).unwrap().time_locked = true;
