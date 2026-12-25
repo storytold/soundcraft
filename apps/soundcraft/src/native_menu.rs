@@ -66,7 +66,7 @@ impl NativeMenu {
                 // The check rows the in-window menu bar draws by hand below the tree's entries.
                 submenu.append(&PredefinedMenuItem::separator())?;
                 for (command, label) in menus::WINDOW_TOGGLES {
-                    native.add_item(app, &submenu, soundcraft_ui_egui::localization::text(label), "", Some((*command).into()))?;
+                    native.add_item(app, &submenu, app.ui.language.text(label), "", Some((*command).into()))?;
                 }
             }
             native.menu.append(&submenu)?;
@@ -92,7 +92,7 @@ impl NativeMenu {
             // After its entry, leaf or submenu (`File > Open` is a submenu), as the egui menu bar
             // places it. Filled on the first `sync`.
             for (index, d) in dynamic::SUBMENUS.iter().enumerate().filter(|(_, d)| d.after == child.path) {
-                let dynamic = Submenu::new(soundcraft_ui_egui::localization::text(d.label), false);
+                let dynamic = Submenu::new(app.ui.language.text(d.label), false);
                 submenu.append(&dynamic)?;
                 self.dynamic.push(Dynamic { index, submenu: dynamic, shown: None, actions: Vec::new() });
             }
