@@ -526,7 +526,7 @@ fn keep_used_media(s: &mut Session) {
     let schemes: BTreeSet<_> = s.all_clips().filter_map(|c| c.auto_name).collect();
     let movies: BTreeSet<_> = s.all_clips().filter_map(|c| c.video_source()).collect();
     // A warped clip plays a rendered file and goes back to the one it was rendered from.
-    let unwarped = s.all_clips().filter_map(|c| super::clip::warp_original(s, c.id)).map(|(src, ..)| src);
+    let unwarped = s.all_clips().filter_map(|c| super::clip::warp_original(s, c.id)).map(|orig| orig.source);
     let played = s.all_clips().filter_map(|c| c.source()).chain(s.tracks.iter().flat_map(crate::plugin_sources));
     let audio: BTreeSet<_> = played.chain(unwarped).collect();
     for src in s.sources.iter().filter(|src| !audio.contains(&src.id)) {
