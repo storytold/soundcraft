@@ -65,6 +65,7 @@ impl SoundApp {
             take_plan: None,
             ui: UiState::default(),
             document_command_status: None,
+            save_note: None,
             audio_health_report: None,
             services,
             native_menu_bar: false,
@@ -104,6 +105,8 @@ impl SoundApp {
             synthetic_modifiers: None,
             host_modifiers: egui::Modifiers::NONE,
             cancel_synthetic_pointer: false,
+            held_press: None,
+            taken_back: None,
             injected_acks: VecDeque::new(),
             cancel_synthetic_keys: false,
             cancel_synthetic_scroll: false,
@@ -356,6 +359,7 @@ impl SoundApp {
             self.theme_applied = Some(want);
         }
         crate::menus::dynamic::follow_scans(self, ctx);
+        crate::plugin_browser::follow_scan(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
         // A multi-pass frame runs this logic once per pass; bounce slices and background-import
@@ -582,6 +586,11 @@ impl SoundApp {
         // With the Mix window in its own native window, the main window keeps Edit.
         if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
             self.edit_layout.cancel_middle_pan();
+            // An Edit window drag let go here has nowhere to land. One still held goes on when that window is back.
+            let let_go = !self.pointer_down || ctx.input(starts_gesture);
+            if let_go && !matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
+                self.gesture = None;
+            }
         }
         match if self.ui.mix_separate { MainWindow::Edit } else { self.ui.window } {
             MainWindow::Edit => edit_window::show(self, ui),

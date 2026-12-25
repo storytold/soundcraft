@@ -517,10 +517,15 @@ pub enum Gesture {
         track: TrackId,
         points: Vec<(Samples, f32)>,
     },
+    /// `start` is the value the point was grabbed at. `slid` turns on once the pointer has moved sideways from
+    /// `anchor`; until then the point keeps its time.
     Breakpoint {
         track: TrackId,
         param: soundcraft_model::AutoParam,
         at: Samples,
+        start: f32,
+        anchor: egui::Pos2,
+        slid: bool,
     },
     /// `slid` turns on once the pointer has moved sideways from `anchor_x`; until then the point keeps its time.
     GainPoint {
@@ -644,6 +649,8 @@ pub struct SoundApp {
     /// a session replacement should clear. A later command error, an explicit status or a
     /// replacement resets it.
     document_command_status: Option<String>,
+    /// What the last save said about plugin settings it couldn't read, taken off the status line by one that reads them.
+    save_note: Option<String>,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.
@@ -700,6 +707,10 @@ pub struct SoundApp {
     host_modifiers: egui::Modifiers,
     /// Cancel that press before the next egui input pass, without a release click/drop.
     cancel_synthetic_pointer: bool,
+    /// The press that egui holds: where it went down, and the finger that did it.
+    held_press: Option<(egui::Pos2, Option<egui::TouchId>)>,
+    /// The input since the system took that finger back. It waits until egui holds nothing.
+    taken_back: Option<Vec<egui::Event>>,
     /// `ui.key` requests waiting for the framework's injected input to run.
     injected_acks: VecDeque<control::InjectedAck>,
     /// A key/text batch crossed its deadline after [`Self::raw_input_hook`] had already appended it

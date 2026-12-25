@@ -921,7 +921,8 @@ impl SoundApp {
 
     /// The loop wrapped: every lane being written holds its value to the loop's end; Touch and
     /// Latch lanes then step back to the curve they had there, and stop being written until touched
-    /// again. A fader still held writes nothing more until it is let go.
+    /// again. A fader still held writes nothing more until it is let go. A Write lane starts afresh
+    /// in the next round, so what plays before the loop stays as it was.
     fn end_round(&mut self, round: Range, from: Samples) {
         use soundcraft_model::AutomationMode as M;
         let mode = |s: &soundcraft_model::Session, t: TrackId| s.track(t).map(|tr| tr.mixer.automation_mode);
@@ -938,10 +939,9 @@ impl SoundApp {
             if let Some(held) = self.level_now(t, &param) {
                 self.put_point(t, &param, end.saturating_sub(1).max(from), held, from);
             }
-            if mode(self.engine.session(), t) == Some(M::Write) {
-                continue;
-            }
-            if let Some(curve) = self.curve_before(t, &param, end) {
+            if mode(self.engine.session(), t) != Some(M::Write)
+                && let Some(curve) = self.curve_before(t, &param, end)
+            {
                 self.put_point(t, &param, end, curve, i64::MIN);
             }
             self.write_pass.writing.remove(&(t, param));
@@ -957,7 +957,8 @@ impl SoundApp {
     /// step back there to the curve they had, as at a loop end; a Touch glide still running is cut
     /// there. Latch lanes stay latched: one written again after landing starts afresh from the
     /// curve as it is then, this pass's ride included, so Stop or a release later steps back to
-    /// that ride instead of over it, and a span the locate skipped keeps the curve it had.
+    /// that ride instead of over it, and a span the locate skipped keeps the curve it had. Write
+    /// lanes start afresh there too, so what plays before the landing point stays as it was.
     fn leave_pass(&mut self, at: Samples) {
         use soundcraft_model::AutomationMode as M;
         let mut from = std::mem::replace(&mut self.last_write_at, i64::MIN);
@@ -976,7 +977,7 @@ impl SoundApp {
                 let last = at.saturating_sub(1);
                 let writes_on = mode(self.engine.session(), t) == Some(M::Write);
                 if writes_on || self.write_pass.began.get(&(t, param.clone())) == Some(&at) {
-                    // A Write lane goes on from here; one that started on this very write has the
+                    // A Write lane doesn't step back here; one that started on this very write has the
                     // sample before as its pin to the old curve.
                     self.put_point(t, &param, last.max(from), held, from);
                 } else {
@@ -985,10 +986,9 @@ impl SoundApp {
                     self.put_point(t, &param, last, held, if from < last { from } else { i64::MIN });
                 }
             }
-            if mode(self.engine.session(), t) == Some(M::Write) {
-                continue;
-            }
-            if let Some(curve) = self.curve_before(t, &param, at) {
+            if mode(self.engine.session(), t) != Some(M::Write)
+                && let Some(curve) = self.curve_before(t, &param, at)
+            {
                 self.put_point(t, &param, at, curve, i64::MIN);
             }
             self.write_pass.writing.remove(&(t, param));
@@ -1038,7 +1038,9 @@ impl SoundApp {
         let preroll = if s.edit.pre_post_roll { s.edit.pre_roll } else { 0 };
         let postroll = if s.edit.pre_post_roll { s.edit.post_roll } else { 0 };
         if s.edit.loop_playback && !sel.is_empty() {
-            self.start_play(sel.start, None, Some(sel));
+            // The pre-roll plays once, before the first round; each round goes from the selection
+            // start to its end, without post-roll.
+            self.start_play((sel.start - preroll).max(0), None, Some(sel));
         } else if !sel.is_empty() {
             self.start_play((sel.start - preroll).max(0), Some(sel.end + postroll), None);
         } else {

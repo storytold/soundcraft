@@ -1,10 +1,11 @@
 use super::automation::{FaderEnd, Level, apply_gain, fader_ramp, transport_at, trim_level, volume_level};
-use super::clips::{ClipFx, clip_fx_params, render_clip};
+use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
 use super::parts::Offered;
+use super::routing::active_vca;
 use super::send_automation::{Clock, SignalAge};
 use super::{
     AutoParam, BusId, ChannelFormat, MAX_CHANNELS, PanLaw, Plugin, Range, Route, Samples, Session, SourceAudio, Track, TrackId, TrackKind, Transport,
@@ -202,6 +203,8 @@ pub(crate) struct Strip {
     pub(crate) align: DelayLine,
     pub(crate) align_pre: DelayLine,
     pub(crate) out_extra: DelayLine,
+    /// The extra delay of each send slot to the main mix or an output path (see `route_wait`).
+    pub(crate) send_extra: Vec<DelayLine>,
     /// The last block ended on this track's live input, so its delay lines hold that input: when
     /// the track stops hearing it ([`listens`]), the lines are emptied ([`Strip::forget_delay`]). A
     /// block that ended on its clips leaves this false, so the clip audio in the lines plays out.
@@ -339,6 +342,7 @@ impl Strip {
         self.align.clear();
         self.align_pre.clear();
         self.out_extra.clear();
+        self.send_extra.iter_mut().for_each(DelayLine::clear);
     }
 
     /// Every buffer a block of `mb` frames in `ch` channels needs, also those a pre-fader send or delay compensation
@@ -381,6 +385,7 @@ impl Strip {
             align: DelayLine::default(),
             align_pre: DelayLine::default(),
             out_extra: DelayLine::default(),
+            send_extra: Vec::new(),
             listening: false,
             outbuf: Vec::new(),
             lfe: super::lfe::LfeFeeds::new(),
@@ -589,24 +594,29 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
         if clip.muted || !clip.is_audio() {
             continue;
         }
-        if !clip.range().overlaps(&block) {
+        let playing = clip.range().overlaps(&block);
+        if !playing {
             if clip.start >= block.end && clip.start - block.end < crate::stream::STREAM_BLOCK as i64 {
                 crate::stream::hint_upcoming(s, clip);
             }
-            continue;
+            if !within_lookahead(s, clip, block.end) {
+                continue;
+            }
         }
         match clip_fx_params(s, clip.id.0) {
-            None => render_clip(s, clip, pos, frames, &mut strip.buf, &mut strip.scratch),
+            None if playing => render_clip(s, clip, pos, frames, &mut strip.buf, &mut strip.scratch),
+            None => {}
             Some(params) => {
                 let nch = strip.buf.len();
+                let fx = strip.clip_fx.entry(clip.id.0).or_insert_with(|| ClipFx::new(s.sample_rate.as_f64() as f32, nch));
+                fx.configure(params);
+                if clip.start >= block.end.saturating_add(fx.lookahead()) {
+                    continue;
+                }
                 if strip.clipbuf.len() != nch || strip.clipbuf.first().map_or(0, Vec::len) < frames {
                     strip.clipbuf = vec![vec![0.0; frames.max(strip.scratch.len())]; nch];
                 }
-                zero_buf(&mut strip.clipbuf, frames);
-                render_clip(s, clip, pos, frames, &mut strip.clipbuf, &mut strip.scratch);
-                let fx = strip.clip_fx.entry(clip.id.0).or_insert_with(|| ClipFx::new(s.sample_rate.as_f64() as f32, nch));
-                fx.configure(params);
-                fx.process(&mut strip.clipbuf, frames);
+                fx.render(s, clip, pos, frames, &mut strip.clipbuf);
                 for (d, c) in strip.buf.iter_mut().zip(strip.clipbuf.iter()) {
                     for (x, y) in d.iter_mut().zip(c.iter()).take(frames) {
                         *x += *y;
@@ -823,14 +833,12 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
     strip.send_post_age = send_age;
 }
 
-/// Fader gain (volume, trim and VCA automation), read at every sample of the block.
-fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, frames: usize) {
+/// Fader gain (volume, trim and VCA automation), read at every sample of the block. `vca` is the active VCA Master.
+fn apply_fader(t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize) {
     let trim = trim_level(t);
     // An active VCA master: its fader offsets the member's, and its mute mutes the member.
     let mut vca_level = Level::Fixed(0.0);
-    if let Some(vid) = t.mixer.vca
-        && let Some(vca) = s.tracks.iter().find(|x| x.id.0 == vid && x.kind == TrackKind::Vca && !x.inactive)
-    {
+    if let Some(vca) = vca {
         vca_level = volume_level(vca);
         if vca.mixer.mute {
             strip.muted = true;
@@ -843,22 +851,20 @@ fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, frames: usize) {
     apply_gain(&levels, strip.clock, frames, 12.0, &mut strip.buf);
 }
 
-/// Whether the track's mute automation mutes it at `at`. `None` when the lane is not read or
-/// has no points.
-pub(crate) fn mute_automation_at(t: &Track) -> Option<impl Fn(Samples) -> bool + '_> {
-    if !t.mixer.automation_mode.reads() {
-        return None;
-    }
-    let lane = t.lane(&AutoParam::Mute).filter(|lane| !lane.points.is_empty())?;
-    Some(move |at| lane.value_at(at, 0.0) >= 0.5)
+/// Whether mute automation mutes the track at `at`: its own, or that of its active VCA Master. `None` when neither lane
+/// is read and has points.
+pub(crate) fn mute_automation_at<'a>(t: &'a Track, vca: Option<&'a Track>) -> Option<impl Fn(Samples) -> bool + 'a> {
+    let lane = |t: &'a Track| t.lane(&AutoParam::Mute).filter(|lane| t.mixer.automation_mode.reads() && !lane.points.is_empty());
+    let lanes = [lane(t), vca.and_then(lane)];
+    lanes.iter().any(Option::is_some).then_some(move |at| lanes.iter().flatten().any(|lane| lane.value_at(at, 0.0) >= 0.5))
 }
 
 /// Track mute automation gates the audio after the fader without splitting processor blocks. The
 /// pre-fader tap is taken before the mute, so pre-fader sends keep sending, as with the static mute.
 /// Keep the existing curve interpolation, first-lane and mode policy. The lane is read by the
 /// fader's clock.
-fn gate_mute_automation(t: &Track, strip: &mut Strip, frames: usize) {
-    if let Some(muted) = mute_automation_at(t) {
+fn gate_mute_automation(t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize) {
+    if let Some(muted) = mute_automation_at(t, vca) {
         for i in 0..frames {
             if muted(strip.clock.at(i)) {
                 for channel in strip.buf.iter_mut() {
@@ -970,8 +976,9 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         }
     }
     strip.clock = blk.clock(strip.send_post_age);
-    apply_fader(s, t, strip, frames);
-    gate_mute_automation(t, strip, frames);
+    let vca = active_vca(s, t);
+    apply_fader(t, vca, strip, frames);
+    gate_mute_automation(t, vca, strip, frames);
 }
 
 /// Silences a block the plugin filled with NaN or infinity and takes the plugin out until the
