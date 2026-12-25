@@ -972,7 +972,7 @@ pub fn apply(ctx: &egui::Context, light: bool) {
         s.spacing.button_padding = egui::vec2(6.0, 2.0);
         s.interaction.tooltip_delay = 0.4;
     });
-    ctx.replace_widget_theme::<TextEditStyle>(FieldStyle { focus: focus_edge(light) });
+    ctx.replace_widget_theme::<TextEditStyle>(FieldStyle);
     ctx.replace_widget_theme::<CheckboxStyle>(BoxStyle);
     ctx.replace_widget_theme::<ButtonStyle>(ValueStyle);
 }
@@ -998,6 +998,7 @@ fn visuals(t: &Tokens, light: bool) -> egui::Visuals {
     v.widgets.inactive.fg_stroke.color = t.text;
     v.window_corner_radius = egui::CornerRadius::same(6);
     v.menu_corner_radius = egui::CornerRadius::same(4);
+    v.widgets.hovered.bg_stroke = seen(&v, v.widgets.hovered.bg_stroke);
     v
 }
 
@@ -1006,29 +1007,46 @@ pub(crate) fn builtin_visuals(mode: Mode) -> egui::Visuals {
     visuals(&builtin_tokens(mode), mode == Mode::Light)
 }
 
+/// What a control's outline needs against everything it can stand on.
+const EDGE_CONTRAST: f32 = 3.0;
+
+/// The least contrast of an outline in `c` with the panels and the control's own fill.
+fn edge_contrast(v: &egui::Visuals, c: Color32) -> f32 {
+    [v.panel_fill, v.window_fill, v.extreme_bg_color].into_iter().map(|bg| contrast_ratio(c, bg)).fold(f32::MAX, f32::min)
+}
+
+/// `own`, egui's fixed outline for a control in use, or one in the text's colour where custom panels leave `own` too
+/// faint: it must not fade when the pointer or the keyboard comes to the control.
+fn seen(v: &egui::Visuals, own: egui::Stroke) -> egui::Stroke {
+    if edge_contrast(v, own.color) >= EDGE_CONTRAST {
+        return own;
+    }
+    let text = v.widgets.inactive.fg_stroke.color;
+    egui::Stroke::new(own.width, if edge_contrast(v, text) >= EDGE_CONTRAST { text } else { control_edge(v) })
+}
+
 /// The outline of a control at rest, and a slider's rail: the panel mixed toward the text just far enough to stand
 /// out (3:1) from the panels and from the control's own fill. Taken from the visuals in force, so it also fits a
 /// window that keeps SoundCraft's own colours. When custom colours leave the text too close to the panels, it mixes
 /// toward black or white instead.
 pub(crate) fn control_edge(v: &egui::Visuals) -> Color32 {
-    const TARGET: f32 = 3.0;
-    let apart = |c: Color32| [v.panel_fill, v.window_fill, v.extreme_bg_color].into_iter().map(|bg| contrast_ratio(c, bg)).fold(f32::MAX, f32::min);
+    let apart = |c| edge_contrast(v, c);
     let mut ink = v.widgets.inactive.fg_stroke.color;
-    if apart(ink) < TARGET {
+    if apart(ink) < EDGE_CONTRAST {
         ink = if apart(Color32::BLACK) > apart(Color32::WHITE) { Color32::BLACK } else { Color32::WHITE };
     }
     // Halve toward the least mix that reaches the target.
     let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
     for _ in 0..8 {
         let mid = (lo + hi) / 2.0;
-        if apart(v.panel_fill.lerp_to_gamma(ink, mid)) >= TARGET { hi = mid } else { lo = mid }
+        if apart(v.panel_fill.lerp_to_gamma(ink, mid)) >= EDGE_CONTRAST { hi = mid } else { lo = mid }
     }
     v.panel_fill.lerp_to_gamma(ink, hi)
 }
 
-/// The outline of the text field or colour swatch that has the keyboard: egui's own.
-pub(crate) fn focus_edge(light: bool) -> egui::Stroke {
-    if light { egui::Visuals::light() } else { egui::Visuals::dark() }.selection.stroke
+/// The outline of the text field or colour swatch that has the keyboard: egui's own where it can be [`seen`].
+pub(crate) fn focus_edge(v: &egui::Visuals) -> egui::Stroke {
+    seen(v, if v.dark_mode { egui::Visuals::dark() } else { egui::Visuals::light() }.selection.stroke)
 }
 
 /// egui's own tick box style, with an outline where egui draws none.
@@ -1071,9 +1089,7 @@ impl egui::theme::StyleProvider<ButtonStyle> for ValueStyle {
 
 /// egui's own text field style, but for its outline. egui draws none at rest, and draws the focused field's in the
 /// colour of text on the selection fill, which reads on the accent and is lost on a panel.
-struct FieldStyle {
-    focus: egui::Stroke,
-}
+struct FieldStyle;
 
 impl egui::theme::StyleProvider<TextEditStyle> for FieldStyle {
     fn style(&mut self, args: &StyleArgs<'_>) -> TextEditStyle {
@@ -1083,7 +1099,7 @@ impl egui::theme::StyleProvider<TextEditStyle> for FieldStyle {
         }
         let frame = &mut style.atom_layout.frame;
         if args.state == WidgetState::Active {
-            frame.stroke = self.focus;
+            frame.stroke = focus_edge(&args.style.visuals);
         } else if frame.stroke.width == 0.0 {
             let edge = egui::Stroke::new(1.0, control_edge(&args.style.visuals));
             *frame = frame.apply_stroke_and_expansion_without_layout_shift(edge, 0.0);
@@ -1814,6 +1830,64 @@ mod tests {
             let t = Tokens { panel_bg: panel, panel_bg2: panel, slot_bg: panel, text, ..Tokens::DARK };
             let edge = control_edge(&visuals(&t, false));
             assert!(contrast_ratio(edge, panel) >= 3.0, "{edge:?} on {panel:?} with {text:?} text");
+        }
+    }
+
+    /// Mid-gray panels, on which the text still reads: a control's outline must not fade when the pointer comes to it,
+    /// or while a text field is typed in.
+    #[test]
+    fn a_controls_edge_does_not_fade_in_use() {
+        type Add = fn(&mut egui::Ui) -> egui::Response;
+        let controls: [(&str, Add); 5] = [
+            ("tick box", |ui| ui.checkbox(&mut false, "Hide")),
+            ("text field", |ui| ui.text_edit_singleline(&mut String::new())),
+            ("number box", |ui| ui.add(crate::widgets::value_box(egui::DragValue::new(&mut 4)))),
+            ("drop-down list", |ui| crate::widgets::value_box(egui::ComboBox::from_id_salt("list")).show_ui(ui, |_| {}).response),
+            ("text field with the keyboard", |ui| {
+                let field = ui.text_edit_singleline(&mut String::new());
+                field.request_focus();
+                field
+            }),
+        ];
+        let _palette = lock_test_palette();
+        let mut faint = Vec::new();
+        for (mode, gray) in [(Mode::Light, 140), (Mode::Dark, 90)] {
+            let panel = Color32::from_gray(gray);
+            let mut look = crate::look::CustomLook::default();
+            look.set(mode, ColorToken::SurfacePanel, Some(panel));
+            look.set(mode, ColorToken::SurfaceRaised, Some(panel));
+            for (name, add) in controls {
+                let ctx = egui::Context::default();
+                set_custom_look(&look);
+                apply(&ctx, mode == Mode::Light);
+                set_custom_look(&crate::look::CustomLook::default());
+                let (mut at, mut edge) = (None, None);
+                for _ in 0..4 {
+                    let events = at.map(egui::Event::PointerMoved).into_iter().collect();
+                    let mut out = ctx
+                        .run_ui(egui::RawInput { events, ..Default::default() }, |ui| at = Some(add(ui).rect.left_center() + egui::vec2(8.0, 0.0)));
+                    out.textures_delta.clear();
+                    edge = out
+                        .shapes
+                        .iter()
+                        .find_map(|s| if let egui::Shape::Rect(r) = &s.shape { Some(r.stroke.color).filter(|c| c.a() > 0) } else { None });
+                }
+                let ratio = contrast_ratio(edge.expect(name), panel);
+                if ratio < 3.0 {
+                    faint.push(format!("{name}, {mode:?}: {ratio:.2}"));
+                }
+            }
+        }
+        apply(&egui::Context::default(), false);
+        assert!(faint.is_empty(), "{faint:?}");
+    }
+
+    /// SoundCraft's own colours keep egui's outlines, so nothing changes there.
+    #[test]
+    fn the_built_in_looks_keep_eguis_outlines_in_use() {
+        for (mode, own) in [(Mode::Dark, egui::Visuals::dark()), (Mode::Light, egui::Visuals::light())] {
+            let v = builtin_visuals(mode);
+            assert_eq!((v.widgets.hovered.bg_stroke, focus_edge(&v)), (own.widgets.hovered.bg_stroke, own.selection.stroke), "{mode:?}");
         }
     }
 }

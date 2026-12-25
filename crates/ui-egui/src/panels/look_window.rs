@@ -358,7 +358,7 @@ fn color_swatch(ui: &mut egui::Ui, color: &mut egui::Color32, alpha: egui::color
             egui::color_picker::show_color_at(ui.painter(), *color, rect.shrink(1.0));
         }
         let edge = if open || swatch.has_focus() {
-            crate::theme::focus_edge(!ui.visuals().dark_mode)
+            crate::theme::focus_edge(ui.visuals())
         } else {
             Stroke::new(1.0, crate::theme::control_edge(ui.visuals()))
         };

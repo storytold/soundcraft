@@ -241,12 +241,18 @@ fn look_of(theme: &ThemeDef) -> CustomLook {
         let (theirs, ours) = (resolved(theme, mode), resolved(&builtin, mode));
         for token in editable() {
             let c = theirs.get(token);
-            if c != ours.get(token) {
+            if c != ours.get(token) && !was_builtin(mode, token, c) {
                 look.set(mode, token, Some(to_color32(c)));
             }
         }
     }
     look
+}
+
+/// Whether SoundCraft's built-in theme gave `token` the colour `c` in an earlier version. A theme file holds every
+/// colour, so one from then holds `c` although nobody chose it. Add a colour here when the built-in theme drops it.
+fn was_builtin(mode: Mode, token: ColorToken, c: craft_theme::Rgba) -> bool {
+    matches!((mode, token, c.0), (Mode::Dark, ColorToken::TextMuted, [150, 150, 152, 255]))
 }
 
 /// An optional string parameter. Present with another JSON type (a number, `null`) is refused: treating it as
@@ -788,5 +794,15 @@ mod tests {
         app.run("ui.interface_scale", json!({"scale": 40.0})).unwrap();
         assert!(app.extra.ui_scale <= 1.5, "kept inside the slider's range");
         assert!(app.run("ui.interface_scale", json!({"scale": "big"})).is_err());
+    }
+
+    /// A theme file from before Dim text changed in Dark: the old one is in it, though only the accent was picked.
+    #[test]
+    fn a_look_exported_before_dim_text_changed_brings_only_the_picked_colours() {
+        let mut file = CustomLook::default();
+        file.set(Mode::Dark, ColorToken::AccentSolid, parse_color("#c04000"));
+        file.set(Mode::Dark, ColorToken::TextMuted, parse_color("#969698"));
+        let look = look_of(&theme_with(crate::theme::builtin_theme(), &file));
+        assert_eq!(look.dark.keys().collect::<Vec<_>>(), ["accent.solid"], "{:?}", look.dark);
     }
 }
