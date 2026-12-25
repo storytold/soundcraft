@@ -157,6 +157,32 @@ fn a_selection_that_starts_or_ends_inside_a_crossfade_keeps_its_level() {
 }
 
 #[test]
+fn what_stays_on_the_track_after_duplicate_and_repeat_sounds_as_before() {
+    // The selection ends inside the crossfade, and so does the destination, or both do.
+    let ranges = [(0, 1500), (0, 2900), (1100, 1900), (500, 1300), (1500, 2500), (0, 700)];
+    for shape in FadeShape::ALL {
+        for (start, end) in ranges {
+            for how in ["duplicate", "repeat"] {
+                let (mut e, t) = crossfade_of(2000);
+                let clips = &mut e.session_mut().track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips;
+                (clips[0].fade_out.shape, clips[1].fade_in.shape) = (shape, shape);
+                let total = Range::new(0, 6000);
+                let before = soundcraft_mix::render_clips(e.session(), t, total).remove(0);
+                let params = json!({"tracks": [t], "start": start, "end": end, "count": 1});
+                e.execute(&format!("edit.{how}"), &params).unwrap();
+                let after = soundcraft_mix::render_clips(e.session(), t, total).remove(0);
+                // The selection itself, and what lies after the copy.
+                let kept = (start..end).chain(end + (end - start)..total.end);
+                for i in kept {
+                    let (was, is) = (before[i as usize], after[i as usize]);
+                    assert!((was - is).abs() < 0.01, "{how}, {start}..{end}, {shape:?}, at {i}: {was} became {is}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_cut_crossfade_keeps_the_clip_gain_line_and_undo_takes_the_copy_away() {
     let (mut e, t) = crossfade();
     e.session_mut().track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips[1].gain_env = vec![(0, -6.0), (150, 0.0), (400, -12.0)];
