@@ -1,7 +1,7 @@
 use super::clips::Key;
 use super::live_midi::LiveNotes;
-use super::strip::{PluginSlot, Strip};
-use super::{ClipContent, CtrlKind, Range, SampleSource, Samples, Session, SourceAudio, Track};
+use super::strip::{HELD_NOTES, PluginSlot, Strip};
+use super::{Clip, ClipContent, CtrlKind, Range, SampleSource, Samples, Session, SourceAudio, Track};
 use std::sync::Arc;
 
 /// The track's MIDI Track Offset (`midi.offset.<id>` in the edit values), in samples. Looked up
@@ -25,16 +25,31 @@ pub fn midi_offset(s: &Session, t: &Track) -> i64 {
 pub enum ClipEvent {
     /// A note that starts at `on` and ends at `off` (cut at its clip's end).
     Note { on: Samples, off: Samples, pitch: u8, velocity: u8 },
-    /// A controller, pitch bend, pressure or program change at `at`, as a MIDI 1.0 message on
-    /// channel 1. Program change and channel pressure use only the first two bytes.
-    Ctrl { at: Samples, message: [u8; 3] },
+    /// A controller, pitch bend, pressure or program change at `at` (`tick` ticks from the
+    /// session start), as a MIDI 1.0 message on channel 1. Program change and channel pressure use
+    /// only the first two bytes.
+    Ctrl { at: Samples, tick: i64, message: [u8; 3] },
+}
+
+/// Which events [`walk_clips`] reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    All,
+    Notes,
+    Controllers,
 }
 
 /// Walk the events of `t`'s unmuted MIDI clips that touch the clip-time window `[from, to)`:
 /// every note whose start or end falls inside it or that is sounding at `from` (one
-/// [`ClipEvent::Note`] each, carrying both positions) and every controller inside it. The instrument plug-in path and the external MIDI
-/// output both read clips through this, so they play the same notes. Does not allocate.
-pub fn clip_events(s: &Session, t: &Track, from: Samples, to: Samples, mut f: impl FnMut(ClipEvent)) {
+/// [`ClipEvent::Note`] each, carrying both positions) and every controller inside it. The
+/// instrument plug-in path and the external MIDI output both read clips through this, so they
+/// play the same notes. Does not allocate.
+pub fn clip_events(s: &Session, t: &Track, from: Samples, to: Samples, f: impl FnMut(ClipEvent)) {
+    walk_clips(s, t, from, to, Part::All, f);
+}
+
+/// [`clip_events`], of one kind of event only when `part` asks for it.
+fn walk_clips(s: &Session, t: &Track, from: Samples, to: Samples, part: Part, mut f: impl FnMut(ClipEvent)) {
     let sr = s.sample_rate;
     for clip in t.clips() {
         if clip.muted {
@@ -49,20 +64,18 @@ pub fn clip_events(s: &Session, t: &Track, from: Samples, to: Samples, mut f: im
         let base = s.tempo.samples_to_ticks(clip.start, sr);
         // MIDI Real-Time Properties (non-destructive velocity/transpose/duration/delay).
         let rtp = |name: &str, d: f64| Key::new(format_args!("rtp.{}.{name}", t.id.0)).map_or(d, |k| s.edit.value(k.as_str(), d));
-        let (dv, dp, dur) = if s.edit.values.is_empty() {
-            (0i64, 0i64, 1.0f64)
+        let (dv, dp) = if s.edit.values.is_empty() {
+            (0i64, 0i64)
         } else {
-            (
-                rtp("velocity", 0.0).clamp(-127.0, 127.0) as i64,
-                rtp("transpose", 0.0).clamp(-127.0, 127.0) as i64,
-                rtp("duration", 100.0).clamp(1.0, 1000.0) / 100.0,
-            )
+            (rtp("velocity", 0.0).clamp(-127.0, 127.0) as i64, rtp("transpose", 0.0).clamp(-127.0, 127.0) as i64)
         };
+        let dur = rtp_duration(s, t.id);
         let delay = rtp_delay(s, t.id);
         // The window in clip ticks, one tick wider on each side so rounding never drops an event.
         let near = s.tempo.samples_to_ticks(from, sr).saturating_sub(base).saturating_sub(1)
             ..=s.tempo.samples_to_ticks(to, sr).saturating_sub(base).saturating_add(1);
-        for n0 in &sequence.notes {
+        let notes = if part == Part::Controllers { &[][..] } else { sequence.notes.as_slice() };
+        for n0 in notes {
             let mut n = *n0;
             n.velocity = (i64::from(n.velocity) + dv).clamp(1, 127) as u8;
             n.pitch = (i64::from(n.pitch) + dp).clamp(0, 127) as u8;
@@ -73,7 +86,7 @@ pub fn clip_events(s: &Session, t: &Track, from: Samples, to: Samples, mut f: im
             if n.start > *near.end() || n.start.saturating_add(n.length) < *near.start() {
                 continue;
             }
-            let on = s.tempo.tick_to_samples(base.saturating_add(n.start), sr);
+            let on = event_sample(s, clip, base.saturating_add(n.start));
             let off = s.tempo.tick_to_samples(base.saturating_add(n.start).saturating_add(n.length), sr).min(clip.end());
             if on >= clip.end() {
                 continue;
@@ -85,17 +98,28 @@ pub fn clip_events(s: &Session, t: &Track, from: Samples, to: Samples, mut f: im
             }
         }
         // Events before tick 0 are what a start trim hid: they don't play.
-        for c in sequence.ctrls.iter().filter(|c| c.tick >= 0) {
+        let ctrls = if part == Part::Notes { &[][..] } else { sequence.ctrls.as_slice() };
+        for c in ctrls.iter().filter(|c| c.tick >= 0) {
             let tick = delayed_tick(c.tick, delay);
             if !near.contains(&tick) {
                 continue;
             }
-            let at = s.tempo.tick_to_samples(base.saturating_add(tick), sr);
+            let tick = base.saturating_add(tick);
+            let at = event_sample(s, clip, tick);
             if at >= from && at < to && at < clip.end() {
-                f(ClipEvent::Ctrl { at, message: ctrl_message(c.kind, c.value, dp) });
+                f(ClipEvent::Ctrl { at, tick, message: ctrl_message(c.kind, c.value, dp) });
             }
         }
     }
+}
+
+/// The track's MIDI Real-Time Properties duration (`rtp.<id>.duration` in the edit values, in
+/// percent), as a factor for its notes' lengths.
+fn rtp_duration(s: &Session, track: super::TrackId) -> f64 {
+    if s.edit.values.is_empty() {
+        return 1.0;
+    }
+    Key::new(format_args!("rtp.{}.duration", track.0)).map_or(100.0, |k| s.edit.value(k.as_str(), 100.0)).clamp(1.0, 1000.0) / 100.0
 }
 
 /// The track's MIDI Real-Time Properties delay (`rtp.<id>.delay` in the edit values), in ticks.
@@ -110,6 +134,13 @@ pub fn rtp_delay(s: &Session, track: super::TrackId) -> i64 {
 /// ticks from the clip's start: never before the clip's own start.
 pub fn delayed_tick(tick: i64, delay: i64) -> i64 {
     tick.saturating_add(delay).max(0)
+}
+
+/// The sample where `clip` plays an event at `tick` (from the session start): never before the clip's
+/// own start. A clip that starts between two ticks counts its ticks from the nearest one. When that is
+/// the one before, a block that starts in between would miss what the clip begins with.
+fn event_sample(s: &Session, clip: &Clip, tick: i64) -> Samples {
+    s.tempo.tick_to_samples(tick, s.sample_rate).max(clip.start)
 }
 
 /// Send note on/offs and controllers for MIDI clips overlapping the block. With `chase` (the
@@ -137,26 +168,74 @@ pub(crate) fn schedule_notes(
     // the block looks that far back into the clips.
     let pos = pos.saturating_sub(midi_offset(s, t));
     let end = pos.saturating_add(frames as i64);
-    clip_events(s, t, pos, end, |event| match event {
-        ClipEvent::Note { on, off, pitch, velocity } => {
-            if (on >= pos && on < end) || (chase && on < pos && off > pos) {
-                inst.plugin.note_on(usize::try_from(on - pos).unwrap_or(0), pitch, velocity);
-                if !held.contains(&pitch) && held.len() < 128 {
-                    held.push(pitch);
+    let frame = |at: Samples| usize::try_from(at - pos).unwrap_or(0);
+    // Passes over all the clips on one sample, so overlapping clips keep the order too:
+    // note-offs, then controllers and Program Change, then note-ons. An instrument reads a
+    // controller when a note starts, so it must come first; before a note-off it would be applied
+    // to the note it is about to release (a pedal down would sustain it). A last pass sends the
+    // pedal down that falls on the end tick of a note struck and released on one sample.
+    for pass in 0..4 {
+        let part = if pass % 2 == 0 { Part::Notes } else { Part::Controllers };
+        walk_clips(s, t, pos, end, part, |event| match event {
+            ClipEvent::Note { on, off, pitch, velocity } => {
+                // A note whose ends round to one sample (a high tempo at a low sample rate) is
+                // struck and released together in the note-on pass: its note-off cannot come
+                // first, or the note would stay held.
+                let instant = off <= on;
+                let off_here = off >= pos && off < end;
+                if pass == 2 && ((on >= pos && on < end) || (chase && on < pos && off > pos)) {
+                    let at = frame(on);
+                    inst.plugin.note_on(at, pitch, velocity);
+                    if instant {
+                        if live.holds(pitch) {
+                            live.clip_off_held_back(pitch, at);
+                        } else {
+                            inst.plugin.note_off(at, pitch);
+                        }
+                    } else if !off_here && !held.contains(&pitch) && held.len() < HELD_NOTES {
+                        // A note that also ends in this block is not held past it.
+                        held.push(pitch);
+                    }
+                }
+                if pass == 0 && off_here && !instant {
+                    let at = frame(off);
+                    if live.holds(pitch) {
+                        live.clip_off_held_back(pitch, at);
+                    } else {
+                        inst.plugin.note_off(at, pitch);
+                    }
+                    held.retain(|p| *p != pitch);
                 }
             }
-            if off >= pos && off < end {
-                let at = usize::try_from(off - pos).unwrap_or(0);
-                if live.holds(pitch) {
-                    live.clip_off_held_back(pitch, at);
-                } else {
-                    inst.plugin.note_off(at, pitch);
+            ClipEvent::Ctrl { at, tick, message } => {
+                // A pedal down on the tick where such a note ends comes after the note's
+                // note-off (pass 3), not before its note-on: the pedal must not sustain it.
+                let pedal_down = message[0] & 0xF0 == 0xB0 && message[1] == 64 && message[2] >= 64;
+                if (pass == 3) == (pedal_down && ends_instant_note(s, t, tick)) {
+                    inst.plugin.midi(frame(at), message);
                 }
-                held.retain(|p| *p != pitch);
             }
-        }
-        ClipEvent::Ctrl { at, message } => inst.plugin.midi(usize::try_from(at - pos).unwrap_or(0), message),
-    });
+        });
+    }
+}
+
+/// Whether the clips of `t` have a note struck and released on one sample (see [`schedule_notes`])
+/// that ends at the tick `abs` (ticks from the session start).
+fn ends_instant_note(s: &Session, t: &Track, abs: i64) -> bool {
+    let sr = s.sample_rate;
+    let (dur, delay) = (rtp_duration(s, t.id), rtp_delay(s, t.id));
+    t.clips().iter().filter(|c| !c.muted).any(|c| {
+        let ClipContent::Midi { sequence } = &c.content else { return false };
+        let base = s.tempo.samples_to_ticks(c.start, sr);
+        sequence.notes.iter().any(|n| {
+            let start = base.saturating_add(delayed_tick(n.start, delay));
+            let stop = start.saturating_add(((n.length as f64 * dur) as i64).max(1));
+            start < abs
+                && abs <= stop
+                && event_sample(s, c, start) < c.end()
+                && s.tempo.tick_to_samples(stop, sr).min(c.end()) <= event_sample(s, c, start)
+        })
+    })
 }
 
 /// A controller event as a MIDI 1.0 message on channel 1 (where the notes go), with `transpose`
@@ -209,7 +288,7 @@ pub fn chase_events(s: &Session, t: &Track, pos: Samples, mut f: impl FnMut([u8;
                 CtrlKind::Program => PROGRAM,
                 CtrlKind::PolyPressure(_) => continue,
             };
-            let at = s.tempo.tick_to_samples(base.saturating_add(delayed_tick(c.tick, delay)), sr);
+            let at = event_sample(s, clip, base.saturating_add(delayed_tick(c.tick, delay)));
             if at < until
                 && let Some(l) = last.get_mut(slot)
                 && at >= l.0
@@ -244,7 +323,7 @@ pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut
 }
 
 /// Session audio shared with a sample-playing instrument.
-struct PoolSample(Arc<SourceAudio>);
+pub(crate) struct PoolSample(pub(crate) Arc<SourceAudio>);
 
 impl SampleSource for PoolSample {
     fn sample_rate(&self) -> f32 {
@@ -256,6 +335,33 @@ impl SampleSource for PoolSample {
     fn channel(&self, ch: usize) -> Option<&[f32]> {
         self.0.channel(ch)
     }
+}
+
+/// Hands an insert that plays an impulse response (the IR Reverb) the audio of its
+/// insert's source when it changed: a new response, a cleared one, or a new instance. The plugin
+/// works the response out here, so this belongs to [`MixEngine::sync`](crate::MixEngine::sync),
+/// which may allocate, and never to a render. Missing media plays no reverb.
+pub(crate) fn sync_impulse(slot: &mut PluginSlot, want: &soundcraft_model::Insert, s: &Session, external: bool) {
+    let audio = want.sample.and_then(|id| s.pool.get(id));
+    let same = match (slot.impulse.as_ref(), audio) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    if same {
+        return;
+    }
+    // A realtime host makes the instance for each response, and for none, off the audio thread
+    // (`create_spec_instance`), and `sync` adopts it: nothing is worked out or freed here. Until
+    // that instance arrives the slot plays what it has.
+    if external {
+        slot.impulse = audio.cloned();
+        return;
+    }
+    let taken = slot.plugin.load_impulse(audio.map(|a| PoolSample(Arc::clone(a))).as_ref().map(|p| p as &dyn SampleSource));
+    // A plugin that plays no impulse response is not asked again for the same audio.
+    let _ = taken;
+    slot.impulse = audio.cloned();
 }
 
 /// Hands a strip's instrument the audio of its insert's sample source when it changed (a new

@@ -66,7 +66,7 @@ pub(super) fn hint(engine: &Engine, media: &Media, media_dir: &Path) -> Result<S
     // A missing hint is valid for offline edits. An existing entry must resolve
     // inside the selected folder or one of the explicitly enabled Media Folders.
     if path.try_exists().map_err(|e| bad(e.to_string()))? && !engine.media_catalog.holds(&path) {
-        crate::io::check_in_media_dir(&path, media_dir)?;
+        crate::io::check_in_media_dir(&path, media_dir, false)?;
     }
     path.to_str().map(str::to_owned).ok_or_else(|| bad(format!("{}: its name isn't valid Unicode", path.display())))
 }
@@ -101,7 +101,8 @@ fn find(finder: &mut Finder, src: &Source, rate: u32) -> Result<(PathBuf, [u8; 3
         }
         Err(why) if !finder.enabled() => Err(why),
         Err(why) => {
-            let found = finder.find(identity, None).and_then(|(path, digest)| Ok((finder.load_aaf(src, &path, Some(digest), rate)?, path)));
+            let found =
+                finder.find_instead_of(identity, &path).and_then(|(path, digest)| Ok((finder.load_aaf(src, &path, Some(digest), rate)?, path)));
             let (loaded, path) = found.map_err(|err| bad(format!("{why}; {err}")))?;
             Ok((path, loaded.digest, loaded.audio))
         }

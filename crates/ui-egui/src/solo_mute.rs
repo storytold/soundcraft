@@ -2,7 +2,9 @@
 //! window strips and the Output window strips. A plain click toggles the track. Alt (Option on macOS) sets every track to the
 //! state the clicked one is switching to, so Alt-clicking a lit Solo clears every solo. Shift-click
 //! adds or removes one solo without clearing the others, even in X-OR solo mode. Ctrl-click
-//! (Command on macOS) on Solo toggles the track's Solo Safe.
+//! (Command on macOS) on Solo toggles the track's Solo Safe. Record Enable and TrackInput take Alt
+//! the same way, over the tracks that record (a Video track is switched off by it, never on), and
+//! Alt-Shift on a selected track sets the selected ones.
 
 use egui::{Modifiers, Response, Stroke, Ui, pos2};
 use serde_json::json;
@@ -54,5 +56,38 @@ pub(crate) fn mute_click(app: &mut SoundApp, track: TrackId, mods: Modifiers) {
         app.run("mix.mute", json!({"tracks": tracks, "value": !muted}))
     } else {
         app.run("mix.mute", json!({"track": track.0}))
+    };
+}
+
+/// The hover hint of a Record Enable or TrackInput button; `video` is whether its track is a Video
+/// track, where Alt and Alt-Shift act as a plain click.
+pub(crate) fn record_input_hint(video: bool) -> String {
+    let source = if video {
+        "Alt-click and Alt-Shift-click: same as a plain click, mix groups still apply"
+    } else {
+        "Alt-click: all tracks · Alt-Shift-click: selected tracks · Video tracks are not switched on"
+    };
+    crate::localization::text(source).to_string()
+}
+
+/// Alt sets every track that records, Alt-Shift on a selected track the selected ones; mix groups add none.
+/// A Video track records nothing: neither click switches it on, and on its own buttons they are plain
+/// clicks. Switching off still takes it in, so a Video track armed by hand does not stay armed.
+pub(crate) fn record_input_click(app: &mut SoundApp, track: TrackId, mods: Modifiers, cmd: &str, lit: bool) {
+    let s = app.engine.session();
+    let video = |id: &TrackId| s.track(*id).is_some_and(|t| t.kind == TrackKind::Video);
+    let records = |id: &TrackId| s.track(*id).is_some_and(|t| t.kind.has_playlist()) && (lit || !video(id));
+    let tracks: Option<Vec<u64>> = if !mods.alt || video(&track) {
+        None
+    } else if !mods.shift {
+        Some(s.tracks.iter().map(|t| t.id).filter(records).map(|id| id.0).collect())
+    } else if s.edit.selected_tracks.contains(&track) {
+        Some(s.edit.selected_tracks.iter().filter(|id| records(id)).map(|id| id.0).collect())
+    } else {
+        None
+    };
+    let _ = match tracks {
+        Some(tracks) => app.run(cmd, json!({"tracks": tracks, "value": !lit, "follow_groups": false})),
+        None => app.run(cmd, json!({"track": track.0})),
     };
 }

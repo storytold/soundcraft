@@ -29,6 +29,10 @@ midir.workspace = true
 # Raises the MIDI output worker's scheduling priority where the host allows it.
 thread-priority = "3.1.1"
 
+# The audio threads ask Windows for real-time priority, so a busy computer doesn't hold them up.
+[target.'cfg(windows)'.dependencies]
+cpal = { workspace = true, features = ["realtime"] }
+
 [features]
 # ASIO on Windows (cpal's ASIO host). Off by default: building it downloads Steinberg's ASIO SDK
 # (its own licence) and needs LLVM (libclang) for the bindings. `cargo build -p soundcraft --features asio`.

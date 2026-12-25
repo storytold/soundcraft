@@ -69,6 +69,9 @@ pub enum Unit {
 pub enum Taper {
     Linear,
     Log,
+    /// A hosted plugin's own curve: its values at evenly spaced travel, from `min` to `max`, always
+    /// rising. At least two.
+    Curve(#[serde(skip)] &'static [f32]),
 }
 
 /// Static description of one plugin parameter.
@@ -83,6 +86,8 @@ pub struct ParamInfo {
     pub taper: Taper,
     /// Labels for `Unit::Choice` parameters (value is the index).
     pub choices: &'static [&'static str],
+    /// Selectable as an automation lane (hosted plugins can opt a writable param out).
+    pub automatable: bool,
 }
 
 impl ParamInfo {
@@ -106,6 +111,14 @@ impl ParamInfo {
         }
         match self.taper {
             Taper::Log if self.min > 0.0 => ((v / self.min).ln() / (self.max / self.min).ln()).clamp(0.0, 1.0),
+            Taper::Curve(points) if points.len() >= 2 => {
+                // The first point at or above the value; the travel lies in the step that ends there.
+                let hi = points.partition_point(|p| *p < v).min(points.len() - 1);
+                let lo = hi.saturating_sub(1);
+                let (Some(&a), Some(&b)) = (points.get(lo), points.get(hi)) else { return 0.0 };
+                let into = if b > a { ((v - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
+                (lo as f32 + into) / (points.len() - 1) as f32
+            }
             _ => ((v - self.min) / span).clamp(0.0, 1.0),
         }
     }
@@ -115,6 +128,12 @@ impl ParamInfo {
         let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
         let v = match self.taper {
             Taper::Log if self.min > 0.0 => self.min * (self.max / self.min).powf(t),
+            Taper::Curve(points) if points.len() >= 2 => {
+                let at = t * (points.len() - 1) as f32;
+                let lo = (at as usize).min(points.len() - 2);
+                let (Some(&a), Some(&b)) = (points.get(lo), points.get(lo + 1)) else { return self.default };
+                a + (b - a) * (at - lo as f32)
+            }
             _ => self.min + (self.max - self.min) * t,
         };
         self.clamp(v)
@@ -237,6 +256,17 @@ pub struct Transport {
     pub bar: i64,
 }
 
+/// Whether a parameter target was admitted by the plugin setter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParamAdmission {
+    /// Accepted now or queued for later processing.
+    Accepted,
+    /// This target is valid, but the host's queue is temporarily full.
+    Retry,
+    /// This ID/target cannot be admitted. Retry only after a new target or instance.
+    Rejected,
+}
+
 /// A realtime audio processor or instrument.
 ///
 /// Contract: `process` never allocates or panics. It processes `min(frames, io[c].len())` frames
@@ -246,14 +276,35 @@ pub trait Plugin: Send {
     fn info(&self) -> &'static PluginInfo;
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize);
     /// The plugin renders offline (a bounce: faster or slower than realtime, no deadline) rather
-    /// than in realtime. Hosted plugins pass it on (VST3 `processMode`, CLAP `clap.render`): some
-    /// use better algorithms then, or wait for what they load instead of playing on without it.
+    /// than in realtime. Hosted plugins pass it on (VST3 `processMode`, CLAP `clap.render`, Audio
+    /// Unit `OfflineRender`): some use better algorithms then, or wait for what they load instead
+    /// of playing on without it.
     /// Called before `prepare`; plugins are realtime until told otherwise.
     fn set_offline(&mut self, _offline: bool) {}
     fn reset(&mut self);
-    /// Sets a parameter (clamped into range; NaN becomes the default). `false` if `id` is unknown.
+    /// Sets a parameter (clamped into range; NaN becomes the default).
+    /// Returns `false` if the ID is unknown or the setter refuses the target.
+    /// Acceptance does not mean later processing has consumed the target.
     fn set_param(&mut self, id: &str, value: f32) -> bool;
+    /// Setters with bounded queues override this to tell backpressure from rejection.
+    /// Synchronous setters (including Audio Units) have no host queue to drain.
+    fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
+        if self.set_param(id, value) { ParamAdmission::Accepted } else { ParamAdmission::Rejected }
+    }
     fn param(&self, id: &str) -> Option<f32>;
+    /// The plugin's own text for a parameter value (SoundCraft units); `None` means format it
+    /// with [`ParamInfo::format`]. Call it on the main thread, as the plugin formats expect:
+    /// the CLAP host answers `None` on any other thread.
+    fn value_text(&mut self, _id: &str, _value: f32) -> Option<String> {
+        None
+    }
+    /// Parses the plugin's own text into a parameter value in SoundCraft units. Threading as
+    /// for [`Plugin::value_text`]. `text` is hostile input: the hosts refuse an embedded NUL and
+    /// more than 256 Unicode scalars before it crosses FFI (VST3 also refuses text that does not
+    /// fit its 128-unit UTF-16 string).
+    fn value_from_text(&mut self, _id: &str, _text: &str) -> Option<f32> {
+        None
+    }
     /// In-place processing of `channels` planar buffers each `frames` long.
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize);
     /// Processing latency in samples (for delay compensation).
@@ -261,9 +312,10 @@ pub trait Plugin: Send {
         0
     }
     /// Main-thread time between blocks, for hosted plugins: runs the callbacks the plugin asked
-    /// for, restarts it when it asked to, and reads its latency again (some plugins only know it
-    /// once they have processed). Offline renders call it after every block; the realtime audio
-    /// thread never does.
+    /// for, restarts it when it asked to, reads its latency again (some plugins only know it
+    /// once they have processed), and delivers queued plugin-internal messages (VST3
+    /// component↔controller traffic — #1358). Offline renders call it once before the first
+    /// block and again after every block, the last one included; the realtime audio thread never does.
     ///
     /// For implementors: it runs between two `process` calls, on the thread that owns the instance,
     /// so it may allocate, block and re-activate the plugin, and it may change what `latency()`
@@ -293,6 +345,13 @@ pub trait Plugin: Send {
     fn set_sample(&mut self, _sample: Option<Arc<dyn SampleSource>>) -> bool {
         false
     }
+    /// Effects that play an impulse response (the IR Reverb): the recorded response to
+    /// play, `None` to play none. `false` when the plugin plays no impulse response. Allocates and
+    /// transforms the response, so it is for the thread that makes and prepares plugins, never for
+    /// steady-state audio processing. The response is copied: the caller's stays its own.
+    fn load_impulse(&mut self, _impulse: Option<&dyn SampleSource>) -> bool {
+        false
+    }
     /// The plugin's complete internal state as an opaque blob (third-party plugins), as its
     /// [`Plugin::state_reader`] reads it. `None` when the plugin has no state beyond its
     /// parameters (built-ins) or the plugin refused. May allocate: never call it in steady-state
@@ -312,7 +371,8 @@ pub trait Plugin: Send {
     /// Closes the editor opened with [`Plugin::open_editor`] (no-op when none is open).
     fn close_editor(&mut self) {}
     /// A handle to this instance's editor that can be used on the UI thread while the instance
-    /// itself is processing on the audio thread (`None` when the plugin has no editor). The
+    /// itself is processing on the audio thread (`None` when there is nothing to drive from there;
+    /// a handle whose [`PluginEditor::has_window`] is false is for a plugin without an editor). The
     /// handle stays valid after the instance is dropped (its calls then do nothing).
     fn editor(&mut self) -> Option<Box<dyn PluginEditor>> {
         None
@@ -332,8 +392,14 @@ pub trait PluginEditor: Send {
     /// Closes the editor window.
     fn close(&mut self);
     fn is_open(&self) -> bool;
+    /// Hides the open editor window for a while (`true`), or shows it again (`false`) without
+    /// giving it the keyboard. It stays open meanwhile, and saying the same twice does nothing. For
+    /// windows the system keeps above SoundCraft's, which would cover a question asked there; an
+    /// editor whose window can go behind SoundCraft's ignores it. Main thread only.
+    fn set_aside(&mut self, _aside: bool) {}
     /// Call every UI frame while the handle exists, not only while [`PluginEditor::is_open`]:
-    /// services the plugin's GUI requests, notices a window the user closed, finishes a close
+    /// gives a playing plugin its main-thread time (the callbacks and restarts it asked for, after
+    /// which [`Plugin::latency`] may differ), services the plugin's GUI requests, notices a window the user closed, finishes a close
     /// that had to wait for a plugin call to return (the editor reads as closed meanwhile), and
     /// returns parameter edits made in the editor as `(param id, value)` in SoundCraft units (ids
     /// and ranges of [`PluginInfo::params`]).
@@ -356,6 +422,21 @@ pub trait PluginEditor: Send {
     /// yourself".
     fn value_text(&mut self, _id: &str, _value: f32) -> Option<String> {
         None
+    }
+    /// Parses the plugin's own text for a parameter into a value in SoundCraft units. Main thread
+    /// only; `None` means the text is not a value of that parameter (or the instance is gone).
+    fn value_from_text(&mut self, _id: &str, _text: &str) -> Option<f32> {
+        None
+    }
+    /// The parameter's current value on the live instance, in SoundCraft units. Main thread only;
+    /// `None` when the instance is gone or the id is unknown.
+    fn param(&self, _id: &str) -> Option<f32> {
+        None
+    }
+    /// Whether this handle can open a window. Handles without one (an Audio Unit without a Cocoa
+    /// view, a CLAP plugin without a GUI) return false so the UI does not offer an editor button.
+    fn has_window(&self) -> bool {
+        true
     }
 }
 

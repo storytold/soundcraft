@@ -281,7 +281,7 @@ impl TrackMidi {
                         events.push(Pending { at, rank: STRIKE, track: t.id, message, off: off.saturating_add(offset) });
                     }
                 }
-                ClipEvent::Ctrl { at, message } => {
+                ClipEvent::Ctrl { at, message, .. } => {
                     let at = at.saturating_add(offset);
                     if !midi_output_muted(s, t, at) {
                         events.push(Pending {

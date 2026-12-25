@@ -13,9 +13,10 @@ There is no MIDI output on FreeBSD or in the web version: the selector says so.
 
 ## 1. Choose an output
 
-Each MIDI and instrument track has a **MIDI output** selector:
+Each MIDI and instrument track has a **MIDI output**:
 
-- in the Mix window, at the bottom of the I/O section;
+- in the Mix window, in the menu of the track's output selector, on its first line. The selector then shows the port
+  and channel after the audio output, or alone on a MIDI track without an instrument;
 - in the Edit window's I/O column (**View › Edit Window Views › I/O**), under the audio output;
 - for an instrument track, also in the Edit window's Instruments column (**View › Edit Window
   Views › Instruments**), under the instrument, as in an established DAW.

@@ -335,7 +335,11 @@ impl Publisher {
         }
     }
     pub(crate) fn locate(&mut self, at: i64) {
-        self.pass = self.pass.wrapping_add(1);
+        self.rounds(at, 1);
+    }
+    /// The playhead went back to the loop start `at`, `rounds` times.
+    pub(crate) fn rounds(&mut self, at: i64, rounds: u8) {
+        self.pass = self.pass.wrapping_add(u64::from(rounds));
         self.origin = Some(at);
     }
 }

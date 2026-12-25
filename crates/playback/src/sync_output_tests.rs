@@ -523,7 +523,7 @@ fn stopping_an_already_stopped_presentation_does_not_expect_another_transition()
     output.worker.replace((sender, worker));
     output.view.lock().unwrap().push(Presentation { playing: false, ..block(Instant::now(), 0., 0., Duration::ZERO) });
     let (audio, callback) = channel();
-    output.send_transport(&audio, Cmd::Stop);
+    output.send_transport(true, || audio.send(Cmd::Stop).is_ok());
     assert!(matches!(callback.try_recv(), Ok(Cmd::Stop)));
     assert!(matches!(requests.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
 }
@@ -546,7 +546,7 @@ fn parked_worker_shuts_down_without_a_new_audio_block() {
     output.set_routes(RouteKind::Notes, vec![("DIN".into(), 0)], true, Pulse::boxed);
     ready.recv_timeout(Duration::from_secs(3)).unwrap();
     let (audio, _callback) = channel();
-    output.send_transport(&audio, Cmd::Play { from: 0, end: None, looped: None });
+    output.send_transport(false, || audio.send(Cmd::Play { from: 0, end: None, looped: None }).is_ok());
     let limit = Instant::now() + Duration::from_secs(4);
     while output.stats.pending_transition_timeouts.load(Relaxed) == 0 {
         assert!(Instant::now() < limit, "worker never entered its post-timeout wait");
@@ -918,4 +918,50 @@ fn the_encoders_hear_of_a_delivery_only_when_every_send_went_out() {
     };
     failing.poll("DIN", now, &Session::default(), &view, &Stats::default(), &mut Vec::new());
     assert_eq!(delivered.load(Relaxed), 1, "a failed send confirms nothing");
+}
+
+/// After the audio device is gone, press Stop and then do `next` at once: the note that sounds ends.
+fn assert_stop_ends_the_note(next: impl FnOnce(&Output)) {
+    use soundcraft_model::{ChannelFormat, Clip, MidiOutput, TrackKind};
+    struct Wire(Sender<Vec<u8>>);
+    impl SyncPort for Wire {
+        fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
+            let _ = self.0.send(bytes.to_vec());
+            Ok(at)
+        }
+    }
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 9600 };
+    let seq = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "m", 0, 480_000, seq));
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 0 }));
+    let mut output = Output::default();
+    let ((tx, rx), (wire, sent)) = (channel(), channel());
+    let (view, stats) = (output.view.clone(), output.stats.clone());
+    let worker = std::thread::spawn(move || {
+        drive(view, Arc::new(s), rx, Default::default(), stats, move |_| Ok((Wire(wire.clone()), None)));
+    });
+    let sender = WorkerSender { tx, worker: worker.thread().clone() };
+    output.worker.replace((sender, worker));
+    output.set_routes(RouteKind::Notes, vec![("DIN".into(), 0)], false, crate::track_midi::TrackMidi::boxed);
+    output.view.lock().unwrap().push(block(Instant::now(), 0., 480., Duration::ZERO));
+    let wait = Duration::from_secs(4);
+    while sent.recv_timeout(wait).expect("the note starts") != [0x90, 60, 100] {}
+    // No callback runs any more, so no stopped block follows this Stop.
+    let (audio, _callback) = channel();
+    output.send_transport(true, || audio.send(Cmd::Stop).is_ok());
+    next(&output);
+    while sent.recv_timeout(wait).expect("the note still sounds 4 s after Stop") != [0x80, 60, 0] {}
+}
+
+#[test]
+fn a_stop_after_the_audio_device_is_gone_ends_the_sounding_note() {
+    assert_stop_ends_the_note(|_| {});
+}
+
+#[test]
+fn a_locate_right_after_the_stop_does_not_leave_the_note_sounding() {
+    assert_stop_ends_the_note(|output| output.send_transport(false, || true));
 }

@@ -147,7 +147,9 @@ enum Update {
     Routes(RouteKind, Vec<(String, i64)>, bool, fn(&str) -> Box<dyn SyncEncoder>),
     /// Send these messages now on every connected port (All MIDI Notes Off).
     Panic(fn(&mut dyn FnMut(&[u8]))),
-    Wake(Option<(u64, bool)>),
+    /// The callback was sent a transport command: what it had published last before that, and
+    /// whether the command is a Stop.
+    Wake(Option<(u64, bool)>, bool),
 }
 impl Output {
     pub(crate) fn restore_port_ids(&self, ids: &BTreeMap<String, String>) {
@@ -231,17 +233,19 @@ impl Output {
         }
         connected
     }
-    pub(crate) fn send_transport(&self, audio: &Sender<Cmd>, command: Cmd) {
+    /// Send a transport command to the callback with `send`, which says whether it went out.
+    pub(crate) fn send_transport(&self, stop: bool, send: impl FnOnce() -> bool) {
         let Some((tx, _)) = &self.worker else {
-            let _ = audio.send(command);
+            send();
             return;
         };
         // The callback may publish before the worker processes this message. Capture
         // its baseline before even enqueueing the corresponding audio command.
         let before = self.view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).transport_state();
-        let already_stopped = matches!(command, Cmd::Stop) && before.is_some_and(|(_, playing)| !playing);
-        if audio.send(command).is_ok() && !already_stopped {
-            let _ = tx.send(Update::Wake(before));
+        let already_stopped = stop && before.is_some_and(|(_, playing)| !playing);
+        // A Stop that no callback gets still ends the notes that sound.
+        if (send() || stop) && !already_stopped {
+            let _ = tx.send(Update::Wake(before, stop));
         }
     }
     pub(crate) fn trouble(&self) -> Option<String> {
@@ -677,6 +681,16 @@ fn drive<C: SyncPort>(
     drive_ports(view, session, rx, trouble, stats, open);
 }
 
+/// End what `p` holds on its device now, and drop what was to come but for the releases.
+fn release_held<C: SyncPort>(name: &str, p: &mut Port<C>, stats: &Stats) {
+    p.future.retain(|e| releases(&e.bytes[..e.len]));
+    let mut routes = std::mem::replace(&mut p.routes, std::array::from_fn(|_| None));
+    for r in routes.iter_mut().flatten() {
+        r.encoder.panic(&mut |msg| send_now(name, p, msg, stats));
+    }
+    p.routes = routes;
+}
+
 /// The worker: open each routed port through `open`, keep it open while it is listed, and send
 /// what its encoders produce at their deadlines until the [`Output`] goes away.
 fn drive_ports<C: SyncPort>(
@@ -731,16 +745,16 @@ fn drive_ports<C: SyncPort>(
                 }
                 Update::Panic(messages) => {
                     for (name, p) in &mut ports {
-                        p.future.retain(|e| releases(&e.bytes[..e.len]));
-                        let mut routes = std::mem::replace(&mut p.routes, std::array::from_fn(|_| None));
-                        for r in routes.iter_mut().flatten() {
-                            r.encoder.panic(&mut |msg| send_now(name, p, msg, &stats));
-                        }
-                        p.routes = routes;
+                        release_held(name, p, &stats);
                         messages(&mut |msg| send_now(name, p, msg, &stats));
                     }
                 }
-                Update::Wake(before) => transition = Some((before, now + Duration::from_secs(2))),
+                Update::Wake(before, stop) => {
+                    // A Stop the callback has not answered yet still ends the notes, by its own
+                    // deadline, when another command follows it.
+                    let unanswered = transition.filter(|&(_, _, stopping)| stopping).map(|(_, deadline, _)| deadline);
+                    transition = Some((before, unanswered.unwrap_or(now + Duration::from_secs(2)), stop || unanswered.is_some()));
+                }
             }
             ports.retain(|_, p| p.routes.iter().any(Option::is_some));
             stats.connected().retain(|n| ports.contains_key(n));
@@ -790,7 +804,7 @@ fn drive_ports<C: SyncPort>(
             keep
         });
         let connected = ports.values().any(|p| p.link.is_some());
-        if let Some((previous, deadline)) = transition {
+        if let Some((previous, deadline, stop)) = transition {
             if !connected || observed_state != previous {
                 transition = None;
             } else if now >= deadline {
@@ -799,6 +813,14 @@ fn drive_ports<C: SyncPort>(
                     stats.pending_transition_timeouts.fetch_add(1, Relaxed);
                     timeline.late_transport_waiter = Some(std::thread::current());
                     wait_for_late_block = true;
+                    drop(timeline);
+                    // The callback may never answer (the audio device went away): the notes
+                    // that sound end all the same.
+                    if stop {
+                        for (name, p) in &mut ports {
+                            release_held(name, p, &stats);
+                        }
+                    }
                 } else {
                     // The callback published between polling and arming; read it immediately.
                     soon(now);
