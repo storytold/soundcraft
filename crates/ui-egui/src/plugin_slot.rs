@@ -81,7 +81,8 @@ pub struct SlotPanel {
     pub selected: Option<String>,
     selected_preset: Option<String>,
     focus_search: crate::plugin_browser::SearchFocus,
-    /// An item had egui's focus last frame: egui lets go of it on Escape before the panel sees the key.
+    /// An item, a group heading or another control of the panel had egui's focus last frame: egui lets go of it on Escape
+    /// before the panel sees the key.
     item_focused: bool,
     /// The last result or warning, read out by the live region.
     pub note: String,
@@ -226,10 +227,17 @@ pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     ui.scope_builder(egui::UiBuilder::new().max_rect(header.shrink2(vec2(12.0, 4.0))), |ui| title_bar(app, ui, &t, aim, &mut asks));
     ui.scope_builder(egui::UiBuilder::new().max_rect(body.shrink2(vec2(12.0, 10.0))), |ui| contents(app, ui, &t, &mut asks));
     ui.scope_builder(egui::UiBuilder::new().max_rect(footer.shrink2(vec2(12.0, 10.0))), |ui| buttons(app, ui, &t, &mut asks));
+    app.plugin_slot.item_focused |= control_focused(ui, rect);
     ui.allocate_rect(rect, Sense::hover());
     for ask in asks {
         act(app, ask);
     }
+}
+
+/// Whether something in the panel's `rect` other than the search field has the keyboard.
+fn control_focused(ui: &Ui, rect: Rect) -> bool {
+    let focused = ui.ctx().memory(egui::Memory::focused).filter(|&id| id != search_id());
+    focused.and_then(|id| ui.ctx().read_response(id)).is_some_and(|r| r.layer_id == ui.layer_id() && rect.contains(r.rect.center()))
 }
 
 /// The slot being filled (or where an insert goes with none aimed at), and the close button.
@@ -424,7 +432,7 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     if esc && (focused.is_some() || app.plugin_slot.item_focused) {
         app.plugin_slot.focus_search.here(ui.ctx());
     }
-    app.plugin_slot.item_focused = focused.is_some();
+    app.plugin_slot.item_focused = focused.is_some() || ui.ctx().memory(|m| groups.iter().any(|g| m.has_focus(group_id(&g.title))));
     let s = &app.plugin_slot;
     let want = want.map(|w| item_id(&plugins[order[w].0].id, order[w].1.as_deref()));
     let mut cx = Cx { t, s, want, asks };
