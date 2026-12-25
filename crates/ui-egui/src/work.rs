@@ -86,13 +86,15 @@ impl Works {
 /// Runs command `id` as [`SoundApp::run`] does. One that renders a lot of audio goes on in the
 /// background when it isn't done in a moment; the answer is then null.
 pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
-    // The browser has no threads. A take being recorded is placed in the session when it stops, and an
-    // import when it is read: neither can wait for the command, so it runs the old way then.
+    // The browser has no threads. A take being recorded is placed in the session when it stops, an import
+    // when it is read, and a session being opened takes this one's place: none of them can wait for the
+    // command, so it runs the old way then.
     let now = cfg!(target_arch = "wasm32")
         || app.work.at_once
         || app.work.busy()
         || crate::bounce::publishing(app)
         || app.engine.transport.recording
+        || app.opening.pending()
         || !soundcraft_engine::work::runs_apart(id);
     if now {
         return app.run(id, params);
@@ -279,6 +281,8 @@ mod tests {
             assert!(app.run(id, json!({})).is_err_and(|e| e.contains("Pitch Shift") || e.contains("pitch shift")), "{id}: {}", app.ui.status);
         }
         assert!(app.run("track.folder_toggle", json!({})).is_err_and(|e| e.contains("first")));
+        assert!(crate::opening::run(&mut app, "session.open", json!({"path": "Other.scraft"})).is_err_and(|e| e.contains("first")));
+        assert!(app.work.busy() && !app.opening.pending(), "another session was read meanwhile");
         assert!(app.run("session.inspect", json!({})).is_ok(), "{}", app.ui.status);
         assert!(app.run("transport.play", json!({})).is_ok() && app.run("view.scroll", json!({"to": 100})).is_ok());
         assert!(app.engine.session().tracks == before.tracks && !app.engine.is_dirty());
