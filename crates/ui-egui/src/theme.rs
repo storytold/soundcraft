@@ -252,6 +252,9 @@ pub struct Tokens {
     pub fret_note_text: Color32,
     pub fret_cursor: Color32,
     pub fret_cursor_text: Color32,
+    /// EQ 7-Band's bands, low to high: a band's circle and area on the graph and its knobs are one colour. `text_on`
+    /// gives the text on them.
+    pub eq_bands: [Color32; 7],
 }
 
 /// The colours of CleanQ's editor. Its graph and cards keep a look of their own, so they have their
@@ -517,6 +520,15 @@ impl Tokens {
         fret_note_text: Color32::from_rgb(255, 255, 255),
         fret_cursor: Color32::from_rgb(236, 186, 40),
         fret_cursor_text: Color32::from_rgb(20, 20, 20),
+        eq_bands: [
+            Color32::from_rgb(163, 174, 189),
+            Color32::from_rgb(169, 150, 245),
+            Color32::from_rgb(85, 168, 247),
+            Color32::from_rgb(63, 203, 176),
+            Color32::from_rgb(240, 184, 73),
+            Color32::from_rgb(247, 127, 99),
+            Color32::from_rgb(211, 163, 187),
+        ],
     };
 
     pub const LIGHT: Tokens = Tokens {
@@ -621,6 +633,15 @@ impl Tokens {
         fret_note_text: Color32::from_rgb(255, 255, 255),
         fret_cursor: Color32::from_rgb(236, 186, 40),
         fret_cursor_text: Color32::from_rgb(20, 20, 20),
+        eq_bands: [
+            Color32::from_rgb(86, 98, 115),
+            Color32::from_rgb(101, 70, 184),
+            Color32::from_rgb(21, 100, 179),
+            Color32::from_rgb(11, 114, 99),
+            Color32::from_rgb(138, 90, 0),
+            Color32::from_rgb(185, 58, 30),
+            Color32::from_rgb(132, 80, 106),
+        ],
     };
 
     /// The active palette, resolved from SoundCraft's craft-theme definition with the user's custom look on top.
@@ -799,10 +820,11 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
         t.playlist_alt = selected_lane(t.playlist_bg, t.text, mode);
     }
     // Text on the accent has no token the look sets, so on a custom accent it is black or white where SoundCraft's own
-    // colour stops reading. A see-through accent shows the panel behind it, so the text is measured against that.
-    let fill = composite(t.accent, t.panel_bg);
-    if contrast_ratio(t.on_selection, fill) < 4.5 {
-        let ink = |c| contrast_ratio(c, fill);
+    // colour stops reading. A see-through accent shows what is behind it: the panel, or the window's own fill, so the
+    // text is measured against the accent over both and has to read on the worse of the two.
+    let fills = [composite(t.accent, t.panel_bg), composite(t.accent, t.panel_bg2)];
+    let ink = |c| fills.iter().map(|&fill| contrast_ratio(c, fill)).fold(f32::INFINITY, f32::min);
+    if ink(t.on_selection) < 4.5 {
         t.on_selection = if ink(Color32::BLACK) > ink(Color32::WHITE) { Color32::BLACK } else { Color32::WHITE };
     }
     let failing = crate::look::failing_pairs(&resolved);
@@ -1584,6 +1606,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_equalizers_band_colours_read_on_the_graph_and_the_panels() {
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            for (n, c) in t.eq_bands.into_iter().enumerate() {
+                assert!(contrast(c, t.slot_bg) >= 3.0, "{name}: band {} on the graph", n + 1);
+                assert!(contrast(c, t.panel_bg2) >= 3.0, "{name}: band {} on its panel", n + 1);
+                assert!(contrast(t.text_on(c), c) >= 4.5, "{name}: band {}'s name on its colour", n + 1);
+            }
+        }
+    }
+
     /// WCAG relative luminance.
     fn lum(c: Color32) -> f64 {
         let lin = |v: u8| {
@@ -1754,6 +1787,23 @@ mod tests {
             let ratio = contrast_ratio(t.on_selection, composite(t.accent, t.panel_bg));
             assert!(ratio >= 4.5, "{mode:?} {accent}: {ratio:.2} to 1");
         }
+    }
+
+    /// Selected rows in a window show the accent over the window's fill, not the panel's. With the two far apart no ink
+    /// reads on both, so the text takes the one that reads better on the worse of them.
+    #[test]
+    fn text_on_a_translucent_accent_reads_on_the_window_fill_too() {
+        let mode = Mode::Light;
+        let mut look = crate::look::CustomLook::default();
+        look.set(mode, ColorToken::AccentSolid, crate::look::parse_color("#b2b2b280"));
+        look.set(mode, ColorToken::SurfacePanel, crate::look::parse_color("#000000"));
+        look.set(mode, ColorToken::SurfaceRaised, crate::look::parse_color("#ffffff"));
+        let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
+        assert_eq!((t.panel_bg, t.panel_bg2), (Color32::BLACK, Color32::WHITE), "the look's surfaces apply");
+        let worst =
+            |ink| [t.panel_bg, t.panel_bg2].map(|behind| contrast_ratio(ink, composite(t.accent, behind))).into_iter().fold(f32::INFINITY, f32::min);
+        assert!(worst(t.on_selection) >= worst(Color32::BLACK).max(worst(Color32::WHITE)), "{:?}", t.on_selection);
+        assert_eq!(t.on_selection, Color32::BLACK, "white reads on the panel but not in a window");
     }
 
     /// The text colour on the accent is close to the panels' own, so the focused field is not outlined in it.

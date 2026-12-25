@@ -565,6 +565,24 @@ struct ClapEditor {
 }
 
 impl PluginEditor for ClapEditor {
+    fn edits_come_with_a_block(&self) -> bool {
+        true
+    }
+
+    fn blocks_run(&self) -> u64 {
+        self.link.host().blocks.load(Ordering::Acquire)
+    }
+
+    fn values(&self) -> Vec<(String, f32)> {
+        let params = self.ids.iter().zip(self.info.params.iter());
+        params
+            .filter_map(|(&cid, p)| {
+                let value = self.link.param_value(cid)? as f32;
+                value.is_finite().then(|| (p.id.to_string(), p.clamp(value)))
+            })
+            .collect()
+    }
+
     fn has_window(&self) -> bool {
         self.window
     }

@@ -421,6 +421,7 @@ mod tests {
         let _threshold = crate::io::StreamThreshold::set(1);
         let mut e = Engine::default();
         e.execute("session.open", &json!({"path": path})).unwrap();
+        assert!(crate::io::finish_overviews(std::time::Duration::from_secs(60)));
         e
     }
 
