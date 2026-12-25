@@ -713,7 +713,9 @@ pub(crate) fn preset_name(typed: &str) -> String {
 /// another's.
 pub(crate) fn save_preset_as(dir: &std::path::Path, typed: &str, body: &serde_json::Value) -> Result<String, String> {
     let name = preset_name(typed);
-    let own = name == soundcraft_engine::io::name_part(typed);
+    // Each character is kept or replaced by one, so a name with fewer was cut.
+    let cut = name.chars().count() < typed.trim().trim_start_matches('.').chars().count();
+    let own = !cut && name == soundcraft_engine::io::name_part(typed);
     match save_preset(dir, &name, body, own) {
         Ok(()) => Ok(name),
         Err(e) if !own && e.kind() == std::io::ErrorKind::AlreadyExists => Err(crate::localized_format!("{preset} already exists", preset = name)),
@@ -907,6 +909,11 @@ mod tests {
         assert_eq!(cut, "き".repeat(83));
         assert_eq!(save(&cut, 11), Ok(cut.clone()), "saved again under its own name");
         assert_eq!(level(&cut), 11);
+        // More characters than a preset's name has: the 100 it keeps may be another preset's.
+        let full = "x".repeat(100);
+        assert_eq!(save(&full, 13), Ok(full.clone()));
+        assert!(save(&format!("{full}y"), 14).is_err());
+        assert_eq!(level(&full), 13);
         let taken = save(&"か".repeat(99), 12).unwrap_err();
         assert!(taken.ends_with("already exists"), "{taken}");
         assert_eq!(std::fs::read_dir(&dir).unwrap().filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp")).count(), 0);

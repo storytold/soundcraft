@@ -2151,12 +2151,12 @@ pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str, opt
     Ok((written, clipped))
 }
 
-/// The files an export has named so far, and for each name the suffix to try next, so a run of
-/// same-named clips doesn't count up from 2 again for every clip.
+/// The files an export has named so far, and for each first choice of a file the suffix to try next, so a run of
+/// same-named clips, or of long names that are cut to the same one, doesn't count up from 2 again for every clip.
 #[derive(Default)]
 struct ClipNames {
     taken: std::collections::HashSet<PathBuf>,
-    next: std::collections::HashMap<String, u32>,
+    next: std::collections::HashMap<PathBuf, u32>,
 }
 
 /// The first of `<stem>.<ext>`, `<stem>-2.<ext>`, … in `dir` that is neither `on_disk` nor already
@@ -2164,7 +2164,8 @@ struct ClipNames {
 /// clips are kept apart by `names`.
 fn clip_file(dir: &str, stem: &str, ext: &str, names: &mut ClipNames, on_disk: impl Fn(&Path) -> bool) -> Result<PathBuf> {
     let file = |k: u32| Path::new(dir).join(with_ending(stem, &render::numbered(k, ext)));
-    let mut k = names.next.get(stem).copied().unwrap_or(1);
+    let first = file(1);
+    let mut k = names.next.get(&first).copied().unwrap_or(1);
     let mut path = file(k);
     while on_disk(&path) || names.taken.contains(&path) {
         k = k.saturating_add(1);
@@ -2173,7 +2174,7 @@ fn clip_file(dir: &str, stem: &str, ext: &str, names: &mut ClipNames, on_disk: i
         }
         path = file(k);
     }
-    names.next.insert(stem.to_owned(), k.saturating_add(1));
+    names.next.insert(first, k.saturating_add(1));
     names.taken.insert(path.clone());
     Ok(path)
 }
@@ -5926,6 +5927,23 @@ mod clip_tests {
         }
         assert_eq!(looked.get() - before, 1_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Names that are cut to the same one count on from each other too, and a short name counts for itself.
+    #[test]
+    fn long_names_cut_to_the_same_one_do_not_count_up_from_the_start_each_time() {
+        let looked = std::cell::Cell::new(0usize);
+        let on_disk = |_: &std::path::Path| {
+            looked.set(looked.get() + 1);
+            false
+        };
+        let mut names = super::ClipNames::default();
+        let long = "\u{97f3}".repeat(100);
+        for k in 0..500 {
+            super::clip_file("clips", &format!("{long} {k}"), "wav", &mut names, on_disk).unwrap();
+        }
+        assert_eq!(super::clip_file("clips", "Take", "wav", &mut names, on_disk).unwrap(), std::path::Path::new("clips").join("Take.wav"));
+        assert_eq!((looked.get(), names.taken.len()), (501, 501));
     }
 }
 
