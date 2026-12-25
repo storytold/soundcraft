@@ -520,6 +520,11 @@ const LEFT_ONLINE: &str = "this file is kept online";
 const TOO_LARGE: &str = "too large to look into";
 #[cfg(not(target_arch = "wasm32"))]
 const NO_SOUND: &str = "no sound in this movie";
+/// What craft-audio says of a WAV or AIFF header that is wrong in itself, however much of the file it
+/// is shown. A chunk it says is missing may only be further in than was looked.
+#[cfg(not(target_arch = "wasm32"))]
+const WRONG_HEADER: [&str; 7] =
+    ["WAV declares", "bits per sample", "fmt chunk too short", "WAVE_FORMAT_EXTENSIBLE", "AIFF declares zero", "AIFF sample", "invalid sample rate"];
 
 #[cfg(not(target_arch = "wasm32"))]
 impl PreviewSource {
@@ -574,13 +579,22 @@ impl PreviewSource {
         wanted: impl Fn() -> bool + Send + Sync + 'static,
     ) -> std::result::Result<(craft_audio::Decoder<'static>, soundcraft_model::ChannelFormat), String> {
         let ext = self.path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
-        if !self.download && std::fs::metadata(&self.path).is_ok_and(|m| kept_online(&m)) {
-            return Err(format!("{}: {LEFT_ONLINE}", self.path.display()));
-        }
+        let left_online = || format!("{}: {LEFT_ONLINE}", self.path.display());
         let file = match self.file {
             Some(file) => file,
-            None => open_read(&self.path).map_err(|e| e.to_string())?,
+            None => {
+                // Not even opened where its name says it is online, which is asked only where it may be read.
+                let may_look = || crate::file_access::check_read(&self.path).is_ok();
+                if !self.download && may_look() && std::fs::metadata(&self.path).is_ok_and(|m| kept_online(&m)) {
+                    return Err(left_online());
+                }
+                open_read(&self.path).map_err(|e| e.to_string())?
+            }
         };
+        // What is read is what was opened: a sync client may have put another file under the name since.
+        if !self.download && file.metadata().is_ok_and(|m| kept_online(&m)) {
+            return Err(left_online());
+        }
         // The others may have to be held in memory whole only to be opened.
         let in_blocks = matches!(ext.as_deref(), Some("wav" | "wave" | "bwf" | "rf64" | "aif" | "aiff" | "aifc"));
         let large = craft_audio::ByteSource::len(&file) > self.most;
@@ -601,7 +615,9 @@ impl PreviewSource {
                 Ok(true) => {}
                 Ok(false) => return Err(too_large()),
                 // An AIFF-C may have its header at the end, and a WAV long chunks before the one that tells.
-                Err(_) if aiff || form.ends_with(b"WAVE") => return Err(too_large()),
+                Err(e) if (aiff || form.ends_with(b"WAVE")) && !WRONG_HEADER.iter().any(|w| e.to_string().contains(w)) => {
+                    return Err(too_large());
+                }
                 Err(e) => return Err(format!("{}: {e}", self.path.display())),
             }
         }

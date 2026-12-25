@@ -19,6 +19,8 @@ pub(crate) struct Fault {
     pub(crate) gone: AtomicBool,
     /// Blocks so far, to tell a device that stopped asking for audio.
     pub(crate) beats: std::sync::atomic::AtomicU64,
+    /// One more than `beats` was where the output was last found stalled; 0 if it never was.
+    pub(crate) stalled_at: std::sync::atomic::AtomicU64,
     /// The UI has been told.
     reported: AtomicBool,
     /// Underruns the device reported, callbacks that overran their buffer period, and the worst

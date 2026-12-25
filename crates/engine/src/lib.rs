@@ -651,6 +651,9 @@ pub struct Engine {
     /// clock. The window sets it; the CLI, headless MCP and tests leave it false, and
     /// `midi.audition` then says that nothing was sent.
     pub live_audio: bool,
+    /// That output has stopped asking for audio, and has not asked since: `file.preview_audio` then
+    /// says that nothing was sent. The window sets it.
+    pub output_stalled: bool,
     /// The file `file.preview_audio` opened, for the host to play.
     #[cfg(not(target_arch = "wasm32"))]
     preview: Option<io::PreviewSource>,
@@ -896,6 +899,7 @@ impl Engine {
             transport_requests: Vec::new(),
             transport: TransportStatus::default(),
             live_audio: false,
+            output_stalled: false,
             #[cfg(not(target_arch = "wasm32"))]
             preview: None,
             stopped_step_revision: None,

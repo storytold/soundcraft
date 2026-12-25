@@ -432,7 +432,12 @@ impl Player {
         #[cfg(not(target_arch = "wasm32"))]
         let stalled = {
             let playing = (self.is_playing() || self.preview_status().is_some()) && !self.silent;
-            stalled(&mut self.watch.lock().unwrap_or_else(PoisonError::into_inner), self.fault.beats.load(Ordering::Relaxed), playing)
+            let beats = self.fault.beats.load(Ordering::Relaxed);
+            let stalled = stalled(&mut self.watch.lock().unwrap_or_else(PoisonError::into_inner), beats, playing);
+            if stalled {
+                self.fault.stalled_at.store(beats.wrapping_add(1), Ordering::Relaxed);
+            }
+            stalled
         };
         #[cfg(target_arch = "wasm32")]
         let stalled = false;
@@ -450,6 +455,12 @@ impl Player {
     /// went away. Only a new player makes sound again.
     pub fn output_stopped(&self) -> bool {
         self.fault.failed.load(Ordering::Relaxed) || self.fault.gone.load(Ordering::Relaxed)
+    }
+
+    /// Whether [`Player::trouble`] found the output no longer asking for audio, and it has not
+    /// asked since. Unlike [`Player::output_stopped`], it may recover by itself.
+    pub fn output_stalled(&self) -> bool {
+        self.fault.stalled_at.load(Ordering::Relaxed) == self.fault.beats.load(Ordering::Relaxed).wrapping_add(1)
     }
 
     /// How the realtime path has kept up since the output opened or the last

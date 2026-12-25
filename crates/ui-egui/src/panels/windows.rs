@@ -385,8 +385,9 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
+    super::workspace::follow_input(app, ctx);
     let shown = egui::Window::new(crate::localization::text("Workspace"))
-        .id(egui::Id::unique("Workspace"))
+        .id(super::workspace::window_id())
         .open(&mut open)
         .default_size(vec2(760.0, 480.0))
         .min_width(380.0)
@@ -408,6 +409,10 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
         });
     crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_workspace = open;
+    if !open {
+        // Noted at once: a command may open the window again before it is next drawn.
+        super::workspace::after_command(app);
+    }
 }
 
 /// What the Workspace window lists of a folder: the path and the name of each entry, and whether it is a folder.

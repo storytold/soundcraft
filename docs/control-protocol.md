@@ -229,7 +229,8 @@ the session's mix, at the Workspace window's Volume, and changes nothing in the 
 transport. `file.preview_stop {}` ends it, and so do playback, Stop and another preview; it is
 refused while the transport runs. The reply is `{path, sent}`. Without an audio device, as in
 `soundcraft-cli run` and a headless MCP session, `sent` is false and `reason` is
-`no_audio_output`; so it is once the device has stopped, until it is reconnected. The file is read after the reply, so a long one holds nothing up (where
+`no_audio_output`; so it is once the device has stopped, until it is reconnected, and while it has
+stopped asking for audio. The file is read after the reply, so a long one holds nothing up (where
 reading is confined to folders, or without a device, it is opened before the reply, and one that can't be
 opened is refused): when it
 turns out not to be audio, or damaged, the preview ends and the status line says why. A file kept

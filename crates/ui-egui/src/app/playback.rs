@@ -46,6 +46,24 @@ fn previewing(path: &std::path::Path) -> String {
     crate::localized_format!("Previewing {name}", name = crate::panels::workspace::file_name(path))
 }
 
+/// Whether a request ends a preview asked for before it. Not Record, which may not start.
+fn ends_preview(r: &TransportRequest) -> bool {
+    use TransportRequest as R;
+    matches!(
+        r,
+        R::PreviewStop
+            | R::Stop
+            | R::Pause
+            | R::Play
+            | R::TogglePlay
+            | R::PlayRange(_)
+            | R::PlayFrom(_)
+            | R::PlaySelection
+            | R::HalfSpeed
+            | R::ResetSession
+    )
+}
+
 impl SoundApp {
     pub fn is_playing(&self) -> bool {
         self.engine.transport.playing
@@ -1155,9 +1173,11 @@ impl SoundApp {
     }
 
     /// `midi.audition` and `file.preview_audio` tell their callers whether anything can be heard: not
-    /// with the silent clock, nor once the output has stopped.
+    /// with the silent clock, nor once the output has stopped. A preview isn't sent to a stalled
+    /// output either; a note still is, so that its release arrives when the output asks again.
     pub(crate) fn sync_live_audio(&mut self) {
         self.engine.live_audio = self.player.as_ref().is_some_and(|p| !p.silent && !p.output_stopped());
+        self.engine.output_stalled = self.player.as_ref().is_some_and(soundcraft_playback::Player::output_stalled);
     }
 
     /// Send the auditions `midi.audition` queued to the player now, without waiting for the next
@@ -1238,6 +1258,11 @@ impl SoundApp {
         let Some(p) = self.player.as_ref().filter(|p| !p.is_playing()) else {
             return self.ui.say(crate::localization::text("Stop playback to listen to a file.").to_owned());
         };
+        // The output may have stopped since the command took the file, which is then not opened.
+        if p.output_stopped() || p.output_stalled() {
+            let stopped = "The audio output stopped. Use Reconnect audio device in Setup › Playback Engine.";
+            return self.ui.say(crate::localization::text(stopped).to_owned());
+        }
         // Before the first of it is heard.
         self.set_preview_sound(p);
         match p.preview(at, move |wanted| source.decoder(wanted)) {
@@ -1431,6 +1456,11 @@ impl SoundApp {
                 TransportRequest::Scrub(at) => self.engine.transport.position = at,
                 TransportRequest::AllNotesOff => {}
                 TransportRequest::Audition { track, note, velocity } => auditions.push(TransportRequest::Audition { track, note, velocity }),
+                // One that a later request of this batch ends anyway opens no file.
+                TransportRequest::Preview { .. } if reqs.as_slice().iter().any(ends_preview) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    drop(self.engine.take_preview());
+                }
                 TransportRequest::Preview { at, .. } => self.start_preview(at),
                 TransportRequest::PreviewStop => self.stop_preview(),
             }

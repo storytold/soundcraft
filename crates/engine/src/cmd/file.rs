@@ -662,8 +662,10 @@ fn preview_audio(e: &mut Engine, p: &Value) -> Result<Value> {
     let now = !e.live_audio || crate::file_access::current().is_some();
     let source = if now { crate::io::PreviewSource::open(file)? } else { crate::io::PreviewSource::later(file) };
     let source = source.downloading(download);
-    let mut reply = json!({"path": path, "sent": e.live_audio});
-    if e.live_audio {
+    // A stalled output plays nothing either, until it asks for audio again.
+    let heard = e.live_audio && !e.output_stalled;
+    let mut reply = json!({"path": path, "sent": heard});
+    if heard {
         e.preview = Some(source);
         // Only the newest is played: the host takes one file for one request.
         e.transport_requests.retain(|r| !matches!(r, crate::TransportRequest::Preview { .. }));

@@ -1823,6 +1823,11 @@ fn previewing_a_file_leaves_the_session_and_undo_alone() {
 
     e.live_audio = true;
     let (before, revision) = (e.session().clone(), e.revision);
+    // An output that stopped asking for audio plays nothing either.
+    e.output_stalled = true;
+    assert_eq!(e.execute("file.preview_audio", &json!({"path": flac})).unwrap()["sent"], false);
+    assert!(e.transport_requests.is_empty() && e.take_preview().is_none());
+    e.output_stalled = false;
     e.execute("file.preview_audio", &json!({"path": flac})).unwrap();
     for at in [json!(-1), json!("2")] {
         assert!(e.execute("file.preview_audio", &json!({"path": flac, "at": at})).is_err());
