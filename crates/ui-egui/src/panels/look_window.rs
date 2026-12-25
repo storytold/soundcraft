@@ -101,8 +101,6 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui) {
 }
 
 fn sidebar(app: &mut SoundApp, ui: &mut egui::Ui, current: usize) {
-    // The selected entry sits on the accent, where the ordinary text colour is hard to read.
-    ui.visuals_mut().selection.stroke.color = crate::theme::builtin_tokens(crate::look::showing()).on_selection;
     ui.add_space(4.0);
     ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
         for (i, s) in SECTIONS.iter().enumerate() {
@@ -457,7 +455,7 @@ fn preview_general(p: &egui::Painter, r: Rect, t: &Tokens) {
     p.rect_filled(bar, CornerRadius::same(3), t.toolbar_bg);
     let pill = Rect::from_min_size(pos2(bar.min.x + 6.0, bar.min.y + 4.0), vec2(44.0, 14.0));
     p.rect_filled(pill, CornerRadius::same(3), t.accent);
-    p.text(pill.center(), Align2::CENTER_CENTER, text("Accent"), regular(9.0), t.mode_on_text);
+    p.text(pill.center(), Align2::CENTER_CENTER, text("Accent"), regular(9.0), t.on_selection);
     let panel = Rect::from_min_max(pos2(r.min.x, bar.max.y + 6.0), r.max);
     p.rect_filled(panel, CornerRadius::same(3), t.panel_bg);
     p.rect_stroke(panel, CornerRadius::same(3), Stroke::new(1.0, t.border), StrokeKind::Inside);

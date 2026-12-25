@@ -6,3 +6,12 @@ nextest-version = "0.9.150"
 # at the first failure.
 [profile.platform]
 fail-fast = false
+
+# On Windows these tests make their token file through PowerShell, which craft-libs gives 10 seconds. The first
+# start on a fresh GitHub machine can take longer; by the second try PowerShell is warm. A test that needed it is
+# reported as flaky, and one that fails every time still fails. Not needed once the craft-libs pin has
+# craft-libs#10525, which makes the file without PowerShell.
+[[profile.platform.overrides]]
+platform = 'cfg(windows)'
+filter = 'package(soundcraft-automation) & test(/^control_token::tests::/)'
+retries = 2
