@@ -190,6 +190,18 @@ fn a_model_outside_the_automation_read_roots_is_not_read() {
     assert!(err.contains(&folder.display().to_string()), "refused for the model's files: {err}");
 }
 
+/// An agent learns the fields from the command's own description, so it names every one of them.
+#[test]
+fn the_model_list_is_described_with_the_fields_it_has() {
+    let (mut e, _) = engine_with_clip(0);
+    let listed = e.execute("transcript.models", &json!({})).unwrap();
+    let described = specs().into_iter().find(|c| c.id == "transcript.models").map(|c| c.params).unwrap();
+    let words: Vec<&str> = described.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').collect();
+    for field in listed.as_object().unwrap().keys().chain(listed["models"][0].as_object().unwrap().keys()) {
+        assert!(words.contains(&field.as_str()), "`{field}` is not described: {described}");
+    }
+}
+
 /// Outside the read roots nothing is looked at, so the list says that, and not that a model is missing.
 #[test]
 fn the_model_list_says_when_the_folder_is_outside_the_read_roots() {

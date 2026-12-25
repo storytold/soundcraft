@@ -25,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Speech Models",
             [],
             None,
-            "{} — the speech models this build knows: id, name, languages, size in bytes, licence, author, source and whether each is installed (null when its files are outside the folders an agent may read; `reason` says so); `transcribe` and `download` say whether this build can run and fetch them",
+            "{} — the speech models this build knows, each with id, name, multilingual, description, size (bytes), license, license_url, author, source and installed (null when its files are outside the folders an agent may read; `reason` says so); `default` is the one used when none is named, `dir` the folder they are kept in, and `transcribe` and `download` say whether this build can run and fetch them",
             always,
             list_models
         ),
