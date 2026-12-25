@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Notes",
             [],
             None,
-            "{clip, indices: [n], ticks?: 0, semitones?: 0} — 960 ticks per quarter note",
+            "{clip, indices: [n], ticks?: 0, semitones?: 0, copy?: false} — 960 ticks per quarter note",
             always,
             notes_move
         ),
@@ -365,7 +365,9 @@ fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
     let at_insertion = p.get("start_ticks").is_none();
     let start = if at_insertion {
         // Also a Record still waiting in this pass: it starts the take before this write is done.
-        if e.transport.recording || e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Record)) {
+        if e.transport.recording
+            || e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Record | crate::TransportRequest::RecordInto(_)))
+        {
             return Err(bad(CMD, "can't write at the insertion point while recording: stop recording first, or pass start_ticks"));
         }
         // Check the sample position first: rounding to ticks can pull a point just outside an
@@ -566,6 +568,12 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
     let idx = indices(p);
     let dt = i64_or(p, "ticks", 0);
     let ds = i64_or(p, "semitones", 0);
+    // With `copy`, the notes stay where they are and moved copies of them are added.
+    let copy = p.get("copy").and_then(Value::as_bool).unwrap_or(false);
+    let s = e.session();
+    let len_ticks = s
+        .find_clip(id)
+        .map_or(i64::MAX, |(_, c)| s.tempo.samples_to_ticks(c.end(), s.sample_rate) - s.tempo.samples_to_ticks(c.start, s.sample_rate));
     let seq = seq_mut(e, id, "midi.notes_move")?;
     // Clamp the shared delta so the earliest selected note stops at tick 0 and the selection keeps its spacing.
     let earliest = seq.notes.iter().enumerate().filter(|(i, _)| idx.contains(i)).map(|(_, n)| n.start).min();
@@ -573,17 +581,40 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(m) => dt.max(0i64.saturating_sub(m).min(0)),
         None => dt,
     };
-    for (i, n) in seq.notes.iter_mut().enumerate() {
-        if idx.contains(&i) {
-            n.start = n.start.saturating_add(dt).max(0);
-            n.pitch = i64::from(n.pitch).saturating_add(ds).clamp(0, 127) as u8;
+    let shift = |n: &Note| Note { start: n.start.saturating_add(dt).max(0), pitch: i64::from(n.pitch).saturating_add(ds).clamp(0, 127) as u8, ..*n };
+    // A copy that lands on its own note (a move held back at tick 0 or at the pitch range's edge)
+    // would only stack a duplicate on it, and one that starts past the clip's end would neither be
+    // drawn nor played: leave those copies out.
+    let moved: Vec<Note> = seq
+        .notes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| idx.contains(i))
+        .map(|(_, n)| (n, shift(n)))
+        .filter(|(n, m)| !copy || (m != *n && m.start < len_ticks))
+        .map(|(_, m)| m)
+        .collect();
+    let before = seq.notes.len();
+    if copy {
+        seq.notes.extend_from_slice(&moved);
+    } else {
+        for (i, n) in seq.notes.iter_mut().enumerate() {
+            if idx.contains(&i) {
+                *n = shift(n);
+            }
         }
     }
     let new_of = sort_tracked(seq);
-    // Where the moved notes ended up after sorting, so the editor can keep them selected.
-    let mut indices: Vec<usize> = (0..new_of.len()).filter(|i| idx.contains(i)).filter_map(|i| new_of.get(i).copied()).collect();
+    // Where the moved notes, or their copies, ended up after sorting, so the editor can keep them
+    // selected. The copies were appended, so theirs are the places past the notes there before.
+    let mut indices: Vec<usize> = if copy {
+        new_of.get(before..).unwrap_or_default().to_vec()
+    } else {
+        (0..before).filter(|i| idx.contains(i)).filter_map(|i| new_of.get(i).copied()).collect()
+    };
     indices.sort_unstable();
-    Ok(json!({"moved": idx.len(), "indices": indices, "note_map": [note_map(id, new_of.iter().copied().map(Some))]}))
+    let map = note_map(id, new_of.iter().take(before).copied().map(Some));
+    Ok(json!({"moved": if copy { moved.len() } else { idx.len() }, "indices": indices, "note_map": [map]}))
 }
 
 fn seq_mut_copy(e: &Engine, id: ClipId, cmd: &str) -> Result<Sequence> {
@@ -1397,6 +1428,84 @@ mod tests {
             assert!(e.execute("midi.notes_split", &p).is_err(), "{p}");
         }
         assert_eq!(spans(&mut e, clip), before);
+    }
+
+    #[test]
+    fn notes_move_with_copy_keeps_the_originals_and_adds_moved_copies() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        for (pitch, start) in [(60, 0), (64, 480)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start})).unwrap();
+        }
+        let notes = |e: &Engine| match e.session().find_clip(ClipId(clip)).map(|(_, c)| &c.content) {
+            Some(ClipContent::Midi { sequence }) => sequence.notes.clone(),
+            _ => Vec::new(),
+        };
+        let originals = notes(&e);
+        let r = e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0, 1], "ticks": 960, "semitones": 2, "copy": true})).unwrap();
+        let after = notes(&e);
+        assert_eq!(after.len(), originals.len() * 2, "the copies are added");
+        assert!(originals.iter().all(|o| after.contains(o)), "the originals stay where they were");
+        let copies: Vec<usize> = serde_json::from_value(r["indices"].clone()).unwrap();
+        assert_eq!(copies.len(), originals.len());
+        for (o, c) in originals.iter().zip(&copies) {
+            let n = after[*c];
+            assert!(n.start > o.start && n.pitch > o.pitch, "the reported indices are the moved copies");
+        }
+        assert!(e.undo(), "one undo step");
+        assert_eq!(notes(&e), originals);
+    }
+
+    #[test]
+    fn notes_move_with_copy_reports_the_copies_not_an_equal_note_already_there() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        // The note at 480 equals the copy of the first note moved by 480.
+        for (pitch, start) in [(60, 0), (64, 0), (60, 480)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start})).unwrap();
+        }
+        let r = e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0, 1], "ticks": 480, "copy": true})).unwrap();
+        let copies: Vec<usize> = serde_json::from_value(r["indices"].clone()).unwrap();
+        // The sorted notes are (0,60) (0,64) (480,60) and then the copies; index 2 is the note that was there.
+        assert_eq!(copies, [3, 4], "the note that was already there is not reported as a copy");
+        // The notes that were there keep their places, which the map says for the editor's selection.
+        assert_eq!(r["note_map"], json!([{"clip": clip, "new_of": [0, 1, 2]}]));
+    }
+
+    #[test]
+    fn a_copy_past_the_clip_end_is_not_added() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        // One bar of 4/4: 3840 ticks.
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        for start in [0, 2880] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start})).unwrap();
+        }
+        let r = e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0, 1], "ticks": 1920, "copy": true})).unwrap();
+        let notes = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
+        let starts: Vec<i64> = notes["notes"].as_array().unwrap().iter().map(|n| n["start"].as_i64().unwrap()).collect();
+        assert!(starts.iter().all(|s| *s < 3840), "a copy starts past the end of the clip: {starts:?}");
+        assert_eq!(r["moved"].as_u64(), Some(1), "only the copy that lands in the clip is added");
+    }
+
+    #[test]
+    fn notes_move_with_copy_adds_no_copy_on_top_of_its_own_note() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        for (pitch, start) in [(60, 0), (127, 480), (60, 960)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start})).unwrap();
+        }
+        let notes = |e: &Engine| match e.session().find_clip(ClipId(clip)).map(|(_, c)| &c.content) {
+            Some(ClipContent::Midi { sequence }) => sequence.notes.len(),
+            _ => 0,
+        };
+        let r = e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0], "ticks": -480, "copy": true})).unwrap();
+        assert_eq!((notes(&e), r["moved"].as_u64()), (3, Some(0)), "held at tick 0, the copy would sit on the note");
+        let r = e.execute("midi.notes_move", &json!({"clip": clip, "indices": [1, 2], "semitones": 2, "copy": true})).unwrap();
+        assert_eq!((notes(&e), r["moved"].as_u64()), (4, Some(1)), "only the note below the top of the range gets a copy");
     }
 
     #[test]

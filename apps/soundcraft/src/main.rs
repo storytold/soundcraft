@@ -30,6 +30,8 @@ mod native_menu;
 mod nightly_session;
 mod process_identity;
 mod switch;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod x11_errors;
 
 use env::Env;
 use soundcraft_engine::Engine;
@@ -125,6 +127,11 @@ impl eframe::App for App {
         self.0.guarded(|app| app.ui(ui));
     }
     fn on_exit(&mut self) {
+        if let Some(mut bounce) = self.0.bounce.take()
+            && let Err(error) = bounce.wait_for_publication()
+        {
+            log::warn!("bounce publication on exit: {error}");
+        }
         self.0.close_autosave();
         save_prefs(&self.2, &self.0.ui);
         if let Some(logger) = self.1 {
@@ -239,6 +246,7 @@ fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])>
         "file.bounce_mix" => Some(("Audio", craft_audio::ENCODE_EXTENSIONS)),
         "file.export_sibelius" => Some(("MusicXML", &["musicxml"])),
         "file.print_score" => Some(("SVG", &["svg"])),
+        "file.export_session_text" => Some(("Text", &["txt"])),
         "file.export_clip_groups" => Some(("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION])),
         "track.save_preset" => None,
         "ui.theme.export" => Some(("Theme", &["json"])),
@@ -522,6 +530,8 @@ fn main() -> eframe::Result {
     };
     let create_app = move |cc: &eframe::CreationContext<'_>| -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
         soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
+        #[cfg(all(unix, not(target_os = "macos")))]
+        x11_errors::ignore_other_connections(cc);
         let player = if no_audio {
             None
         } else {
@@ -699,6 +709,7 @@ mod tests {
             "session.save_copy",
             "session.save_template",
             "file.export_selected_tracks_as_session",
+            "file.export_session_text",
             "file.export_sibelius",
             "file.print_score",
             "file.export_clip_groups",
