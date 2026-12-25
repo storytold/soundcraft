@@ -407,10 +407,22 @@ impl SoundApp {
     }
 
     /// Hands the player the session. A plugin made for another width can refuse the state read from the one before it:
-    /// it is made again from the state that one replaced, which the session then holds too.
+    /// it is made again from the state that one replaced, which the session then holds too. That one can be refused as
+    /// well, when a change that was refused stored it before the change was tried again: then the one before it is next.
     pub(super) fn update_player_session(&mut self) {
         self.give_player_session();
-        let Some(p) = &self.player else { return };
+        let most = self.replaced_states.values().map(Vec::len).max().unwrap_or(0);
+        for _ in 0..most {
+            if !self.restore_refused_states() {
+                break;
+            }
+            self.give_player_session();
+        }
+    }
+
+    /// Puts the state each refused one replaced back in the session. Says whether there was any.
+    fn restore_refused_states(&mut self) -> bool {
+        let Some(p) = &self.player else { return false };
         let refused: Vec<_> = self.replaced_states.keys().copied().filter(|&(t, slot)| p.state_refused(t, slot)).collect();
         let held = self.plugin_states_in(&refused);
         let mut restored = false;
@@ -422,9 +434,7 @@ impl SoundApp {
                 restored = true;
             }
         }
-        if restored {
-            self.give_player_session();
-        }
+        restored
     }
 
     fn give_player_session(&mut self) {
