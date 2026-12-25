@@ -3,7 +3,7 @@
 use super::{Engine, Result, Value, bad, empty_send_slot, json, str_param};
 use crate::cmd::track::output_path_route;
 use crate::cmd::{flag_param, tracks_required};
-use soundcraft_model::{AutoParam, AutomationMode, Route, SEND_SLOTS, SendSlot, Session, Track, TrackId, TrackKind};
+use soundcraft_model::{AutoParam, AutomationMode, OutputPath, Route, SEND_SLOTS, SendSlot, Session, Track, TrackId, TrackKind};
 use soundcraft_time::Samples;
 
 const CMD: &str = "mix.headphone_mix";
@@ -23,6 +23,12 @@ pub(super) fn headphone_mix(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(target) => target,
         None => return Err(bad(CMD, format!("no output path named \"{output}\""))),
     };
+    if shares_the_main_outputs(s, &target) {
+        return Err(bad(
+            CMD,
+            format!("\"{output}\" plays on the same outputs as the main mix, which would then sound twice: choose another output path"),
+        ));
+    }
     // One slot for all of them, where there is one, so the mix is one row of sends in the Mix window.
     let free = |t: &Track, slot: usize| t.mixer.sends.get(slot).is_some_and(Option::is_none);
     let chosen: Vec<&Track> = tracks.iter().filter_map(|id| s.track(*id)).collect();
@@ -73,6 +79,18 @@ pub(super) fn headphone_mix(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"output": target, "sends": made, "left_out": left_out}))
+}
+
+/// Whether the output path `target` plays on a hardware output that the main one plays on too.
+fn shares_the_main_outputs(s: &Session, target: &Route) -> bool {
+    let channels = |path: &OutputPath| {
+        let first = usize::from(path.first_channel);
+        first..first.saturating_add(path.format.channels())
+    };
+    let Route::Hardware(name) = target else { return false };
+    let (Some(main), Some(path)) = (s.outputs.first(), s.outputs.iter().find(|path| path.name == *name)) else { return false };
+    let (main, path) = (channels(main), channels(path));
+    main.start < path.end && path.start < main.end
 }
 
 /// The slot of `t`'s send to `target`.
@@ -277,7 +295,9 @@ mod tests {
         let before = e.session().clone();
         let err = e.execute("mix.headphone_mix", &json!({"tracks": ["Full"], "output": "Singer"})).unwrap_err().to_string();
         assert!(err.contains("Full") && err.contains("slots"), "{err}");
-        for output in ["Out 1-2", "main", "Nowhere"] {
+        // The speakers would play the song twice.
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Left Speaker", "first_channel": 0})).unwrap();
+        for output in ["Out 1-2", "main", "Nowhere", "left speaker"] {
             assert!(e.execute("mix.headphone_mix", &json!({"tracks": ["Vox"], "output": output})).is_err(), "{output}");
         }
         assert_eq!(e.session().tracks, before.tracks);
