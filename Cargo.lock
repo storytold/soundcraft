@@ -6665,6 +6665,7 @@ dependencies = [
  "serde_json",
  "soundcraft-automation",
  "soundcraft-clap-host",
+ "soundcraft-dsp",
  "soundcraft-engine",
  "soundcraft-playback",
  "soundcraft-ui-egui",
@@ -6831,6 +6832,7 @@ dependencies = [
  "soundcraft-model",
  "soundcraft-time",
  "soundcraft-vst3-host",
+ "sysinfo",
 ]
 
 [[package]]

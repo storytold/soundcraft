@@ -193,6 +193,8 @@ pub struct PreparedPathPdc {
     delay_capacity: usize,
     buses: HashMap<BusId, usize>,
     arrivals: Vec<usize>,
+    device_channels: usize,
+    output_spans: Vec<(usize, usize, usize)>,
     nodes: Vec<Node>,
     tracks: HashMap<TrackId, usize>,
     edge_indices: HashMap<(TrackId, usize), usize>,
@@ -227,7 +229,7 @@ impl PreparedPathPdc {
     /// Reuse only storage from a plan returned to the control thread. Signal
     /// history comes solely from the last rendered graph at adoption time.
     pub fn prepare_reusing(s: &Session, block: usize, retired: Option<Self>) -> Option<Self> {
-        if s.tracks.len() > MAX_NODES || s.busses.len() > MAX_NODES {
+        if s.tracks.len() > MAX_NODES || s.busses.len() > MAX_NODES || s.outputs.len() > MAX_NODES {
             return None;
         }
         let mut order = Vec::new();
@@ -253,9 +255,13 @@ impl PreparedPathPdc {
                 .chain(t.mixer.sends.iter().enumerate().filter_map(|(i, slot)| slot.as_ref().map(|slot| (i + 1, &slot.target))));
             for (slot, dest) in routes {
                 let (target, fmt) = match dest {
-                    Route::Main if slot == 0 => (0, s.main_format()),
+                    Route::Main => (0, s.main_format()),
+                    Route::Hardware(name) => {
+                        let Some(i) = super::output_index(s, name) else { continue };
+                        // The first named path is an alias for the pre-master Main mix.
+                        if i == 0 { (0, s.main_format()) } else { (s.busses.len() + i, s.outputs[i].format) }
+                    }
                     Route::Bus(id) => (*buses.get(id)?, s.bus(*id)?.format),
-                    // Match route_strip_feeds: only bus sends and bus/main outputs contribute.
                     _ => continue,
                 };
                 let ch = fmt.channels();
@@ -264,7 +270,14 @@ impl PreparedPathPdc {
                 }
                 total_channels = total_channels.checked_add(ch)?;
                 max_channels = max_channels.max(ch);
-                edge_meta.push((Key { track: t.id, slot, dest: dest.clone(), format: fmt }, target, nodes.len(), ch));
+                // Match destination()'s case-insensitive lookup. Selecting Main
+                // by name must keep samples already in flight on the same send.
+                let dest = match dest {
+                    Route::Hardware(_) if target == 0 => Route::Main,
+                    Route::Hardware(name) => Route::Hardware(name.to_ascii_lowercase()),
+                    other => other.clone(),
+                };
+                edge_meta.push((Key { track: t.id, slot, dest, format: fmt }, target, nodes.len(), ch));
             }
             nodes.push(Node { track: t.id, input, first, end: edge_meta.len(), arrival: 0, intrinsic: 0 });
         }
@@ -285,7 +298,7 @@ impl PreparedPathPdc {
         // so track order cannot decide which side of a join survives the edit.
         let mut returns = Vec::new();
         if capacity < super::strip::DELAY_ROOM {
-            returns.resize(s.busses.len() + 1, false);
+            returns.resize(s.busses.len() + s.outputs.len().max(1), false);
             for bus in nodes.iter().filter_map(|n| n.input) {
                 returns[bus] = true;
             }
@@ -325,7 +338,9 @@ impl PreparedPathPdc {
             edges,
             nodes,
             buses,
-            arrivals: vec![0; s.busses.len() + 1],
+            arrivals: vec![0; s.busses.len() + s.outputs.len().max(1)],
+            device_channels: 0,
+            output_spans: Vec::with_capacity(s.outputs.len()),
 
             scratch: vec![vec![0.; block]; max_channels],
             bypassed: false,
@@ -356,7 +371,7 @@ impl PreparedPathPdc {
     }
 
     /// Fixed-size propagation of measured insert latencies through the prepared graph.
-    pub(crate) fn solve(&mut self) -> bool {
+    pub(crate) fn propagate(&mut self) -> bool {
         self.bypassed = false;
         self.arrivals.fill(0);
         for n in &mut self.nodes {
@@ -367,6 +382,39 @@ impl PreparedPathPdc {
                 self.arrivals[e.dest] = self.arrivals[e.dest].max(end);
             }
         }
+        self.main = self.arrivals[0];
+        self.main <= super::strip::MAX_LATENCY
+    }
+
+    /// Main passes through the master inserts. Other outputs bypass them, but
+    /// paths sharing device channels must arrive together after those inserts.
+    pub(crate) fn solve(&mut self, s: &Session, channels: usize, master: usize) -> bool {
+        if channels != self.device_channels {
+            self.device_channels = channels;
+            self.output_spans.clear();
+            if channels > 0 && s.outputs.len() > 1 {
+                let first = super::main_first_channel(s, channels);
+                for i in 0..s.outputs.len() {
+                    if let Some(span) = super::path_channels(s, i, first, channels) {
+                        let dest = if i == 0 { 0 } else { self.buses.len() + i };
+                        self.output_spans.push((span.start, span.end, dest));
+                    }
+                }
+                self.output_spans.sort_unstable();
+            }
+        }
+        self.arrivals[0] += master;
+        super::overlap_groups(&self.output_spans, |group| {
+            let latest = group.iter().map(|&(_, _, dest)| self.arrivals[dest]).max().unwrap_or(0);
+            for &(_, _, dest) in group {
+                self.arrivals[dest] = latest;
+            }
+        });
+        if self.arrivals.iter().any(|&n| n > super::strip::MAX_LATENCY) {
+            return false;
+        }
+        self.arrivals[0] -= master;
+        self.main = self.arrivals[0];
         for e in &mut self.edges {
             e.delay = self.arrivals[e.dest] - self.nodes[e.src].arrival;
             // Extra retention is for future plans only. Keep the existing fallback boundary.
@@ -374,12 +422,6 @@ impl PreparedPathPdc {
                 return false;
             }
         }
-        // Being explicit about the cap also bounds offline flush past requested range.
-        let main = self.arrivals[0];
-        if main > super::strip::MAX_LATENCY || self.arrivals.iter().any(|&n| n > super::strip::MAX_LATENCY) {
-            return false;
-        }
-        self.main = main;
         true
     }
 
@@ -513,9 +555,9 @@ mod tests {
             assert!(floats <= FLOAT_BUDGET);
             let late = s.tracks[2].id;
             plan.set_latency(late, 2047);
-            assert!(plan.solve());
+            assert!(plan.propagate() && plan.solve(&s, 0, 0));
             plan.set_latency(late, 2048);
-            assert!(!plan.solve());
+            assert!(plan.propagate() && !plan.solve(&s, 0, 0));
             retired = Some(plan);
             for t in &mut s.tracks[..2] {
                 t.mixer.output = Route::Main;
