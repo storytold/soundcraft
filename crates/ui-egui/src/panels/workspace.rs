@@ -112,6 +112,8 @@ fn adopt(w: &mut WorkspacePanel) {
     if wider && could_read(Path::new(&dir)) {
         w.details.hand_over(&w.roots);
         w.thumbs.hand_over(&w.roots);
+        // The rows stay as they are; what was dropped is asked for again.
+        w.order = list::Order::default();
         // (a link may lead out of the folder)
         if w.selected.as_deref().is_none_or(could_read) {
             return;

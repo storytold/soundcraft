@@ -273,6 +273,36 @@ fn the_list_stays_in_order_when_the_person_goes_on_after_a_script() {
     }
 }
 
+/// Links to files an agent may not read have no length while it uses the window, and are out of sight at the end.
+#[cfg(unix)]
+#[test]
+fn files_an_agent_could_not_read_find_their_place_when_the_person_goes_on() {
+    use soundcraft_engine::file_access::{self, AutomationRoots};
+    let (mut h, dir) = workspace(1);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let long = craft_audio::AudioBuffer { sample_rate: 8_000, channels: vec![vec![0.0; 24_000]] };
+    let wav = craft_audio::encode(&long, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap();
+    std::fs::write(elsewhere.path().join("Long.wav"), wav).unwrap();
+    // In a folder of its own, listed with all its files: more of them than fit in the window.
+    let folder = dir.path().join("Drums");
+    for i in 0..80 {
+        std::fs::copy(dir.path().join("Bass.wav"), folder.join(format!("Hit {i:02}.wav"))).unwrap();
+    }
+    std::os::unix::fs::symlink(elsewhere.path().join("Long.wav"), folder.join("Linked.wav")).unwrap();
+    h.state_mut().run("ui.set", serde_json::json!({"workspace_dir": folder.to_str().unwrap()})).unwrap();
+    until(&mut h, |h| h.query_by_role_and_label(Role::ListBoxOption, "Hit 00.wav").is_some());
+    click(&mut h, Role::Button, "Length, not sorted");
+    click(&mut h, Role::Button, "Length, sorted ascending");
+    // Only the rows in sight are there at all.
+    let linked = |h: &Harness<'_, SoundApp>| h.query_by_role_and_label(Role::ListBoxOption, "Linked.wav").is_some();
+    until(&mut h, linked);
+    let agent = AutomationRoots::new(&[folder.as_path()], &[]).unwrap();
+    file_access::confine(agent.as_ref(), || h.state_mut().run("window.workspace", serde_json::json!({}))).unwrap();
+    until(&mut h, |h| !linked(h) && h.query_by_role_and_label(Role::ListBoxOption, "Hit 03.wav").is_some());
+    click(&mut h, Role::ListBoxOption, "Hit 03.wav");
+    until(&mut h, linked);
+}
+
 #[test]
 fn a_click_on_the_waveform_plays_from_there_and_the_keys_move_on() {
     let (mut h, _dir) = workspace(60);

@@ -313,13 +313,11 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
     }
     // Where the keyboard is, a file is chosen, also when Tab brought it there.
     if let Some((path, _, is_dir)) = to.or(focused).and_then(entry) {
-        // Going into a folder is no wish to hear its first file, which is chosen for whoever went there.
-        let (auto_play, roots) = (app.ui.workspace_auto_play, app.workspace.roots.clone());
-        app.ui.workspace_auto_play = auto_play && !entered;
-        choose(app, path, *is_dir);
-        app.ui.workspace_auto_play = auto_play;
         if entered {
-            app.workspace.roots = roots;
+            // Going into a folder is no wish to hear its first file, which is chosen for whoever went there.
+            (app.workspace.selected, app.workspace.folder) = (Some(path.clone()), *is_dir);
+        } else {
+            choose(app, path, *is_dir);
         }
     }
     // Held down, Enter opens one thing, not one for each repeat.
