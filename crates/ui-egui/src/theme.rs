@@ -1702,6 +1702,30 @@ mod tests {
         }
     }
 
+    /// A lit "a-z" or "PRE" key is filled with the accent, and a see-through one shows the panel behind it.
+    #[test]
+    fn a_lit_keys_letters_read_on_a_translucent_accent() {
+        let _palette = lock_test_palette();
+        for (light, mode) in [(false, Mode::Dark), (true, Mode::Light)] {
+            for accent in ["#3e74b440", "#3e74b480", "#fadc3c80", "#000000a0", "#ffffff60"] {
+                let mut look = crate::look::CustomLook::default();
+                look.set(mode, ColorToken::AccentSolid, crate::look::parse_color(accent));
+                set_custom_look(&look);
+                let shapes = painted(light, |ui| {
+                    crate::widgets::text_toggle(ui, egui::vec2(24.0, 16.0), "a-z", true, Tokens::current().accent, "Focus");
+                });
+                let t = Tokens::current();
+                let ink = shapes.iter().find_map(|s| if let egui::Shape::Text(s) = s { Some(s.fallback_color) } else { None });
+                let fill = composite(t.accent, t.panel_bg);
+                let ratio = contrast_ratio(ink.expect("the key's letters"), fill);
+                let best = [t.text, t.text_dark, t.mode_on_text].map(|c| contrast_ratio(c, fill)).into_iter().fold(0.0, f32::max);
+                set_custom_look(&crate::look::CustomLook::default());
+                assert!(ratio >= best, "{mode:?} {accent}: {ratio:.2} to 1, and {best:.2} is possible");
+            }
+        }
+        apply(&egui::Context::default(), false);
+    }
+
     /// Selected rows in a window show the accent over the window's fill, not the panel's. With the two far apart no ink
     /// reads on both, so the text takes the one that reads better on the worse of them.
     #[test]
