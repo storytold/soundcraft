@@ -261,7 +261,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
     }
     if ui.button(crate::localization::text("new bus...")).clicked() {
         let mut n = busses.len() + 1;
-        while busses.contains(&format!("Bus {n}")) || app.engine.session().track_by_name(&format!("Bus {n}")).is_some() {
+        while app.engine.session().bus_by_name(&format!("Bus {n}")).is_some() || app.engine.session().track_by_name(&format!("Bus {n}")).is_some() {
             n += 1;
         }
         assign_route(app, ui, id, input, &format!("Bus {n}"), false);
@@ -305,17 +305,16 @@ fn route_reach(m: egui::Modifiers) -> (Reach, bool) {
 fn assign_route(app: &mut SoundApp, ui: &Ui, id: TrackId, input: bool, value: &str, hardware: bool) {
     let (key, cmd) = if input { ("input", "track.input") } else { ("output", "track.output") };
     let (reach, count_up) = route_reach(ui.input(|i| i.modifiers));
-    let session = app.engine.session();
     // Only a hardware input has a next one: a bus or "none" goes to every track alike.
     let asked = count_up;
     let count_up = asked && hardware;
-    let reached = route_targets(session, id, reach, Pick::of(input, value, hardware), value, count_up);
     if reach == Reach::One {
         if let Err(e) = app.run(cmd, json!({"track": id.0, key: value, "hardware": hardware})) {
             app.ui.status = crate::localization::error_text(&e);
         }
         return;
     }
+    let reached = route_targets(app.engine.session(), id, reach, Pick::of(input, value, hardware), value, count_up);
     let ids: Vec<u64> = reached.tracks.iter().map(|t| t.0).collect();
     let mut params = json!({"tracks": ids, key: value, "hardware": hardware});
     if count_up {
