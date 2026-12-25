@@ -60,10 +60,10 @@ struct Queued {
     kind: Kind,
     params: Value,
     roots: Option<Roots>,
-    /// The document (`SoundApp::doc_epoch`) the import is for: the one a movie was chosen in, or the one a file was
-    /// aimed at a place in (a track it was dropped on) or waited for to open. It is dropped rather than placed in a
-    /// session opened meanwhile, whose tracks can have the same ids. `None` goes to whichever session is open, as a
-    /// picked audio file always did.
+    /// The document (`SoundApp::doc_epoch`) the import is for: the one a movie was chosen in with File › Import ›
+    /// Video, or the one a file was aimed at a place in (a track it was dropped on) or waited for to open. It is
+    /// dropped rather than placed in a session opened meanwhile, whose tracks can have the same ids. `None` goes to
+    /// whichever session is open, as a picked audio file always did, and a movie that was opened ([`open_movie`]).
     doc: Option<u64>,
     /// The file's audio, when it was decoded already (while it hovered) but an earlier import was still running or
     /// waiting: it is placed in its turn, without reading the file again.
@@ -318,6 +318,17 @@ pub fn start(app: &mut SoundApp, params: Value) {
 /// the browser, the command runs now.
 pub fn start_video(app: &mut SoundApp, params: Value) {
     queue(app, Kind::Movie, params);
+}
+
+/// [`start_video`] for a movie opened as a file ([`crate::dialogs::open_path`]) rather than chosen in the open
+/// session: as an opened audio file, it goes to whichever session is open when it is placed. A session file given
+/// after it on the command line, or dropped with it, gets it.
+pub(crate) fn open_movie(app: &mut SoundApp, params: Value) {
+    let from = app.imports.waiting();
+    start_video(app, params);
+    if let Some(job) = app.imports.queue.get_mut(from) {
+        job.doc = None;
+    }
 }
 
 fn queue(app: &mut SoundApp, kind: Kind, params: Value) {

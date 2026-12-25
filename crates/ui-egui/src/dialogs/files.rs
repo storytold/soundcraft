@@ -88,7 +88,7 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         app.run("file.import_midi", json!({"path": p}))
     } else if crate::edit_window::file_drop::is_movie(path) {
         let at = app.engine.session().edit.selection.start;
-        crate::import::start_video(app, json!({"path": p, "at": at}));
+        crate::import::open_movie(app, json!({"path": p, "at": at}));
         Ok(Value::Null)
     } else {
         let at = app.engine.session().edit.selection.start;
