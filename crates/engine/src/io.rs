@@ -1486,6 +1486,30 @@ mod bounce_publication_tests {
         }
     }
 
+    /// A copy beside a file that belongs to another account is not one this account's save kept: it
+    /// is refused and left as it is, as is the file. Only root can give the copy to another account.
+    #[test]
+    fn a_saving_copy_of_another_account_is_refused_and_left() {
+        use std::os::unix::fs::MetadataExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        // A folder made here is this account's.
+        if std::fs::metadata(tmp.path()).unwrap().uid() != 0 {
+            return;
+        }
+        let path = tmp.path().join("drums.scgrp");
+        std::fs::write(&path, "the old").unwrap();
+        let m = std::fs::metadata(&path).unwrap();
+        let record = encode_saving_copy(m.dev(), m.ino(), b"the old group", b"a new group");
+        let backup = saving_backup(&path);
+        std::fs::write(&backup, &record).unwrap();
+        check_in_place_target(&path).unwrap();
+        std::os::unix::fs::chown(&backup, Some(65534), Some(65534)).unwrap();
+        assert!(check_in_place_target(&path).is_err());
+        assert!(recover_interrupted_save(path.to_str().unwrap()).is_err());
+        assert_eq!(std::fs::read(&backup).unwrap(), record);
+        assert_eq!(std::fs::read(&path).unwrap(), b"the old");
+    }
+
     /// An export that writes other files first learns beforehand what the in-place writer refuses:
     /// a file it may not read, a copy beside it that is no copy of a save. Nothing is changed.
     #[test]
@@ -2910,10 +2934,52 @@ pub(crate) fn check_export_target(path: &str) -> Result<()> {
         #[cfg(all(unix, not(target_os = "linux")))]
         check_in_place_target(&path)?;
         #[cfg(not(all(unix, not(target_os = "linux"))))]
-        Held::open(&path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
+        let held = Held::open(&path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
+        // Linux puts a new file in its place, which must be able to take the old one's owner and group.
+        #[cfg(target_os = "linux")]
+        check_owner_and_group_kept(&path, &held.0)?;
+        #[cfg(not(unix))]
+        let _ = held;
     }
     Ok(())
 }
+
+/// Whether [`keep_permissions`] can give the new file that replaces `file` the owner and group of
+/// the old one, `held`, as it found it: what it refuses is refused here, before an export writes
+/// anything. The new file is made by the account SoundCraft runs as, with that account's group, or
+/// the folder's where the folder hands its group down. Only root gives a file to another account or
+/// group; any account may give its own file one of its groups. Changes nothing.
+#[cfg(target_os = "linux")]
+fn check_owner_and_group_kept(file: &Path, held: &std::fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let refused = |why: &str| EngineError::Io(format!("{}: {why}", file.display()));
+    let user = rustix::process::geteuid();
+    if held.uid() != user.as_raw() && !user.is_root() {
+        return Err(refused(OWNER_NOT_KEPT));
+    }
+    if held.mode() & 0o070 == 0 || user.is_root() {
+        return Ok(());
+    }
+    let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let folder = std::fs::metadata(folder).map_err(|err| refused(&err.to_string()))?;
+    let made_with = if folder.mode() & 0o2000 != 0 { folder.gid() } else { rustix::process::getegid().as_raw() };
+    if held.gid() == made_with {
+        return Ok(());
+    }
+    let groups = rustix::process::getgroups().map_err(|err| refused(&std::io::Error::from(err).to_string()))?;
+    if groups.iter().any(|group| group.as_raw() == held.gid()) {
+        return Ok(());
+    }
+    Err(refused(GROUP_NOT_KEPT))
+}
+
+/// Why [`keep_permissions`] refuses to replace a file of another account.
+#[cfg(unix)]
+const OWNER_NOT_KEPT: &str = "the file belongs to another account, which can't be kept for the new one";
+
+/// Why [`keep_permissions`] refuses to replace a file whose group it can't keep.
+#[cfg(unix)]
+const GROUP_NOT_KEPT: &str = "the file's group can't be kept, and the old group had access to it";
 
 /// The file [`write_file`] writes for `path`, with its links followed, and what is there now.
 fn export_target(path: &str) -> Result<(PathBuf, Option<std::fs::Metadata>)> {
@@ -3222,12 +3288,12 @@ fn keep_permissions(file: &std::fs::File, old: &Path, replaced: Option<&Held>) -
     // The new file belongs to this account. Another account's file is not handed over: unless the
     // owner can be given back (it can only by a user allowed to), the old file stays.
     if ours.uid() != held.uid() && std::os::unix::fs::fchown(file, Some(held.uid()), Some(held.gid())).is_err() {
-        return Err(std::io::Error::other("the file belongs to another account, which can't be kept for the new one"));
+        return Err(std::io::Error::other(OWNER_NOT_KEPT));
     }
     let same_group = file.metadata()?.gid() == held.gid() || std::os::unix::fs::fchown(file, None, Some(held.gid())).is_ok();
     // Whoever the old group let in would be locked out, or another group let in.
     if !same_group && mode & 0o070 != 0 {
-        return Err(std::io::Error::other("the file's group can't be kept, and the old group had access to it"));
+        return Err(std::io::Error::other(GROUP_NOT_KEPT));
     }
     file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     keep_access_rules(file, old, rules, same_group)
@@ -3573,7 +3639,8 @@ fn discard_saving_copy(_file: &Path) -> Result<()> {
 const NOT_A_SAVING_COPY: &str = "not a copy this SoundCraft kept while saving; move it away to save again";
 
 /// What is in the file `backup`, a copy's name: `None` when nothing is there. Refused, as a save is,
-/// when it is not a single regular file this user may read. Changes nothing.
+/// when it is not a single regular file of the account SoundCraft runs as that this user may read.
+/// Changes nothing.
 #[cfg(unix)]
 fn saving_copy_record(backup: &Path) -> Result<Option<Vec<u8>>> {
     use std::os::unix::fs::MetadataExt as _;
@@ -3586,6 +3653,10 @@ fn saving_copy_record(backup: &Path) -> Result<Option<Vec<u8>>> {
     // Only a plain file this save made is trusted, never a link planted under its name.
     if !held.is_file() || held.nlink() > 1 {
         return Err(failed(&"left by an interrupted save, but not a single regular file; move it away to save again"));
+    }
+    // A save makes its copy as the account SoundCraft runs as; one of another account is not its copy.
+    if held.uid() != rustix::process::geteuid().as_raw() {
+        return Err(failed(&"left by an interrupted save, but not by this account; move it away to save again"));
     }
     crate::file_access::check_read(backup).map_err(EngineError::Io)?;
     std::fs::read(backup).map(Some).map_err(|err| failed(&err))
