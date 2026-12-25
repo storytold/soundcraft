@@ -95,6 +95,14 @@ fn main() {
     assert_eq!(ed.idle(), vec![("7".to_string(), 0.25)], "shown once on the fresh editor");
     p.set_param("7", 0.25);
     block(&mut p);
+    // The plugin asks to be hidden, and says so again from inside `hide`. The next click brings it back to stay.
+    p.set_param("3", 1.0);
+    block(&mut p);
+    ed.idle();
+    assert!(!ed.is_open(), "hidden, as it asked");
+    ed.open().expect("open again");
+    ed.idle();
+    assert!(ed.is_open(), "the request from inside `hide` was about that hide");
     ed.close();
     assert!(!ed.is_open());
     // Through the Plugin trait as well.

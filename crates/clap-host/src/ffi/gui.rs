@@ -173,6 +173,7 @@ impl GuiLink {
         }
         self.host.gui_closed.store(false, Ordering::Relaxed);
         self.host.gui_destroyed.store(false, Ordering::Relaxed);
+        self.host.gui_hide.store(false, Ordering::Relaxed);
         // SAFETY: as above; no GUI exists yet.
         if !unsafe { create(g.plugin, api.as_ptr(), true) } {
             return Err("the plugin could not create its editor".into());
@@ -245,6 +246,7 @@ impl GuiLink {
         let (Some(create), Some(set_parent)) = (vt.create, vt.set_parent) else { return Err("incomplete clap.gui extension".into()) };
         self.host.gui_closed.store(false, Ordering::Relaxed);
         self.host.gui_destroyed.store(false, Ordering::Relaxed);
+        self.host.gui_hide.store(false, Ordering::Relaxed);
         self.host.gui_resize.store(0, Ordering::Relaxed);
         // SAFETY: live plugin; `api` is a static NUL-terminated string; main thread; no GUI yet.
         if !unsafe { create(g.plugin, api.as_ptr(), false) } {
@@ -466,6 +468,8 @@ impl GuiLink {
                     // SAFETY: as above. One that declines leaves the editor as it was: a hide
                     // never puts an editor on screen, so an already hidden one stays hidden.
                     g.visible &= !unsafe { f(g.plugin) };
+                    // Asked for again from inside `hide`: kept, it would hide the editor the next click opens.
+                    self.host.gui_hide.store(false, Ordering::Relaxed);
                 }
             }
         }

@@ -238,7 +238,16 @@ fn apply(f: &mut Fx, h: &clap_event_header) {
             let e = unsafe { &*(h as *const clap_event_header as *const clap_event_param_value) };
             match e.param_id {
                 7 | 12 => f.gain = e.value,
-                3 => f.mode = e.value,
+                3 => {
+                    f.mode = e.value;
+                    // Mode B: the plugin wants its editor hidden.
+                    if f.mode == 1.0 && f.gui_visible {
+                        let host = unsafe { &*f.host };
+                        let hg = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_GUI.as_ptr()) } as *const clap_host_gui;
+                        let hg = unsafe { hg.as_ref() }.expect("host gui extension");
+                        assert!(unsafe { (hg.request_hide.unwrap())(f.host) });
+                    }
+                }
                 _ => {}
             }
         }
