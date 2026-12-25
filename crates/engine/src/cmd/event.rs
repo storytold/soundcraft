@@ -7,8 +7,8 @@ use super::{
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_midi::ops::{DurationOp, QuantizeOptions, VelocityOp};
-use soundcraft_model::{ClipContent, MarkerKind, Session};
-use soundcraft_time::{MeterEvent, Samples, TICKS_PER_QUARTER, TempoMap, TimeError};
+use soundcraft_model::{ClipContent, ClipId, MarkerKind, Session};
+use soundcraft_time::{MeterEvent, Range, SampleRate, Samples, TICKS_PER_QUARTER, TempoMap, TimeError};
 use std::sync::Arc;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Quantize...",
             ["Event", "MIDI Operations"],
             Some("Alt+0"),
-            "{grid?: 1/16 | ticks, strength?: 100, swing?: 0, clips?} — 960 ticks per quarter note",
+            "{grid?: 1/16 | ticks, strength?: 100, swing?: 0, clips?} — 960 ticks per quarter note → {notes, note_map, left_in_place?}; left_in_place counts the notes kept where they were because their grid line is outside the clip, and is left out when it is 0",
             has_selection,
             quantize
         ),
@@ -442,6 +442,24 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn midi_op(e: &mut Engine, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) -> Result<Value> {
+    midi_op_in_clip(e, p, |notes, _| f(notes))
+}
+
+/// Where a clip is on the timeline, and the real-time delay its track plays it with, in ticks.
+#[derive(Clone, Copy)]
+struct ClipPlace {
+    range: Range,
+    delay: i64,
+}
+
+impl ClipPlace {
+    fn of(s: &Session, id: ClipId) -> Option<Self> {
+        s.find_clip(id).map(|(track, clip)| Self { range: clip.range(), delay: soundcraft_mix::rtp_delay(s, track) })
+    }
+}
+
+/// [`midi_op`] for an operation that also needs to know where the clip plays.
+fn midi_op_in_clip(e: &mut Engine, p: &Value, mut f: impl FnMut(&mut [soundcraft_midi::Note], ClipPlace)) -> Result<Value> {
     let mut ids = clip_ids_param(e, p);
     // Each clip once: a clip the selection names twice would otherwise get the operation twice.
     let mut seen = std::collections::HashSet::new();
@@ -450,10 +468,11 @@ fn midi_op(e: &mut Engine, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) 
     let mut n = 0;
     let mut maps = Vec::new();
     for id in ids {
+        let Some(place) = ClipPlace::of(s, id) else { continue };
         if let Some(c) = s.find_clip_mut(id)
             && let ClipContent::Midi { sequence } = &mut c.content
         {
-            f(&mut sequence.notes);
+            f(&mut sequence.notes, place);
             let new_of = super::midi::sort_tracked(sequence);
             maps.push(super::midi::note_map(id, new_of.into_iter().map(Some)));
             n += sequence.notes.len();
@@ -488,7 +507,45 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
         swing: (f32_or(p, "swing", 0.0) / 100.0).clamp(0.0, 1.0),
         ..QuantizeOptions::default()
     };
-    midi_op(e, p, move |n| soundcraft_midi::ops::quantize(n, &opts))
+    let (tempo, sr) = (e.session().tempo.clone(), e.session().sample_rate);
+    let mut stayed = 0;
+    let mut reply = midi_op_in_clip(e, p, |notes, clip| stayed += quantize_in_clip(notes, clip, &tempo, sr, &opts))?;
+    if stayed > 0 {
+        reply["left_in_place"] = json!(stayed);
+    }
+    Ok(reply)
+}
+
+/// Quantizes the notes of a clip to the session's beat: the grid counts from the start of the bar the clip begins in, as
+/// a clip can begin anywhere in a bar after a split, a trim or a recording. One that begins less than half a grid step
+/// ahead of a bar counts from that bar. A note the grid would take out of the clip, before its start or where it does not
+/// play, stays where it is, and so do the notes the clip hides past its end. Returns how many notes that play stayed.
+fn quantize_in_clip(notes: &mut [soundcraft_midi::Note], clip: ClipPlace, tempo: &TempoMap, sr: SampleRate, opts: &QuantizeOptions) -> usize {
+    let start = tempo.samples_to_ticks(clip.range.start, sr);
+    let bar = tempo.bar_beat_at_tick(start).bar;
+    let next = tempo.bar_start_tick(bar.saturating_add(1));
+    let (into_bar, to_next) = (start.saturating_sub(tempo.bar_start_tick(bar)), next.saturating_sub(start));
+    // Counted from the next bar the clip begins before 0, where notes can't be: two steps on, the grid is the same.
+    let into_bar = if to_next < into_bar.min(opts.grid_ticks / 2) { opts.grid_ticks.saturating_mul(2).saturating_sub(to_next) } else { into_bar };
+    let plays = |n: &soundcraft_midi::Note| {
+        tempo.tick_to_samples(start.saturating_add(soundcraft_mix::delayed_tick(n.start, clip.delay)), sr) < clip.range.end
+    };
+    let before = notes.to_vec();
+    for n in notes.iter_mut() {
+        n.start = n.start.saturating_add(into_bar);
+    }
+    soundcraft_midi::ops::quantize(notes, opts);
+    let mut stayed = 0;
+    for (n, old) in notes.iter_mut().zip(&before) {
+        n.start = n.start.saturating_sub(into_bar);
+        let played = plays(old);
+        // As the mixer does, a note before the clip's start plays at it; a grid line there is outside the clip all the same.
+        if !played || n.start < 0 || !plays(n) {
+            stayed += usize::from(played);
+            *n = *old;
+        }
+    }
+    stayed
 }
 
 fn velocity(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -725,14 +782,18 @@ fn recall_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let i = marker_index(e, p, "markers.recall")?;
     let s = e.session();
     let Some(m) = s.markers.get(i).cloned() else { return Err(bad("markers.recall", "gone")) };
+    let recording = e.transport.recording;
     let s = e.session_mut();
     match m.kind {
         MarkerKind::Marker => s.edit.selection = soundcraft_time::Range::point(m.start),
         MarkerKind::Selection => s.edit.selection = soundcraft_time::Range::new(m.start, m.end),
+        // During a record pass a location without a place leaves the selection and the transport
+        // alone: a cue would mark the selection as moved, and Stop would not follow playback.
+        MarkerKind::None if recording => return Ok(json!({"at": m.start})),
         MarkerKind::None => {}
     }
     s.edit.playhead = m.start;
-    e.transport_requests.push(crate::TransportRequest::Locate(m.start));
+    e.transport_requests.push(crate::TransportRequest::Cue(m.start));
     Ok(json!({"at": m.start}))
 }
 
@@ -748,7 +809,7 @@ fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
     let s = e.session_mut();
     s.edit.selection = soundcraft_time::Range::point(t);
     s.edit.playhead = t;
-    e.transport_requests.push(crate::TransportRequest::Locate(t));
+    e.transport_requests.push(crate::TransportRequest::Cue(t));
     Ok(json!({"at": t}))
 }
 

@@ -138,11 +138,28 @@ impl MeterSnapshot {
         self.reset_levels();
     }
 
-    /// Drop the entries of deleted tracks.
-    fn forget(&mut self, gone: &[TrackId]) {
-        for id in gone {
-            self.tracks.remove(id);
+    /// Take out the entries of deleted tracks. They go to `old` as far as it has the room.
+    fn forget(&mut self, gone: &[TrackId], old: &mut Vec<StripMeter>) {
+        for m in gone.iter().filter_map(|id| self.tracks.remove(id)) {
+            if old.len() < old.capacity() {
+                old.push(m);
+            }
         }
+    }
+
+    /// Take in the empty entries of new tracks, made ahead in a map with room for every track. `new` is left with the
+    /// map it replaced, and with the entries of tracks that had one already.
+    fn expect(&mut self, new: &mut HashMap<TrackId, StripMeter>) {
+        if new.capacity() > self.tracks.capacity() {
+            std::mem::swap(&mut self.tracks, new);
+        }
+        new.retain(|id, m| {
+            let known = self.tracks.contains_key(id);
+            if !known {
+                self.tracks.insert(*id, std::mem::take(m));
+            }
+            known
+        });
     }
 }
 
@@ -619,9 +636,8 @@ impl Player {
     /// The player on what opening the output came to: the device, else a silent clock.
     fn on(tried: Tried, session: &Arc<Session>) -> Player {
         let new_side = |garbage: Receiver<Vec<Box<dyn Plugin>>>| {
-            let mut side = Side::new(session.sample_rate.as_f64() as f32, garbage);
-            side.gone_tracks(session);
-            Arc::new(Mutex::new(side))
+            // It learns of the opening session, its tracks included, when `started` publishes it.
+            Arc::new(Mutex::new(Side::new(session.sample_rate.as_f64() as f32, garbage)))
         };
         match tried {
             Tried::Opened(output) => {
@@ -815,6 +831,12 @@ impl Player {
     /// (`mix.insert_state`'s `generation`), so it can't replace a state given to the slot since.
     pub fn state_generation(&self, track: TrackId, slot: usize) -> Option<u64> {
         self.side().generation((track, slot))
+    }
+
+    /// Whether this slot's live instance can give its state at all: a plugin without a state
+    /// reader (a CLAP plugin without the state extension) never does, so a failed read says nothing.
+    pub fn reads_state(&self, track: TrackId, slot: usize) -> bool {
+        self.side().states.contains_key(&(track, slot))
     }
 
     /// Whether this slot's live instance refused its stored state, which saves keep until [`Player::open_editor`].

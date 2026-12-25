@@ -78,7 +78,7 @@ const MAX_PLUGINS_PER_FACTORY: u32 = 1024;
 /// Most parameters read from one plugin.
 pub(crate) const MAX_PARAMS: u32 = 4096;
 /// Most audio ports per direction we provide buffers for.
-pub(crate) const MAX_PORTS: u32 = 16;
+pub(crate) const MAX_PORTS: u32 = 64;
 /// Most channels per audio port.
 pub(crate) const MAX_PORT_CHANNELS: u32 = 64;
 /// Most feature strings read from a descriptor.
