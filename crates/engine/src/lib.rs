@@ -1602,7 +1602,13 @@ impl Engine {
     /// playlist and the one before keeps what it holds. Any
     /// track counts, as the engine doesn't know which tracks the pass records. Undoing an earlier
     /// step that leaves the tracks and the playlist each one shows, such as the previous take, goes on.
+    /// Play Edit, Play Timeline and Half-Speed Playback wait as well: they start playback over at a selection, and the take
+    /// would stop at its end. They join the requests that still wait for the host, so a take that one of those ends doesn't
+    /// hold them up.
     pub fn blocked_while_recording(&self, id: &str) -> bool {
+        if matches!(id, "transport.play_selection" | "edit.play_timeline" | "transport.half_speed") {
+            return self.records_on();
+        }
         if !self.transport.recording {
             return false;
         }
@@ -1616,6 +1622,18 @@ impl Engine {
             "edit.redo" => self.redo.last().is_some_and(|h| self.changes_a_take_target(&h.doc)),
             _ => false,
         }
+    }
+
+    /// Whether a take runs once the requests already waiting for the host have run.
+    pub(crate) fn records_on(&self) -> bool {
+        use TransportRequest as R;
+        self.transport_requests.iter().fold(self.transport.recording, |recording, r| match r {
+            R::Record | R::RecordInto(_) => !recording,
+            R::Stop | R::Pause | R::TogglePlay | R::ResetSession => false,
+            // A jump ends the take. A cue leaves it running.
+            R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => false,
+            _ => recording,
+        })
     }
 
     /// Whether going to the document `to` would take away a track or change its active playlist.
