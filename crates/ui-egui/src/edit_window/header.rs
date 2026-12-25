@@ -225,7 +225,7 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
     } else if track.is_folder() {
         t.text
     } else {
-        t.text.lerp_to_gamma(t.text_dim, 0.4)
+        t.text.lerp_to_gamma(t.text_dim, 0.2)
     };
     let font = bold(12.5);
     let number_w = if number.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(number.clone(), font.clone(), name_color).size().x };
@@ -348,7 +348,7 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, ins
             ui,
             at(17.0 + inset, view_y, 105.0 - inset, 17.0),
             ui.scope_id().with(("view", id.0)),
-            crate::localization::text(&view_label(&track.view)),
+            crate::localization::text(&view_label(track, &track.view)),
             t.text,
             true,
             &crate::localized_format!("Track view for {}", track.name),
@@ -715,7 +715,7 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
     let [top, bottom] = t.slot_face.map(|f| f.lerp_to_gamma(tint, k));
     raised_key(ui.painter(), r, [shade(top, 0.08), shade(bottom, -0.12)], resp.hovered());
     let ink = match look {
-        KeyLook::Lit => t.text_dark,
+        KeyLook::Lit => t.text_on(top.lerp_to_gamma(bottom, 0.5)),
         KeyLook::Implied => t.text.lerp_to_gamma(color, 0.3),
         KeyLook::Off | KeyLook::Safe => t.text,
     };
@@ -1098,8 +1098,9 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
     if col.starts_with("sends") && !soundcraft_mix::has_pan_and_sends(track.kind) {
         return;
     }
-    let off = if col.ends_with("ae") { 0 } else { 5 };
-    let slot = if col.starts_with("inserts") { crate::mix_window::insert_slot } else { crate::mix_window::send_slot };
+    let inserts = soundcraft_engine::cmd::INSERT_SECTIONS.iter().find(|s| s.id == col);
+    let off = inserts.map_or(if col == "sends_ae" { 0 } else { 5 }, |s| s.first);
+    let slot = if inserts.is_some() { crate::mix_window::insert_slot } else { crate::mix_window::send_slot };
     let n = match rows {
         0 => 0,
         1 | 2 => 5,

@@ -30,6 +30,16 @@ impl SoundApp {
         });
     }
 
+    /// Say on the status line, and through its live region, what a take gave the main playlist, which has neither the
+    /// pointer nor the focus.
+    fn announce_promotion(&mut self, v: &Value) {
+        self.ui.say(match v["clips"].as_array().map_or(0, Vec::len) {
+            0 => crate::localization::text("No clip there: the main playlist stays as it is").to_owned(),
+            1 => crate::localized_format!("Copied 1 clip to the main playlist"),
+            n => crate::localized_format!("Copied {n} clips to the main playlist", n = n),
+        });
+    }
+
     /// Say on the status line, and through its live region, that a paste left automation out. A
     /// paste that left nothing out says nothing.
     fn announce_paste(&mut self, v: &Value) {
@@ -382,7 +392,7 @@ impl SoundApp {
         );
         // A send moved or copied onto a used slot can change that slot's pre/post: announce it as
         // Undo and Redo of the same move do.
-        let transfer_before = (id == "mix.send_transfer").then(|| self.engine.session_arc());
+        let transfer_before = ["mix.send_transfer", "mix.headphone_mix"].contains(&id).then(|| self.engine.session_arc());
         // The MIDI Editor's selection and gestures name notes by index. Whatever the command is
         // and wherever it came from (a menu, a shortcut, another client), the editor has to
         // follow the notes if the command changes them (#2836).
@@ -406,6 +416,7 @@ impl SoundApp {
                 {
                     self.queue_restored_send_pre_fader(&before);
                     self.announce_restored_group_suspension(&before);
+                    crate::mix_window::follow_stopped_levels(self, result == "undone");
                 }
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {
@@ -465,6 +476,7 @@ impl SoundApp {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" | "edit.move_block" => self.announce_clip_move(&v),
                     "edit.trim_block" => self.announce_block_trim(&v),
                     "edit.paste" => self.announce_paste(&v),
+                    "track.playlist_promote" => self.announce_promotion(&v),
                     "file.send_to_sibelius" => self.report_sent_score(&v),
                     "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
@@ -474,6 +486,7 @@ impl SoundApp {
                     "mix.record_arm" => self.report_record_safe(&v),
                     "mix.record_safe" => self.report_record_safe_switch(&v),
                     "track.split_into_mono" => self.report_split(&v),
+                    "mix.headphone_mix" => self.report_headphone_mix(&params, &mut v),
                     _ => {}
                 }
                 if id == "track.clear_clip_indicators" {
@@ -569,6 +582,30 @@ impl SoundApp {
             1 => self.ui.say(crate::localized_format!("Split into mono tracks without its plug-in, which stays on the original track")),
             n => self.ui.say(crate::localized_format!("Split into mono tracks without the {n} plug-ins, which stay on the original track", n = n)),
         }
+    }
+
+    /// Says how many tracks a headphone mix has now, and which of the chosen ones it doesn't have and why. An
+    /// output the device in use doesn't have plays nothing for now: the status line and the result (`available`) say so.
+    fn report_headphone_mix(&mut self, params: &Value, v: &mut Value) {
+        let output = params.get("output").and_then(Value::as_str).unwrap_or_default().trim();
+        let count = v["sends"].as_array().map_or(0, Vec::len);
+        let mut status = if count == 1 {
+            crate::localized_format!("Headphone mix on {output}: 1 track", output = output)
+        } else {
+            crate::localized_format!("Headphone mix on {output}: {count} tracks", output = output, count = count)
+        };
+        let available = crate::mix_window::output_available(self, output);
+        v["available"] = available.into();
+        if !available {
+            status = format!("{status}. {}", crate::localized_format!("{output} isn't available right now", output = output));
+        }
+        let left_out: Vec<String> = (v["left_out"].as_array().into_iter().flatten())
+            .map(|l| format!("{} ({})", l["name"].as_str().unwrap_or_default(), crate::localization::text(l["why"].as_str().unwrap_or_default())))
+            .collect();
+        if !left_out.is_empty() {
+            status = format!("{status}. {}", crate::localized_format!("Left out: {tracks}", tracks = left_out.join(", ")));
+        }
+        self.ui.say(status);
     }
 
     /// Says when Create Fades made a crossfade shorter than the selection, or left a boundary

@@ -123,10 +123,14 @@ next one starts. Notes of one pitch that sounded together may still share a line
 Operations › Restore Performance…** puts the notes of the take back as they were played; do that
 before you trim or split the clip or record over part of it. As with any clip that keeps its
 performance, Duplicate and Repeat refuse a selection that covers only part of it, and Heal Separation
-doesn't join its pieces again. Input Quantize has no window yet
-([#1818](https://github.com/storytold/soundcraft/issues/1818)): switch it on with
-`event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. It is saved
-with the session, and a change during recording applies to the next pass.
+doesn't join its pieces again.
+
+Switch it with the **Input Quantize** key in the Edit toolbar. The grid under the key opens the
+settings: Grid, Strength and Swing. Where the window is too narrow for the key it only shows while
+Input Quantize is on, after the transport buttons; **Event › MIDI Operations › Input Quantize…** opens the same settings
+anywhere. Scripts and agents use
+`event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. The settings
+are saved with the session, and a change during recording applies to the next pass.
 
 ## If something is lost
 
@@ -137,7 +141,15 @@ late, by up to about a tenth of a second, as long as no more than about 1,000 me
 during one buffer and no more than about 2,000 are waiting at once. Input that stays above that
 rate fills the waiting list in the end. When either limit is passed, SoundCraft drops the excess
 and then ends every note that device is holding, so nothing is left sounding. Press the keys again
-to go on. The same happens when a device is unplugged with keys down.
+to go on. The same happens when a device is unplugged with keys down. When a device in use is
+unplugged, the status line names it and says the notes held on it were released; when it is plugged
+in again, the status line says so. Switching a device off in Setup › Playback Engine says nothing.
+The exception is a problem with an audio device (a recording that stopped, a device to reconnect,
+an input that didn't open): while the status line still shows it, that line stays and the MIDI news
+goes only to the log, whichever device the news is about. This keeps what to do about the audio on
+screen, for example when an audio interface with MIDI ports is unplugged. The hold ends when
+anything else is said, and with Play, Record, Apply or Reconnect audio device. A disk problem
+doesn't hold the line.
 
 If that happens during a record pass, the status line says the take is incomplete, and the notes
 that were held end at that point in the clip. The status line also says so when the audio engine

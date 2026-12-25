@@ -135,7 +135,7 @@ impl SoundApp {
             Ok(v) => {
                 self.show_plugin_window((track, soundcraft_mix::INSTRUMENT_SLOT), false);
                 let name = v.get("name").and_then(|n| n.as_str()).unwrap_or(what);
-                self.ui.status = crate::localized_format!("{name} loaded into the sampler", name = name);
+                self.ui.say(crate::localized_format!("{name} loaded into the sampler", name = name));
             }
             Err(e) => self.ui.say(format!("{}: {}", what, crate::localization::error_text(&e.to_string()))),
         }
@@ -160,7 +160,7 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
                 Ok(path) => {
                     let _ = app.run("mix.sampler_load", json!({"track": tid.0, "path": path}));
                 }
-                Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+                Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
             }
         }
         if ins.sample.is_some() && ui.button(crate::localization::text("Clear")).clicked() {
