@@ -18,7 +18,9 @@ pub fn run(o: &Options) -> Result<(), String> {
     let frames = RATE * (o.seconds + 2);
     let (mix, lead) = (vocal_mix(frames, true), vocal_mix(frames, false));
     let tracks = mix.tracks.iter().filter(|t| t.kind != TrackKind::Master).count();
-    println!("\nRouting: {tracks} tracks, {PER_TRACK} built-in plugins on each audio track and {PER_BUS} on each bus, at 48 kHz.");
+    println!(
+        "\nRouting: {tracks} tracks, {PER_TRACK} built-in plugins on each audio track and {PER_BUS} on each bus (one on each return), at 48 kHz."
+    );
     println!("Share of a buffer's time on average (in the slowest 1 %), and buffers that took longer than they last:");
     println!("{:>8}  {:>26}  {:>26}  {:>26}", "samples", "one core, as playback", "all cores, as a bounce", "one lead and its buses");
     for buffer in BUFFERS {
