@@ -74,6 +74,7 @@ fn curves(m: &Mix) -> Vec<Curve> {
         ("send pan", m.vox, AutoParam::SendPan(0), [-1.0, 1.0]),
         ("plugin", m.vox, threshold.clone(), [0.0, -40.0]),
         ("volume of the VCA Master", m.vca, AutoParam::Volume, db),
+        ("mute of the VCA Master", m.vca, AutoParam::Mute, [1.0, 0.0]),
         ("volume of the return", m.aux, AutoParam::Volume, db),
         ("plugin of the return", m.aux, threshold.clone(), [0.0, -40.0]),
         ("volume of the Master", m.master, AutoParam::Volume, db),
@@ -198,23 +199,30 @@ fn playback_that_goes_on_where_it_stopped_starts_with_the_values_there() {
     });
 }
 
-/// The playhead stands still then, and the sound is the live input: nothing from before the playhead is on its way
-/// through the plugin.
+/// The playhead stands still then, for the whole block, and the sound is the live input: nothing from before the playhead
+/// is on its way through the plugin, and what the curve does after the playhead isn't reached.
 #[test]
 fn while_stopped_a_monitored_input_gets_the_values_at_the_playhead() {
-    each(LATE, |what, prompt, late, _| {
-        let [want, got] = [prompt, late].map(|s| {
-            let mut eng = MixEngine::new(48_000.0, BLOCK);
-            eng.monitor_only = true;
-            eng.input = vec![vec![0.25; BLOCK]];
-            let mut out = vec![vec![0.0f32; BLOCK]; 2];
-            for _ in 0..200 {
-                eng.render(s, JUMP as i64, BLOCK, &mut out);
-            }
-            out
-        });
-        assert!(want.iter().flatten().any(|x| *x > 0.01), "{what}: the input is heard");
-        assert_eq!(differs(&want, &got), None, "{what}");
+    each(LATE, |what, prompt, late, (_, track, param, [from, to])| {
+        for (at, value) in [(JUMP, to), (JUMP - 10, from)] {
+            let mut flat = prompt.clone();
+            let lane = flat.track_mut(*track).unwrap().lane_mut(param);
+            lane.points.clear();
+            lane.set_point(0, *value);
+            let [want, prompt, late] = [&flat, prompt, late].map(|s| {
+                let mut eng = MixEngine::new(48_000.0, BLOCK);
+                eng.monitor_only = true;
+                eng.input = vec![vec![0.25; BLOCK]];
+                let mut out = vec![vec![0.0f32; BLOCK]; 2];
+                for _ in 0..200 {
+                    eng.render(s, at as i64, BLOCK, &mut out);
+                }
+                out
+            });
+            assert!(at < JUMP || want.iter().flatten().any(|x| *x > 0.01), "{what}: the input is heard");
+            assert_eq!(differs(&want, &prompt), None, "{what}, at {at}, without the plugin");
+            assert_eq!(differs(&want, &late), None, "{what}, at {at}");
+        }
     });
 }
 
