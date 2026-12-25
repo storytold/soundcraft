@@ -101,10 +101,16 @@ impl SoundApp {
         };
     }
 
+    /// Whether the pass being recorded takes in audio. A pass that records only MIDI doesn't need
+    /// the audio input, which can still be open from an earlier take or for monitoring.
+    fn recording_audio(&self) -> bool {
+        self.engine.transport.recording && self.take_plan.as_ref().is_none_or(|plan| !plan.takes.is_empty())
+    }
+
     /// Stop recording, keeping the take, when the input device, the disk or the take writer fails,
     /// and say as soon as a slow disk loses input.
     pub(super) fn watch_input(&mut self) {
-        let recording = self.engine.transport.recording;
+        let recording = self.recording_audio();
         let Some(r) = &mut self.recorder else { return };
         let Some(trouble) = r.trouble() else {
             let lost = r.lost_ms();
@@ -117,9 +123,10 @@ impl SoundApp {
         self.input_failed(trouble);
     }
 
-    /// Ends a take whose input, disk or writer failed, keeping it, and says why.
+    /// Ends a take whose input, disk or writer failed, keeping it, and says why. A pass that
+    /// records only MIDI goes on: it loses nothing with the input.
     pub(super) fn input_failed(&mut self, trouble: Trouble) {
-        let recording = self.engine.transport.recording;
+        let recording = self.recording_audio();
         if recording {
             self.stop_play_unasked();
         }
