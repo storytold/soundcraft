@@ -1667,6 +1667,8 @@ pub(crate) struct Side {
     rate: f32,
     /// Editor handles of the live instances.
     pub(crate) editors: HashMap<(TrackId, usize), Box<dyn PluginEditor>>,
+    /// The open editor window that was served last (see [`Side::service_windows`]).
+    served: Option<(TrackId, usize)>,
     /// When each editor's reports are edits (see [`Side::editor_edits`]).
     pub(crate) heard: HashMap<(TrackId, usize), Heard>,
     /// State readers of the live instances.
@@ -1698,6 +1700,9 @@ pub(crate) struct Side {
     /// The transport runs, as of the last [`super::Player::idle`].
     pub(crate) playing: bool,
 }
+
+/// The longest [`Side::service_windows`] goes on to a next window.
+pub(crate) const WINDOWS_FOR: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// How long after a plugin's window opens its reports are still the plugin's own.
 pub(crate) const OPENING: std::time::Duration = std::time::Duration::from_millis(500);
@@ -1763,6 +1768,7 @@ impl Side {
             made_for: HashMap::new(),
             rate,
             editors: HashMap::new(),
+            served: None,
             heard: HashMap::new(),
             states: BTreeMap::new(),
             refused: HashSet::new(),
@@ -1873,6 +1879,26 @@ impl Side {
             }
         }
         (read, failed)
+    }
+
+    /// Lets the open editor windows run their timers and paint, in turn: once [`WINDOWS_FOR`] is used
+    /// up, the rest waits for the next call, which goes on after the window served last. SoundCraft
+    /// answers nothing meanwhile, so many or slow windows must not all run in one UI frame.
+    pub(crate) fn service_windows(&mut self) {
+        let mut open: Vec<_> = self.editors.iter().filter(|(_, e)| e.is_open()).map(|(&key, _)| key).collect();
+        open.sort_unstable();
+        let next = self.served.map_or(0, |last| open.partition_point(|key| *key <= last));
+        open.rotate_left(next);
+        let started = std::time::Instant::now();
+        for key in open {
+            if let Some(e) = self.editors.get_mut(&key) {
+                e.service_window();
+            }
+            self.served = Some(key);
+            if started.elapsed() >= WINDOWS_FOR {
+                break;
+            }
+        }
     }
 
     /// Services the editors; returns the parameter edits made in them since the last call. A plugin

@@ -1246,6 +1246,49 @@ impl PluginEditor for Window {
     }
 }
 
+/// An open window whose plugin takes long to draw, and counts how often it could.
+struct SlowWindow(Arc<AtomicU64>);
+
+impl PluginEditor for SlowWindow {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        true
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        vec![("gain".into(), 1.0)]
+    }
+    fn service_window(&mut self) {
+        std::thread::sleep(super::callback::WINDOWS_FOR);
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// One UI frame can't wait for every window of slow plugins, or nothing in SoundCraft answers.
+#[test]
+fn slow_plugin_windows_take_turns() {
+    let mut side = Side::new(48_000.0, channel().1);
+    let drawn: Vec<_> = (0..5).map(|_| Arc::new(AtomicU64::new(0))).collect();
+    for (slot, n) in drawn.iter().enumerate() {
+        side.editors.insert((TrackId(1), slot), Box::new(SlowWindow(n.clone())));
+    }
+    let counts = || drawn.iter().map(|n| n.load(Ordering::Relaxed)).collect::<Vec<_>>();
+    side.service_windows();
+    assert_eq!(counts().iter().sum::<u64>(), 1, "one slow window used up the time of this frame");
+    for _ in 1..drawn.len() {
+        side.service_windows();
+    }
+    assert!(counts().iter().all(|&n| n == 1), "each window had its turn: {:?}", counts());
+    // The one served last goes away: the others still follow each other.
+    side.editors.remove(&(TrackId(1), 4));
+    for _ in 1..drawn.len() {
+        side.service_windows();
+    }
+    assert_eq!(counts(), [2, 2, 2, 2, 1]);
+}
+
 /// An editor that records the values it is shown, and says whether it can show them.
 struct Shown(Arc<Mutex<Vec<(String, f32)>>>, bool);
 
