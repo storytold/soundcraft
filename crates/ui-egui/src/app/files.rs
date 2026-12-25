@@ -73,7 +73,7 @@ impl SoundApp {
 
     /// Autosave a modified session within a second of every change, also while recording. The
     /// plugins' own state reaches the session every two minutes (`autosave`).
-    pub(super) fn autosave_changes(&mut self) {
+    pub(crate) fn autosave_changes(&mut self) {
         if let Some(e) = self.autosaver.as_ref().and_then(soundcraft_engine::autosave::Autosaver::failure) {
             self.ui.status = self.failed_autosave_said().unwrap_or_else(|| self.autosave_failure_status(e));
             self.take_unsaved |= self.take_plan.is_some();
@@ -100,14 +100,12 @@ impl SoundApp {
     /// Write the session to its own folder under `root` and wait for it, for ever without a `limit`;
     /// false when that failed, or took longer than the limit (the write goes on in the background,
     /// and the take plan counts as not saved until a later write says it is).
-    /// A failed write leaves the revision unwritten, so the next frame's autosave tries it again.
     fn autosave_to(&mut self, root: &std::path::Path, limit: Option<std::time::Duration>) -> bool {
         self.queue_autosave(root.to_path_buf());
         let Some(w) = &self.autosaver else { return false };
         let written = limit.map_or_else(|| w.flush(), |limit| w.flush_within(limit));
         self.take_unsaved = written.is_err() && self.take_plan.is_some();
         if let Err(e) = &written {
-            self.autosaved_rev = 0;
             self.ui.status = self.autosave_failure_status(e);
         }
         written.is_ok()

@@ -593,7 +593,11 @@ impl SoundApp {
                     "It is waiting to be placed: reconnect the folder, then quit SoundCraft and open it again to recover the take.",
                 )
                 .into(),
-                Err(fix) => fix,
+                Err(fix) => {
+                    // The next frame's autosave tries it again.
+                    self.autosaved_rev = 0;
+                    fix
+                }
             });
             self.ui.status = format!("{recorded}. {unread} {next}");
             self.take_notice = Some(self.ui.status.clone());
