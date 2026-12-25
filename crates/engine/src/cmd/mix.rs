@@ -4,9 +4,12 @@ use super::{
     range_param, str_param, track_param, tracks_required, validate_automation_target,
 };
 
+use super::track::output_path_route;
 use crate::{Engine, EngineError, Result, cmd, record_safe as safe};
 use serde_json::{Value, json};
-use soundcraft_model::{AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId, TrackPlugins};
+use soundcraft_model::{
+    AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, Route, SEND_SLOTS, SendSlot, Session, TrackId, TrackPlugins,
+};
 
 /// Commands for mixer controls, with live input toggles kept outside document history.
 pub fn specs() -> Vec<CommandSpec> {
@@ -185,7 +188,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Assign Send",
             [],
             None,
-            "{track?, slot?: 0..9|a..j, bus: name, level_db?: -144..12, default -144 (silent; kept when re-targeting), pre_fader?: false}",
+            "{track?, slot?: 0..9|a..j, bus: name | output: main|output path, level_db?: -144..12, default -144 (silent; kept when re-targeting), pre_fader?: false}",
             has_selection,
             send
         ),
@@ -211,13 +214,17 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Bus",
             [],
             None,
-            "{name, format?: stereo} — name may not be one routing reads as a built-in route (none, no input, no output, main, out 1-2, master, any case)",
+            "{name, format?: stereo} — name may not be one routing reads as a built-in route (none, no input, no output, main, out 1-2, master, any case) or an output path's name",
             always,
             |e, p| {
                 let name = str_param(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| bad("mix.new_bus", "`name` required"))?.to_string();
                 // Routing reads these as built-in routes, so a bus named so could never be picked.
                 if super::track::built_in_route(name.trim()).is_some() {
                     return Err(super::track::built_in_route_name_error("mix.new_bus", name.trim()));
+                }
+                // A route names a bus or an output path (`track.output`), so one name cannot be both.
+                if e.session().outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name.trim())) {
+                    return Err(bad("mix.new_bus", format!("an output path named `{name}` exists")));
                 }
                 let fmt =
                     str_param(p, "format").and_then(soundcraft_model::ChannelFormat::from_id).unwrap_or(soundcraft_model::ChannelFormat::Stereo);
@@ -1476,6 +1483,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
                     .ok_or_else(|| bad("mix.insert", "all insert slots are in use"))?
             };
             let ins = new_insert(e, p, info, rate, Some((t, slot)))?;
+            let before = e.session_arc();
             let tr = e.session_mut().track_mut(t).ok_or_else(|| bad("mix.insert", "no track"))?;
             if let Some(sl) = tr.mixer.inserts.get_mut(slot) {
                 let other = sl.as_ref().is_some_and(|old| old.plugin != ins.plugin);
@@ -1485,6 +1493,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
                 }
             }
             let widened = widen_mono_aux(tr, wide);
+            e.replace_rewidened_states(&before);
             // A new insert is a new instance, even of the plugin the slot held. An audition on the
             // slot was the old one's, and a view working on the old one must not take this one for it.
             e.replace_plugin_state(t, slot);
@@ -1513,6 +1522,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     if let (false, Some(slot)) = (fill.is_empty(), slot) {
+        let before = e.session_arc();
         for t in fill {
             if let Some(tr) = e.session_mut().track_mut(t)
                 && let Some(sl) = tr.mixer.inserts.get_mut(slot)
@@ -1523,6 +1533,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
                 e.replace_plugin_state(t, slot);
             }
         }
+        e.replace_rewidened_states(&before);
     }
     let took = !inserted.is_empty();
     let reply = json!({"plugin": info.id, "slot": slot, "inserted": inserted, "skipped": skipped});
@@ -1912,7 +1923,7 @@ pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
     slots.into_iter().filter(used).collect()
 }
 
-/// The used plugin slots other commands copy, replace or remove (see [`Engine::plugin_slots_taken`]).
+/// The used plugin slots other commands copy, replace, remove or give another width (see [`Engine::plugin_slots_taken`]).
 pub(super) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
     let slots = match id {
         // Without a slot, or on many tracks, it only fills empty slots.
@@ -1930,6 +1941,24 @@ pub(super) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
             let slots = |t| (0..inserts).chain([soundcraft_mix::INSTRUMENT_SLOT]).map(move |slot| (t, slot));
             tracks_required(e, id, p).unwrap_or_default().into_iter().flat_map(slots).collect()
         }
+        // Only those made for another width: an instrument that plays on isn't asked for its state.
+        "track.change_width" => {
+            let format = str_param(p, "format").and_then(soundcraft_model::ChannelFormat::from_id);
+            let main = soundcraft_mix::main_channels(e.session());
+            let slots = |t: TrackId| {
+                let (now, format) = (e.session().track(t)?, format?);
+                let then = soundcraft_model::Track { format, ..now.clone() };
+                let made_again =
+                    move |slot: &usize| soundcraft_mix::instance_channels(now, main, *slot) != soundcraft_mix::instance_channels(&then, main, *slot);
+                Some((0..INSERT_SLOTS).chain([soundcraft_mix::INSTRUMENT_SLOT]).filter(made_again).map(move |slot| (t, slot)))
+            };
+            tracks_required(e, id, p).unwrap_or_default().into_iter().filter_map(slots).flatten().collect()
+        }
+        "setup.main_format" => {
+            let masters = e.session().tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Master).map(|t| t.id);
+            masters.flat_map(|t| (0..INSERT_SLOTS).map(move |slot| (t, slot))).collect()
+        }
+        "edit.undo" => e.plugin_slots_undone(),
         _ => Vec::new(),
     };
     slots.into_iter().filter(|slot| slot_used(e, *slot)).collect()
@@ -2037,6 +2066,7 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     let info = super::clap::plugin_info(&ins.plugin);
     let new_has = |param: &str| info.is_some_and(|i| i.param(param).is_some());
     let wide = super::clap::mono_to_stereo(&ins.plugin);
+    let before = e.session_arc();
     let s = e.session_mut();
     if !copy && let Some(tr) = s.track_mut(t) {
         if let Some(sl) = tr.mixer.inserts.get_mut(from) {
@@ -2068,6 +2098,7 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
         // The replaced plugin's lane was on show: the plugin now there may not have it.
         tr.view = "volume".into();
     }
+    e.replace_rewidened_states(&before);
     e.replace_plugin_state(to_t, to);
     e.retake_insert(to_t, to);
     Ok(json!({"track": to_t, "slot": to, "widened": widened}))
@@ -2081,21 +2112,32 @@ pub fn send_slot_target(e: &Engine, p: &Value) -> Result<(TrackId, Option<usize>
 
 const NO_SENDS: &str = "no sends on this kind of track";
 
+/// Assign a send to a bus (`bus`) or to an output path (`output`: the main
+/// path or a path in I/O Setup, see [`output_path_route`]). Giving both is refused.
 fn send(e: &mut Engine, p: &Value) -> Result<Value> {
-    let bus = str_param(p, "bus").ok_or_else(|| bad("mix.send", "`bus` required"))?.to_string();
+    let bus = str_param(p, "bus").map(str::to_string);
+    let output = str_param(p, "output").map(str::to_string);
     let (t, explicit) = send_slot_target(e, p)?;
     let s = e.session_mut();
-    let bid = s.bus_by_name(&bus).map(|b| b.id).ok_or_else(|| bad("mix.send", format!("no bus named \"{bus}\"")))?;
+    let slot = {
+        let tr = s.track(t).ok_or_else(|| bad("mix.send", "no track"))?;
+        if !soundcraft_mix::has_pan_and_sends(tr.kind) {
+            return Err(bad("mix.send", NO_SENDS));
+        }
+        explicit.or_else(|| tr.mixer.sends.iter().position(Option::is_none)).ok_or_else(|| bad("mix.send", "all send slots are in use"))?
+    };
+    let target = match (&bus, &output) {
+        (Some(_), Some(_)) => return Err(bad("mix.send", "give `bus` or `output`, not both")),
+        (Some(bus), None) => Route::Bus(s.bus_by_name(bus).map(|b| b.id).ok_or_else(|| bad("mix.send", format!("no bus named \"{bus}\"")))?),
+        (None, Some(output)) => output_path_route(s, output).ok_or_else(|| bad("mix.send", format!("no output path named \"{output}\"")))?,
+        (None, None) => return Err(bad("mix.send", "`bus` or `output` required")),
+    };
     let tr = s.track_mut(t).ok_or_else(|| bad("mix.send", "no track"))?;
-    if !soundcraft_mix::has_pan_and_sends(tr.kind) {
-        return Err(bad("mix.send", NO_SENDS));
-    }
-    let slot = explicit.or_else(|| tr.mixer.sends.iter().position(Option::is_none)).ok_or_else(|| bad("mix.send", "all send slots are in use"))?;
     // Re-targeting an existing send keeps its level, pan, mute and pre/post setting.
     let old_level = tr.mixer.sends.get(slot).and_then(Option::as_ref).map(|old| old.level_db);
     let mut sl = match tr.mixer.sends.get(slot).cloned().flatten() {
-        Some(old) => SendSlot { target: soundcraft_model::Route::Bus(bid), ..old },
-        None => SendSlot::new(soundcraft_model::Route::Bus(bid)),
+        Some(old) => SendSlot { target: target.clone(), ..old },
+        None => SendSlot::new(target.clone()),
     };
     sl.level_db = f32_or(p, "level_db", sl.level_db).clamp(-144.0, 12.0);
     sl.pre_fader = bool_or(p, "pre_fader", sl.pre_fader);
@@ -2111,7 +2153,10 @@ fn send(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         });
     }
-    Ok(json!({"slot": slot, "bus": bid}))
+    Ok(match target {
+        Route::Bus(bid) => json!({"slot": slot, "bus": bid}),
+        other => json!({"slot": slot, "output": other}),
+    })
 }
 
 /// Resolve the exact destination used by `mix.send_level`.

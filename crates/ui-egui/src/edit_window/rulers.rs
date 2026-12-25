@@ -4,7 +4,7 @@ use super::{
     Align2, Color32, GridValue, NoteValue, Range, Rect, Samples, Sense, Session, Shape, SoundApp, Stroke, TimeFormat, Tokens, Ui, bold,
     format_position, json, pos2, regular, rgb, vec2,
 };
-use soundcraft_model::{MarkerKind, MemoryLocation};
+use soundcraft_model::{MarkerId, MarkerKind, MemoryLocation};
 
 // ---- rulers ----------------------------------------------------------------------------------
 
@@ -979,10 +979,90 @@ pub(super) fn go_to_and_say(app: &mut SoundApp, s: &Session, m: &MemoryLocation)
     app.ui.announce_status();
 }
 
+/// Where the markers the last pass drew as controls are kept, with the number of that pass.
+fn marker_controls_drawn() -> egui::Id {
+    egui::Id::unique("marker_controls_drawn")
+}
+
+/// Whether a marker has the keyboard: it runs Undo and Redo itself (see [`MarkerKey::History`]).
+pub(crate) fn marker_has_keyboard(ctx: &egui::Context) -> bool {
+    // Any marker drawn counts, so one that took the focus (by a request, after a deleted marker's) in
+    // the pass that Undo arrives in already has the keys.
+    let drawn = ctx.data(|d| d.get_temp::<(u64, Vec<egui::Id>)>(marker_controls_drawn()));
+    ctx.memory(|m| m.focused()).is_some_and(|focused| drawn.is_some_and(|(_, ids)| ids.contains(&focused)))
+}
+
+/// What a key asks of the focused marker.
+enum MarkerKey {
+    /// One Nudge step: 1 later, -1 earlier.
+    Nudge(i64),
+    /// Undo or Redo, by command id: a nudge can be taken back from where it was made.
+    History(&'static str),
+}
+
+/// What this pass's keys ask of the focused marker, in order: a Nudge step for a press of plus or
+/// minus, and Undo and Redo. Shift doesn't matter for a step (on many layouts plus is Shift and
+/// equals), and a held key counts once, as it does when it nudges the edit selection. A scripted
+/// press (`scripted` holds the positions of those in this pass's events) counts even where egui
+/// marks it a repeat because the host holds the same key.
+fn marker_keys(ui: &Ui, scripted: &[usize]) -> Vec<MarkerKey> {
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+    ui.input(|i| {
+        i.events
+            .iter()
+            .enumerate()
+            .filter_map(|(index, e)| match e {
+                egui::Event::Key { key, pressed: true, repeat, modifiers: m, .. }
+                    if (!*repeat || scripted.contains(&index)) && !m.command && !m.ctrl && !m.alt =>
+                {
+                    match key {
+                        egui::Key::Plus | egui::Key::Equals => Some(MarkerKey::Nudge(1)),
+                        egui::Key::Minus => Some(MarkerKey::Nudge(-1)),
+                        _ => None,
+                    }
+                }
+                egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } if !*repeat || scripted.contains(&index) => {
+                    crate::shortcuts::history_command(*key, *physical_key, *modifiers, mac).map(MarkerKey::History)
+                }
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// Moves a marker one Nudge value later, or earlier when `dir` is -1, and says where it is now. The
+/// timeline `tl` follows it out of view, so it keeps the keyboard focus.
+fn nudge_marker(app: &mut SoundApp, tl: Rect, id: MarkerId, dir: i64) {
+    let s = app.engine.session_arc();
+    let Some(m) = s.markers.iter().find(|m| m.id == id) else { return };
+    let step = s.edit.nudge.step_samples(m.start, s.sample_rate, &s.tempo, s.frame_rate);
+    // A selection marker's end moves along, so it has to stay in range too.
+    let latest = soundcraft_time::MAX_POSITION.saturating_sub(m.end.saturating_sub(m.start).max(0)).max(0);
+    let at = m.start.saturating_add(step.saturating_mul(dir)).clamp(0, latest);
+    // At the session's start there is no earlier to go: it says where it is and leaves no undo step.
+    // A refused move leaves its own message on the status line.
+    if at == m.start || app.run("markers.edit", json!({"id": id.0, "at": at})).is_ok() {
+        keep_in_view(app, tl, at);
+        app.ui.status = super::track_markers::position_line(&s, &MemoryLocation { start: at, ..m.clone() });
+    }
+    app.ui.announce_status();
+}
+
+/// Centres `at` in the timeline `tl` when it is out of view. The view goes to a position in samples,
+/// not by the pixels `x_of` finds, which lose their precision far from the view.
+fn keep_in_view(app: &mut SoundApp, tl: Rect, at: Samples) {
+    let s = app.engine.session();
+    if !tl.x_range().contains(x_of(s, tl, at)) {
+        let half = soundcraft_time::to_samples(f64::from(tl.width()) / 2.0 * s.edit.zoom.samples_per_px.max(0.01));
+        let _ = app.engine.execute("view.scroll", &json!({"to": at.saturating_sub(half)}));
+    }
+}
+
 /// The markers `row` shows as controls for the keyboard and screen readers, in time order, in a
 /// group named like the ruler's visible label whose description lists them. Each takes the focus
 /// at its flag and name: Enter or Space goes to it, and Shift+F10 opens the menu that a right-click
-/// anywhere on the marker opens. `ruler` is the ruler's own response, which takes the pointer.
+/// anywhere on the marker opens. Plus and minus nudge it. `ruler` is the ruler's own response, which
+/// takes the pointer.
 fn marker_controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, label: &str, row: &MarkerRow, area: Rect, ruler: &egui::Response) {
     if !ui.is_visible() || !area.is_positive() {
         return;
@@ -1019,6 +1099,7 @@ fn marker_controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, label: &str, ro
         node.set_bounds(egui::accesskit::Rect::new(area.min.x as f64, area.min.y as f64, area.max.x as f64, area.max.y as f64));
     });
     let control_id = |m: &MemoryLocation| group.unique_id().with(("marker", m.id.0));
+    let scripted = app.scripted_key_press_indices();
     let pressed = if ruler.secondary_clicked() { ruler.interact_pointer_pos().and_then(|p| row.painted_at(p)).map(|m| m.id) } else { None };
     // Read before any menu runs: a marker that takes the focus from a deleted one must not also act
     // on the Enter that deleted it.
@@ -1040,12 +1121,35 @@ fn marker_controls(app: &mut SoundApp, ui: &mut Ui, s: &Session, label: &str, ro
         let control = group.interact(bounds, control_id(m), Sense::FOCUSABLE);
         control.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, super::track_markers::position_line(s, m)));
         group.ctx().accesskit_node_builder(control.id, |node| node.add_action(egui::accesskit::Action::Click));
-        let keyed = focused == Some(control.id)
-            && !crate::widgets::context_menu_by_key(&control)
-            && group.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+        // The key that opens the menu leaves the other keys of its pass to the menu.
+        let takes_keys = focused == Some(control.id) && !crate::widgets::context_menu_by_key(&control);
+        let keyed = takes_keys && group.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
         if keyed || group.input(|i| i.has_accesskit_action_request(control.id, egui::accesskit::Action::Click)) {
             go_to_and_say(app, s, m);
         }
+        if takes_keys {
+            for key in marker_keys(&group, &scripted) {
+                match key {
+                    MarkerKey::Nudge(dir) => nudge_marker(app, area, m.id, dir),
+                    MarkerKey::History(id) => {
+                        let ran = app.run(id, json!({})).is_ok();
+                        let start = app.engine.session().markers.iter().find(|x| x.id == m.id).map(|x| x.start);
+                        // Undo keeps the view, and the marker may be back out of it: it keeps the focus too.
+                        if let Some(at) = start.filter(|_| ran) {
+                            keep_in_view(app, area, at);
+                        }
+                    }
+                }
+            }
+        }
+        let pass = group.ctx().cumulative_pass_nr();
+        group.data_mut(|d| {
+            let (at, ids) = d.get_temp_mut_or_insert_with(marker_controls_drawn(), || (pass, Vec::<egui::Id>::new()));
+            if *at != pass {
+                (*at, *ids) = (pass, Vec::new());
+            }
+            ids.push(control.id);
+        });
         if control.has_focus() {
             // Inside the marker's edges, as the rows above and below leave no room outside them.
             crate::widgets::focus_ring(&group.painter().with_clip_rect(area), bounds.shrink(3.0));
