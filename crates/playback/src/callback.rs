@@ -639,7 +639,7 @@ impl AudioState {
             });
             publication.old_mix = Some(std::mem::replace(&mut self.mix, mix));
             if let Some(old) = &mut publication.old_mix {
-                self.mix.set_hardware_channels(old.hardware_channels());
+                self.mix.take_hardware_channels(old);
                 self.mix.set_auditions(old.auditions());
                 self.mix.audition.append(&mut old.audition);
                 self.mix.audition_lost = old.audition_lost;
