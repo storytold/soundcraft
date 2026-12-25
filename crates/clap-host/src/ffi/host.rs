@@ -29,6 +29,8 @@ pub(crate) struct HostState {
     /// Parameter changes the plugin reported (output events: typically edits in its GUI),
     /// waiting for the UI. Bounded by `EDIT_CAP`; the audio thread only `try_lock`s it.
     pub edits: Mutex<Vec<(u32, f64)>>,
+    /// How many blocks the plugin has processed.
+    pub blocks: AtomicU64,
     /// The timers and descriptors the plugin registered (`clap.timer-support`,
     /// `clap.posix-fd-support`), serviced by the editor's `idle` on the main thread.
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -51,6 +53,7 @@ impl Default for HostState {
             gui_hide: AtomicBool::new(false),
             gui_resize: AtomicU64::new(0),
             edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
+            blocks: AtomicU64::new(0),
             #[cfg(all(unix, not(target_os = "macos")))]
             run_loop: super::run_loop::RunLoop::default(),
         }
