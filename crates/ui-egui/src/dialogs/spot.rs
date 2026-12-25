@@ -125,7 +125,7 @@ impl Spot {
 }
 
 /// Timeline position of a BWF time stamp (samples since midnight).
-fn recorded_at(s: &Session, time_reference: u64) -> Samples {
+pub(crate) fn recorded_at(s: &Session, time_reference: u64) -> Samples {
     i64::try_from(time_reference).unwrap_or(0).saturating_sub(s.timecode_start)
 }
 
