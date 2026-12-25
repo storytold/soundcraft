@@ -81,9 +81,17 @@ impl SoundApp {
     /// the app's monotonic clock, not egui's input time, which stands still on the logic-only
     /// ticks of a hidden window, when the macOS menu bar still reads this.
     ///
-    /// Until a check answers, the last answer stands, and a path without one counts as there. `ctx` is
-    /// repainted when the answer is in.
+    /// Until a check answers, the last answer stands, and a path without one counts as there. The latest `ctx`
+    /// given, by this call or an earlier one, is repainted (its viewport as read here) when the answer is in; with none
+    /// given yet, the next frame takes the answer in.
     pub(crate) fn recent_exists(&mut self, ctx: Option<&egui::Context>) -> Vec<bool> {
+        // Before the answer is looked for, so an answer sent meanwhile is either repainted for or taken just below. The
+        // viewport is read here, on the UI thread: from the worker it would be whichever one is drawing then.
+        if let Some(ctx) = ctx
+            && let Ok(mut repaint) = self.recent_repaint.lock()
+        {
+            *repaint = Some((ctx.clone(), ctx.viewport_id()));
+        }
         self.take_recent_check(std::time::Duration::ZERO);
         if self.ui.recent_sessions.is_empty() {
             self.recent_checked = None;
@@ -97,12 +105,14 @@ impl SoundApp {
         // One check at a time: a share that doesn't answer holds one thread, not one more every few seconds.
         if stale && self.recent_checking.is_none() {
             let (tx, rx) = std::sync::mpsc::channel();
-            let (list, repaint) = (self.ui.recent_sessions.clone(), ctx.cloned());
+            let (list, repaint) = (self.ui.recent_sessions.clone(), self.recent_repaint.clone());
             let work = move || {
                 let exists = list.iter().map(|p| Path::new(p).is_file()).collect();
                 let _ = tx.send((list, exists));
-                if let Some(ctx) = repaint {
-                    ctx.request_repaint();
+                // After the send, and read now: a caller that came while the check ran has given its context since.
+                let target = repaint.lock().ok().and_then(|r| r.clone());
+                if let Some((ctx, viewport)) = target {
+                    ctx.request_repaint_of(viewport);
                 }
             };
             self.recent_checking = Some(rx);

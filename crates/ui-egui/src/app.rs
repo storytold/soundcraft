@@ -43,6 +43,7 @@ impl SoundApp {
             recent_changed: false,
             recent_checked: None,
             recent_checking: None,
+            recent_repaint: Default::default(),
             start_hint_frame: None,
             engine,
             player: None,
