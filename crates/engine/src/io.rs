@@ -39,7 +39,7 @@ pub use import::{
 };
 #[cfg(test)]
 pub(crate) use import::{ImportLimit, WHOLE_READS};
-pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, place_decoded};
+pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, place_decoded, stamp_at_rate};
 #[cfg(any(unix, windows))]
 pub use import::{decode_into, decode_link};
 use import::{place_soundtrack, prepare_movie_bytes};
