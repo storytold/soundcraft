@@ -114,6 +114,45 @@ fn hadamard8(v: &mut [f32; LINES]) {
     v.iter_mut().for_each(|x| *x *= s);
 }
 
+/// The size on its slow way to a new setting, one step per sample. In `f64`: the last steps are too small for an
+/// `f32`, which would stop short of the setting and never settle.
+#[derive(Debug, Clone, Copy)]
+struct SizeGlide {
+    cur: f64,
+    target: f64,
+    coef: f64,
+}
+
+impl SizeGlide {
+    fn new(v: f32) -> Self {
+        Self { cur: f64::from(v), target: f64::from(v), coef: 0.0 }
+    }
+
+    fn set_time(&mut self, ms: f32, sr: f32) {
+        self.coef = (-1000.0 / (f64::from(ms) * f64::from(sr))).exp();
+    }
+
+    fn snap(&mut self) {
+        self.cur = self.target;
+    }
+
+    fn settling(&self) -> bool {
+        self.cur != self.target
+    }
+
+    fn value(&self) -> f32 {
+        self.cur as f32
+    }
+
+    fn next(&mut self) -> f32 {
+        self.cur = self.target + (self.cur - self.target) * self.coef;
+        if (self.cur - self.target).abs() <= 2.0e-6 {
+            self.snap();
+        }
+        self.value()
+    }
+}
+
 /// FDN reverb shared by the room and plate models.
 pub struct Reverb {
     info: &'static PluginInfo,
@@ -129,7 +168,7 @@ pub struct Reverb {
     damp: f32,
     lowcut: [Biquad; 2],
     mix: Smoother,
-    size: Smoother,
+    size: SizeGlide,
     pre_ms: Smoother,
     width: Smoother,
     lfo: f32,
@@ -159,7 +198,7 @@ impl Reverb {
             damp: 0.0,
             lowcut: [Biquad::default(); 2],
             mix: Smoother::new(0.0),
-            size: Smoother::new(1.0),
+            size: SizeGlide::new(1.0),
             pre_ms: Smoother::new(0.0),
             width: Smoother::new(1.0),
             lfo: 0.0,
@@ -179,7 +218,7 @@ impl Reverb {
     fn update(&mut self) {
         self.mix.set(self.p.v(0) / 100.0);
         self.pre_ms.set(self.p.v(1));
-        self.size.set(self.size_factor());
+        self.size.target = f64::from(self.size_factor());
         self.width.set(self.p.v(6) / 100.0);
         let lc = self.p.v(7);
         let sr = self.sr;
@@ -297,13 +336,15 @@ impl Plugin for Reverb {
         let mod_depth = ms_to_samples(self.cfg.mod_ms, sr);
         let lfo_inc = self.cfg.mod_hz / sr;
         let damp = self.damp;
-        if self.size.settling() {
-            self.size.advance(frames);
-            self.update_gains();
-        }
-        let size = self.size.value();
-        let base: [f32; LINES] = self.cfg.delays_ms.map(|ms| ms_to_samples(ms * size, sr));
+        let delays = |size: f32| self.cfg.delays_ms.map(|ms| ms_to_samples(ms * size, sr));
+        let mut base: [f32; LINES] = delays(self.size.value());
         for n in 0..frames {
+            // Once per sample, not per block: the delays would jump, and by another amount at
+            // every block size.
+            if self.size.settling() {
+                base = delays(self.size.next());
+                self.update_gains();
+            }
             let (xl, xr) = input_pair(io, ch, n);
             let pre = ms_to_samples(self.pre_ms.next(), sr);
             let mut ins = [xl, xr];

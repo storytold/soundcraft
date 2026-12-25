@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Hardware...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null} — output device and buffer. Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device. Headless stores the request and returns applied: false; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
+            "{device?: output name, buffer_size?: 16..=8192 or null} — output device and buffer. Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, and `pending: true` while an output that has not answered yet may still be taken up. Headless stores the request and returns applied: false; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
             always,
             |e, p| engine_settings(e, p, "setup.hardware")
         ),
@@ -68,6 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |e, p| engine_settings(e, p, "setup.playback_engine")
         ),
         cmd!(noundo "setup.disk_allocation", "Disk Allocation...", ["Setup"], None, "{path?, track?} — the record folder for the session, or for one track", always, disk_allocation),
+        cmd!(noundo "setup.disk_cache", "Disk Cache", [], None, "{limit_mb?: 128..=65536, or null for the default} — the most memory all files played from disk may keep together; kept for the app, not the session. Returns limit_mb, used_mb and, after a change, saved", always, crate::disk_cache::command),
         cmd!(noundo "setup.peripherals", "Peripherals...", ["Setup"], None, "{settings?: {name: number|bool|string}} — control surface / sync device settings", always, peripherals),
         cmd!(
             "setup.io",
@@ -723,6 +724,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     for mut tr in picked {
         let donor_id = std::mem::replace(&mut tr.id, TrackId(s.alloc()));
         s.edit.values.extend(midi_settings_of_copy(&other.edit, donor_id, tr.id, rate));
+        crate::record_safe::set(s, tr.id, crate::record_safe::is_on(&other, donor_id));
         tr.name = s.unique_track_name(&tr.name);
         tr.folder = None;
         tr.mixer.vca = None;
@@ -730,7 +732,13 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         for pl in &mut tr.playlists {
             crate::edit::drop_collapsed_at_rate(&mut pl.clips, from, sr);
             for c in &mut pl.clips {
-                c.id = s.new_clip_id();
+                let effects = crate::ClipEffects::of(&other, c.id);
+                let donor_clip = std::mem::replace(&mut c.id, s.new_clip_id());
+                // The performance that Restore Performance goes back to is kept beside the clip, by its number.
+                if let Some(played) = other.midi_originals.get(&donor_clip.0) {
+                    s.midi_originals.insert(c.id.0, played.clone());
+                }
+                effects.give(s, c.id);
                 if let ClipContent::Audio { source, .. } = &mut c.content
                     && let Some(n) = map.get(&source.0)
                 {

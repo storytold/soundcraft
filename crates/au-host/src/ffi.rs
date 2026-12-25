@@ -1455,6 +1455,13 @@ impl StateLink {
         made
     }
 
+    /// Hides the view's window while SoundCraft asks something, or shows it again. Main thread only.
+    pub fn set_aside(&self, aside: bool) {
+        if let Some(e) = &self.lock().editor {
+            objc2::rc::autoreleasepool(|_| e.set_aside(aside));
+        }
+    }
+
     /// Opens (or raises) the view in a host window. Main thread only.
     pub fn open(&self, title: &str) -> Result<(), String> {
         if !window::on_main_thread() {
@@ -1622,6 +1629,7 @@ mod window {
     use objc2_app_kit::{NSApplication, NSBackingStoreType, NSFloatingWindowLevel, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask};
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// Largest window side, in points.
     const MAX_SIDE: f64 = 16_384.0;
@@ -1646,6 +1654,8 @@ mod window {
         window: *mut NSWindow,
         view: *mut NSView,
         factory: *mut AnyObject,
+        /// Hidden by `set_aside`, so still open.
+        aside: AtomicBool,
     }
 
     // SAFETY: the pointers are only dereferenced on the main thread (every method checks
@@ -1715,7 +1725,12 @@ mod window {
             content.addSubview(&view);
             window.setContentSize(clamp(view.frame().size));
             window.center();
-            Ok(Editor { window: Retained::into_raw(window), view: Retained::into_raw(view), factory: Retained::into_raw(factory) })
+            Ok(Editor {
+                window: Retained::into_raw(window),
+                view: Retained::into_raw(view),
+                factory: Retained::into_raw(factory),
+                aside: AtomicBool::new(false),
+            })
         }
 
         fn get(&self) -> Option<(&NSWindow, &NSView)> {
@@ -1742,12 +1757,27 @@ mod window {
 
         pub fn raise(&self) {
             if let Some((w, _)) = self.get() {
+                self.aside.store(false, Ordering::Relaxed);
                 w.makeKeyAndOrderFront(None);
             }
         }
 
         pub fn is_visible(&self) -> bool {
-            self.get().is_some_and(|(w, _)| w.isVisible())
+            self.get().is_some_and(|(w, _)| self.aside.load(Ordering::Relaxed) || w.isVisible())
+        }
+
+        /// Hides the window while SoundCraft asks something, or shows it again without making it key:
+        /// it floats above SoundCraft's windows, so it would cover the question. While the app is
+        /// inactive AppKit hides it anyway, so it comes back once the app is active.
+        pub fn set_aside(&self, aside: bool) {
+            let (Some(mtm), Some((w, _))) = (MainThreadMarker::new(), self.get()) else { return };
+            if aside && w.isVisible() {
+                self.aside.store(true, Ordering::Relaxed);
+                w.orderOut(None);
+            } else if !aside && self.aside.load(Ordering::Relaxed) && NSApplication::sharedApplication(mtm).isActive() {
+                self.aside.store(false, Ordering::Relaxed);
+                w.orderFront(None);
+            }
         }
 
         /// Takes the view out of the window and releases view, factory and window. Callers drain
@@ -1892,6 +1922,22 @@ mod tests {
         assert!(!link.has_view());
         assert!(link.take_edits().is_empty());
         link.set_param(1, 0.5);
+    }
+
+    #[test]
+    fn a_view_hears_of_a_value_the_host_sets() {
+        let code = |c: &[u8; 4]| u32::from_be_bytes(*c);
+        let Ok(inst) = Instance::new(code(b"aufx"), code(b"dely"), code(b"appl"), true) else {
+            eprintln!("AUDelay not installed; skipping");
+            return;
+        };
+        let link = inst.state_link();
+        link.listen(&[0, 1]);
+        // A Cocoa view listens to its unit's parameters in the same way.
+        let view = Listener::new(inst.unit, &[0, 1]).unwrap();
+        link.set_param(1, 0.4);
+        assert_eq!(view.edits().take(), vec![(1, 0.4)]);
+        view.dispose();
     }
 
     #[test]
