@@ -1,9 +1,11 @@
 # Batch track naming
 
-**Last updated:** 2026-12-11
+**Last updated:** 2026-12-24
 
 Select tracks, then choose **Batch Rename Tracks** from the Track menu or the track context menu
-in Edit, Mix or Track List. The shortcut is **Option+Shift+R** on macOS and **Alt+Shift+R** elsewhere.
+in Edit, Mix or Track List. In the Track List, focus a track and press **Shift+F10** to open its menu.
+On Mac keyboards that use F10 for volume, hold **Fn** or **Globe** as well.
+The direct shortcut is **Option+Shift+R** on macOS and **Alt+Shift+R** elsewhere.
 A context action on a selected track retains the selected group; on an unselected track it selects
 that track alone. Numbering follows session track order, including explicit command targets.
 
@@ -21,7 +23,10 @@ click Apply. All final names must be nonempty and unique,
 with at most 64 Unicode scalar values. Existing case-sensitive uniqueness rules are retained.
 Names are rejected rather than truncated. Final-set validation permits swaps and cycles between
 selected tracks, but a collision with an unselected track rejects the entire batch. Apply creates
-one Undo step and changes only track names; IDs, routing, folders, groups, playlists and media stay intact.
+one Undo step. It changes the selected track names and, for each renamed routing folder, the label
+on its summing bus. Bus labels follow the same rules as single-track rename. If two routing folders
+swap names, their buses swap names too. Track and bus IDs, routing, folder membership, groups,
+playlists, media and other I/O labels stay intact.
 Cancel, invalid requests, previews and no-op applications do not change the document or Undo history.
 If the session changes while the dialog is open, reopen it to review current targets. Successful
 New/Open/Close/Revert dismisses this dialog; failed operations and saves retain it.
@@ -44,12 +49,13 @@ counts scalars rather than user-perceived grapheme clusters; combining marks can
 
 This is a bounded track workflow. Range cropping, middle insertion, numbering at arbitrary positions,
 alphabetic numbering, regex, presets, clip/file renaming, and Score/MIDI context menu entries remain
-future work. A changed routing folder also renames its summing bus using the same unique-label policy as single-track rename, without changing bus IDs or routes. Other I/O labels are unchanged.
+future work.
 
 ## Revision history
 
 | Date | Change |
 |---|---|
+| 2026-12-24 | Documented the Track List keyboard menu and routing-folder bus names. |
 | 2026-12-11 | Ported the command and modal to the current command registry, dialog lifecycle and keyboard handling. |
 | 2026-10-24 | Retained duplicate-target rejection with the current shared target resolver. |
 | 2026-10-13 | Rebased the bounded preview/Apply workflow on current command and UI integration. |

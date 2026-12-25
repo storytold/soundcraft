@@ -165,10 +165,15 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
                 regular(11.5),
                 if shown { t.text } else { t.text_dim },
             );
-            if resp.clicked() {
+            if resp.has_focus() {
+                ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, t.text), egui::StrokeKind::Inside);
+            }
+            if resp.clicked() && !crate::widgets::context_menu_by_key(&resp) {
                 crate::edit_window::click_track(app, soundcraft_model::TrackId(id), ui.input(|i| i.modifiers), |s, t| !in_closed_folder(s, t));
             }
-            resp.context_menu(|ui| crate::batch_rename::context_menu(app, ui, TrackId(id), resp.id));
+            crate::widgets::context_menu(&resp, app.dialogs.open.is_none(), |ui| {
+                crate::batch_rename::context_menu(app, ui, TrackId(id), resp.id);
+            });
             track_reorder::begin(app, &resp, TrackId(id), view);
         }
         rows

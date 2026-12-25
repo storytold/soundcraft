@@ -343,6 +343,10 @@ mod tests {
 
     fn harness(mut app: SoundApp) -> egui_kittest::Harness<'static, SoundApp> {
         assert!(app.dialogs.open_for_command(&app.engine, "track.batch_rename"));
+        window(app)
+    }
+
+    fn window(app: SoundApp) -> egui_kittest::Harness<'static, SoundApp> {
         let mut h = egui_kittest::Harness::builder()
             .with_context_setup(crate::framework::install_headless)
             .with_size(egui::vec2(1200.0, 900.0))
@@ -356,6 +360,37 @@ mod tests {
             );
         h.run_steps(4);
         h
+    }
+
+    #[test]
+    fn track_list_keyboard_menu_returns_focus_after_escape_and_batch_rename() {
+        use egui::accesskit::Role;
+        use egui::{Key, Modifiers};
+        use egui_kittest::kittest::Queryable;
+
+        let mut h = window(app());
+        let selected = h.state().engine.session().edit.selected_tracks.clone();
+        h.get_by_role_and_label(Role::Button, "Snare").focus();
+        h.run_steps(1);
+        for key in [Key::Escape, Key::Enter] {
+            h.key_press_modifiers(Modifiers::SHIFT, Key::F10);
+            h.run_steps(3);
+            assert!(h.get_by_label("Batch Rename Tracks…").is_focused());
+            h.key_press(key);
+            h.run_steps(3);
+            if key == Key::Enter {
+                assert!(h.get_by_label("1. Replace").is_focused());
+                let Some(Dialog::BatchRenameTracks(d)) = &h.state().dialogs.open else { panic!("missing dialog") };
+                assert_eq!(d.tracks.len(), 2);
+                h.key_press(Key::Escape);
+                h.run_steps(3);
+            }
+            assert!(h.query_by_label("Batch Rename Tracks…").is_none());
+            assert!(h.get_by_role_and_label(Role::Button, "Snare").is_focused());
+            let session = h.state().engine.session();
+            assert_eq!(session.edit.selected_tracks, selected);
+            assert!(session.tracks.iter().map(|t| t.name.as_str()).eq(["Kick", "Snare", "Bass"]));
+        }
     }
 
     fn frame(ctx: &egui::Context, input: egui::RawInput, draw: impl FnMut(&mut egui::Ui)) {
