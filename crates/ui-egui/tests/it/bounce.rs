@@ -617,6 +617,38 @@ fn dragging_from_normalize_onto_dither_ticks_both_unless_dither_is_disabled() {
     assert!(!dither, "a disabled Dither keeps its value");
 }
 
+/// #3150: the status line names a plugin that dropped out of the bounce, and so it does for the
+/// commands that render at once.
+#[test]
+fn the_status_line_names_a_plugin_that_dropped_out_of_a_bounce() {
+    let dir = scratch("bounce-failed-plugin");
+    let mut h = harness();
+    let mut samples = vec![0.01_f32; 9_600];
+    samples[4_800..4_810].fill(3e38);
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![samples.clone(), samples] };
+    let app = h.state_mut();
+    app.engine = soundcraft_engine::Engine::default();
+    let s = app.engine.session_mut();
+    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Vox"));
+    let source = soundcraft_engine::io::add_source(s, "hot", audio, None, soundcraft_model::FileFormat::Wav);
+    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "hot", source, 0, 0, 9_600);
+    soundcraft_engine::edit::place_clip(s, track, clip);
+    app.run("mix.insert", json!({"track": track.0, "slot": 0, "plugin": "gain", "params": {"gain": 24.0}})).unwrap();
+    let says = "Gain on Vox put out invalid audio, so the rest was rendered without it.";
+
+    soundcraft_ui_egui::bounce::start(h.state_mut(), &json!({"path": dir.join("Mix.wav")}));
+    finish_bounce(&mut h);
+    let status = &h.state().ui.status;
+    assert!(status.starts_with(&format!("{says} Bounced Mix.wav (")), "{status}");
+    assert_eq!(&h.state().ui.announcement, status, "screen readers hear it");
+    for (command, params) in [("file.bounce_stems", json!({"dir": dir.join("stems")})), ("track.commit", json!({"tracks": [track.0]}))] {
+        h.state_mut().ui.say(String::new());
+        h.state_mut().run(command, params).unwrap();
+        assert_eq!((h.state().ui.status.as_str(), h.state().ui.announcement.as_str()), (says, says), "{command}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn record_shortcuts_do_not_discard_a_rendering_bounce() {
     for (name, modifiers, key) in [("command-space", egui::Modifiers::COMMAND, egui::Key::Space), ("f12", egui::Modifiers::NONE, egui::Key::F12)] {

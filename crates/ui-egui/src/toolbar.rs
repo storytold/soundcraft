@@ -28,7 +28,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     use craft_ui::bars::{Bar, BarKind};
     use craft_ui::contract::ShowContainer as _;
     Bar::new(crate::localization::text("Edit toolbar"), BarKind::Tool).show(ui, |ui, _| {
-        ui.spacing_mut().item_spacing.x = 8.0;
+        // Narrow gaps: with wider ones the groups do not fit a 13-inch MacBook's window (#2605).
+        ui.spacing_mut().item_spacing.x = 4.0;
         edit_modes(app, ui);
         zoom_group(app, ui);
         tools(app, ui);

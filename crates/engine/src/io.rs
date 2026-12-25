@@ -54,8 +54,8 @@ pub use record::{
     take_file_samples, take_header, take_into, take_part,
 };
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
-pub use render::{commit_track, consolidate, merge_to_stereo, name_part, refuse_longer, render_clip_gain, render_limit, sanitize_name};
-pub(crate) use render::{refuse_missing_audio, refuse_missing_clip, render_track_checked};
+pub use render::{FailedPlugin, commit_track, consolidate, merge_to_stereo, name_part, refuse_longer, render_clip_gain, render_limit, sanitize_name};
+pub(crate) use render::{note_failed_plugins, refuse_missing_audio, refuse_missing_clip, render_track_checked, report_failed_plugins};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::save_session_copy_to;
@@ -729,6 +729,8 @@ pub struct Bounce {
     integer: bool,
     enc: Option<craft_audio::FileEncoder<Out>>,
     reads: Vec<(soundcraft_model::SourceId, u64)>,
+    /// The plugins that dropped out in a pass already done.
+    failed_plugins: Vec<FailedPlugin>,
     /// The error that stopped the bounce. A later `step` returns it again instead of finishing a file that is
     /// missing the block that failed.
     failed: Option<EngineError>,
@@ -788,7 +790,7 @@ const CEILING_TOLERANCE_DB: f32 = 0.001;
 pub const LOUDNESS_TOLERANCE_LU: f32 = 0.5;
 
 /// A finished bounce: the size of its file and its levels (`lufs` and `true_peak_db` as written).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Bounced {
     pub bytes: u64,
     pub peak_db: f32,
@@ -798,6 +800,8 @@ pub struct Bounced {
     pub gain_db: f32,
     /// Set when the bounce was normalized to a loudness.
     pub loudness: Option<LoudnessOutcome>,
+    /// The plugins missing from part of it.
+    pub failed_plugins: Vec<FailedPlugin>,
 }
 
 /// Settings for the delivered mix; rendering and plugins stay at the session rate.
@@ -900,6 +904,7 @@ impl Bounce {
             enc: Some(enc),
             integer: opts.bit_depth != craft_audio::BitDepth::Float32,
             reads,
+            failed_plugins: Vec::new(),
             failed: None,
             #[cfg(not(target_arch = "wasm32"))]
             background_publication: false,
@@ -1007,6 +1012,7 @@ impl Bounce {
                             return Err(bounce_error("resampler did not deliver the planned frame count"));
                         }
                     }
+                    note_failed_plugins(&mut self.failed_plugins, &self.session, &self.render.failed_plugins(&self.session));
                     if !self.measuring {
                         return self.finish(live);
                     }
@@ -1196,6 +1202,7 @@ impl Bounce {
             true_peak_db: true_peak,
             gain_db: self.gain_db,
             loudness: self.outcome,
+            failed_plugins: std::mem::take(&mut self.failed_plugins),
         };
         let Some(enc) = self.enc.take() else { return Ok(Some(done)) };
         crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
@@ -1490,7 +1497,7 @@ mod bounce_publication_tests {
         job.publication = Some(std::thread::spawn(move || {
             gate.recv_timeout(std::time::Duration::from_secs(5)).map_err(|err| bounce_error(&err.to_string()))?;
             copy_new_bounce(&mut &b"completed mix"[..], &output, 13).map_err(|err| EngineError::Io(err.to_string()))?;
-            Ok(Bounced { bytes: 13, peak_db: 0.0, lufs: 0.0, true_peak_db: 0.0, gain_db: 0.0, loudness: None })
+            Ok(Bounced { bytes: 13, peak_db: 0.0, lufs: 0.0, true_peak_db: 0.0, gain_db: 0.0, loudness: None, failed_plugins: Vec::new() })
         }));
         assert!(job.step(|| false).unwrap().is_none());
         assert!(job.is_publishing());
@@ -1683,18 +1690,19 @@ fn file_id(path: &Path) -> Option<PathBuf> {
 /// Bounce one file per audio/instrument track (each soloed, so its sends and auxes are included)
 /// into `dir`. Returns the written paths.
 pub fn bounce_stems(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions) -> Result<Vec<String>> {
-    bounce_stems_with(e, dir, r, opts, false)
+    bounce_stems_with(e, dir, r, opts, false).map(|(files, _)| files)
 }
 
-/// [`bounce_stems`] in the main format, or folded down to stereo when `fold_stereo`.
-pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool) -> Result<Vec<String>> {
+/// [`bounce_stems`] in the main format, or folded down to stereo when `fold_stereo`. Also names the
+/// plugins missing from part of a stem, and those stems.
+pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool) -> Result<(Vec<String>, Vec<FailedPlugin>)> {
     let s = e.session();
     if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
         return Err(EngineError::BadParams("file.bounce_stems".into(), "bounces are limited to 4 hours".into()));
     }
     make_dir(dir)?;
     let ext = opts.format.extension();
-    let mut out = Vec::new();
+    let (mut out, mut failed) = (Vec::new(), Vec::<FailedPlugin>::new());
     let mut written: Vec<PathBuf> = Vec::new();
     let stems: Vec<(TrackId, String)> = s
         .tracks
@@ -1755,11 +1763,22 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         // destination does not require the stronger checks needed to replace existing media.
         let replace = writable_entry_found(&path);
         preflight_bounce_destination(e, &path, replace)?;
-        Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.with_replace(replace).run()?;
+        let done = Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.with_replace(replace).run()?;
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        for mut f in done.failed_plugins {
+            // An aux is in every stem that feeds it.
+            match failed.iter_mut().find(|known| known.place == f.place) {
+                Some(known) => known.files.push(file.to_string()),
+                None => {
+                    f.files.push(file.to_string());
+                    failed.push(f);
+                }
+            }
+        }
         out.push(path.to_string_lossy().into_owned());
         written.push(path);
     }
-    Ok(out)
+    Ok((out, failed))
 }
 
 impl From<StripNames> for soundcraft_model::AutoName {

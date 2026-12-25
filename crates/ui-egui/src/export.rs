@@ -122,12 +122,15 @@ impl SoundApp {
         self.take_editor_edits_for_export();
         let result = self.export_engine().execute(id, params).map_err(|error| error.to_string());
         match &result {
+            Ok(reply) => {
+                // (a copy that had to link an import's lost original says so)
+                self.say_warning(id, reply);
+                crate::bounce::explain_failed_plugins(self, reply);
+            }
             Err(error) => {
                 self.ui.say(crate::localization::error_text(error));
                 log::warn!("{id}: {error}");
             }
-            // (a copy that had to link an import's lost original says so)
-            Ok(done) => self.say_warning(id, done),
         }
         result
     }
