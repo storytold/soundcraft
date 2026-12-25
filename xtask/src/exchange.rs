@@ -2,11 +2,10 @@
 //! ours) through `soundcraft-cli`, saves and reopens it, and writes what came in as a page to compare
 //! with the other program. See `docs/exchange-tries/README.md`.
 
-use super::plugins::{Ended, Runner, SETTINGS, answer, cli, far_apart, read_wav, remove_run, remove_stopped_runs, work_folder};
+use super::plugins::{Ended, Runner, answer, cli, far_apart, read_wav, remove_run, remove_stopped_runs, work_folder};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 const USAGE: &str =
@@ -41,6 +40,10 @@ impl Options {
                 _ => song = Some(path(arg)?),
             }
         }
+        // It replaces what is there, which must not be the song or the session.
+        if !out.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
+            return Err(format!("--out needs a page whose name ends in .md\n{USAGE}"));
+        }
         Ok(Self { song: song.ok_or(USAGE)?, media, from, cli, out })
     }
 }
@@ -51,8 +54,8 @@ fn script(r: &Runner, from: Option<&Path>, commands: &[(&str, Value)]) -> Result
     let file = r.file("commands.txt");
     let lines: String = commands.iter().map(|(id, params)| format!("{id} {params}\n")).collect();
     std::fs::write(&file, lines).map_err(|e| format!("{}: {e}", file.display()))?;
-    let mut c = Command::new(&r.cli);
-    c.arg("script").arg(&file).current_dir(&r.dir).env("SOUNDCRAFT_CONFIG_DIR", r.file(SETTINGS)).env("SOUNDCRAFT_NO_PREFS", "0");
+    let mut c = r.command()?;
+    c.arg("script").arg(&file);
     if let Some(from) = from {
         c.arg("--in").arg(from);
     }
@@ -64,8 +67,9 @@ fn script(r: &Runner, from: Option<&Path>, commands: &[(&str, Value)]) -> Result
     }
 }
 
+/// The whole song: without a `start` only the time selection saved with a session would be rendered.
 fn bounce(to: &Path) -> (&'static str, Value) {
-    ("file.bounce_mix", json!({"path": to, "format": "wav", "bit_depth": "32f"}))
+    ("file.bounce_mix", json!({"path": to, "format": "wav", "bit_depth": "32f", "start": 0}))
 }
 
 /// A place or a length in samples, as minutes and seconds with the samples in brackets.
@@ -190,7 +194,10 @@ fn check(r: &Runner, o: &Options) -> Result<(), String> {
         let _ = writeln!(page, "\n## Markers\n\n- {}", marked.join("\n- "));
     }
     let names = |of: &Value| of.as_array().into_iter().flatten().filter_map(Value::as_str).map(without_folders).collect::<Vec<_>>();
-    let missed = left_out.iter().map(|i| format!("Track left out: {}", tracks[*i]["name"].as_str().unwrap_or_default()));
+    let missed = left_out.iter().map(|i| {
+        let text = |key: &str| tracks[*i][key].as_str().unwrap_or_default();
+        format!("Track left out: {} ({})", text("name"), without_folders(text("problem")))
+    });
     let notes: Vec<String> = missed.chain(names(&report["warnings"])).chain(names(&report["offline"])).collect();
     if !notes.is_empty() {
         page.push_str(
@@ -268,12 +275,19 @@ mod tests {
         }
     }
 
+    /// A session is saved with its time selection, and a bounce without a start renders only that.
+    #[test]
+    fn a_saved_selection_does_not_shorten_the_render() {
+        let (_, params) = bounce(Path::new("original.wav"));
+        assert_eq!((&params["start"], &params["end"]), (&json!(0), &Value::Null), "from the start to the end of the session");
+    }
+
     #[test]
     fn options_are_read() {
         let parse = |args: &[&str]| Options::parse(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>());
         let o = parse(&["song.aaf", "--media", "Audio", "--from", "song.scraft"]).unwrap();
         assert!(o.song.is_absolute() && o.song.ends_with("song.aaf") && o.media.unwrap().ends_with("Audio") && o.from.is_some());
-        for wrong in [&[][..], &["--media"], &["a.aaf", "b.aaf"], &["a.aaf", "--nope", "x"]] {
+        for wrong in [&[][..], &["--media"], &["a.aaf", "b.aaf"], &["a.aaf", "--nope", "x"], &["a.aaf", "--out", "a.aaf"]] {
             assert!(parse(wrong).is_err(), "{wrong:?}");
         }
     }

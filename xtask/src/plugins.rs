@@ -75,16 +75,23 @@ impl Runner {
         self.dir.join(name)
     }
 
-    /// `soundcraft-cli run`, starting from the session `from` and saving to `save`.
-    fn run(&self, from: Option<&str>, commands: &[(&str, Value)], save: Option<&str>, timeout: Duration) -> Result<Ended, String> {
+    /// `soundcraft-cli` in the run's folder, with settings of its own.
+    pub(super) fn command(&self) -> Result<Command, String> {
         let mut c = Command::new(&self.cli);
-        c.arg("run").current_dir(&self.dir).env("SOUNDCRAFT_CONFIG_DIR", self.file("settings")).env("SOUNDCRAFT_NO_PREFS", "0");
+        c.current_dir(&self.dir).env("SOUNDCRAFT_CONFIG_DIR", self.file(SETTINGS)).env("SOUNDCRAFT_NO_PREFS", "0");
         // The CLI runs in another folder: one named from here would be looked for there.
         for var in ["CLAP_PATH", "VST3_PATH"] {
             if let Some(folders) = std::env::var_os(var) {
                 c.env(var, whole_paths(&folders).map_err(|e| format!("{var}: {e}"))?);
             }
         }
+        Ok(c)
+    }
+
+    /// `soundcraft-cli run`, starting from the session `from` and saving to `save`.
+    fn run(&self, from: Option<&str>, commands: &[(&str, Value)], save: Option<&str>, timeout: Duration) -> Result<Ended, String> {
+        let mut c = self.command()?;
+        c.arg("run");
         if let Some(from) = from {
             c.arg("--in").arg(self.file(from));
         }
