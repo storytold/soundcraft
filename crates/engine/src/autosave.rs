@@ -475,6 +475,9 @@ struct Autosave {
     dir: PathBuf,
     lock: Option<std::fs::File>,
     copies: BTreeMap<SourceId, (Weak<SourceAudio>, String)>,
+    /// Copies of a write that failed without telling whether its snapshot is in the folder: they stay,
+    /// for the next try to use, until a snapshot that doesn't need them is written.
+    unsure: Vec<(Weak<SourceAudio>, String)>,
     next: u64,
     /// A recording's plan is in the folder.
     recording: bool,
@@ -516,7 +519,7 @@ impl Autosave {
                 let _ = std::fs::remove_file(dir.join(LOCK));
                 let _ = std::fs::remove_dir(&dir);
             })?;
-        Ok(Autosave { dir, lock: Some(lock), copies: BTreeMap::new(), next: 1, recording: false, anchor: None, midi: 0 })
+        Ok(Autosave { dir, lock: Some(lock), copies: BTreeMap::new(), unsure: Vec::new(), next: 1, recording: false, anchor: None, midi: 0 })
     }
 
     /// Write `session`, opened from the session file `origin`, and the plan of the `recording`
@@ -565,6 +568,7 @@ impl Autosave {
             let name = match self.copies.get(&src.id) {
                 Some((copy, name)) if copy.upgrade().is_some_and(|a| Arc::ptr_eq(&a, audio)) => name.clone(),
                 _ if written.contains_key(&Arc::as_ptr(audio)) => written.get(&Arc::as_ptr(audio)).cloned().unwrap_or_default(),
+                _ if let Some(name) = self.unsure_copy(audio) => name,
                 _ => {
                     let name = format!("{} {}.wav", sanitize_name(&src.name), next);
                     next += 1;
@@ -587,17 +591,14 @@ impl Autosave {
             let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
             create_folder(&audio_dir).and_then(|()| write_synced(&audio_dir.join(name), &bytes)).map_err(|err| io_error(&audio_dir, err))
         };
-        for (k, (name, audio)) in fresh.iter().enumerate() {
-            if let Err(err) = copy(name, audio) {
-                // The copies of a failed autosave are tracked nowhere, so no later cleanup would
-                // find them: remove them now (a streamed source that no longer decodes fails here).
-                for (done, _) in fresh.iter().take(k + 1) {
-                    let _ = std::fs::remove_file(audio_dir.join(done));
-                }
-                return Err(err);
-            }
+        // Until the snapshot naming them is in place nothing else knows of these copies: whatever ends the
+        // write before that takes them away again, or every try on a full disk would leave more of them.
+        // Their numbers are free again then, so one that can't be removed is written over by the next try.
+        let mut uncommitted = Uncommitted { dir: &audio_dir, names: Vec::new() };
+        for (name, audio) in &fresh {
+            uncommitted.names.push(name);
+            copy(name, audio)?;
         }
-        self.next = next;
         let origin_len = origin.and_then(|o| std::fs::metadata(o).ok()).map(|m| m.len().to_string()).unwrap_or_default();
         // The anchor of this snapshot goes down before it, beside that of the one it replaces: a
         // crash from here on leaves a snapshot with an anchor either way.
@@ -610,9 +611,27 @@ impl Autosave {
         write_atomically(&self.dir.join(LINKS), anchors.as_bytes())?;
         write_atomically(&self.dir.join(ORIGIN_LEN), origin_len.as_bytes())?;
         write_atomically(&self.dir.join(ORIGIN), origin.unwrap_or_default().as_bytes())?;
-        write_atomically(&self.dir.join(SESSION), text.as_bytes())?;
+        let file = self.dir.join(SESSION);
+        if let Err(err) = write_atomically(&file, text.as_bytes()) {
+            // A drive can report a failure for what it did (a network share that answers too late). Unless
+            // the folder is seen to hold another snapshot, or none, the copies this one names stay. (A
+            // drive that went away has no file either: the one written just before tells it apart.)
+            let not_there = match std::fs::read(&file) {
+                Ok(found) => found != text.as_bytes(),
+                Err(read) => read.kind() == std::io::ErrorKind::NotFound && self.dir.join(ORIGIN).is_file(),
+            };
+            if !not_there {
+                uncommitted.names.clear();
+                self.next = next;
+                self.unsure.extend(fresh.iter().map(|(name, audio)| (Arc::downgrade(audio), name.clone())));
+            }
+            return Err(err);
+        }
+        uncommitted.names.clear();
+        self.next = next;
         self.anchor = Some(anchor);
-        for (_, name) in std::mem::replace(&mut self.copies, copies).into_values() {
+        let unsure = std::mem::take(&mut self.unsure);
+        for (_, name) in std::mem::replace(&mut self.copies, copies).into_values().chain(unsure) {
             if !self.copies.values().any(|(_, kept)| *kept == name) {
                 let _ = std::fs::remove_file(audio_dir.join(name));
             }
@@ -633,6 +652,11 @@ impl Autosave {
         Ok(())
     }
 
+    /// The copy of `audio` among the [`Self::unsure`] ones.
+    fn unsure_copy(&self, audio: &Arc<SourceAudio>) -> Option<String> {
+        self.unsure.iter().find(|(copy, _)| copy.upgrade().is_some_and(|a| Arc::ptr_eq(&a, audio))).map(|(_, name)| name.clone())
+    }
+
     /// Delete the folder: the session closed with nothing left to recover.
     fn discard(mut self) {
         // The session first: killed halfway, a folder that lost only its origin would be offered
@@ -640,6 +664,20 @@ impl Autosave {
         let _ = std::fs::remove_file(self.dir.join(SESSION));
         self.lock = None;
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Audio copies in `dir` that no snapshot names yet: dropped, it removes them.
+struct Uncommitted<'a> {
+    dir: &'a Path,
+    names: Vec<&'a str>,
+}
+
+impl Drop for Uncommitted<'_> {
+    fn drop(&mut self) {
+        for name in &self.names {
+            let _ = std::fs::remove_file(self.dir.join(name));
+        }
     }
 }
 
@@ -3587,6 +3625,82 @@ mod tests {
         let after = state(&a);
         assert_eq!((after.0.len(), after.1.len()), (2, 2));
         assert!(after.0.contains(&before.0[0]));
+    }
+
+    /// The names of the audio copies in the autosave folder, sorted.
+    fn copies_in(a: &Autosave) -> Vec<String> {
+        let mut files: Vec<String> = std::fs::read_dir(a.dir.join("Audio Files"))
+            .map(|dir| dir.map(|f| f.unwrap().file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn autosaves_that_keep_failing_leave_no_copies_and_keep_the_last_one_whole() {
+        for blocked in ["links.tmp", "origin-length.tmp", "origin.tmp", "session.tmp"] {
+            let dir = Gone(folder(&format!("autosave-keeps-failing-{blocked}")));
+            let mut e = Engine::default();
+            record(&mut e, 0.5);
+            let root = dir.0.join("Autosave");
+            let mut a = Autosave::create(&root, "Song").unwrap();
+            let block = a.dir.join(blocked);
+            // The very first autosave fails: nothing stays of it.
+            std::fs::create_dir(&block).unwrap();
+            for _ in 0..3 {
+                a.write(e.session(), None, None).unwrap_err();
+                assert!(copies_in(&a).is_empty(), "{blocked}: {:?}", copies_in(&a));
+            }
+            std::fs::remove_dir(&block).unwrap();
+            a.write(e.session(), None, None).unwrap();
+            let last = copies_in(&a);
+            assert_eq!(last.len(), 1);
+
+            // One after a good one: only the copies of the good one stay, and it still opens with its audio.
+            std::fs::create_dir(&block).unwrap();
+            record(&mut e, 0.25);
+            let mut both = levels(&e);
+            both.sort_by(f32::total_cmp);
+            for _ in 0..3 {
+                a.write(e.session(), None, None).unwrap_err();
+                assert_eq!(copies_in(&a), last, "{blocked}");
+            }
+            let left = Leftover { dir: a.dir.clone(), name: "Song".into(), origin: None, saved: SystemTime::now(), recording: false };
+            let mut back = Engine::default();
+            assert!(recover(&mut back, &left).unwrap().is_empty(), "{blocked}: the last good autosave lost its audio");
+            assert_eq!(levels(&back), [0.5]);
+
+            // Once it can be written, both recordings are in it.
+            std::fs::remove_dir(&block).unwrap();
+            a.write(e.session(), None, None).unwrap();
+            assert_eq!(copies_in(&a).len(), 2);
+            let mut back = Engine::default();
+            assert!(recover(&mut back, &left).unwrap().is_empty(), "{blocked}");
+            let mut found = levels(&back);
+            found.sort_by(f32::total_cmp);
+            assert_eq!(found, both);
+        }
+    }
+
+    #[test]
+    fn copies_of_an_autosave_that_may_be_written_stay_and_are_used_again() {
+        // The session file neither takes the new snapshot nor tells which one it holds.
+        let dir = Gone(folder("autosave-unsure"));
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        let mut a = Autosave::create(&dir.0.join("Autosave"), "Song").unwrap();
+        std::fs::create_dir(a.dir.join(SESSION)).unwrap();
+        a.write(e.session(), None, None).unwrap_err();
+        let kept = copies_in(&a);
+        assert_eq!(kept.len(), 1);
+        for _ in 0..3 {
+            a.write(e.session(), None, None).unwrap_err();
+            assert_eq!(copies_in(&a), kept);
+        }
+        // A snapshot that doesn't need them takes them away.
+        std::fs::remove_dir(a.dir.join(SESSION)).unwrap();
+        a.write(Engine::default().session(), None, None).unwrap();
+        assert!(copies_in(&a).is_empty());
     }
 
     #[test]
