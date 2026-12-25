@@ -30,6 +30,7 @@ pub mod framework;
 pub mod icons;
 pub mod import;
 pub mod keymap;
+mod knob;
 pub mod localization;
 pub mod look;
 #[cfg(any(unix, windows))]
@@ -538,10 +539,15 @@ pub enum Gesture {
         track: TrackId,
         points: Vec<(Samples, f32)>,
     },
+    /// `start` is the value the point was grabbed at. `slid` turns on once the pointer has moved sideways from
+    /// `anchor`; until then the point keeps its time.
     Breakpoint {
         track: TrackId,
         param: soundcraft_model::AutoParam,
         at: Samples,
+        start: f32,
+        anchor: egui::Pos2,
+        slid: bool,
     },
     /// `slid` turns on once the pointer has moved sideways from `anchor_x`; until then the point keeps its time.
     GainPoint {
@@ -632,7 +638,13 @@ pub struct SoundApp {
     /// The edit selection when the record pass started. One changed by the end of the pass (a
     /// drag in the track area) counts as moved: Stop leaves it there too.
     record_selection: Option<Range>,
+    /// The record pass got to the start of `punch` at some time, also when the playhead was moved
+    /// back before it later: the pass ran through its range, so a take it couldn't read waits.
+    punch_reached: bool,
     recorder_failed: bool,
+    /// What the last Stop found wrong with a take's files, or met writing it (each as the status shows it, and the
+    /// words that say it), for the status of a stop the app makes on its own.
+    stop_note: Vec<(String, String)>,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
     /// Key presses of this pass that wait for the panels (`shortcuts::run_after_panels`).
@@ -657,11 +669,24 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// The last Stop couldn't read a take back, and its status says what becomes of it.
+    take_unread: bool,
+    /// The status Stop (or the failure that ended the recording) left about that take: a later fault
+    /// is said after it, replacing what an earlier one said there. Cleared with `take_unread`.
+    take_notice: Option<String>,
+    /// The recording that ended with `take_unread` ended since the input was last checked: a fault of
+    /// its disk that the recorder reports now is that recording's, and its status already says what
+    /// becomes of the take. Cleared by the first check of the input after that.
+    take_just_ended: bool,
+    /// The plan in `take_plan` isn't known to be in an autosave: the last write of it failed.
+    take_unsaved: bool,
     pub ui: UiState,
     /// The status text of the last invalid-parameter error from a document edit command, which
     /// a session replacement should clear. A later command error, an explicit status or a
     /// replacement resets it.
     document_command_status: Option<String>,
+    /// What the last save said about plugin settings it couldn't read, taken off the status line by one that reads them.
+    save_note: Option<String>,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.
@@ -720,6 +745,10 @@ pub struct SoundApp {
     host_modifiers: egui::Modifiers,
     /// Cancel that press before the next egui input pass, without a release click/drop.
     cancel_synthetic_pointer: bool,
+    /// The press that egui holds: where it went down, and the finger that did it.
+    held_press: Option<(egui::Pos2, Option<egui::TouchId>)>,
+    /// The input since the system took that finger back. It waits until egui holds nothing.
+    taken_back: Option<Vec<egui::Event>>,
     /// `ui.key` requests waiting for the framework's injected input to run.
     injected_acks: VecDeque<control::InjectedAck>,
     /// A key/text batch crossed its deadline after [`Self::raw_input_hook`] had already appended it
@@ -844,6 +873,8 @@ pub struct SoundApp {
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
     record_hint: Option<(f64, &'static str)>,
     pub quit_requested: bool,
+    /// The quit came over the control channel, where nobody is asked to save: unsaved work stays in its autosave.
+    pub(crate) quit_keeps_work: bool,
     pub(crate) bounce_close_pending: bool,
     /// The held close was answered in Save Changes (Don't Save): it quits without asking again.
     pub(crate) bounce_close_decided: bool,

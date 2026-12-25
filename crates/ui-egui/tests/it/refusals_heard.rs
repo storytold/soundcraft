@@ -42,6 +42,16 @@ fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
     }
 }
 
+/// Runs frames until `words` are said: a session is read on a thread of its own, which can take a while.
+fn run_until_said(h: &mut Harness<'_, SoundApp>, words: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    h.run_steps(2);
+    while saying(h, words).is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run_steps(1);
+    }
+}
+
 /// A template or a session that isn't there.
 fn gone() -> String {
     std::env::temp_dir().join("soundcraft-refusals-heard").join("Gone.scraft").to_string_lossy().into_owned()
@@ -81,7 +91,7 @@ fn a_refusal_from_a_dialog_or_a_menu_is_heard_in_the_interface_language() {
     // A recent session with a folder in its place.
     let mut h = harness(demo_engine(), |app| app.ui.language = Language::Spanish);
     dynamic::run(h.state_mut(), &dynamic::Action::OpenRecent(std::env::temp_dir().to_string_lossy().into_owned()));
-    h.run_steps(2);
+    run_until_said(&mut h, "no es un archivo normal");
     heard(&h, "no es un archivo normal");
     // Transpose, with nothing selected.
     let mut h = harness(demo_engine(), |app| {
@@ -125,7 +135,7 @@ fn a_refusal_of_the_window_itself_is_heard() {
     for (words, act) in refused {
         let mut h = harness(demo_engine(), |_| {});
         act(h.state_mut());
-        h.run_steps(2);
+        run_until_said(&mut h, words);
         assert_eq!(saying(&h, words).len(), 1, "{words}: {}", h.state().ui.status);
     }
 }
