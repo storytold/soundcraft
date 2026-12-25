@@ -168,6 +168,7 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
         })
         .collect();
     let mut changed = 0usize;
+    let before = sequence.notes.clone();
     for (i, n) in sequence.notes.iter_mut().enumerate().filter(|(i, _)| idx.contains(i)) {
         let (back, on) = room.get(i).copied().unwrap_or((0, i64::MAX));
         let key = (channel.map_or(n.channel, |x| x as u8), pitch.map_or(n.pitch, |x| x as u8), n.start);
@@ -193,6 +194,8 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
         changed += usize::from(new != *n);
         *n = new;
     }
+    // Only a start trim keeps the ends, and then the aftertouch keeps its time.
+    super::midi::pressure_follows(&mut sequence.ctrls, &before, &sequence.notes, start_add.is_some());
     let mut indices = sort_marked(&mut sequence, marked);
     if !store(e, id, sequence) {
         // Nothing was written, so the notes are where they were.

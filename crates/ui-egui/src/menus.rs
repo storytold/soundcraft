@@ -36,6 +36,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.clip_list_view", "Clip List", "View > Other Displays > Clip List", None),
     ("window.narrow_mix", "Narrow Mix", "View > Narrow Mix", Some("Cmd+Alt+M")),
     ("file.import_audio.cancel", "Cancel Import", "", None),
+    ("session.open.cancel", "Cancel Opening Session", "", None),
     ("window.session_info", "Session Info", "", None),
     ("window.audio_health", "Session Audio Health", "", None),
     ("window.about", "About SoundCraft", "", None),
@@ -123,8 +124,13 @@ pub fn ui_aliases() -> Vec<(&'static str, &'static str)> {
     v.extend(mix_view_aliases().iter().copied());
     v.extend(AUDIOSUITE.iter().map(|(p, _)| (*p, "audiosuite.process")));
     v.extend(MENU_WINDOWS.iter().copied());
+    v.extend(RULER_ITEMS.iter().copied());
     v
 }
+
+/// The items for the rulers whose own name is a submenu of the reference menu.
+const RULER_ITEMS: &[(&str, &str)] =
+    &[("View > Rulers > Tempo > Tempo Ruler", "view.ruler"), ("View > Rulers > Key Signature > Key Signature Ruler", "view.ruler")];
 
 /// The Mix Window Views leaves the Mix window implements. Object, Analog Saturation and Delay
 /// Compensation are left out: their menu items stay disabled until the behaviour exists.
@@ -218,6 +224,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "clip.auto_rename",
     "clip.rename",
     "clip.loop",
+    "clip.elastic_properties",
 ];
 
 /// Shared menu hierarchy for egui and native desktop hosts.
@@ -335,6 +342,16 @@ pub fn tree() -> Vec<MenuNode> {
         let label = "Merge into Stereo";
         let at = track.children.iter().position(|n| n.path == "Track > Split into Mono").map_or(track.children.len(), |i| i + 1);
         track.children.insert(at, MenuNode { label: label.into(), path: format!("Track > {label}"), children: Vec::new() });
+    }
+    // Not in the observed catalog: these two rulers share their name with a submenu, so the ruler's
+    // own item leads it.
+    if let Some(rulers) = roots.iter_mut().find(|n| n.path == "View").and_then(|n| n.children.iter_mut().find(|n| n.path == "View > Rulers")) {
+        for (path, _) in RULER_ITEMS {
+            let Some((menu, label)) = path.rsplit_once(" > ") else { continue };
+            if let Some(menu) = rulers.children.iter_mut().find(|n| n.path == menu) {
+                menu.children.insert(0, MenuNode { label: label.into(), path: path.to_string(), children: Vec::new() });
+            }
+        }
     }
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
@@ -615,6 +632,8 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
         match id {
             Some("setup.preferences") => preferences_menu_enabled(app),
             Some(CLIP_GAIN_DIALOG_COMMAND) => crate::dialogs::selected_audio_clip(&app.engine).is_some(),
+            // Chosen with nothing selected it says "Select an audio clip." (see `menu_only`), as with some other clips selected.
+            Some(i @ "clip.elastic_properties") => !app.engine.blocked_while_recording(i),
             Some(i)
                 if i.starts_with("window.")
                     || i.starts_with("view.mix_section")
@@ -683,10 +702,10 @@ fn ruler_id(label: &str) -> &'static str {
         "Timecode" => "timecode",
         "Feet+Frames" => "feet_frames",
         "Samples" => "samples",
-        "Tempo" => "tempo",
+        "Tempo" | "Tempo Ruler" => "tempo",
         "Meter" => "meter",
         "Markers" => "markers",
-        "Key Signature" => "key",
+        "Key Signature" | "Key Signature Ruler" => "key",
         "Chord Symbols" => "chords",
         _ => "",
     }
@@ -935,6 +954,10 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         "event.tempo_scale" => open_tempo_op(app, "scale"),
         "event.tempo_stretch" => open_tempo_op(app, "stretch"),
         "track.playlist_delete_unused" => crate::dialogs::delete_playlists::say_none(app),
+        // Shows what the command returns in the Session Info window.
+        "file.get_info" => app.ui.show_session_info = true,
+        // Its dialog had no clip to show, and without one the command would reset the clips.
+        "clip.elastic_properties" => app.ui.say(app.ui.language.text("Select an audio clip.").to_owned()),
         // The amount is chosen in the MIDI Operations window.
         "event.change_velocity" => {
             app.ops.midi_op = "change velocity".into();
@@ -942,6 +965,11 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         }
         // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
         "view.zoom_toggle" => crate::edit_window::zoom_toggle_to_track_area(app),
+        // How the lengths change is chosen in the MIDI Operations window.
+        "event.change_duration" => {
+            app.ops.midi_op = "change duration".into();
+            app.ui.show_midi_ops = true;
+        }
         _ => return false,
     }
     true
@@ -1146,6 +1174,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             crate::import::cancel_imports(app);
             json!({"cancelled": busy})
         }
+        "session.open.cancel" => json!({"cancelled": crate::opening::cancel(app)}),
         "window.session_info" => toggle(&mut app.ui.show_session_info),
         "window.audio_health" => {
             app.audio_health_report = None;

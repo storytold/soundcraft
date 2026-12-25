@@ -96,7 +96,7 @@ fn undo_steps(h: &Harness<'_, SoundApp>) -> usize {
     h.state().engine.undo_history().len()
 }
 
-/// Kick's EQ 7-Band window, with Input at 6 dB and HPF Slope on its last choice.
+/// Kick's EQ 7-Band window, with Input at 6 dB and Low Cut Slope on its last choice.
 fn kick_eq() -> (Harness<'static, SoundApp>, TrackId) {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
@@ -135,17 +135,37 @@ fn alt_drag_leaves_a_plugin_window_slider_where_it_is() {
 
 #[test]
 fn alt_click_returns_a_plugin_window_choice_to_its_default_without_opening_the_list() {
-    let (mut h, kick) = kick_eq();
-    let slope = param("eq_7band", "hpf_slope");
-    assert_ne!(slope.default, slope.max);
-    let combo = h.get_by_role_and_label(Role::ComboBox, "HPF Slope").rect();
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let kind = param("eq_1band", "type");
+    app.run("mix.insert", json!({"track": kick.0, "slot": 4, "plugin": "eq_1band"})).unwrap();
+    app.run("mix.insert_param", json!({"track": kick.0, "slot": 4, "param": "type", "value": kind.max})).unwrap();
+    app.engine.end_merge();
+    app.ui.plugin_windows = vec![(kick, 4)];
+    let mut h = harness(app);
+    assert_ne!(kind.default, kind.max);
+    let combo = h.get_by_role_and_label(Role::ComboBox, "Type").rect();
     let steps = undo_steps(&h);
     alt_press(&mut h, combo.center(), 0.0);
-    assert_eq!(insert_param(&h, kick, 0, slope), slope.default, "Alt-click did not return HPF Slope to its default");
+    assert_eq!(insert_param(&h, kick, 4, kind), kind.default, "Alt-click did not return Type to its default");
     assert!(!egui::Popup::is_any_open(&h.ctx), "Alt-click opened the list");
     assert_eq!(undo_steps(&h), steps + 1, "Alt-click is not one undo step");
     h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(insert_param(&h, kick, 0, slope), slope.max, "Undo did not bring HPF Slope back");
+    assert_eq!(insert_param(&h, kick, 4, kind), kind.max, "Undo did not bring Type back");
+}
+
+#[test]
+fn alt_click_returns_an_eq_slope_to_its_default() {
+    let (mut h, kick) = kick_eq();
+    let slope = param("eq_7band", "hpf_slope");
+    assert_ne!(slope.default, slope.max);
+    let steepest = h.get_by_role_and_label(Role::RadioButton, "24 dB/oct, Low Cut Slope").rect();
+    let steps = undo_steps(&h);
+    alt_press(&mut h, steepest.center(), 0.0);
+    assert_eq!(insert_param(&h, kick, 0, slope), slope.default, "Alt-click did not return the slope to its default");
+    assert_eq!(undo_steps(&h), steps + 1, "Alt-click is not one undo step");
+    h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(insert_param(&h, kick, 0, slope), slope.max, "Undo did not bring the slope back");
 }
 
 #[test]

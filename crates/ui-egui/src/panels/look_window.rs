@@ -70,13 +70,14 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    egui::Window::new(RichText::new(text("Appearance")).font(bold(13.0)))
+    let shown = egui::Window::new(RichText::new(text("Appearance")).font(bold(13.0)))
         .id(egui::Id::unique("Appearance"))
         .open(&mut open)
         .default_size(vec2(700.0, 540.0))
         .min_size(vec2(520.0, 380.0))
         .resizable(true)
         .show(ctx, |ui| body(app, ui));
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.extra.show_ui_customization = open;
 }
 
@@ -100,8 +101,6 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui) {
 }
 
 fn sidebar(app: &mut SoundApp, ui: &mut egui::Ui, current: usize) {
-    // The selected entry sits on the accent, where the ordinary text colour is hard to read.
-    ui.visuals_mut().selection.stroke.color = crate::theme::builtin_tokens(crate::look::showing()).on_selection;
     ui.add_space(4.0);
     ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
         for (i, s) in SECTIONS.iter().enumerate() {
