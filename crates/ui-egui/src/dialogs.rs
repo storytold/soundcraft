@@ -129,6 +129,14 @@ pub enum Dialog {
     Fades {
         shape: String,
     },
+    // Clip › Elastic Properties: the audio clips it is for and their ratio, None while they differ. `opened` is the ratio
+    // it opened with, `refused` the last one the command turned down, with the reason.
+    Elastic {
+        clips: Vec<ClipId>,
+        ratio: Option<f64>,
+        opened: Option<f64>,
+        refused: Option<(f64, String)>,
+    },
     StripSilence {
         threshold: f64,
         min_ms: f64,
@@ -301,6 +309,8 @@ pub struct Dialogs {
     return_focus: Option<egui::Id>,
     /// The group an open Create Group dialog copies: its OK makes the copy, with the group's other settings.
     duplicate_of: Option<GroupId>,
+    /// The reason a ratio was refused, as Elastic Properties put it on the status line (see [`forget_refusal`]).
+    refusal: Option<String>,
     /// The layer of the floating window drawn last frame, so the shortcuts can tell its own
     /// controls from the rest of the app's.
     pub(crate) floating_layer: Option<egui::LayerId>,
@@ -359,6 +369,7 @@ impl Dialogs {
             Dialog::TempoChange { .. } => "tempo_change",
             Dialog::Spot(_) => "spot",
             Dialog::Fades { .. } => "fades",
+            Dialog::Elastic { .. } => "elastic_properties",
             Dialog::StripSilence { .. } => "strip_silence",
             Dialog::StripSilenceRename { .. } => "strip_silence_rename",
             Dialog::AutoRename { .. } => "auto_rename",
@@ -402,6 +413,7 @@ impl Dialogs {
                     | Dialog::DeleteTracks { .. }
                     | Dialog::DeletePlaylists { .. }
                     | Dialog::AutoRename { .. }
+                    | Dialog::Elastic { .. }
                     | Dialog::Spot(_)
                     | Dialog::Group { .. }
                     | Dialog::MidiInputFilter { .. }
@@ -525,6 +537,7 @@ impl Dialogs {
                     | Dialog::RenameClip { .. }
                     | Dialog::ClipGain { .. }
                     | Dialog::AutoRename { .. }
+                    | Dialog::Elastic { .. }
             )
         ) {
             self.open = None;
@@ -569,7 +582,8 @@ impl Dialogs {
     /// duplicated meanwhile brings a plugin that plays the same file). Clips and files a command took away leave its
     /// lists, so Remove sends only ids that are still there, and the question closes when none is left. The plugins the
     /// question was asked about change only with its words, so a command that puts other plugins under the same words
-    /// still makes Remove ask again.
+    /// still makes Remove ask again. Elastic Properties closes when a clip it is for is gone, as OK would pass over that
+    /// one without a word; with all of them there, it takes a refused ratio again: they may have room for it now.
     pub(crate) fn session_changed(&mut self, s: &Session) {
         match &mut self.open {
             Some(Dialog::MemoryLocation(l)) => l.recheck(s),
@@ -591,6 +605,12 @@ impl Dialogs {
                     }
                 }
             }
+            Some(Dialog::Elastic { clips, refused, .. }) => {
+                *refused = None;
+                if clips.iter().any(|id| audio_clip(s, *id).is_none()) {
+                    self.open = None;
+                }
+            }
             _ => {}
         }
     }
@@ -602,6 +622,18 @@ impl Dialogs {
         let Some((_, first)) = clips.iter().find_map(|id| s.find_clip(*id)) else { return false };
         let names = first.auto_name.and_then(|k| s.auto_names.get(&k)).map_or_else(StripNames::default, StripNames::from);
         self.set(Dialog::AutoRename { clips, names });
+        true
+    }
+
+    /// Clip › Elastic Properties for the audio clips among the selected ones, filled in with their ratio when they share
+    /// one. False when there is no audio clip.
+    fn open_elastic(&mut self, e: &Engine) -> bool {
+        let ids = soundcraft_engine::cmd::clip_ids_param(e, &json!({}));
+        let (clips, ratios): (Vec<_>, Vec<_>) =
+            ids.into_iter().filter_map(|id| Some((id, soundcraft_engine::cmd::elastic_ratio(e.session(), id)?))).unzip();
+        let Some(&first) = ratios.first() else { return false };
+        let ratio = ratios.iter().all(|r| (r - first).abs() < 1e-9).then_some(first);
+        self.set(Dialog::Elastic { clips, ratio, opened: ratio, refused: None });
         true
     }
 
@@ -731,6 +763,7 @@ impl Dialogs {
                 Dialog::ScoreSetup { title: s.title, composer: s.composer, bars_per_system: s.bars_per_system, show_track_names: s.show_track_names }
             }
             "clip.auto_rename" => return self.open_auto_rename(e, e.session().edit.selected_clips.clone()),
+            "clip.elastic_properties" => return self.open_elastic(e),
             "clip.rename" => {
                 let target = soundcraft_engine::cmd::clip_ids_param(e, &json!({})).first().and_then(|id| e.session().find_clip(*id));
                 let Some((_, clip)) = target else { return false };
@@ -1108,6 +1141,12 @@ fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
         // A track preset saved or loaded without audio one of its plugins plays (the Sampler's
         // sample, an IR Reverb's impulse response) says which, rather than look complete.
         app.ui.say(crate::localization::error_text(warning));
+    } else if cmd == "clip.elastic_properties" {
+        match v["skipped"].as_u64().unwrap_or(0) {
+            0 => {}
+            1 => app.ui.say(crate::localized_format!("1 clip was not stretched: its audio file is missing")),
+            n => app.ui.say(crate::localized_format!("{n} clips were not stretched: their audio files are missing", n = n)),
+        }
     }
 }
 
@@ -1248,6 +1287,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::Spot(spot) if spot.copies() => "Spot Copy",
         Dialog::Spot(_) => "Spot",
         Dialog::Fades { .. } => "Fades",
+        Dialog::Elastic { .. } => "Elastic Properties",
         Dialog::StripSilence { .. } => "Strip Silence",
         Dialog::StripSilenceRename { .. } | Dialog::AutoRename { .. } => "Rename Selected Clips",
         Dialog::Group { id: None, .. } => "Create Group",
@@ -1273,6 +1313,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     setup_forms::finish(app);
     setup_forms::close_stale(app);
+    forget_refusal(app, ctx);
     let Some(mut d) = app.dialogs.open.take() else {
         no_dialog_open(app, ctx);
         return;
@@ -1507,6 +1548,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 Dialog::Number { .. }
                 | Dialog::TempoChange { .. }
                 | Dialog::Fades { .. }
+                | Dialog::Elastic { .. }
                 | Dialog::Session { .. }
                 | Dialog::MidiInputFilter { .. }
                 | Dialog::ScoreSetup { .. }
@@ -1689,7 +1731,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
-        keep = run_dialog_action(app, &d, &cmd, params);
+        keep = run_dialog_action(app, &mut d, &cmd, params);
     }
     // A publication began before the save: it is refused, so what waited on it is dropped. Say so.
     if saving && crate::bounce::publishing(app) && app.dialogs.after_save.take().is_some() {
@@ -1705,6 +1747,20 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         ctx.memory_mut(|m| m.data.remove::<String>(attribute_preset_outcome_key()));
     }
     setup_forms::close_stale(app);
+    forget_refusal(app, ctx);
+}
+
+/// Takes the reason a ratio was refused off the status line once its dialog is gone: it closed, also by Undo or another
+/// session, or another took its place.
+fn forget_refusal(app: &mut SoundApp, ctx: &egui::Context) {
+    if matches!(app.dialogs.open, Some(Dialog::Elastic { refused: Some(_), .. })) {
+        return;
+    }
+    if app.dialogs.refusal.take().is_some_and(|why| why == app.ui.status) {
+        app.ui.status.clear();
+        // The status line was drawn before the dialogs.
+        ctx.request_repaint();
+    }
 }
 
 /// Quitting without saving: the session still being read isn't opened. (Save can still be backed out of.)
@@ -1729,7 +1785,7 @@ fn run_after_save(app: &mut SoundApp) {
 }
 
 /// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open.
-fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -> bool {
+fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, params: Value) -> bool {
     if cmd == "file.import_audio" {
         // Decoded in the background so a long file doesn't freeze the app (#597).
         crate::import::start(app, params);
@@ -1744,6 +1800,14 @@ fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -
         Ok(v) => report(app, cmd, &v),
         Err(e) => {
             app.ui.status = crate::localization::error_text(&e);
+            // Elastic Properties stays open too, with the reason under its field: the clips can't be stretched that far.
+            if let Dialog::Elastic { ratio: Some(ratio), refused, .. } = d {
+                let why = crate::mix_window::drop_notice::reason(&e);
+                app.ui.say(why.clone());
+                app.dialogs.refusal = Some(why.clone());
+                *refused = Some((*ratio, why));
+                return true;
+            }
             // A floating window (Strip Silence) stays open as it does on success, so the selection or settings can be
             // corrected. A group the command refuses (a name already in use) keeps its form, so what was typed and
             // ticked can be corrected instead of entered again.
@@ -2561,7 +2625,9 @@ mod tests {
     #[test]
     fn a_command_with_nothing_to_ask_about_keeps_the_pending_save_action() {
         let e = Engine::default();
-        for id in ["track.playlist_delete_unused", "track.delete", "clip.clear", "clip.rename", "clip.loop", "clip.auto_rename"] {
+        for id in
+            ["track.playlist_delete_unused", "track.delete", "clip.clear", "clip.rename", "clip.loop", "clip.auto_rename", "clip.elastic_properties"]
+        {
             let mut d = Dialogs { after_save: Some(("app.quit".into(), json!({}))), ..Dialogs::default() };
             assert!(!d.open_for_command(&e, id), "{id}");
             assert!(d.after_save.is_some(), "{id}");
@@ -2854,6 +2920,16 @@ mod tests {
         e.execute("track.duplicate", &json!({"track": keys.0})).unwrap();
         d.session_changed(e.session());
         assert!(message(&d).contains(" These plugins lose the audio they play: Sampler on Keys, Sampler on "), "{}", message(&d));
+    }
+
+    #[test]
+    fn elastic_properties_closes_when_a_clip_it_is_for_is_removed() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let clips = ["Pad", "Bass"].map(|t| app.engine.session().track_by_name(t).unwrap().clips()[0].id);
+        app.run("edit.select", json!({"clips": clips})).unwrap();
+        assert!(app.dialogs.open_for_command(&app.engine, "clip.elastic_properties"));
+        app.run("edit.clear", json!({"clips": [clips[1]]})).unwrap();
+        assert_eq!(app.dialogs.open_name(), None);
     }
 
     #[test]

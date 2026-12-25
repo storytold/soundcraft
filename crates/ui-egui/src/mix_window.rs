@@ -10,7 +10,7 @@ use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, p
 use serde_json::json;
 use soundcraft_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
-mod drop_notice;
+pub(crate) mod drop_notice;
 mod insert_drag;
 mod instrument_drag;
 mod modifiers;

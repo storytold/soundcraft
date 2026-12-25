@@ -513,6 +513,8 @@ impl SoundApp {
             None => plan.clone(),
         };
         let (placed, kept) = soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &placing, takes);
+        // The takes are placed outside the command path, and can overwrite a clip an open dialog is for.
+        self.dialogs.session_changed(self.engine.session());
         // A pass stopped before its range, a punch or a loop (still in the pre-roll), that never
         // reached it: its takes hold nothing to place, so an unreadable file there leaves no take
         // waiting. One moved back before the range after it got there did run through it.
