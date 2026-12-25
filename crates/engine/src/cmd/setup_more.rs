@@ -674,8 +674,13 @@ fn import_groups(s: &mut Session, other: &Session, came: impl Iterator<Item = (u
             continue;
         }
         // A damaged file can hold any character: kept, such letters would never run out.
-        let taken = !group.letter.is_ascii_lowercase() || s.groups.iter().any(|g| g.letter == group.letter);
-        let free = if taken { free_group_letter(s) } else { Some(group.letter) };
+        let held = |groups: &[Group], c: char| groups.iter().any(|g| g.letter == c);
+        let free = if group.letter.is_ascii_lowercase() && !held(&s.groups, group.letter) {
+            Some(group.letter)
+        } else {
+            // One that has to move leaves the letters of the file's other groups to them, where it can.
+            ('a'..='z').find(|c| !held(&s.groups, *c) && !held(&other.groups, *c)).or_else(|| free_group_letter(s))
+        };
         // Out of letters, a group shares the last one, as a new group does, and names may repeat too: looking for a free
         // one among any number of groups in a file could take minutes.
         let name = if free.is_some() && s.groups.iter().any(|g| g.name == group.name) {
@@ -1246,6 +1251,25 @@ mod tests {
         assert!(!e.session().groups[1].active);
         e.execute("track.group_suspend_all", &json!({})).unwrap();
         assert!(e.session().groups.iter().all(|g| g.active));
+    }
+
+    /// Only the group whose letter is taken here gets another one: it doesn't push the file's other groups along.
+    #[test]
+    fn import_session_data_keeps_the_group_letters_that_are_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = crate::demo::demo_engine();
+        donor.session_mut().groups.clear();
+        for (name, tracks) in [("Drums", ["Kick", "Snare"]), ("Low", ["Kick", "Bass"]), ("Music", ["Keys", "Pad"])] {
+            donor.execute("track.group", &json!({"name": name, "tracks": tracks})).unwrap();
+        }
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"count": 2})).unwrap();
+        e.execute("track.group", &json!({"name": "Mine", "tracks": "all"})).unwrap();
+        e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+        let groups: Vec<_> = e.session().groups.iter().map(|g| (g.name.as_str(), g.letter)).collect();
+        assert_eq!(groups, [("Mine", 'a'), ("Drums", 'd'), ("Low", 'b'), ("Music", 'c')]);
     }
 
     /// A damaged file can hold any character as a group's letter: only a to z come in.
