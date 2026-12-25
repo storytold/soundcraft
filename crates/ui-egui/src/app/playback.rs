@@ -1858,7 +1858,9 @@ mod tests {
         app.engine.transport.recording = true;
         app.engine.transport.position = 24_000;
         app.run("mix.record_safe", json!({"track": track})).unwrap();
+        app.handle_transport(1.0 / 60.0);
         assert!(app.engine.transport.recording, "the pass goes on");
+        assert!(app.take_plan.as_ref().is_some_and(|plan| plan.takes.iter().any(|t| t.track == track)), "its take is still being recorded");
         app.engine.transport.position = 48_000;
         app.stop_play();
 

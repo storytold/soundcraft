@@ -27,12 +27,12 @@ pub(crate) fn mark_solo_safe(ui: &Ui, resp: &Response, lit: bool) {
     resp.ctx.accesskit_node_builder(resp.id, |node| node.set_description(safe));
 }
 
-/// The sign on the Record button of a track in Record Safe: a grey ring with a line through it in place
+/// The sign on the Record button of a track in Record Safe: a ring with a line through it in place
 /// of the red dot, so it doesn't rest on colour alone.
 pub(crate) fn paint_record_safe(p: &Painter, center: egui::Pos2, radius: f32) {
     let t = Tokens::current();
-    // Dim text alone is too faint on the Edit window's keys in Dark.
-    let stroke = Stroke::new(1.5, t.text_dim.lerp_to_gamma(t.text, 0.5));
+    // Dimmer text is too faint on the Edit window's keys in Dark, most of all under the pointer.
+    let stroke = Stroke::new(1.5, t.text);
     p.circle_stroke(center, radius, stroke);
     let d = vec2(radius, -radius) * std::f32::consts::FRAC_1_SQRT_2;
     p.line_segment([center - d, center + d], stroke);
