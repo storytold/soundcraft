@@ -352,6 +352,9 @@ pub fn tree() -> Vec<MenuNode> {
             }
         }
     }
+    // Not in the incumbent catalog either: hopping from marker to marker (#2893).
+    insert_path(&mut roots, "Event > Go to Next Marker");
+    insert_path(&mut roots, "Event > Go to Previous Marker");
     add_insert_sections(&mut roots);
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
@@ -603,7 +606,17 @@ const UNUSED: &str = "nothing uses this setting yet";
 /// yet, with what is missing: they say so on hover, as the catalog's placeholders do, and
 /// `ui.menu.invoke` refuses them. Search leaves them out too. (The Solo Mode leaves for AFL, PFL and
 /// Momentary are refused the same way, by `unavailable_solo_mode`.)
-pub(crate) const NOT_AVAILABLE_YET: &[(&str, &str)] = &[("View > Mix Window Views > Object", "object routing isn't implemented")];
+const NOT_AVAILABLE_YET: &[(&str, &str)] = &[
+    ("View > Mix Window Views > Object", "object routing isn't implemented"),
+    ("Options > Markers Follow Edit", "edits don't move markers yet"),
+    ("View > Marker Displays > Folder Lines", "folder tracks don't show marker lines yet"),
+    ("View > Marker Displays > Ruler Lane Color", "marker rulers have no lane color yet"),
+];
+
+/// Whether the menu leaf at `path` is kept for a feature that isn't implemented yet.
+pub(crate) fn is_not_available_yet(path: &str) -> bool {
+    NOT_AVAILABLE_YET.iter().any(|(p, _)| *p == path)
+}
 
 /// Whether the menu leaf `path`, which runs command `id`, is disabled for good and says "Not
 /// available yet." on hover.
@@ -621,7 +634,11 @@ pub fn unavailable(id: &str, path: &str) -> Option<String> {
 fn unavailable_parts<'a>(id: &'a str, path: &'a str) -> Option<(&'a str, &'static str)> {
     let command = NOT_IMPLEMENTED.iter().find(|(c, _)| *c == id).map(|(_, why)| (id, *why));
     command
-        .or_else(|| NOT_AVAILABLE_YET.iter().find(|(p, _)| *p == path).map(|(_, why)| (path, *why)))
+        .or_else(|| {
+            // `ui.menu.invoke` may name only the command. Mix Window Views share one, which works for the others.
+            let named = |leaf: &str| path.is_empty() && id != "view.mix_section" && catalog::implemented_by(leaf, &[]).as_deref() == Some(id);
+            NOT_AVAILABLE_YET.iter().find(|(leaf, _)| *leaf == path || named(leaf)).map(|(leaf, why)| (*leaf, *why))
+        })
         .or_else(|| unavailable_solo_mode(path).then_some((path, SOLO_MODE_UNAVAILABLE)))
 }
 
@@ -649,6 +666,10 @@ pub fn command_for_path(path: &str, extra: &[(&str, &str)]) -> Option<String> {
 
 /// Enabled and checked state shared by all menu presentations.
 pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) {
+    // Not checked either, even when an older session has the switch on: it does nothing.
+    if is_not_available_yet(path) {
+        return (false, false);
+    }
     let enabled = if app.ui.show_preferences || says_not_available_yet(path, id) {
         false
     } else {
@@ -2029,6 +2050,39 @@ mod tests {
         let listed: BTreeSet<&str> = NOT_IMPLEMENTED.iter().filter(|(_, why)| *why == UNUSED).map(|(id, _)| *id).collect();
         let said: BTreeSet<&str> = soundcraft_engine::command_specs().iter().filter(|c| c.params.contains(UNUSED)).map(|c| c.id).collect();
         assert_eq!(listed, said);
+    }
+
+    /// Next and Previous Marker would end a take, so their menu items are off while one is recorded.
+    #[test]
+    fn marker_steps_are_off_while_recording() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        for path in ["Event > Go to Next Marker", "Event > Go to Previous Marker"] {
+            let id = command_for_path(path, &ui_aliases());
+            app.engine.transport.recording = false;
+            assert!(item_state(&app, path, id.as_deref()).0, "{path}");
+            app.engine.transport.recording = true;
+            assert!(!item_state(&app, path, id.as_deref()).0, "{path}");
+        }
+    }
+
+    /// #2895: three marker switches changed nothing you see, so their menu items are off and say so.
+    #[test]
+    fn marker_options_that_do_nothing_are_not_available() {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("options.markers_follow_edit", &json!({"value": true})).unwrap();
+        let app = SoundApp::new(engine, None, Services::default());
+        let state = |path: &str| item_state(&app, path, command_for_path(path, &ui_aliases()).as_deref());
+        for path in ["Options > Markers Follow Edit", "View > Marker Displays > Folder Lines", "View > Marker Displays > Ruler Lane Color"] {
+            let id = command_for_path(path, &ui_aliases()).expect(path);
+            assert_eq!(state(path), (false, false), "{path}");
+            assert!(says_not_available_yet(path, Some(&id)), "{path} says why on hover");
+            assert!(unavailable(&id, path).is_some(), "`ui.menu.invoke` refuses {path}");
+            assert!(unavailable(&id, "").is_some(), "and by its command alone");
+        }
+        for path in ["View > Marker Displays > Track Lane", "View > Marker Displays > Track Lane Color"] {
+            assert!(state(path).0, "{path} works, so it stays available");
+        }
+        assert_eq!(unavailable("view.mix_section", ""), None, "the other Mix views work");
     }
 
     /// There is no Disk Allocation window, and the bare command only reads the folders: the menu

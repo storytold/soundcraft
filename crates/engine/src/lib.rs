@@ -1821,6 +1821,11 @@ impl Engine {
         }
     }
 
+    /// Whether the transport plays once the requests already waiting for the host have run.
+    pub fn will_play(&self) -> bool {
+        cmd::midi::plays_on(self)
+    }
+
     /// Whether command `id` must wait for the take being recorded: nothing may replace the
     /// session or quit under it, and the Track menu's commands that add, duplicate, delete or split
     /// tracks (New, Duplicate, Delete, Create Click Track, Split into Mono, Extract MIDI, Move to
@@ -1937,7 +1942,10 @@ impl Engine {
         // then calls `end_merge`. Ending it here would put those points in the step after.
         let locates = !spec.undoable
             && self.merge_hold.is_some()
-            && self.transport_requests.get(side_effects.2.len()..).is_some_and(|new| new.iter().any(|r| r.moves_playhead()));
+            && self
+                .transport_requests
+                .get(side_effects.2.len()..)
+                .is_some_and(|new| new.iter().any(|r| r.moves_playhead() || matches!(r, TransportRequest::PlayFrom(_))));
         if result.is_ok() && copied && !locates {
             // Only a command that asks for the document ends a gesture, so Stop doesn't split the pass it ends. One that
             // left it equal does too: it is in the journal, and a cancel must not go back to before it. One that fails

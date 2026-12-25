@@ -27,7 +27,7 @@ mod health;
 pub(crate) mod impulse;
 mod insert_sections;
 mod instrument;
-mod midi;
+pub(crate) mod midi;
 pub(crate) mod midi_clipboard;
 mod midi_overlaps;
 mod midi_range;

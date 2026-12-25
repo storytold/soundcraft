@@ -545,6 +545,11 @@ impl SoundApp {
                     "file.send_to_sibelius" => self.report_sent_score(&v),
                     "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
+                    "markers.recall" => self.show_marker_gone_to(&v),
+                    "markers.next" | "markers.previous" => {
+                        self.show_marker_gone_to(&v);
+                        self.say_marker_gone_to(id == "markers.next", &v);
+                    }
                     "track.group_suspend_all" => self.announce_group_suspension(),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     "automation.copy_to_send" => self.announce_copy_to_send(&v),
@@ -605,6 +610,40 @@ impl SoundApp {
                 }
             }
         }
+    }
+
+    /// Recalls a marker clicked in the timeline. The view stays where it is, so the second press of
+    /// a double-click lands on the marker the first one did.
+    pub(crate) fn recall_clicked_marker(&mut self, params: Value) -> Result<Value, String> {
+        let scroll = self.engine.session().edit.zoom.scroll;
+        let went = self.run("markers.recall", params);
+        self.marker_shown = None;
+        if self.engine.session().edit.zoom.scroll != scroll {
+            let _ = self.engine.execute("view.scroll", &serde_json::json!({ "to": scroll }));
+        }
+        went
+    }
+
+    /// Scrolls to the marker a command went to, if it is out of view. Playback has its own way of
+    /// following the playhead.
+    fn show_marker_gone_to(&mut self, result: &Value) {
+        if !self.engine.will_play()
+            && let Some(at) = result["at"].as_i64()
+        {
+            self.scroll_into_view(at, 0.25);
+            self.marker_shown = Some(at);
+        }
+    }
+
+    /// Says which marker Next or Previous Marker went to, or that there was none.
+    fn say_marker_gone_to(&mut self, next: bool, result: &Value) {
+        let s = self.engine.session();
+        let marker = result["at"].as_i64().and_then(|at| s.markers.iter().find(|m| m.start == at));
+        self.ui.status = match marker {
+            Some(m) => crate::edit_window::position_line(s, m),
+            None => crate::localization::text(if next { "No next marker" } else { "No previous marker" }).to_owned(),
+        };
+        self.ui.announce_status();
     }
 
     /// The zoom commands centre the insertion point on the timeline, whose width only the window knows.

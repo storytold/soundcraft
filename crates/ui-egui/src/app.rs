@@ -117,6 +117,7 @@ impl SoundApp {
             video_window: video_window::SeparateState::default(),
             pending_send_pre_fader: HashMap::new(),
             edit_scroll_into_view: None,
+            marker_shown: None,
             mix_scroll_into_view: None,
             synthetic: Vec::new(),
             synthetic_batch: None,

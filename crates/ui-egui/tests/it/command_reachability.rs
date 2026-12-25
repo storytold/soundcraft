@@ -17,8 +17,6 @@ const KNOWN_UNREACHED: &[&str] = &[
     "edit.paste_clip_gain",
     "event.midi_note",
     "file.bounce_stems",
-    "markers.next",
-    "markers.previous",
     "mix.clear_mutes",
     "mix.insert_move",
     "mix.phase_invert",

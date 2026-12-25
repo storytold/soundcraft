@@ -3415,6 +3415,81 @@ fn a_pass_into_an_empty_lane_keeps_the_fader_level_before_it() {
     assert!((before - -10.0).abs() < 0.5, "before the first written point the fader level plays ({before})");
 }
 
+/// Next Marker during a pass ends the ride there, in its own undo step, and says where it went.
+#[test]
+fn a_marker_jump_during_a_latch_pass_keeps_the_ride_before_it_whole() {
+    let (mut app, kick, sec) = kick_ride("latch");
+    app.run("markers.add", json!({"at": 9 * sec, "name": "Verse"})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 4);
+    let_go(&mut app);
+    play_frames(&mut app, 16); // latched to 4 s
+    let left = app.engine.transport.position;
+    app.run("markers.next", json!({})).unwrap();
+    assert!(app.ui.status.contains("Verse"), "{}", app.ui.status);
+    play_frames(&mut app, 20);
+    assert!(app.engine.transport.position > 9 * sec, "playback goes on from the marker");
+    stop_pass(&mut app);
+    app.run("edit.undo", json!({})).unwrap();
+    let ride = kick_volume(&app, left - sec / 10);
+    assert!((ride - -30.0).abs() < 0.5, "one undo leaves the first ride ({ride})");
+    let after = kick_volume(&app, left + sec / 10);
+    assert!((after - -10.0).abs() < 0.5, "and where it ended, the old curve ({after})");
+    app.run("edit.undo", json!({})).unwrap();
+    let gone = kick_volume(&app, left - sec / 10);
+    assert!((gone - -10.0).abs() < 0.5, "the next undo takes the whole first ride ({gone})");
+    app.run("edit.select", json!({"start": 1000 * sec, "end": 1000 * sec})).unwrap();
+    app.run("markers.next", json!({})).unwrap();
+    assert_eq!(app.ui.status, "No next marker");
+}
+
+/// Stop and Next Marker in one frame: playback is about to stop, so the marker is brought into view.
+#[test]
+fn a_marker_step_right_after_stop_shows_the_marker() {
+    for (scrolling, stop) in [("after_playback", "transport.stop"), ("none", "transport.stop"), ("after_playback", "transport.toggle")] {
+        let (mut app, _, sec) = kick_ride("latch");
+        app.run("markers.add", json!({"at": 900 * sec, "name": "Far"})).unwrap();
+        app.run("transport.locate", json!({"at": 800 * sec})).unwrap();
+        app.run("view.scroll", json!({"to": 0})).unwrap();
+        app.engine.session_mut().edit.scrolling = scrolling.into();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 4);
+        app.run("view.scroll", json!({"to": 0})).unwrap();
+        app.run(stop, json!({})).unwrap();
+        app.run("markers.next", json!({})).unwrap();
+        play_frames(&mut app, 2);
+        assert!(!app.is_playing());
+        let zoom = &app.engine.session().edit.zoom;
+        let x = (900 * sec - zoom.scroll) as f64 / zoom.samples_per_px;
+        assert!((0.0..2_000.0).contains(&x), "{scrolling}, {stop}: the marker is in view ({x})");
+    }
+}
+
+/// Stop and a jump to anything but a marker, or a click on one, in one frame: the view stays where it is.
+#[test]
+fn only_a_marker_step_scrolls_right_after_stop() {
+    for jump in ["play_timeline", "click"] {
+        let (mut app, _, sec) = kick_ride("latch");
+        app.run("markers.add", json!({"at": 900 * sec, "name": "Far"})).unwrap();
+        app.run("edit.select", json!({"tracks": ["Kick"], "start": 900 * sec, "end": 910 * sec})).unwrap();
+        app.engine.session_mut().edit.scrolling = "none".into();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 4);
+        app.run("view.scroll", json!({"to": 0})).unwrap();
+        app.run("transport.stop", json!({})).unwrap();
+        if jump == "click" {
+            app.recall_clicked_marker(json!({"name": "Far"})).unwrap();
+        } else {
+            app.run("edit.play_timeline", json!({})).unwrap();
+        }
+        play_frames(&mut app, 2);
+        assert_eq!(app.engine.session().edit.zoom.scroll, 0, "{jump}");
+    }
+}
+
 /// A looped Latch pass is one undo step, even when a round with nothing touched lets the pointer-up
 /// tick run in between.
 #[test]

@@ -8474,6 +8474,45 @@ fn track_lane_adds_and_shows_track_markers() {
     assert_eq!(a11y.accesskit_node().description().as_deref(), Some(format!("{} at {at_text}.", m.name).as_str()));
 }
 
+/// #2894: a marker added in a track's marker lane starts on the grid in Grid mode, and where it was clicked in Slip.
+#[test]
+fn a_track_marker_follows_the_edit_mode() {
+    let start = |mode: &str| {
+        let mut h = track_lane_harness(|e, _| {
+            e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+        });
+        let at = pos2(timeline(&h).min.x + 203.0, marker_lane_rect(&h, 0).center().y);
+        click(&mut h, at);
+        click(&mut h, at);
+        h.run_steps(2);
+        let s = h.state().engine.session();
+        assert_eq!(s.markers.len(), 1, "{mode}");
+        (s.markers[0].start, s.snap_to_grid(s.markers[0].start))
+    };
+    let (slip, nearest) = start("slip");
+    assert_ne!(slip, nearest, "this spot is between two grid lines");
+    assert_eq!(start("grid").0, nearest);
+}
+
+/// A click on a band whose marker starts left of the view recalls it without scrolling, so a
+/// double-click there edits that marker rather than whatever a scroll brought under the pointer.
+#[test]
+fn double_clicking_a_marker_that_starts_out_of_view_edits_it() {
+    let mut h = track_lane_harness(|e, ids| {
+        e.execute("markers.add", &json!({"at": 48_000, "track": ids[0].0, "name": "Verse"})).unwrap();
+        e.session_mut().edit.zoom.samples_per_px = 100.0;
+        e.session_mut().edit.zoom.scroll = 60_000;
+    });
+    let at = pos2(timeline(&h).min.x + 60.0, marker_lane_rect(&h, 0).center().y);
+    click(&mut h, at);
+    assert_eq!(h.state().engine.session().edit.selection.start, 48_000, "the first press recalls it");
+    assert_eq!(h.state().engine.session().edit.zoom.scroll, 60_000, "and the view stays");
+    click(&mut h, at);
+    h.run_steps(2);
+    assert_eq!(h.state().dialogs.open_name(), Some("edit_memory_location"));
+    assert_eq!(h.state().engine.session().markers.len(), 1, "nothing is added");
+}
+
 /// The whole band up to the next marker belongs to its marker: it lies inside its own track's lane,
 /// ends where the next marker starts, and a click anywhere in it recalls the marker and a
 /// double-click edits it; a double-click before the first marker adds one. Names stay inside their
