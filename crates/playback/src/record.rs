@@ -244,32 +244,24 @@ fn pick_input_config(configs: &[cpal::SupportedStreamConfigRange], rate: u32) ->
         .map(|(_, _, config)| config)
 }
 
-/// The input configuration for `device`: at the chosen rate when the device offers it, so input
-/// and output run together (the best format first, then the most channels), else the device's
-/// default input configuration in a format the callbacks decode.
-fn input_config(device: &cpal::Device, audio: &crate::AudioConfig) -> Result<(cpal::SupportedStreamConfig, cpal::SampleFormat), String> {
+/// The input configuration the recorder opens, which the routing menu also uses for its width:
+/// at the chosen rate when the device offers it, so input and output run together (the best
+/// format first, then the most channels); else the device default in a format these callbacks
+/// decode.
+pub(crate) fn input_config(device: &cpal::Device, audio: &crate::AudioConfig) -> Result<cpal::SupportedStreamConfig, String> {
     use cpal::traits::DeviceTrait;
     let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_input_configs().map(|configs| configs.collect()).unwrap_or_default();
-    let at_rate = audio.sample_rate.and_then(|r| pick_input_config(&configs, r));
-    let cfg = match at_rate {
-        Some(c) => c,
-        None => {
-            let d = device.default_input_config().map_err(|e| e.to_string())?;
-            // cpal 0.18's default can name a format these callbacks do not decode (I24, F64);
-            // open the same rate and channels in a format they do.
-            if crate::devices::format_rank(d.sample_format()).is_some() {
-                d
-            } else {
-                crate::devices::supported_format_config(&configs, d.sample_rate(), d.channels())
-                    .ok_or_else(|| format!("unsupported input sample format {:?}", d.sample_format()))?
-            }
-        }
-    };
-    let format = cfg.sample_format();
-    if crate::devices::format_rank(format).is_none() {
-        return Err(format!("unsupported input sample format {format:?}"));
+    if let Some(config) = audio.sample_rate.and_then(|rate| pick_input_config(&configs, rate)) {
+        return Ok(config);
     }
-    Ok((cfg, format))
+    let default = device.default_input_config().map_err(|e| e.to_string())?;
+    if crate::devices::format_rank(default.sample_format()).is_some() {
+        return Ok(default);
+    }
+    // cpal 0.18's default can name a format these callbacks do not decode (I24, F64); open the
+    // same rate and channels in a format they do.
+    crate::devices::supported_format_config(&configs, default.sample_rate(), default.channels())
+        .ok_or_else(|| format!("unsupported input sample format {:?}", default.sample_format()))
 }
 
 /// An input stream (not yet started) on `device` with its capture ring and monitor, at the chosen
@@ -278,8 +270,8 @@ fn open_input(
     device: &cpal::Device,
     audio: &crate::AudioConfig,
     cfg: &cpal::SupportedStreamConfig,
-    format: cpal::SampleFormat,
 ) -> Result<(cpal::Stream, Arc<Shared>, Arc<InputRing>, cpal::StreamConfig), String> {
+    let format = cfg.sample_format();
     let mut config = cfg.config();
     let want = crate::devices::runnable_buffer(device, audio.buffer_size, config.sample_rate);
     config.buffer_size = crate::devices::buffer_size(want, cfg.buffer_size());
@@ -337,8 +329,8 @@ impl Recorder {
                     log::warn!("cannot open audio input {}: {e}", crate::devices::device_name(device).unwrap_or_default());
                 })
             },
-            |device, (cfg, format)| {
-                let opened = open_input(device, audio, cfg, *format).and_then(|opened| opened.0.play().map(|()| opened).map_err(|e| e.to_string()));
+            |device, cfg| {
+                let opened = open_input(device, audio, cfg).and_then(|opened| opened.0.play().map(|()| opened).map_err(|e| e.to_string()));
                 opened.map(|opened| (opened, crate::devices::buffer_range(cfg.buffer_size()))).inspect_err(|e| {
                     log::warn!("cannot start audio input {}: {e}", crate::devices::device_name(device).unwrap_or_default());
                 })
@@ -671,6 +663,7 @@ impl TakeWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn decode(path: &PathBuf) -> Vec<Vec<f32>> {
         craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap().1.channels
@@ -882,6 +875,71 @@ mod tests {
         assert_eq!(decode(&done[0].1), vec![channel(1), channel(2)]);
         assert_eq!(decode(&done[1].1), vec![[vec![0.5; 100], vec![0.25; 50], channel(0)].concat()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every input of a big interface at once, with a sound of its own in each, onto mono and stereo tracks that don't
+    /// follow the order of the inputs: each clip in the session holds exactly what came into the inputs of its track.
+    #[test]
+    fn every_input_lands_on_its_own_track() {
+        use soundcraft_engine::{Engine, io};
+        const FRAMES: usize = 4_800;
+        // The input and the place in time of a sample, both to be read back from it.
+        let sound = |input: usize, frame: usize| (input * FRAMES + frame + 1) as f32 / (1 << 20) as f32;
+        for inputs in [8, 18, 32] {
+            let dir = std::env::temp_dir().join(format!("soundcraft-inputs-{inputs}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut e = Engine::default();
+            e.execute("session.save_as", &json!({"path": dir.join("Song.scraft")})).unwrap();
+            // From the last input down: a mono track, a stereo one that starts on an even input, and so on.
+            let (mut tracks, mut left) = (Vec::new(), inputs);
+            while left > 0 {
+                let width = if tracks.len() % 2 == 1 && left > 1 { 2 } else { 1 };
+                left -= width;
+                let (format, input) =
+                    if width == 2 { ("stereo", format!("In {}-{}", left + 1, left + 2)) } else { ("mono", format!("In {}", left + 1)) };
+                let track = e.execute("track.new", &json!({"format": format})).unwrap()["tracks"][0].as_u64().unwrap();
+                e.execute("track.input", &json!({"tracks": [track], "input": input})).unwrap();
+                e.execute("mix.record_arm", &json!({"tracks": [track], "value": true})).unwrap();
+                tracks.push((TrackId(track), left..left + width));
+            }
+
+            let shared = Arc::new(Shared::new(CaptureRing::new(1 << 18)));
+            let mut recorder = recorder(&shared);
+            recorder.channels = inputs;
+            let plan = io::plan_takes(&e, &dir, inputs).unwrap();
+            let takes = plan.iter().map(|(track, from, path)| io::Take { track: *track, path: path.clone(), channels: from.len() }).collect();
+            let files = TakeFiles { samples: u64::MAX, create_parent: true, part: io::take_part, header: io::take_header };
+            recorder.arm(plan, files).unwrap();
+            let input: Vec<f32> = (0..FRAMES).flat_map(|frame| (0..inputs).map(move |i| sound(i, frame))).collect();
+            let mut owed = 0;
+            // Blocks that end inside a frame, as when the ring is full: each comes once the writer took the one before,
+            // and the last is still waiting at Stop.
+            let ring = &shared.ring;
+            for block in input.chunks(inputs * 441 - 1) {
+                let taken = || ring.tail.load(Ordering::Acquire) == ring.head.load(Ordering::Acquire);
+                assert!(
+                    (0..5_000).any(|_| taken() || {
+                        std::thread::sleep(Duration::from_millis(1));
+                        false
+                    }),
+                    "the writer takes every block"
+                );
+                shared.capture(block, &mut owed);
+            }
+            let (done, problem) = recorder.finish();
+            assert_eq!(problem, None);
+            let recording = io::Recording { start: 0, pass: None, punch: None, rate: 48_000, takes };
+            io::place_recording(&mut e, &recording, done);
+
+            let s = e.session();
+            for (track, from) in tracks {
+                let [clip] = s.track(track).unwrap().clips() else { panic!("one clip on the track of inputs {from:?} of {inputs}") };
+                let audio = soundcraft_mix::whole(s.pool.get(clip.source().unwrap()).unwrap()).unwrap();
+                let expected: Vec<Vec<f32>> = from.clone().map(|i| (0..FRAMES).map(|frame| sound(i, frame)).collect()).collect();
+                assert!(audio.buffer.channels == expected, "the track of inputs {from:?} of {inputs} holds what came into them");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

@@ -1260,6 +1260,59 @@ fn event_time_edits_split_and_move_locked_clips() {
     }
 }
 
+/// Insert Time and Cut Time move the clips on every playlist of a track, not only the one it shows.
+#[test]
+fn event_time_edits_change_every_playlist() {
+    for command in ["event.insert_time", "event.cut_time"] {
+        let (mut e, t, _) = long("slip", &[(0, 48_000, 0), (50_000, 1_000, 0)]);
+        run(&mut e, "track.playlist_duplicate", json!({"track": t.0}));
+        let shown = e.session().track(t).unwrap().active_playlist;
+        run(&mut e, command, json!({"start": 12_000, "end": 36_000}));
+        let track = e.session().track(t).unwrap();
+        assert_eq!(track.active_playlist, shown);
+        let spans: Vec<Vec<_>> = track.playlists.iter().map(|pl| pl.clips.iter().map(|c| (c.start, c.length)).collect()).collect();
+        assert_eq!(spans[0].len(), 3, "{command}: split where the time goes in or out");
+        assert_eq!(spans[0], spans[1], "{command}");
+    }
+}
+
+/// The automation on either side of the time that goes in or out keeps its values, whatever it does in between.
+#[test]
+fn event_time_edits_keep_the_automation_around_them() {
+    let curves: [(&str, &[(i64, f64)]); 5] = [
+        ("volume", &[(0, 0.0), (60_000, -20.0)]),
+        ("volume", &[(20_000, 0.0), (24_000, -20.0)]),
+        ("volume", &[(1_000, -3.0), (11_999, -3.0), (12_000, -9.0), (36_000, -30.0), (40_000, 0.0)]),
+        ("mute", &[(0, 0.0), (20_000, 1.0)]),
+        ("volume", &[(5_000, -6.0)]),
+    ];
+    for (param, points) in curves {
+        for (command, start, by) in [("event.insert_time", 12_000, 24_000), ("event.cut_time", 36_000, -24_000), ("event.cut_time", 24_000, -24_000)]
+        {
+            let (mut e, t, _) = long("slip", &[(0, 60_000, 0)]);
+            for (at, value) in points {
+                run(&mut e, "automation.set_point", json!({"track": t.0, "param": param, "at": at, "value": value}));
+            }
+            let lane = |e: &Engine| e.session().track(t).unwrap().automation.iter().find(|l| l.param.label() == param).unwrap().clone();
+            let before = lane(&e);
+            let range = if by > 0 { (start, start + by) } else { (start + by, start) };
+            run(&mut e, command, json!({"start": range.0, "end": range.1}));
+            let after = lane(&e);
+            let level = |l: &soundcraft_model::AutomationLane, at: i64| l.value_at(at, 0.0);
+            let what = format!("{param} {points:?} {command} {range:?}");
+            for at in (0..range.0).step_by(500).chain([range.0 - 1]).filter(|at| (0..range.0).contains(at)) {
+                assert!((level(&before, at) - level(&after, at)).abs() < 1e-3, "{what}: before it, at {at}");
+            }
+            for at in (start..70_000).step_by(500) {
+                assert!((level(&before, at) - level(&after, at + by)).abs() < 1e-3, "{what}: after it, at {at}");
+            }
+            if points.len() == 1 {
+                assert_eq!(after.points.len(), 1, "a level that never changes needs no more points");
+            }
+        }
+    }
+}
+
 /// Clear and Cut over a range leave a time- or edit-locked clip inside it whole, in Slip and Shuffle, while the
 /// unlocked clips in the range go. Pro Tools: an Edit-locked clip "cannot be moved, deleted, or edited". In
 /// Shuffle the clip after the range stays put, since a locked clip and everything after it are not displaced.

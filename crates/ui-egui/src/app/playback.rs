@@ -2,6 +2,9 @@ use super::audio::{age_meters, feed_meter};
 use super::plugins::failed_plugin_status;
 use super::{Gesture, MainWindow, MeterDisplay, Range, Samples, SoundApp, TrackId, TransportRequest, json};
 
+/// How long Stop and Record wait for the autosave to write the plan of a take waiting to be placed.
+const WAITING_TAKE_SAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Whether another automation-write pass is due: the transport moved at least
 /// `step` since `last` in either direction. `last == i64::MIN` marks "never
 /// written", so the first pass after (re)start is always due. Saturating
@@ -82,7 +85,8 @@ impl SoundApp {
         } else {
             crate::localized_format!("Cannot play: “{name}” is not running. Use Reconnect audio device in Setup › Playback Engine.", name = name)
         };
-        let text = self.with_shown_stop_note(text);
+        // What Stop said about a take it couldn't read back stays in front: this replaces the status.
+        let text = self.with_shown_stop_note(self.after_take_notice(text));
         // Heard as well as seen: a screen reader user learns why nothing started.
         self.ui.say(text.clone());
         self.lost_refusal = Some((text, recording));
@@ -96,7 +100,8 @@ impl SoundApp {
     }
 
     /// Once the output runs again, a refusal still shown is no longer true: it leaves the status
-    /// line (a later message stays), and a refused Record is forgotten.
+    /// line (a later message stays), and a refused Record is forgotten. What Stop said about a take
+    /// it couldn't read back is still true, and stays.
     pub(super) fn settle_lost_refusal(&mut self) {
         if self.player.as_ref().is_some_and(soundcraft_playback::Player::lost) {
             return;
@@ -104,7 +109,7 @@ impl SoundApp {
         if let Some((text, _)) = self.lost_refusal.take()
             && self.ui.status == text
         {
-            self.ui.status.clear();
+            self.ui.status = self.take_notice.clone().filter(|_| self.take_notice_shown()).unwrap_or_default();
         }
     }
 
@@ -119,6 +124,23 @@ impl SoundApp {
         let _ = self.refuse_on_lost_output(recording);
     }
 
+    /// Notes that the record pass is at `at`: from the start of its punch or loop range on, it ran
+    /// through that range (`punch_reached`).
+    fn note_pass_at(&mut self, at: Samples) {
+        if self.engine.transport.recording && self.punch.is_some_and(|p| at >= p.start) {
+            self.punch_reached = true;
+        }
+    }
+
+    /// Notes where the record pass is as the playhead is moved elsewhere: the audio engine may have
+    /// got further than the position read back on the last frame.
+    fn note_pass_leaving(&mut self) {
+        if let Some(at) = self.player.as_ref().map(|p| p.position()) {
+            self.note_pass_at(at);
+        }
+        self.note_pass_at(self.engine.transport.position);
+    }
+
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
         // Before anything of a start: a refused one leaves the session's pass state alone.
         if self.player.as_ref().is_some_and(soundcraft_playback::Player::lost) {
@@ -131,6 +153,7 @@ impl SoundApp {
         // Started over while playing (Play Edit, Half-Speed): the pass leaves the playhead's place
         // as at a locate.
         if self.engine.transport.playing {
+            self.note_pass_leaving();
             self.leave_pass(self.engine.transport.position);
         }
         // An insert moved while auditioned and played in the same tick: the session carries the
@@ -246,10 +269,17 @@ impl SoundApp {
         // would replace that plan, and with it where the take goes. Refused before anything
         // starts: the recorder, MIDI, the transport, the autosave and the session stay as they are.
         if self.take_plan.is_some() {
-            let why = crate::localization::text(
-                "Cannot record: the last take couldn't be read from its Media Folder and is still waiting to be placed. Reconnect the folder, then quit SoundCraft and open it again to recover that take before recording another.",
-            );
-            self.ui.status = why.into();
+            let why =
+                crate::localization::text("Cannot record: the last take couldn't be read from its Media Folder and is still waiting to be placed.");
+            // Quitting only helps once the plan is on disk: a save that failed at Stop is tried again here.
+            let how = match self.take_unsaved.then(|| self.save_waiting_take_plan()) {
+                Some(Err(fix)) => fix,
+                _ => crate::localization::text(
+                    "Reconnect the folder, then quit SoundCraft and open it again to recover that take before recording another.",
+                )
+                .into(),
+            };
+            self.ui.status = format!("{why} {how}");
             return;
         }
         let armed = self.engine.session().tracks.iter().any(|t| t.mixer.record_arm);
@@ -319,6 +349,7 @@ impl SoundApp {
     /// recording). `asked` is the selection the Record was asked with, when that is no longer the edit selection.
     fn begin_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>, asked: Option<Range>) {
         self.lost_shown = 0;
+        self.punch_reached = false;
         self.begin_midi_take();
         if let Some(p) = &self.player {
             p.set_recording(true);
@@ -516,6 +547,11 @@ impl SoundApp {
         if self.record_selection.take().is_some_and(|at_start| at_start != self.engine.session().edit.selection) {
             self.selection_cued = true;
         }
+        let reached = std::mem::take(&mut self.punch_reached);
+        self.take_unread = false;
+        self.take_notice = None;
+        self.take_just_ended = false;
+        self.take_unsaved = false;
         // The audio thread writes down what was played up to the stop; the clips wait for that.
         let plan = self.take_plan.take();
         self.punch = None;
@@ -531,7 +567,6 @@ impl SoundApp {
         // Where the pass ended: the audio engine's own position is the freshest.
         let engine_at = self.player.as_ref().map(|p| p.position());
         let stopped_at = pressed_at.unwrap_or_else(|| super::midi::pass_stop(engine_at, self.engine.transport.position));
-        let tracks = takes.len().max(1);
         let plan = plan.unwrap_or_else(|| soundcraft_engine::io::Recording {
             start: self.record_start,
             pass: None,
@@ -558,7 +593,21 @@ impl SoundApp {
             None => plan.clone(),
         };
         let (placed, kept) = soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &placing, takes);
-        self.take_plan = kept;
+        // A pass stopped before its range, a punch or a loop (still in the pre-roll), that never
+        // reached it: its takes hold nothing to place, so an unreadable file there leaves no take
+        // waiting. One moved back before the range after it got there did run through it.
+        let before_range = !reached && plan.punch.is_some_and(|p| stopped_at < p.start);
+        let before_punch = plan.pass.is_none() && before_range;
+        self.take_plan = kept.filter(|_| !before_range);
+        // How many passes of a loop were placed on each track: a playlist holds one, whole or in
+        // the clips of several files.
+        let placed_ids: std::collections::HashSet<_> = placed.clips.iter().copied().collect();
+        let passes =
+            self.engine.session().tracks.iter().map(|t| t.playlists.iter().filter(|p| p.clips.iter().any(|c| placed_ids.contains(&c.id))).count());
+        let passes = passes.max().unwrap_or(0);
+        let waiting = self.take_plan.is_some();
+        self.take_unread = waiting;
+        self.take_just_ended = waiting;
         // With no autosave folder the plan can't be kept past this Stop either.
         let unkept = self.drop_plan_without_autosave();
         let ids = placed.clips;
@@ -584,14 +633,16 @@ impl SoundApp {
         let (midi_range, midi_kind) =
             super::midi::midi_take_span(midi_loop, plan.punch, midi_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
         let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, plan.punch.map(|p| p.end), !ids.is_empty(), midi_confirmed, midi_kind);
-        self.ui.status = if plan.pass.is_some() && midi_clips == 0 {
+        self.ui.status = if waiting && ids.is_empty() && midi_clips == 0 && !before_punch {
+            crate::localization::text("Nothing could be placed in the session").to_string()
+        } else if plan.pass.is_some() && midi_clips == 0 {
             if ids.is_empty() && loop_audio {
                 // Every position after the pre-roll is inside the loop.
-                loop_take_not_placed(&placed.load_errors, plan.punch.is_some_and(|p| stopped_at < p.start))
+                loop_take_not_placed(&placed.load_errors, before_range)
             } else {
-                crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
+                crate::localized_format!("Loop-recorded {} take(s)", passes)
             }
-        } else if ids.is_empty() && midi_clips == 0 && plan.punch.is_some_and(|p| stopped_at < p.start) {
+        } else if ids.is_empty() && midi_clips == 0 && before_punch {
             crate::localization::text("Stopped before the punch-in point: nothing was recorded").to_string()
         } else if ids.is_empty() && midi_clips == 0 && placed.load_errors.is_empty() {
             crate::localization::text("Nothing was recorded: the record-enabled tracks received no input").to_string()
@@ -614,9 +665,34 @@ impl SoundApp {
             log::warn!("recording: {p}");
             self.ui.status = format!("{} ({p})", self.ui.status);
         }
-        if let Some(note) = unkept {
-            self.ui.status = format!("{} {note}", self.ui.status);
+        if waiting {
+            let recorded = std::mem::take(&mut self.ui.status);
+            let unread = crate::localization::text("A take couldn't be read from its Media Folder.");
+            let next = unkept.unwrap_or_else(|| match self.save_waiting_take_plan() {
+                Ok(()) => crate::localization::text(
+                    "It is waiting to be placed: reconnect the folder, then quit SoundCraft and open it again to recover the take.",
+                )
+                .into(),
+                Err(fix) => {
+                    // The next frame's autosave tries it again.
+                    self.autosaved_rev = 0;
+                    fix
+                }
+            });
+            self.ui.status = format!("{recorded}. {unread} {next}");
+            self.take_notice = Some(self.ui.status.clone());
+            self.ui.announce_status();
         }
+    }
+
+    /// Write the plan of the take waiting to be placed to the autosave now, since quitting only
+    /// helps once it is on disk for the next launch. On failure, what to tell the user: to fix the
+    /// autosave before quitting, and why it failed. A disk that stalls instead of failing is waited
+    /// on for [`WAITING_TAKE_SAVE_LIMIT`] only: then it counts as a failure, so Stop and Record
+    /// still answer, and the write goes on in the background.
+    fn save_waiting_take_plan(&mut self) -> Result<(), String> {
+        self.capture_plugin_states();
+        if self.write_autosave_within(WAITING_TAKE_SAVE_LIMIT) { Ok(()) } else { Err(std::mem::take(&mut self.ui.status)) }
     }
 
     /// While playing, record volume automation from fader positions for tracks in Write mode, and
@@ -997,7 +1073,8 @@ impl SoundApp {
 
     /// The loop wrapped: every lane being written holds its value to the loop's end; Touch and
     /// Latch lanes then step back to the curve they had there, and stop being written until touched
-    /// again. A fader still held writes nothing more until it is let go.
+    /// again. A fader still held writes nothing more until it is let go. A Write lane starts afresh
+    /// in the next round, so what plays before the loop stays as it was.
     fn end_round(&mut self, round: Range, from: Samples) {
         use soundcraft_model::AutomationMode as M;
         let mode = |s: &soundcraft_model::Session, t: TrackId| s.track(t).map(|tr| tr.mixer.automation_mode);
@@ -1014,10 +1091,9 @@ impl SoundApp {
             if let Some(held) = self.level_now(t, &param) {
                 self.put_point(t, &param, end.saturating_sub(1).max(from), held, from);
             }
-            if mode(self.engine.session(), t) == Some(M::Write) {
-                continue;
-            }
-            if let Some(curve) = self.curve_before(t, &param, end) {
+            if mode(self.engine.session(), t) != Some(M::Write)
+                && let Some(curve) = self.curve_before(t, &param, end)
+            {
                 self.put_point(t, &param, end, curve, i64::MIN);
             }
             self.write_pass.writing.remove(&(t, param));
@@ -1033,7 +1109,8 @@ impl SoundApp {
     /// step back there to the curve they had, as at a loop end; a Touch glide still running is cut
     /// there. Latch lanes stay latched: one written again after landing starts afresh from the
     /// curve as it is then, this pass's ride included, so Stop or a release later steps back to
-    /// that ride instead of over it, and a span the locate skipped keeps the curve it had.
+    /// that ride instead of over it, and a span the locate skipped keeps the curve it had. Write
+    /// lanes start afresh there too, so what plays before the landing point stays as it was.
     fn leave_pass(&mut self, at: Samples) {
         use soundcraft_model::AutomationMode as M;
         let mut from = std::mem::replace(&mut self.last_write_at, i64::MIN);
@@ -1052,7 +1129,7 @@ impl SoundApp {
                 let last = at.saturating_sub(1);
                 let writes_on = mode(self.engine.session(), t) == Some(M::Write);
                 if writes_on || self.write_pass.began.get(&(t, param.clone())) == Some(&at) {
-                    // A Write lane goes on from here; one that started on this very write has the
+                    // A Write lane doesn't step back here; one that started on this very write has the
                     // sample before as its pin to the old curve.
                     self.put_point(t, &param, last.max(from), held, from);
                 } else {
@@ -1061,10 +1138,9 @@ impl SoundApp {
                     self.put_point(t, &param, last, held, if from < last { from } else { i64::MIN });
                 }
             }
-            if mode(self.engine.session(), t) == Some(M::Write) {
-                continue;
-            }
-            if let Some(curve) = self.curve_before(t, &param, at) {
+            if mode(self.engine.session(), t) != Some(M::Write)
+                && let Some(curve) = self.curve_before(t, &param, at)
+            {
                 self.put_point(t, &param, at, curve, i64::MIN);
             }
             self.write_pass.writing.remove(&(t, param));
@@ -1114,7 +1190,9 @@ impl SoundApp {
         let preroll = if s.edit.pre_post_roll { s.edit.pre_roll } else { 0 };
         let postroll = if s.edit.pre_post_roll { s.edit.post_roll } else { 0 };
         if s.edit.loop_playback && !sel.is_empty() {
-            self.start_play(sel.start, None, Some(sel));
+            // The pre-roll plays once, before the first round; each round goes from the selection
+            // start to its end, without post-roll.
+            self.start_play((sel.start - preroll).max(0), None, Some(sel));
         } else if !sel.is_empty() {
             self.start_play((sel.start - preroll).max(0), Some(sel.end + postroll), None);
         } else {
@@ -1366,6 +1444,7 @@ impl SoundApp {
                             let _ = self.refuse_on_lost_output(recording);
                             continue;
                         }
+                        self.note_pass_leaving();
                         // The pass's lanes end where the playhead leaves, as at a locate.
                         self.leave_pass(self.engine.transport.position);
                         // Playing on from `at` drops the end and loop of the earlier selection.
@@ -1462,6 +1541,9 @@ impl SoundApp {
             }
             if self.engine.transport.playing {
                 self.engine.transport.position = p.position();
+                // As `note_pass_at`, which can't be called while the player is borrowed.
+                let at = self.engine.transport.position;
+                self.punch_reached |= self.engine.transport.recording && self.punch.is_some_and(|r| at >= r.start);
             }
             let now = self.uptime;
             let meter_interval = if self.ui.window == MainWindow::Mix { 1.0 / 60.0 } else { 1.0 / 20.0 };
@@ -1495,6 +1577,7 @@ impl SoundApp {
             }
             let stop = end.is_some_and(|e| *pos >= e);
             self.engine.transport.position = *pos;
+            self.note_pass_at(self.engine.transport.position);
             if stop {
                 self.stop_play();
             }
@@ -1651,6 +1734,161 @@ mod tests {
         assert!(app.take_plan.is_none());
     }
 
+    /// Stop says that a take in a Media Folder is there but couldn't be read, not that nothing came
+    /// in, whatever else the pass recorded.
+    #[test]
+    fn stop_says_a_take_it_cant_read_is_waiting() {
+        use soundcraft_engine::io::{Recording, Take};
+        let punch = Some(Range::new(5_000, 6_000));
+        for (case, (pass, punch, other, autosaves, placed)) in [
+            (None, None, false, true, "Nothing could be placed"),
+            (Some(500), None, false, true, "Nothing could be placed"),
+            (None, None, true, true, "Recorded 1 clip"),
+            (Some(500), None, true, true, "Loop-recorded 2 take(s)"),
+            (None, punch, false, true, "Stopped before the punch-in point"),
+            (Some(500), punch, false, true, "Loop take"),
+            (None, None, false, false, "Nothing could be placed"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = std::env::temp_dir().join(format!("soundcraft-stop-status-{case}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let media = dir.join("Stage");
+            std::fs::create_dir_all(&media).unwrap();
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = Some(dir.join("Autosave"));
+            if !autosaves {
+                std::fs::write(dir.join("Autosave"), b"a file where the folder goes").unwrap();
+            }
+            // The second take, when there is one, is in a Media Folder of its own: the first one's
+            // stays empty, like the mount point of a drive that is away. A file missing from a
+            // connected folder that holds others was deleted, which Stop gives up.
+            let elsewhere = dir.join("Elsewhere");
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            app.run("media.configure", json!({"enabled": true, "folders": [media, elsewhere], "record_to": media})).unwrap();
+            app.run("track.new", json!({"count": 2, "format": "mono"})).unwrap();
+            // The first track's file isn't there to be read; the second's is, when there is one.
+            let takes: Vec<Take> = app.engine.session().tracks[..1 + usize::from(other)]
+                .iter()
+                .enumerate()
+                .map(|(n, t)| {
+                    let folder = if n == 0 { &media } else { &elsewhere };
+                    Take { track: t.id, path: soundcraft_engine::io::take_into(folder, std::path::Path::new("Vox_01.wav")), channels: 1 }
+                })
+                .collect();
+            for take in &takes[1..] {
+                let header = soundcraft_engine::io::take_header(&take.path, 48_000, 1, 1_000).unwrap();
+                std::fs::write(&take.path, [header, vec![0; 4_000]].concat()).unwrap();
+            }
+            app.take_plan = Some(Recording { start: 0, pass, punch, rate: 48_000, takes });
+            app.start_play(0, None, None);
+            app.engine.transport.recording = true;
+            app.stop_play();
+            let status = app.ui.status.clone();
+            // A pass stopped before its punch range or in a loop's pre-roll reached nothing to place: no take waits for it.
+            let waits = punch.is_none();
+            let plan_kept = app.take_plan.is_some();
+            app.close_autosave();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(status.starts_with(placed), "{status}");
+            assert_eq!(plan_kept, waits, "{status}");
+            assert_eq!(status.contains("A take couldn't be read"), waits, "{status}");
+            assert_eq!(
+                status.contains("open it again to recover the take"),
+                autosaves && waits,
+                "quitting is only advised once the plan is saved: {status}"
+            );
+            assert_eq!(status.contains("before you quit"), !autosaves && waits, "{status}");
+            assert_eq!(status.contains("Autosave failed"), !autosaves && waits, "{status}");
+        }
+    }
+
+    /// A take whose file is gone while another take of the recording is in the same Media Folder was
+    /// deleted: Stop keeps no plan for it, doesn't say it is waiting or tell to quit and open
+    /// SoundCraft again. Any other file in the folder doesn't show that: it can be what a drive that
+    /// is away left at its path, so the plan stays.
+    #[test]
+    fn stop_gives_up_a_missing_take_only_beside_another_take_of_the_recording() {
+        use soundcraft_engine::io::{Recording, Take, take_header, take_into};
+        for beside in [false, true] {
+            let dir = std::env::temp_dir().join(format!("soundcraft-stop-deleted-take-{beside}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let media = dir.join("Stage");
+            std::fs::create_dir_all(&media).unwrap();
+            std::fs::write(media.join("Other.wav"), b"another file in the folder").unwrap();
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = Some(dir.join("Autosave"));
+            app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            app.run("track.new", json!({"count": 2, "format": "mono"})).unwrap();
+            let takes: Vec<Take> = app.engine.session().tracks[..1 + usize::from(beside)]
+                .iter()
+                .zip(["Vox_01.wav", "Guitar_01.wav"])
+                .map(|(t, name)| Take { track: t.id, path: take_into(&media, std::path::Path::new(name)), channels: 1 })
+                .collect();
+            for take in &takes[1..] {
+                let header = take_header(&take.path, 48_000, 1, 1_000).unwrap();
+                std::fs::write(&take.path, [header, vec![0; 4_000]].concat()).unwrap();
+            }
+            app.take_plan = Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes });
+            app.start_play(0, None, None);
+            app.engine.transport.recording = true;
+            app.stop_play();
+            let (status, plan_kept, unread) = (app.ui.status.clone(), app.take_plan.is_some(), app.take_unread);
+            app.close_autosave();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!((plan_kept, unread), (!beside, !beside), "{status}");
+            for promise in ["waiting", "couldn't be read from its Media Folder", "open it again"] {
+                assert_eq!(status.contains(promise), !beside, "{status}");
+            }
+        }
+    }
+
+    /// A punch or loop pass that got to its range and was moved back before it still ran through
+    /// that range: Stop there keeps the plan of a take it couldn't read, with the recovery advice.
+    /// Only a pass that never got there leaves nothing waiting.
+    #[test]
+    fn a_pass_moved_back_before_its_range_keeps_the_take_it_cant_read() {
+        use soundcraft_engine::io::{Recording, Take};
+        let range = Range::new(5_000, 6_000);
+        for (case, (pass, reached)) in [(None, true), (Some(1_000), true), (None, false), (Some(1_000), false)].into_iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!("soundcraft-moved-back-{case}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let media = dir.join("Stage");
+            std::fs::create_dir_all(&media).unwrap();
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = Some(dir.join("Autosave"));
+            app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            // The take's file isn't there to be read.
+            let track = app.engine.session().tracks[0].id;
+            let take = Take { track, path: soundcraft_engine::io::take_into(&media, std::path::Path::new("Vox_01.wav")), channels: 1 };
+            app.take_plan = Some(Recording { start: 0, pass, punch: Some(range), rate: 48_000, takes: vec![take] });
+            app.punch = Some(range);
+            app.start_play(0, None, pass.map(|_| range));
+            app.engine.transport.recording = true;
+            // Half a second plays past the range start (and round the loop), or none of it.
+            app.handle_transport(if reached { 0.5 } else { 0.0 });
+            let got_there = app.engine.transport.position >= range.start;
+            app.engine.transport_requests.push(TransportRequest::Locate(0));
+            app.handle_transport(0.0);
+            let moved_back = app.engine.transport.position;
+            app.stop_play();
+            let status = app.ui.status.clone();
+            let plan_kept = app.take_plan.is_some();
+            app.close_autosave();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(got_there, reached, "case {case}");
+            assert_eq!(moved_back, 0, "case {case}: stopped before the range");
+            assert_eq!(plan_kept, reached, "case {case}: {status}");
+            assert_eq!(status.contains("A take couldn't be read"), reached, "case {case}: {status}");
+            assert_eq!(status.contains("open it again to recover the take"), reached, "case {case}: {status}");
+            if reached {
+                assert!(status.starts_with("Nothing could be placed"), "case {case}: {status}");
+            }
+        }
+    }
+
     /// The status that a waiting take won't be placed can still be read once another session is open, however it is opened.
     #[test]
     fn opening_a_session_keeps_the_note_that_a_waiting_take_is_not_placed() {
@@ -1681,6 +1919,35 @@ mod tests {
         }
     }
 
+    /// A session that isn't opened leaves a waiting take waiting: the open session still has the track it goes on.
+    #[test]
+    fn a_waiting_take_stays_when_another_session_is_not_opened() {
+        use soundcraft_engine::io::{Recording, Take};
+        let dir = tempfile::tempdir().unwrap();
+        let (song, missing) = (dir.path().join("Song.scraft"), dir.path().join("Missing.scraft"));
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("session.save_as", json!({"path": song})).unwrap();
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 };
+        app.take_plan = Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![take] });
+        let waiting = app.take_plan.clone();
+
+        assert!(app.run("session.open", json!({"path": song})).unwrap_err().contains("unsaved changes"));
+        assert_eq!(app.take_plan, waiting, "refused for the unsaved changes");
+        assert!(!app.ui.status.contains("won't be placed"), "{}", app.ui.status);
+        app.run("session.open", json!({"path": missing, "replace": true})).unwrap_err();
+        assert_eq!(app.take_plan, waiting, "no such file");
+        app.run("session.save", json!({})).unwrap();
+        crate::dialogs::open_session_bytes(&mut app, "Broken".into(), b"not a session".to_vec());
+        assert!(app.engine.session().track(track).is_some());
+        assert_eq!(app.take_plan, waiting, "not a session");
+
+        app.run("session.open", json!({"path": song})).unwrap();
+        assert!(app.take_plan.is_none(), "given up once the other session is open");
+        assert!(app.ui.status.contains("won't be placed"), "{}", app.ui.status);
+    }
+
     /// Recovering other work says that a take of the session left behind won't be placed, after its own text, also when
     /// the recovery fails.
     #[test]
@@ -1707,6 +1974,292 @@ mod tests {
             app.recover(leftover);
             assert!(app.ui.status.starts_with(own) && app.ui.status.contains("won't be placed"), "{what}: {}", app.ui.status);
         }
+    }
+
+    /// When the drive or the audio device goes away while it records, the status says why the
+    /// recording ended and, for a take that can't be read back, what becomes of it: not that it is
+    /// kept, nor to record again, which is refused while the take waits.
+    #[test]
+    fn a_recording_that_fails_says_what_becomes_of_its_take() {
+        use soundcraft_engine::io::{Recording, Take, take_header, take_into};
+        use soundcraft_playback::record::Trouble;
+        for (case, (trouble, readable, autosaves, says)) in [
+            (Trouble::Disk("Vox_01.wav: Input/output error".into()), false, true, "open it again to recover the take"),
+            (Trouble::Device("“Mic In” is unavailable".into()), false, true, "open it again to recover the take"),
+            (Trouble::Disk("Vox_01.wav: Input/output error".into()), false, false, "no autosave folder"),
+            (Trouble::Disk("Vox_01.wav: Input/output error".into()), true, true, "The take is kept up to there"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = std::env::temp_dir().join(format!("soundcraft-recording-fails-{case}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let media = dir.join("Stage");
+            std::fs::create_dir_all(&media).unwrap();
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = autosaves.then(|| dir.join("Autosave"));
+            app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            let path = take_into(&media, std::path::Path::new("Vox_01.wav"));
+            if readable {
+                std::fs::write(&path, [take_header(&path, 48_000, 1, 1_000).unwrap(), vec![0; 4_000]].concat()).unwrap();
+            }
+            app.take_plan = Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path, channels: 1 }] });
+            app.start_play(0, None, None);
+            app.engine.transport.recording = true;
+            let (Trouble::Disk(what) | Trouble::Device(what) | Trouble::Bug(what)) = trouble.clone();
+            app.input_failed(trouble);
+            let status = app.ui.status.clone();
+            app.close_autosave();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(status.starts_with("Recording stopped: ") && status.contains(&what), "{status}");
+            assert!(status.contains(says), "{status}");
+            assert_eq!(status.contains("record again") || status.contains("The take is kept"), readable, "{status}");
+        }
+    }
+
+    /// A device lost while recording a take Stop couldn't read says how to get the device back
+    /// when quitting and opening SoundCraft again, which reopens the devices as well, isn't what
+    /// recovers the take: with no autosave folder, or an autosave that can't be written.
+    #[test]
+    fn a_device_lost_while_recording_says_how_to_reconnect_it_unless_a_relaunch_recovers_the_take() {
+        use soundcraft_engine::io::{Recording, Take, take_into};
+        use soundcraft_playback::record::Trouble;
+        for (case, (autosave, output, reconnect)) in [
+            ("saved", false, false),
+            ("none", false, true),
+            ("unwritable", false, true),
+            ("saved", true, false),
+            ("none", true, true),
+            ("unwritable", true, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = std::env::temp_dir().join(format!("soundcraft-device-lost-recording-{case}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+            std::fs::create_dir_all(&media).unwrap();
+            if autosave == "unwritable" {
+                std::fs::write(&root, b"a file where the folder goes").unwrap();
+            }
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = (autosave != "none").then_some(root);
+            app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            let path = take_into(&media, std::path::Path::new("Vox_01.wav"));
+            app.take_plan = Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path, channels: 1 }] });
+            app.start_play(0, None, None);
+            app.engine.transport.recording = true;
+            if output {
+                app.output_failed(crate::app::OutputTrouble::Gone, "Interface");
+            } else {
+                app.input_failed(Trouble::Device("“Interface” is unavailable".into()));
+            }
+            let status = app.ui.status.clone();
+            app.close_autosave();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(status.starts_with("Recording stopped: ") && status.contains("“Interface” is unavailable"), "case {case}: {status}");
+            assert!(status.contains("A take couldn't be read"), "case {case}: {status}");
+            assert_eq!(status.contains("open it again to recover the take"), autosave == "saved", "case {case}: {status}");
+            assert_eq!(status.contains("use Reconnect audio device"), reconnect, "case {case}: {status}");
+        }
+    }
+
+    /// A fault after the one that ended the recording, in the same frame or the next, doesn't replace
+    /// what the status says of the take: why it ended, and what becomes of the take.
+    #[test]
+    fn a_second_fault_keeps_the_notice_of_the_take_the_recording_ended_with() {
+        use soundcraft_engine::io::{Recording, Take, take_into};
+        use soundcraft_playback::record::Trouble;
+        let dir = std::env::temp_dir().join(format!("soundcraft-second-fault-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let media = dir.join("Stage");
+        std::fs::create_dir_all(&media).unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(dir.join("Autosave"));
+        app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let path = take_into(&media, std::path::Path::new("Vox_01.wav"));
+        app.take_plan = Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path, channels: 1 }] });
+        app.start_play(0, None, None);
+        app.engine.transport.recording = true;
+        app.input_failed(Trouble::Disk("Vox_01.wav: Input/output error".into()));
+        let first = app.ui.status.clone();
+        app.input_failed(Trouble::Device("“Mic In” is unavailable".into()));
+        let second = app.ui.status.clone();
+        app.input_failed(Trouble::Disk("another write failed".into()));
+        let third = app.ui.status.clone();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(first.starts_with("Recording stopped: ") && first.contains("open it again to recover the take"), "{first}");
+        assert!(second.starts_with(&first) && second.contains("Reconnect audio device"), "the device's line comes after the notice: {second}");
+        assert_eq!(third, second, "nothing to record again");
+    }
+
+    /// An app that stopped recording with a take it can't read back, and its folder. Without `autosaves`, every
+    /// autosave fails.
+    fn app_whose_take_waits(name: &str, autosaves: bool) -> (SoundApp, std::path::PathBuf) {
+        use soundcraft_engine::io::{Recording, Take, take_into};
+        let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+        std::fs::create_dir_all(&media).unwrap();
+        if !autosaves {
+            std::fs::write(&root, b"a file where the folder goes").unwrap();
+        }
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(root);
+        app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let path = take_into(&media, std::path::Path::new("Vox_01.wav"));
+        app.take_plan = Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path, channels: 1 }] });
+        app.start_play(0, None, None);
+        app.engine.transport.recording = true;
+        app.stop_play();
+        assert!(app.ui.status.contains("A take couldn't be read"), "{}", app.ui.status);
+        (app, dir)
+    }
+
+    /// A device that goes away while a take waits is named, with what to do: alone once the status has moved on
+    /// from the take, and after Stop's notice while that still shows.
+    #[test]
+    fn a_lost_device_is_said_while_a_take_waits() {
+        use soundcraft_playback::record::Trouble;
+        for output in [true, false] {
+            let (mut app, dir) = app_whose_take_waits(if output { "output-while-waiting" } else { "input-while-waiting" }, true);
+            let lose = |app: &mut SoundApp| {
+                if output {
+                    app.output_failed(crate::app::OutputTrouble::Gone, "Interface");
+                } else {
+                    app.input_failed(Trouble::Device("“Interface” is unavailable".into()));
+                }
+                app.ui.status.clone()
+            };
+            let notice = app.ui.status.clone();
+            let after_notice = lose(&mut app);
+            app.ui.status = "Something else.".into();
+            let later = lose(&mut app);
+            app.close_autosave();
+            let _ = std::fs::remove_dir_all(&dir);
+            for said in [&after_notice, &later] {
+                assert!(said.contains("“Interface” is unavailable") && said.contains("Reconnect audio device"), "{said}");
+            }
+            assert!(after_notice.starts_with(&notice), "{after_notice}");
+            assert!(!later.contains("take") && !later.contains("Something else"), "{later}");
+        }
+    }
+
+    /// A device lost again while the notice shows replaces the line of the one lost before: the status doesn't
+    /// grow by a line for each.
+    #[test]
+    fn a_device_lost_again_replaces_its_earlier_line_after_the_notice() {
+        use soundcraft_playback::record::Trouble;
+        for output in [true, false] {
+            let (mut app, dir) = app_whose_take_waits(if output { "output-lost-twice" } else { "input-lost-twice" }, true);
+            let notice = app.ui.status.clone();
+            let mut said = Vec::new();
+            for _ in 0..3 {
+                if output {
+                    app.output_failed(crate::app::OutputTrouble::Gone, "Interface");
+                } else {
+                    app.input_failed(Trouble::Device("“Interface” is unavailable".into()));
+                }
+                said.push(app.ui.status.clone());
+            }
+            app.close_autosave();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(said[0].starts_with(&notice) && said[0].contains("“Interface” is unavailable"), "{}", said[0]);
+            assert_eq!(said[0], said[1], "{}", said[1]);
+            assert_eq!(said[1], said[2], "{}", said[2]);
+        }
+    }
+
+    /// Only the disk fault of the recording that just ended is left out of the status: once the input has been
+    /// checked since that Stop, a later one is said, though a take still waits.
+    #[test]
+    fn a_disk_fault_after_the_stop_is_said_once_the_input_was_checked() {
+        use soundcraft_playback::record::Trouble;
+        let (mut app, dir) = app_whose_take_waits("disk-fault-after-stop", true);
+        let notice = app.ui.status.clone();
+        app.input_failed(Trouble::Disk("a write of the ended recording failed".into()));
+        let same_stop = app.ui.status.clone();
+        app.watch_input();
+        app.input_failed(Trouble::Disk("Vox_02.wav: Input/output error".into()));
+        let later = app.ui.status.clone();
+        app.close_autosave();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(same_stop, notice, "the fault of the recording that just ended leaves the notice alone");
+        assert!(later.contains("Audio input: ") && later.contains("Vox_02.wav"), "{later}");
+    }
+
+    /// An autosave tried again after the one at Stop failed fails too, a moment later or with the one every two
+    /// minutes, due at once after a long take: the status still says that a take couldn't be read.
+    #[test]
+    fn stops_notice_outlives_an_autosave_that_fails_again() {
+        let (mut app, dir) = app_whose_take_waits("retry-while-waiting", false);
+        let notice = app.ui.status.clone();
+        // Frames for longer than the autosaver waits between two writes.
+        for _ in 0..100 {
+            app.autosave_changes();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let retried = std::mem::replace(&mut app.ui.status, notice.clone());
+        app.last_autosave = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(121));
+        app.autosave();
+        // (written in the background: a later frame hears that it failed)
+        for _ in 0..10 {
+            app.autosave_changes();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let timed = app.ui.status.clone();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((&retried, &timed), (&notice, &notice));
+    }
+
+    /// Stop whose autosave fails says to fix that before quitting, and the autosave is tried again
+    /// with the next frame; Record, refused while the take waits, says the same until it is written, and
+    /// retries the write itself.
+    #[test]
+    fn a_failed_autosave_at_stop_is_tried_again_and_record_agrees_with_stop() {
+        use soundcraft_engine::io::{Recording, Take, take_into};
+        let dir = std::env::temp_dir().join(format!("soundcraft-stop-autosave-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+        std::fs::create_dir_all(&media).unwrap();
+        std::fs::write(&root, b"a file where the folder goes").unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(root.clone());
+        app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let path = take_into(&media, std::path::Path::new("Vox_01.wav"));
+        app.take_plan = Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path, channels: 1 }] });
+        app.start_play(0, None, None);
+        app.engine.transport.recording = true;
+        app.write_autosave();
+        let while_recording = app.ui.status.clone();
+        app.stop_play();
+        let stopped = (app.ui.status.clone(), app.autosaved_rev != app.engine.revision);
+        app.start_recording(None);
+        let refused = app.ui.status.clone();
+        // The folder is fixed: Record's retry writes the plan.
+        std::fs::remove_file(&root).unwrap();
+        app.start_recording(None);
+        let again = app.ui.status.clone();
+        let saved = std::fs::read_dir(&root).map(|d| d.flatten().any(|d| d.path().join("recording.json").is_file())).unwrap_or(false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(while_recording.contains("Autosave failed") && !while_recording.contains("take"), "{while_recording}");
+        assert!(stopped.0.contains("before you quit") && stopped.0.contains("Autosave failed"), "{}", stopped.0);
+        assert!(stopped.1, "the revision isn't marked as written");
+        assert!(refused.starts_with("Cannot record:") && refused.contains("fix that before you quit"), "{refused}");
+        assert!(!refused.contains("open it again"), "{refused}");
+        assert!(again.starts_with("Cannot record:") && again.contains("open it again to recover that take"), "{again}");
+        assert!(!again.contains("fix that"), "{again}");
+        assert!(saved, "the plan is in the autosave now");
     }
 
     /// With no autosave folder, Stop gives up the plan of a take it couldn't read as it ends (the
@@ -1739,7 +2292,7 @@ mod tests {
         let after_record = app.ui.status.clone();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(plan_left.is_none(), "{plan_left:?}");
-        assert!(status.contains("no autosave folder"), "{status}");
+        assert!(status.contains("no autosave folder") && !status.contains("waiting"), "{status}");
         assert!(!after_record.contains("still waiting to be placed"), "{after_record}");
     }
 
@@ -1975,17 +2528,19 @@ mod tests {
     }
 
     /// The requests that start playback over from another place while it plays.
-    fn starting_over() -> [(&'static str, serde_json::Value); 3] {
-        [("transport.play_selection", json!({})), ("transport.half_speed", json!({})), ("transport.play", json!({"from": 48_000}))]
+    /// Their commands wait for Stop while a take runs, so the tests push the requests themselves.
+    fn starting_over() -> [TransportRequest; 4] {
+        let range = soundcraft_time::Range::new(48_000, 96_000);
+        [TransportRequest::PlaySelection, TransportRequest::PlayRange(range), TransportRequest::HalfSpeed, TransportRequest::PlayFrom(48_000)]
     }
 
-    /// Play Edit, Half-Speed and Play from a position start the transport over: during a record
+    /// Should one of these requests still reach the transport during a record
     /// pass (in a line, into a selection, round a loop) each ends the take at the press, with
     /// every note played up to there, and plays on without recording. A locate after it leaves
     /// that take alone.
     #[test]
     fn starting_playback_over_during_a_record_pass_ends_the_take_there() {
-        for (command, params) in starting_over() {
+        for request in starting_over() {
             for pass in ["line", "punch", "loop"] {
                 let mut app = match pass {
                     "line" => midi_pass(),
@@ -1994,18 +2549,18 @@ mod tests {
                 };
                 let pressed = app.engine.transport.position;
                 play_note(&mut app, pressed - 4_800);
-                app.run(command, params.clone()).unwrap();
+                app.engine.transport_requests.push(request.clone());
                 app.handle_transport(1.0 / 60.0);
-                assert!(!app.engine.transport.recording && app.is_playing(), "{command}, {pass}: the pass ends and the transport plays on");
-                assert!(app.engine.transport.position < pressed, "{command}, {pass}: from its own place");
+                assert!(!app.engine.transport.recording && app.is_playing(), "{request:?}, {pass}: the pass ends and the transport plays on");
+                assert!(app.engine.transport.position < pressed, "{request:?}, {pass}: from its own place");
                 // (a loop take covers its loop, as at Stop)
                 let end = if pass == "loop" { 384_000 } else { pressed };
-                assert_eq!(takes(&app), [(192_000, end, 2)], "{command}, {pass}: one take, with both notes");
+                assert_eq!(takes(&app), [(192_000, end, 2)], "{request:?}, {pass}: one take, with both notes");
                 app.run("transport.locate", json!({"at": 480_000})).unwrap();
                 app.handle_transport(0.1);
                 app.run("transport.stop", json!({})).unwrap();
                 app.handle_transport(1.0 / 60.0);
-                assert_eq!(takes(&app), [(192_000, end, 2)], "{command}, {pass}: and it stays as it is");
+                assert_eq!(takes(&app), [(192_000, end, 2)], "{request:?}, {pass}: and it stays as it is");
             }
         }
     }
@@ -2014,7 +2569,7 @@ mod tests {
     /// playback starts over from before the recording began and a locate follows.
     #[test]
     fn starting_playback_over_during_a_record_pass_keeps_the_audio_take() {
-        for (command, params) in starting_over() {
+        for request in starting_over() {
             let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
             let track = app.engine.session().tracks[0].id;
@@ -2036,15 +2591,15 @@ mod tests {
             app.engine.transport.recording = true;
             app.handle_transport(1.0);
             let pressed = app.engine.transport.position;
-            app.run(command, params).unwrap();
+            app.engine.transport_requests.push(request.clone());
             app.handle_transport(0.3);
             app.run("transport.locate", json!({"at": 480_000})).unwrap();
             app.handle_transport(0.0);
             let kept = take.exists();
             let _ = std::fs::remove_file(&take);
             let clips = app.engine.session().track(track).unwrap().clips();
-            assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(96_000, pressed)], "{command}: the take to the press");
-            assert!(kept, "{command}: its file stays");
+            assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(96_000, pressed)], "{request:?}: the take to the press");
+            assert!(kept, "{request:?}: its file stays");
         }
     }
 
@@ -2595,6 +3150,47 @@ mod tests {
         }
     }
 
+    /// The output goes during a take that can't be read back: what Stop said about the take stays in
+    /// front of a Play or Record refused after it, said once however often it is tried, and is what
+    /// is left once the output runs again. The cause of the stop ends in one full stop.
+    #[test]
+    fn a_start_refused_after_an_unread_take_keeps_what_was_said_about_it() {
+        use soundcraft_engine::io::{Recording, Take};
+        let dir = std::env::temp_dir().join(format!("soundcraft-refused-after-unread-take-{}", std::process::id()));
+        for autosaves in [true, false] {
+            let _ = std::fs::remove_dir_all(&dir);
+            let media = dir.join("Stage");
+            std::fs::create_dir_all(&media).unwrap();
+            let mut app = armed_on_lost_output(false);
+            app.autosave_dir = autosaves.then(|| dir.join("Autosave"));
+            app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            // The take's file isn't there to be read.
+            let track = app.engine.session().tracks[0].id;
+            let take = Take { track, path: soundcraft_engine::io::take_into(&media, std::path::Path::new("Vox_01.wav")), channels: 1 };
+            app.take_plan = Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![take] });
+            (app.engine.transport.playing, app.engine.transport.recording, app.engine.transport.position) = (true, true, 91_200);
+            app.watch_output();
+            let stopped = app.ui.status.clone();
+            let notice = app.take_notice.clone().unwrap_or_default();
+            app.run("transport.play", json!({})).unwrap();
+            app.handle_transport(0.0);
+            let once = app.ui.status.clone();
+            app.run("transport.play", json!({})).unwrap();
+            app.handle_transport(0.0);
+            let twice = app.ui.status.clone();
+            app.set_player(None);
+            app.settle_lost_refusal();
+            let settled = app.ui.status.clone();
+            app.close_autosave();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(stopped.starts_with("Recording stopped: “UFX” is unavailable. ") && !stopped.contains(".."), "{stopped}");
+            assert!(!notice.is_empty() && stopped.starts_with(&notice), "{stopped}");
+            assert!(once.starts_with(&notice) && once.contains("Cannot play: “UFX” is not running"), "{once}");
+            assert_eq!(twice, once, "a second try says no more");
+            assert_eq!(settled, notice, "the refusal goes, the take is still waiting");
+        }
+    }
+
     /// Once the output runs again (Reconnect, or a device applied), the refusal is no longer
     /// true and leaves the status line; any later message stays.
     #[test]
@@ -2660,6 +3256,44 @@ mod tests {
             assert_eq!(lane(&app), ridden, "{mode}, {end}: and leaves the ride whole");
             app.engine.undo();
             assert_eq!(lane(&app), before, "{mode}, {end}: the next one removes the ride");
+        }
+    }
+
+    /// Play Edit, Play Timeline and Half-Speed Playback give playback an end, and Play with a position moves it. A take goes
+    /// on to Stop all the same. Right behind Stop, they play.
+    #[test]
+    fn a_take_goes_on_past_the_commands_that_start_playback_over() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        let commands = [
+            ("transport.play_selection", json!({})),
+            ("edit.play_timeline", json!({})),
+            ("transport.half_speed", json!({})),
+            ("transport.play", json!({"from": 57_600})),
+        ];
+        for (id, params) in commands {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+            let keys = app.engine.session().tracks[0].id;
+            app.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+            app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            app.run("transport.record", json!({})).unwrap();
+            app.handle_transport(0.0);
+            app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+            app.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0 });
+            app.run("edit.select", json!({"start": 48_000, "end": 96_000})).unwrap();
+            app.handle_transport(0.5);
+            let answer = app.run(id, params.clone());
+            for _ in 0..4 {
+                app.handle_transport(0.5);
+            }
+            assert!(app.engine.transport.recording, "{id}: past the end of the selection");
+            assert!(answer.is_err_and(|why| why.contains("stop recording first")), "{id}");
+            app.run("transport.stop", json!({})).unwrap();
+            app.run(id, params).unwrap();
+            app.handle_transport(0.0);
+            let clips: Vec<_> = app.engine.session().track(keys).unwrap().clips().iter().map(|c| c.range()).collect();
+            assert_eq!(clips, [Range::new(0, 120_000)], "{id}");
+            assert!(app.is_playing() && !app.engine.transport.recording, "{id}: right behind Stop");
         }
     }
 
@@ -2954,6 +3588,46 @@ mod tests {
         assert!(!app.engine.transport.recording);
         assert!(!app.is_playing());
         assert_eq!(app.engine.transport.position, 96_000, "the playhead stays where it stopped");
+    }
+
+    /// Record Safe takes the track out of record at once, but an audio take under way is placed whole.
+    #[test]
+    fn an_audio_take_is_placed_whole_when_its_track_goes_into_record_safe_midway() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+        // What the recorder has written by the Stop.
+        let heard: Vec<f32> = (0..48_000u16).map(|n| f32::from(n) / 96_000.0).collect();
+        let take = std::env::temp_dir().join(format!("soundcraft-record-safe-take-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![heard.clone()] };
+        std::fs::write(&take, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
+        app.record_start = 0;
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+        });
+        app.start_play(0, None, None);
+        app.engine.transport.recording = true;
+        app.engine.transport.position = 24_000;
+        app.run("mix.record_safe", json!({"track": track})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.engine.transport.recording, "the pass goes on");
+        assert!(app.take_plan.as_ref().is_some_and(|plan| plan.takes.iter().any(|t| t.track == track)), "its take is still being recorded");
+        app.engine.transport.position = 48_000;
+        app.stop_play();
+
+        let s = app.engine.session();
+        assert!(!s.track(track).unwrap().mixer.record_arm);
+        let clips = s.track(track).unwrap().clips();
+        assert_eq!(clips.iter().map(|c| (c.start, c.length)).collect::<Vec<_>>(), [(0, 48_000)], "{}", app.ui.status);
+        let placed = soundcraft_mix::whole(s.pool.get(s.sources[0].id).unwrap()).unwrap();
+        assert!(placed.buffer.channels[0] == heard, "every sample is there");
+        let _ = std::fs::remove_file(&take);
     }
 
     /// A Stop in the pre-roll, before the punch range, keeps nothing: no clip, no take file left

@@ -279,14 +279,16 @@ fn a_device_default_buffer_is_reported_at_the_size_the_device_runs_at() {
 fn the_playback_engine_sets_the_memory_for_files_played_from_disk() {
     let mut h = playback_engine_harness(256);
     let name = "Memory for files played from disk";
-    let before = soundcraft_mix::stream_cache_limit();
+    // Not the size chosen below, which may be this computer's own default.
+    h.state_mut().run("setup.disk_cache", json!({"limit_mb": 512})).unwrap();
+    h.run_steps(1);
     h.get_by_role_and_label(Role::ComboBox, name).focus();
     h.run_steps(1);
     h.key_press(egui::Key::Space);
     h.run_steps(3);
     h.get_by_label("4 GB").click();
     h.run_steps(3);
-    assert!(soundcraft_mix::stream_cache_limit() > before);
+    assert_eq!(soundcraft_mix::stream_cache_limit(), 4 << 30);
     assert_eq!(h.get_by_role_and_label(Role::ComboBox, name).value().as_deref(), Some("4 GB"));
     assert!(h.state().ui.status.contains("could not be saved"), "without a settings folder it says so: {}", h.state().ui.status);
     h.state_mut().run("setup.disk_cache", json!({"limit_mb": null})).unwrap();
