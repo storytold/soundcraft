@@ -5847,6 +5847,106 @@ fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
     assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
 }
 
+/// A hosted plugin that takes a knob change only on the thread that made it, as plugins do that
+/// pass one they get on another thread on to a message loop. Its level is the knob, and as an
+/// instrument also the last controller. Its latency shows once it ran, so a bounce starts it over.
+struct KnobsOnMainThread {
+    inner: Box<dyn Plugin>,
+    made_on: std::thread::ThreadId,
+    level: f32,
+    next: f32,
+    ran: bool,
+    latency: usize,
+}
+
+impl Plugin for KnobsOnMainThread {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, _: f32, _: usize, _: usize) {
+        self.level = 1.0;
+    }
+    fn latency(&self) -> usize {
+        self.latency
+    }
+    fn idle(&mut self) {
+        self.latency = usize::from(self.ran);
+    }
+    fn reset(&mut self) {}
+    fn set_param(&mut self, _: &str, v: f32) -> bool {
+        self.next = v;
+        true
+    }
+    fn param(&self, _: &str) -> Option<f32> {
+        Some(self.next)
+    }
+    fn midi(&mut self, _: usize, msg: [u8; 3]) {
+        self.next = f32::from(msg[2]) / 127.0;
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.ran = true;
+        if std::thread::current().id() == self.made_on {
+            self.level = self.next;
+        }
+        for x in io.iter_mut().flat_map(|c| c.iter_mut().take(frames)) {
+            *x = (*x + 0.1) * self.level;
+        }
+    }
+}
+
+/// The bounce of `s`, which must stay the same with seven more tracks.
+fn bounce_with_more_tracks(mut s: Session) -> Vec<Vec<f32>> {
+    const ID: &str = "clap:test.knobs-on-main-thread";
+    instances::register_test_plugin(ID, || {
+        let inner = soundcraft_dsp::create("gain").unwrap();
+        Box::new(KnobsOnMainThread { inner, made_on: std::thread::current().id(), level: 1.0, next: 1.0, ran: false, latency: 0 })
+    });
+    let bounce = |s: &Session| render_range(s, Range::new(0, 4096), 256);
+    let alone = bounce(&s);
+    for _ in 0..7 {
+        s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    }
+    assert!(bounce(&s) == alone, "seven empty tracks change nothing");
+    instances::unregister_test_plugin(ID);
+    alone
+}
+
+#[test]
+fn a_bounce_moves_hosted_knobs_however_many_tracks_there_are() {
+    let knob = soundcraft_dsp::create("gain").unwrap().info().params[0].id;
+    let plain = || {
+        let (mut s, t) = session_with_dc(0.5, 4096);
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.knobs-on-main-thread"));
+        (s, t)
+    };
+    let untouched = bounce_with_more_tracks(plain().0);
+
+    let (mut s, t) = plain();
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: 0, param: knob.into() });
+    lane.set_point(0, 1.0);
+    lane.set_point(4095, 0.0);
+    s.track_mut(t).unwrap().automation.push(lane);
+    let moved = bounce_with_more_tracks(s);
+    assert_ne!(moved[0][100], moved[0][4000], "the lane is heard");
+
+    let (mut s, t) = plain();
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().params.insert(knob.into(), 0.25);
+    assert_ne!(bounce_with_more_tracks(s)[0][4000], untouched[0][4000], "the stored knob is heard");
+}
+
+#[test]
+fn a_bounce_sends_a_hosted_instrument_its_controllers_however_many_tracks_there_are() {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.knobs-on-main-thread"));
+    let id = s.new_clip_id();
+    let ctrls = [(0, 100), (40, 20)].map(|(tick, value)| soundcraft_midi::CtrlEvent { tick, channel: 0, kind: CtrlKind::Cc(1), value }).to_vec();
+    let clip = Clip::midi(id, "wheel", 0, 4096, soundcraft_midi::Sequence { ctrls, ..Default::default() });
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(clip);
+    let out = bounce_with_more_tracks(s);
+    assert_ne!(out[0][100], out[0][4000], "the wheel is heard");
+}
+
 /// The Master's strip shows how much its dynamics turn the mix down, as a track's does.
 #[test]
 fn the_master_meter_shows_the_gain_reduction_of_its_inserts() {
