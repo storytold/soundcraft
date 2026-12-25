@@ -133,8 +133,11 @@ fn a_selection_location_leaves_the_delete_buttons_in_the_window() {
             let buttons: Vec<Rect> = h.query_all_by_label_contains("Delete marker").map(|n| n.rect()).collect();
             let rows = h.state().engine.session().markers.len();
             assert_eq!(buttons.len(), rows, "{counter}: a delete button for every row");
-            // Whole: the part in view is as wide as the button is high.
-            assert!(buttons.iter().all(|b| b.width() >= b.height() - 0.5), "{counter}: visible parts of the delete buttons: {buttons:?}");
+            // A button's bounds are its part in view, with no height when it is scrolled out. Whole: each
+            // is as wide and as high as the tallest one.
+            let side = buttons.iter().map(|b| b.height()).fold(0.0, f32::max);
+            let whole = |b: &Rect| b.width() >= side - 0.5 && b.height() >= side - 0.5;
+            assert!(side > 0.0 && buttons.iter().all(whole), "{counter}: visible parts of the delete buttons: {buttons:?}");
             assert_eq!(name_fields(&h), first, "{counter}: the name fields stay as they are");
             h.run_steps(1);
         }
