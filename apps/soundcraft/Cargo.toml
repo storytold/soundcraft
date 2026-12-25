@@ -61,6 +61,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAppl
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
 
 [target.'cfg(windows)'.dependencies]
+# The window's handle, for frames that Windows holds back (overdue.rs).
+raw-window-handle = "0.6"
 craft-update = { workspace = true }
 # The Nightly flavor's explicit taskbar identity (process_identity.rs); stable sets none.
 winsafe = { version = "0.0.29", features = ["user", "shell"] }
