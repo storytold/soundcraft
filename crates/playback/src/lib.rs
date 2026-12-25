@@ -190,6 +190,8 @@ enum Cmd {
     Recording(bool, u64),
     /// The range a recording punches into ([`Player::set_punch`]).
     Punch(Option<Range>),
+    /// The next Play or Locate waits for this round of blocks ([`Player::wait_for_disk`]).
+    Hold(u64),
     Play {
         from: Samples,
         end: Option<Samples>,
@@ -984,6 +986,16 @@ impl Player {
         side.seal_publication();
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
         self.asked.ask(&self.tx, Some(true), Some(from), Cmd::Play { from, end, looped });
+    }
+
+    /// Playback stands still at the place of the next [`Player::play`] or [`Player::locate`],
+    /// silent, until the files that sound there have been read from disk: `round` is what
+    /// [`soundcraft_mix::cue_streams_soon`] returned for that place. It goes on after
+    /// a few seconds all the same, and a recording never waits.
+    pub fn wait_for_disk(&self, round: u64) {
+        if round != 0 {
+            let _ = self.tx.send(Cmd::Hold(round));
+        }
     }
 
     /// Feed live input (from a `record::Recorder`) into the mix for input monitoring.

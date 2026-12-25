@@ -221,6 +221,11 @@ pub(crate) struct AudioState {
     /// Rounds of the loop the render has begun and the playhead has not.
     rounds_ahead: u8,
     playing: bool,
+    /// Playback stands still until this round of blocks is read from disk, for at most so many
+    /// more device frames ([`crate::Player::wait_for_disk`]).
+    hold: Option<(u64, usize)>,
+    /// The round the next Play or Locate waits for.
+    next_hold: Option<u64>,
     end: Option<Samples>,
     looped: Option<Range>,
     /// The block just rendered (planar, main channels), before it joins `line`.
@@ -379,6 +384,8 @@ impl AudioState {
             next: 0,
             rounds_ahead: 0,
             playing: false,
+            hold: None,
+            next_hold: None,
             end: None,
             looped: None,
             pending: vec![vec![0.0; BLOCK]; nch],
@@ -528,8 +535,10 @@ impl AudioState {
                 }
                 #[cfg(test)]
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
+                Cmd::Hold(round) => self.next_hold = Some(round),
                 Cmd::Taken(count) => self.taken = Some(count),
                 Cmd::Play { from, end, looped } => {
+                    self.start_hold();
                     self.pos = from;
                     self.heard_from = from;
                     self.end = end;
@@ -543,6 +552,7 @@ impl AudioState {
                 }
                 Cmd::Auditions(a) => self.mix.set_auditions(a),
                 Cmd::Stop => {
+                    self.hold = None;
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
                     self.playing = false;
@@ -552,6 +562,7 @@ impl AudioState {
                     self.mix.reset();
                 }
                 Cmd::Locate(at) => {
+                    self.start_hold();
                     self.midi_stopped = None;
                     // Rounds the render went before the move are not the player's any more: what
                     // is played next is heard from the new place (`heard_from`).
@@ -580,6 +591,28 @@ impl AudioState {
                 taken.fetch_add(answered, Ordering::Release);
             }
         }
+    }
+
+    fn start_hold(&mut self) {
+        let frames = (self.device_rate * soundcraft_mix::LONGEST_WAIT.as_secs_f64()) as usize;
+        self.hold = self.next_hold.take().map(|round| (round, frames));
+    }
+
+    /// Playback waits for the disk in this callback of `frames` frames. A recording never waits:
+    /// its take is lined up with a transport that runs.
+    fn held(&mut self, frames: usize) -> bool {
+        let Some((round, left)) = self.hold else { return false };
+        let recording = self.recording || self.midi.as_ref().is_some_and(|f| f.begin_pending());
+        let ended = self.looped.is_none() && self.end.is_some_and(|e| self.pos >= e);
+        let held = self.playing && !recording && !ended && left > 0 && !soundcraft_mix::streams_cued(round);
+        self.hold = held.then_some((round, left.saturating_sub(frames)));
+        if !held && self.playing {
+            // Playback starts here, with the notes that sound at this place, as at a Play.
+            self.pending_len = 0;
+            self.read = 0.0;
+            self.mix.reset();
+        }
+        held
     }
 
     /// Install in FIFO order. The worker uses only try_lock. A short control-side
@@ -1255,6 +1288,21 @@ impl AudioState {
         }
         self.midi_started = false;
         self.finish_publication_sync();
+        // While it waits for the disk, playback does what it does when stopped: inputs, keyboards
+        // and auditions are still heard.
+        let held = self.held(callback_frames);
+        if held {
+            self.playing = false;
+        }
+        self.fill_block(out, channels, speed);
+        if held {
+            self.playing = true;
+        }
+    }
+
+    /// The part of [`AudioState::fill`] after the commands: what is heard in this callback.
+    fn fill_block(&mut self, out: &mut [f32], channels: usize, speed: f64) {
+        let callback_frames = out.len() / channels;
         // A command may have installed a session at another sample rate: the audio is rendered
         // at the rate that is there now, at the same speed.
         let step = self.step(speed);

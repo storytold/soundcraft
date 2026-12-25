@@ -79,6 +79,16 @@ pub fn source_span(audio: &SourceAudio, start: usize, len: usize) -> Result<Vec<
 
 pub fn cue_streams(_: &soundcraft_model::Session, _: &[soundcraft_time::Samples]) {}
 
+pub const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub fn cue_streams_soon(_: &soundcraft_model::Session, _: &[soundcraft_time::Samples]) -> u64 {
+    0
+}
+
+pub fn streams_cued(_: u64) -> bool {
+    true
+}
+
 pub fn open_streamed(_: &Path, _: u32, _: u64) -> Result<Option<Arc<SourceAudio>>, String> {
     Ok(None)
 }

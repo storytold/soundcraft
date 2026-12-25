@@ -467,6 +467,49 @@ fn a_spike_rendered_while_the_ui_holds_the_meters_arrives_later() {
     assert!(ui.tracks[&t].peak[0] > 0.85, "{:?}", ui.tracks[&t]);
 }
 
+/// Playback that waits for the disk stands still and is silent, and says it plays.
+#[test]
+fn playback_waits_for_the_disk_where_it_starts() {
+    let (shared, mut st, tx, _) = spike_session(100);
+    let mut out = vec![0.0f32; 2 * 4_800];
+    let mut fill = |st: &mut AudioState| {
+        st.fill(&mut out, 2);
+        (shared.position.load(Ordering::Relaxed), out.iter().any(|x| *x != 0.0))
+    };
+    let play = |hold: Option<u64>| {
+        if let Some(round) = hold {
+            tx.send(Cmd::Hold(round)).unwrap();
+        }
+        shared.position.store(0, Ordering::Relaxed);
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    };
+    let never = Some(u64::MAX);
+    play(never);
+    for _ in 0..5 {
+        assert_eq!(fill(&mut st), (0, false));
+        assert!(shared.playing.load(Ordering::Relaxed));
+    }
+    // The next Play waits only if it says so, and blocks that are there are not waited for.
+    for hold in [None, Some(0)] {
+        play(hold);
+        let (at, heard) = fill(&mut st);
+        assert!(at > 0 && heard, "{hold:?}");
+    }
+    // A Stop meanwhile stops.
+    play(never);
+    fill(&mut st);
+    tx.send(Cmd::Stop).unwrap();
+    fill(&mut st);
+    assert!(!shared.playing.load(Ordering::Relaxed));
+    // A disk that never answers doesn't keep it for ever.
+    play(never);
+    assert!((0..200).any(|_| fill(&mut st).0 > 0));
+    // A recording is lined up with a transport that runs.
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    play(never);
+    assert!(fill(&mut st).0 > 0);
+}
+
 /// A second of a 1 kHz tone at -20 dBFS on a mono track panned to the centre, and an audio thread
 /// ready to play it.
 fn tone_session() -> (Arc<Shared>, AudioState, std::sync::mpsc::Sender<Cmd>) {
