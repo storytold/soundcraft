@@ -125,7 +125,7 @@ impl SoundApp {
             Ok(reply) => {
                 // (a copy that had to link an import's lost original says so)
                 self.say_warning(id, reply);
-                crate::bounce::explain_failed_plugins(self, reply);
+                crate::bounce::explain_what_is_missing(self, reply);
             }
             Err(error) => {
                 self.ui.say(crate::localization::error_text(error));

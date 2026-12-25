@@ -203,7 +203,7 @@ fn text_has_keyboard(ctx: &egui::Context) -> bool {
 
 /// Whether a dialog that holds back the shortcuts is open.
 fn dialog_open(app: &SoundApp) -> bool {
-    app.dialogs.open.is_some() || app.ui.show_preferences || app.ui.show_shortcuts
+    app.dialogs.open.is_some() || app.ui.show_preferences || app.ui.show_shortcuts || app.opening.busy()
 }
 
 /// Whether a menu, a list, a dialog or Search is open over the window: it keeps every chord. The framework's own menus
@@ -219,9 +219,9 @@ fn covered(app: &SoundApp, ctx: &egui::Context) -> bool {
 }
 
 /// Whether an open dialog holds back every shortcut: one that does not float, Preferences, or Keyboard Shortcuts, where
-/// keys pressed are keys to give.
+/// keys pressed are keys to give, or the progress of a session being opened.
 pub(crate) fn shortcuts_held(app: &SoundApp) -> bool {
-    app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences || app.ui.show_shortcuts
+    app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences || app.ui.show_shortcuts || app.opening.busy()
 }
 
 /// Whether Tab, or with `shift` Shift+Tab, has something to do in the focused session view: the shortcuts run and
@@ -253,6 +253,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     app.dialogs.focus_elsewhere = floating && crate::framework::widget_has_keyboard(ctx) && !in_window;
     app.dialogs.focus_before = ctx.memory(|m| m.focused());
     if shortcuts_held(app) {
+        if app.opening.busy() && !app.ui.show_preferences && app.dialogs.open.as_ref().is_none_or(Dialog::floats) {
+            stop_or_quit(app, ctx);
+        }
         return;
     }
     let wants_keys = crate::framework::widget_has_keyboard(ctx) && !in_window;
@@ -403,6 +406,42 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         } else {
             may_edit |= starts_edit;
             kept.push((key, mods));
+        }
+    }
+}
+
+/// What still works while a session is being opened: the keys that stop playback stop it, and Quit asks as ever.
+/// Each press names its command the way [`handle`] does: by the keys the person set, else by the defaults.
+fn stop_or_quit(app: &mut SoundApp, ctx: &egui::Context) {
+    let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+    // A scripted press can arrive marked as a repeat (see [`handle`]).
+    let scripted = app.scripted_key_press_indices();
+    let pressed: Vec<(Key, Option<Key>, Modifiers)> = ctx.input(|i| {
+        let press = |(index, e): (usize, &egui::Event)| match e {
+            egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } if !*repeat || scripted.contains(&index) => {
+                Some((*key, *physical_key, *modifiers))
+            }
+            _ => None,
+        };
+        i.events.iter().enumerate().filter_map(press).collect()
+    });
+    for (key, physical, mods) in pressed {
+        let key = rebound_key(key, physical, mods, mac);
+        let id = rebound_for(key, mods, mac)
+            .or_else(|| if key == Key::Space { space_command(mods, mac) } else { None })
+            .or_else(|| command_for(key, mods, mac));
+        match id {
+            Some("transport.toggle" | "transport.stop") => {
+                // (on the focused Cancel button Space is a press)
+                if app.engine.transport.playing && !crate::framework::widget_has_keyboard(ctx) {
+                    let _ = app.run("transport.stop", json!({}));
+                }
+            }
+            Some("app.quit") => {
+                let _ = crate::dialogs::run_or_ask(app, "app.quit", json!({}));
+                return;
+            }
+            _ => {}
         }
     }
 }
@@ -591,7 +630,8 @@ fn registered(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool 
 /// Run the registry command a shortcut stands for, or open its dialog.
 fn run_shortcut(app: &mut SoundApp, id: &str) {
     if !edit_open_midi_clip(app, id) && !crate::menus::invoke_shortcut_dialog(app, id) {
-        let _ = app.run(id, json!({}));
+        // A key bound to Revert to Saved reads the session on a worker, like its menu entry.
+        let _ = crate::opening::run(app, id, json!({}));
     }
 }
 
@@ -1155,8 +1195,9 @@ fn move_selection_track(app: &mut SoundApp, dir: i64) {
     }
 }
 
-/// Tab to the previous/next clip boundary on the selected tracks (L / ').
-fn tab_clip(app: &mut SoundApp, back: bool) {
+/// Tab to the previous/next clip boundary on the selected tracks (L / '). It moves the insertion as
+/// Tab does: during a record pass recording goes on, and the insertion applies after Stop.
+pub(crate) fn tab_clip(app: &mut SoundApp, back: bool) {
     let s = app.engine.session();
     let at = s.edit.selection.start;
     let mut edges: Vec<i64> =
@@ -1164,7 +1205,7 @@ fn tab_clip(app: &mut SoundApp, back: bool) {
     edges.sort_unstable();
     let next = if back { edges.iter().rev().find(|e| **e < at).copied() } else { edges.iter().find(|e| **e > at).copied() };
     if let Some(n) = next {
-        let _ = app.run("transport.locate", json!({"at": n}));
+        let _ = app.run("transport.locate", json!({"at": n, "cue": true}));
     }
 }
 

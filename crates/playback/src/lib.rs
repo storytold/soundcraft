@@ -833,6 +833,12 @@ impl Player {
         self.side().generation((track, slot))
     }
 
+    /// Whether this slot's live instance can give its state at all: a plugin without a state
+    /// reader (a CLAP plugin without the state extension) never does, so a failed read says nothing.
+    pub fn reads_state(&self, track: TrackId, slot: usize) -> bool {
+        self.side().states.contains_key(&(track, slot))
+    }
+
     /// Whether this slot's live instance refused its stored state, which saves keep until [`Player::open_editor`].
     pub fn state_refused(&self, track: TrackId, slot: usize) -> bool {
         self.side().refused.contains(&(track, slot))

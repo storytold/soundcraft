@@ -140,7 +140,8 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
     }
     for t in chosen {
         let mut seq = soundcraft_midi::Sequence::default();
-        for c in t.clips() {
+        // A muted clip isn't heard, so it isn't in the file, as in the score export.
+        for c in t.clips().iter().filter(|c| !c.muted) {
             if let ClipContent::Midi { sequence } = &c.content {
                 let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
                 // Only what plays: notes starting inside the clip (cut at its end), and the

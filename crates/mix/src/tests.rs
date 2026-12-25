@@ -673,6 +673,29 @@ fn fades_shorter_than_a_gain_step_keep_their_length() {
 }
 
 #[test]
+fn short_fades_and_close_gain_points_play_as_drawn() {
+    use soundcraft_model::{Fade, FadeShape};
+    let fades = FadeShape::ALL.into_iter().flat_map(|shape| {
+        [(0, 0.0), (10, 0.0), (100, 0.0), (100, 0.5), (480, 0.0)].map(|(len, curvature)| (Fade { len, shape, curvature }, Vec::new()))
+    });
+    let dip = |at: i64, width: i64| vec![(at, 0.0), (at + width / 2, -40.0), (at + width, 0.0)];
+    let points = [dip(1003, 8), dip(1003, 32), dip(1003, 300), vec![(1003, -6.0), (1003, -20.0), (4000, -3.0)], vec![(4800, -1.0), (0, 0.0)]];
+    for (fade, points) in fades.chain(points.map(|p| (Fade { len: 20, ..Fade::default() }, p))) {
+        let (mut s, t) = session_with_dc(1.0, 4800);
+        let c = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0];
+        (c.fade_in, c.fade_out, c.gain_env) = (fade, fade, points);
+        let clip = c.clone();
+        for block in [1024, 512, 100, 37] {
+            let out = render_range(&s, Range::new(0, 4800), block);
+            for (k, v) in out[0].iter().enumerate() {
+                let drawn = clip.gain_at(k as i64) * std::f32::consts::FRAC_1_SQRT_2;
+                assert!((v - drawn).abs() < 2e-3, "{fade:?} {:?}, block {block}, sample {k}: {v} instead of {drawn}", clip.gain_env);
+            }
+        }
+    }
+}
+
+#[test]
 fn sends_feed_aux_via_bus() {
     let (mut s, t) = session_with_dc(0.5, 4800);
     let bus = s.add_bus("Verb", ChannelFormat::Stereo);
@@ -3193,6 +3216,34 @@ fn offline_renders_follow_a_latency_reported_after_the_first_block() {
         let out = render(&s);
         assert!(out.iter().flatten().all(|x| x.abs() < 1e-6), "{kind:?}: the tracks line up");
     }
+}
+
+/// A fader that opens only after the range ends doesn't make its track heard in the range, even when another
+/// track's latency makes the render run on past the range's end.
+#[test]
+fn a_fader_that_opens_in_the_latency_flush_is_not_heard() {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    let n = 4096;
+    s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; n]; 2] })));
+    let mut tracks = Vec::new();
+    for _ in 0..2 {
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let cid = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "tone", SourceId(903), 0, 0, n as i64));
+        tracks.push(t);
+    }
+    let (late, shut) = (tracks[0], tracks[1]);
+    s.track_mut(late).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.late"));
+    let point = |at: i64, value: f32| soundcraft_model::AutomationPoint { at, value };
+    s.track_mut(shut).unwrap().lane_mut(&AutoParam::Volume).points = vec![point(0, -144.0), point(n as i64 - 1, -144.0), point(n as i64, 0.0)];
+    let mut r = RangeRender::new(&s, None, Range::new(0, n as i64), 512);
+    r.engine().set_external_instances(true);
+    r.engine().adopt(vec![PreparedInstance { track: late, slot: 0, id: "clap:test.late".into(), ch: 2, plugin: Box::new(LateLatency::new(240)) }]);
+    while r.next_block(&s).is_some() {}
+    assert!(r.rendered().end > n as i64, "the render runs on past the range");
+    let heard = r.tracks_heard(&s);
+    assert!(heard.contains(&late) && !heard.contains(&shut), "{heard:?}");
 }
 
 /// A delay whose length changes while it plays, as `latency` says: like a look-ahead being turned.
