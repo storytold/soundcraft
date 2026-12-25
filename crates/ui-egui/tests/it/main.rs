@@ -151,6 +151,7 @@ mod unnamed_controls;
 mod value_forms;
 mod vca_menu;
 mod video_separate;
+mod visible_focus;
 mod waveform;
 mod whole_labels;
 mod window_configurations;

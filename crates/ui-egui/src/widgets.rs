@@ -70,8 +70,14 @@ pub fn key_fill(resp: &Response) -> Color32 {
 /// The [`shade`] of a pressed key's face, top and bottom of its gradient.
 pub const PRESSED_SHADE: [f32; 2] = [-0.14, 0.02];
 
-/// A key in `fill`, softly lit from above; it sinks while pressed.
+/// A key in `fill`, softly lit from above; it sinks while pressed and shows the keyboard focus.
 pub fn key(p: &Painter, r: Rect, resp: &Response, fill: Color32) {
+    key_unfocused(p, r, resp, fill);
+    show_focus(p, r, resp);
+}
+
+/// [`key`] for a caller that shows the focus itself.
+pub(crate) fn key_unfocused(p: &Painter, r: Rect, resp: &Response, fill: Color32) {
     let face = r.shrink(1.0);
     if resp.is_pointer_button_down_on() {
         let [top, bottom] = PRESSED_SHADE;
@@ -393,6 +399,7 @@ pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> Response 
     p.circle_stroke(c, rad - 0.75, Stroke::new(1.5, t.knob_ring));
     let d = vec2(at.cos(), at.sin());
     p.line_segment([c + d * rad * 0.15, c + d * (rad - 2.5)], Stroke::new(2.0, t.knob_pointer));
+    show_focus(p, r, &resp);
     resp.on_hover_text(tip)
 }
 
@@ -490,6 +497,17 @@ pub(crate) fn focus_ring(p: &Painter, r: Rect) {
     p.rect_stroke(r.expand(2.0), 0.0, Stroke::new(1.0, outer), StrokeKind::Outside);
 }
 
+/// The tones of [`focus_ring`] along the inside of `r` while `resp` has the keyboard focus. Every control that paints
+/// itself calls this: inside its own edge no neighbour paints over it, and no clip rectangle cuts it off.
+pub(crate) fn show_focus(p: &Painter, r: Rect, resp: &Response) {
+    if !resp.has_focus() {
+        return;
+    }
+    let [outer, inner] = focus_ring_colors(&Tokens::current());
+    p.rect_stroke(r, 0.0, Stroke::new(1.0, outer), StrokeKind::Inside);
+    p.rect_stroke(r.shrink(1.0), 0.0, Stroke::new(1.0, inner), StrokeKind::Inside);
+}
+
 /// The dB scale of a [`meter`] drawn in `r`, its numbers ending at `x`.
 pub fn meter_scale(p: &Painter, r: Rect, x: f32) {
     let t = Tokens::current();
@@ -576,6 +594,9 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
     p.hline(face.x_range(), y, Stroke::new(2.0, g(30)));
     for (x, dx) in [(cap.min.x, 2.5), (cap.max.x, -2.5)] {
         p.add(egui::Shape::convex_polygon(vec![pos2(x, y - 3.0), pos2(x + dx, y), pos2(x, y + 3.0)], g(34), Stroke::NONE));
+    }
+    if resp.has_focus() {
+        focus_ring(p, cap);
     }
     if resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt)) {
         return Some(0.0);

@@ -1597,7 +1597,7 @@ fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect, strip
     let resp = ui.interact(br, ui.scope_id().with(("folder_toggle", track.id.0)), Sense::click());
     let name = if open { crate::localized_format!("{} folder, open", track.name) } else { crate::localized_format!("{} folder, closed", track.name) };
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), open, &name));
-    crate::widgets::key(ui.painter(), br, &resp, crate::widgets::key_fill(&resp));
+    crate::widgets::key_unfocused(ui.painter(), br, &resp, crate::widgets::key_fill(&resp));
     disclosure(ui.painter(), br.center(), open, t.text);
     // The accent where it stands out 3:1 from the strip (the dark theme), else the theme's text colour: from the whole
     // of the strip's body, its lighter top as well as its foot, as the body is a gradient between them.
