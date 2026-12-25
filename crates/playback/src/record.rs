@@ -927,6 +927,7 @@ impl TakeWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn decode(path: &PathBuf) -> Vec<Vec<f32>> {
         craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap().1.channels
@@ -1271,6 +1272,71 @@ mod tests {
         assert_eq!(decode(&done[0].1), vec![channel(1), channel(2)]);
         assert_eq!(decode(&done[1].1), vec![[vec![0.5; 100], vec![0.25; 50], channel(0)].concat()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every input of a big interface at once, with a sound of its own in each, onto mono and stereo tracks that don't
+    /// follow the order of the inputs: each clip in the session holds exactly what came into the inputs of its track.
+    #[test]
+    fn every_input_lands_on_its_own_track() {
+        use soundcraft_engine::{Engine, io};
+        const FRAMES: usize = 4_800;
+        // The input and the place in time of a sample, both to be read back from it.
+        let sound = |input: usize, frame: usize| (input * FRAMES + frame + 1) as f32 / (1 << 20) as f32;
+        for inputs in [8, 18, 32] {
+            let dir = std::env::temp_dir().join(format!("soundcraft-inputs-{inputs}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut e = Engine::default();
+            e.execute("session.save_as", &json!({"path": dir.join("Song.scraft")})).unwrap();
+            // From the last input down: a mono track, a stereo one that starts on an even input, and so on.
+            let (mut tracks, mut left) = (Vec::new(), inputs);
+            while left > 0 {
+                let width = if tracks.len() % 2 == 1 && left > 1 { 2 } else { 1 };
+                left -= width;
+                let (format, input) =
+                    if width == 2 { ("stereo", format!("In {}-{}", left + 1, left + 2)) } else { ("mono", format!("In {}", left + 1)) };
+                let track = e.execute("track.new", &json!({"format": format})).unwrap()["tracks"][0].as_u64().unwrap();
+                e.execute("track.input", &json!({"tracks": [track], "input": input})).unwrap();
+                e.execute("mix.record_arm", &json!({"tracks": [track], "value": true})).unwrap();
+                tracks.push((TrackId(track), left..left + width));
+            }
+
+            let shared = Arc::new(Shared::new(CaptureRing::new(1 << 18), inputs));
+            let mut recorder = recorder(&shared);
+            recorder.channels = inputs;
+            let plan = io::plan_takes(&e, &dir, inputs).unwrap();
+            let takes = plan.iter().map(|(track, from, path)| io::Take { track: *track, path: path.clone(), channels: from.len() }).collect();
+            let files = TakeFiles { samples: u64::MAX, create_parent: true, part: io::take_part, header: io::take_header };
+            recorder.arm(plan, files).unwrap();
+            let input: Vec<f32> = (0..FRAMES).flat_map(|frame| (0..inputs).map(move |i| sound(i, frame))).collect();
+            let mut owed = 0;
+            // Blocks that end inside a frame, as when the ring is full: each comes once the writer took the one before,
+            // and the last is still waiting at Stop.
+            let ring = &shared.ring;
+            for block in input.chunks(inputs * 441 - 1) {
+                let taken = || ring.tail.load(Ordering::Acquire) == ring.head.load(Ordering::Acquire);
+                assert!(
+                    (0..5_000).any(|_| taken() || {
+                        std::thread::sleep(Duration::from_millis(1));
+                        false
+                    }),
+                    "the writer takes every block"
+                );
+                shared.capture(block, &mut owed);
+            }
+            let (done, problem) = recorder.finish();
+            assert_eq!(problem, None);
+            let recording = io::Recording { start: 0, pass: None, punch: None, rate: 48_000, takes };
+            io::place_recording(&mut e, &recording, done);
+
+            let s = e.session();
+            for (track, from) in tracks {
+                let [clip] = s.track(track).unwrap().clips() else { panic!("one clip on the track of inputs {from:?} of {inputs}") };
+                let audio = soundcraft_mix::whole(s.pool.get(clip.source().unwrap()).unwrap()).unwrap();
+                let expected: Vec<Vec<f32>> = from.clone().map(|i| (0..FRAMES).map(|frame| sound(i, frame)).collect()).collect();
+                assert!(audio.buffer.channels == expected, "the track of inputs {from:?} of {inputs} holds what came into them");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

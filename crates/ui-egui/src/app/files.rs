@@ -226,7 +226,7 @@ impl SoundApp {
                 let mut status = match missing.len() {
                     0 => crate::localized_format!("Recovered “{name}”. Save it to keep the changes.", name = left.name),
                     n => crate::localized_format!(
-                        "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes.",
+                        "Recovered “{name}”, but {n} audio file(s) are missing or cut off. Save it to keep the changes.",
                         name = left.name,
                         n = n
                     ),

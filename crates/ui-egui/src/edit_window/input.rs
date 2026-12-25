@@ -150,7 +150,7 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
     // Audio files dropped from the Clip List.
     if egui::DragAndDrop::has_payload_of_type::<crate::DragSource>(ui.ctx())
         && let Some(src) = resp.dnd_release_payload::<crate::DragSource>()
-        && let Some(p) = ui.ctx().pointer_latest_pos()
+        && let Some(p) = ui.ctx().pointer_interact_pos()
     {
         let s = app.engine.session();
         let at = drag_snap(s, sample_at(s, tl, p.x).max(0), ui.input(|i| i.modifiers.command));
@@ -477,7 +477,9 @@ fn gain_reset_release(ui: &Ui, lane_id: egui::Id, epoch: u64, icon_at: impl Fn(P
                     let plain_alt = modifiers.alt && !modifiers.shift && !modifiers.ctrl && !modifiers.command;
                     released = press.take().and_then(|(_, id)| (plain_alt && icon_at(*pos) == Some(id)).then_some(id));
                 }
-                egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
+                // A lifted finger is gone right after its release, which still counts.
+                egui::Event::PointerGone => press = None,
+                egui::Event::WindowFocused(false) => {
                     press = None;
                     released = None;
                 }
