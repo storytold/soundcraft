@@ -6,6 +6,7 @@ mod details;
 mod list;
 mod overview;
 mod reader;
+mod thumbs;
 
 use super::windows::WorkspaceListing;
 use crate::SoundApp;
@@ -19,6 +20,7 @@ use reader::Reader;
 use serde_json::json;
 use soundcraft_engine::{TransportRequest, file_access};
 use std::path::{Path, PathBuf};
+use thumbs::Thumb;
 
 /// The folders that may be read from: an agent's, or `None` for the person, who may read all.
 type Roots = Option<std::sync::Arc<file_access::AutomationRoots>>;
@@ -53,6 +55,7 @@ pub struct WorkspacePanel {
     listed: Option<f64>,
     order: list::Order,
     details: Reader<Details>,
+    thumbs: Reader<Thumb>,
     overview: Overview,
 }
 
@@ -102,6 +105,7 @@ fn adopt(w: &mut WorkspacePanel) {
     let dir = if w.dir.is_empty() { crate::dialogs::default_dir() } else { w.dir.clone() };
     if wider && could_read(Path::new(&dir)) {
         w.details.hand_over(&w.roots);
+        w.thumbs.hand_over(&w.roots);
         // The rows stay as they are; what was dropped is asked for again.
         w.order = list::Order::default();
         // (a link may lead out of the folder)
@@ -147,6 +151,7 @@ pub(super) fn follow(app: &mut SoundApp) {
         // What is still being read of the folder and the file is given up.
         let w = &mut app.workspace;
         w.details.leave();
+        w.thumbs.leave();
         w.overview.leave();
         (w.order, w.listed) = Default::default();
         (w.focus_list, w.focus_up) = (false, false);
@@ -298,11 +303,13 @@ pub(super) fn content(app: &mut SoundApp, ui: &mut Ui, dir: &str, listing: Optio
         // What is known of its files begins anew, so all of them have to be asked for again.
         app.workspace.order = list::Order::default();
     }
+    app.workspace.thumbs.show(dir, &roots);
     let below = if room_to_play(ui).is_some() { BELOW } else { BELOW + ui.spacing().interact_size.y + ui.spacing().item_spacing.y };
     if let Some(listing) = &listing {
         // Also when it holds the same files as before: they may have changed.
         if app.workspace.listed.replace(listing.at) != Some(listing.at) {
             app.workspace.details.listed_again();
+            app.workspace.thumbs.listed_again();
         }
         list::show(app, ui, listing, below);
     } else {

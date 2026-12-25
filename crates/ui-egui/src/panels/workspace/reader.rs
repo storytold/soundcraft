@@ -443,6 +443,45 @@ mod tests {
         });
     }
 
+    /// The small waveforms asked for in a wide window are not read on once it is too narrow for them.
+    #[test]
+    fn a_window_too_narrow_for_the_small_waveforms_asks_for_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Take.wav");
+        std::fs::write(&path, wav(1, 1)).unwrap();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.ui.show_workspace = true;
+        app.ui.workspace_dir = dir.path().to_str().unwrap().to_owned();
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(egui::vec2(1600.0, 1000.0))
+            .build_ui_state(
+                |ui, app: &mut crate::SoundApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+        for _ in 0..500 {
+            h.run_steps(1);
+            let thumbs = &h.state().workspace.thumbs;
+            if thumbs.get(&path).is_some() && !thumbs.shared.state().running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let waiting = |h: &egui_kittest::Harness<'_, crate::SoundApp>| h.state().workspace.thumbs.shared.state().jobs.len();
+        // Stands in for a thread that is slow to read, so what is asked for stays asked for.
+        h.state().workspace.thumbs.shared.state().running = true;
+        h.state().workspace.thumbs.listed_again();
+        h.run_steps(1);
+        assert_eq!(waiting(&h), 1);
+        h.set_size(egui::vec2(420.0, 1000.0));
+        h.run_steps(3);
+        assert_eq!(waiting(&h), 0);
+    }
+
     /// An agent opens the window, or uses it, on a folder the person turned to.
     #[test]
     fn an_agent_that_opens_or_uses_the_window_reads_only_what_it_may() {
