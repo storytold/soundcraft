@@ -1071,28 +1071,27 @@ fn drag_for(what: &str) -> (Harness<'static, SoundApp>, Pos2, Pos2) {
             let from = pos2(timeline(&h).min.x + 100.0, row.center().y + half);
             (h, from, from + vec2(60.0, 0.0))
         }
-        "the gain of a clip cut off at the view's edge" => {
-            let (mut h, icon, _) = drag_for("a clip's gain");
-            let tl = timeline(&h);
-            scroll_by(&mut h, icon.x - tl.min.x + 60.0);
-            let from = pos2(tl.min.x + 8.0, icon.y);
-            (h, from, from + vec2(0.0, 40.0))
-        }
         _ => {
-            let h = smart_demo();
+            let mut h = smart_demo();
             let tl = timeline(&h);
             let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 30.0 && xe < tl.max.x - 100.0 && xe - xs > 200.0);
             let s = h.state().engine.session();
             let (xs, xe) = (x_of(s, tl, clip.start), x_of(s, tl, clip.end()));
             let low = lane.min.y + lane.height() * 0.75;
-            let (from, by) = match what {
+            let (mut from, by) = match what {
                 "a clip's start" => (pos2(xs + 2.0, low), vec2(60.0, 0.0)),
                 "a clip's end" => (pos2(xe - 2.0, low), vec2(-60.0, 0.0)),
                 "a clip" => (pos2((xs + xe) / 2.0, low), vec2(60.0, 0.0)),
                 "a fade" => (pos2(xs + 6.0, lane.min.y + 4.0), vec2(60.0, 0.0)),
-                "a clip's gain" => (clip_gain_icon(s, tl, lane, &clip).unwrap().center(), vec2(0.0, 40.0)),
+                "a clip's gain" | "the gain of a clip cut off at the view's edge" => {
+                    (clip_gain_icon(s, tl, lane, &clip).unwrap().center(), vec2(0.0, 40.0))
+                }
                 _ => panic!("no such drag: {what}"),
             };
+            if what.ends_with("at the view's edge") {
+                scroll_by(&mut h, from.x - tl.min.x + 60.0);
+                from.x = tl.min.x + 8.0;
+            }
             (h, from, from + by)
         }
     }
@@ -1386,7 +1385,7 @@ fn wheel(right: f32) -> egui::Event {
 /// The view may change with the press or before the pointer has gone far enough for a drag.
 #[test]
 fn a_drag_is_of_what_was_pressed_when_the_view_changes_before_it_begins() {
-    let lanes = ["a selection", "a zoom", "a breakpoint", "a clip's start", "a clip's end", "a clip", "a clip's gain", "a folder's block"];
+    let lanes = ["a selection", "a take", "a zoom", "a breakpoint", "a clip's start", "a clip's end", "a clip", "a clip's gain", "a folder's block"];
     let rulers = ["a range on a ruler", "a marker", "a tempo change"];
     let at_the_edge = ["the gain of a clip cut off at the view's edge", "a marker by its name at the view's edge"];
     let changed = |what: &str, view: &str| {
