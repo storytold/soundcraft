@@ -50,12 +50,12 @@ pub use midi_take::{
 };
 pub use open::{LoadedSession, OpenProgress, OpenRequest};
 #[cfg(test)]
-pub(crate) use record::{FAIL_TAKE_READS, REFUSE_PUBLICATION};
+pub(crate) use record::{FAIL_TAKE_READ_OF, FAIL_TAKE_READS, REFUSE_PUBLICATION};
 pub use record::{
     PlacedRecording, Recording, Take, add_recording, delete_takes, finish_recording, finish_recording_keeping, live_span, place_recording,
     record_folder, take_file_samples, take_header, take_into, take_part,
 };
-pub(crate) use record::{place_recording_reporting, take_file, take_names};
+pub(crate) use record::{deleted_from_connected_folder, place_recording_reporting, take_file};
 pub use render::{
     FailedPlugin, MissingAudio, NAMED_MISSING_AUDIO, commit_track, consolidate, merge_to_stereo, name_part, refuse_longer, render_clip_gain,
     render_limit, sanitize_name,
@@ -272,6 +272,13 @@ pub(crate) fn session_bytes_text(name: &str, bytes: &[u8]) -> Result<String> {
 pub fn file_found(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
     crate::file_access::check_read(path).is_ok() && path.is_file()
+}
+
+/// Whether `folder` can be listed and holds a file or folder other than the lock publishing a take
+/// leaves there, even in the mount point of a drive that is away.
+pub(crate) fn folder_holds_other_files(folder: &Path) -> bool {
+    const PUBLISH_LOCK: &str = ".craft-bwf-pending-publish.lock";
+    std::fs::read_dir(folder).is_ok_and(|mut entries| entries.any(|entry| entry.is_ok_and(|entry| entry.file_name() != PUBLISH_LOCK)))
 }
 
 /// Is there anything at `path` (a file, a folder, a link) inside the automation write root? A
