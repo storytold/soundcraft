@@ -2055,7 +2055,9 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
         let (Some(a), Some(b)) = (pl.clips.get(i).cloned(), pl.clips.get(i + 1).cloned()) else { continue };
         let boundary = a.end();
         if b.start == boundary && range.start < boundary && range.end > boundary {
-            let before = boundary - range.start.max(a.start);
+            // `b` keeps starting after `a`: clips with the same start have no order between them, and
+            // the crossfade could then be taken for its reverse.
+            let before = boundary - range.start.max(a.start + 1);
             let after = range.end.min(b.end()) - boundary;
             let a_handle = handles(&a).0;
             let b_handle = handles(&b).1;
@@ -2128,7 +2130,8 @@ pub fn delete_fades(s: &mut Session, track: TrackId, range: Range) -> usize {
         }
     }
     // Overlapping (crossfaded) neighbours in the range are trimmed back to the midpoint; other overlaps stay as they are.
-    pl.sort();
+    // Of two that start together, the one that ends first is the earlier one.
+    pl.clips.sort_by_key(|c| (c.start, c.end(), c.id.0));
     for i in 0..pl.clips.len().saturating_sub(1) {
         let (Some(a_end), Some(b_start)) = (pl.clips.get(i).map(Clip::end), pl.clips.get(i + 1).map(|c| c.start)) else { continue };
         let in_range = pl.clips.get(i).is_some_and(|a| touched.contains(&a.id)) || pl.clips.get(i + 1).is_some_and(|b| touched.contains(&b.id));
