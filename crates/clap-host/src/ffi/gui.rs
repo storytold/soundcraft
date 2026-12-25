@@ -160,6 +160,7 @@ impl GuiLink {
             g.visible = true;
             return Ok(());
         }
+        log::info!("opening the CLAP editor of {title}");
         let api = window_api().ok_or_else(|| "plugin editors are not supported on this platform".to_string())?;
         let (Some(supported), Some(create)) = (vt.is_api_supported, vt.create) else { return Err("incomplete clap.gui extension".into()) };
         // SAFETY: live plugin; `api` is a static NUL-terminated string; main thread.

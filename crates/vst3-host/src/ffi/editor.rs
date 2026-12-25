@@ -229,6 +229,7 @@ impl EditorLink {
                 return Err("the editor is still closing".into());
             }
         }
+        log::info!("opening the VST3 editor of {title}");
         let view = EditorLink::create_view(&g)?;
         // SAFETY: valid view; `platform` is a static NUL-terminated string.
         if unsafe { view.isPlatformTypeSupported(platform) } != sb::kResultTrue {

@@ -1027,7 +1027,13 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
     }
     // The file as it is just before its code is loaded: that is the copy this process then keeps.
     let at_load = stamp(&desc.path);
+    // The plugin runs in this process: when it crashes, the app closes with it and nothing more is logged. So the
+    // log says which one is about to run; a "loading" line with no "loaded" line after it names the culprit.
+    log::info!("loading VST3 plugin {} ({})", desc.name, desc.path.display());
     let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(&cid));
+    if made.is_ok() {
+        log::info!("loaded VST3 plugin {}", desc.name);
+    }
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
     match made {
         Ok(inst) => {
