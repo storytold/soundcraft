@@ -44,6 +44,10 @@ fn insert_items(menu: &str) -> Vec<String> {
     node.children.iter().map(|n| n.path.clone()).filter(|p| p.contains("> Inserts ")).collect()
 }
 
+fn ticked(app: &SoundApp, path: &str) -> bool {
+    menus::item_state(app, path, menus::command_for_path(path, &menus::ui_aliases()).as_deref()).1
+}
+
 fn pick(app: &mut SoundApp, path: &str) {
     let id = menus::command_for_path(path, &menus::ui_aliases()).unwrap_or_else(|| panic!("{path} has no command"));
     assert!(menus::item_state(app, path, Some(&id)).0, "{path} is disabled");
@@ -74,10 +78,12 @@ fn the_insert_sections_show_every_slot_five_at_a_time() {
             h.run_steps(4);
             let now = shown(&h);
             assert_eq!(now.len(), 5, "{item} shows its five slots: {now:?}");
+            assert!(ticked(h.state(), &item), "{item} is ticked while it shows");
             seen.extend(now);
             pick(h.state_mut(), &item);
             h.run_steps(4);
             assert!(shown(&h).is_empty(), "{item} hides them again");
+            assert!(!ticked(h.state(), &item), "{item} is no longer ticked");
         }
         assert_eq!(seen, (0..INSERT_SLOTS).collect::<Vec<_>>(), "{menu}: every slot is in one section, in order");
         pick(h.state_mut(), &format!("{menu} > All"));

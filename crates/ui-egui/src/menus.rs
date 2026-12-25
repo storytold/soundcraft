@@ -700,7 +700,9 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("window.ui_customization") => app.extra.show_ui_customization,
         Some("window.config_auto_update") => app.extra.auto_update_config,
         Some("view.mix_section") => path.rsplit(" > ").next().map(mix_section_id).is_some_and(|s| app.ui.mix_views.iter().any(|v| v == s)),
-        _ => false,
+        // Edit Window Views: `view.edit_io` shows the column of the flag `edit_view.io`. All and Minimal have no flag.
+        Some(id) => id.strip_prefix("view.edit_").is_some_and(|view| e.flag(&format!("edit_view.{view}"))),
+        None => false,
     }
 }
 
