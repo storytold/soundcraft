@@ -251,7 +251,7 @@ impl SoundApp {
             match self.arm_recorder() {
                 Ok(takes) => takes,
                 Err(err) => {
-                    self.ui.status = crate::localized_format!("Cannot record: {err}", err = err);
+                    self.ui.say(crate::localized_format!("Cannot record: {err}", err = err));
                     return;
                 }
             }

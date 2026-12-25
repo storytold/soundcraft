@@ -19,7 +19,7 @@ pub const NO_INPUT_MARKER: &str = "io.none_is_no_input";
 /// digital silence.
 pub const NO_INPUT_CHANNEL: usize = usize::MAX;
 
-/// The number of numbered inputs offered by the built-in input picker.
+/// The number of numbered inputs offered while the interface's own number isn't known ([`crate::Engine::device_inputs`]).
 pub const NUMBERED_INPUT_COUNT: usize = 8;
 
 /// The path of `width` hardware inputs from channel `first`: `In 3`, or `In 3-4`.
@@ -78,9 +78,10 @@ pub(crate) struct NewTrackInputs {
 }
 
 impl NewTrackInputs {
-    pub(crate) fn for_row(&mut self, session: &Session, format: ChannelFormat, count: usize) -> Vec<Route> {
+    /// `available`: the interface's inputs, `None` when not known.
+    pub(crate) fn for_row(&mut self, session: &Session, format: ChannelFormat, count: usize, available: Option<usize>) -> Vec<Route> {
         let width = format.channels().max(1);
-        let paths = self.by_width.entry(width).or_insert_with(|| InputPaths::new(session, width));
+        let paths = self.by_width.entry(width).or_insert_with(|| InputPaths::new(session, width, available.unwrap_or(NUMBERED_INPUT_COUNT)));
         (0..count).map(|_| Route::Hardware(input_name(paths.next() * width + 1, width))).collect()
     }
 }
@@ -92,9 +93,9 @@ struct InputPaths {
 }
 
 impl InputPaths {
-    fn new(session: &Session, width: usize) -> Self {
-        // Wider formats keep the first path. The picker list is independent of the live device.
-        let count = (NUMBERED_INPUT_COUNT / width).max(1);
+    fn new(session: &Session, width: usize, available: usize) -> Self {
+        // Wider formats keep the first path.
+        let count = (available / width).max(1);
         let mut used = vec![false; count];
         let mut next = 0;
         for track in &session.tracks {
@@ -209,6 +210,25 @@ mod tests {
         e.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(e.session().tracks.len(), 1, "all rows undo together");
         assert_eq!(input(&e, existing), Route::Hardware("In 2".into()));
+    }
+
+    /// New tracks take the inputs the interface has, then start again at the first, so each records without its input
+    /// being picked by hand: a one-channel microphone on every one of them.
+    #[test]
+    fn new_tracks_take_only_the_inputs_the_interface_has() {
+        for (inputs, format, expected) in [
+            (1, "mono", ["In 1", "In 1", "In 1"]),
+            (1, "stereo", ["In 1-2", "In 1-2", "In 1-2"]),
+            (2, "mono", ["In 1", "In 2", "In 1"]),
+            (3, "stereo", ["In 1-2", "In 1-2", "In 1-2"]),
+            (18, "stereo", ["In 1-2", "In 3-4", "In 5-6"]),
+        ] {
+            let mut e = Engine { device_inputs: Some(inputs), ..Engine::default() };
+            let made = expected.map(|_| new_track(&mut e, format));
+            assert_eq!(made.map(|t| input(&e, t)), expected.map(|name| Route::Hardware(name.into())), "{format} on {inputs}");
+            e.execute("mix.record_arm", &json!({"tracks": made.map(|t| t.0), "value": true})).unwrap();
+            assert!(crate::io::plan_takes(&e, std::path::Path::new("."), inputs).is_ok(), "{format} on {inputs} records");
+        }
     }
 
     #[test]
