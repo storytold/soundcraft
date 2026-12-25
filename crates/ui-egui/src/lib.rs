@@ -617,9 +617,11 @@ pub struct SoundApp {
     stop_note: Vec<(String, String)>,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
-    /// What the status line was told when the audio output or input stopped, until the devices are
-    /// opened again. MIDI news leaves the line alone while it still says this.
-    audio_problem: Option<String>,
+    /// What the status line was told when the audio output or input device stopped or did not
+    /// open, and whether it says that a recording stopped, until the user acts on it: the devices
+    /// are opened again (Apply, Reconnect), Play, or a record pass starts. MIDI news leaves the line
+    /// alone while it still says this.
+    audio_problem: Option<(String, bool)>,
     /// Key presses of this pass that wait for the panels (`shortcuts::run_after_panels`).
     presses_after_panels: Vec<shortcuts::Press>,
     /// No frame has looked for the output device's answer yet: the status line may hold notices

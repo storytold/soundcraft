@@ -172,12 +172,13 @@ impl SoundApp {
     }
 
     /// Tell the user on the status line about MIDI input devices that went away or came back: a
-    /// keyboard knocked out mid-take goes silent, and this says why. An audio interface with MIDI
-    /// ports takes both away: what the line says about the audio, and how to get it back, then
-    /// stays, and the MIDI news is in the log only.
+    /// keyboard knocked out mid-take goes silent, and this says why. An audio device problem still
+    /// on the line, said since the last Play, Record, Apply or Reconnect, stays: it says what to do
+    /// (Reconnect, a take kept up to a point), and an audio interface with MIDI ports takes them
+    /// along when it goes. The MIDI news is then in the log only (`MidiInputs` logs every loss and return).
     fn say_midi_news(&mut self) {
         let Some(news) = self.midi_inputs.as_mut().map(MidiInputs::take_news).filter(|n| !n.is_empty()) else { return };
-        if self.audio_problem.as_ref().is_some_and(|said| *said == self.ui.status) {
+        if self.shows_audio_problem() {
             return;
         }
         let quoted = |names: &[String]| names.iter().map(|n| format!("“{n}”")).collect::<Vec<_>>().join(", ");
@@ -366,15 +367,63 @@ mod tests {
             app.service_midi(0.0);
             app.ui.status.clone()
         };
-        app.say_audio_problem("the audio stopped".into());
+        app.say_audio_problem("the audio stopped".into(), false);
         assert_eq!(scan(&mut app, &[]), "the audio stopped");
         assert_eq!(scan(&mut app, &["Interface"]), "the audio stopped", "the audio still waits for Reconnect");
         // Anything else on the line is replaced, and so is the audio message once the devices are open again.
         app.ui.status = "Saved".into();
         assert!(scan(&mut app, &[]).contains("disconnected"));
-        app.say_audio_problem("the audio stopped".into());
+        app.say_audio_problem("the audio stopped".into(), false);
         app.set_player(None);
         assert!(scan(&mut app, &["Interface"]).contains("connected again"));
+    }
+
+    /// An app with one MIDI input port, "Keys", and a scan that takes the given ports.
+    fn app_with_keys() -> SoundApp {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+        app
+    }
+
+    fn scan(app: &mut SoundApp, ports: &[&str]) -> String {
+        let m = app.midi_inputs.as_mut().unwrap();
+        m.set_port_names(ports.iter().map(|p| (*p).to_string()).collect());
+        m.rescan();
+        app.service_midi(0.0);
+        app.ui.status.clone()
+    }
+
+    /// A full disk or a writer error has nothing to do with the devices: MIDI news replaces it as any other line.
+    #[test]
+    fn a_disk_or_writer_problem_does_not_hold_back_midi_news() {
+        for trouble in [
+            soundcraft_playback::record::Trouble::Disk("the disk is full".into()),
+            soundcraft_playback::record::Trouble::Bug("the writer failed".into()),
+        ] {
+            let mut app = app_with_keys();
+            app.input_failed(trouble);
+            assert!(app.ui.status.contains("then record again"), "{}", app.ui.status);
+            assert!(scan(&mut app, &[]).contains("disconnected"));
+        }
+    }
+
+    /// The input and the output fail together: the second comes when the recording has already
+    /// stopped, and is added to the line that says so instead of replacing it.
+    #[test]
+    fn the_second_device_to_fail_is_added_to_the_stopped_recording() {
+        let mut app = app_with_keys();
+        let (stopped, idle) = ("Recording stopped: the output is unavailable The take is kept up to there.", "Audio input: the input is unavailable");
+        app.say_audio_problem(stopped.into(), true);
+        app.say_audio_problem(idle.into(), false);
+        assert_eq!(app.ui.status, format!("{stopped} {idle}"));
+        app.say_audio_problem(idle.into(), false);
+        assert_eq!(app.ui.status, format!("{stopped} {idle}"), "said again, not added twice");
+        assert_eq!(scan(&mut app, &[]), format!("{stopped} {idle}"), "the joined line holds the MIDI news back too");
+        // A problem that stopped no recording is replaced by the next one.
+        app.ui.status = "Saved".into();
+        app.say_audio_problem(idle.into(), false);
+        app.say_audio_problem("Audio output: the output is unavailable".into(), false);
+        assert_eq!(app.ui.status, "Audio output: the output is unavailable");
     }
 
     #[test]
