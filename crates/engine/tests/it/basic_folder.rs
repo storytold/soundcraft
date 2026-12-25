@@ -195,6 +195,23 @@ fn an_exclusive_solo_leaves_a_basic_folders_stored_flag() {
     assert!(e.session().track(drums).unwrap().mixer.solo);
 }
 
+/// A basic folder has no output or sends, so it can't be routed to another track; the tracks beside it are.
+#[test]
+fn route_to_track_skips_a_basic_folder() {
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let kick = dc_track(s, "Kick", 0.25);
+    let drums = s.add_track(TrackKind::BasicFolder, ChannelFormat::Stereo, Some("Drums"));
+    let verb = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+    let output = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.output.clone();
+    let stored = output(&e, drums);
+    let err = e.execute("track.route_to_track", &json!({"track": drums.0, "destination": verb.0})).unwrap_err().to_string();
+    assert!(err.contains("no audio path"), "{err}");
+    e.execute("track.route_to_track", &json!({"tracks": [drums.0, kick.0], "destination": verb.0})).unwrap();
+    assert_eq!(output(&e, kick), e.session().track(verb).unwrap().mixer.input);
+    assert_eq!(output(&e, drums), stored);
+}
+
 /// A basic folder has no automation lane to show: `track.view` refuses an automation view on it
 /// alone and skips it beside an audible track.
 #[test]

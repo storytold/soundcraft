@@ -74,6 +74,8 @@ craft-video = { version = "0.1.0", git = "https://github.com/storytold/craft-lib
 # Standard MIDI Files and the note/controller model, shared with the other craft apps.
 craft-midi = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370", features = ["serde"] }
 craft-audio = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370", features = ["decode", "lossless-encode", "peaks", "serde"] }
+# Crash-safe file replacement, shared with the other craft apps.
+craft-atomic = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
 craft-time = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }
 # AAF property-stream framing, shared with the other craft apps.
 craft-aaf = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "2583574b78016f3be7f54336f52cf62546833370" }

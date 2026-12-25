@@ -8,6 +8,16 @@ pub(super) fn install_live_plugins(engine: &mut Engine, player: &Player) {
 }
 
 impl SoundApp {
+    /// How many channels the audio input has, for the input menus; 0 when that isn't known.
+    pub(crate) fn available_input_channels(&self) -> usize {
+        if let Some(recorder) = &self.recorder {
+            return recorder.channels;
+        }
+        // Not while the output device has not answered: the audio system may be stuck, and this
+        // asks it on the UI thread (#2222).
+        self.player.as_ref().filter(|player| !player.output_pending()).map_or(0, |player| player.input_channels(&self.ui.audio))
+    }
+
     /// Whether the meters are live: while playing, and while monitored inputs are heard (input-monitored
     /// tracks, and armed ones with Options > Monitor Input on Record-Enabled Tracks).
     pub(crate) fn meters_live(&self) -> bool {
@@ -58,6 +68,16 @@ impl SoundApp {
         }
     }
 
+    /// Says, as a take starts, which input it records from when that isn't the one expected: a take
+    /// from another microphone is only noticed afterwards.
+    pub(super) fn say_fallback_input(&mut self) {
+        let Some(r) = self.recorder.as_ref().filter(|r| r.fell_back) else { return };
+        self.ui.say(match &self.ui.audio.input {
+            Some(chosen) => crate::localized_format!("Recording from “{name}”: “{chosen}” is not connected.", name = r.device_name, chosen = chosen),
+            None => crate::localized_format!("Recording from “{name}”: the default audio input did not open.", name = r.device_name),
+        });
+    }
+
     /// Stop the transport, keeping a take in progress, when the audio output fails.
     pub(super) fn watch_output(&mut self) {
         let Some(p) = &self.player else { return };
@@ -82,7 +102,8 @@ impl SoundApp {
             self.stop_play_unasked();
         }
         self.ui.status = if recording {
-            crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then)
+            let stopped = crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then);
+            self.with_stop_note(stopped)
         } else if playing {
             crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then)
         } else {
@@ -90,8 +111,8 @@ impl SoundApp {
         };
     }
 
-    /// Stop recording, keeping the take, when the input device or the disk fails, and say as soon
-    /// as a slow disk loses input.
+    /// Stop recording, keeping the take, when the input device, the disk or the take writer fails,
+    /// and say as soon as a slow disk loses input.
     pub(super) fn watch_input(&mut self) {
         let recording = self.engine.transport.recording;
         let Some(r) = &mut self.recorder else { return };
@@ -103,6 +124,12 @@ impl SoundApp {
             }
             return;
         };
+        self.input_failed(trouble);
+    }
+
+    /// Ends a take whose input, disk or writer failed, keeping it, and says why.
+    pub(super) fn input_failed(&mut self, trouble: Trouble) {
+        let recording = self.engine.transport.recording;
         if recording {
             self.stop_play_unasked();
         }
@@ -113,12 +140,26 @@ impl SoundApp {
                 (what, crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine."))
             }
             Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again.")),
+            Trouble::Bug(what) => (what, crate::localization::text("Save the session, then record again.")),
         };
         self.ui.status = if recording {
-            crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then)
+            let stopped = crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then);
+            self.with_stop_note(stopped)
         } else {
             crate::localized_format!("Audio input: {what} {then}", what = what, then = then)
         };
+    }
+
+    /// `stopped`, the status of a stop the app made on its own, with what that Stop found wrong with a take's files
+    /// or met writing it, except what it says already.
+    pub(super) fn with_stop_note(&mut self, mut stopped: String) -> String {
+        for (shown, said) in std::mem::take(&mut self.stop_note) {
+            // (the cause of the stop is often the failure the writer met, which Stop reports too)
+            if !stopped.contains(said.as_str()) {
+                stopped = format!("{stopped} {shown}");
+            }
+        }
+        stopped
     }
 
     /// Reopen the audio devices, keeping a take in progress.
@@ -225,6 +266,34 @@ impl SoundApp {
         self.sync_live_audio();
     }
 
+    /// Says which plugins save command `id` wrote with older settings, because the current ones of those in `unread`
+    /// could not be read: on the status line, where screen readers hear it, and in the command's `reply`
+    /// (`unread_plugins`, and a sentence in `warning`). Does nothing for other commands.
+    pub(crate) fn report_settings_not_saved(&mut self, id: &str, unread: &[(soundcraft_model::TrackId, usize)], reply: &mut serde_json::Value) {
+        if !id.starts_with("session.save") {
+            return;
+        }
+        // The note of a save before this one is out of date once the session file has the settings.
+        if matches!(id, "session.save" | "session.save_as") && self.save_note.take().is_some_and(|note| note == self.ui.status) {
+            self.ui.status.clear();
+        }
+        let session = self.engine.session();
+        let Some(said) = unread_settings_status(session, unread) else { return };
+        let plugins = plugins_in(session, unread).into_iter().map(|(plugin, track)| serde_json::json!({"plugin": plugin, "track": track}));
+        reply["unread_plugins"] = plugins.collect();
+        // What the save itself had to leave out comes first, there and on the status line.
+        let before = reply["warning"].as_str().map(str::to_owned);
+        let said = before.iter().map(|why| crate::localization::error_text(why)).chain([said]).collect::<Vec<_>>().join(" ");
+        // Replies are in English whatever the interface's language.
+        let english = {
+            let _english = crate::localization::enter(crate::localization::Language::English);
+            unread_settings_status(session, unread)
+        };
+        reply["warning"] = before.into_iter().chain(english).collect::<Vec<_>>().join("\n").into();
+        self.save_note = Some(said.clone());
+        self.ui.say(said);
+    }
+
     /// The state each plugin slot of the session holds now.
     fn stored_plugin_states(&self) -> StoredStates {
         let mut out = StoredStates::new();
@@ -263,18 +332,21 @@ impl SoundApp {
     }
 }
 
+/// The plugins in `slots`, each by name and the name of its track.
+fn plugins_in<'a>(s: &'a soundcraft_model::Session, slots: &[(soundcraft_model::TrackId, usize)]) -> Vec<(&'a str, &'a str)> {
+    let named = |&(track, slot): &(soundcraft_model::TrackId, usize)| {
+        let t = s.track(track)?;
+        let ins = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() }?;
+        Some((crate::mix_window::plugin_info(&ins.plugin).map_or(ins.plugin.as_str(), |p| p.name), t.name.as_str()))
+    };
+    slots.iter().filter_map(named).collect()
+}
+
 /// What to say about the plugins in `slots`, whose current settings could not be read before the
-/// player they ran in was replaced: each by name and track. `None` when there are none.
+/// player they ran in was replaced, or for a save: each by name and track. `None` when there are none.
 fn unread_settings_status(s: &soundcraft_model::Session, slots: &[(soundcraft_model::TrackId, usize)]) -> Option<String> {
-    let named: Vec<String> = slots
-        .iter()
-        .filter_map(|&(track, slot)| {
-            let t = s.track(track)?;
-            let ins = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() }?;
-            let name = crate::mix_window::plugin_info(&ins.plugin).map_or(ins.plugin.as_str(), |p| p.name);
-            Some(crate::localized_format!("{name} on {track}", name = name, track = t.name))
-        })
-        .collect();
+    let named: Vec<String> =
+        plugins_in(s, slots).into_iter().map(|(name, track)| crate::localized_format!("{name} on {track}", name = name, track = track)).collect();
     if named.is_empty() {
         return None;
     }
@@ -353,6 +425,20 @@ pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr
 #[cfg(test)]
 mod tests {
     use super::{MeterDisplay, feed_meter};
+
+    /// A save can leave out something of its own too, such as an import whose file is gone.
+    #[test]
+    fn a_save_that_already_has_a_warning_keeps_it_beside_the_plugins() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", serde_json::json!({"name": "Vox"})).unwrap();
+        let vox = app.engine.session().tracks.last().unwrap().id;
+        app.run("mix.insert", serde_json::json!({"track": vox.0, "slot": 0, "plugin": "compressor"})).unwrap();
+        let mut reply = serde_json::json!({"warning": "take.wav is gone"});
+        app.report_settings_not_saved("session.save", &[(vox, 0)], &mut reply);
+        for said in [&app.ui.status, reply["warning"].as_str().unwrap()] {
+            assert!(said.starts_with("take.wav is gone") && said.contains("on Vox"), "{said}");
+        }
+    }
 
     #[test]
     fn surround_channels_get_levels_holds_and_clip_like_the_stereo_pair() {
