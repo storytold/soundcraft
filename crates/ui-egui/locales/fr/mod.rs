@@ -949,8 +949,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "Recover" => "Récupérer",
         "Recover Unsaved Work" => "Récupérer le travail non enregistré",
-        "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes." => {
-            "« {name} » récupéré, mais {n} fichier(s) audio manquent. Enregistrez-le pour conserver les modifications."
+        "Recovered “{name}”, but {n} audio file(s) are missing or cut off. Save it to keep the changes." => {
+            "« {name} » récupéré, mais {n} fichier(s) audio manquent ou sont incomplets. Enregistrez-le pour conserver les modifications."
         }
         "Recovered “{name}”. Save it to keep the changes." => "« {name} » récupéré. Enregistrez-le pour conserver les modifications.",
         "Recti-Fi" => "Recti-Fi",

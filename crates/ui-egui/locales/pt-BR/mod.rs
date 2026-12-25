@@ -1704,8 +1704,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Loop-recorded {} take(s)" => "Gravadas em loop: {} tomada(s)",
         "Recorded {} clip(s)" => "{} clipe(s) gravado(s)",
         "Recovered “{name}”. Save it to keep the changes." => "Recuperada “{name}”. Salve para manter as alterações.",
-        "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes." => {
-            "Recuperada “{name}”, mas {n} arquivo(s) de áudio estão ausentes. Salve para manter as alterações."
+        "Recovered “{name}”, but {n} audio file(s) are missing or cut off. Save it to keep the changes." => {
+            "Recuperada “{name}”, mas {n} arquivo(s) de áudio estão ausentes ou incompletos. Salve para manter as alterações."
         }
         "SoundCraft hit an internal error (see the log). Your changes were autosaved: save them, then restart SoundCraft." => {
             "O SoundCraft encontrou um erro interno (consulte o registro). Suas alterações foram salvas automaticamente: salve-as e reinicie o SoundCraft."
