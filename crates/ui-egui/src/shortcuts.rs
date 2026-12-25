@@ -307,7 +307,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // A Space chord that runs a command here is taken out of the input (with its auto-repeats), so the focused
         // button doesn't also take it as a press. Any other Space chord, such as Alt+Space or one given to a command
         // that doesn't run from here, stays the control's.
-        let given = |mods| transport_key(Key::Space, mods, mac, text) || note_grid && history_key(Key::Space, mods, mac);
+        let given = |mods| transport_key(Key::Space, mods, mac, text) || note_grid && history_key(Key::Space, mods, mac).is_some();
         let taken = |mods| given(mods) && space_runs_a_command(mods, mac);
         ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, pressed: true, modifiers, .. } if taken(*modifiers))));
     }
@@ -358,10 +358,13 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             continue;
         }
         let named = rebound_key(key, physical, mods, mac);
-        let history = (note_grid || panner) && history_key(named, mods, mac);
+        let undoes = history_key(named, mods, mac).is_some();
+        let history = (note_grid || panner) && undoes;
         let chord = passes_focus(key, mods);
+        // A focused marker runs Undo and Redo itself: in turn with its nudges, and keeping itself in view.
+        let own = undoes && crate::edit_window::marker_has_keyboard(ctx);
         let starts_edit = !chord && !(note_grid && note_grid_key(key));
-        let passes = chord && chords && !covered(app, ctx) || transport && transport_key(named, mods, mac, text) || history;
+        let passes = chord && chords && !own && !covered(app, ctx) || transport && transport_key(named, mods, mac, text) || history;
         // Space aside, a key given to play, stop or record counts here even without Cmd, Ctrl or Alt: it could be text.
         let fields = (mods.command || mods.ctrl || mods.alt || wants_keys) && key != Key::Space || clipboard_chord(key, mods, windows).is_some();
         if wants_keys && !passes || focused && may_edit && fields && !history {
@@ -742,9 +745,14 @@ fn transport_key(key: Key, mods: Modifiers, mac: bool, text: bool) -> bool {
     }
 }
 
-/// Whether a press undoes or redoes, by the keys the two have now.
-fn history_key(key: Key, mods: Modifiers, mac: bool) -> bool {
-    matches!(rebound_for(key, mods, mac).or_else(|| command_for(key, mods, mac)), Some("edit.undo" | "edit.redo"))
+/// Undo or Redo, when a press runs it, by the keys the two have now.
+fn history_key(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
+    rebound_for(key, mods, mac).or_else(|| command_for(key, mods, mac)).filter(|id| matches!(*id, "edit.undo" | "edit.redo"))
+}
+
+/// [`history_key`] for a control that runs Undo and Redo itself, from the press as egui reports it.
+pub(crate) fn history_command(key: Key, physical: Option<Key>, mods: Modifiers, mac: bool) -> Option<&'static str> {
+    history_key(rebound_key(key, physical, mods, mac), mods, mac)
 }
 
 /// Run the command a shortcut the person set names for this press. Returns true when there is one.
@@ -1815,24 +1823,27 @@ mod tests {
     /// presses at once and leaves the main window's alone.
     #[test]
     fn another_viewports_pass_leaves_the_held_presses_of_the_main_window() {
-        let ctx = egui::Context::default();
-        let mut app = app_with_selection();
-        app.ui.show_midi_editor = true;
-        app.docking_context = Some(ctx.clone());
-        let body = egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(100.0, 100.0));
-        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
-        app.midi.selected = vec![0];
-        let video = egui::ViewportId::from_hash_of("video");
-        let ctrl_e = vec![press(Key::E, PC_CTRL)];
+        for (os, split) in [(egui::os::OperatingSystem::Nix, PC_CTRL), (egui::os::OperatingSystem::Mac, MAC_CMD)] {
+            let ctx = egui::Context::default();
+            ctx.set_os(os);
+            let mut app = app_with_selection();
+            app.ui.show_midi_editor = true;
+            app.docking_context = Some(ctx.clone());
+            let body = egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(100.0, 100.0));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
+            app.midi.selected = vec![0];
+            let video = egui::ViewportId::from_hash_of("video");
+            let split = vec![press(Key::E, split)];
 
-        viewport_pass(&ctx, egui::ViewportId::ROOT, ctrl_e.clone(), |ctx| super::handle(&mut app, ctx));
-        assert_eq!(app.presses_after_panels.len(), 1, "Ctrl+E waits for the panels in the main window's pass");
-        viewport_pass(&ctx, video, Vec::new(), |ctx| super::handle(&mut app, ctx));
-        assert_eq!(app.presses_after_panels.len(), 1, "another viewport's pass keeps the main window's press");
-        viewport_pass(&ctx, video, ctrl_e, |ctx| super::handle(&mut app, ctx));
-        assert_eq!(app.presses_after_panels.len(), 1, "another viewport's own press does not wait");
-        viewport_pass(&ctx, egui::ViewportId::ROOT, Vec::new(), |ctx| super::run_after_panels(&mut app, ctx));
-        assert!(app.presses_after_panels.is_empty(), "the main window's press ran after its panels");
+            viewport_pass(&ctx, egui::ViewportId::ROOT, split.clone(), |ctx| super::handle(&mut app, ctx));
+            assert_eq!(app.presses_after_panels.len(), 1, "Split waits for the panels in the main window's pass");
+            viewport_pass(&ctx, video, Vec::new(), |ctx| super::handle(&mut app, ctx));
+            assert_eq!(app.presses_after_panels.len(), 1, "another viewport's pass keeps the main window's press");
+            viewport_pass(&ctx, video, split, |ctx| super::handle(&mut app, ctx));
+            assert_eq!(app.presses_after_panels.len(), 1, "another viewport's own press does not wait");
+            viewport_pass(&ctx, egui::ViewportId::ROOT, Vec::new(), |ctx| super::run_after_panels(&mut app, ctx));
+            assert!(app.presses_after_panels.is_empty(), "the main window's press ran after its panels");
+        }
     }
 
     #[test]

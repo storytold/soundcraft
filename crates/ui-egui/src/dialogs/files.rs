@@ -1,7 +1,7 @@
 use super::{Dialog, SoundApp, Value, json};
 
 /// When `id` would close a session with unsaved changes, ask first; true when the question is
-/// open instead. A take in progress is stopped first, so it counts as a change.
+/// open instead. During a pass there is nothing to ask: `id` is refused, and the take goes on.
 pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     ask_before_replacing(app, id, params, false)
 }
@@ -18,8 +18,9 @@ pub(crate) fn ask_before_replacing(app: &mut SoundApp, id: &str, params: &Value,
     if id != "app.quit" && (app.opening.busy() || (app.remote_request && app.opening.pending())) {
         return false;
     }
+    // Refused during a pass, by the command or by who asks: the question would end the take.
     if app.engine.transport.recording {
-        app.stop_play_unasked();
+        return false;
     }
     if !unread && !app.engine.is_dirty() {
         return false;
@@ -28,7 +29,7 @@ pub(crate) fn ask_before_replacing(app: &mut SoundApp, id: &str, params: &Value,
     true
 }
 
-/// Runs `id`, unless it asks to save first (`ask_to_save`).
+/// Runs `id`, unless it asks to save first (`ask_to_save`) or waits for the take being recorded.
 pub fn run_or_ask(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
     // The in-window application menu uses this path rather than invoke_menu.
     if id == "app.quit" && crate::bounce::defer_close(app) {
@@ -36,6 +37,9 @@ pub fn run_or_ask(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
     }
     if let Some(result) = crate::bounce::publication_command(app, id) {
         return result;
+    }
+    if let Some(why) = crate::menus::refuse_while_recording(app, id) {
+        return Err(why);
     }
     if ask_to_save(app, id, &params) {
         return Ok(Value::Null);
@@ -108,11 +112,15 @@ pub fn open_session_bytes(app: &mut SoundApp, name: String, bytes: Vec<u8>) {
     }
 }
 
-/// Open the session bytes read by the browser after the save prompt, stopping transport first. A successful open
-/// marks the document replaced so pending captures cancel and reports any missing media.
+/// Open the session bytes read by the browser after the save prompt, stopping transport first. During a pass it is
+/// refused, as Open Session is, and the take goes on. A successful open marks the document replaced so pending captures
+/// cancel and reports any missing media.
 pub(super) fn open_pending_session(app: &mut SoundApp) {
     let Some((name, bytes)) = app.dialogs.pending_session.take() else { return };
     if crate::bounce::refuses_session_switch(app) {
+        return;
+    }
+    if crate::menus::refuse_while_recording(app, "session.open").is_some() {
         return;
     }
     let _ = app.run("transport.stop", json!({}));
