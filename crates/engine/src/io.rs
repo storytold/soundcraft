@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{BusId, ChannelFormat, Clip, ClipContent, Session, Source, SourceAudio, SourceId, TrackId, TrackKind};
 use soundcraft_time::{Range, SampleRate, Samples};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -948,6 +949,8 @@ pub struct Bounce {
     failed_plugins: Vec<FailedPlugin>,
     /// The audio that is missing from the passes already done.
     missing_audio: Vec<MissingAudio>,
+    /// The plugins that were switched off after a crash when the bounce began, by track.
+    switched_off: Vec<(TrackId, String)>,
     /// The error that stopped the bounce. A later `step` returns it again instead of finishing a file that is
     /// missing the block that failed.
     failed: Option<EngineError>,
@@ -1021,6 +1024,8 @@ pub struct Bounced {
     pub failed_plugins: Vec<FailedPlugin>,
     /// The audio it was rendered without, because the file is missing.
     pub missing_audio: Vec<MissingAudio>,
+    /// The names of the plugins it is without because they are switched off after a crash.
+    pub left_out: BTreeSet<String>,
 }
 
 /// Settings for the delivered mix; rendering and plugins stay at the session rate.
@@ -1088,6 +1093,7 @@ impl Bounce {
         })()
         .map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
         let render = soundcraft_mix::RangeRender::new(&s, bus, r, 1024);
+        let switched_off = crate::cmd::clap::held_by_track(&s);
         let reads = soundcraft_mix::read_failures_by_source(&s);
         let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(sample_rate.as_f64() as f32, channels);
         // The BS.1770 weights of the bounced format's speakers, the same rule the live meter uses. The
@@ -1125,6 +1131,7 @@ impl Bounce {
             reads,
             failed_plugins: Vec::new(),
             missing_audio: Vec::new(),
+            switched_off,
             failed: None,
             #[cfg(not(target_arch = "wasm32"))]
             background_publication: false,
@@ -1236,7 +1243,9 @@ impl Bounce {
                     // (without the latency flush past the end)
                     let start = self.render.rendered().start;
                     let range = Range::new(start, start.saturating_add(i64::try_from(self.source_frames).unwrap_or(i64::MAX)));
-                    self.missing_audio = missing_audio(&self.session, &self.render.tracks_heard(&self.session), range);
+                    let heard = self.render.tracks_heard(&self.session);
+                    self.missing_audio = missing_audio(&self.session, &heard, range);
+                    self.switched_off.retain(|(track, _)| heard.contains(track));
                     if !self.measuring {
                         return self.finish(live);
                     }
@@ -1428,6 +1437,7 @@ impl Bounce {
             loudness: self.outcome,
             failed_plugins: std::mem::take(&mut self.failed_plugins),
             missing_audio: std::mem::take(&mut self.missing_audio),
+            left_out: std::mem::take(&mut self.switched_off).into_iter().map(|(_, name)| name).collect(),
         };
         let Some(enc) = self.enc.take() else { return Ok(Some(done)) };
         crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
@@ -1731,6 +1741,7 @@ mod bounce_publication_tests {
                 loudness: None,
                 failed_plugins: Vec::new(),
                 missing_audio: Vec::new(),
+                left_out: BTreeSet::new(),
             })
         }));
         assert!(job.step(|| false).unwrap().is_none());
@@ -1949,7 +1960,9 @@ fn plays_sound(s: &Session, r: Range, stem: &str, out: &mut Stems) -> Result<boo
         return Err(EngineError::Io(format!("{stem}: a streamed source could not be read")));
     }
     note_failed_plugins(&mut out.failed_plugins, s, &render.failed_plugins(s));
-    out.missing_audio.extend(missing_audio(s, &render.tracks_heard(s), r));
+    let heard = render.tracks_heard(s);
+    out.missing_audio.extend(missing_audio(s, &heard, r));
+    out.left_out.extend(crate::cmd::clap::held_by_track(s).into_iter().filter(|(track, _)| heard.contains(track)).map(|(_, name)| name));
     Ok(false)
 }
 
@@ -1981,6 +1994,8 @@ pub struct Stems {
     pub failed_plugins: Vec<FailedPlugin>,
     /// The audio a stem was rendered without, because the file is missing.
     pub missing_audio: Vec<MissingAudio>,
+    /// The names of the plugins a stem is without because they are switched off after a crash.
+    pub left_out: BTreeSet<String>,
 }
 
 /// [`bounce_stems`] in the main format, or folded down to stereo when `fold_stereo`.
@@ -2074,6 +2089,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             }
         }
         out.missing_audio.extend(done.missing_audio);
+        out.left_out.extend(done.left_out);
         out.files.push(path.to_string_lossy().into_owned());
         written.push(path);
     }

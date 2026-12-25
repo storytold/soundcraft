@@ -401,6 +401,10 @@ fn a_session_opens_with_the_crashed_plugin_switched_off_and_its_settings_kept() 
     let slot = |h: &Harness<'_, SoundApp>| h.get_by_label("Insert A for Vocal").value().unwrap_or_default();
     assert!(slot(&h).contains("Fixture Gain") && slot(&h).contains("switched off"), "{}", slot(&h));
     let id = h.state().engine.session().tracks[0].id.0;
+    h.get_by_label("Insert A for Vocal").click();
+    h.run_steps(2);
+    let said = &h.state().ui.announcement;
+    assert!(said.contains("Fixture Gain is switched off"), "a screen reader hears why no window opens: {said}");
     let refused = h.state_mut().run("window.plugin", json!({"track": id, "slot": 0})).unwrap_err();
     assert!(refused.contains("Fixture Gain") && refused.contains("switched off"), "{refused}");
     for (command, at) in [("automation.set_point", json!({"at": 0})), ("automation.write_range", json!({"start": 0, "end": 100}))] {
@@ -544,6 +548,51 @@ fn a_switched_off_plugin_that_plays_no_part_is_not_missed() {
         assert_eq!(reply.get("left_out").is_some(), missed, "{case}");
     }
     release("CLAP", "Fixture Gain");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A bounce names the switched-off plugins of the tracks heard in it, as they were when it began.
+#[test]
+fn a_bounce_names_only_the_switched_off_plugins_it_is_without() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold, release};
+    // A plugin of its own: once loaded, one stays known, and the other tests here start with theirs switched off.
+    let _one = one_at_a_time();
+    clap_fixture::fixture_dir();
+    let dir = folder("recovery-heard");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("mix.new_bus", json!({"name": "Sub"})).unwrap();
+    app.run("track.new", json!({"name": "Vocal"})).unwrap();
+    app.run("track.new", json!({"name": "Drums"})).unwrap();
+    app.run("track.output", json!({"tracks": ["Drums"], "output": "Sub"})).unwrap();
+    app.engine.session_mut().tracks[0].mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:org.soundcraft.test.mono_in"));
+    hold(&[Note { plugin: "Fixture Mono In".into(), format: "CLAP".into(), action: Action::Load }]);
+    let path = dir.join("Mix.wav");
+    let left_out = |app: &mut SoundApp, source: &str| {
+        app.run("file.bounce_mix", json!({"path": path, "source": source, "end": 4800, "replace": true})).unwrap().get("left_out").cloned()
+    };
+    assert_eq!(left_out(&mut app, "main"), Some(json!(["Fixture Mono In"])));
+    assert_eq!(left_out(&mut app, "Sub"), None, "only Drums is in it");
+    let stems = |app: &mut SoundApp| app.run("file.bounce_stems", json!({"dir": dir, "end": 4800})).unwrap().get("left_out").cloned();
+    assert_eq!(stems(&mut app), Some(json!(["Fixture Mono In"])));
+    app.engine.session_mut().tracks[0].mixer.mute = true;
+    assert_eq!(left_out(&mut app, "main"), None, "its track is muted");
+    assert_eq!(stems(&mut app), None, "a muted track has no stem");
+    app.engine.session_mut().tracks[0].mixer.mute = false;
+
+    // The song and the plugin change while the bounce runs.
+    assert!(soundcraft_ui_egui::bounce::start(&mut app, &json!({"path": path, "end": 4800, "replace": true})));
+    app.engine.session_mut().tracks[0].mixer.inserts[0] = None;
+    release("CLAP", "Fixture Mono In");
+    let ctx = egui::Context::default();
+    for _ in 0..500 {
+        soundcraft_ui_egui::bounce::step(&mut app, &ctx);
+        if app.bounce.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(app.ui.status.starts_with("Rendered without Fixture Mono In"), "{}", app.ui.status);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

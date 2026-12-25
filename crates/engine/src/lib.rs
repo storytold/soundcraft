@@ -1343,9 +1343,10 @@ impl Engine {
         self.undo.iter().map(|h| h.label.clone()).collect()
     }
 
-    /// The names of the session's plugins that are kept switched off after a crash: a bounce goes without them.
+    /// The names of the session's plugins that are kept switched off after a crash.
     pub fn switched_off_plugins(&self) -> Vec<String> {
-        cmd::clap::held_in(&self.doc)
+        let names: std::collections::BTreeSet<String> = cmd::clap::held_by_track(&self.doc).into_iter().map(|(_, name)| name).collect();
+        names.into_iter().collect()
     }
 
     /// Those of [`Engine::switched_off_plugins`] on one track, and whether each is its instrument.

@@ -52,10 +52,10 @@ pub(super) fn held_error(cmd: &str, id: &str) -> Option<crate::EngineError> {
     Some(super::bad(cmd, format!("`{name}` isn't loaded: {why} (plugins.load_again loads it)")))
 }
 
-/// The names of the plugins in `s` that are kept switched off, so that whoever renders it can say what is missing.
-pub(crate) fn held_in(s: &soundcraft_model::Session) -> Vec<String> {
-    let names: std::collections::BTreeSet<String> = s.tracks.iter().flat_map(held_heard).map(|(name, _)| name).collect();
-    names.into_iter().collect()
+/// The names of the plugins in `s` that are kept switched off, each with its track, so that whoever renders it can say
+/// what is missing.
+pub(crate) fn held_by_track(s: &soundcraft_model::Session) -> Vec<(soundcraft_model::TrackId, String)> {
+    s.tracks.iter().flat_map(|t| held_heard(t).into_iter().map(|(name, _)| (t.id, name))).collect()
 }
 
 /// The switched-off plugins `t` would be heard through, and whether each is its instrument. Not those of an inactive
