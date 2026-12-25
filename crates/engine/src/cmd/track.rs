@@ -558,7 +558,7 @@ fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
 pub(crate) const GROUPS_SUSPENDED: &str = "groups_suspended";
 
 /// The edit flag marking `group` as turned off by the suspension (see [`GROUPS_SUSPENDED`]).
-fn suspended_flag(group: soundcraft_model::GroupId) -> String {
+pub(super) fn suspended_flag(group: soundcraft_model::GroupId) -> String {
     format!("{GROUPS_SUSPENDED}.{}", group.0)
 }
 
@@ -754,7 +754,7 @@ fn has_free_group_letter(e: &Engine) -> std::result::Result<(), String> {
 }
 
 /// The first letter, a to z, no group has yet.
-fn free_group_letter(s: &Session) -> Option<char> {
+pub(super) fn free_group_letter(s: &Session) -> Option<char> {
     (b'a'..=b'z').map(char::from).find(|c| !s.groups.iter().any(|g| g.letter == *c))
 }
 
@@ -1389,7 +1389,7 @@ fn flag(
 }
 
 /// A routing folder owns its summing bus; never reuse a user bus with the same name.
-fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
+pub(super) fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
     for suffix in 1..=s.busses.len().saturating_add(2) {
         let candidate = if suffix == 1 { base.to_string() } else { format!("{base} {suffix}") };
         if !s.busses.iter().any(|bus| bus.name == candidate && Some(bus.id) != own) {

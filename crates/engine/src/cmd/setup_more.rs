@@ -5,7 +5,7 @@ use super::{CommandSpec, always, bad, command_specs, i64_or, str_param, track_pa
 use super::more_util::{midi_settings_of_copy, set_text, store_value, text, text_value, toggle_flag, unused, values_with_prefix};
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{BusId, ChannelFormat, ClipContent, OutputPath, Route, Session, SourceId, TrackId, TrackKind};
+use soundcraft_model::{BusId, ChannelFormat, ClipContent, Group, GroupId, OutputPath, Route, Session, SourceId, TrackId, TrackKind};
 use soundcraft_time::{TimeFormat, Timecode};
 use std::path::Path;
 
@@ -139,7 +139,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Session Data...",
             ["File", "Import"],
             Some("Alt+Shift+I"),
-            "{path, tracks?: [names]} — imports tracks (clips, playlists, mixer, automation, audio) from another session",
+            "{path, tracks?: [names]} — imports tracks (clips, playlists, mixer, automation, audio, and the groups that link them) from another session",
             always,
             import_session_data
         ),
@@ -794,6 +794,55 @@ fn midi_inputs(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"enabled": enabled, "applied": false}))
 }
 
+/// Brings the groups of `other` that still link two or more of the tracks that came along (`here`: the new track of each
+/// donor id, every copy of it when a script picked a track more than once). A name or letter a group here already has
+/// gives way, as for a duplicate, and so does a letter that isn't a to z. One that has to move takes no letter another
+/// of them keeps.
+fn import_groups(s: &mut Session, other: &Session, came: impl Iterator<Item = (u64, TrackId)>) {
+    use super::track::{groups_suspended, suspended_flag};
+    let mut here: std::collections::BTreeMap<u64, Vec<TrackId>> = Default::default();
+    for (donor, id) in came {
+        here.entry(donor).or_default().push(id);
+    }
+    // Every group that keeps its letter claims it before any other group is given one.
+    let mut taken: std::collections::BTreeSet<char> = s.groups.iter().map(|g| g.letter).collect();
+    let mut coming = Vec::new();
+    for group in &other.groups {
+        let mut members: Vec<TrackId> = Vec::new();
+        for track in group.members.iter().filter_map(|t| here.get(&t.0)).flatten() {
+            // A damaged file can name a track twice.
+            if !members.contains(track) {
+                members.push(*track);
+            }
+        }
+        if members.len() < 2 {
+            continue;
+        }
+        // A damaged file can hold any character: kept, such letters would never run out.
+        let kept = (group.letter.is_ascii_lowercase() && taken.insert(group.letter)).then_some(group.letter);
+        coming.push((group, members, kept));
+    }
+    for (group, members, kept) in coming {
+        let free = kept.or_else(|| ('a'..='z').find(|c| taken.insert(*c)));
+        // Out of letters, a group shares the last one, as a new group does, and names may repeat too: looking for a free
+        // one among any number of groups in a file could take minutes.
+        let name = if free.is_some() && s.groups.iter().any(|g| g.name == group.name) {
+            super::duplicate_group_name(s, &group.name)
+        } else {
+            group.name.clone()
+        };
+        let letter = free.unwrap_or('z');
+        let id = GroupId(s.alloc());
+        // Suspend All Groups is this session's own: one that is only off for it there is on, and it turns this one off here.
+        let mut active = group.active || other.edit.flag(&suspended_flag(group.id));
+        if active && groups_suspended(s) {
+            s.edit.set_flag(&suspended_flag(id), true);
+            active = false;
+        }
+        s.groups.push(Group { id, name, letter, members, active, ..group.clone() });
+    }
+}
+
 fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "file.import_session_data";
     let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(id, "`path` required"))?.to_string();
@@ -832,6 +881,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     for src in needed.iter().filter_map(|sid| other.source(*sid)) {
         let mut ns = src.clone();
         ns.id = SourceId(s.alloc());
+        // (a time stamp counts samples at the session's rate, as the clips' times do)
+        ns.time_reference = crate::io::stamp_at_rate(src.time_reference, other.sample_rate.hz(), sr);
         let read = reader.read(&mut ns, Path::new(&path), samples.contains(&src.id));
         if let Ok(abs) = crate::io::stored_path(&src.path, Path::new(&path)) {
             ns.path = abs.to_string_lossy().into_owned();
@@ -932,6 +983,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
             tr.mixer.vca = vca.and_then(|v| here.get(&v)).map(|v| v.0);
         }
     }
+    import_groups(s, &other, links.iter().zip(&out).map(|((donor, ..), id)| (donor.0, *id)));
     s.edit.selected_tracks = out.clone();
     Ok(json!({"tracks": out, "sources": map.len(), "missing": missing}))
 }
@@ -1589,6 +1641,117 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn import_session_data_brings_the_groups_of_the_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = crate::demo::demo_engine();
+        donor.session_mut().groups.clear();
+        donor.execute("track.group", &json!({"name": "Rhythm", "tracks": ["Kick", "Snare", "Keys"], "edit": false, "attributes": ["pan"]})).unwrap();
+        donor.execute("track.group", &json!({"name": "Low", "tracks": ["Kick", "Bass"]})).unwrap();
+        donor.execute("track.group_suspend_all", &json!({})).unwrap();
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"count": 2})).unwrap();
+        e.execute("track.group", &json!({"name": "Rhythm", "tracks": "all"})).unwrap();
+        let own = e.session().groups.clone();
+        let import = json!({"path": path, "tracks": ["Kick", "Keys"]});
+        e.execute("file.import_session_data", &import).unwrap();
+
+        let s = e.session();
+        assert_eq!(s.groups.len(), 2, "one group still links two tracks");
+        let (mine, came) = (&s.groups[0], &s.groups[1]);
+        assert_eq!(*mine, own[0], "the session's own group stays as it was");
+        assert_eq!(came.members, ["Kick", "Keys"].map(|n| s.track_by_name(n).unwrap().id));
+        assert_eq!((came.edit, came.mix, came.active, came.attributes.clone()), (false, true, true, vec!["pan".to_string()]));
+        assert!(came.id != mine.id && came.letter != mine.letter && came.name != mine.name);
+
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(e.session().groups, own);
+        // Where groups are suspended, the new one is too, and comes back with the others.
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        e.execute("file.import_session_data", &import).unwrap();
+        assert!(!e.session().groups[1].active);
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert!(e.session().groups.iter().all(|g| g.active));
+    }
+
+    /// Only the group whose letter is taken here gets another one: it doesn't push the file's other groups along.
+    #[test]
+    fn import_session_data_keeps_the_group_letters_that_are_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = crate::demo::demo_engine();
+        donor.session_mut().groups.clear();
+        for (name, tracks) in [("Drums", ["Kick", "Snare"]), ("Low", ["Kick", "Bass"]), ("Music", ["Keys", "Pad"])] {
+            donor.execute("track.group", &json!({"name": name, "tracks": tracks})).unwrap();
+        }
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"count": 2})).unwrap();
+        e.execute("track.group", &json!({"name": "Mine", "tracks": "all"})).unwrap();
+        e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+        let groups: Vec<_> = e.session().groups.iter().map(|g| (g.name.as_str(), g.letter)).collect();
+        assert_eq!(groups, [("Mine", 'a'), ("Drums", 'd'), ("Low", 'b'), ("Music", 'c')]);
+    }
+
+    /// Nor does it where the file uses every letter, whether its other groups come along or not.
+    #[test]
+    fn import_session_data_keeps_free_group_letters_of_a_file_that_uses_them_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = crate::demo::demo_engine();
+        donor.session_mut().groups.clear();
+        for c in 'a'..='z' {
+            let tracks = if c <= 'b' { ["Kick", "Snare"] } else { ["Keys", "Pad"] };
+            donor.execute("track.group", &json!({"name": c.to_string(), "tracks": tracks})).unwrap();
+        }
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"count": 2})).unwrap();
+        e.execute("track.group", &json!({"name": "Mine", "tracks": "all"})).unwrap();
+        let letters = |e: &Engine| e.session().groups.iter().map(|g| g.letter).collect::<String>();
+
+        e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Kick", "Snare"]})).unwrap();
+        assert_eq!(letters(&e), "acb");
+        e.execute("edit.undo", &json!({})).unwrap();
+        // All of them make one more group than there are letters: the one that has to move shares the last.
+        e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+        assert_eq!(letters(&e), "azbcdefghijklmnopqrstuvwxyz");
+    }
+
+    /// A damaged file can hold any character as a group's letter: only a to z come in.
+    #[test]
+    fn import_session_data_replaces_a_group_letter_outside_a_to_z() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = crate::demo::demo_engine();
+        donor.session_mut().groups.clear();
+        donor.execute("track.group", &json!({"name": "Rhythm", "tracks": ["Kick", "Snare"]})).unwrap();
+        donor.session_mut().groups[0].letter = '?';
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let mut e = Engine::default();
+        e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Kick", "Snare"]})).unwrap();
+        assert!(e.session().groups[0].letter.is_ascii_lowercase());
+    }
+
+    /// A track a script picks twice comes twice, and both copies are in the group.
+    #[test]
+    fn import_session_data_groups_every_copy_of_a_track_picked_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = crate::demo::demo_engine();
+        donor.session_mut().groups.clear();
+        donor.execute("track.group", &json!({"name": "Rhythm", "tracks": ["Kick", "Snare"]})).unwrap();
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let mut e = Engine::default();
+        let reply = e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Kick", "Kick", "Snare"]})).unwrap();
+        let came: Vec<TrackId> = serde_json::from_value(reply["tracks"].clone()).unwrap();
+        assert_eq!(came.len(), 3);
+        assert_eq!(e.session().groups.len(), 1);
+        assert_eq!(e.session().groups[0].members, came);
+    }
+
     /// #2920: as when that session is opened, also when this one runs at another rate, and again when this one is opened.
     #[test]
     fn import_session_data_names_a_file_that_was_cut_off() {
@@ -1707,6 +1870,32 @@ mod tests {
         let volume: Vec<_> = tr.lane(&AutoParam::Volume).unwrap().points.iter().map(|p| (p.at, p.value)).collect();
         assert_eq!(volume, [(96_000, 0.0), (96_001, -6.0), (120_000, -6.0), (120_001, 0.0)]);
         assert_eq!(e.execute("session.audio_health", &json!({})).unwrap()["healthy"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Original Time Stamp of a clip is the same timecode here, so Spot sends the clip where it was recorded.
+    #[test]
+    fn import_session_data_keeps_the_time_stamps_of_a_session_at_another_sample_rate() {
+        use soundcraft_time::{SampleRate, TimeFormat};
+        let dir = std::env::temp_dir().join(format!("sc-import-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (from, to) in [(96_000, 48_000), (44_100, 48_000), (48_000, 96_000)] {
+            let path = dir.join(format!("donor-{from}.scraft")).to_string_lossy().into_owned();
+            let mut donor = Engine::new(Session::new("Donor", SampleRate::new(from).unwrap()));
+            let s = donor.session_mut();
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+            let audio = craft_audio::AudioBuffer { sample_rate: from, channels: vec![vec![0.5; 4_800]] };
+            let source = crate::io::add_source(s, "vox", audio, None, soundcraft_model::FileFormat::Wav);
+            s.sources[0].time_reference = 3_605 * u64::from(from);
+            let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "vox", source, 0, 0, 4_800);
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips = vec![clip];
+            crate::io::save_session(&mut donor, &path).unwrap();
+
+            let mut e = Engine::new(Session::new("Here", SampleRate::new(to).unwrap()));
+            e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+            let stamp = e.session().sources[0].time_reference as i64;
+            assert_eq!(e.session().format_position(stamp, TimeFormat::Timecode), "01:00:05:00", "{from} to {to} Hz");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
