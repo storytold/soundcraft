@@ -1,3 +1,4 @@
+use super::pan::mono_instrument_pan;
 use super::send_automation::Clock;
 use super::{AutoParam, Range, Samples, Session, TICKS_PER_QUARTER, Track, Transport, db_to_gain};
 use soundcraft_dsp::MIN_DB;
@@ -251,12 +252,11 @@ fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
     base
 }
 
-/// Where the two channels of the track's strip go at `pos`. A mono instrument renders in stereo but has one panner: in
-/// the middle it leaves the channels left and right, and towards a side it brings both there.
+/// Where the two channels of the track's strip go at `pos`.
 pub(crate) fn pan_pair(t: &Track, strip_channels: usize, pos: Samples) -> [f32; 2] {
     let pan = pan_at(t, 0, pos);
     if strip_channels == 2 && t.channels() == 1 {
-        return [(2.0 * pan - 1.0).max(-1.0), (2.0 * pan + 1.0).min(1.0)];
+        return mono_instrument_pan(pan);
     }
     [pan, pan_at(t, 1, pos)]
 }
