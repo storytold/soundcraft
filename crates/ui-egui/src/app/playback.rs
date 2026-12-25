@@ -82,7 +82,8 @@ impl SoundApp {
         } else {
             crate::localized_format!("Cannot play: “{name}” is not running. Use Reconnect audio device in Setup › Playback Engine.", name = name)
         };
-        self.ui.status = text.clone();
+        // Heard as well as seen: a screen reader user learns why nothing started.
+        self.ui.say(text.clone());
         self.lost_refusal = Some((text, recording));
     }
 
@@ -1701,6 +1702,30 @@ mod tests {
         app.run("mix.record_arm", json!({"tracks": [1], "value": true})).unwrap();
         app.player = Some(soundcraft_playback::Player::lost_for_tests(app.engine.session_arc(), "UFX", stalled));
         app
+    }
+
+    /// The output can be lost after Record was let through, while the files are read. Nothing of that take may stay
+    /// behind: the next Record would be refused, as one that waits to be placed.
+    #[test]
+    fn a_take_refused_as_it_starts_leaves_no_plan_behind() {
+        let mut app = armed_on_lost_output(false);
+        app.begin_recording(Vec::new());
+        assert!(!app.engine.transport.recording && !app.is_playing());
+        assert!(app.take_plan.is_none(), "the next Record would be refused");
+        assert!(app.ui.status.starts_with("Cannot record: “UFX” is not running."), "{}", app.ui.status);
+    }
+
+    /// A refusal on a lost output is heard by screen readers, not only shown.
+    #[test]
+    fn a_refusal_on_a_lost_output_is_announced() {
+        for record in [false, true] {
+            let mut app = armed_on_lost_output(false);
+            let before = app.ui.announcements;
+            app.run(if record { "transport.record" } else { "transport.play" }, json!({})).unwrap();
+            app.handle_transport(0.0);
+            assert!(app.ui.status.starts_with(if record { "Cannot record" } else { "Cannot play" }), "{}", app.ui.status);
+            assert!(app.ui.announcements > before && app.ui.announcement == app.ui.status, "heard as well as seen: {}", app.ui.status);
+        }
     }
 
     /// Record is refused on a lost output with an armed track, not only Play: no pass starts,
