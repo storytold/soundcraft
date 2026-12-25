@@ -119,6 +119,12 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
             let dot = Rect::from_center_size(pos2(x + 10.0, r.center().y), vec2(8.0, 8.0));
             let dresp = ui.interact(dot.expand(3.0), ui.scope_id().with(("vis", id)), Sense::click());
             ui.painter().circle(dot.center(), 3.5, if shown { t.visible_dot } else { Color32::TRANSPARENT }, Stroke::new(1.0, t.text_dim));
+            dresp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), shown, crate::localized_format!("Show {name}", name = name))
+            });
+            if dresp.has_focus() {
+                crate::widgets::focus_ring(ui.painter(), dot.expand(1.0));
+            }
             if dresp.clicked() {
                 let _ = app.run("track.hide", json!({"tracks": [id], "hidden": shown}));
             }

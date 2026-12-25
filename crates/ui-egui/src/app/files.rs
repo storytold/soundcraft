@@ -61,7 +61,9 @@ impl SoundApp {
         }
         self.last_autosave = Some(std::time::Instant::now());
         self.capture_plugin_states();
-        self.autosave_to(&dir);
+        // Not waited for: writing a big session, or to a slow disk, would stop the window that long.
+        // `autosave_changes` reports a failure.
+        self.queue_autosave(dir);
     }
 
     /// Autosave a modified session within a second of every change, also while recording. The
