@@ -321,6 +321,11 @@ pub trait Plugin: Send {
     /// so it may allocate, block and re-activate the plugin, and it may change what `latency()`
     /// reports; callers read `latency()` again afterwards.
     fn idle(&mut self) {}
+    /// How many times [`Plugin::idle`] has restarted the plugin (CLAP) and left it running; a
+    /// restart that failed does not count. It starts anew each time.
+    fn restarts(&self) -> usize {
+        0
+    }
     /// How long the output keeps ringing after the input stops, in samples.
     fn tail_samples(&self) -> usize {
         0
@@ -416,6 +421,21 @@ pub trait PluginEditor: Send {
     /// processing instance's values (CLAP) can't be told a value from here.
     fn shows_host_values(&self) -> bool {
         false
+    }
+    /// Whether edits reach [`Self::idle`] only with the next processed block (CLAP), which can be long
+    /// after they were made, and after the editor closed, while nothing plays.
+    fn edits_come_with_a_block(&self) -> bool {
+        false
+    }
+    /// Where [`Self::edits_come_with_a_block`]: how many blocks have run since the plugin was loaded,
+    /// playing or for a monitored input. A bypassed plugin gets none.
+    fn blocks_run(&self) -> u64 {
+        1
+    }
+    /// Where [`Self::edits_come_with_a_block`]: every parameter's current value on the live instance,
+    /// as `(param id, value)` in SoundCraft units. Main thread only; empty when it can't be read.
+    fn values(&self) -> Vec<(String, f32)> {
+        Vec::new()
     }
     /// The plugin's own text for a parameter value (SoundCraft units) when SoundCraft's
     /// [`ParamInfo::format`] would be wrong for it. Main thread only; `None` means "format it

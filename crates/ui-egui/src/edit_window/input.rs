@@ -129,7 +129,8 @@ struct LaneCtx<'a> {
 /// The lane's response, with its clip context menu and the drops it accepts.
 fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) -> egui::Response {
     let id = ui.scope_id().with(("lane", track.id.0));
-    let resp = ui.interact(lane, id, Sense::click_and_drag());
+    // The pointer only: every gesture starts at a place on the lane, so there is nothing for Tab to stop at.
+    let resp = ui.interact(lane, id, Sense::CLICK | Sense::DRAG);
     // Audio files dragged in from outside land on the lane under the pointer.
     app.file_drops.lane(track, lane);
     // The clip menu is attached before the early return below: once the menu is open the pointer
@@ -149,7 +150,7 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
     // Audio files dropped from the Clip List.
     if egui::DragAndDrop::has_payload_of_type::<crate::DragSource>(ui.ctx())
         && let Some(src) = resp.dnd_release_payload::<crate::DragSource>()
-        && let Some(p) = ui.ctx().pointer_latest_pos()
+        && let Some(p) = ui.ctx().pointer_interact_pos()
     {
         let s = app.engine.session();
         let at = drag_snap(s, sample_at(s, tl, p.x).max(0), ui.input(|i| i.modifiers.command));
@@ -281,8 +282,9 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
     let (mods, p, at, eff, fade_corner) = (*mods, *p, *at, *eff, *fade_corner);
     if resp.drag_started()
         && let Some((param, at)) = &point_hit
+        && let Some(point) = track.lane(param).and_then(|l| l.points.iter().find(|pt| pt.at == *at))
     {
-        app.gesture = Some(Gesture::Breakpoint { track: track.id, param: param.clone(), at: *at });
+        app.gesture = Some(Gesture::Breakpoint { track: track.id, param: param.clone(), at: *at, start: point.value, anchor: origin, slid: false });
     } else if let Some(c) = gain_drag {
         // `clip.gain` refuses to run with nothing selected.
         if s.edit.selected_tracks.is_empty() && s.edit.selected_clips.is_empty() {
@@ -381,8 +383,7 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
     {
         // Alt-click deletes a breakpoint, as in Pro Tools.
         if mods.alt {
-            let _ =
-                app.run("automation.clear", json!({"track": track.id.0, "param": automation_id(param), "start": at, "end": at.saturating_add(1)}));
+            let _ = app.run("automation.remove_point", json!({"track": track.id.0, "param": automation_id(param), "at": at}));
         }
     } else if resp.clicked() && curve_handle.is_none() {
         match eff {
@@ -476,7 +477,9 @@ fn gain_reset_release(ui: &Ui, lane_id: egui::Id, epoch: u64, icon_at: impl Fn(P
                     let plain_alt = modifiers.alt && !modifiers.shift && !modifiers.ctrl && !modifiers.command;
                     released = press.take().and_then(|(_, id)| (plain_alt && icon_at(*pos) == Some(id)).then_some(id));
                 }
-                egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
+                // A lifted finger is gone right after its release, which still counts.
+                egui::Event::PointerGone => press = None,
+                egui::Event::WindowFocused(false) => {
                     press = None;
                     released = None;
                 }
