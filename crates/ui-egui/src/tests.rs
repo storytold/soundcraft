@@ -3488,6 +3488,25 @@ fn a_write_pass_leaves_the_track_in_latch() {
     assert_eq!(app.engine.session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
 }
 
+/// Switched off in a second round over the same place, a Write lane goes back to what the first round wrote there.
+#[test]
+fn a_write_lane_switched_off_in_the_second_round_keeps_the_first_ones_ride() {
+    for frames in [0, 10] {
+        let (mut app, kick, sec) = kick_ride("write");
+        app.run("options.loop_playback", json!({"value": true})).unwrap();
+        app.run("edit.select", json!({"tracks": ["Kick"], "start": sec, "end": 3 * sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 60);
+        let off = app.engine.transport.position;
+        app.run("automation.enable", json!({"param": "volume", "value": false})).unwrap();
+        play_frames(&mut app, frames);
+        stop_pass(&mut app);
+        let levels: Vec<f32> = (0..20).map(|i| kick_volume(&app, off + 1 + i * sec / 40)).collect();
+        assert!(levels.iter().all(|db| (db + 30.0).abs() < 0.1), "{frames} frames later: {levels:?}");
+    }
+}
+
 /// Only Touch and Latch step back to the old curve there.
 #[test]
 fn a_write_pass_holds_its_last_level_behind_the_stop() {
