@@ -141,7 +141,15 @@ late, by up to about a tenth of a second, as long as no more than about 1,000 me
 during one buffer and no more than about 2,000 are waiting at once. Input that stays above that
 rate fills the waiting list in the end. When either limit is passed, SoundCraft drops the excess
 and then ends every note that device is holding, so nothing is left sounding. Press the keys again
-to go on. The same happens when a device is unplugged with keys down.
+to go on. The same happens when a device is unplugged with keys down. When a device in use is
+unplugged, the status line names it and says the notes held on it were released; when it is plugged
+in again, the status line says so. Switching a device off in Setup › Playback Engine says nothing.
+The exception is a problem with an audio device (a recording that stopped, a device to reconnect,
+an input that didn't open): while the status line still shows it, that line stays and the MIDI news
+goes only to the log, whichever device the news is about. This keeps what to do about the audio on
+screen, for example when an audio interface with MIDI ports is unplugged. The hold ends when
+anything else is said, and with Play, Record, Apply or Reconnect audio device. A disk problem
+doesn't hold the line.
 
 If that happens during a record pass, the status line says the take is incomplete, and the notes
 that were held end at that point in the clip. The status line also says so when the audio engine

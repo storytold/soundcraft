@@ -139,6 +139,8 @@ impl SoundApp {
         // The loop as the audio engine takes it: a range too short to loop is played once.
         self.play_loop = looped.filter(|l| soundcraft_playback::loops(*l));
         self.engine.transport.playing = true;
+        // Playing is acting on what the status line said about the audio devices: MIDI news may replace it again.
+        self.audio_problem = None;
         self.engine.transport.position = from;
         self.last_write_at = i64::MIN;
         self.write_start = from;
@@ -312,6 +314,9 @@ impl SoundApp {
         }
         let already_playing = self.is_playing();
         self.engine.transport.recording = true;
+        // A pass started: an audio device problem said before it no longer holds the status line,
+        // so a MIDI device lost during this pass is said.
+        self.audio_problem = None;
         self.record_selection = Some(self.engine.session().edit.selection);
         // A selection kept from an earlier pass that was punched out on the fly is not this one's.
         self.selection_cued = false;
@@ -1662,6 +1667,20 @@ fn send_lane(slot: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Play and a record pass that starts act on what the status line said about the audio
+    /// devices: neither writes a line of its own, and the hold on MIDI news ends with them.
+    #[test]
+    fn play_and_record_end_the_hold_of_an_audio_device_problem() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.say_audio_problem("Audio input: the input is unavailable".into(), false);
+        app.start_play(0, None, None);
+        assert!(app.audio_problem.is_none(), "Play");
+        app.stop_play();
+        app.say_audio_problem("Audio input: the input is unavailable".into(), false);
+        app.begin_recording(Vec::new(), None);
+        assert!(app.audio_problem.is_none(), "Record");
+    }
 
     /// The Model 12 at 1 kHz, 100 frames a block, 12 channels: In 1 exact zeros (unused, as the
     /// Model 12 delivers them), In 3 a noise floor, In 5 `in5`.
