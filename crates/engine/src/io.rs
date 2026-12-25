@@ -2391,7 +2391,14 @@ pub(crate) fn store_wav(dir: &Path, stem: &str, bytes: &[u8], named: &dyn Fn(&st
 /// free name, through the write roots' check and never over an existing one; a failure removes the
 /// part written. Returns the file's name and whether it is new.
 #[cfg(not(target_arch = "wasm32"))]
-fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32, named: &dyn Fn(&str) -> bool) -> Result<(String, bool)> {
+fn store_streamed(
+    dir: &Path,
+    stem: &str,
+    st: &soundcraft_mix::StreamedAudio,
+    rate: u32,
+    named: &dyn Fn(&str) -> bool,
+    failed: &std::cell::Cell<Failed>,
+) -> Result<(String, bool)> {
     let name = |k: u32| if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
     // A copy already there is reused under the spelling it has on disk, which the session then
     // records, so the folder still opens on a volume that tells names apart by case. The listing
@@ -2447,6 +2454,7 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
         #[cfg(test)]
         STREAMED_OUTPUTS.with(|n| n.set(n.get() + 1));
         if let Err(err) = write_streamed(f, st, rate) {
+            failed.set(if err.writing { Failed::Writing } else { Failed::Reading });
             remove_written(&path);
             return Err(EngineError::Io(format!("{}: {err}", path.display())));
         }
@@ -2564,6 +2572,17 @@ fn list_folder(dir: &Path) -> Option<Vec<String>> {
     #[cfg(test)]
     let names = names.filter(|n| !UNLISTED_NAMES.with(|u| u.borrow().contains(n)));
     Some(names.collect())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Times [`links_to_unreadable`] on this thread read an original through to see whether it is lost.
+    static LOST_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn lost_reads() -> usize {
+    LOST_READS.with(std::cell::Cell::get)
 }
 
 /// New files the saves on this thread have made for takes played from disk.
@@ -2696,9 +2715,9 @@ impl std::io::Seek for SameBytes {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn write_streamed(f: OpenFile, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<(), String> {
+pub(crate) fn write_streamed(f: OpenFile, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<(), CopyError> {
     let w = encode_streamed(std::io::BufWriter::new(f), st, rate)?;
-    w.get_ref().sync_all().map_err(|e| e.to_string())
+    w.get_ref().sync_all().map_err(|e| CopyError { why: e.to_string(), writing: true })
 }
 
 /// Copies the autosave made of audio that plays from disk, by that audio.
@@ -2800,12 +2819,13 @@ fn store_long(
     if let Some(name) = saved_copy(dir, audio, rate) {
         return Ok(Some(Ok((name, false))));
     }
-    let err = match make_dir(dir).and_then(|()| store_streamed(dir, stem, &st, rate, named)) {
+    let failed = std::cell::Cell::new(Failed::Before);
+    let err = match make_dir(dir).and_then(|()| store_streamed(dir, stem, &st, rate, named, &failed)) {
         Ok(stored) => return Ok(Some(Ok(stored))),
         Err(err) => err,
     };
     let used: Vec<&Source> = sources.iter().filter_map(|&i| session.sources.get(i)).collect();
-    let Some(links) = links_to_unreadable(&used, &st) else { return Err(err) };
+    let Some(links) = links_to_unreadable(&used, &st, failed.get()) else { return Err(err) };
     if let Some(stored) = links.first().and_then(|link| store_stand_in(dir, stem, link, audio, rate, named)) {
         return stored.map(|stored| Some(Ok(stored)));
     }
@@ -2849,7 +2869,7 @@ fn store_stand_in(
         let same = soundcraft_mix::source_frames(&stand_in) == soundcraft_mix::source_frames(audio)
             && stand_in.buffer.num_channels() == audio.buffer.num_channels();
         let st = soundcraft_mix::streamed(&stand_in).filter(|_| same)?;
-        match make_dir(dir).and_then(|()| store_streamed(dir, stem, &st, rate, named)) {
+        match make_dir(dir).and_then(|()| store_streamed(dir, stem, &st, rate, named, &std::cell::Cell::new(Failed::Before))) {
             Err(_) if st.for_each_block(&mut |_| Ok(())).is_err() => None,
             stored => Some(stored),
         }
@@ -2868,13 +2888,39 @@ fn store_stand_in(
     copies.iter().rev().find_map(|path| store(soundcraft_mix::open_streamed(path, rate, 0).ok()??))
 }
 
+/// How far a copy of streamed audio got before it failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Failed {
+    /// Before any of the audio was read: the folder or the file could not be made.
+    Before,
+    /// Reading the audio failed.
+    Reading,
+    /// The audio was read, and the copy could not be written (a full volume).
+    Writing,
+}
+
 /// `sources`, imports that all still play their original from `st`, as links to that original, once
 /// the file can no longer be read: opening the session then finds the very same audio there or says
-/// it is offline. `None` when one is any other source, and when the file reads well.
-pub(crate) fn links_to_unreadable(sources: &[&Source], st: &soundcraft_mix::StreamedAudio) -> Option<Vec<Source>> {
+/// it is offline. `None` when one is any other source, and when the file reads well. `failed` is how
+/// far the copy that asked got: the original is not read through for a copy that failed writing, and
+/// when nothing of it was read yet, only its two ends are looked at, so a copy that can't be made
+/// again and again doesn't cost a read of many gigabytes each time.
+pub(crate) fn links_to_unreadable(sources: &[&Source], st: &soundcraft_mix::StreamedAudio, failed: Failed) -> Option<Vec<Source>> {
     let imported = |src: &&Source| src.unsaved && !linked(src) && src.reference.digest.is_some();
+    if !sources.iter().all(imported) {
+        return None;
+    }
+    let may_be_lost = match failed {
+        Failed::Writing => false,
+        Failed::Reading => true,
+        Failed::Before => st.decode_span(0, 1).is_err() || st.decode_span(st.frames().saturating_sub(1), 1).is_err(),
+    };
+    #[cfg(test)]
+    if may_be_lost {
+        LOST_READS.with(|n| n.set(n.get() + 1));
+    }
     // (the file is read last, and once: it can be many gigabytes)
-    if !sources.iter().all(imported) || st.for_each_block(&mut |_| Ok(())).is_ok() {
+    if !may_be_lost || st.for_each_block(&mut |_| Ok(())).is_ok() {
         return None;
     }
     let link = |src: &&Source| {
@@ -2886,18 +2932,40 @@ pub(crate) fn links_to_unreadable(sources: &[&Source], st: &soundcraft_mix::Stre
     Some(sources.iter().map(link).collect())
 }
 
+/// Why a streamed copy failed, and whether it was writing the copy and not reading the audio:
+/// only a failed read can mean that the original is lost.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(crate) struct CopyError {
+    pub(crate) why: String,
+    pub(crate) writing: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Display for CopyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
 /// Encodes `st` at `rate` into `out` as a 32-bit float WAV, a block at a time.
 #[cfg(not(target_arch = "wasm32"))]
-fn encode_streamed<W: std::io::Write + std::io::Seek>(out: W, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<W, String> {
+fn encode_streamed<W: std::io::Write + std::io::Seek>(out: W, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<W, CopyError> {
+    let writing = |why: String| CopyError { why, writing: true };
     let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
-    let width = u16::try_from(st.channels()).map_err(|_| "too many channels".to_string())?;
-    let mut enc = craft_audio::FileEncoder::new(out, &opts, rate, width).map_err(|e| e.to_string())?;
+    let width = u16::try_from(st.channels()).map_err(|_| writing("too many channels".to_string()))?;
+    let mut enc = craft_audio::FileEncoder::new(out, &opts, rate, width).map_err(|e| writing(e.to_string()))?;
+    let wrote = std::cell::Cell::new(false);
     st.for_each_block(&mut |block| match block.first().map_or(0, Vec::len) {
         0 => Ok(()),
-        n => enc.write(block, n).map_err(|e| e.to_string()),
-    })?;
-    let mut w = enc.finish().map_err(|e| e.to_string())?;
-    w.flush().map_err(|e| e.to_string())?;
+        n => enc.write(block, n).map_err(|e| {
+            wrote.set(true);
+            e.to_string()
+        }),
+    })
+    .map_err(|why| CopyError { why, writing: wrote.get() })?;
+    let mut w = enc.finish().map_err(|e| writing(e.to_string()))?;
+    w.flush().map_err(|e| writing(e.to_string()))?;
     Ok(w)
 }
 

@@ -385,8 +385,9 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             && let Some(mut job) = app.imports.queue.pop_front()
         {
             match job.ready.take() {
-                Some(decoded) => place_ready(app, job, *decoded),
-                None => {
+                // The session was saved while this file waited: read it again in its turn, which copies it in.
+                Some(decoded) if !lacks_copy(app, &decoded) => place_ready(app, job, *decoded),
+                _ => {
                     spawn(app, job, ctx);
                     break;
                 }
@@ -781,6 +782,61 @@ mod tests {
             let played = soundcraft_mix::streamed(s.pool.get(s.sources[0].id).unwrap()).expect("plays from disk");
             assert!(played.path().starts_with(&folder), "plays {}", played.path().display());
         }
+    }
+
+    /// A long file dropped while another import runs waits, audio ready, for its turn. If the session is saved
+    /// before then, it is read again in its turn and copied into the session, as a file picked after the save is,
+    /// and not placed playing its original.
+    #[test]
+    fn a_long_file_that_waited_in_the_queue_is_copied_when_the_session_was_saved_meanwhile() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 9_000_000]] };
+        let long = dir.path().join("long.wav");
+        std::fs::write(&long, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        let long = long.to_str().unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let rate = app.engine.session().sample_rate.hz();
+        let first = tone_wav("queue-first.wav");
+        let (tx, rx) = std::sync::mpsc::channel();
+        place(&mut app, json!({"path": first, "at": 480}), Prepared::Decoding { rate, rx });
+        let decoded = soundcraft_engine::io::decode_import(long, rate).unwrap();
+        assert!(decoded.plays_original(), "long enough to play from disk");
+        place(&mut app, json!({"path": long, "at": 48_000}), Prepared::Ready(Box::new(decoded)));
+        assert_eq!(app.imports.queue.len(), 1, "it waits behind the file being read");
+        let folder = dir.path().join("session");
+        std::fs::create_dir(&folder).unwrap();
+        app.run("session.save", json!({"path": folder.join("s.soundcraft")})).unwrap();
+        tx.send(soundcraft_engine::io::decode_import(&first, rate).map_err(|e| e.to_string())).unwrap();
+        settle(&mut app, &ctx);
+        assert_eq!(app.imports.spawned, 1, "read again in its turn");
+        assert!(app.ui.status.starts_with("Imported long.wav"), "{}", app.ui.status);
+        assert!(!app.ui.status.contains("during the last save"), "{}", app.ui.status);
+        let s = app.engine.session();
+        let played: Vec<_> = s.sources.iter().filter_map(|src| soundcraft_mix::streamed(s.pool.get(src.id)?)).collect();
+        assert_eq!(played.len(), 1, "only the long file plays from disk");
+        assert!(played[0].path().starts_with(&folder), "plays {}", played[0].path().display());
+    }
+
+    /// Save Session Copy In is run apart from the open document, and still tells when it had to link an import
+    /// whose original is gone: the copy is the one a person trusts before wiping a card.
+    #[test]
+    fn a_session_copy_says_when_a_long_imports_original_is_gone() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 9_000_000]] };
+        let wav = dir.path().join("long.wav");
+        std::fs::write(&wav, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        start(&mut app, json!({"path": wav.to_str().unwrap()}));
+        settle(&mut app, &ctx);
+        assert!(app.ui.status.starts_with("Imported long.wav"), "{}", app.ui.status);
+        std::fs::write(&wav, b"gone").unwrap();
+        app.ui.status.clear();
+        let copy = dir.path().join("Copy").join("Copy.soundcraft");
+        let result = app.run("session.save_copy", json!({"path": copy})).unwrap();
+        assert!(result["warning"].as_str().is_some_and(|w| w.contains("long.wav")), "{result}");
+        assert!(app.ui.status.contains("long.wav") && app.ui.status.contains("saved without a copy"), "the status line tells it: {}", app.ui.status);
     }
 
     /// Cancel lets go of a dropped file that is waiting for the decode started for its ghost, as of any other
