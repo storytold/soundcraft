@@ -25,6 +25,8 @@ pub struct Imports {
     /// What the files imported since the queue was last empty could not do, with the session each
     /// went into: said until the queue is empty again, not only until the next file lands.
     warnings: Vec<(u64, String)>,
+    /// More files of the same drop follow the one being placed now, so it isn't the last yet.
+    pub(crate) more_dropped: bool,
     #[cfg(not(target_arch = "wasm32"))]
     running: Option<Running>,
     /// Cancelled imports whose workers are still stopping: closing the app waits for them, so a
@@ -576,7 +578,7 @@ fn run_job(app: &mut SoundApp, job: Queued) {
     keep_warnings(app);
     // Heard for the last file waiting: with a folder full, one message per file would keep a screen reader talking.
     // A movie that came in only in part is heard at once.
-    if placed && (in_part || !app.imports.busy()) {
+    if placed && (in_part || !(app.imports.busy() || app.imports.more_dropped)) {
         app.ui.announce_status();
     }
 }

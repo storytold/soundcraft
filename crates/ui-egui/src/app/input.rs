@@ -162,7 +162,10 @@ impl SoundApp {
             return;
         }
         let mut claimed = false;
-        for (file, pos) in std::mem::take(&mut self.pending_drops) {
+        let mut drops = std::mem::take(&mut self.pending_drops).into_iter();
+        while let Some((file, pos)) = drops.next() {
+            // (false again with the last one)
+            self.imports.more_dropped = drops.as_slice().iter().any(|(next, _)| crate::edit_window::file_drop::placeable(next.path()));
             // As before, one dropped audio file goes to the window or track under the pointer;
             // the rest are left to the shell.
             let claim = !claimed && sampler_window::is_audio_name(file.path());
