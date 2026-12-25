@@ -72,7 +72,9 @@ fn color_strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, strip: Rect) {
     } else if resp.clicked() && !(selected && mods.is_none()) {
         click_track(app, id, mods, in_edit_window);
     }
-    resp.context_menu(|ui| track_context_menu(app, ui, id, resp.id));
+    // As with the background, the focus goes back to the name plate.
+    let name = ui.scope_id().with(("name", id.0));
+    resp.context_menu(|ui| track_context_menu(app, ui, id, name));
 }
 
 /// Drag the bottom edge of the header to resize the track (snaps to the height presets).
