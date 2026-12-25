@@ -373,17 +373,15 @@ mod tests {
         assert!(shared.state().known.is_empty());
     }
 
-    /// A click on a saved configuration, as a script makes it: its folder is outside what the script may read.
+    /// A script turns the window to a folder outside what it may read.
     #[test]
-    fn a_folder_a_script_recalls_is_read_only_as_far_as_the_script_may_read() {
+    fn a_folder_a_script_turns_to_is_read_only_as_far_as_the_script_may_read() {
         let (dir, allowed) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let path = dir.path().join("Take.wav");
         std::fs::write(&path, wav(2, 2)).unwrap();
         let script = file_access::AutomationRoots::new(&[allowed.path()], &[]).unwrap();
         let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.ui.show_workspace = true;
-        app.ui.workspace_dir = dir.path().to_str().unwrap().to_owned();
-        let saved = serde_json::to_value(&app.ui).unwrap();
         app.ui.workspace_dir = allowed.path().to_str().unwrap().to_owned();
         let mut h = egui_kittest::Harness::builder()
             .with_context_setup(crate::framework::install_headless)
@@ -397,7 +395,8 @@ mod tests {
                 app,
             );
         h.run_steps(5);
-        file_access::confine(script.as_ref(), || crate::panels::windows::recall_configuration(h.state_mut(), &saved)).unwrap();
+        let turn = serde_json::json!({"workspace_dir": dir.path()});
+        file_access::confine(script.as_ref(), || h.state_mut().run("ui.set", turn)).unwrap();
         for _ in 0..500 {
             h.run_steps(1);
             if h.state().workspace.details.get(&path).is_some() {
