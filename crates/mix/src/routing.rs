@@ -182,7 +182,7 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
             if heard.contains(&t.id) {
                 continue;
             }
-            let muted = muted(t) || muted_throughout(t, range) || !fader_opens(s, t, range);
+            let muted = muted(t) || muted_throughout(s, t, range) || !fader_opens(s, t, range);
             let sent =
                 |(slot, send): (usize, &SendSlot)| routes.contains(&send.target) && (!muted || send.pre_fader) && send_opens(s, t, slot, send, range);
             if (!muted && routes.contains(&t.mixer.output)) || t.mixer.sends.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?))).any(sent)
@@ -214,21 +214,28 @@ fn send_opens(s: &Session, t: &Track, slot: usize, send: &SendSlot, range: Range
     ever_opens(&[level], range)
 }
 
-/// Whether the mute automation of `t` keeps it muted all through `range`. Between its points a lane stays between their values.
-fn muted_throughout(t: &Track, range: Range) -> bool {
+/// Whether mute automation keeps `t` muted all through `range`: its own, or that of its active VCA Master.
+/// Between its points a lane stays between their values.
+fn muted_throughout(s: &Session, t: &Track, range: Range) -> bool {
     let last = range.end.saturating_sub(1).max(range.start);
     let inside = |at: soundcraft_time::Samples| range.start <= at && at < last;
-    crate::strip::mute_automation_at(t).is_some_and(|muted| {
-        let points = t.lane(&AutoParam::Mute).map(|l| l.points.as_slice()).unwrap_or_default();
-        muted(range.start) && muted(last) && points.iter().filter(|p| inside(p.at)).all(|p| muted(p.at) && p.value >= 0.5)
+    [Some(t), active_vca(s, t)].into_iter().flatten().any(|t| {
+        crate::strip::mute_automation_at(t, None).is_some_and(|muted| {
+            let points = t.lane(&AutoParam::Mute).map(|l| l.points.as_slice()).unwrap_or_default();
+            muted(range.start) && muted(last) && points.iter().filter(|p| inside(p.at)).all(|p| muted(p.at) && p.value >= 0.5)
+        })
     })
 }
 
+/// The VCA Master `t` is a member of. An inactive one counts for nothing.
+pub(crate) fn active_vca<'a>(s: &'a Session, t: &Track) -> Option<&'a Track> {
+    let id = t.mixer.vca?;
+    s.tracks.iter().find(|v| v.id.0 == id && v.kind == TrackKind::Vca && !v.inactive)
+}
+
 /// Whether the fader of `t`, with its trim automation and its VCA master, is above silence anywhere in `range`.
-/// As in the mix, an inactive VCA master counts for nothing.
 fn fader_opens(s: &Session, t: &Track, range: Range) -> bool {
-    let vca = s.tracks.iter().find(|v| t.mixer.vca == Some(v.id.0) && v.kind == TrackKind::Vca && !v.inactive);
-    ever_opens(&[volume_level(t), trim_level(t), vca.map_or(Level::Fixed(0.0), volume_level)], range)
+    ever_opens(&[volume_level(t), trim_level(t), active_vca(s, t).map_or(Level::Fixed(0.0), volume_level)], range)
 }
 
 /// Implicit solo: an aux is not muted when a soloed track feeds its input bus.
@@ -245,7 +252,7 @@ fn feeds(from: &Track, to: &Track) -> bool {
 
 /// A track's own solo, or the solo of the active VCA master it belongs to: soloing a VCA solos its members.
 fn soloed(s: &Session, t: &Track) -> bool {
-    t.mixer.solo || t.mixer.vca.is_some_and(|vid| s.tracks.iter().any(|v| v.id.0 == vid && v.kind == TrackKind::Vca && !v.inactive && v.mixer.solo))
+    t.mixer.solo || active_vca(s, t).is_some_and(|v| v.mixer.solo)
 }
 
 /// `t` makes the solo: it plays and is soloed, by itself or through its VCA. A VCA passes no audio, so it is no source.
