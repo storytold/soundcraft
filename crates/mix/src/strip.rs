@@ -195,6 +195,8 @@ pub(crate) struct Strip {
     pub(crate) muted: bool,
     /// The interface is monitoring this live input. Keep its input meter, skip software routing.
     pub(crate) direct_monitor: bool,
+    /// The level of an input the interface plays inside a punch: only the meter shows it.
+    pub(crate) input_level: [f32; MAX_CHANNELS],
     /// Reads the track's lanes at the time of the sound its fader gets in this block.
     pub(crate) clock: Clock,
     pub(crate) gr: f32,
@@ -421,6 +423,7 @@ impl Strip {
             clips_played: false,
             muted: false,
             direct_monitor: false,
+            input_level: [0.0; MAX_CHANNELS],
             clock: Clock::from(0),
             gr: 0.0,
             fader_db: None,
@@ -983,6 +986,7 @@ pub(crate) fn listens(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
     let Block { pos, frames, soloed_out, .. } = blk;
     zero_buf(&mut strip.buf, frames);
+    strip.input_level = [0.0; MAX_CHANNELS];
     let hears_input = t.kind == TrackKind::Audio
         && !live.input.is_empty()
         && (t.mixer.input_monitor
@@ -992,8 +996,9 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     // the software copy of a live input, retaining clip playback around a punch and in Auto Input playback.
     let direct_input = live.direct_monitor_available
         && s.edit.flag("options.low_latency_monitoring")
-        // A hardware input reaches the interface's own monitor mix; a bus input does not.
-        && !matches!(&t.mixer.input, Route::Bus(_) | Route::Main);
+        // A hardware input reaches the interface's own monitor mix; a bus input does not, and with none the
+        // track may still sound (a signal generator among its inserts).
+        && !matches!(&t.mixer.input, Route::Bus(_) | Route::Main | Route::None);
     let direct_monitor = hears_input && direct_input;
     // A track that stops hearing its input in software (the option or its monitor switch turned off,
     // the recording pass over, or the interface monitoring it from now on) drops the input its delay
@@ -1060,6 +1065,13 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
                         heard = from..to;
                     }
                 } else {
+                    if crate::monitors_armed_input(s) {
+                        // Nobody hears it from here, but its level is watched while it is recorded.
+                        monitor_input_span(t, strip, live, from, to);
+                        for (level, c) in strip.input_level.iter_mut().zip(&strip.buf) {
+                            *level = crate::meter::peak(c.get(from..to).unwrap_or_default());
+                        }
+                    }
                     silence_span(strip, from, to);
                 }
             }

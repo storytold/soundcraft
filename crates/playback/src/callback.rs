@@ -234,6 +234,8 @@ pub(crate) struct AudioState {
     line: line::Line,
     pub(crate) device_rate: f64,
     input: Option<Arc<record::InputRing>>,
+    /// `input` is captured on the interface the output opened on, as [`Cmd::Input`] said.
+    one_interface: bool,
     /// The monitor input went unread (stopped, nothing monitored) since it was last read: what it
     /// holds may be older than the device period, so the first callback that reads it again keeps
     /// only the newest input ([`record::InputRing::keep_latest`]).
@@ -387,6 +389,7 @@ impl AudioState {
             line: line::Line::new(nch),
             device_rate,
             input: None,
+            one_interface: false,
             input_unread: false,
             recording: false,
             punch: None,
@@ -427,7 +430,7 @@ impl AudioState {
             match c {
                 Cmd::Input(r, direct) => {
                     self.input = Some(r);
-                    self.mix.direct_monitor_available = direct;
+                    self.one_interface = direct;
                 }
                 Cmd::Midi(f) => {
                     self.mix.midi_ports = Some(Arc::clone(f.ports()));
@@ -503,7 +506,6 @@ impl AudioState {
                     changed = true;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
                         let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
-                        self.mix.direct_monitor_available = old.direct_monitor_available;
                         self.mix.set_auditions(old.auditions());
                         // The auditions taken for the next block go with it (both hold
                         // `AUDITIONS`: nothing is allocated).
@@ -1125,6 +1127,7 @@ impl AudioState {
         self.due_midi(n);
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
+        self.mix.direct_monitor_available = self.one_interface && self.shared.one_device.load(Ordering::Relaxed);
         self.mix.punch = self.punch;
         self.mix.render(&self.session, self.next, n, &mut self.pending);
         // The block played the auditions.

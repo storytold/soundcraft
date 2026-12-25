@@ -1348,6 +1348,7 @@ impl MixEngine {
         let frames = blk.frames;
         let m = self.meters.entry(t.id).or_default();
         m.measure(&strip.buf, frames, strip.gr);
+        m.raise(&strip.input_level);
         m.plugin_failures = strip.failures;
         if strip.direct_monitor {
             m.late = Late::default();

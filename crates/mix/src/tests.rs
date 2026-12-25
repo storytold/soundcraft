@@ -3097,6 +3097,52 @@ fn low_latency_monitoring_leaves_only_the_punch_to_the_interface() {
     }
 }
 
+/// While a punch records, the track's meter shows the input the interface plays, and not once the punch is over.
+#[test]
+fn low_latency_monitoring_keeps_the_input_meter_moving_in_a_punch() {
+    let (mut s, t) = session_with_dc(0.0, 4800);
+    let track = s.track_mut(t).unwrap();
+    track.mixer.input = Route::Hardware("In 1".into());
+    track.mixer.record_arm = true;
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    s.edit.set_flag("options.low_latency_monitoring", true);
+    let levels = |direct| {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.direct_monitor_available = direct;
+        eng.input = vec![vec![0.25; 512]];
+        eng.recording = true;
+        eng.punch = Some(Range::new(600, 1200));
+        let mut out = vec![vec![0.0; 512]; 2];
+        [0, 1, 2, 3].map(|b| {
+            eng.render(&s, b * 512, 512, &mut out);
+            eng.meters[&t].peak[0] > 0.0
+        })
+    };
+    assert_eq!(levels(true), [false, true, true, false]);
+    assert_eq!(levels(true), levels(false));
+}
+
+/// A track without an input has nothing the interface could play: what its inserts make is heard.
+#[test]
+fn low_latency_monitoring_keeps_a_generator_on_a_track_without_input() {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Tone"));
+    let track = s.track_mut(t).unwrap();
+    track.mixer.input = Route::None;
+    track.mixer.input_monitor = true;
+    track.mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    s.edit.set_flag("options.low_latency_monitoring", true);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.direct_monitor_available = true;
+    eng.input = vec![vec![0.0; 512]];
+    eng.monitor_only = true;
+    let mut out = vec![vec![0.0; 512]; 2];
+    for _ in 0..4 {
+        eng.render(&s, 0, 512, &mut out);
+    }
+    assert!(peak(&out[0]) > 0.0);
+}
+
 /// Low Latency Monitoring doesn't turn software monitoring of armed tracks back on: with Monitor Input on
 /// Record-Enabled Tracks off, an armed track stays silent, with and without an interface that monitors.
 #[test]

@@ -645,6 +645,12 @@ impl LowLatency {
                 "Low Latency Monitoring: SoundCraft no longer plays monitored inputs on “{device}”; only the interface's own monitor mix does. An interface without one plays them nowhere.",
                 device = self.input
             )
+        } else if self.input == self.output {
+            // The output has moved to another device since, or the name stands for more than one interface.
+            crate::localized_format!(
+                "Low Latency Monitoring has no effect: it isn't certain that you listen on “{device}” itself, so SoundCraft plays monitored inputs itself.",
+                device = self.input
+            )
         } else {
             crate::localized_format!(
                 "Low Latency Monitoring has no effect: “{input}” and “{output}” are not known to be one interface, so SoundCraft plays monitored inputs itself.",
@@ -775,6 +781,9 @@ mod audio_input_tests {
         assert!(direct.contains("“Mic”"), "{direct}");
         app.show_low_latency_monitoring(with(false));
         assert!(app.ui.status != direct && app.ui.status.contains("“Mic”") && app.ui.status.contains("“Speakers”"), "{}", app.ui.status);
+        // Core Audio has moved the output to another device: the interface is named once, not told apart from itself.
+        app.show_low_latency_monitoring(Some(LowLatency { direct: false, output: "Mic".into(), input: "Mic".into() }));
+        assert!(app.ui.status != direct && app.ui.status.matches("“Mic”").count() == 1, "{}", app.ui.status);
         app.show_low_latency_monitoring(None);
         assert_eq!(app.ui.status, "");
         app.show_low_latency_monitoring(with(true));

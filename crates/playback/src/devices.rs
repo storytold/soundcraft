@@ -139,6 +139,18 @@ pub(crate) fn device_id(d: &cpal::Device) -> String {
     d.id().map(|id| id.id().to_owned()).unwrap_or_default()
 }
 
+/// Whether the id of `d` stands for one interface: not that of a Core Audio aggregate device, which can take its input
+/// from one and its output from another, nor an ALSA device that doesn't name its card (set up by hand, it can do so too).
+pub(crate) fn one_device(d: &cpal::Device) -> bool {
+    use cpal::traits::DeviceTrait;
+    let kind = d.description().map(|about| about.interface_type()).ok();
+    d.id().is_ok_and(|id| names_one_interface(id.host().name(), id.id(), kind))
+}
+
+fn names_one_interface(host: &str, id: &str, kind: Option<cpal::InterfaceType>) -> bool {
+    kind != Some(cpal::InterfaceType::Aggregate) && (host != "ALSA" || id.contains("CARD="))
+}
+
 /// Whether an output and an input, each a name and an id, are known to run on one clock: one
 /// device both ways, or the two sides of one ALSA card or of one Windows interface (its sides have
 /// ids of their own, and are named "Speakers (Interface)" and "Microphone (Interface)"; Windows
@@ -980,6 +992,15 @@ mod tests {
         assert!(!windows("Speakers (Interface)", "Microphone (2- Interface)"));
         assert!(!windows("Speakers (Interface)", "Microphone (Webcam)"));
         assert!(!windows("Speakers", "Speakers"), "no interface is named");
+    }
+
+    #[test]
+    fn an_id_can_stand_for_several_interfaces() {
+        let one = |host, id, kind| names_one_interface(host, id, Some(kind));
+        assert!(one("CoreAudio", "AppleUSBAudioEngine:1", cpal::InterfaceType::Usb));
+        assert!(!one("CoreAudio", "Desk", cpal::InterfaceType::Aggregate));
+        assert!(one("ALSA", "hw:CARD=USB,DEV=0", cpal::InterfaceType::Unknown));
+        assert!(!one("ALSA", "desk", cpal::InterfaceType::Unknown));
     }
 
     /// Two devices of one name: the window says which one is open, not which one was chosen.

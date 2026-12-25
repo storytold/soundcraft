@@ -219,6 +219,10 @@ struct Shared {
     meters: Mutex<MeterSnapshot>,
     /// What the output stream's callbacks report (see [`Player::output_latency`]).
     output_latency: latency::ReportedLatency,
+    /// The output still plays on the device it opened on, and that is one interface as far as is known: not once
+    /// Core Audio has moved the stream to a new default output, which leaves [`Player::device_id`] as it was, and
+    /// not where one id stands for several devices ([`devices::one_device`]).
+    one_device: AtomicBool,
     /// Notes the editor auditions, for the callback ([`Player::audition`]).
     audition: audition::AuditionQueue,
 }
@@ -231,6 +235,7 @@ impl Shared {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: latency::ReportedLatency::default(),
+            one_device: AtomicBool::new(true),
             audition: audition::AuditionQueue::default(),
         })
     }
@@ -993,7 +998,9 @@ impl Player {
     /// Whether the interface `recorder` captures from is known to be the one that plays, so that its
     /// own monitor mix, where it has one, can be heard beside the session.
     pub fn shares_interface(&self, recorder: &record::Recorder) -> bool {
-        !self.silent && devices::one_clock((&self.device_name, &self.device_id), (&recorder.device_name, &recorder.device_id))
+        !self.silent
+            && self.shared.one_device.load(Ordering::Relaxed)
+            && devices::one_clock((&self.device_name, &self.device_id), (&recorder.device_name, &recorder.device_id))
     }
 
     /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.
@@ -1280,6 +1287,9 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
     #[cfg(not(target_arch = "wasm32"))]
     let stream: Held = Box::new(stream);
     let id = devices::device_id(&device);
+    if !devices::one_device(&device) {
+        shared.one_device.store(false, Ordering::Relaxed);
+    }
     Tried::Opened(Box::new(OpenOutput { shared, stream, returned, tx, grx, fault, load, name, id, config, buffer_range, running }))
 }
 

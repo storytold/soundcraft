@@ -285,6 +285,7 @@ fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, std::sync::mpsc::
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -483,6 +484,7 @@ fn tone_session() -> (Arc<Shared>, AudioState, std::sync::mpsc::Sender<Cmd>) {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -693,6 +695,7 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     };
     let fault = Fault::default();
@@ -758,6 +761,7 @@ fn audio_state_plays_and_stops_at_end() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -778,6 +782,7 @@ fn short_device_callbacks_render_short_mix_blocks() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -804,6 +809,7 @@ fn audio_output_state(format: soundcraft_model::ChannelFormat, channels: Vec<Vec
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -1053,6 +1059,7 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -1088,6 +1095,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -1300,6 +1308,7 @@ fn the_audio_state_comes_back_even_when_the_callback_is_released_late_on_another
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let session = Arc::new(Session::new("t", soundcraft_time::SampleRate::new(48_000).unwrap()));
@@ -1326,6 +1335,7 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
+            one_device: AtomicBool::new(true),
             audition: Default::default(),
         })
     };
@@ -1380,6 +1390,7 @@ fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -1544,6 +1555,7 @@ fn the_silent_clock_hands_its_audio_state_back_when_stopped() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -1747,6 +1759,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -1778,6 +1791,7 @@ fn looping_wraps() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -1801,6 +1815,7 @@ fn playing_from_before_a_loop_reaches_its_end_then_stays_inside_it() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -1843,6 +1858,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
+            one_device: AtomicBool::new(true),
             audition: Default::default(),
         });
         let (tx, rx) = channel();
@@ -1887,6 +1903,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
+            one_device: AtomicBool::new(true),
             audition: Default::default(),
         });
         let (tx, rx) = channel();
@@ -1938,6 +1955,7 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -1978,6 +1996,7 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -2007,6 +2026,7 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -2045,6 +2065,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -2081,6 +2102,7 @@ fn monitor_session(
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -2153,6 +2175,34 @@ fn low_latency_monitoring_leaves_only_the_interfaces_own_input_to_it() {
             assert!(peak.is_some_and(|p| p > 0.4), "the meter shows the input: {peak:?}");
         }
     }
+}
+
+/// A session at another rate, sent the way the program sends it, starts a new mix engine: it leaves the input to the
+/// interface as the old one did, until the output has moved to another device.
+#[test]
+fn low_latency_monitoring_lasts_through_another_sample_rate_and_ends_with_the_interface() {
+    let (mut st, tx, ring, mut s, t) = monitor_session(48_000, 48_000);
+    let mut side = Side::new(48_000.0, channel().1);
+    tx.send(Cmd::Input(Arc::clone(&ring), true)).unwrap();
+    s.track_mut(t).unwrap().mixer.input_monitor = true;
+    s.edit.set_flag("options.low_latency_monitoring", true);
+    let silent = |st: &mut AudioState| {
+        let mut out = vec![0.0f32; 512 * 2];
+        for _ in 0..4 {
+            ring.push(&[0.5; 512]);
+            st.fill(&mut out, 2);
+        }
+        out.iter().all(|x| *x == 0.0)
+    };
+    for rate in [48_000, 96_000, 48_000] {
+        s.sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+        publish(&mut side, &tx, s.clone());
+        assert!(silent(&mut st), "session at {rate}");
+    }
+    stream::note_reroute(&st.shared, &cpal::Error::new(cpal::ErrorKind::Xrun));
+    assert!(silent(&mut st), "a dropout moves nothing");
+    stream::note_reroute(&st.shared, &cpal::Error::new(cpal::ErrorKind::DeviceChanged));
+    assert!(!silent(&mut st), "the new output isn't the input's interface");
 }
 
 /// In a session at twice the device rate, monitoring that starts again keeps a whole callback of
@@ -2262,6 +2312,7 @@ fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::Mi
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -2294,6 +2345,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -2585,6 +2637,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx2, rx) = channel();
@@ -2749,6 +2802,7 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
         speed: AtomicU32::new(500),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     });
     let (tx, rx) = channel();
@@ -5078,6 +5132,7 @@ fn test_shared() -> Arc<Shared> {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        one_device: AtomicBool::new(true),
         audition: Default::default(),
     })
 }
