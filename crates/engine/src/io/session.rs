@@ -1015,9 +1015,11 @@ mod save_tests {
             let gone = crate::io::DiskGoes::after(0);
             assert!(e.execute("session.save", &json!({})).is_err());
             drop(gone);
+            assert!(e.is_dirty(), "the take is still to be written");
             let left = std::fs::File::options().write(true).open(&file).unwrap();
             left.set_len(left.metadata().unwrap().len() / 2).unwrap();
             e.execute("session.save", &json!({})).unwrap();
+            assert!(!e.is_dirty(), "a save settles it");
             let s = reopen(&path);
             let frames = |e: &Engine| soundcraft_mix::source_frames(e.session().pool.get(id).unwrap());
             assert_eq!(frames(&s), frames(&e), "streamed: {streamed}");
