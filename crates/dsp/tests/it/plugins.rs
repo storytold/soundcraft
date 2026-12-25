@@ -1277,6 +1277,129 @@ fn freq_shifter_parameter_changes_do_not_click() {
     }
 }
 
+#[test]
+fn channel_strip_sections_switch_without_a_click() {
+    // A cycle of the tone is 240 samples. A segment of half a cycle more than a whole number of
+    // them, on a tone that starts a quarter cycle in, puts every switch, off as well as on, on a peak.
+    const AT: usize = 24_120;
+    let x = sine(200.0, 0.5, 4 * AT + 60)[60..].to_vec();
+    // Settings under which each section changes the level a lot, or the EQ the phase too.
+    let set = [
+        ("gate_threshold", 0.0),
+        ("gate_range", 30.0),
+        ("comp_threshold", -40.0),
+        ("comp_ratio", 10.0),
+        ("comp_attack", 1.0),
+        ("comp_makeup", 12.0),
+        ("low_gain", 12.0),
+        ("low_freq", 300.0),
+        ("eq_on", 0.0),
+    ];
+    for section in ["gate_on", "comp_on", "eq_on"] {
+        let mut p = prepared("channel_strip");
+        for (id, v) in set {
+            p.set_param(id, v);
+        }
+        p.reset();
+        let mut out: Vec<f32> = Vec::new();
+        // On, off, and on again, so that a section also comes back with old sound in it.
+        for (on, x) in [0.0, 1.0, 0.0, 1.0].into_iter().zip(x.chunks(AT)) {
+            p.set_param(section, on);
+            out.extend(&run(p.as_mut(), &[x.to_vec(), x.to_vec()])[0]);
+        }
+        let settled = max_step(&out[12_000..AT]).max(max_step(&out[AT + 12_000..2 * AT]));
+        for switch in 1..4 {
+            let seam = switch * AT;
+            let step = max_step(&out[seam - 1..seam + 2_000]);
+            assert!(step <= 1.6 * settled, "{section}, switch {switch}: step {step}, settled {settled}");
+        }
+    }
+}
+
+#[test]
+fn channel_strip_compressor_comes_back_no_louder_than_without_it() {
+    let mut p = prepared("channel_strip");
+    for (id, v) in [("comp_threshold", -30.0), ("comp_ratio", 4.0), ("comp_makeup", 12.0)] {
+        p.set_param(id, v);
+    }
+    p.reset();
+    let x = sine(1000.0, 0.5, 24_000);
+    let mut play = |on: f32| {
+        p.set_param("comp_on", on);
+        peak(&run(p.as_mut(), &[x.clone(), x.clone()])[0])
+    };
+    play(1.0);
+    let (without, back) = (play(0.0), play(1.0));
+    assert!(back < 1.01 * without, "back on it reaches {back}, without the compressor the tone is at {without}");
+}
+
+#[test]
+fn channel_strip_compressor_comes_back_the_same_at_every_block_size() {
+    // The tone ends with the fade out of the compressor, in the middle of a long block.
+    let mut x = sine(1000.0, 0.5, 12_288 + 480);
+    x.resize(16_384, 0.0);
+    x.extend(sine(1000.0, 0.5, 4096));
+    let play = |block: usize| {
+        let mut p = create("channel_strip").unwrap();
+        p.prepare(SR, 2048, 1);
+        for (id, v) in [("comp_on", 1.0), ("comp_threshold", -40.0), ("comp_release", 5.0), ("comp_makeup", 12.0)] {
+            p.set_param(id, v);
+        }
+        p.reset();
+        let mut out = Vec::new();
+        for (n, x) in x.chunks(block).enumerate() {
+            p.set_param("comp_on", if (12_288..16_384).contains(&(n * block)) { 0.0 } else { 1.0 });
+            let mut io = vec![x.to_vec()];
+            p.process(&mut io, x.len());
+            out.append(&mut io[0]);
+        }
+        out
+    };
+    let long = play(2048);
+    // With blocks of one sample, rounding brings the fade to silence before its last sample.
+    for block in [1, 32] {
+        let off = play(block).iter().zip(&long).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(off < 1e-4, "blocks of {block} and 2048 samples differ by {off}");
+    }
+}
+
+#[test]
+fn a_new_channel_strip_in_the_middle_of_a_sound_does_not_click() {
+    // The mixer prepares a plugin and then gives it its stored settings, so an insert that comes back
+    // while the session plays starts this way.
+    let mut p = prepared("channel_strip");
+    p.set_param("high_gain", 12.0);
+    let x = sine(200.0, 0.5, 4860)[60..].to_vec();
+    let out = &run(p.as_mut(), &[x.clone(), x])[0];
+    assert!((out[0] - 0.5).abs() < 0.05, "it starts at {}, the tone is at 0.5", out[0]);
+    assert!(max_step(out) < 0.05, "{}", max_step(out));
+}
+
+#[test]
+fn a_channel_strip_section_switched_during_a_bypass_is_as_set_when_the_strip_comes_back() {
+    let set = [("gate_threshold", 0.0), ("comp_threshold", -40.0), ("comp_ratio", 10.0), ("high_gain", 12.0), ("eq_on", 0.0)];
+    let x = sine(200.0, 0.5, 24_060)[60..].to_vec();
+    // The bypass comes long after the last switch, or in the middle of the fade out it started.
+    for into_fade in [0, 100] {
+        for section in ["gate_on", "comp_on", "eq_on"] {
+            let mut p = prepared("channel_strip");
+            for (id, v) in set {
+                p.set_param(id, v);
+            }
+            p.set_param(section, 1.0);
+            run(p.as_mut(), &[x.clone(), x.clone()]);
+            p.set_param(section, 0.0);
+            if into_fade > 0 {
+                run(p.as_mut(), &[x[..into_fade].to_vec(), x[..into_fade].to_vec()]);
+            }
+            // The mixer calls `resume` before the first block after a bypass.
+            p.resume();
+            let back = run(p.as_mut(), &[x.clone(), x.clone()]);
+            assert!(back[0] == x, "{section}, {into_fade} samples into its fade: the strip is all off, and the sound is not as it went in");
+        }
+    }
+}
+
 /// Switching how a plugin plays while a tone runs through it gives no jump: the sound never moves much
 /// faster than it does with either setting left alone.
 #[test]
