@@ -574,6 +574,10 @@ impl SoundApp {
                 let _ = pick.lost.set(outcome.to_string());
                 continue;
             }
+            let asked = self.engine.newest_step();
+            // A knob turned in the old plugin's own window since the last poll makes a step of its own: taken first,
+            // it can't pass for the pick's.
+            self.capture_plugin_states_of(pick.slot.as_slice());
             let before = self.engine.newest_step();
             // With the folders it was picked with, whoever's turn it is now.
             match &pick.roots {
@@ -585,14 +589,15 @@ impl SoundApp {
             let missed = pick.slot.is_none_or(|at| {
                 self.engine.session().track(at.0).is_some() && crate::plugin_windows::slot_plugin(self, at).as_ref() != Some(&pick.plugin)
             });
-            if before != now {
+            if asked != now {
                 // For Undo, what was asked for after this pick stays newer than it.
                 for p in &mut self.waiting_picks {
-                    if p.step == before && p.after.iter().any(|a| Rc::ptr_eq(a, &pick.lost)) {
+                    if p.step == asked && p.after.iter().any(|a| Rc::ptr_eq(a, &pick.lost)) {
                         p.step = now;
                     }
                 }
-            } else if !pick.render && missed {
+            }
+            if before == now && !pick.render && missed {
                 let _ = pick.lost.set(self.ui.status.clone());
             }
             // The window opens late: beside a plugin window opened since, not in its place.
@@ -1163,6 +1168,39 @@ mod tests {
         app.run_tried_picks(|_| false);
         assert!(app.bounce.is_none(), "another plugin was picked for the slot since");
         assert!(app.engine.session().track(t).unwrap().mixer.inserts[4].is_some());
+    }
+
+    /// A knob turned in the old plugin's own window right before a pick goes in is a step of its own: a pick that fails
+    /// still holds back the bounce behind it, and one that goes in stays older for Undo than the pick made after it.
+    #[test]
+    fn a_knob_turned_just_before_a_pick_goes_in_isnt_taken_for_it() {
+        for plugin in ["clap:not-there", "gain"] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+            let t = app.engine.session().tracks[0].id;
+            app.run("mix.insert", json!({"track": t.0, "slot": 4, "plugin": "compressor"})).unwrap();
+            let insert = move |app: &mut crate::SoundApp| {
+                if let Err(e) = app.run("mix.insert", json!({"track": t.0, "slot": 4, "plugin": plugin})) {
+                    app.ui.status = e;
+                }
+            };
+            app.queue_pick("clap:tried", Some((t, 4)), Box::new(insert));
+            if plugin == "gain" {
+                app.queue_pick("clap:later", Some((t, 3)), Box::new(|_| {}));
+            } else {
+                crate::bounce::start(&mut app, &json!({"path": std::env::temp_dir().join("Knob.wav"), "start": 0, "end": 64}));
+            }
+            let mut edits = vec![(t, 4, "threshold".to_string(), -31.0)];
+            app.editor_poll_fixture = Some(Box::new(move |_| (std::mem::take(&mut edits), Vec::new(), Vec::new())));
+            let steps = app.engine.undo_history().len();
+            app.run_tried_picks(|p| p.plugin == "clap:later");
+            if plugin == "gain" {
+                assert_eq!(app.engine.undo_history().len(), steps + 2, "the knob and the pick");
+                assert!(app.undo_takes_back_pick(), "the later pick is undone first");
+            } else {
+                assert_eq!(app.engine.undo_history().len(), steps + 1, "the knob's change is kept");
+                assert!(app.bounce.is_none() && app.waiting_picks.is_empty(), "a bounce without the plugin picked for it");
+            }
+        }
     }
 
     /// Undo from a script can take a track away while a command waits for it, and the next new track gets its id.
