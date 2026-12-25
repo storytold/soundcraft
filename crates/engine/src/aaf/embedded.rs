@@ -587,8 +587,10 @@ fn arrange(items: &[CItem], sr: u32) -> Places {
                 if later(spans[b].1, faded_in) || later(begins, start) {
                     out.shortened.insert(b);
                 }
-                // A fade out that is longer than the gap before this clip delays it too.
-                if later(begins, start) {
+                // A fade out that reaches past the end of the gap before this fade in delays the clip too.
+                // One that fits the gap doesn't, even where the fade in is what delays the clip.
+                let gap_ends = b.checked_sub(1).map_or(start, |g| spans[g].1);
+                if later(used, gap_ends) {
                     out.shortened.extend(over);
                 }
                 out.faded.insert(b);

@@ -1477,9 +1477,11 @@ fn a_fade_that_reaches_over_several_clips_is_noted_once() {
 #[test]
 fn every_fade_beside_a_gap_that_does_not_fit_is_noted() {
     use Faded::{Clip, Fade, Gap};
-    let cases: [(&[Faded], &str); 2] = [
+    let cases: [(&[Faded], &str); 3] = [
         (&[Clip(10), Fade(8, 4), Gap(1), Fade(1, 0), Clip(10)], "are shortened (2 occurrences)"),
         (&[Gap(2), Fade(6, 3), Clip(10)], "are shortened (1 occurrences)"),
+        // The fade out fits its gap. Only the fade in is too long for it, and it delays the clip.
+        (&[Clip(10), Fade(1, 0), Gap(1), Fade(2, 1), Clip(10)], "are shortened (1 occurrences)"),
     ];
     for (items, note) in cases {
         let (_, notes, _) = import_fades(false, 1, items);
