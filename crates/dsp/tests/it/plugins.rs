@@ -1355,9 +1355,12 @@ fn channel_strip_compressor_comes_back_the_same_at_every_block_size() {
         }
         out
     };
-    let (short, long) = (play(32), play(2048));
-    let off = short.iter().zip(&long).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
-    assert!(off < 1e-3, "blocks of 32 and 2048 samples differ by {off}");
+    let long = play(2048);
+    // With blocks of one sample, rounding brings the fade to silence before its last sample.
+    for block in [1, 32] {
+        let off = play(block).iter().zip(&long).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(off < 1e-4, "blocks of {block} and 2048 samples differ by {off}");
+    }
 }
 
 #[test]

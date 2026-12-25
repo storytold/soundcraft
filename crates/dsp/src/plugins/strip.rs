@@ -83,11 +83,17 @@ struct Switch {
 }
 
 impl Switch {
+    /// A fade out has frames left. Rounding can bring the level to 0 before the last of them, so the
+    /// level alone does not tell that it is over.
+    fn fading_out(&self) -> bool {
+        self.out_left.is_some_and(|left| left > 0)
+    }
+
     /// Runs `section` over the block when it is on, and fades it in or out after a switch. `dry` is
     /// scratch for the sound without the section, `step` the fade per sample.
     fn process(&mut self, on: bool, step: f32, section: &mut dyn Plugin, dry: &mut [Vec<f32>], io: &mut [Vec<f32>], frames: usize) {
         let target = if on { 1.0 } else { 0.0 };
-        if self.level == target {
+        if self.level == target && (on || !self.fading_out()) {
             self.out_left = None;
             if on {
                 section.process(io, frames);
@@ -243,7 +249,7 @@ impl Plugin for ChannelStrip {
         let step = self.switch_step;
         let at_once = frames > self.dry.first().map_or(0, Vec::len);
         // A strip that was just prepared holds no sound yet, and gliding to its settings keeps a sound it comes back into whole.
-        let eq_was_off = !self.fresh && self.switches[2].level == 0.0;
+        let eq_was_off = !self.fresh && self.switches[2].level == 0.0 && !self.switches[2].fading_out();
         if frames > 0 && (std::mem::take(&mut self.fresh) || at_once) {
             self.switches = on.map(|on| Switch { level: if on { 1.0 } else { 0.0 }, out_left: None });
         }
