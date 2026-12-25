@@ -405,12 +405,14 @@ impl SoundApp {
     }
 
     /// Ends the record pass where the transport is now, as a locate ends it: the audio takes of a
-    /// pass in a line are trimmed there too, so nothing the input took in after that point is kept.
+    /// full-speed pass in a line are trimmed there too, so nothing the input took in after that
+    /// point is kept. A half-speed pass keeps its whole audio takes, as at Stop.
     fn finish_recording_at_locate(&mut self, midi_pass: Option<u64>) {
         self.end_record_pass(midi_pass, true);
     }
 
-    /// [`Self::finish_recording`], with the audio takes cut at the pass's end when `cut`.
+    /// [`Self::finish_recording`], with the audio takes of a full-speed pass in a line cut at the
+    /// pass's end when `cut`.
     fn end_record_pass(&mut self, midi_pass: Option<u64>, cut: bool) {
         // A locate ends the pass at the press. The player runs on while the takes are finished
         // below, so where it is now is the end, not where it is after that.
@@ -445,8 +447,11 @@ impl SoundApp {
         });
         // A pass in a line that a locate ended keeps the record start to the press, inside the
         // punch range when there is one. An empty span keeps nothing: the pass ended before its
-        // punch range began. A pass that went round a loop is laid out as Stop lays it out.
-        let cut_punch = (cut && plan.pass.is_none() && self.play_loop.is_none()).then(|| {
+        // punch range began. A pass that went round a loop is laid out as Stop lays it out. So is
+        // one at half speed: the input takes in more than the playhead moves, so a cut at the
+        // playhead would leave out audio that was played.
+        let full_speed = self.player.as_ref().is_none_or(|p| p.speed() >= 1.0);
+        let cut_punch = (cut && full_speed && plan.pass.is_none() && self.play_loop.is_none()).then(|| {
             let kept = Range::new(plan.start, stopped_at.max(plan.start));
             plan.punch.map_or(kept, |p| p.intersect(&kept).unwrap_or(Range::point(kept.start)))
         });
@@ -1016,8 +1021,8 @@ impl SoundApp {
     }
 
     /// Move the transport to `at`. During a record pass, a loop pass too, this ends the pass
-    /// here: the takes are what Stop here would leave (a pass in a line runs from the record start
-    /// to this moment), and the transport plays on from `at` in a line, without the end or the
+    /// here: the takes are what Stop here would leave (a full-speed pass in a line runs from the
+    /// record start to this moment), and the transport plays on from `at` in a line, without the end or the
     /// loop the pass would have kept. Returns `Some` when it ended a pass: whether the transport
     /// was going round a loop.
     fn locate(&mut self, at: Samples) -> Option<bool> {
@@ -1812,38 +1817,48 @@ mod tests {
     }
 
     /// An audio take ended by a locate is trimmed at the locate: what the input took in after it
-    /// is not kept.
+    /// is not kept. At half speed the input takes in more than the playhead moves, so that take
+    /// stays whole.
     #[test]
     fn an_audio_take_ended_by_a_locate_is_trimmed_there() {
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
-        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
-        let track = app.engine.session().tracks[0].id;
-        // The take file holds more than the pass played up to the locate.
-        let take = std::env::temp_dir().join(format!("soundcraft-locate-take-{}.wav", std::process::id()));
-        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
-        std::fs::write(
-            &take,
-            craft_audio::encode(&craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 96_000]] }, &opts).unwrap(),
-        )
-        .unwrap();
-        app.record_start = 0;
-        app.take_plan = Some(soundcraft_engine::io::Recording {
-            start: 0,
-            pass: None,
-            punch: None,
-            rate: 48_000,
-            takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
-        });
-        app.start_play(0, None, None);
-        app.engine.transport.recording = true;
-        app.handle_transport(0.5);
-        let pressed = app.engine.transport.position;
-        app.run("transport.locate", json!({"at": 0})).unwrap();
-        app.handle_transport(1.0 / 60.0);
-        assert!(!app.engine.transport.recording && app.is_playing(), "the pass ends and the transport plays on");
-        let clips = app.engine.session().track(track).unwrap().clips().to_vec();
-        assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(0, pressed)], "the take ends at the locate");
-        let _ = std::fs::remove_file(&take);
+        for half_speed in [false, true] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            // The take file holds more than the pass played up to the locate.
+            let take = std::env::temp_dir().join(format!("soundcraft-locate-take-{}.wav", std::process::id()));
+            let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+            std::fs::write(
+                &take,
+                craft_audio::encode(&craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 96_000]] }, &opts).unwrap(),
+            )
+            .unwrap();
+            app.record_start = 0;
+            app.take_plan = Some(soundcraft_engine::io::Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                rate: 48_000,
+                takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+            });
+            if half_speed {
+                app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+                app.run("transport.half_speed", json!({})).unwrap();
+                app.handle_transport(0.0);
+            } else {
+                app.start_play(0, None, None);
+            }
+            app.engine.transport.recording = true;
+            app.handle_transport(0.5);
+            let pressed = app.engine.transport.position;
+            app.run("transport.locate", json!({"at": 0})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            assert!(!app.engine.transport.recording && app.is_playing(), "the pass ends and the transport plays on");
+            let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+            let end = if half_speed { 96_000 } else { pressed };
+            assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(0, end)], "half speed: {half_speed}");
+            let _ = std::fs::remove_file(&take);
+        }
     }
 
     /// The requests that start playback over from another place while it plays.
