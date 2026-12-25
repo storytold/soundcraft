@@ -15,10 +15,10 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let shown = ins.map(shown_name);
     // A filled slot's name starts with the plugin name it shows.
     let whose = crate::localized_format!("Instrument for {}", track.name);
-    let name = shown.as_ref().map_or_else(|| whose.clone(), |(name, _)| format!("{name}, {whose}"));
+    let name = shown.map_or_else(|| whose.clone(), |name| format!("{name}, {whose}"));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
     match shown {
-        Some((name, color)) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, name, color, None),
+        Some(name) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, name, t.text, None),
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
     }
     let used = ins.is_some();
@@ -85,10 +85,9 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Instrument(id));
 }
 
-/// What the slot of `plugin` shows, and in which colour: its short name, or its id, dimmed, when it isn't installed here.
-pub(crate) fn shown_name(plugin: &soundcraft_model::Insert) -> (&str, Color32) {
-    let t = Tokens::current();
-    plugin_info(&plugin.plugin).map_or((plugin.plugin.as_str(), t.text_dim), |info| (info.short_name, t.text))
+/// What the slot of `plugin` shows: its short name, or its id when it isn't installed here.
+pub(crate) fn shown_name(plugin: &soundcraft_model::Insert) -> &str {
+    plugin_info(&plugin.plugin).map_or(plugin.plugin.as_str(), |info| info.short_name)
 }
 
 /// The whole name of `plugin`, for a hover text: its id when it isn't installed here.
@@ -194,8 +193,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     let resp = ui.interact(r, ui.scope_id().with(("ins", id.0, slot)), super::insert_drag::sense(ins.is_some()));
     // A short track's square is all mark: it stays one button, with the list on right-click.
     let dot = (ins.is_some() && r.width() >= COMPACT_SLOT).then(|| insert_dot(ui, track, slot, r));
-    let info = ins.as_ref().and_then(|i| plugin_info(&i.plugin));
-    let name = ins.as_ref().map(|i| info.map_or(i.plugin.as_str(), |p| p.short_name)).unwrap_or_default();
+    let name = ins.as_ref().map(shown_name).unwrap_or_default();
     resp.widget_info(|| {
         let mut w = egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Insert {} for {}", slot_letter(slot), track.name));
         w.current_text_value = ins
@@ -207,8 +205,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
         Some(i) => {
             let faces = if i.bypass { t.slot_bypassed } else { t.slot_face };
-            let color = if info.is_some() { t.text } else { t.text_dim };
-            used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None);
+            used_slot(ui.painter(), r, faces, Mark::Dot, name, t.text, None);
         }
     }
     let used = ins.is_some();
@@ -329,37 +326,6 @@ fn dot_list(app: &mut SoundApp, ui: &mut Ui, id: soundcraft_model::TrackId, slot
 /// or bypassed, in either theme (the accent doesn't on the dark theme's grey and blue faces).
 fn dot_focus_colour(t: &Tokens) -> Color32 {
     t.text
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// WCAG contrast ratio between two colours (1 = identical, 21 = black on white).
-    fn contrast(a: Color32, b: Color32) -> f32 {
-        let lum = |c: Color32| {
-            let lin = |v: u8| {
-                let v = f32::from(v) / 255.0;
-                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-        };
-        let (hi, lo) = (lum(a).max(lum(b)), lum(a).min(lum(b)));
-        (hi + 0.05) / (lo + 0.05)
-    }
-
-    /// A focus indicator needs 3:1 against what it is drawn on: every face of a used slot,
-    /// active or bypassed, in both themes.
-    #[test]
-    fn the_dots_focus_ring_stands_out_on_every_used_slot_face() {
-        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
-            let ring = dot_focus_colour(&t);
-            for face in t.slot_face.iter().chain(&t.slot_bypassed) {
-                let ratio = contrast(ring, *face);
-                assert!(ratio >= 3.0, "{name}: focus ring {ring:?} on {face:?} is only {ratio:.2}:1");
-            }
-        }
-    }
 }
 
 /// The tooltip of a used insert slot: every way to open it, change it and bypass it, and inserting
@@ -720,5 +686,36 @@ fn run_bypass_click(app: &mut SoundApp, ctx: &egui::Context, track: TrackId, slo
     if let Ok(r) = app.run("mix.insert_bypass", params) {
         app.ui.status = crate::localized_format!("Insert bypass: {} bypassed, {} active", r["bypassed"], r["active"]);
         announce(ctx, &app.ui.status);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG contrast ratio between two colours (1 = identical, 21 = black on white).
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let lum = |c: Color32| {
+            let lin = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        };
+        let (hi, lo) = (lum(a).max(lum(b)), lum(a).min(lum(b)));
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// A focus indicator needs 3:1 against what it is drawn on: every face of a used slot,
+    /// active or bypassed, in both themes.
+    #[test]
+    fn the_dots_focus_ring_stands_out_on_every_used_slot_face() {
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let ring = dot_focus_colour(&t);
+            for face in t.slot_face.iter().chain(&t.slot_bypassed) {
+                let ratio = contrast(ring, *face);
+                assert!(ratio >= 3.0, "{name}: focus ring {ring:?} on {face:?} is only {ratio:.2}:1");
+            }
+        }
     }
 }
