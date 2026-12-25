@@ -651,7 +651,7 @@ fn preview_audio(e: &mut Engine, p: &Value) -> Result<Value> {
     use crate::TransportRequest as R;
     let runs = e.transport_requests.iter().fold(e.transport.recording, |runs, r| match r {
         // (a second Record ends the take, and playback goes on)
-        R::HalfSpeed | R::Record => true,
+        R::HalfSpeed | R::Record | R::RecordInto(_) => true,
         R::Stop | R::Pause | R::TogglePlay | R::ResetSession => false,
         _ => runs,
     });
