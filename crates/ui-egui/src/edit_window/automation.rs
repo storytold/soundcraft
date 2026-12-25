@@ -45,7 +45,7 @@ pub(super) fn draw_automation(
             }
         }
     }
-    painter.text(pos2(lane.min.x + 6.0, lane.min.y + 9.0), Align2::LEFT_CENTER, soundcraft_model::auto_param_label(p), regular(10.0), t.text_dim);
+    painter.text(pos2(lane.min.x + 6.0, lane.min.y + 9.0), Align2::LEFT_CENTER, super::tracks::param_label(track, p), regular(10.0), t.text_dim);
 }
 
 /// Apply the same sorted, retrace-aware stroke and range clearing as the commit path.

@@ -5,6 +5,16 @@ use super::{Gesture, MainWindow, MeterDisplay, Range, Samples, SoundApp, TrackId
 /// How long Stop and Record wait for the autosave to write the plan of a take waiting to be placed.
 const WAITING_TAKE_SAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// What Stop's notice about a take it couldn't read back starts with.
+pub(super) fn take_unread() -> &'static str {
+    crate::localization::text("A take couldn't be read from its Media Folder.")
+}
+
+/// What the notice says next, once the plan of the take is on disk.
+pub(super) fn take_waits() -> &'static str {
+    crate::localization::text("It is waiting to be placed: reconnect the folder, then quit SoundCraft and open it again to recover the take.")
+}
+
 /// Whether another automation-write pass is due: the transport moved at least
 /// `step` since `last` in either direction. `last == i64::MIN` marks "never
 /// written", so the first pass after (re)start is always due. Saturating
@@ -42,6 +52,29 @@ fn loop_take_not_placed(load_errors: &[String], in_pre_roll: bool) -> String {
         None if in_pre_roll => crate::localization::text("Loop take discarded: recording stopped before the loop start").into(),
         None => crate::localization::text("Loop take discarded: recording stopped before the middle of the first pass").into(),
     }
+}
+
+/// The status line while a file is listened to.
+fn previewing(path: &std::path::Path) -> String {
+    crate::localized_format!("Previewing {name}", name = crate::panels::workspace::file_name(path))
+}
+
+/// Whether a request ends a preview asked for before it. Not Record, which may not start.
+fn ends_preview(r: &TransportRequest) -> bool {
+    use TransportRequest as R;
+    matches!(
+        r,
+        R::PreviewStop
+            | R::Stop
+            | R::Pause
+            | R::Play
+            | R::TogglePlay
+            | R::PlayRange(_)
+            | R::PlayFrom(_)
+            | R::PlaySelection
+            | R::HalfSpeed
+            | R::ResetSession
+    )
 }
 
 impl SoundApp {
@@ -395,6 +428,7 @@ impl SoundApp {
             header: soundcraft_engine::io::take_header,
         };
         r.arm(plan, files)?;
+        self.signal.new_take();
         Ok(takes)
     }
 
@@ -478,8 +512,21 @@ impl SoundApp {
         self.autosaved_rev = 0;
         // The recorder can already be gone (tests run headless): the plan still names the takes,
         // so place what it holds; with neither, there is nothing to place.
+        // An input that delivered only exact zeros since it opened recorded a silent take.
+        let silent = self.silent_input();
+        let mut silent_inputs = Vec::new();
+        let mut take_inputs = Vec::new();
+        let mut device_channels = 0;
         let (takes, problem) = match (&mut self.recorder, &plan) {
-            (Some(r), _) => r.finish(),
+            (Some(r), _) => {
+                let done = r.finish();
+                // An input that went dead (or never came) for the whole take, on a device that
+                // delivers elsewhere: the device-wide check above does not see it.
+                silent_inputs = r.silent_in_take().to_vec();
+                take_inputs = r.take_inputs().to_vec();
+                device_channels = r.channels;
+                done
+            }
             (None, Some(plan)) => (plan.takes.iter().map(|t| (t.track, t.path.clone())).collect(), None),
             (None, None) => (Vec::new(), None),
         };
@@ -513,6 +560,8 @@ impl SoundApp {
             None => plan.clone(),
         };
         let (placed, kept) = soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &placing, takes);
+        // The takes are placed outside the command path, and can overwrite a clip an open dialog is for.
+        self.dialogs.session_changed(self.engine.session());
         // A pass stopped before its range, a punch or a loop (still in the pre-roll), that never
         // reached it: its takes hold nothing to place, so an unreadable file there leaves no take
         // waiting. One moved back before the range after it got there did run through it.
@@ -531,25 +580,23 @@ impl SoundApp {
         // With no autosave folder the plan can't be kept past this Stop either.
         let unkept = self.drop_plan_without_autosave();
         let ids = placed.clips;
+        // A punch keeps only its range: an input that went dead there recorded a silent clip,
+        // whatever it delivered in the pre- and post-roll around it.
+        let silent_inputs = super::audio::silent_where_kept(self.engine.session(), &ids, &take_inputs, device_channels, silent_inputs);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
         let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
         // MIDI goes where the audio of the pass goes: the loop, the punch range, or all of it. A
         // pass punched in while a loop was playing went on round that loop.
-        let midi_loop = match plan.pass {
-            Some(len) => {
-                let start = plan.punch.map_or(plan.start, |range| range.start);
-                Some(Range::new(start, start.saturating_add(len)))
-            }
-            None => self.play_loop,
-        };
+        let midi_loop = super::midi::recorded_loop(&plan).or(self.play_loop);
         // A loop pass stopped somewhere inside the loop: where, the audio engine said with its
         // confirmation, in step with the rounds it wrote into the take. Its position now may be
         // a round further on; without the confirmation there is no position to trust, and the
         // keys still down are held to the end of the loop (the take is reported as incomplete).
         // A pass in a line stopped while playback goes on (Record pressed again) ends there too,
         // not where the playhead has got to since.
-        let midi_start = self.record_start.saturating_sub(std::mem::take(&mut self.record_heard_lag)).max(0);
+        let midi_start = self.midi_record_start();
+        self.record_heard_lag = 0;
         let (midi_range, midi_kind) =
             super::midi::midi_take_span(midi_loop, plan.punch, midi_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
         let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, plan.punch.map(|p| p.end), !ids.is_empty(), midi_confirmed, midi_kind);
@@ -587,12 +634,9 @@ impl SoundApp {
         }
         if waiting {
             let recorded = std::mem::take(&mut self.ui.status);
-            let unread = crate::localization::text("A take couldn't be read from its Media Folder.");
+            let unread = take_unread();
             let next = unkept.unwrap_or_else(|| match self.save_waiting_take_plan() {
-                Ok(()) => crate::localization::text(
-                    "It is waiting to be placed: reconnect the folder, then quit SoundCraft and open it again to recover the take.",
-                )
-                .into(),
+                Ok(()) => take_waits().into(),
                 Err(fix) => {
                     // The next frame's autosave tries it again.
                     self.autosaved_rev = 0;
@@ -602,6 +646,11 @@ impl SoundApp {
             self.ui.status = format!("{recorded}. {unread} {next}");
             self.take_notice = Some(self.ui.status.clone());
             self.ui.announce_status();
+        }
+        if let Some((name, rate)) = silent.filter(|_| !ids.is_empty()) {
+            self.say_silent_take(&name, rate);
+        } else if !silent_inputs.is_empty() && !ids.is_empty() {
+            self.say_silent_inputs(&silent_inputs);
         }
     }
 
@@ -1225,9 +1274,12 @@ impl SoundApp {
         }
     }
 
-    /// `midi.audition` tells its callers whether a note can be heard: not with the silent clock.
+    /// `midi.audition` and `file.preview_audio` tell their callers whether anything can be heard: not
+    /// with the silent clock, nor once the output has stopped. A preview isn't sent to a stalled
+    /// output either; a note still is, so that its release arrives when the output asks again.
     pub(crate) fn sync_live_audio(&mut self) {
-        self.engine.live_audio = self.player.as_ref().is_some_and(|p| !p.silent);
+        self.engine.live_audio = self.player.as_ref().is_some_and(|p| !p.silent && !p.output_stopped());
+        self.engine.output_stalled = self.player.as_ref().is_some_and(soundcraft_playback::Player::output_stalled);
     }
 
     /// Send the auditions `midi.audition` queued to the player now, without waiting for the next
@@ -1300,10 +1352,84 @@ impl SoundApp {
         p.audition(track, event)
     }
 
+    /// Plays the file `file.preview_audio` opened, unless playback began meanwhile.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_preview(&mut self, at: f64) {
+        let Some(source) = self.engine.take_preview() else { return };
+        let (path, downloads) = (source.path().to_owned(), source.downloads());
+        let Some(p) = self.player.as_ref().filter(|p| !p.is_playing()) else {
+            return self.ui.say(crate::localization::text("Stop playback to listen to a file.").to_owned());
+        };
+        // The output may have stopped since the command took the file, which is then not opened.
+        if p.output_stopped() || p.output_stalled() {
+            let stopped = "The audio output stopped. Use Reconnect audio device in Setup › Playback Engine.";
+            return self.ui.say(crate::localization::text(stopped).to_owned());
+        }
+        // Before the first of it is heard.
+        self.set_preview_sound(p);
+        match p.preview(at, move |wanted| source.decoder(wanted)) {
+            Ok(()) => {
+                self.ui.say(previewing(&path));
+                self.workspace.previewing = Some(path);
+                self.workspace.downloading = downloads;
+            }
+            Err(e) => self.ui.say(crate::localized_format!("Preview failed: {error}", error = e)),
+        }
+    }
+
+    /// The browser opens no files in place: `file.preview_audio` refuses before this.
+    #[cfg(target_arch = "wasm32")]
+    fn start_preview(&mut self, _: f64) {}
+
+    pub(crate) fn stop_preview(&mut self) {
+        if let Some(p) = &self.player {
+            p.stop_preview();
+        }
+        if let Some(path) = self.workspace.previewing.take() {
+            self.say_after_preview(&path, crate::localization::text("Preview stopped"));
+        }
+    }
+
+    /// The Workspace window's level and Loop, for the preview under way and the next.
+    fn set_preview_sound(&self, p: &soundcraft_playback::Player) {
+        p.set_preview(crate::panels::workspace::gain(self.ui.workspace_volume), self.ui.workspace_loop);
+    }
+
+    /// Notices that the preview ended by itself: it played to its end, failed, or playback began.
+    fn follow_preview(&mut self) {
+        if let Some(p) = &self.player {
+            self.set_preview_sound(p);
+        }
+        if self.player.as_ref().is_some_and(|p| p.preview_status().is_some()) {
+            return;
+        }
+        let Some(path) = self.workspace.previewing.take() else { return };
+        if let Some(e) = self.player.as_ref().and_then(soundcraft_playback::Player::take_preview_error) {
+            // Auto Play passing over a file is no failure.
+            #[cfg(not(target_arch = "wasm32"))]
+            if soundcraft_engine::io::PreviewSource::left_online(&e) {
+                let skipped = "Skipped: this file is kept online. Preview or import it to download it.";
+                return self.ui.say(crate::localization::text(skipped).to_owned());
+            }
+            self.ui.say(crate::localized_format!("Preview failed: {error}", error = e));
+        } else {
+            self.say_after_preview(&path, crate::localization::text("Preview ended"));
+        }
+    }
+
+    /// Says `message` in place of the line about the preview of `path`; a newer line stays.
+    fn say_after_preview(&mut self, path: &std::path::Path, message: &str) {
+        if self.ui.status == previewing(path) {
+            self.ui.say(message.to_owned());
+        }
+    }
+
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
         self.sync_live_audio();
+        // A preview among the requests is for the folder a command turned to before it.
+        crate::panels::workspace::follow_folder(self);
         let mut reqs = std::mem::take(&mut self.engine.transport_requests).into_iter();
         // Auditions go after the session update that follows ([`Self::forward_auditions`]): the
         // track they sound on may be new in it. A Play, Stop or Locate the player gets meanwhile
@@ -1433,6 +1559,13 @@ impl SoundApp {
                 TransportRequest::Scrub(at) => self.engine.transport.position = at,
                 TransportRequest::AllNotesOff => {}
                 TransportRequest::Audition { track, note, velocity } => auditions.push(TransportRequest::Audition { track, note, velocity }),
+                // One that a later request of this batch ends anyway opens no file.
+                TransportRequest::Preview { .. } if reqs.as_slice().iter().any(ends_preview) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    drop(self.engine.take_preview());
+                }
+                TransportRequest::Preview { at, .. } => self.start_preview(at),
+                TransportRequest::PreviewStop => self.stop_preview(),
             }
             self.drop_cut_auditions(cuts, &mut auditions, reqs.as_slice());
             if moved_stopped {
@@ -1441,6 +1574,7 @@ impl SoundApp {
         }
         auditions.append(&mut self.engine.transport_requests);
         self.engine.transport_requests = auditions;
+        self.follow_preview();
         // Read back the position.
         if let Some(p) = &self.player {
             let playing = p.is_playing();
@@ -1515,6 +1649,107 @@ fn send_lane(slot: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Model 12 at 1 kHz, 100 frames a block, 12 channels: In 1 exact zeros (unused, as the
+    /// Model 12 delivers them), In 3 a noise floor, In 5 `in5`.
+    fn model12(r: &soundcraft_playback::record::Recorder, in5: f32, blocks: usize) {
+        let mut block = vec![0.0f32; 100 * 12];
+        for frame in block.as_chunks_mut::<12>().0 {
+            frame[2] = 3e-5;
+            frame[4] = in5;
+        }
+        for _ in 0..blocks {
+            r.listen_for_test(&block);
+        }
+    }
+
+    /// An armed input that goes dead mid-take while the device runs on (a cable pulled, the
+    /// interface unplugged under ASIO4ALL) is said within a second or so, not after the take; the
+    /// status goes when its signal returns; a take it recorded only exact zeros into is named when
+    /// the take ends; and In 1, exact zeros but recorded by no track, is never named.
+    #[test]
+    fn an_armed_input_that_goes_silent_is_said_while_recording_and_named_after_the_take() {
+        use soundcraft_model::{ChannelFormat, Route, TrackKind};
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        let s = app.engine.session_mut();
+        for input in ["In 5", "In 3"] {
+            let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let t = s.track_mut(id).unwrap();
+            t.mixer.input = Route::Hardware(input.into());
+            t.mixer.record_arm = true;
+        }
+        app.recorder = Some(soundcraft_playback::record::Recorder::detached("Model 12", 1_000, 12));
+        app.start_recording(None);
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        let said = "Audio input “Model 12”: In 5 delivers only silence. Check the cable or the interface.";
+        model12(app.recorder.as_ref().unwrap(), 0.5, 5);
+        app.watch_signal();
+        assert_ne!(app.ui.status, said);
+        model12(app.recorder.as_ref().unwrap(), 0.0, 9);
+        app.watch_signal();
+        assert_ne!(app.ui.status, said, "900 ms is not yet a second");
+        model12(app.recorder.as_ref().unwrap(), 0.0, 1);
+        app.watch_signal();
+        assert_eq!(app.ui.status, said);
+        assert_eq!(app.ui.announcement, said, "a screen reader hears it too");
+        model12(app.recorder.as_ref().unwrap(), 0.25, 1);
+        app.watch_signal();
+        assert_eq!(app.ui.status, "", "the signal returned");
+        model12(app.recorder.as_ref().unwrap(), 0.0, 10);
+        app.watch_signal();
+        assert_eq!(app.ui.status, said, "not sticky: said again");
+        app.finish_recording(None);
+        assert!(app.ui.status.starts_with("Recorded 2 clip(s)"), "{}", app.ui.status);
+        assert!(!app.ui.status.contains("only silence"), "In 5 delivered into the take: {}", app.ui.status);
+        // A take In 5 delivered only exact zeros into, from its first frame to its last.
+        app.start_recording(None);
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        model12(app.recorder.as_ref().unwrap(), 0.0, 12);
+        app.watch_signal();
+        assert_eq!(app.ui.status, said);
+        app.finish_recording(None);
+        assert_eq!(
+            app.ui.status,
+            "Recorded 2 clip(s), but In 5 recorded only silence (every sample exactly zero). Check the cable or the interface."
+        );
+        assert!(!app.ui.status.contains("In 1"));
+    }
+
+    /// A punch keeps only its punch range: an input that delivered a signal in the pre-roll and
+    /// only exact zeros through the punch recorded a silent clip, and the take's notice names it.
+    /// One with a signal in the punch is not named, however silent its pre-roll.
+    #[test]
+    fn a_punch_names_an_input_silent_in_what_the_take_keeps() {
+        use soundcraft_model::{ChannelFormat, Route, TrackKind};
+        for (pre_roll, punch, named) in [(0.5, 0.0, true), (0.0, 0.5, false)] {
+            // Each case from stop, so each records the punch it describes.
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+            let rate = app.engine.session().sample_rate.hz();
+            let s = app.engine.session_mut();
+            for input in ["In 5", "In 3"] {
+                let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+                let t = s.track_mut(id).unwrap();
+                t.mixer.input = Route::Hardware(input.into());
+                t.mixer.record_arm = true;
+            }
+            // A punch of 1000 samples at 2000 with 1000 samples of pre-roll: recording starts at 1000.
+            s.edit.selection = Range::new(2_000, 3_000);
+            s.edit.pre_post_roll = true;
+            s.edit.pre_roll = 1_000;
+            s.edit.post_roll = 0;
+            app.recorder = Some(soundcraft_playback::record::Recorder::detached("Model 12", rate, 12));
+            app.start_recording(None);
+            assert!(app.engine.transport.recording, "{}", app.ui.status);
+            assert_eq!(app.punch, Some(Range::new(2_000, 3_000)), "a punch, pre-roll {pre_roll}");
+            model12(app.recorder.as_ref().unwrap(), pre_roll, 10);
+            model12(app.recorder.as_ref().unwrap(), punch, 11);
+            app.finish_recording(None);
+            assert!(app.ui.status.starts_with("Recorded 2 clip(s)"), "{}", app.ui.status);
+            let said = app.ui.status.ends_with(", but In 5 recorded only silence (every sample exactly zero). Check the cable or the interface.");
+            assert_eq!(said, named, "In 5 {pre_roll} in the pre-roll, {punch} in the punch: {}", app.ui.status);
+            assert!(!app.ui.status.contains("In 3"), "In 3 has its floor: {}", app.ui.status);
+        }
+    }
 
     /// Stop that can't read a take recorded into a Media Folder (its drive went away as the
     /// recorder finished) keeps the take's plan: the autosave after it holds the plan though
@@ -1639,7 +1874,7 @@ mod tests {
             rate: 48_000,
             takes: vec![Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 }],
         });
-        app.run("session.new", json!({})).unwrap();
+        app.run("session.new", json!({"replace": true})).unwrap();
         assert!(app.take_plan.is_none());
     }
 
@@ -2127,6 +2362,75 @@ mod tests {
         let timed = app.ui.status.clone();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((&retried, &timed), (&notice, &notice));
+    }
+
+    /// The autosave that failed at Stop works a moment later: the notice says that the take waits, no longer to fix
+    /// the autosave before quitting, and a device lost since keeps its line.
+    #[test]
+    fn stops_notice_says_that_the_take_waits_once_a_later_autosave_works() {
+        let (mut app, dir) = app_whose_take_waits("saved-after-stop", false);
+        let before = app.ui.status.clone();
+        app.ui.status = format!("{before} Audio output: gone.");
+        std::fs::remove_file(app.autosave_dir.as_ref().unwrap()).unwrap();
+        for _ in 0..300 {
+            app.autosave_changes();
+            if !app.take_unsaved {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let (after, announced) = (app.ui.status.clone(), app.ui.announcement.clone());
+        app.close_autosave();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(before.contains("before you quit") && before.contains("Autosave failed"), "{before}");
+        assert!(after.contains(take_unread()) && after.contains("open it again to recover the take."), "{after}");
+        assert!(!after.contains("before you quit") && !after.contains("Autosave failed"), "{after}");
+        assert!(after.ends_with(" Audio output: gone."), "{after}");
+        assert_eq!(announced, after);
+    }
+
+    /// An older autosave that works while the one with the take's plan is still to come leaves the notice alone: quitting
+    /// isn't safe before the plan is on disk.
+    #[test]
+    fn stops_notice_waits_for_the_autosave_that_holds_the_take() {
+        let (mut app, dir) = app_whose_take_waits("older-save-after-stop", false);
+        let before = app.ui.status.clone();
+        let root = app.autosave_dir.clone().unwrap();
+        std::fs::remove_file(&root).unwrap();
+        app.queue_autosave(root.clone());
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        // (right after a write, so this one has to wait a second for its turn)
+        app.queue_autosave(root);
+        app.autosave_changes();
+        let older = (app.ui.status.clone(), app.take_unsaved);
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        app.autosave_changes();
+        let newest = (app.ui.status.clone(), app.take_unsaved);
+        app.close_autosave();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(older, (before, true));
+        assert!(newest.0.contains("open it again to recover the take.") && !newest.1, "{}", newest.0);
+    }
+
+    /// Stop's notice already said that the autosave failed: the same trouble a moment later, after another message, is
+    /// shown but not read out again.
+    #[test]
+    fn a_failure_stops_notice_said_is_not_announced_again() {
+        let (mut app, dir) = app_whose_take_waits("said-at-stop", false);
+        let before = app.ui.announcements;
+        app.ui.status = "Something else".into();
+        for _ in 0..300 {
+            app.autosave_changes();
+            if app.ui.status != "Something else" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let (status, announced) = (app.ui.status.clone(), app.ui.announcements);
+        app.close_autosave();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.contains("Autosave failed"), "{status}");
+        assert_eq!(announced, before);
     }
 
     /// Stop whose autosave fails says to fix that before quitting, and the autosave is tried again
@@ -3193,6 +3497,31 @@ mod tests {
         let status = stopped(true);
         assert!(status.starts_with("Recording stopped: writing the take hit an internal error"), "{status}");
         assert!(status.contains("Vox_01.wav"), "{status}");
+    }
+
+    /// An audio input that goes away, still open from an earlier take, doesn't end a pass that
+    /// records only MIDI. One that records audio ends there, as before.
+    #[test]
+    fn a_lost_audio_input_ends_only_a_pass_that_records_audio() {
+        let lost = |audio: bool| {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            let take = soundcraft_engine::io::Take { track, path: "missing.wav".into(), channels: 1 };
+            app.take_plan = Some(soundcraft_engine::io::Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                rate: 48_000,
+                takes: if audio { vec![take] } else { Vec::new() },
+            });
+            app.engine.transport.recording = true;
+            app.input_failed(crate::app::Trouble::Device("“USB mic” is unavailable".into()));
+            assert!(app.ui.status.contains("“USB mic” is unavailable"), "{}", app.ui.status);
+            (app.engine.transport.recording, app.ui.status.contains("Recording stopped"))
+        };
+        assert_eq!(lost(false), (true, false), "a MIDI pass goes on, and the status doesn't say it stopped");
+        assert_eq!(lost(true), (false, true));
     }
 
     /// A stop the app makes on its own (the output device failed) says what Stop found wrong, once: also a failure the
