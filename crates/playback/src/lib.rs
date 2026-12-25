@@ -927,6 +927,24 @@ impl Player {
         self.side().editors.values().any(|e| e.is_open())
     }
 
+    /// For every ARA plugin: tells its window the clips and time selected on its track, as `selected` gives them, and
+    /// returns what the windows asked of the transport since the last call. Main thread only.
+    pub fn serve_ara(&self, selected: impl Fn(TrackId) -> Option<(Vec<u64>, Option<(f64, f64)>)>) -> Vec<soundcraft_dsp::ara::AraRequest> {
+        let mut out = Vec::new();
+        for ((t, _), e) in self.side().editors.iter_mut().filter(|(_, e)| e.is_ara()) {
+            if let Some((clips, range)) = selected(*t).filter(|_| e.is_open()) {
+                e.select_ara(&clips, range);
+            }
+            out.extend(e.take_ara_requests());
+        }
+        out
+    }
+
+    /// How far the ARA plugins are with analysing recordings (the slowest, 0..1); `None` when none is.
+    pub fn ara_analysis(&self) -> Option<f32> {
+        self.side().editors.values().filter_map(|e| e.ara_analysis()).reduce(f32::min)
+    }
+
     /// Shows a parameter change made elsewhere in the plugin's open editor. False when there is
     /// no editor, or it can't show a value the host gives it (`PluginEditor::shows_host_values`).
     pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) -> bool {

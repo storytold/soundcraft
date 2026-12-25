@@ -13,7 +13,7 @@ Use short, descriptive names for our own features. Built-in processing menus use
 | QuickPunch | Punch Recording | option id and stored field |
 | Ableton Link | Tempo Sync | existing display flag only, no claim of Link interoperability; disabled placeholder |
 | Pro Tools Search / Pro Tools Projects | Search / Shared Projects | historical catalog paths |
-| Melodyne | No ARA plug-ins | disabled ARA placeholder, no added implementation |
+| Melodyne | No ARA plug-ins | disabled placeholder, shown when no installed plug-in speaks ARA; the installed ones take its place |
 | HEAT / Activate HEAT | Analog Saturation / Activate Analog Saturation | disabled catalog entries |
 | Sibelius export/send | MusicXML | command ids; actual export format unchanged |
 

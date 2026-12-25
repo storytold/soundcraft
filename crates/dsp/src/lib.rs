@@ -13,6 +13,7 @@
 //!
 //! Audio is planar `f32`: `io[channel][frame]`.
 
+pub mod ara;
 pub mod biquad;
 pub mod meter;
 pub mod offline;
@@ -377,6 +378,11 @@ pub trait Plugin: Send {
     fn editor(&mut self) -> Option<Box<dyn PluginEditor>> {
         None
     }
+    /// The sound of the track's clips, when this instance renders them itself (see [`ara`]): the mix then takes the
+    /// clips from here instead of sending them through [`Plugin::process`].
+    fn ara(&mut self) -> Option<&mut dyn ara::AraRenderer> {
+        None
+    }
     /// Reads this instance's state from the UI thread (`None` when it has no state of its own).
     fn state_reader(&mut self) -> Option<Box<dyn PluginStateReader>> {
         None
@@ -431,6 +437,29 @@ pub trait PluginEditor: Send {
     /// The parameter's current value on the live instance, in SoundCraft units. Main thread only;
     /// `None` when the instance is gone or the id is unknown.
     fn param(&self, _id: &str) -> Option<f32> {
+        None
+    }
+    /// Whether this is an ARA plugin's document: the calls below then do something.
+    fn is_ara(&self) -> bool {
+        false
+    }
+    /// Tells an ARA plugin what its track holds now. When its clips are no longer those the playing instance renders,
+    /// the instance to play from now on (the document and its window stay). Main thread only.
+    fn update_ara(&mut self, _track: &ara::AraTrack) -> Option<Box<dyn Plugin>> {
+        None
+    }
+    /// Puts an ARA plugin's document back to a stored state, in place. False when it can't. Main thread only.
+    fn restore_ara(&mut self, _state: &[u8]) -> bool {
+        false
+    }
+    /// The clips selected on the track, and the selected time in seconds, for the plugin's window to show.
+    fn select_ara(&mut self, _clips: &[u64], _range: Option<(f64, f64)>) {}
+    /// What the plugin's window asked of the transport since the last call.
+    fn take_ara_requests(&mut self) -> Vec<ara::AraRequest> {
+        Vec::new()
+    }
+    /// How far the plugin is with analysing its recordings (0..1); `None` when it isn't.
+    fn ara_analysis(&self) -> Option<f32> {
         None
     }
     /// Whether this handle can open a window. Handles without one (an Audio Unit without a Cocoa

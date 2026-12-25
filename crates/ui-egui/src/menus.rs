@@ -44,6 +44,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.plugin", "Show Plugin Window", "", None),
     ("window.plugin_close", "Close Plugin Window", "", None),
     ("window.plugin_keep", "Keep Plugin Window", "", None),
+    ("ui.ara_edit", "Edit with ARA Plugin", "", None),
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
     ("window.universe", "Universe", "View > Other Displays > Universe", Some("Alt+7")),
     ("window.video", "Video", "Window > Video", Some("Cmd+9")),
@@ -480,6 +481,9 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     if !n.children.is_empty() {
         ui.menu_button(crate::localization::text(&n.label).to_string(), |ui| {
             scrolling(ui, |ui| {
+                if crate::ara::MENUS.contains(&n.path.as_str()) && crate::ara::menu(app, ui) {
+                    return;
+                }
                 for c in &n.children {
                     menu_node(app, ui, c, extra);
                 }
@@ -995,6 +999,7 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
 /// Shortcuts with `ui.shortcut`. `None` for any other id.
 fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     crate::plugin_windows::command(app, id, p)
+        .or_else(|| crate::ara::command(app, id, p))
         .or_else(|| crate::video_window::command(app, id, p))
         .or_else(|| crate::panels::keyboard_shortcuts::command(app, id, p))
         .or_else(|| (id == "ui.shortcut").then(|| crate::keymap::command(app, p)))

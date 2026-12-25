@@ -933,6 +933,23 @@ fn scan_button(ui: &mut Ui, missing: bool, label: &str, running: bool, progress:
     }
 }
 
+/// The control for a menu that needs the VST3 list before there is one (Track › ARA Plugins).
+pub(crate) fn scan_vst3_button(ui: &mut Ui) {
+    if soundcraft_vst3_host::scans_in_process() {
+        ui.label(in_process_scan_note());
+    }
+    scan_button(
+        ui,
+        true,
+        crate::localization::text("Scan VST3"),
+        soundcraft_vst3_host::scan_running(),
+        soundcraft_vst3_host::scan_progress(),
+        || {
+            soundcraft_vst3_host::scan_in_background();
+        },
+    );
+}
+
 /// How often a scan's progress is redrawn while it runs.
 pub(crate) const SCAN_REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
 

@@ -702,6 +702,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Apply to selected tracks (Shift: selected clips)" => "Aplicar a las pistas seleccionadas (Mayús: clips seleccionados)",
         "ARA Note Overlay" => "Superposición de notas ARA",
         "ARA Plugins" => "Plug-ins ARA",
+        "Select an audio track or clip" => "Selecciona una pista o un clip de audio",
         "Arrange" => "Organizar",
         "Arrange Panel" => "Acoplar panel",
         "Assign Send" => "Asignar envío",

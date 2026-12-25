@@ -131,12 +131,68 @@ pub fn create_instance(id: &str, state: Option<&[u8]>, sample_rate: f32, max_blo
 /// The instance `spec` asks for, for session `s`: [`create_instance`], and then the impulse response
 /// the spec names, worked out here. For the control thread.
 pub fn create_spec_instance(spec: &InstanceSpec, s: &Session, sample_rate: f32, max_block: usize) -> Option<NewInstance> {
+    let setup = InstanceSetup { sample_rate, max_block, ch: spec.ch, offline: false };
+    if let Some(t) = s.track(spec.track)
+        && let Some(plugin) = create_ara_instance(&spec.id, spec.state.as_deref(), s, t, spec.slot, setup)
+    {
+        return Some(NewInstance { plugin, refused_state: false });
+    }
     let mut made = create_instance(&spec.id, spec.state.as_deref(), sample_rate, max_block, spec.ch)?;
     if let Some(audio) = spec.impulse.and_then(|id| s.pool.get(id)) {
         let response = super::midi::PoolSample(Arc::clone(audio));
         made.plugin.load_impulse(Some(&response as &dyn SampleSource));
     }
     Some(made)
+}
+
+/// How an instance is prepared.
+#[derive(Clone, Copy)]
+pub(crate) struct InstanceSetup {
+    pub sample_rate: f32,
+    pub max_block: usize,
+    pub ch: usize,
+    pub offline: bool,
+}
+
+/// The instance for insert `slot` of `t` when its plugin speaks ARA and the slot is one for that ([`crate::takes_ara`]).
+/// `None` for any other, or when the plugin refuses: it is then made as an ordinary insert.
+pub(crate) fn create_ara_instance(
+    id: &str,
+    state: Option<&[u8]>,
+    s: &Session,
+    t: &soundcraft_model::Track,
+    slot: usize,
+    setup: InstanceSetup,
+) -> Option<Box<dyn Plugin>> {
+    if !crate::takes_ara(t, slot) || !id.starts_with(soundcraft_vst3_host::ID_PREFIX) {
+        return None;
+    }
+    #[cfg(test)]
+    if let Some(p) = TEST_PLUGIN_FACTORIES.with(|factories| factories.borrow().get(id).map(|factory| factory())) {
+        return Some(p);
+    }
+    hosted_ara_instance(id, state, s, t, setup)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn hosted_ara_instance(_: &str, _: Option<&[u8]>, _: &Session, _: &soundcraft_model::Track, _: InstanceSetup) -> Option<Box<dyn Plugin>> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn hosted_ara_instance(id: &str, state: Option<&[u8]>, s: &Session, t: &soundcraft_model::Track, setup: InstanceSetup) -> Option<Box<dyn Plugin>> {
+    if !soundcraft_vst3_host::speaks_ara(id) {
+        return None;
+    }
+    let setup =
+        soundcraft_vst3_host::AraSetup { sample_rate: setup.sample_rate, max_block: setup.max_block, channels: setup.ch, offline: setup.offline };
+    match soundcraft_vst3_host::create_ara(id, &crate::ara_track(s, t), state, setup) {
+        Ok(p) => p.map(|p| Box::new(p) as Box<dyn Plugin>),
+        Err(e) => {
+            log::warn!("{e}; using it as an ordinary insert");
+            None
+        }
+    }
 }
 
 /// [`create_instance`] for an engine that renders offline (`offline`) or in realtime: the plugin

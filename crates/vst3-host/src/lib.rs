@@ -55,6 +55,13 @@
 pub mod scan;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod ara;
+#[cfg(not(target_arch = "wasm32"))]
+pub use ara::{AraPlugin, Setup as AraSetup, create as create_ara};
+#[cfg(not(target_arch = "wasm32"))]
+pub use registry::speaks_ara;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
 mod ffi;
 #[cfg(not(target_arch = "wasm32"))]
@@ -110,6 +117,9 @@ pub struct Vst3Descriptor {
     pub sub_categories: Vec<String>,
     pub category: Category,
     pub is_instrument: bool,
+    /// Speaks ARA: on an audio track's first insert it renders the track's clips itself.
+    #[serde(default)]
+    pub ara: bool,
     /// The `.vst3` bundle or file it lives in.
     pub path: PathBuf,
 }

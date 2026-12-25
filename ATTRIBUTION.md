@@ -78,6 +78,12 @@ CleanQ, the 24-band dynamic EQ (`crates/dsp/src/plugins/cleanq.rs`, `crates/dsp/
 @s0lidr0ck's own work. They wrote it in their own repository, s0lidr0ck/FreeDAWm (at `fbe3471`), and
 contribute it here under Apache-2.0 OR MIT. It is not taken from another product.
 
+## ARA
+
+`crates/vst3-host/src/ffi/ara_host/api.rs` declares the C interface of ARA Audio Random Access 2 in Rust, after the header
+`ARAInterface.h` of the [ARA SDK](https://github.com/Celemony/ARA_API), copyright Celemony Software GmbH, Apache-2.0.
+No file of the SDK is included. ARA is a trademark of Celemony Software GmbH.
+
 ## FreeBSD audio
 
 The FreeBSD build uses [Storytold’s CPAL 0.18.2 fork](https://github.com/storytold/cpal/tree/46a1628163deed5c3304e042897cf061df6e6ab1) (Apache-2.0) with the [pulseaudio 0.3.2 client](https://crates.io/crates/pulseaudio/0.3.2) (MIT). Its licence is in `NOTICE`.

@@ -1,6 +1,6 @@
 //! The process-wide VST3 registry: scan cache, leaked `PluginInfo`s, instantiation.
 
-use crate::ffi::{Bundle, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, RawParam, on_main_thread};
+use crate::ffi::{ARA_CATEGORY, Bundle, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, RawParam, on_main_thread};
 use crate::plugin::Vst3Plugin;
 use crate::scan as paths;
 use crate::{AUDIO_MODULE_CLASS, Vst3Descriptor, Vst3Error, parse_id};
@@ -178,7 +178,10 @@ fn wait_idle(mut r: MutexGuard<'static, Registry>) -> MutexGuard<'static, Regist
 /// Descriptors of every audio module class in one `.vst3`.
 pub fn load_bundle(path: &Path) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
     let b = Bundle::load(path)?;
-    Ok(b.classes()
+    let classes = b.classes();
+    // A plugin that speaks ARA has a factory class for it, of the plugin's own name.
+    let ara: HashSet<String> = classes.iter().filter(|c| c.category == ARA_CATEGORY).map(|c| c.name.clone()).collect();
+    Ok(classes
         .into_iter()
         .filter(|c| c.category == AUDIO_MODULE_CLASS)
         .map(|c| {
@@ -188,6 +191,7 @@ pub fn load_bundle(path: &Path) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
                 id: format!("{}{class_id}", crate::ID_PREFIX),
                 category: paths::category_from_sub_categories(&subs),
                 is_instrument: paths::is_instrument(&subs),
+                ara: ara.contains(&c.name),
                 class_id,
                 name: if c.name.is_empty() { "VST3 plugin".to_string() } else { c.name },
                 vendor: c.vendor,
@@ -1075,6 +1079,24 @@ pub fn instantiate(id: &str) -> Result<Box<dyn Plugin>, Vst3Error> {
     Ok(Box::new(instantiate_plugin(id)?))
 }
 
+/// Whether the scan found that plugin `id` speaks ARA.
+pub fn speaks_ara(id: &str) -> bool {
+    id.starts_with(crate::ID_PREFIX) && copy_for(&ensure_scanned(lock()), id).is_some_and(|d| d.ara)
+}
+
+/// A fresh instance nothing was asked of yet, to be bound to an ARA document. Call [`plugin_info`] first: it checks the
+/// file and learns what the plugin is from an instance of its own.
+pub fn instantiate_unbound(id: &str) -> Result<Instance, Vst3Error> {
+    let cid = parse_id(id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
+    let desc = copy_for(&ensure_scanned(lock()), id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
+    log::info!("loading VST3 plugin {} ({}) for ARA", desc.name, desc.path.display());
+    let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(&cid));
+    if made.is_ok() {
+        log::info!("loaded VST3 plugin {}", desc.name);
+    }
+    made
+}
+
 pub fn instantiate_plugin(id: &str) -> Result<Vst3Plugin, Vst3Error> {
     let (inst, info) = instantiate_raw(id)?;
     let mut p = Vst3Plugin::new(inst, info);
@@ -1267,6 +1289,7 @@ mod tests {
             version: String::new(),
             category: soundcraft_dsp::Category::Other,
             is_instrument: false,
+            ara: false,
             path: path.clone(),
         };
         let mut r = Registry::default();
@@ -1287,6 +1310,7 @@ mod tests {
             version: String::new(),
             category: soundcraft_dsp::Category::Other,
             is_instrument: false,
+            ara: false,
             path: path.to_path_buf(),
         }
     }

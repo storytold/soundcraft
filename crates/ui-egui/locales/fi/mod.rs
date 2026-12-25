@@ -403,6 +403,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "AFL (After Fader Listen)" => "AFL (kuuntelu liukusäätimen jälkeen)",
         "ARA Note Overlay" => "ARA-nuottipeite",
         "ARA Plugins" => "ARA-laajennukset",
+        "Select an audio track or clip" => "Valitse audioraita tai -klippi",
         "Ableton Link" => "Ableton Link",
         "Activate HEAT" => "Aktivoi HEAT",
         "Add Key Change..." => "Lisää sävellajin vaihdos...",

@@ -84,6 +84,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "AI Agents" => "AI 代理",
         "ARA Note Overlay" => "ARA 音符叠加",
         "ARA Plugins" => "ARA 插件",
+        "Select an audio track or clip" => "请选择音频轨道或片段",
         "Ableton Link" => "Ableton Link",
         "About Orion-Studio" => "关于 Orion-Studio",
         "Activate HEAT" => "启用 HEAT",

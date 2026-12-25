@@ -31,6 +31,8 @@ use vst3::Steinberg::{self as sb};
 use vst3::Steinberg::{FUnknown, IBStreamTrait, IPlugFrameTrait, IPlugViewTrait, IPluginBaseTrait, IPluginFactory2Trait, IPluginFactoryTrait};
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
+mod ara;
+pub(crate) mod ara_host;
 mod editor;
 mod host;
 mod instance;
@@ -45,6 +47,7 @@ mod run_loop;
 /// Negotiates host-window resizes with the plugin view.
 mod sizer;
 
+pub(crate) use ara::ARA_CATEGORY;
 pub(crate) use editor::EditorLink;
 pub(crate) use host::HostContext;
 pub(crate) use instance::{Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam};

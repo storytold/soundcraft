@@ -66,6 +66,7 @@ use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
+mod ara;
 mod automation;
 mod clips;
 mod instances;
@@ -87,6 +88,7 @@ mod stream;
 mod strip;
 mod threads;
 
+pub use ara::{ARA_SLOT, ara_track, takes_ara};
 use automation::{Level, apply_gain, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_gain, transport_at, volume_level, with_level};
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_specs,
@@ -629,7 +631,7 @@ impl MixEngine {
                     Some(i) if slot.as_ref().is_none_or(|p| p.id != i.plugin || p.ch != ch) || cx.waiting(t.id, idx) => {
                         let old = slot.take();
                         cx.retire(old);
-                        *slot = cx.make(t.id, idx, i, ch);
+                        *slot = cx.make(s, t, idx, i, ch);
                     }
                     None => {
                         let old = slot.take();
@@ -648,7 +650,7 @@ impl MixEngine {
             {
                 let old = strip.instrument.take();
                 cx.retire(old);
-                strip.instrument = want.and_then(|i| cx.make(t.id, INSTRUMENT_SLOT, i, ich));
+                strip.instrument = want.and_then(|i| cx.make(s, t, INSTRUMENT_SLOT, i, ich));
                 strip.sample = None;
                 // The notes sounding went with the old instance: the new one is struck with the
                 // clip notes held where it starts, and given their controllers, as after a seek.

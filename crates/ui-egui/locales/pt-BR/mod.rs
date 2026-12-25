@@ -427,6 +427,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "AFL (After Fader Listen)" => "AFL (escuta pós-fader)",
         "ARA Note Overlay" => "Sobreposição de notas ARA",
         "ARA Plugins" => "Plugins ARA",
+        "Select an audio track or clip" => "Selecione uma faixa ou um clipe de áudio",
         "Ableton Link" => "Ableton Link",
         "Activate HEAT" => "Ativar HEAT",
         "Add Key Change..." => "Adicionar mudança de tonalidade...",

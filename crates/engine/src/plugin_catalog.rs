@@ -101,6 +101,9 @@ pub struct PluginEntry {
     /// The file a CLAP or VST3 plugin was read from; none for built-in plugins and Audio Units.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Speaks ARA: on an audio track's first insert it edits the track's clips.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ara: bool,
 }
 
 /// Every plugin the engine knows about now: the built-in ones, then hosted ones. Hosted lists
@@ -130,6 +133,7 @@ pub fn entries_with(scan: bool, every: bool, on: impl Fn(Format) -> bool) -> Vec
             category: category_id(p.category),
             version: String::new(),
             path: None,
+            ara: false,
         })
         .collect();
     if scan_clap || scan_vst3 {
@@ -145,6 +149,7 @@ pub fn entries_with(scan: bool, every: bool, on: impl Fn(Format) -> bool) -> Vec
         category: category_id(d.category),
         version: d.version,
         path: Some(d.path.display().to_string()),
+        ara: false,
     }));
     let vst3 = if scan_vst3 { soundcraft_vst3_host::scan() } else { soundcraft_vst3_host::cached().unwrap_or_default() };
     out.extend(vst3.into_iter().map(|d| PluginEntry {
@@ -156,6 +161,7 @@ pub fn entries_with(scan: bool, every: bool, on: impl Fn(Format) -> bool) -> Vec
         category: category_id(d.category),
         version: d.version,
         path: Some(d.path.display().to_string()),
+        ara: d.ara,
     }));
     // Listing Audio Units only reads the system's component list; no plugin code is loaded. Not read while the format
     // is switched off, unless the caller lists switched-off formats too.
@@ -175,6 +181,7 @@ pub fn entries_with(scan: bool, every: bool, on: impl Fn(Format) -> bool) -> Vec
         category: category_id(d.category),
         version: d.version,
         path: None,
+        ara: false,
     }));
     out
 }

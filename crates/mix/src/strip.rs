@@ -1,6 +1,8 @@
 use super::automation::{FaderEnd, Level, apply_gain, fader_ramp, transport_at, trim_level, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip};
-use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
+use super::instances::{
+    INSTRUMENT_SLOT, InstanceSetup, PluginFailures, PreparedInstance, create_ara_instance, create_instance_for, is_third_party, made_outside,
+};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
@@ -10,6 +12,7 @@ use super::{
     db_to_gain,
 };
 use soundcraft_dsp::ParamAdmission;
+use soundcraft_dsp::ara::AraRenderer;
 use soundcraft_model::{AutomationLane, INSTRUMENT_AUTO_SLOT};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -379,7 +382,8 @@ impl SlotCtx<'_> {
     }
 
     /// A new instance for `ins` on track `t`, slot `idx`, prepared for `ch` channels.
-    pub(crate) fn make(&mut self, t: TrackId, idx: usize, ins: &soundcraft_model::Insert, ch: usize) -> Option<PluginSlot> {
+    pub(crate) fn make(&mut self, s: &Session, track: &Track, idx: usize, ins: &soundcraft_model::Insert, ch: usize) -> Option<PluginSlot> {
+        let t = track.id;
         let third = is_third_party(&ins.plugin);
         // The instrument slot's sample is handed over without work (`sync_sample`).
         let outside = third || (idx != INSTRUMENT_SLOT && made_outside(ins));
@@ -394,7 +398,11 @@ impl SlotCtx<'_> {
             }
         } else {
             let state = if third { ins.state_bytes() } else { None };
-            create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin)
+            let setup = InstanceSetup { sample_rate: self.sr, max_block: self.mb, ch, offline: self.offline };
+            match create_ara_instance(&ins.plugin, state.as_deref(), s, track, idx, setup) {
+                Some(p) => Some(p),
+                None => create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin),
+            }
         }?;
         Some(PluginSlot::new(ins.plugin.clone(), ch, plugin))
     }
@@ -501,7 +509,10 @@ fn silence_span(strip: &mut Strip, from: usize, to: usize) {
 }
 
 /// Render the audio clips overlapping the block into the strip, through their clip effects.
-fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
+///
+/// With an ARA plugin on the track, the clips it knows sound as it renders them.
+fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block, transport: &Transport) {
+    let edited = crate::ara::render(t, strip, blk, transport);
     let Block { pos, frames, .. } = blk;
     let block = Range { start: pos, end: pos.saturating_add(frames as i64) };
     for clip in t.clips() {
@@ -515,14 +526,18 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
             continue;
         }
         match clip_fx_params(s, clip.id.0) {
-            None => render_clip(s, clip, pos, frames, &mut strip.buf, &mut strip.scratch),
+            None => {
+                let ara = if edited { strip.plugins.get_mut(crate::ARA_SLOT).and_then(Option::as_mut).and_then(|p| p.plugin.ara()) } else { None };
+                clip_sound(s, clip, blk, ara.as_deref(), &mut strip.buf, &mut strip.scratch);
+            }
             Some(params) => {
                 let nch = strip.buf.len();
                 if strip.clipbuf.len() != nch || strip.clipbuf.first().map_or(0, Vec::len) < frames {
                     strip.clipbuf = vec![vec![0.0; frames.max(strip.scratch.len())]; nch];
                 }
                 zero_buf(&mut strip.clipbuf, frames);
-                render_clip(s, clip, pos, frames, &mut strip.clipbuf, &mut strip.scratch);
+                let ara = if edited { strip.plugins.get_mut(crate::ARA_SLOT).and_then(Option::as_mut).and_then(|p| p.plugin.ara()) } else { None };
+                clip_sound(s, clip, blk, ara.as_deref(), &mut strip.clipbuf, &mut strip.scratch);
                 let fx = strip.clip_fx.entry(clip.id.0).or_insert_with(|| ClipFx::new(s.sample_rate.as_f64() as f32, nch));
                 fx.configure(params);
                 fx.process(&mut strip.clipbuf, frames);
@@ -533,6 +548,14 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
                 }
             }
         }
+    }
+}
+
+/// Adds a clip's sound to `buf`: what the ARA plugin made of it, else its recording.
+fn clip_sound(s: &Session, clip: &soundcraft_model::Clip, blk: Block, ara: Option<&dyn AraRenderer>, buf: &mut [Vec<f32>], scratch: &mut [f32]) {
+    match ara.and_then(|a| a.lane(clip.id.0).map(|l| a.output(l))) {
+        Some(out) => crate::clips::render_edited_clip(clip, out, blk.pos, blk.frames, buf),
+        None => render_clip(s, clip, blk.pos, blk.frames, buf, scratch),
     }
 }
 
@@ -721,6 +744,10 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
         if !ins.active || ins.bypass || slot.failed {
             continue;
         }
+        // An ARA plugin has rendered the clips already ([`render_audio_clips`]).
+        if crate::takes_ara(t, i) && slot.plugin.ara().is_some() {
+            continue;
+        }
         apply_params(slot, ins, t, i, blk.clock(send_age).at(0));
         slot.plugin.set_transport(transport);
         slot.plugin.process(&mut strip.buf, frames);
@@ -822,7 +849,8 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             monitor_input(t, strip, live, frames);
             ends_on_input = true;
         }
-        TrackKind::Audio if live.monitor_only => {}
+        // Stopped: only what an ARA plugin's window auditions sounds.
+        TrackKind::Audio if live.monitor_only => crate::ara::hear_editor(t, strip, blk, &transport),
         // Inside the punch an armed track never plays the take it replaces. With Options > Monitor
         // Input on Record-Enabled Tracks on it plays its input there, or nothing (no input, or no
         // device to give it); with the option off, nothing: its input is only captured (#42). Its
@@ -830,7 +858,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         // inserts below keep running, so a reverb or delay fed by the pre-roll decays naturally
         // into the punch, as punching in on hardware does.
         TrackKind::Audio if t.mixer.record_arm && matches!(live.armed_input, ArmedInput::Punch { .. }) => {
-            render_audio_clips(s, t, strip, blk);
+            render_audio_clips(s, t, strip, blk, &transport);
             if let ArmedInput::Punch { from, to } = live.armed_input {
                 if crate::monitors_armed_input(s) {
                     monitor_input_span(t, strip, live, from, to);
@@ -852,7 +880,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
                 && !strip.live.touched()
                 && !strip.live.auditioning()
                 && !live.audition.iter().any(|a| a.track == t.id) => {}
-        TrackKind::Audio => render_audio_clips(s, t, strip, blk),
+        TrackKind::Audio => render_audio_clips(s, t, strip, blk, &transport),
         TrackKind::Aux | TrackKind::Folder => {
             input_age = read_aux_bus(t, strip, busses, frames);
         }

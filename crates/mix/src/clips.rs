@@ -172,6 +172,20 @@ pub(crate) fn render_clip(s: &Session, clip: &Clip, pos: Samples, frames: usize,
     }
 }
 
+/// Adds to `buf` a clip as an ARA plugin rendered it: `out` is the block at `pos`. Its gain and fades still apply.
+pub(crate) fn render_edited_clip(clip: &Clip, out: &[Vec<f32>], pos: Samples, frames: usize, buf: &mut [Vec<f32>]) {
+    let block = Range { start: pos, end: pos.saturating_add(frames as i64) };
+    let Some(isect) = clip.range().intersect(&block) else { return };
+    let i0 = usize::try_from(isect.start - pos).unwrap_or(0);
+    let i1 = usize::try_from(isect.end - pos).unwrap_or(0).min(frames);
+    // Read as a recording that starts with the block.
+    let span = Span { clip, pos, i0, i1, offset: clip.start.saturating_sub(pos), stretch: 1.0 };
+    for (ch, dst) in buf.iter_mut().enumerate() {
+        let src = out.get(ch).map(Vec::as_slice).unwrap_or(&[]);
+        span.mix(dst, |x| usize::try_from(x).ok().and_then(|x| src.get(x)).copied().unwrap_or(0.0));
+    }
+}
+
 struct Span<'a> {
     clip: &'a Clip,
     pos: Samples,

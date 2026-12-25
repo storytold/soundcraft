@@ -51,7 +51,7 @@ const MAX_OUTPUT: u64 = 64 * 1024 * 1024;
 /// The longest line of output kept: the answer for a shell plugin with many classes is the largest.
 const MAX_LINE: usize = 16 * 1024 * 1024;
 /// Bumped when the cache's shape or meaning changes; an older file is ignored.
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 struct Config {
     exe: PathBuf,
@@ -886,6 +886,7 @@ mod tests {
             version: String::new(),
             category: soundcraft_dsp::Category::Other,
             is_instrument: false,
+            ara: false,
             path: path.to_path_buf(),
         }
     }

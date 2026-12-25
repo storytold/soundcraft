@@ -610,6 +610,10 @@ impl Plugin for Vst3Plugin {
     }
 
     fn load_state(&mut self, data: &[u8]) -> bool {
+        // Stored by the plugin as an ARA insert: here it is an ordinary one, and takes over what its window was set to.
+        if crate::ara::archive::is_ara_state(data) {
+            return crate::ara::archive::view_state(data).is_some_and(|v| v.is_empty() || self.load_state(&v));
+        }
         let ok = self.inst.load_state(data);
         if ok {
             self.refresh_values();

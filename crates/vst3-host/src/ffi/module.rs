@@ -266,6 +266,7 @@ pub(crate) fn exit_modules() {
         // Another thread is loading a module right now: leave every module as it is.
         Err(TryLockError::WouldBlock) => return,
     };
+    super::ara_host::uninitialize_unused();
     let main = MAIN_OS_THREAD.load(Ordering::Acquire) == os_thread();
     let (mut kept, mut here, mut there) = (Vec::new(), Vec::new(), Vec::new());
     while let Some((path, b)) = cache.pop() {

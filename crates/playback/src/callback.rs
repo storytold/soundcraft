@@ -1735,7 +1735,7 @@ impl Side {
         let gone: Vec<_> = self.tracks.difference(&tracks).copied().collect();
         // Keep only a plain edit in the most recent pending slot. A rate change, new
         // instance, removed/replaced slot, or failure carries its own ordered envelope.
-        let plain = plan.handles.is_empty() && plan.keep.len() == self.shadow.len() && plan.rate == self.rate;
+        let plain = plan.handles.is_empty() && plan.instances.is_empty() && plan.keep.len() == self.shadow.len() && plan.rate == self.rate;
         if plain
             && let Some(slot) = self.coalescible.as_ref().and_then(Weak::upgrade)
             && let Ok(mut pending) = slot.try_lock()
@@ -1837,6 +1837,14 @@ impl Side {
             let same_slot = self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch == spec.ch);
             if same_rate && same_slot && self.made_for.get(&key).copied().unwrap_or(0) == generation && same_impulse {
                 plan.keep.insert(key);
+                self.update_ara(s, &spec, &mut plan);
+                continue;
+            }
+            // Another state for an ARA plugin (Undo, a preset) goes into the document it has: its window stays open.
+            if same_rate && same_slot && self.restore_ara(s, &spec) {
+                self.made_for.insert(key, generation);
+                plan.keep.insert(key);
+                self.update_ara(s, &spec, &mut plan);
                 continue;
             }
             // On a rate change the whole old engine goes in the same envelope.
@@ -1874,6 +1882,22 @@ impl Side {
             plan.handles.push(slot);
         }
         plan
+    }
+
+    /// Tells the ARA plugin on `spec`'s slot, if that is one, what its track holds now, and plans the instances that play
+    /// it when they must be others.
+    fn update_ara(&mut self, s: &Session, spec: &soundcraft_mix::InstanceSpec, plan: &mut PreparedSlots) {
+        let key = (spec.track, spec.slot);
+        let Some(e) = self.editors.get_mut(&key).filter(|e| e.is_ara()) else { return };
+        let Some(t) = s.track(spec.track) else { return };
+        if let Some(plugin) = e.update_ara(&soundcraft_mix::ara_track(s, t)) {
+            plan.instances.push(PreparedInstance { track: spec.track, slot: spec.slot, id: spec.id.clone(), ch: spec.ch, plugin });
+        }
+    }
+
+    fn restore_ara(&mut self, s: &Session, spec: &soundcraft_mix::InstanceSpec) -> bool {
+        let Some(state) = spec.state.as_deref() else { return false };
+        s.track(spec.track).is_some() && self.editors.get_mut(&(spec.track, spec.slot)).is_some_and(|e| e.is_ara() && e.restore_ara(state))
     }
 
     fn install_shadow(&mut self, plan: PreparedSlots) {
