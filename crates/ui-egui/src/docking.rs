@@ -465,6 +465,30 @@ fn reveal_here(request: Option<Option<egui::ViewportId>>, here: Option<egui::Vie
     }
 }
 
+/// Whether `panel` shows in the main window's layout: open, and not behind another tab. The layout may not have been
+/// drawn since a panel was opened or closed (in the other window, or by a command earlier in this input pass), so the
+/// panel sync the next draw starts with is applied to a copy first: it restores every panel the marks ask for, and a
+/// restored panel may take the front of a tab group. A panel in a collapsed (iconic) column shows only in the flyout
+/// the user opens over it, which the layout does not record: the group's active tab there counts as showing, and
+/// the caller finds out from its own drawing whether the flyout is open.
+pub(crate) fn in_front(app: &crate::SoundApp, panel: Panel) -> bool {
+    let edit = app.ui.window == crate::MainWindow::Edit;
+    let workspace = if edit { &app.ui.docking } else { &app.ui.mix_docking };
+    let mut workspace = workspace.clone();
+    if sync(&mut workspace, app, edit, None).is_err() {
+        return false;
+    }
+    let layout = workspace.layout();
+    match layout.panel_state(&panel) {
+        PanelState::Front => true,
+        PanelState::Open => {
+            layout.opens_in_flyout(&panel)
+                && layout.place(&panel).and_then(|place| layout.group(&place)).is_some_and(|group| group.active_panel() == Some(&panel))
+        }
+        _ => false,
+    }
+}
+
 /// Whether `edit`'s layout is on screen: both are with Mix in its own window, else only the main window's.
 fn layout_shown(app: &crate::SoundApp, edit: bool) -> bool {
     app.ui.mix_separate || (app.ui.window == crate::MainWindow::Edit) == edit
@@ -831,7 +855,8 @@ impl DockPanels<Panel> for Panels<'_> {
         // Tab is the view's to its release: the repeats of the one that reached the last stop stay here.
         let shortcuts_run = ui.ctx().viewport_id() == egui::ViewportId::ROOT;
         let held = self.app.docks.view_focus(self.edit).kept_tab && ui.input(|input| input.key_down(egui::Key::Tab));
-        let keeps_tab = |app: &crate::SoundApp| shortcuts_run && (held || crate::shortcuts::tab_has_work(app));
+        let keeps = |app: &crate::SoundApp, shift| shortcuts_run && (held || crate::shortcuts::tab_has_work(app, shift));
+        let keeps_tab = |app: &crate::SoundApp| (keeps(app, false), keeps(app, true));
         // Declared before the widgets drawn over it, for its place in Tab order, and again after this pass's input has
         // changed what Tab has to do.
         crate::framework::host_canvas(ui.ctx(), id, keeps_tab(self.app));
@@ -843,7 +868,7 @@ impl DockPanels<Panel> for Panels<'_> {
         }
         focus_session_view(self.app, ui, self.edit, rect);
         let kept_tab = keeps_tab(self.app);
-        self.app.docks.view_focus(self.edit).kept_tab = kept_tab;
+        self.app.docks.view_focus(self.edit).kept_tab = kept_tab.0;
         crate::framework::host_canvas(ui.ctx(), id, kept_tab);
         Some(rect.height())
     }

@@ -1598,8 +1598,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Loop-recorded {} take(s)" => "Silmukkanauhoitettiin {} otto(a)",
         "Recorded {} clip(s)" => "Nauhoitettiin {} klippi(ä)",
         "Recovered “{name}”. Save it to keep the changes." => "“{name}” palautettiin. Tallenna se säilyttääksesi muutokset.",
-        "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes." => {
-            "“{name}” palautettiin, mutta {n} äänitiedosto(a) puuttuu. Tallenna se säilyttääksesi muutokset."
+        "Recovered “{name}”, but {n} audio file(s) are missing or cut off. Save it to keep the changes." => {
+            "“{name}” palautettiin, mutta {n} äänitiedosto(a) puuttuu tai on katkennut. Tallenna se säilyttääksesi muutokset."
         }
         "SoundCraft hit an internal error (see the log). Your changes were autosaved: save them, then restart SoundCraft." => {
             "SoundCraftissa tapahtui sisäinen virhe (katso loki). Muutoksesi tallennettiin automaattisesti: tallenna ne ja käynnistä SoundCraft sitten uudelleen."

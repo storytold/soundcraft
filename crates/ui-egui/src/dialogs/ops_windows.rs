@@ -1,11 +1,11 @@
 //! Event-menu operation windows: Beat Analysis, Tempo Operations, Time Operations, MIDI
-//! Operations and MIDI Real-Time Properties. Each is a small form over engine commands.
+//! Operations, MIDI Real-Time Properties and MIDI Track Offsets. Each is a small form over engine commands.
 
 use crate::SoundApp;
 use crate::theme::Tokens;
 use egui::vec2;
 use serde_json::{Value, json};
-use soundcraft_engine::cmd::BEAT_ANALYSIS_MAX_MINUTES;
+use soundcraft_engine::cmd::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS};
 use soundcraft_time::{MAX_POSITION, SampleRate, Samples};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -44,6 +44,11 @@ pub struct OpsState {
     pub quant_swing: f64,
     pub transpose: i64,
     pub velocity_add: i64,
+    /// Change Duration: which way ("scale", "set" or "legato"), and the value of each.
+    pub duration_mode: String,
+    pub duration_scale: f64,
+    pub duration_note: String,
+    pub duration_gap: i64,
     pub rtp_velocity: i64,
     pub rtp_transpose: i64,
     pub rtp_duration: f64,
@@ -53,6 +58,14 @@ pub struct OpsState {
     pub rtp_targets: Vec<soundcraft_model::TrackId>,
     pub rtp_loaded: Option<RtpValues>,
     pub identify_bars: u32,
+    /// The MIDI Track Offset being dragged and its value so far: the track gets it on release, so
+    /// playback jumps once instead of at every step of the drag.
+    #[serde(skip)]
+    offset_drag: Option<(soundcraft_model::TrackId, Samples)>,
+    /// A drag whose offset was dropped is still held: egui goes on dragging the field, so it is ignored until the
+    /// pointer is let go.
+    #[serde(skip)]
+    offset_drag_void: bool,
 }
 
 impl Default for OpsState {
@@ -81,6 +94,10 @@ impl Default for OpsState {
             quant_swing: 0.0,
             transpose: 12,
             velocity_add: 10,
+            duration_mode: "scale".into(),
+            duration_scale: 50.0,
+            duration_note: "1/16".into(),
+            duration_gap: 0,
             rtp_velocity: 0,
             rtp_transpose: 0,
             rtp_duration: 100.0,
@@ -88,6 +105,8 @@ impl Default for OpsState {
             rtp_targets: Vec::new(),
             rtp_loaded: None,
             identify_bars: 1,
+            offset_drag: None,
+            offset_drag_void: false,
         }
     }
 }
@@ -120,9 +139,17 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     time_ops(app, ctx);
     midi_ops(app, ctx);
     rtp(app, ctx);
+    midi_track_offsets(app, ctx);
 }
 
 impl OpsState {
+    /// An offset being dragged belongs to the old session's track (the new one can have the same id), or to a track
+    /// Undo or Redo may have replaced by another with its id. The drag itself goes on until the pointer is let go,
+    /// but it sets nothing.
+    pub(crate) fn forget_offset_drag(&mut self) {
+        self.offset_drag_void |= self.offset_drag.take().is_some();
+    }
+
     pub(crate) fn clear_beat_analysis_range(&mut self) {
         self.beat_start.clear();
         self.beat_end.clear();
@@ -261,7 +288,7 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
             }
         }
     }
-    egui::Window::new(crate::localization::text("Beat Analysis"))
+    let shown = egui::Window::new(crate::localization::text("Beat Analysis"))
         .id(egui::Id::unique("Beat Analysis"))
         .open(&mut open)
         .default_size(vec2(360.0, 220.0))
@@ -302,6 +329,7 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.label(egui::RichText::new(clip(s, 300)).small());
             }
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_beat_detective = open;
 }
 
@@ -327,7 +355,7 @@ fn tempo_ops(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    egui::Window::new(crate::localization::text("Tempo Operations"))
+    let shown = egui::Window::new(crate::localization::text("Tempo Operations"))
         .id(egui::Id::unique("Tempo Operations"))
         .open(&mut open)
         .default_size(vec2(360.0, 200.0))
@@ -359,6 +387,7 @@ fn tempo_ops(app: &mut SoundApp, ctx: &egui::Context) {
                 result_line(ui, &r);
             }
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_tempo_ops = open;
 }
 
@@ -369,7 +398,7 @@ fn time_ops(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    egui::Window::new(crate::localization::text("Time Operations"))
+    let shown = egui::Window::new(crate::localization::text("Time Operations"))
         .id(egui::Id::unique("Time Operations"))
         .open(&mut open)
         .default_size(vec2(360.0, 200.0))
@@ -415,7 +444,23 @@ fn time_ops(app: &mut SoundApp, ctx: &egui::Context) {
                 result_line(ui, &r);
             }
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_time_ops = open;
+}
+
+/// The ways Change Duration sets the lengths, each with its name in the window.
+const DURATION_MODES: [(&str, &str); 3] = [("scale", "scale"), ("set", "set length"), ("legato", "extend to next note")];
+
+/// The lengths Change Duration sets, in ticks (960 per quarter note).
+const NOTE_LENGTHS: [(&str, i64); 7] = [("1/1", 3840), ("1/2", 1920), ("1/4", 960), ("1/8", 480), ("1/8t", 320), ("1/16", 240), ("1/32", 120)];
+
+/// The parameters of `event.change_duration` for what the window shows.
+fn duration_params(ops: &OpsState) -> Value {
+    match ops.duration_mode.as_str() {
+        "set" => json!({"set": NOTE_LENGTHS.iter().find(|(note, _)| *note == ops.duration_note).map_or(240, |(_, ticks)| *ticks)}),
+        "legato" => json!({"legato": ops.duration_gap}),
+        _ => json!({"scale": ops.duration_scale / 100.0}),
+    }
 }
 
 fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
@@ -423,7 +468,7 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    egui::Window::new(crate::localization::text("MIDI Operations"))
+    let shown = egui::Window::new(crate::localization::text("MIDI Operations"))
         .id(egui::Id::unique("MIDI Operations"))
         .open(&mut open)
         .default_size(vec2(360.0, 220.0))
@@ -431,7 +476,7 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
             egui::ComboBox::from_label(crate::localization::text("Operation")).selected_text(crate::localization::text(&app.ops.midi_op)).show_ui(
                 ui,
                 |ui| {
-                    for c in ["quantize", "transpose", "change velocity", "flatten performance", "restore performance"] {
+                    for c in ["quantize", "transpose", "change velocity", "change duration", "flatten performance", "restore performance"] {
                         ui.selectable_value(&mut app.ops.midi_op, c.to_string(), crate::localization::text(c));
                     }
                 },
@@ -452,6 +497,35 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
                 "change velocity" => {
                     ui.add(egui::Slider::new(&mut app.ops.velocity_add, -127..=127).text(crate::localization::text("Add")));
                 }
+                "change duration" => {
+                    let current = DURATION_MODES.iter().find(|(mode, _)| *mode == app.ops.duration_mode).unwrap_or(&DURATION_MODES[0]).1;
+                    egui::ComboBox::from_label(crate::localization::text("Change")).selected_text(crate::localization::text(current)).show_ui(
+                        ui,
+                        |ui| {
+                            for (mode, label) in DURATION_MODES {
+                                ui.selectable_value(&mut app.ops.duration_mode, mode.to_string(), crate::localization::text(label));
+                            }
+                        },
+                    );
+                    match app.ops.duration_mode.as_str() {
+                        "set" => {
+                            egui::ComboBox::from_label(crate::localization::text("Length")).selected_text(app.ops.duration_note.clone()).show_ui(
+                                ui,
+                                |ui| {
+                                    for (note, _) in NOTE_LENGTHS {
+                                        ui.selectable_value(&mut app.ops.duration_note, note.to_string(), note);
+                                    }
+                                },
+                            );
+                        }
+                        "legato" => {
+                            ui.add(egui::Slider::new(&mut app.ops.duration_gap, 0..=480).text(crate::localization::text("Gap (ticks)")));
+                        }
+                        _ => {
+                            ui.add(egui::Slider::new(&mut app.ops.duration_scale, 10.0..=400.0).text(crate::localization::text("Length %")));
+                        }
+                    }
+                }
                 _ => {}
             }
             ui.label(egui::RichText::new(crate::localization::text("Applies to the selected MIDI clips (or those under the selection).")).small());
@@ -461,12 +535,14 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
                         .run("event.quantize", json!({"grid": app.ops.quant_grid, "strength": app.ops.quant_strength, "swing": app.ops.quant_swing})),
                     "transpose" => app.run("event.transpose", json!({"semitones": app.ops.transpose})),
                     "change velocity" => app.run("event.change_velocity", json!({"add": app.ops.velocity_add})),
+                    "change duration" => app.run("event.change_duration", duration_params(&app.ops)),
                     "flatten performance" => app.run("event.flatten_performance", json!({})),
                     _ => app.run("event.restore_performance", json!({})),
                 };
                 result_line(ui, &r);
             }
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_midi_ops = open;
 }
 
@@ -477,7 +553,7 @@ fn rtp(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let targets = app.engine.target_tracks();
     sync_rtp_form(&mut app.ops, app.engine.session(), targets, ctx.dragged_id().is_some());
-    egui::Window::new(crate::localization::text("MIDI Real-Time Properties"))
+    let shown = egui::Window::new(crate::localization::text("MIDI Real-Time Properties"))
         .id(egui::Id::unique("MIDI Real-Time Properties"))
         .open(&mut open)
         .default_size(vec2(340.0, 200.0))
@@ -507,7 +583,129 @@ fn rtp(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             });
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_rtp = open;
+}
+
+/// MIDI Track Offsets window: how much later (or earlier) each MIDI and instrument track plays, in
+/// samples, with the same in milliseconds beside it.
+fn midi_track_offsets(app: &mut SoundApp, ctx: &egui::Context) {
+    let mut open = app.ui.show_midi_offsets;
+    // A dropped drag is over once the pointer is let go.
+    if !ctx.input(|i| i.pointer.any_down()) {
+        app.ops.offset_drag_void = false;
+    }
+    if !open {
+        app.ops.forget_offset_drag();
+        return;
+    }
+    let s = app.engine.session();
+    let rate = s.sample_rate;
+    let rows: Vec<_> = s
+        .tracks
+        .iter()
+        .filter(|t| t.kind.is_midi())
+        .map(|t| (t.id, t.name.clone(), s.edit.value(&format!("midi.offset.{}", t.id.0), 0.0) as Samples))
+        .collect();
+    // Its track is gone: another one can get the same id later.
+    if app.ops.offset_drag.is_some_and(|(track, _)| rows.iter().all(|(id, ..)| *id != track)) {
+        app.ops.forget_offset_drag();
+    }
+    let shown = egui::Window::new(crate::localization::text("MIDI Track Offsets"))
+        .id(egui::Id::unique("MIDI Track Offsets"))
+        .open(&mut open)
+        .default_size(vec2(400.0, 260.0))
+        .show(ctx, |ui| {
+            if rows.is_empty() {
+                ui.label(crate::localization::text("This session has no MIDI or instrument tracks."));
+                return;
+            }
+            // An outline tells the fields and the button from the plain text, in the light theme above all.
+            ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, Tokens::current().text_dim);
+            ui.label(crate::localization::text("A negative offset plays the track earlier, a positive one later."));
+            let any = rows.iter().any(|(_, _, offset)| *offset != 0);
+            let reset = ui.add_enabled(any, egui::Button::new(crate::localization::text("Reset All"))).clicked();
+            if reset {
+                for (id, ..) in rows.iter().filter(|(_, _, offset)| *offset != 0) {
+                    let _ = app.run("event.midi_track_offsets", json!({"track": id.0, "offset": 0}));
+                }
+            }
+            ui.separator();
+            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                egui::Grid::new("midi_track_offsets").num_columns(3).striped(true).spacing(vec2(16.0, 6.0)).show(ui, |ui| {
+                    for heading in ["Track", "Samples", "Milliseconds"] {
+                        ui.label(egui::RichText::new(crate::localization::text(heading)).strong());
+                    }
+                    ui.end_row();
+                    for (id, name, offset) in &rows {
+                        let entered = midi_offset_row(ui, app, *id, name, *offset, rate);
+                        // The click on Reset All also ends typing in a field: the reset wins.
+                        if let Some(value) = entered.filter(|_| !reset) {
+                            let _ = app.run("event.midi_track_offsets", json!({"track": id.0, "offset": value}));
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+    crate::panels::escape_window(ctx, &shown, &mut open);
+    app.ui.show_midi_offsets = open;
+}
+
+/// One track's row. Returns a newly typed or dragged offset for the track.
+fn midi_offset_row(
+    ui: &mut egui::Ui,
+    app: &mut SoundApp,
+    id: soundcraft_model::TrackId,
+    name: &str,
+    offset: Samples,
+    rate: SampleRate,
+) -> Option<Samples> {
+    ui.scope(|ui| {
+        ui.set_max_width(180.0);
+        ui.add(egui::Label::new(name).truncate());
+    });
+    let dragged = app.ops.offset_drag.filter(|(track, _)| *track == id).map(|(_, value)| value);
+    let mut value = dragged.unwrap_or(offset);
+    let limit = rate.samples(MIDI_OFFSET_SECONDS);
+    let field = ui
+        .push_id(id.0, |ui| {
+            let size = vec2(90.0, ui.spacing().interact_size.y);
+            // The same layout as `add_sized`, so the field is the first widget of its own `Ui` and its id is known here.
+            let layout = egui::Layout::centered_and_justified(ui.layout().main_dir());
+            ui.allocate_ui_with_layout(size, layout, |ui| {
+                // A drag of this field moves 1 ms in 4 points; an arrow key or a screen reader's step (which also
+                // use the speed) moves one sample, even while another widget is being dragged.
+                let own_drag = ui.ctx().is_being_dragged(ui.next_auto_id());
+                let speed = if own_drag { rate.samples(0.001) as f64 / 4.0 } else { 1.0 };
+                // An offset from a session file can lie outside the range: only one entered here is held to it.
+                let field = egui::DragValue::new(&mut value).range(-limit..=limit).clamp_existing_to_range(false);
+                ui.add(field.speed(speed).update_while_editing(false))
+            })
+            .inner
+        })
+        .inner
+        .accessible_name(crate::localized_format!("Offset in samples: {track}", track = name));
+    // The drag was dropped (another session, or Undo or Redo): it sets nothing, and egui is told to end it.
+    let voided = app.ops.offset_drag_void;
+    if voided {
+        if field.dragged() {
+            ui.ctx().stop_dragging();
+        }
+        value = offset;
+    }
+    let dragging = !voided && field.dragged();
+    if dragging {
+        app.ops.offset_drag = Some((id, value));
+    } else if dragged.is_some() {
+        app.ops.offset_drag = None;
+        // Escape ends a drag with the button still held: the offset stays as it was.
+        if ui.input(|i| i.pointer.primary_down() || i.key_pressed(egui::Key::Escape)) {
+            value = offset;
+        }
+    }
+    ui.label(crate::localized_format!("{ms:.2} ms", ms = rate.seconds(value) * 1000.0));
+    (!dragging && value != offset).then_some(value)
 }
 
 /// Which of the form's controls the user changed this frame.
@@ -587,6 +785,40 @@ mod tests {
         assert_eq!(clip("é".repeat(160), 160), "é".repeat(160));
     }
 
+    /// The menu item and its shortcut open the window on Change Duration, and only Apply changes the notes.
+    #[test]
+    fn change_duration_asks_before_it_changes_the_notes() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"kind": "instrument"})).unwrap();
+        let t = app.engine.session().tracks.last().unwrap().id;
+        let notes = json!([{"pitch": 60, "start_ticks": 0, "length_ticks": 200}, {"pitch": 62, "start_ticks": 960, "length_ticks": 200}]);
+        app.run("event.retrospective_record", json!({"track": t.0, "notes": notes})).unwrap();
+        let clip = app.engine.session().track(t).unwrap().clips()[0].clone();
+        app.run("edit.select", json!({"tracks": [t.0], "start": clip.start, "end": clip.end(), "clips": [clip.id.0]})).unwrap();
+        let first_length = |app: &SoundApp| match &app.engine.session().track(t).unwrap().clips()[0].content {
+            soundcraft_model::ClipContent::Midi { sequence } => sequence.notes[0].length,
+            _ => panic!("a MIDI clip"),
+        };
+        let path = "Event > MIDI Operations > Change Duration...";
+        let id = crate::menus::command_for_path(path, &crate::menus::ui_aliases()).unwrap();
+        crate::menus::invoke_menu(&mut app, &id, path);
+        assert!(std::mem::take(&mut app.ui.show_midi_ops), "from the menu");
+        assert!(crate::menus::invoke_shortcut_dialog(&mut app, &id) && app.ui.show_midi_ops, "from its shortcut");
+        assert_eq!(first_length(&app), 200, "nothing changes before Apply");
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .build_ui_state(|ui, app: &mut SoundApp| midi_ops(app, ui.ctx()), app);
+        for (mode, length) in [("scale", 100), ("set", 480), ("legato", 950)] {
+            let ops = &mut h.state_mut().ops;
+            (ops.duration_mode, ops.duration_scale, ops.duration_note, ops.duration_gap) = (mode.into(), 50.0, "1/8".into(), 10);
+            h.run_steps(2);
+            h.get_by_label("Apply").click();
+            h.run_steps(2);
+            assert_eq!(first_length(h.state()), length, "{mode}");
+        }
+    }
+
     #[test]
     fn stretch_uses_start_over_end_and_scale_uses_end_over_start() {
         let (id, p) = tempo_ops_apply("stretch", 120.0, 60.0);
@@ -602,6 +834,34 @@ mod tests {
         let (id, p) = tempo_ops_apply("linear", 100.0, 140.0);
         assert_eq!(id, "event.tempo_linear");
         assert_eq!(p["end_bpm"], 140.0);
+    }
+
+    /// The menu item opens the window on Change Velocity, and only Apply changes the notes.
+    #[test]
+    fn change_velocity_from_the_menu_opens_the_window() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"kind": "instrument"})).unwrap();
+        let t = app.engine.session().tracks.last().unwrap().id;
+        app.run("event.retrospective_record", json!({"track": t.0, "notes": [{"pitch": 60, "start_ticks": 0, "velocity": 50}]})).unwrap();
+        let clip = app.engine.session().track(t).unwrap().clips()[0].clone();
+        app.run("edit.select", json!({"tracks": [t.0], "start": clip.start, "end": clip.end(), "clips": [clip.id.0]})).unwrap();
+        let before = app.engine.undo_history().len();
+        let path = "Event > MIDI Operations > Change Velocity...";
+        let id = crate::menus::command_for_path(path, &crate::menus::ui_aliases()).unwrap();
+        crate::menus::invoke_menu(&mut app, &id, path);
+        assert!(std::mem::take(&mut app.ui.show_midi_ops));
+        assert!(crate::menus::invoke_shortcut_dialog(&mut app, &id) && app.ui.show_midi_ops, "from a shortcut");
+        assert_eq!(app.engine.undo_history().len(), before, "nothing changes before Apply");
+        app.ops.velocity_add = 20;
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .build_ui_state(|ui, app: &mut SoundApp| midi_ops(app, ui.ctx()), app);
+        h.run_steps(2);
+        h.get_by_label("Apply").click();
+        h.run_steps(2);
+        let soundcraft_model::ClipContent::Midi { sequence } = &h.state().engine.session().track(t).unwrap().clips()[0].content else { panic!() };
+        assert_eq!(sequence.notes[0].velocity, 70);
     }
 
     /// Scale works on the edit selection, as the window says. Without one it changes the whole session, and the window
@@ -641,6 +901,47 @@ mod tests {
         assert_eq!(rtp_params(RtpChanged::default(), &ops), None, "no control moved, no command");
     }
 
+    /// The menu items that need a value open the window on their own operation. Before, they ran without one and failed.
+    #[test]
+    fn time_operation_menu_items_open_the_window_on_their_operation() {
+        use egui_kittest::kittest::Queryable;
+        for (leaf, op) in [("Move Song Start...", "move song start"), ("Insert Time...", "insert")] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            // (something for the inserted time to move)
+            app.run("markers.add", json!({"name": "Verse", "start": 144_000})).unwrap();
+            app.run("track.new", json!({"kind": "audio"})).unwrap();
+            app.engine.session_mut().edit.selection = soundcraft_time::Range::point(96_000);
+            app.ops.time_op = "cut".into();
+            let before = app.engine.undo_history();
+            let path = format!("Event > Time Operations > {leaf}");
+            let id = crate::menus::command_for_path(&path, &crate::menus::ui_aliases()).unwrap();
+            crate::menus::invoke_menu(&mut app, &id, &path);
+            assert!(std::mem::take(&mut app.ui.show_time_ops), "{leaf}");
+            assert!(crate::menus::invoke_shortcut_dialog(&mut app, &id) && app.ui.show_time_ops, "{leaf} from a shortcut");
+            assert_eq!(app.ops.time_op, op);
+            assert_eq!(app.engine.undo_history(), before, "nothing changes before Apply");
+            let mut h = egui_kittest::Harness::builder()
+                .with_context_setup(crate::framework::install_headless)
+                .build_ui_state(|ui, app: &mut SoundApp| time_ops(app, ui.ctx()), app);
+            h.run_steps(2);
+            h.get_by_label("Apply").click();
+            h.run_steps(2);
+            assert_eq!(h.state().engine.undo_history().len(), before.len() + 1, "{leaf}");
+        }
+    }
+
+    /// With time selected, Insert Time knows how much to insert and does it at once.
+    #[test]
+    fn insert_time_from_the_menu_takes_the_selection() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"kind": "audio"})).unwrap();
+        app.run("markers.add", json!({"name": "Verse", "start": 96_000})).unwrap();
+        app.engine.session_mut().edit.selection = soundcraft_time::Range::new(0, 48_000);
+        crate::menus::invoke_menu(&mut app, "event.insert_time", "Event > Time Operations > Insert Time...");
+        assert!(!app.ui.show_time_ops);
+        assert_eq!(app.engine.session().markers[0].start, 144_000);
+    }
+
     /// The form reads the target's own values when the window opens or the selection changes.
     #[test]
     fn the_rtp_form_shows_the_target_tracks_values() {
@@ -650,6 +951,38 @@ mod tests {
         e.execute("event.midi_rtp", &json!({"track": t.0, "velocity": -12, "transpose": 7, "duration": 50.0, "delay": 480})).unwrap();
         assert_eq!(rtp_form_values(e.session(), &[]), (0, 0, 100.0, 0), "no target: the neutral defaults");
         assert_eq!(rtp_form_values(e.session(), &[t]), (-12, 7, 50.0, 480));
+    }
+
+    /// Each menu item opens the window on its own operation, and Apply runs that one. Before, they ran without a tempo.
+    #[test]
+    fn tempo_operation_menu_items_open_the_window_on_their_operation() {
+        use egui_kittest::kittest::Queryable;
+        for (leaf, command) in [
+            ("Constant...", "event.tempo_constant"),
+            ("Linear...", "event.tempo_linear"),
+            ("Parabolic...", "event.tempo_parabolic"),
+            ("S-Curve...", "event.tempo_s_curve"),
+            ("Scale...", "event.tempo_scale"),
+            ("Stretch...", "event.tempo_stretch"),
+        ] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.engine.session_mut().edit.selection = soundcraft_time::Range::new(96_000, 192_000);
+            let before = app.engine.undo_history().len();
+            let path = format!("Event > Tempo Operations > {leaf}");
+            let id = crate::menus::command_for_path(&path, &crate::menus::ui_aliases()).unwrap();
+            crate::menus::invoke_menu(&mut app, &id, &path);
+            assert!(std::mem::take(&mut app.ui.show_tempo_ops), "{leaf}");
+            assert!(crate::menus::invoke_shortcut_dialog(&mut app, &id) && app.ui.show_tempo_ops, "{leaf} from a shortcut");
+            assert_eq!(tempo_ops_apply(&app.ops.tempo_curve, 100.0, 120.0).0, command);
+            assert_eq!(app.engine.undo_history().len(), before, "nothing changes before Apply");
+            let mut h = egui_kittest::Harness::builder()
+                .with_context_setup(crate::framework::install_headless)
+                .build_ui_state(|ui, app: &mut SoundApp| tempo_ops(app, ui.ctx()), app);
+            h.run_steps(2);
+            h.get_by_label("Apply").click();
+            h.run_steps(2);
+            assert_eq!(h.state().engine.undo_history().len(), before + 1, "{leaf}");
+        }
     }
 
     /// Undo keeps the same targets but changes their stored values: the form follows.
