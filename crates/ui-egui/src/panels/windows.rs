@@ -496,7 +496,7 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
                 (true, true) => (Color32::from_rgb(60, 90, 130), Color32::WHITE),
             };
             ui.painter().rect_filled(*kr, 2.0, fill);
-            // The key-to-note mappings are shown on the keyboard itself (p.827).
+            // The key-to-note mappings are shown on the keyboard itself.
             if letters && let Some((_, letter)) = p.checked_sub(first).and_then(|i| keys::NOTE_KEYS.get(usize::from(i))) {
                 ui.painter().text(egui::pos2(kr.center().x, kr.max.y - 4.0), egui::Align2::CENTER_BOTTOM, *letter, mono(10.0), text);
             }
@@ -1766,7 +1766,7 @@ mod audio_health_tests {
 mod midi_keyboard_range_tests {
     use super::*;
 
-    /// Wherever Z/X move the computer-key octave (C-2 to C8, Pro Tools p.827), every note it can
+    /// Wherever Z/X move the computer-key octave (C-2 to C8), every note it can
     /// play is drawn, so its letters stay in view; nothing above G8 (127) is drawn.
     #[test]
     fn the_drawn_keys_follow_the_computer_key_octave() {

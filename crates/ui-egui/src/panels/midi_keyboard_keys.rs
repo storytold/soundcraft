@@ -1,7 +1,6 @@
-//! The MIDI Keyboard window's computer keys (#1209). Pro Tools Reference Guide p.827: "if you press A
-//! on your computer keyboard, it plays C; if you press T on the keyboard, it plays F#/Gb", one octave
-//! at a time, moved "from –C2 to C8 using the Z and X keys", with the velocity changed "from 1–127
-//! using the C and V keys".
+//! The MIDI Keyboard window's computer keys (#1209): the letter row plays one octave, A for C, with
+//! the black keys on the row above (T plays F#/Gb); Z and X move that octave from C-2 to C8, and C
+//! and V change the velocity from 1 to 127.
 //!
 //! While the window is open with its Computer Keyboard switch on, these keys (unmodified) play
 //! instead of running a shortcut, whenever the shortcuts would get them; [`takes`] tells `shortcuts::handle` which ones. A note starts when
@@ -167,7 +166,7 @@ pub(crate) fn update(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 super::windows::keyboard_send(app, [0x90, n, velocity(app)]);
                 held.keys.push((key, n));
-                // Keys held together step-enter as a chord at one position (p.1435: the insertion
+                // Keys held together step-enter as a chord at one position (the insertion
                 // point moves on when the note is released).
                 held.stepped |= super::windows::step_add(app, n);
             }
