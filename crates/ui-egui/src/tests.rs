@@ -3710,6 +3710,44 @@ fn a_locate_back_while_touch_is_held_or_in_write_keeps_the_ride() {
     assert_eq!(app.engine.session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
 }
 
+/// Writing on from another place, after a locate or a loop wrap, leaves what plays before that place
+/// as it was: nobody heard it, and nothing was written over it.
+#[test]
+fn a_write_pass_leaves_the_curve_before_a_landing_point_alone() {
+    for jump_to in [1, 12] {
+        let (mut app, _, sec) = kick_ride("write");
+        app.run("transport.locate", json!({"at": 3 * sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 5 s
+        let skipped = [sec / 2, sec * 9 / 10, 10 * sec, sec * 119 / 10];
+        let before = skipped.map(|at| kick_volume(&app, at));
+        app.run("transport.locate", json!({"at": jump_to * sec})).unwrap();
+        play_frames(&mut app, 20);
+        stop_pass(&mut app);
+        for (at, was) in skipped.into_iter().zip(before).filter(|(at, _)| *at < jump_to * sec) {
+            let v = kick_volume(&app, at);
+            assert!((v - was).abs() < 0.1, "a locate to {jump_to} s: {v} at {at} instead of {was}");
+        }
+    }
+
+    // Switched to Write in the middle of a round: the next one starts before anything it wrote.
+    let (mut app, _, sec) = kick_ride("read");
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": 2 * sec, "end": 6 * sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20);
+    app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "write"})).unwrap();
+    play_frames(&mut app, 80); // past the wrap, 1 s into the second round
+    // The lane goes on being written in the second round: a level changed without a fader gesture is recorded.
+    app.run("mix.volume", json!({"track": "Kick", "db": -3.0})).unwrap();
+    play_frames(&mut app, 20);
+    stop_pass(&mut app);
+    let v = kick_volume(&app, sec * 19 / 10);
+    assert!((v - -10.0).abs() < 0.1, "a loop wrap: {v} before the loop instead of -10 dB");
+    let v = kick_volume(&app, sec * 7 / 2);
+    assert!((v - -3.0).abs() < 0.1, "a loop wrap: {v} written in the second round instead of -3 dB");
+}
+
 /// Latch on a fader and a send of one track, then a locate back and Stop: both lanes keep their
 /// ride flat around the stop point.
 #[test]
@@ -4406,6 +4444,16 @@ fn exporting_tracks_as_a_session_stores_the_plugins_settings_first() {
         |e: &soundcraft_engine::Engine| e.session().track(keys).and_then(|t| t.instrument.as_ref()).and_then(|i| i.params.get("cutoff").copied());
     assert_eq!(cutoff(&part), Some(440.0));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Send To picks the folder itself, so the status line says where the score went.
+#[test]
+fn sending_the_score_says_where_the_file_is() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let path = std::env::temp_dir().join(format!("soundcraft-ui-send-score-{}.musicxml", std::process::id()));
+    app.run("file.send_to_sibelius", json!({"path": path, "replace": true})).unwrap();
+    assert!(app.ui.status.contains(path.to_str().unwrap()), "{}", app.ui.status);
+    let _ = std::fs::remove_file(&path);
 }
 
 /// Recover replaces the open session only once its unsaved changes are in an autosave.
