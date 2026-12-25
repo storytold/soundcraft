@@ -171,6 +171,10 @@ pub struct Tokens {
     pub auto_write: Color32,
     pub auto_touch: Color32,
     pub auto_latch: Color32,
+    /// Write, Touch and Latch while the pointer is on their selector, whose face is lighter then.
+    pub auto_write_hover: Color32,
+    pub auto_touch_hover: Color32,
+    pub auto_latch_hover: Color32,
     pub meter_green: Color32,
     pub meter_yellow: Color32,
     pub meter_red: Color32,
@@ -470,6 +474,9 @@ impl Tokens {
         auto_write: Color32::from_rgb(255, 150, 138),
         auto_touch: Color32::from_rgb(230, 170, 50),
         auto_latch: Color32::from_rgb(190, 160, 242),
+        auto_write_hover: Color32::from_rgb(255, 172, 162),
+        auto_touch_hover: Color32::from_rgb(240, 188, 84),
+        auto_latch_hover: Color32::from_rgb(206, 182, 248),
         meter_green: Color32::from_rgb(60, 200, 80),
         meter_yellow: Color32::from_rgb(230, 210, 60),
         meter_red: Color32::from_rgb(230, 50, 40),
@@ -583,6 +590,9 @@ impl Tokens {
         auto_write: Color32::from_rgb(160, 30, 26),
         auto_touch: Color32::from_rgb(116, 72, 0),
         auto_latch: Color32::from_rgb(98, 62, 150),
+        auto_write_hover: Color32::from_rgb(160, 30, 26),
+        auto_touch_hover: Color32::from_rgb(116, 72, 0),
+        auto_latch_hover: Color32::from_rgb(98, 62, 150),
         meter_green: Color32::from_rgb(36, 160, 58),
         meter_yellow: Color32::from_rgb(190, 162, 20),
         meter_red: Color32::from_rgb(195, 42, 35),
@@ -1710,6 +1720,9 @@ mod tests {
             ];
             for mode in [t.auto_read, t.auto_write, t.auto_touch, t.auto_latch] {
                 pairs.extend([("an automation mode in Edit", mode, slot), ("an automation mode in Mix", mode, t.button)]);
+            }
+            for mode in [t.auto_read, t.auto_write_hover, t.auto_touch_hover, t.auto_latch_hover] {
+                pairs.push(("an automation mode under the pointer", mode, t.button_hi));
             }
             for lit in [t.solo, t.mute, t.input, t.accent] {
                 pairs.push(("a lit key", t.text_on(lit), lit));

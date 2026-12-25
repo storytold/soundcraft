@@ -336,6 +336,11 @@ pub(crate) struct SelectorLabels<'a> {
 /// A selector whose accessible name is unique (for example per track), with its current value
 /// published separately in the accessibility tree.
 pub(crate) fn selector_box_named(ui: &mut Ui, width: f32, height: f32, text: &str, color: Color32, labels: SelectorLabels<'_>) -> Response {
+    selector_box_hovering(ui, width, height, text, [color; 2], labels)
+}
+
+/// [`selector_box_named`] whose text is `colors[0]`, or `colors[1]` while the pointer is on it.
+pub(crate) fn selector_box_hovering(ui: &mut Ui, width: f32, height: f32, text: &str, colors: [Color32; 2], labels: SelectorLabels<'_>) -> Response {
     let t = Tokens::current();
     // `text` and `value` can be user-defined route or group names (a bus called "Read"), so they
     // are shown unchanged. Callers pass every label already translated.
@@ -349,6 +354,7 @@ pub(crate) fn selector_box_named(ui: &mut Ui, width: f32, height: f32, text: &st
         info
     });
     key(ui.painter(), r, &resp, key_fill(&resp));
+    let color = colors[usize::from(resp.hovered())];
     let tr = Rect::from_min_max(pos2(r.max.x - height * 0.8, r.min.y), r.max);
     icons::draw(ui.painter(), tr.shrink(height * 0.15), "triangle_down", t.text_dim);
     let text_rect = Rect::from_min_max(r.min + vec2(3.0, 1.0), pos2(tr.left() - 2.0, r.bottom() - 1.0));
