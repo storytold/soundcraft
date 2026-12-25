@@ -183,7 +183,7 @@ craft-ui's widgets from the next frame.
 
 `view.scroll_into_view {"track":"Bass"}` (a track id or name; without it, the first selected
 track) brings the track to the top of the Edit window and the left of the Mix window, the same as
-Scroll Into View in the track name menu. A window not on screen catches up when it is next shown, unless the session is replaced first; a window that has no row for the track (a video track in the Mix, a hidden track, one in a closed folder) keeps the request it already had. With `"reveal":true`, a hidden track, or one in a closed folder, is
+Scroll Into View in the track name menu. A window not on screen catches up when it is next shown, unless the session is replaced or Undo or Redo takes the track away first; a window that has no row for the track (a video track in the Mix, a hidden track, one in a closed folder) keeps the request it already had. With `"reveal":true`, a hidden track, or one in a closed folder, is
 shown first (`track.reveal`), as the Groups list's Tracks submenu does. `track.scroll_to {"track":"Bass"}`
 selects the track and then does the same with `"reveal":true`, so showing a hidden track adds an undo step.
 A track nested in 64 or more folders can't be shown: `track.scroll_to` refuses it and leaves the selection as it was.

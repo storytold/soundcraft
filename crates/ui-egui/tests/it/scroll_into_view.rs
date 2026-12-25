@@ -222,6 +222,23 @@ fn undo_drops_the_scroll_an_offscreen_window_has_waiting_for_a_track_it_removes(
 }
 
 #[test]
+fn undo_of_something_else_leaves_the_scroll_the_mix_has_waiting() {
+    let mut h = harness(20);
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+    let first = plate(&h, "T01").expect("the first strip's name").x;
+    h.state_mut().ui.window = MainWindow::Edit;
+    h.run_steps(4);
+    h.state_mut().run("view.scroll_into_view", json!({"track": "T08"})).unwrap();
+    h.state_mut().run("track.rename", json!({"track": "T02", "name": "Other"})).unwrap();
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+    let now = plate(&h, "T08").expect("T08 on screen").x;
+    assert!((now - first).abs() < 1.0, "T08 is the leftmost strip: at {now}, the first was at {first}");
+}
+
+#[test]
 fn a_hidden_track_leaves_no_scroll_waiting_in_the_mix() {
     let mut h = harness(20);
     h.state_mut().ui.window = MainWindow::Mix;
