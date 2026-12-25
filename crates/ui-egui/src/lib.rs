@@ -641,6 +641,10 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// The output's dropout count ([`soundcraft_playback::Player::dropouts`]) when the record
+    /// pass began, and whether the audio device skipped during the pass that ended last.
+    pass_dropouts: u64,
+    take_skipped: bool,
     pub ui: UiState,
     /// The status text of the last invalid-parameter error from a document edit command, which
     /// a session replacement should clear. A later command error, an explicit status or a

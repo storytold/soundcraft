@@ -336,7 +336,7 @@ pub(crate) struct SignalWatch {
     /// The silence status shown, to go once the signal comes back or the devices open again.
     shown: Option<String>,
     /// The status that said the last take is silent, to go once the devices open again.
-    take_note: Option<String>,
+    pub(super) take_note: Option<String>,
     /// The recorded inputs (device channels) said to deliver only exact zeros now, while recording
     /// (see `SoundApp::watch_recorded_inputs`), and the status that said so.
     quiet: Vec<usize>,

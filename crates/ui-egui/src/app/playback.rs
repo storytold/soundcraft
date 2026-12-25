@@ -243,6 +243,7 @@ impl SoundApp {
     /// recording). `asked` is the selection the Record was asked with, when that is no longer the edit selection.
     fn begin_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>, asked: Option<Range>) {
         self.lost_shown = 0;
+        self.pass_dropouts = self.player.as_ref().map_or(0, soundcraft_playback::Player::dropouts);
         self.begin_midi_take();
         if let Some(p) = &self.player {
             p.set_recording(true);
@@ -410,6 +411,9 @@ impl SoundApp {
         if let Some(r) = &self.recorder {
             r.stop_capture();
         }
+        // An output opened again during the pass counts from zero.
+        let dropouts = self.player.as_ref().map_or(0, soundcraft_playback::Player::dropouts);
+        self.take_skipped = dropouts > self.pass_dropouts || self.recorder.as_ref().is_some_and(soundcraft_playback::record::Recorder::skipped);
         midi_pass
     }
 
@@ -560,6 +564,16 @@ impl SoundApp {
             self.say_silent_take(&name, rate);
         } else if !silent_inputs.is_empty() && !ids.is_empty() {
             self.say_silent_inputs(&silent_inputs);
+        }
+        if std::mem::take(&mut self.take_skipped) && !ids.is_empty() {
+            let note = crate::localization::text("The audio device skipped during this take: what comes after the skip may be out of time.");
+            log::warn!("recording: the audio device skipped during the take");
+            let before = self.ui.status.clone();
+            self.ui.say(format!("{}. {note}", before.trim_end_matches('.')));
+            // A silence message that goes once the devices open again takes this one along.
+            if self.signal.take_note.as_ref() == Some(&before) {
+                self.signal.take_note = Some(self.ui.status.clone());
+            }
         }
     }
 
@@ -2080,6 +2094,44 @@ mod tests {
             assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(96_000, pressed)], "{command}: the take to the press");
             assert!(kept, "{command}: its file stays");
         }
+    }
+
+    /// The status line after a pass whose audio take is `frames` long, with the device having
+    /// skipped during it or not.
+    fn status_after_a_take(name: &str, frames: usize, skipped: bool) -> String {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let take = std::env::temp_dir().join(format!("soundcraft-skipped-take-{name}-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; frames]] };
+        std::fs::write(&take, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+        });
+        app.engine.transport.recording = true;
+        let midi_pass = app.end_capture();
+        assert!(!app.take_skipped, "nothing skipped by itself");
+        app.take_skipped = skipped;
+        app.finish_recording(midi_pass);
+        let _ = std::fs::remove_file(&take);
+        assert!(!app.take_skipped, "the next pass starts without it");
+        assert_eq!(app.ui.announcement == app.ui.status, app.ui.status.contains("skipped"), "a screen reader hears it too");
+        app.ui.status
+    }
+
+    #[test]
+    fn stop_says_when_the_audio_device_skipped_during_the_take() {
+        let clean = status_after_a_take("clean", 48_000, false);
+        let skipped = status_after_a_take("skipped", 48_000, true);
+        assert!(!clean.contains("skipped"), "{clean}");
+        assert!(skipped.starts_with(&clean) && skipped.contains("skipped"), "{skipped}");
+        let nothing = status_after_a_take("nothing", 0, true);
+        assert!(!nothing.contains("skipped"), "no take to be out of time: {nothing}");
     }
 
     /// Record and Return to Zero handled in one go: the pass Record starts is ended by the

@@ -148,6 +148,10 @@ struct Shared {
     ring: CaptureRing,
     /// Samples lost while the ring was full.
     dropped: AtomicUsize,
+    /// Samples the input sent since the take was armed.
+    sent: AtomicUsize,
+    /// The device skipped input during the take ([`Recorder::skipped`]).
+    skipped: AtomicBool,
     /// Input callbacks so far, to tell a device that stopped sending.
     beats: AtomicU64,
     /// Set from the input stream when it can't go on: `GONE` or `BROKEN`.
@@ -178,6 +182,8 @@ impl Shared {
             armed: AtomicBool::new(false),
             ring,
             dropped: AtomicUsize::new(0),
+            sent: AtomicUsize::new(0),
+            skipped: AtomicBool::new(false),
             beats,
             fault,
             failed,
@@ -271,6 +277,19 @@ impl Shared {
         let kept = if *owed == 0 { self.ring.push(data.len(), |i| data.get(i).copied().map_or(0.0, finite)) } else { 0 };
         *owed = owed.saturating_add(data.len() - kept);
         self.dropped.fetch_add(data.len() - kept, Ordering::Relaxed);
+        self.sent.fetch_add(data.len(), Ordering::Relaxed);
+    }
+
+    /// The input stream reported `e`; `settled` is how many samples a take holds before a skip
+    /// counts. An input is often opened just before the take, and some drivers report a skip
+    /// while they start up, when nothing worth keeping has come in yet.
+    fn note_error(&self, e: &cpal::Error, settled: usize) {
+        if crate::devices::stream_lost(e) {
+            let _ = self.fault.compare_exchange(0, GONE, Ordering::Relaxed, Ordering::Relaxed);
+            self.input_latency.lose();
+        } else if e.kind() == cpal::ErrorKind::Xrun && self.armed.load(Ordering::Acquire) && self.sent.load(Ordering::Relaxed) >= settled {
+            self.skipped.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -324,6 +343,7 @@ where
     let chunk = scratch.len();
     let mut owed = 0;
     let (frame, hz) = (usize::from(config.channels).max(1), config.sample_rate);
+    let settled = hz as usize / 10 * frame;
     device.build_input_stream(
         config,
         move |data: &[T], info: &cpal::InputCallbackInfo| {
@@ -350,11 +370,9 @@ where
             crate::mark_audio_thread();
             // cpal 0.18 reports every operation through one error type; a device that went away
             // or a stream that must be rebuilt (`StreamInvalidated`) stops capture.
-            // `DeviceChanged` (a rerouted default device) and an xrun are not faults.
-            if crate::devices::stream_lost(&e) {
-                let _ = errors.fault.compare_exchange(0, GONE, Ordering::Relaxed, Ordering::Relaxed);
-                errors.input_latency.lose();
-            }
+            // `DeviceChanged` (a rerouted default device) and an xrun are not faults; an xrun
+            // during a take is remembered for when it ends.
+            errors.note_error(&e, settled);
             log::warn!("input stream error: {e}");
         },
         None,
@@ -546,6 +564,8 @@ impl Recorder {
         let ring = &self.shared.ring;
         ring.tail.store(ring.head.load(Ordering::Acquire), Ordering::Release);
         *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.shared.sent.store(0, Ordering::Relaxed);
+        self.shared.skipped.store(false, Ordering::Relaxed);
         self.shared.armed.store(true, Ordering::Release);
         let (shared, channels) = (Arc::clone(&self.shared), self.channels);
         match std::thread::Builder::new().name("take writer".into()).spawn(move || write_takes(&shared, takes, channels)) {
@@ -672,6 +692,12 @@ impl Recorder {
     pub fn lost_ms(&self) -> u64 {
         let frames = self.shared.dropped.load(Ordering::Relaxed) / self.channels.max(1);
         (frames as u64).saturating_mul(1000) / u64::from(self.sample_rate.max(1))
+    }
+
+    /// True when the device reported that it skipped input during the current or last take. The
+    /// skipped part is missing from the take, so what follows it comes too early.
+    pub fn skipped(&self) -> bool {
+        self.shared.skipped.load(Ordering::Relaxed)
     }
 
     /// Stops taking in input from now on, without ending the take: the writer finishes what was
@@ -986,6 +1012,44 @@ mod tests {
         let bits = |channels: &[Vec<f32>]| channels.iter().map(|c| c.iter().map(|s| s.to_bits()).collect::<Vec<_>>()).collect::<Vec<_>>();
         assert_eq!(bits(&decode(&path)), bits(&expected));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_skip_inside_a_take_marks_it() {
+        let shared = Shared::new(CaptureRing::new(64), 1);
+        let mut owed = 0;
+        let xrun = || cpal::Error::with_message(cpal::ErrorKind::Xrun, "test");
+        let marked = |s: &Shared| s.skipped.load(Ordering::Relaxed);
+        shared.note_error(&xrun(), 4);
+        assert!(!marked(&shared), "not recording yet");
+        shared.armed.store(true, Ordering::Release);
+        shared.capture(&[0.5; 2], &mut owed);
+        shared.note_error(&xrun(), 4);
+        assert!(!marked(&shared), "the input is still starting up");
+        shared.capture(&[0.5; 2], &mut owed);
+        shared.note_error(&cpal::Error::with_message(cpal::ErrorKind::DeviceChanged, "test"), 4);
+        assert!(!marked(&shared), "a rerouted device is not a skip");
+        shared.armed.store(false, Ordering::Release);
+        shared.note_error(&xrun(), 4);
+        assert!(!marked(&shared), "the take has ended");
+        shared.armed.store(true, Ordering::Release);
+        shared.note_error(&xrun(), 4);
+        assert!(marked(&shared));
+        assert_eq!(shared.fault.load(Ordering::Relaxed), 0, "the take goes on");
+    }
+
+    #[test]
+    fn a_new_take_forgets_the_skip_of_the_one_before() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(64), 1));
+        let mut r = recorder(&shared);
+        r.arm(Vec::new(), ONE_FILE).unwrap();
+        shared.capture(&[0.5; 4], &mut 0);
+        shared.note_error(&cpal::Error::with_message(cpal::ErrorKind::Xrun, "test"), 4);
+        r.finish();
+        assert!(r.skipped(), "still known once the take is finished");
+        r.arm(Vec::new(), ONE_FILE).unwrap();
+        assert!(!r.skipped());
+        r.finish();
     }
 
     #[test]

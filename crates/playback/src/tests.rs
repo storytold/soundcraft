@@ -545,6 +545,7 @@ fn underruns_and_late_callbacks_are_counted_until_taken() {
     assert!(!f.gone.load(Ordering::Relaxed), "an underrun is not a lost device");
     assert_eq!(f.take_health(), h);
     assert_eq!(f.health(), AudioHealth::default());
+    assert_eq!(f.dropouts(), 2, "a recording's own count goes on");
     f.note_callback(Duration::from_millis(2), 512, 48_000.0);
     assert_eq!(f.health().callbacks, 1);
     assert!(!f.note_stream_error(&error(cpal::ErrorKind::DeviceNotAvailable)), "a lost device is not an underrun");
