@@ -199,4 +199,10 @@ impl Plugin for ChannelStrip {
         }
         gr
     }
+
+    fn resume(&mut self) {
+        self.gate.resume();
+        self.comp.resume();
+        self.eq.reset();
+    }
 }

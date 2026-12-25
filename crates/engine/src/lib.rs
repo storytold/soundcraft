@@ -28,6 +28,8 @@ mod live;
 pub use io::managed;
 pub mod no_input;
 pub mod plugin_catalog;
+pub mod plugin_scan;
+pub mod record_safe;
 pub mod score;
 mod selection_repeat;
 mod undo_options;
@@ -647,6 +649,9 @@ pub struct Engine {
     /// The host searches for missing recordings in the background after opening a session.
     #[cfg(any(unix, windows))]
     pub defer_catalog: bool,
+    /// What plugins were doing when an earlier run ended without quitting (`plugins.last_crash`). The desktop
+    /// app fills it at launch.
+    pub plugin_crashes: Vec<soundcraft_dsp::plugin_activity::Note>,
     doc: Arc<Session>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
@@ -710,6 +715,8 @@ pub struct Engine {
     /// The document the tap series' undo step restores and the one its last change left: later taps join that step
     /// while it is the last one and the document hasn't changed since, apart from navigation.
     tap_step: Option<(Arc<Session>, Arc<Session>)>,
+    /// The notes being moved step by step (see `midi.notes_move`).
+    note_steps: Option<cmd::NoteSteps>,
     /// The tick of the tempo change the current tap series sets; a tap that lands on another one starts a new series.
     tap_event: Option<i64>,
     /// The undo label the running command chose for this call (see [`Engine::name_undo`]).
@@ -745,6 +752,8 @@ pub struct Engine {
     /// The user's favorite and hidden plugins (`plugins.*`), kept beside the other per-user
     /// settings rather than in the session.
     pub(crate) plugin_marks: plugin_catalog::PluginMarks,
+    /// The plugin scan running in the background, and what the last one read.
+    pub(crate) plugin_scan: plugin_scan::PluginScan,
     /// The app's settings folder ([`Engine::set_settings_dir`]).
     settings_dir: Option<std::path::PathBuf>,
     /// The heights Zoom Toggle fits tracks to (see `shown_height`).
@@ -893,6 +902,7 @@ impl Engine {
             catalog_index: None,
             #[cfg(any(unix, windows))]
             defer_catalog: false,
+            plugin_crashes: Vec::new(),
             saved: Arc::clone(&doc),
             doc,
             undo: Vec::new(),
@@ -927,6 +937,7 @@ impl Engine {
             merge_backup: None,
             tap_times: Vec::new(),
             tap_step: None,
+            note_steps: None,
             tap_event: None,
             undo_name: None,
             merge_start: None,
@@ -942,6 +953,7 @@ impl Engine {
             temporary_plugins: true,
             serial: next_session_serial(),
             plugin_marks: plugin_catalog::PluginMarks::default(),
+            plugin_scan: plugin_scan::PluginScan::default(),
             settings_dir: None,
             zoom_fit: ZoomFit::default(),
             file_audio: Default::default(),
@@ -999,6 +1011,27 @@ impl Engine {
     /// catalog reads it again when this moves, whoever made the change: a panel, a script or an agent.
     pub fn plugin_changes(&self) -> u64 {
         self.plugin_marks.changes().wrapping_add(soundcraft_clap_host::published_version()).wrapping_add(soundcraft_vst3_host::published_version())
+    }
+
+    /// How far the plugin scan `plugins.scan` runs in the background got, and what the last one read. Never waits.
+    pub fn plugin_scan_status(&mut self) -> plugin_scan::PluginScanStatus {
+        self.plugin_scan.status()
+    }
+
+    /// Why a background plugin scan can't start for this caller now, if it can't.
+    pub fn plugin_scan_blocked(&self) -> Option<plugin_scan::ScanBlocked> {
+        use plugin_catalog::Format;
+        if cfg!(target_arch = "wasm32") {
+            return Some(plugin_scan::ScanBlocked::Unavailable);
+        }
+        // Before the switches, which a confined caller may not be allowed to read.
+        if file_access::current().is_some() {
+            return Some(plugin_scan::ScanBlocked::Confined);
+        }
+        let marks = self.plugin_marks.in_force();
+        let units = cfg!(target_os = "macos") && marks.format_on(Format::Au);
+        let off = !marks.format_on(Format::Clap) && !marks.format_on(Format::Vst3) && !units;
+        off.then_some(plugin_scan::ScanBlocked::FormatsOff)
     }
 
     /// Hands over audio [`io::decode_import`] made off the UI thread: the next `file.import_audio`
@@ -1184,6 +1217,7 @@ impl Engine {
         self.last_selection = None;
         self.tap_times.clear();
         self.tap_step = None;
+        self.note_steps = None;
         self.tap_event = None;
         self.zoom_fit = ZoomFit::default();
         self.file_audio.borrow_mut().clear();
@@ -1521,7 +1555,8 @@ impl Engine {
     }
 
     /// Undo and Redo must not restore live input states captured in document snapshots. A track
-    /// absent from the current document comes back safe rather than inheriting a historical arm.
+    /// absent from the current document comes back safe rather than inheriting a historical arm, and
+    /// one the restored document has in Record Safe leaves record.
     fn keep_runtime_track_states(&mut self, from: &Session) {
         let states: std::collections::HashMap<_, _> = from
             .tracks
@@ -1529,7 +1564,11 @@ impl Engine {
             .filter(|track| track.mixer.record_arm || track.mixer.input_monitor)
             .map(|track| (track.id, (track.mixer.record_arm, track.mixer.input_monitor)))
             .collect();
-        let state = |id| states.get(&id).copied().unwrap_or((false, false));
+        let safe: std::collections::HashSet<_> = states.keys().copied().filter(|id| record_safe::is_on(&self.doc, *id)).collect();
+        let state = |id| {
+            let (armed, monitored) = states.get(&id).copied().unwrap_or((false, false));
+            (armed && !safe.contains(&id), monitored)
+        };
         // Keep shared snapshots untouched when the restored flags already match.
         if self.doc.tracks.iter().all(|track| (track.mixer.record_arm, track.mixer.input_monitor) == state(track.id)) {
             return;
@@ -1608,9 +1647,20 @@ impl Engine {
     /// tracks (New, Duplicate, Delete, Create Click Track, Split into Mono, Extract MIDI, Move to
     /// New Folder, Merge into Stereo, Commit, Bounce) wait for Stop. An import onto new tracks still adds tracks; none is taken away.
     /// An undo or redo that would take a track away waits for Stop too: it may be one being
-    /// recorded, or one whose take ended during the pass. Undoing an earlier step that leaves the
-    /// tracks, such as the previous take, goes on.
+    /// recorded, or one whose take ended during the pass. So does one that would change a track's
+    /// active playlist (New Playlist, an earlier loop take), and choosing another playlist, Toggle
+    /// Recent Playlist or Show Target Playlist: the take would land on the playlist shown then,
+    /// over what is there. New Playlist and Duplicate Playlist go on: the take lands on the new
+    /// playlist and the one before keeps what it holds. Any
+    /// track counts, as the engine doesn't know which tracks the pass records. Undoing an earlier
+    /// step that leaves the tracks and the playlist each one shows, such as the previous take, goes on.
+    /// Play Edit, Play Timeline and Half-Speed Playback wait as well: they start playback over at a selection, and the take
+    /// would stop at its end. They join the requests that still wait for the host, so a take that one of those ends doesn't
+    /// hold them up.
     pub fn blocked_while_recording(&self, id: &str) -> bool {
+        if matches!(id, "transport.play_selection" | "edit.play_timeline" | "transport.half_speed") {
+            return self.records_on();
+        }
         if !self.transport.recording {
             return false;
         }
@@ -1619,15 +1669,33 @@ impl Engine {
             "track.new" | "track.duplicate" | "track.delete" => true,
             "track.create_click" | "track.split_into_mono" | "track.extract_midi" | "track.move_to_new_folder" => true,
             "track.merge_to_stereo" | "track.commit" | "track.bounce" => true,
-            "edit.undo" => self.undo.last().is_some_and(|h| self.removes_a_track(&h.doc)),
-            "edit.redo" => self.redo.last().is_some_and(|h| self.removes_a_track(&h.doc)),
+            "track.playlist_select" | "track.toggle_recent_playlist" | "track.show_target_playlist" => true,
+            "edit.undo" => self.undo.last().is_some_and(|h| self.changes_a_take_target(&h.doc)),
+            "edit.redo" => self.redo.last().is_some_and(|h| self.changes_a_take_target(&h.doc)),
             _ => false,
         }
     }
 
-    /// Whether going to the document `to` would take away a track.
-    fn removes_a_track(&self, to: &Session) -> bool {
-        self.doc.tracks.iter().any(|t| to.track(t.id).is_none())
+    /// Whether a take runs once the requests already waiting for the host have run.
+    pub(crate) fn records_on(&self) -> bool {
+        use TransportRequest as R;
+        self.transport_requests.iter().fold(self.transport.recording, |recording, r| match r {
+            R::Record | R::RecordInto(_) => !recording,
+            R::Stop | R::Pause | R::TogglePlay | R::ResetSession => false,
+            // A jump ends the take. A cue leaves it running.
+            R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => false,
+            _ => recording,
+        })
+    }
+
+    /// Whether going to the document `to` would take away a track or change its active playlist.
+    /// A playlist keeps no id: one at another index with the same name and the same clips (clip
+    /// ids are unique) is the same playlist, moved by deleting an unused one before it.
+    fn changes_a_take_target(&self, to: &Session) -> bool {
+        self.doc.tracks.iter().any(|t| {
+            to.track(t.id)
+                .is_none_or(|x| x.active_playlist != t.active_playlist && x.playlists.get(x.active_playlist) != t.playlists.get(t.active_playlist))
+        })
     }
 
     /// Run a command by id. Never panics: escaped panics become `EngineError::Internal` and the
@@ -1683,9 +1751,10 @@ impl Engine {
         let locates = !spec.undoable
             && self.merge_hold.is_some()
             && self.transport_requests.get(side_effects.2.len()..).is_some_and(|new| new.iter().any(|r| r.moves_playhead()));
-        if copied && !locates {
+        if result.is_ok() && copied && !locates {
             // Only a command that asks for the document ends a gesture, so Stop doesn't split the pass it ends. One that
-            // left it equal does too: it is in the journal, and a cancel must not go back to before it.
+            // left it equal does too: it is in the journal, and a cancel must not go back to before it. One that fails
+            // doesn't: what it did is taken back below.
             self.merge_key = None;
             self.merge_start = None;
         }
@@ -1742,7 +1811,7 @@ impl Engine {
                 // Commands must not leave half-applied edits behind.
                 self.state_gens = gens;
                 if !Arc::ptr_eq(&before, &self.doc) {
-                    self.doc = before;
+                    self.doc = io::still_write_again(before, &self.doc);
                     self.revision = self.revision.wrapping_add(1);
                     self.dirty = dirty;
                 }
@@ -2512,6 +2581,21 @@ mod merge_tests {
         e.execute("mix.mute", &json!({"track": t.0})).unwrap();
         e.execute_merged("mix.volume", &json!({"track": t.0, "db": -3.0}), "fader").unwrap();
         assert_eq!(e.undo_history().len(), 3);
+    }
+
+    /// A command that is refused in the middle of a drag, an agent's for one, changes nothing: the
+    /// drag stays one step, and a cancel still takes the whole of it back.
+    #[test]
+    fn a_refused_command_does_not_end_a_gesture() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -1.0}), "fader").unwrap();
+        // Refused after it has edited: the first row's track is made before the second row is read.
+        assert!(e.execute("track.new", &json!({"rows": [{"kind": "audio"}, {"kind": "no such kind"}]})).is_err());
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
+        assert_eq!(e.undo_history().len(), 1, "the drag has become two steps");
+        assert!(e.cancel_merge("fader"), "the drag can no longer be cancelled");
+        assert_eq!(volume(&e, t), 0.0);
     }
 }
 

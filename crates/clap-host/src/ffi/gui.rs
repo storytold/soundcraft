@@ -7,6 +7,7 @@ use super::{
 };
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::{clap_plugin_posix_fd_support, clap_plugin_timer_support};
+use soundcraft_dsp::plugin_activity::{Action, note};
 
 // ---- editor (clap.gui) ---------------------------------------------------------------------
 
@@ -61,6 +62,8 @@ pub(super) struct GuiInner {
     /// The editor was closed while the plugin was inside a call negotiating a user resize: its
     /// GUI is destroyed once that call returns (by the next `idle`).
     pub(super) closing: bool,
+    /// The plugin's name, for the note that its editor is being freed.
+    pub(super) title: String,
     /// The plugin's `clap.timer-support` and `clap.posix-fd-support` (null without them).
     #[cfg(all(unix, not(target_os = "macos")))]
     pub(super) timer: *const clap_plugin_timer_support,
@@ -95,6 +98,7 @@ impl Default for GuiLink {
                 window: None,
                 sizer: None,
                 closing: false,
+                title: String::new(),
                 #[cfg(all(unix, not(target_os = "macos")))]
                 timer: std::ptr::null(),
                 #[cfg(all(unix, not(target_os = "macos")))]
@@ -134,6 +138,7 @@ impl GuiLink {
             return Err("plugin editors must be opened on the main thread".into());
         }
         let mut g = self.lock();
+        g.title = title.to_owned();
         if g.closing {
             GuiLink::close_gui(&mut g);
             if g.closing {
@@ -327,6 +332,7 @@ impl GuiLink {
     }
 
     fn destroy(g: &mut GuiInner) {
+        let _activity = g.created.then(|| note(crate::FORMAT, &g.title, Action::CloseWindow));
         g.closing = false;
         // No more user resizes reach the plugin once its GUI is going.
         if let Some(s) = g.sizer.take() {

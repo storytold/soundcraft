@@ -212,3 +212,68 @@ fn alt_and_alt_shift_clicks_leave_video_tracks_alone() {
         assert!(on(&h, pick).is_empty(), "{button}: Alt-Shift-click on a lit selected track clears the selected ones, Video included");
     }
 }
+
+const CMD_ALT: Modifiers = Modifiers { alt: true, ..CMD };
+const CMD_ALT_SHIFT: Modifiers = Modifiers { shift: true, ..CMD_ALT };
+
+/// Names of the tracks in Record Safe.
+fn record_safe(h: &Harness<'_, SoundApp>) -> Vec<String> {
+    let s = h.state().engine.session();
+    s.tracks.iter().filter(|t| soundcraft_engine::record_safe::is_on(s, t.id)).map(|t| t.name.clone()).collect()
+}
+
+#[test]
+fn command_click_on_record_toggles_record_safe_and_a_plain_click_then_says_why_nothing_arms() {
+    for mix in [false, true] {
+        let mut h = harness_in(false, mix);
+        let armed = |h: &Harness<'_, SoundApp>| on(h, |t| t.mixer.record_arm);
+        let says =
+            |h: &Harness<'_, SoundApp>, label: &str| h.get_by_label(label).accesskit_node().description().is_some_and(|d| d.contains("Record Safe"));
+        click(&mut h, "Record enable for Kick", Modifiers::NONE);
+        click(&mut h, "Record enable for Kick", CMD);
+        assert_eq!(record_safe(&h), ["Kick"], "mix {mix}");
+        assert!(armed(&h).is_empty(), "mix {mix}: the armed track leaves record");
+        assert!(says(&h, "Record enable for Kick") && !says(&h, "Record enable for Snare"), "mix {mix}");
+
+        click(&mut h, "Record enable for Kick", Modifiers::NONE);
+        assert!(armed(&h).is_empty(), "mix {mix}");
+        let refusal = h.state().ui.status.clone();
+        assert!(refusal.contains("Record Safe") && refusal.contains("-click"), "mix {mix}: {refusal}");
+        h.state_mut().ui.status.clear();
+        let kick = h.state().engine.session().tracks.iter().find(|t| t.name == "Kick").unwrap().id.0;
+        h.state_mut().run("edit.select", json!({"tracks": [kick]})).unwrap();
+        h.key_press_modifiers(Modifiers::SHIFT, egui::Key::R);
+        h.run_steps(2);
+        assert_eq!(h.state().ui.status, refusal, "mix {mix}: Shift+R gives the same hint as the click");
+        click(&mut h, "Record enable for Snare", ALT);
+        assert!(armed(&h).contains(&"Snare".into()) && !armed(&h).contains(&"Kick".into()), "mix {mix}: {:?}", armed(&h));
+        assert!(h.state().ui.status.contains("Record Safe"), "mix {mix}: {}", h.state().ui.status);
+
+        click(&mut h, "Record enable for Kick", Modifiers::NONE);
+        assert_eq!(h.state().ui.status, refusal, "mix {mix}");
+        click(&mut h, "Record enable for Kick", CMD);
+        assert_ne!(h.state().ui.status, refusal, "mix {mix}: the hint goes once it is no longer true");
+        assert!(record_safe(&h).is_empty() && !says(&h, "Record enable for Kick"), "mix {mix}");
+
+        click(&mut h, "Record enable for Kick", CMD);
+        click(&mut h, "Record enable for Kick", Modifiers::NONE);
+        assert_eq!(h.state().ui.status, refusal, "mix {mix}");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        click(&mut h, "Record enable for Kick", Modifiers::NONE);
+        assert!(armed(&h).contains(&"Kick".into()), "mix {mix}");
+        assert_ne!(h.state().ui.status, refusal, "mix {mix}: nor does it stay when Undo released the track");
+    }
+}
+
+#[test]
+fn command_alt_clicks_on_record_protect_all_or_the_selected_tracks() {
+    let mut h = harness(false);
+    let records = on(&h, |t| t.kind.has_playlist());
+    click(&mut h, "Record enable for Snare", CMD_ALT);
+    assert_eq!(record_safe(&h), records);
+    click(&mut h, "Record enable for Kick", CMD_ALT);
+    assert!(record_safe(&h).is_empty(), "on a protected track it releases them all");
+    h.state_mut().run("edit.select", json!({"tracks": ["Kick", "Snare"]})).unwrap();
+    click(&mut h, "Record enable for Kick", CMD_ALT_SHIFT);
+    assert_eq!(record_safe(&h), ["Kick", "Snare"]);
+}
