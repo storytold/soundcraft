@@ -3665,7 +3665,10 @@ fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
     for (folder, files) in others {
         // A relative folder is taken from the one this program runs in, not from `dir`.
         let folder = std::path::absolute(Path::new(".").join(folder)).unwrap_or_else(|_| folder.to_path_buf());
-        paths.extend(files.into_iter().map(|file| (std::borrow::Cow::Owned(folder.join(file).to_string_lossy().into_owned()), true)));
+        for file in files {
+            // A path the open session names too stays unchecked.
+            paths.entry(std::borrow::Cow::Owned(folder.join(file).to_string_lossy().into_owned())).or_insert(true);
+        }
     }
     // Hundreds of files share a folder, and looking one up goes to the disk. A path ending in `.`,
     // `..` or a separator names a folder, not a file in it, and keeps no name. For the others the
