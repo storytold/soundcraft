@@ -3,7 +3,9 @@
 
 mod audition;
 mod fretboard;
+mod roll_focus;
 pub(crate) use fretboard::has_keyboard as fret_has_keyboard;
+pub(crate) use roll_focus::has_keyboard as roll_has_keyboard;
 
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
@@ -31,6 +33,12 @@ mod range;
 #[derive(Debug, Clone, Default)]
 pub struct MidiEditorState {
     pub selected: Vec<usize>,
+    /// The note the keyboard is on in the piano roll (see [`roll_focus`]).
+    pub note_cursor: usize,
+    /// The edited clip's notes when `note_cursor` was last settled, to follow its note through a change.
+    pub(crate) seen_notes: Vec<Note>,
+    /// The pitch of the focused note when the roll last scrolled to it.
+    pub(crate) revealed: Option<u8>,
     pub drag: Option<NoteDrag>,
     pub scroll: f32,
     pub clip: Option<ClipId>,
@@ -138,6 +146,8 @@ impl MidiEditorState {
     pub(crate) fn switch_clip(&mut self, id: ClipId) {
         if self.clip != Some(id) {
             self.clear_note_interaction();
+            self.note_cursor = 0;
+            self.seen_notes.clear();
             self.reference = None;
             self.menu_at = None;
             self.open_menu = false;
@@ -803,6 +813,14 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
             name = name,
             notes = notes
         ),
+        // A note has the keyboard: its keys, whatever the tool, and first, as a narrow header cuts the end off.
+        _ if notes > 0 && roll_focus::has_keyboard(ui.ctx()) => crate::localized_format!(
+            "{keys} · {name} · {notes} notes · {selected} selected",
+            keys = roll_focus::key_help(ui.ctx()),
+            name = name,
+            notes = notes,
+            selected = selected
+        ),
         MidiEditorTool::Erase => crate::localized_format!(
             "{name} · {notes} notes · {selected} selected · click or drag across notes: erase · Esc: cancel",
             name = name,
@@ -879,15 +897,22 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     range::draw(app, &painter, &g, cid);
     draw_notes(app, &painter, &g, base);
     let tool = MidiEditorTool::current(&s);
+    roll_focus::settle(app, ui, cid, &sequence.notes);
     // The playhead's tick from the clip's start, while it plays inside the clip.
     let playhead =
         if app.is_playing() { playhead_tick(app.position(), (clip.start, clip.end()), |at| s.tempo.samples_to_ticks(at, sr)) } else { None };
     note_pointer(app, ui, &g, (track, cid), tool, s.edit.tool == Tool::Pencil, (&roll_label, playhead));
     piano_keys(app, ui, &g, track);
+    roll_focus::show(app, ui, &g, cid, base_tick, &roll_label);
     // A gesture or key that edits re-sorts the notes and remaps the selection, so each handler reads the notes as the
     // one before it left them.
     let after_pointer = app.engine.session_arc();
-    note_keys(app, ui, &g.with_notes_of(&after_pointer, cid), cid);
+    let current = g.with_notes_of(&after_pointer, cid);
+    if roll_focus::has_keyboard(ui.ctx()) {
+        roll_focus::keys(app, ui, &current, cid, base_tick);
+    } else {
+        note_keys(app, ui, &current, cid);
+    }
     let after_keys = app.engine.session_arc();
     note_actions::keys(app, ui, &g.with_notes_of(&after_keys, cid), cid);
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-roll"), g.roll));
@@ -1470,7 +1495,9 @@ fn note_pointer(
 ) {
     let Roll { sequence, roll, px_per_tick, grid_ticks, .. } = *g;
     // Interaction.
-    let resp = ui.interact(roll, ui.scope_id().with(("roll", cid.0)), Sense::click_and_drag());
+    // With notes, the one the keyboard is on is the Tab stop.
+    let sense = if sequence.notes.is_empty() { Sense::click_and_drag() } else { Sense::CLICK | Sense::DRAG };
+    let resp = ui.interact(roll, roll_focus::roll_id(ui, cid), sense);
     note_actions::menu(app, &resp, g, cid);
     resp.widget_info(|| {
         let mut info = egui::WidgetInfo::labeled(egui::Role::Canvas, true, label);
@@ -1621,10 +1648,10 @@ fn note_drag_held(app: &SoundApp, ui: &Ui) -> bool {
     app.midi.drag.is_some() && ui.input(|i| i.pointer.any_down())
 }
 
-/// Whether the roll's note keys are off: a widget has the keyboard, a note drag is held, or the
+/// Whether the roll's note keys are off: a widget other than the roll has the keyboard, a note drag is held, or the
 /// notes are behind Preferences, a dialog that holds back the shortcuts, or a modal.
 fn note_keys_held(app: &SoundApp, ui: &Ui) -> bool {
-    crate::framework::widget_has_keyboard(ui.ctx())
+    (crate::framework::widget_has_keyboard(ui.ctx()) && !roll_focus::has_keyboard(ui.ctx()))
         || note_drag_held(app, ui)
         || crate::shortcuts::shortcuts_held(app)
         || crate::framework::modal_open(ui.ctx())
@@ -1863,58 +1890,75 @@ fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
     }
 }
 
-/// Keyboard: select all, move and delete notes.
-fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
-    let Roll { sequence, roll, grid_ticks, .. } = *g;
-    // Keyboard: Cmd+A select all; arrows transpose (Shift = octave) and move by the grid.
-    if ui.rect_contains_pointer(roll) && !note_keys_held(app, ui) {
-        let (all, up, down, left, right, shift) = ui.input(|i| {
-            let arrows = !i.modifiers.alt && !i.modifiers.command && !i.modifiers.ctrl;
-            (
-                i.modifiers.command && i.key_pressed(egui::Key::A),
-                arrows && i.key_pressed(egui::Key::ArrowUp),
-                arrows && i.key_pressed(egui::Key::ArrowDown),
-                arrows && !i.modifiers.shift && i.key_pressed(egui::Key::ArrowLeft),
-                arrows && !i.modifiers.shift && i.key_pressed(egui::Key::ArrowRight),
-                i.modifiers.shift,
-            )
-        });
-        if all {
-            app.midi.selected = (0..sequence.notes.len()).collect();
+/// Whether Cmd+A was pressed.
+fn select_all_pressed(ui: &Ui) -> bool {
+    ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A))
+}
+
+/// What the plain arrows ask for, as ticks and semitones: they transpose (Shift = octave) and move by the grid.
+fn nudge_pressed(ui: &Ui, grid_ticks: i64) -> Option<(i64, i64)> {
+    ui.input(|i| {
+        if i.modifiers.alt || i.modifiers.command || i.modifiers.ctrl {
+            return None;
         }
-        let semi = if up {
-            1
-        } else if down {
-            -1
+        let octave = if i.modifiers.shift { 12 } else { 1 };
+        let semitones = if i.key_pressed(egui::Key::ArrowUp) {
+            octave
+        } else if i.key_pressed(egui::Key::ArrowDown) {
+            -octave
         } else {
             0
-        } * if shift { 12 } else { 1 };
-        let ticks = if right {
+        };
+        let ticks = if i.modifiers.shift {
+            0
+        } else if i.key_pressed(egui::Key::ArrowRight) {
             grid_ticks
-        } else if left {
+        } else if i.key_pressed(egui::Key::ArrowLeft) {
             -grid_ticks
         } else {
             0
         };
-        // The held drag names its note by index, which a nudge or a Delete would shift to another note (#2849).
-        if (semi != 0 || ticks != 0) && !app.midi.selected.is_empty() && app.midi.drag.is_none() {
-            let moved = app.run_note_edit("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": ticks, "semitones": semi}));
-            // The engine re-sorts the notes: follow the moved ones to their new indices, so the
-            // selection never points at other notes and the arrows can keep nudging it.
-            app.midi.selected = moved.ok().and_then(|v| serde_json::from_value(v["indices"].clone()).ok()).unwrap_or_default();
+        (semitones != 0 || ticks != 0).then_some((ticks, semitones))
+    })
+}
+
+/// Whether plain Delete or Backspace was pressed: Shift+Delete is Windows' Cut chord (#1473). A held one counts once, or
+/// it would go on through the notes after the one it was pressed for.
+fn delete_pressed(ui: &Ui) -> bool {
+    ui.input(|i| {
+        i.events.iter().any(
+            |e| matches!(e, egui::Event::Key { key: egui::Key::Delete | egui::Key::Backspace, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none()),
+        )
+    })
+}
+
+/// Move the notes at `indices` and select them where they went: the engine re-sorts the notes, so the selection never
+/// points at other notes and the arrows can keep nudging it.
+fn move_notes(app: &mut SoundApp, cid: ClipId, indices: &[usize], ticks: i64, semitones: i64) -> Result<(), String> {
+    let moved = app.run_note_edit("midi.notes_move", json!({"clip": cid.0, "indices": indices, "ticks": ticks, "semitones": semitones}));
+    app.midi.selected = moved.as_ref().ok().and_then(|v| serde_json::from_value(v["indices"].clone()).ok()).unwrap_or_default();
+    moved.map(|_| ())
+}
+
+/// The keys while nothing has the keyboard: select all and the arrows with the pointer over the roll, and Delete.
+fn note_keys(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId) {
+    if note_keys_held(app, ui) {
+        return;
+    }
+    // The held drag names its note by index, which a nudge or a Delete would shift to another note (#2849).
+    let held = app.midi.drag.is_some();
+    if ui.rect_contains_pointer(g.roll) {
+        if select_all_pressed(ui) {
+            app.midi.selected = (0..g.sequence.notes.len()).collect();
+        }
+        if let Some((ticks, semitones)) = nudge_pressed(ui, g.grid_ticks)
+            && !app.midi.selected.is_empty()
+            && !held
+        {
+            let _ = move_notes(app, cid, &app.midi.selected.clone(), ticks, semitones);
         }
     }
-    // Not while a note is held in a drag: deleting would leave the drag naming whichever note takes its index.
-    if !app.midi.selected.is_empty()
-        && app.midi.drag.is_none()
-        && !note_keys_held(app, ui)
-        && ui.input(|i| {
-            // Plain Delete or Backspace only: Shift+Delete is Windows' Cut chord (#1473).
-            i.events.iter().any(|e| {
-                matches!(e, egui::Event::Key { key: egui::Key::Delete | egui::Key::Backspace, pressed: true, modifiers, .. } if modifiers.is_none())
-            })
-        })
-    {
+    if !app.midi.selected.is_empty() && !held && delete_pressed(ui) {
         let _ = app.run_note_edit("midi.note_delete", json!({"clip": cid.0, "indices": app.midi.selected}));
         app.midi.selected.clear();
     }
@@ -1927,7 +1971,9 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
     // Velocity lane.
     ui.painter().rect_filled(vel, 0.0, Color32::from_rgb(28, 28, 30));
     ui.painter().text(pos2(label_x, vel.center().y), Align2::LEFT_CENTER, crate::localization::text("Velocity"), regular(10.0), t.text_dim);
-    let vresp = ui.interact(vel, ui.scope_id().with(("vel", cid.0)), Sense::click_and_drag());
+    // Not a Tab stop, as no key works in it: each note's name says its velocity, and the toolbar's buttons change it.
+    let vresp = ui.interact(vel, ui.scope_id().with(("vel", cid.0)), Sense::CLICK | Sense::DRAG);
+    vresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Canvas, true, crate::localization::text("Velocity")));
     for (i, n) in sequence.notes.iter().enumerate() {
         let x = g.x_of(n.start);
         let h = (vel.height() - 4.0) * f32::from(n.velocity) / 127.0;

@@ -184,7 +184,12 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         run(app, g, cid, Action::Range(action));
         return;
     }
+    // With none selected, the keys of the focused roll edit the note the focus is on.
+    let on_focused = app.midi.selected.is_empty() && !g.sequence.notes.is_empty() && super::roll_focus::has_keyboard(ui.ctx());
     if open_menu {
+        if on_focused {
+            app.midi.selected = app.midi.edited_notes(g.sequence.notes.len());
+        }
         // At the pointer, else at the first selected note, else in the middle of the roll.
         let note = app.midi.selected.iter().min().and_then(|&i| g.sequence.notes.get(i));
         let at_note = note.map(|n| egui::pos2(g.x_of(n.start), g.y_of(i32::from(n.pitch))));
@@ -201,7 +206,7 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         run(app, g, cid, Action::Paste(paste_tick(g, p.x)));
         return;
     }
-    if app.midi.selected.is_empty() {
+    if app.midi.selected.is_empty() && !on_focused {
         return;
     }
     // Alt+Left/Right moves the notes' ends by a grid step, with Shift their starts; +/- move the
@@ -247,6 +252,9 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     } else {
         return;
     };
+    if on_focused {
+        app.midi.selected = app.midi.edited_notes(g.sequence.notes.len());
+    }
     run(app, g, cid, action);
 }
 
