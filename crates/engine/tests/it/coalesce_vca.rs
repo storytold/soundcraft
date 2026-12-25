@@ -180,7 +180,7 @@ fn a_fade_to_silence_keeps_its_level() {
     assert!(change < 1e-4, "track's automation: the level changes by {change}");
 }
 
-/// A fader that automation overrides takes the VCA's fader level too, and a trim that never moves, for when it is off.
+/// A fader that automation overrides takes the level of a VCA's fader that plays too, and a trim that never moves, for when it is off.
 #[test]
 fn an_overridden_fader_keeps_the_level_when_off() {
     let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
@@ -189,6 +189,10 @@ fn an_overridden_fader_keeps_the_level_when_off() {
         [(AutomationMode::Read, AutomationMode::Off), (AutomationMode::Off, AutomationMode::Off), (AutomationMode::Off, AutomationMode::Read)]
     {
         for id in ["track.coalesce_vca", "track.coalesce_trim"] {
+            // The fader of a VCA that plays its automation isn't heard: see the next test.
+            if id == "track.coalesce_vca" && master == AutomationMode::Read {
+                continue;
+            }
             let (mut e, track, vca) = session(AutomationMode::Read, master);
             e.session_mut().track_mut(track).unwrap().lane_mut(&trim).set_point(0, -4.0);
             let mut before = Engine::new(e.session().clone());
@@ -202,4 +206,28 @@ fn an_overridden_fader_keeps_the_level_when_off() {
             assert!(change < 1e-4, "{id}, VCA {master:?} then {later:?}: the level changes by {change}");
         }
     }
+}
+
+/// A VCA's fader that its automation overrides isn't heard, so what it was left at stays out of the tracks' faders.
+#[test]
+fn a_vca_fader_that_is_not_heard_stays_out_of_the_tracks() {
+    // A ride that ended with the VCA's fader at the bottom.
+    let (mut e, track, vca) = session(AutomationMode::Read, AutomationMode::Read);
+    e.session_mut().track_mut(vca).unwrap().mixer.volume_db = -144.0;
+    let own = e.session().track(track).unwrap().mixer.volume_db;
+    assert!(coalesce(&mut e, vca) < 1e-4);
+    assert_eq!(e.session().track(track).unwrap().mixer.volume_db, own);
+    // Automation that stays at one level: the track plays that level in Off too.
+    let (mut e, track, vca) = session(AutomationMode::Read, AutomationMode::Read);
+    let v = e.session_mut().track_mut(vca).unwrap();
+    v.mixer.volume_db = -20.0;
+    v.lane_mut(&AutoParam::Volume).points.clear();
+    v.lane_mut(&AutoParam::Volume).set_point(0, -2.0);
+    let mut before = Engine::new(e.session().clone());
+    e.execute("track.coalesce_vca", &json!({"tracks": [vca.0]})).unwrap();
+    for e in [&mut before, &mut e] {
+        e.session_mut().track_mut(track).unwrap().mixer.automation_mode = AutomationMode::Off;
+    }
+    let change = mix(&before).iter().zip(&mix(&e)).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(change < 1e-4, "the level changes by {change}");
 }

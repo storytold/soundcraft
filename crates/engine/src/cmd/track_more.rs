@@ -178,7 +178,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Coalesce VCA Controller Automation",
             ["Track"],
             None,
-            "{tracks?} — for selected VCA masters: folds what plays on the VCA, its volume automation or its fader, into every member's volume, then resets the VCA fader; a member playing volume automation also gets the VCA fader's level on its own fader, for when the automation is off; automation that is off stays on the VCA; refused when a member in Off or Write would have to follow automation that moves, or a volume would go over 12 dB",
+            "{tracks?} — for selected VCA masters: folds what plays on the VCA, its volume automation or its fader, into every member's volume, then resets the VCA fader; a member playing volume automation also gets the level of the VCA on its own fader, for when the automation is off, unless that level moves; automation that is off stays on the VCA; refused when a member in Off or Write would have to follow automation that moves, or a volume would go over 12 dB",
             has_tracks,
             coalesce_vca
         ),
@@ -821,13 +821,15 @@ fn is_flat(lane: &AutomationLane) -> bool {
     lane.points.windows(2).all(|p| p[0].value == p[1].value)
 }
 
-/// The part of the trim a fader that isn't playing takes: all of a trim that never moves, none of one that does.
-fn flat_trim(trim: &AutomationLane) -> f32 {
-    trim.points.first().filter(|_| is_flat(trim)).map_or(0.0, |p| p.value)
+/// The part of a trim or a VCA's automation that a fader that isn't playing takes: all of one that never moves, none of
+/// one that does.
+fn flat_level(lane: &AutomationLane) -> f32 {
+    lane.points.first().filter(|_| is_flat(lane)).map_or(0.0, |p| p.value)
 }
 
 /// What [`add_to_volume`] adds to the fader. A fader that plays takes what is heard now. One that volume automation
-/// overrides takes `standing`, for when the automation is off: a VCA's fader level, or a trim that never moves.
+/// overrides takes `standing`, for when the automation is off: the level of a VCA's fader that plays,
+/// or of a trim or VCA automation that never moves.
 fn fader_gain(tr: &Track, offset: &AutomationLane, standing: f32) -> f32 {
     let automated = !offset.points.is_empty() || tr.lane(&AutoParam::Volume).is_some_and(|l| !l.points.is_empty());
     let heard = offset.points.first().map_or(standing, |p| p.value);
@@ -937,7 +939,7 @@ fn coalesce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
     for t in &heard {
         let vca = s.tracks.iter().find(|v| t.mixer.vca == Some(v.id.0) && v.kind == TrackKind::Vca && !v.inactive);
         let lowered = vca.is_some_and(|v| v.mixer.volume_db < 0.0 || v.lane(&AutoParam::Volume).is_some_and(lowers));
-        if t.lane(&trim_param()).is_some_and(|trim| !has_room(t, trim, flat_trim(trim), lowered)) {
+        if t.lane(&trim_param()).is_some_and(|trim| !has_room(t, trim, flat_level(trim), lowered)) {
             return Err(bad(id, no_room(t, "the trim")));
         }
     }
@@ -947,7 +949,7 @@ fn coalesce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
         let Some(tr) = s.track_mut(*t).filter(|t| plays_trim(t)) else { continue };
         let Some(trim) = tr.lane(&trim_param()).cloned() else { continue };
         if !trim.points.is_empty() {
-            add_to_volume(tr, &trim, flat_trim(&trim));
+            add_to_volume(tr, &trim, flat_level(&trim));
             n += 1;
         }
         tr.automation.retain(|l| l.param != trim_param());
@@ -991,6 +993,8 @@ fn coalesce_vca(e: &mut Engine, p: &Value) -> Result<Value> {
     let playing = |vca: &Track| vca.lane(&AutoParam::Volume).filter(|l| reads_volume(vca) && !l.points.is_empty()).cloned();
     // The mixer moves neither a VCA Master nor a Master with the VCA it is on.
     let member_of = |t: &Track, v: TrackId| t.mixer.vca == Some(v.0) && !matches!(t.kind, TrackKind::Vca | TrackKind::Master);
+    // For the members' faders that automation overrides: the VCA's fader where it is heard, else what its automation holds.
+    let standing = |vca: &Track| playing(vca).map_or(vca.mixer.volume_db, |lane| flat_level(&lane));
     let s = e.session();
     for vca in vcas.iter().filter_map(|v| s.track(*v)) {
         if let Some(lane) = playing(vca)
@@ -1017,7 +1021,7 @@ fn coalesce_vca(e: &mut Engine, p: &Value) -> Result<Value> {
         // The VCA's automation that is off turns the track down too, once it is on again.
         let later = playing(vca).is_none() && vca.lane(&AutoParam::Volume).is_some_and(|l| l.points.iter().any(|p| p.value < level));
         let lowered = |t: &Track| later || t.lane(&trim_param()).is_some_and(lowers);
-        if let Some(t) = s.tracks.iter().find(|t| member_of(t, vca.id) && !has_room(t, &lane, level, lowered(t))) {
+        if let Some(t) = s.tracks.iter().find(|t| member_of(t, vca.id) && !has_room(t, &lane, standing(vca), lowered(t))) {
             return Err(bad(id, no_room(t, &format!("the level of `{}`", vca.name))));
         }
     }
@@ -1025,6 +1029,7 @@ fn coalesce_vca(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut out = Vec::new();
     for v in vcas {
         let Some(vca) = s.track(v).cloned() else { continue };
+        let standing = standing(&vca);
         let playing = playing(&vca);
         let plays = playing.is_some();
         let lane = playing.unwrap_or_else(|| AutomationLane::new(AutoParam::Volume));
@@ -1032,7 +1037,7 @@ fn coalesce_vca(e: &mut Engine, p: &Value) -> Result<Value> {
         let members: Vec<TrackId> = s.tracks.iter().filter(|t| member_of(t, v)).map(|t| t.id).collect();
         for m in &members {
             if let Some(tr) = s.track_mut(*m) {
-                add_to_volume(tr, &lane, level);
+                add_to_volume(tr, &lane, standing);
             }
         }
         if let Some(tr) = s.track_mut(v) {
