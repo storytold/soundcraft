@@ -918,6 +918,21 @@ mod tests {
         assert_eq!(e.session().track(t).unwrap().clips(), clips);
     }
 
+    /// A copy of a part of a conformed clip keeps the tempo, but not the lengths of the whole clip.
+    #[test]
+    fn a_copy_of_a_part_of_a_conformed_clip_has_its_tempo_but_not_its_whole_lengths() {
+        let (mut e, t, pieces) = conformed_pieces();
+        let has = |e: &Engine, family: &str, id: ClipId| e.session().edit.values.contains_key(&format!("clip.{family}.{}", id.0));
+        e.execute("edit.duplicate", &json!({"tracks": [t.0], "start": 25_000, "end": 35_000})).unwrap();
+        let copy = e.session().track(t).unwrap().clips().iter().find(|c| c.start == 35_000).unwrap().id;
+        assert!(has(&e, "bpm", copy));
+        assert!(!has(&e, "len0", copy) && !has(&e, "conformed_len", copy));
+        // All of the first piece, which keeps the clip's own lengths, is a whole copy.
+        e.execute("edit.duplicate", &json!({"tracks": [t.0], "start": 0, "end": 20_000})).unwrap();
+        let whole = e.session().track(t).unwrap().clips().iter().find(|c| c.id != pieces[0].id && c.start == 20_000 && c.length == 20_000);
+        assert!(whole.is_some_and(|c| has(&e, "len0", c.id) && has(&e, "conformed_len", c.id)));
+    }
+
     #[test]
     fn strip_silence_leaves_no_tempo_of_pieces_it_removed() {
         let mut s = Session::default();

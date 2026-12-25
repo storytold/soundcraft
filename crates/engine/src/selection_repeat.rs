@@ -91,6 +91,9 @@ const PREFIXED_FAMILIES: [&str; 2] = ["clip_fx", "elastic"];
 /// The families whose key is `<family>.<clip>`.
 const EXACT_FAMILIES: [&str; 5] = ["clip.bpm", "clip.len0", "clip.conformed_len", "clip.pitch", "clip_fx.bypass"];
 
+/// The templates of the keys that hold the lengths Conform to Tempo recorded for a whole clip.
+const CONFORMED_LENGTHS: [&str; 2] = ["clip.len0.", "clip.conformed_len."];
+
 /// The keys of `edit.values` that belong to clip `id` (those `metadata_suffix` accepts), looked up by prefix, so the
 /// work depends on the clip's own entries and not on the size of the session's metadata.
 fn clip_value_keys(s: &Session, id: ClipId) -> Vec<(&String, f64)> {
@@ -371,7 +374,8 @@ struct TrackPlan {
 
 struct Plan {
     tracks: Vec<TrackPlan>,
-    mappings: Vec<(ClipId, ClipId)>,
+    /// Each new clip identity, the clip it came from, and whether it is all of that clip (not a piece of it).
+    mappings: Vec<(ClipId, ClipId, bool)>,
     removed: BTreeSet<ClipId>,
     values: Vec<(String, f64)>,
     flags: Vec<String>,
@@ -712,7 +716,7 @@ fn place_existing(s: &Session, c: &Clip, span: Span, limit: i64, ids: &mut Ids, 
             clips.push(fragment(s, c, Range::new(c.start, destination.start), c.start, c.id)?);
             let fresh = ids.take()?;
             clips.push(fragment(s, c, Range::new(destination.start, c.end()), destination.end, fresh)?);
-            plan.mappings.push((c.id, fresh));
+            plan.mappings.push((c.id, fresh, false));
         }
         return Ok(());
     }
@@ -729,7 +733,7 @@ fn place_existing(s: &Session, c: &Clip, span: Span, limit: i64, ids: &mut Ids, 
         let retained = if left { ids.take()? } else { c.id };
         clips.push(fragment(s, c, Range::new(destination.end, c.end()), destination.end, retained)?);
         if retained != c.id {
-            plan.mappings.push((c.id, retained));
+            plan.mappings.push((c.id, retained, false));
         }
     }
     if !left && !right {
@@ -754,18 +758,19 @@ fn place_copies(s: &Session, c: &Clip, span: Span, positions: &[i64], ids: &mut 
         }
         check_clip(s, &copied)?;
         clips.push(copied);
-        plan.mappings.push((c.id, fresh));
+        plan.mappings.push((c.id, fresh, piece == c.range()));
         copied_ids.push(fresh);
         plan.copies += 1;
     }
     Ok(copied_ids)
 }
 
-/// Give every new clip identity the per-clip settings and saved performance of the clip it came from.
+/// Give every new clip identity the per-clip settings and saved performance of the clip it came from. A piece
+/// keeps the tempo of the clip's audio, but not the lengths that Conform to Tempo recorded for the whole clip.
 fn map_metadata(s: &Session, plan: &mut Plan) -> Result<()> {
-    for (old, new) in &plan.mappings {
+    for (old, new, whole) in &plan.mappings {
         for (key, value) in clip_value_keys(s, *old) {
-            if let Some(template) = metadata_suffix(key, *old) {
+            if let Some(template) = metadata_suffix(key, *old).filter(|t| *whole || !CONFORMED_LENGTHS.iter().any(|family| t.starts_with(family))) {
                 plan.values.push((template.replacen("{id}", &new.0.to_string(), 1), value));
             }
         }
