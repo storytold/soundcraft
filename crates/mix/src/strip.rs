@@ -411,6 +411,16 @@ impl DelayLine {
         self.held = 0;
     }
 
+    /// Whether it has rings to hold anything in.
+    pub(crate) fn has_rings(&self) -> bool {
+        self.bufs.first().is_some_and(|ring| !ring.is_empty())
+    }
+
+    /// Whether [`DelayLine::reserve`] finds its room on `ch` channels made.
+    pub(crate) fn has_room(&self, ch: usize) -> bool {
+        self.bufs.len() == ch && self.has_rings()
+    }
+
     /// Goes on in the rings of `other`, empty ones for another number of channels, with what this line holds. Rings
     /// that grew stay: `reserve` gives them the channels then. Allocates and frees nothing.
     fn move_to(&mut self, other: &mut DelayLine) {
@@ -460,6 +470,37 @@ impl Strip {
         for line in [&mut self.align, &mut self.align_pre, &mut self.out_extra] {
             line.reserve(ch);
         }
+    }
+
+    /// A delay line for each send of `t`, with room where the send may wait. Returns whether any of it had to be made.
+    pub(crate) fn fit_send_lines(&mut self, t: &Track, ch: usize) -> bool {
+        let mut made = self.send_extra.len() != t.mixer.sends.len();
+        if made {
+            self.send_extra.resize_with(t.mixer.sends.len(), DelayLine::default);
+        }
+        if crate::is_live(t) {
+            for (line, send) in self.send_extra.iter_mut().zip(&t.mixer.sends) {
+                if send.as_ref().is_some_and(crate::waits_as_output) {
+                    made |= !line.has_room(ch);
+                    line.reserve(ch);
+                }
+            }
+        }
+        made
+    }
+
+    /// Goes on with `lines`, one per send, in place of its own: a send that had one keeps what it holds. Leaves its own
+    /// there. Allocates and frees nothing.
+    pub(crate) fn take_send_lines(&mut self, lines: &mut Vec<DelayLine>, ch: usize) {
+        for (own, new) in self.send_extra.iter_mut().zip(lines.iter_mut()) {
+            if own.has_rings() {
+                if !own.has_room(ch) {
+                    own.move_to(new);
+                }
+                std::mem::swap(own, new);
+            }
+        }
+        std::mem::swap(&mut self.send_extra, lines);
     }
 
     /// Takes the buffers of `room`, a strip made for another number of channels, and leaves it its own. Allocates and

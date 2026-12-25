@@ -82,7 +82,10 @@ stopped before its end (Stop, or Record pressed again) replaces only up to the s
 it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
 from the start of the range.
-One **Undo** removes the take.
+One **Undo** removes the take. To throw a take away while it records, press **Cmd+.** (**Ctrl+.**
+on Windows and Linux): the transport stops and nothing is kept, in loop record every pass of it.
+With **Options › Destructive Record** on, the key is refused: recording goes on, the status bar
+says why, and the take is kept when you stop.
 
 Each event goes where the player heard the music when it arrived. The audio engine renders ahead of
 what comes out of the speakers by the output latency the audio driver reports with each buffer (the
