@@ -93,6 +93,7 @@ mod new_midi_clip;
 mod new_tracks;
 mod open_on_insert;
 mod output_pending;
+mod own_window_settings;
 mod palette;
 mod plugin_browser;
 mod plugin_default_reset;
