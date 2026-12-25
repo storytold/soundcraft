@@ -52,7 +52,7 @@ pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
                 Ok(path) => {
                     let _ = app.run("mix.impulse_load", json!({"track": tid.0, "slot": slot, "path": path}));
                 }
-                Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+                Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
             }
         }
         if ins.sample.is_some() && ui.button(crate::localization::text("Clear Impulse Response")).clicked() {

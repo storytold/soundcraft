@@ -1526,6 +1526,11 @@ impl StateLink {
         }
     }
 
+    /// The next [`StateLink::idle`] tears the view down (main thread only, false elsewhere).
+    pub fn close_pending(&self) -> bool {
+        window::on_main_thread() && self.lock().editor.as_ref().is_some_and(|e| !e.is_visible())
+    }
+
     /// Main-thread housekeeping: tears the view down when the user closed its window, otherwise
     /// makes the window follow the view's size.
     pub fn idle(&self) {

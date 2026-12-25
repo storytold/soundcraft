@@ -1,7 +1,7 @@
 use super::*;
 use craft_audio::AudioBuffer;
 use soundcraft_dsp::Plugin;
-use soundcraft_model::{ChannelFormat, Clip, INSTRUMENT_AUTO_SLOT, SourceAudio, SourceId, TrackKind};
+use soundcraft_model::{ChannelFormat, Clip, INSTRUMENT_AUTO_SLOT, Route, SourceAudio, SourceId, TrackKind};
 use soundcraft_time::Range;
 use std::sync::Arc;
 
@@ -718,6 +718,63 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     let mixer = &e.session().track(c).unwrap().mixer;
     assert!(!mixer.record_arm && !mixer.input_monitor);
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
+}
+
+/// Sends go to output paths as well as busses: `mix.send` with `output` names the main
+/// path or a path in I/O Setup; an interface pair's default name ("Out 9-10") with no path of that
+/// name is refused and makes no path. One undo takes back the send; a renamed path keeps its sends;
+/// the session saves and reopens them.
+#[test]
+fn a_send_targets_an_output_path() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+    let sends = |e: &Engine| e.session().track_by_name("Vox").unwrap().mixer.sends.clone();
+    assert!(e.execute("mix.send", &json!({"track": "Vox", "slot": 0, "output": "out 9-10"})).is_err(), "no path of that name");
+    assert_eq!(e.session().outputs.len(), 1, "no path is made");
+    assert!(sends(&e)[0].is_none());
+    e.execute("setup.io", &json!({"action": "create_output", "name": "Out 9-10", "first_channel": 8})).unwrap();
+    let r = e.execute("mix.send", &json!({"track": "Vox", "slot": 0, "output": "out 9-10", "level_db": -6.0})).unwrap();
+    assert_eq!(r["slot"], 0);
+    let send = sends(&e)[0].clone().expect("send A");
+    assert_eq!(send.target, Route::Hardware("Out 9-10".into()));
+    assert_eq!(send.level_db, -6.0);
+    assert!(e.session().busses.is_empty(), "no bus is made for an output");
+
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert!(sends(&e)[0].is_none());
+    assert_eq!(e.session().outputs.len(), 2, "one undo takes back the send, not the path");
+    e.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(sends(&e)[0].as_ref().map(|send| send.target.clone()), Some(Route::Hardware("Out 9-10".into())));
+
+    // The main path, by its name or as `main`; re-targeting keeps the level.
+    for main in ["Out 1-2", "main"] {
+        e.execute("mix.send", &json!({"track": "Vox", "slot": 1, "output": main})).unwrap();
+        assert_eq!(sends(&e)[1].as_ref().map(|send| send.target.clone()), Some(Route::Main), "{main}");
+    }
+    e.execute("setup.io", &json!({"action": "create_output", "name": "Cue", "format": "mono", "first_channel": 4})).unwrap();
+    e.execute("mix.send", &json!({"track": "Vox", "slot": 0, "output": "CUE"})).unwrap();
+    let send = sends(&e)[0].clone().unwrap();
+    assert_eq!((send.target, send.level_db), (Route::Hardware("Cue".into()), -6.0));
+    assert!(e.execute("mix.send", &json!({"track": "Vox", "slot": 2, "output": "Nowhere"})).is_err());
+    assert!(e.execute("mix.send", &json!({"track": "Vox", "slot": 2})).is_err(), "a bus or an output is required");
+    e.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();
+    assert!(e.execute("mix.send", &json!({"track": "Vox", "slot": 2, "bus": "Verb", "output": "CUE"})).is_err(), "a bus or an output, not both");
+    assert!(sends(&e)[2].is_none());
+
+    e.execute("setup.io", &json!({"action": "rename_output", "name": "Cue", "new_name": "Phones"})).unwrap();
+    assert_eq!(sends(&e)[0].as_ref().map(|send| send.target.clone()), Some(Route::Hardware("Phones".into())));
+
+    let dir = std::env::temp_dir().join(format!("sc-send-output-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sends.scraft");
+    crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+    let mut reopened = Engine::default();
+    reopened.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    let vox = reopened.session().track_by_name("Vox").unwrap().mixer.sends.clone();
+    assert_eq!(vox[0].as_ref().map(|send| send.target.clone()), Some(Route::Hardware("Phones".into())));
+    assert_eq!(vox[1].as_ref().map(|send| send.target.clone()), Some(Route::Main));
+    assert!(reopened.session().outputs.iter().any(|path| path.name == "Phones" && path.first_channel == 4));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn instrument_params(e: &Engine, t: TrackId) -> std::collections::BTreeMap<String, f32> {
@@ -3413,4 +3470,117 @@ fn remove_point_preserves_legacy_lanes_when_another_track_cannot_resolve() {
     let removed = e.execute("automation.remove_point", &json!({"track": a.0, "param": "plugin:a:LegacyParam", "at": 10})).unwrap();
     assert_eq!(removed["removed"], 1);
     assert_eq!(e.session().track(a).and_then(|tr| tr.lane(&stored)).map(|l| l.points.len()), Some(0));
+}
+
+/// Two takes that overlap from 3000 to 5000, with the crossfade between them on their gain lines, as an edit that cuts
+/// a crossfade leaves it.
+fn crossfade_on_the_gain_lines() -> (Engine, TrackId) {
+    let (mut e, t) = tone_session(&[]);
+    let id = e.session_mut().new_clip_id();
+    let clips = &mut e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips;
+    let mut second = Clip::audio(id, "second", SourceId(910), 3000, 3000, 5192);
+    second.gain_env = vec![(0, -60.0), (1000, -6.0), (2000, 0.0)];
+    clips[0].length = 5000;
+    clips[0].gain_env = vec![(3000, 0.0), (4000, -6.0), (4999, -60.0)];
+    clips.push(second);
+    (e, t)
+}
+
+#[test]
+fn clip_gain_to_volume_keeps_the_sound_of_a_crossfade() {
+    for command in ["automation.clip_gain_to_volume", "edit.automation_coalesce_clip_gain_to_volume"] {
+        let (mut e, t) = crossfade_on_the_gain_lines();
+        e.session_mut().edit.selection = Range::new(0, 8192);
+        let before = rendered(e.session());
+        e.execute(command, &json!({"track": t.0, "tracks": [t.0], "start": 0, "end": 8192})).unwrap();
+        let after = rendered(e.session());
+        assert!(e.session().track(t).unwrap().lane(&AutoParam::Volume).is_some_and(|l| !l.points.is_empty()), "{command}");
+        for start in (0..8192).step_by(512) {
+            let delta = rms_db(&before[start..start + 512], &after[start..start + 512]);
+            assert!(delta.abs() < 0.2, "{command}: {start} changed by {delta} dB");
+        }
+    }
+}
+
+#[test]
+fn clip_gain_to_volume_of_one_clip_leaves_its_neighbour_in_the_crossfade_alone() {
+    for (start, end) in [(0, 1000), (6000, 8192)] {
+        let (mut e, t) = crossfade_on_the_gain_lines();
+        e.session_mut().edit.selection = Range::new(start, end);
+        let before = rendered(e.session());
+        e.execute("automation.clip_gain_to_volume", &json!({"track": t.0, "start": start, "end": end})).unwrap();
+        let after = rendered(e.session());
+        for at in (0..8192).step_by(512) {
+            let delta = rms_db(&before[at..at + 512], &after[at..at + 512]);
+            assert!(delta.abs() < 0.2, "{start}..{end}: {at} changed by {delta} dB");
+        }
+    }
+}
+
+#[test]
+fn clip_gain_to_volume_keeps_the_level_of_overlapping_clips_with_the_same_gain() {
+    for command in ["automation.clip_gain_to_volume", "edit.automation_coalesce_clip_gain_to_volume"] {
+        let (mut e, t) = crossfade_on_the_gain_lines();
+        for c in &mut e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips {
+            c.gain_db = -6.0;
+            c.gain_env.clear();
+        }
+        e.session_mut().edit.selection = Range::new(0, 8192);
+        let before = rendered(e.session());
+        e.execute(command, &json!({"track": t.0, "tracks": [t.0], "start": 0, "end": 8192})).unwrap();
+        let after = rendered(e.session());
+        assert!(e.session().track(t).unwrap().clips().iter().all(|c| c.gain_db == 0.0 && c.gain_env.is_empty()), "{command}");
+        for start in (0..8192).step_by(512) {
+            let delta = rms_db(&before[start..start + 512], &after[start..start + 512]);
+            assert!(delta.abs() < 0.2, "{command}: {start} changed by {delta} dB");
+        }
+    }
+}
+
+#[test]
+fn clip_gain_to_volume_does_not_boost_a_clip_that_comes_up_after_the_first_one_has_gone() {
+    for command in ["automation.clip_gain_to_volume", "edit.automation_coalesce_clip_gain_to_volume"] {
+        let (mut e, t) = crossfade_on_the_gain_lines();
+        let clips = &mut e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips;
+        clips[0].gain_env = vec![(1500, 0.0), (2900, -60.0)];
+        clips[1].gain_env = vec![(0, -60.0), (500, 0.0)];
+        e.session_mut().edit.selection = Range::new(0, 8192);
+        let before = rendered(e.session());
+        e.execute(command, &json!({"track": t.0, "tracks": [t.0], "start": 0, "end": 8192})).unwrap();
+        let after = rendered(e.session());
+        // What a clip keeps goes to the plugins and the pre-fader sends.
+        let most = e.session().track(t).unwrap().clips().iter().flat_map(|c| &c.gain_env).map(|p| p.1).fold(0.0, f32::max);
+        assert!(most < 24.1, "{command}: a clip keeps {most} dB");
+        for start in (0..8192).step_by(512) {
+            let delta = rms_db(&before[start..start + 512], &after[start..start + 512]);
+            assert!(delta.abs() < 0.5, "{command}: {start} changed by {delta} dB");
+        }
+    }
+}
+
+#[test]
+fn clip_gain_to_volume_keeps_an_overlap_louder_than_the_volume_line_can_play() {
+    // Playback holds the fader, the trim line and the VCA together at +12 dB. A trim of 3 dB leaves room on the volume
+    // line for part of the loud clip's gain, one of 12 dB leaves none.
+    for command in ["automation.clip_gain_to_volume", "edit.automation_coalesce_clip_gain_to_volume"] {
+        for trim in [3.0, 12.0] {
+            let (mut e, t) = crossfade_on_the_gain_lines();
+            let vca = e.session_mut().add_track(TrackKind::Vca, ChannelFormat::Mono, Some("Master"));
+            e.session_mut().track_mut(vca).unwrap().mixer.volume_db = 3.0;
+            let tr = e.session_mut().track_mut(t).unwrap();
+            tr.mixer.volume_db = 3.0;
+            tr.mixer.vca = Some(vca.0);
+            tr.lane_mut(&AutoParam::Plugin { slot: u8::MAX, param: "trim".into() }).set_point(0, trim);
+            tr.playlist_mut().unwrap().clips[0].gain_db = 12.0;
+            e.session_mut().edit.selection = Range::new(0, 8192);
+            let before = rendered(e.session());
+            e.execute(command, &json!({"track": t.0, "tracks": [t.0], "start": 0, "end": 8192})).unwrap();
+            let after = rendered(e.session());
+            // Before the overlap the loud clip has only the volume line, which can't play all of its gain.
+            for start in (3072..8192).step_by(512) {
+                let delta = rms_db(&before[start..start + 512], &after[start..start + 512]);
+                assert!(delta.abs() < 0.2, "{command}, trim {trim}: {start} changed by {delta} dB");
+            }
+        }
+    }
 }
