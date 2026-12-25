@@ -3719,6 +3719,24 @@ mod tests {
         }
     }
 
+    /// Stop's take is a step of its own: an edit, or an Undo, while the punch is still in its tail
+    /// comes after the take. Undo takes the take away; a deleted track comes back with it.
+    #[test]
+    fn an_edit_during_a_punch_tail_comes_after_the_take() {
+        for (id, left) in [("edit.undo", 0), ("track.delete", 1)] {
+            let (mut app, track, dir) = app_in_a_packet_tail("tail-edit");
+            feed_packet(&app);
+            app.run(id, json!({"tracks": [track.0]})).unwrap();
+            finish_tail(&mut app);
+            if id == "track.delete" {
+                app.run("edit.undo", json!({})).unwrap();
+            }
+            let clips = app.engine.session().track(track).map(|t| t.clips().len());
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(clips, Some(left), "{id}");
+        }
+    }
+
     /// A punch over 48 000-96 000 recording from 48 000 through an input with no device, its take
     /// placed 142 samples earlier (as two Maximizers' delay compensation places it on WASAPI, here
     /// by the record offset), so it needs 48 142 frames to reach the punch end. The pass played to

@@ -39,11 +39,14 @@ impl SoundApp {
     }
 
     /// A punch still in its tail belongs to this document: it is placed before a save, a bounce or
-    /// an export, which then hold it, and before the document is replaced (`replacing`; the
+    /// an export, which then hold it, before an edit, which then comes after it, and before the document is replaced (`replacing`; the
     /// control channel comes here with no `ask_to_save`), so it is neither dropped nor put into the
     /// new one.
     fn settle_take_tail_for(&mut self, id: &str, replacing: bool) {
-        if replacing || ["session.save", "file.bounce", "file.export"].iter().any(|p| id.starts_with(p)) {
+        // Stop's take is a step of its own: an edit, Undo or Redo after it must find it placed. An
+        // edit that took its track away would otherwise lose the take, and its file.
+        let edits = matches!(id, "edit.undo" | "edit.redo") || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable);
+        if replacing || edits || ["session.save", "file.bounce", "file.export", "edit.copy"].iter().any(|p| id.starts_with(p)) {
             self.settle_take_tail();
         }
     }
