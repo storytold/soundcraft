@@ -433,7 +433,9 @@ fn the_wheel_over_the_notes_leaves_the_midi_editor_in_place() {
     let mut h = harness(SMALL, open_piano_roll);
     let toolbar = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Quantize").rect();
     let (at, rows) = (toolbar(&h), h.state().midi.scroll);
-    h.hover_at(at.center_bottom() + vec2(0.0, 30.0));
+    // The top of the notes, below however many rows the toolbar takes.
+    let notes = h.get_by(|n| n.role() == Role::Canvas && n.label().is_some_and(|l| l.starts_with("MIDI Editor: "))).rect();
+    h.hover_at(notes.center_top() + vec2(0.0, 10.0));
     h.run_steps(1);
     h.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Line,
