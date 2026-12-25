@@ -581,6 +581,30 @@ pub(crate) struct DeferredOpen {
     generation: u64,
 }
 
+/// How preparing the session for a graphics-device restart went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphicsRestartSave {
+    /// The session had no unsaved changes, so no autosave was needed.
+    NoChanges,
+    /// Unsaved changes were written to the autosave folder.
+    Written,
+    /// Unsaved changes could not be written because no autosave folder is configured.
+    Unavailable,
+    /// Writing unsaved changes to the autosave folder failed.
+    Failed,
+}
+
+/// What the process that replaces this one opens ([`SoundApp::hand_over_session`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionHandover {
+    /// The autosave folder holding the session's unsaved work.
+    Recover(std::path::PathBuf),
+    /// The session file.
+    Open(std::path::PathBuf),
+    /// A session that was never saved and has nothing to keep.
+    Nothing,
+}
+
 pub struct SoundApp {
     pub engine: Engine,
     /// The Plugin Manager.s table, search and settings.

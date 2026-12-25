@@ -39,7 +39,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         app.leftovers.retain(|l| *l != left);
     }
     match recover {
-        Some(true) => app.recover(&left),
+        Some(true) => {
+            app.recover(&left);
+        }
         Some(false) => soundcraft_engine::autosave::discard(&left),
         None => {}
     }

@@ -4,7 +4,12 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::NSApplication;
 use soundcraft_ui_egui::menus::dynamic::{self, Action, Contents, Entry};
 use soundcraft_ui_egui::{SoundApp, menus};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Mutex, PoisonError};
+
+/// Where a click in the menu bar goes: to the window that is open now. muda keeps the first event
+/// handler it is given for the whole run, so that one looks here.
+static CLICKS: Mutex<Option<(Sender<MenuEvent>, egui::Context)>> = Mutex::new(None);
 
 struct Leaf {
     item: CheckMenuItem,
@@ -65,9 +70,11 @@ impl NativeMenu {
             native.menu.append(&submenu)?;
         }
         native.menu.init_for_nsapp();
-        let ctx = ctx.clone();
-        MenuEvent::set_event_handler(Some(move |event| {
-            if tx.send(event).is_ok() {
+        *CLICKS.lock().unwrap_or_else(PoisonError::into_inner) = Some((tx, ctx.clone()));
+        MenuEvent::set_event_handler(Some(|event| {
+            if let Some((tx, ctx)) = &*CLICKS.lock().unwrap_or_else(PoisonError::into_inner)
+                && tx.send(event).is_ok()
+            {
                 ctx.request_repaint();
             }
         }));
@@ -210,6 +217,6 @@ fn append(parent: &Submenu, entries: &[Entry], actions: &mut Vec<(MenuId, Action
 impl Drop for NativeMenu {
     fn drop(&mut self) {
         self.menu.remove_for_nsapp();
-        MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+        *CLICKS.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }

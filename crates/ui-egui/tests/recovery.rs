@@ -3,7 +3,7 @@ use egui::vec2;
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 use soundcraft_engine::autosave::leftovers;
-use soundcraft_ui_egui::{Services, SoundApp};
+use soundcraft_ui_egui::{GraphicsRestartSave, Services, SessionHandover, SoundApp};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -157,6 +157,88 @@ fn quitting_while_recording_keeps_the_take_for_the_next_launch() {
     app.close_autosave();
     assert!(!app.engine.transport.recording);
     assert_eq!(leftovers(&root).len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_graphics_restart_autosaves_unsaved_changes_without_closing_the_session() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-graphics");
+    let root = dir.join("Autosave");
+    let mut app = launch(&root);
+    assert_eq!(app.prepare_graphics_restart(), GraphicsRestartSave::NoChanges);
+    app.run("track.new", json!({"name": "Vocal"})).unwrap();
+    assert_eq!(app.prepare_graphics_restart(), GraphicsRestartSave::Written);
+    assert!(autosaved(&root).contains("Vocal"));
+    assert!(app.engine.session().track_by_name("Vocal").is_some() && app.engine.is_dirty());
+    app.close_autosave();
+    assert_eq!(leftovers(&root).len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a replacement process opens is asked of the session, not of the window that was lost, so
+/// failed attempts to reopen the window in between don't lose it.
+#[test]
+fn a_replacement_process_gets_the_unsaved_work_or_the_saved_session() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-handover");
+    let root = dir.join("Autosave");
+    let file = dir.join("Song.scraft");
+    let mut app = launch(&root);
+    app.run("track.new", json!({"name": "Vocal"})).unwrap();
+    app.run("session.save_as", json!({"path": file})).unwrap();
+    assert_eq!(app.prepare_graphics_restart(), GraphicsRestartSave::NoChanges);
+    assert_eq!(app.hand_over_session(), Some(SessionHandover::Open(app.engine.path.clone().unwrap().into())));
+
+    // Only an autosave newer than the session file is offered, and here both land on one tick of the clock.
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10))
+        .unwrap();
+    app.run("track.new", json!({"name": "Bass"})).unwrap();
+    app.prepare_graphics_restart();
+    let Some(SessionHandover::Recover(kept)) = app.hand_over_session() else { panic!("unsaved work is recovered") };
+    let left = leftovers(&root);
+    assert!(left.iter().any(|l| l.dir == kept), "the replacement process can recover it: {left:?}");
+    drop(app);
+    let mut next = launch(&root);
+    assert!(next.recover(&left[0]));
+    assert!(next.engine.session().track_by_name("Bass").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without an autosave of the newest changes a replacement process would open older work.
+#[test]
+fn unsaved_work_that_cannot_be_autosaved_is_not_handed_over() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-unkept");
+    let root = dir.join("Autosave");
+    let mut app = launch(&root);
+    app.run("track.new", json!({"name": "Vocal"})).unwrap();
+    app.run("session.save_as", json!({"path": dir.join("Song.scraft")})).unwrap();
+    app.run("track.new", json!({"name": "Bass"})).unwrap();
+    std::fs::write(&root, "a file where the folder goes").unwrap();
+    assert_eq!(app.prepare_graphics_restart(), GraphicsRestartSave::Failed);
+    assert_eq!(app.hand_over_session(), None);
+    assert!(app.engine.is_dirty() && app.engine.session().track_by_name("Bass").is_some(), "the session stays open");
+
+    let copy = app.save_unkept_session(&dir).expect("a copy elsewhere");
+    let mut next = launch(&dir.join("Other"));
+    next.run("session.open", json!({"path": copy})).unwrap();
+    assert!(next.engine.session().track_by_name("Bass").is_some());
+
+    // An older autosave doesn't stand in for the newest changes.
+    std::fs::remove_file(&root).unwrap();
+    assert_eq!(app.prepare_graphics_restart(), GraphicsRestartSave::Written);
+    let kept = std::fs::read_dir(&root).unwrap().flatten().next().unwrap().path().join("session.scraft");
+    std::fs::remove_file(&kept).unwrap();
+    std::fs::create_dir(&kept).unwrap();
+    app.run("track.new", json!({"name": "Keys"})).unwrap();
+    assert_eq!(app.hand_over_session(), None);
+    std::fs::remove_dir(&kept).unwrap();
+    assert!(matches!(app.hand_over_session(), Some(SessionHandover::Recover(_))), "it is once the autosave works again");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

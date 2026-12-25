@@ -24,7 +24,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Longest accepted request line (bytes, without the newline). The largest payload a request
@@ -74,10 +74,35 @@ pub fn remove_token() {
     }
 }
 
+/// The egui context control requests wake. The desktop shell replaces it when a graphics restart
+/// recreates the window: the control server and its connections live in the session, not in any one
+/// window's context.
+#[derive(Clone)]
+pub(crate) struct RepaintTarget {
+    current: Arc<Mutex<egui::Context>>,
+}
+
+impl Default for RepaintTarget {
+    fn default() -> Self {
+        Self { current: Arc::new(Mutex::new(egui::Context::default())) }
+    }
+}
+
+impl RepaintTarget {
+    /// Wake the window currently owning the control server's UI thread.
+    pub(crate) fn replace(&self, ctx: &egui::Context) {
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = ctx.clone();
+    }
+
+    pub(crate) fn request_repaint(&self) {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner).request_repaint();
+    }
+}
+
 /// Bind the loopback control listener and return the request receiver. Port 0 picks a free one and the actual port is
 /// printed, then the file holding this run's token (in the settings folder `settings`, or the temp folder without
 /// one). Bind, token or spawn failures are logged instead of panicking; without a token nothing is served.
-pub fn start(port: u16, ctx: egui::Context, settings: Option<&Path>) -> Receiver<ControlRequest> {
+pub fn start(port: u16, ctx: RepaintTarget, settings: Option<&Path>) -> Receiver<ControlRequest> {
     let (tx, rx) = sync_channel::<ControlRequest>(MAX_QUEUED_REQUESTS);
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => l,
@@ -126,7 +151,7 @@ impl Drop for Slot {
 
 /// Accept until the listener closes, admitting at most [`MAX_CONNECTIONS`] peers; excess peers get one error line.
 /// Each admitted connection is served on its own thread, releasing its slot on exit.
-fn accept_loop(listener: TcpListener, tx: SyncSender<ControlRequest>, ctx: egui::Context, token: Arc<str>, limits: Limits) {
+fn accept_loop(listener: TcpListener, tx: SyncSender<ControlRequest>, ctx: RepaintTarget, token: Arc<str>, limits: Limits) {
     let open = Arc::new(AtomicUsize::new(0));
     for mut stream in listener.incoming().flatten() {
         if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
@@ -220,7 +245,7 @@ fn read_bounded_line(reader: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -
 /// forward it to the UI thread and wait [`REPLY_TIMEOUT`] for the reply (a request still queued then never runs), and stop at EOF, invalid UTF-8, a closed request queue, a
 /// connection idle for [`IDLE_TIMEOUT`] (closed without a reply) or a line that isn't a request (see [`parse_request`]). That line gets one
 /// error reply first.
-fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context, token: &str, limits: Limits) {
+fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: RepaintTarget, token: &str, limits: Limits) {
     // A peer that stops reading (a large screenshot reply) can't hold the thread.
     let _ = stream.set_write_timeout(Some(security::IO_TIMEOUT));
     let Ok(read) = stream.try_clone() else { return };
@@ -341,6 +366,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repaint_target_wakes_the_current_window_context() {
+        let target = RepaintTarget::default();
+        let first = egui::Context::default();
+        let second = egui::Context::default();
+        let first_hits = Arc::new(AtomicUsize::new(0));
+        let second_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&first_hits);
+        first.set_repaint_observer(move |_| {
+            hits.fetch_add(1, Ordering::Relaxed);
+        });
+        let hits = Arc::clone(&second_hits);
+        second.set_repaint_observer(move |_| {
+            hits.fetch_add(1, Ordering::Relaxed);
+        });
+
+        target.replace(&first);
+        target.request_repaint();
+        assert_eq!((first_hits.load(Ordering::Relaxed), second_hits.load(Ordering::Relaxed)), (1, 0));
+        target.replace(&second);
+        target.request_repaint();
+        assert_eq!(
+            (first_hits.load(Ordering::Relaxed), second_hits.load(Ordering::Relaxed)),
+            (1, 1),
+            "a recreated window must get later control repaints"
+        );
+    }
+
+    #[test]
     fn lines_are_read_up_to_the_limit() {
         let mut buf = Vec::new();
         let mut input: &[u8] = b"aaaaaaaaaa\nbb\r\ncc";
@@ -379,7 +432,7 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = sync_channel::<ControlRequest>(MAX_QUEUED_REQUESTS);
-        std::thread::spawn(move || accept_loop(listener, tx, egui::Context::default(), TOKEN.into(), limits));
+        std::thread::spawn(move || accept_loop(listener, tx, RepaintTarget::default(), TOKEN.into(), limits));
         (addr, rx)
     }
 
