@@ -102,6 +102,8 @@ fn adopt(w: &mut WorkspacePanel) {
     let dir = if w.dir.is_empty() { crate::dialogs::default_dir() } else { w.dir.clone() };
     if wider && could_read(Path::new(&dir)) {
         w.details.hand_over(&w.roots);
+        // The rows stay as they are; what was dropped is asked for again.
+        w.order = list::Order::default();
         // (a link may lead out of the folder)
         if w.selected.as_deref().is_none_or(could_read) {
             return;
