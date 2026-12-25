@@ -25,6 +25,7 @@ mod command_reachability;
 mod commands_filter;
 mod commit_plugin_settings;
 mod damaged_sessions;
+mod damaged_settings;
 mod delete_playlists_dialog;
 mod docking_columns;
 mod docking_workflows;

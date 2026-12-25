@@ -22,6 +22,7 @@ mod folder_moves;
 mod groups_menu;
 mod heal_safety;
 mod hostile_files;
+mod hostile_media;
 mod hostile_params;
 mod hostile_sessions;
 mod import_midi;
