@@ -77,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             repeat_to_fill
         ),
         cmd!(noundo "edit.select_all", "Select All", ["Edit"], Some("Cmd+A"), "{}", always, select_all),
-        cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups), timeline?: bool (start and end set the timeline selection, and the edit selection only while they are linked)}", always, select),
+        cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups, and with start, clips don't change the tracks and the range to their own), timeline?: bool (start and end set the timeline selection, and the edit selection only while they are linked)}", always, select),
         cmd!(noundo "edit.select_none", "Deselect All", [], None, "{}", always, |e, _| {
             let s = e.session_mut();
             s.edit.selected_tracks.clear();
@@ -845,7 +845,11 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         _ => {}
     }
     if let Some(c) = clips {
-        select_clip_ids(s, &mut ed, c);
+        if exact && st.is_some() {
+            ed.selected_clips = c;
+        } else {
+            select_clip_ids(s, &mut ed, c);
+        }
     } else if list_changes {
         ed.selected_clips.clear();
     }

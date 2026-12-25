@@ -814,9 +814,9 @@ pub struct SoundApp {
     host_modifiers: egui::Modifiers,
     /// Cancel that press before the next egui input pass, without a release click/drop.
     cancel_synthetic_pointer: bool,
-    /// The press that egui holds: where it went down, and the finger that did it.
+    /// The press that egui holds, or that a pinch took back while its finger rests: where it went down, and that finger.
     held_press: Option<(egui::Pos2, Option<egui::TouchId>)>,
-    /// The input since the system took that finger back. It waits until egui holds nothing.
+    /// The input since that finger was taken back, by the system or to zoom. It waits until egui holds nothing.
     taken_back: Option<Vec<egui::Event>>,
     /// `ui.key` requests waiting for the framework's injected input to run.
     injected_acks: VecDeque<control::InjectedAck>,

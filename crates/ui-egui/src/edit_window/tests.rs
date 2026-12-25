@@ -1309,6 +1309,212 @@ fn a_finger_the_system_takes_back_takes_no_other_press_with_it() {
     }
 }
 
+/// A finger next to the first one, which is at `first`. A browser reports its press too, and then the first one's with each touch.
+fn next_finger(browser: bool, id: u64, first: Pos2, phase: egui::TouchPhase, pos: Pos2) -> Inputs {
+    use egui::Event::{PointerButton, PointerMoved, Touch};
+    let mut inputs = finger(browser, id, phase, pos);
+    let last = inputs.last_mut().unwrap();
+    last.retain(|event| browser || matches!(event, Touch { .. }));
+    for event in last {
+        if let PointerMoved(at) | PointerButton { pos: at, .. } = event {
+            *at = first;
+        }
+    }
+    inputs
+}
+
+fn samples_per_px(h: &Harness<SoundApp>) -> f64 {
+    h.state().engine.session().edit.zoom.samples_per_px
+}
+
+fn track_list(h: &Harness<SoundApp>) -> Pos2 {
+    timeline(h).left_center() - vec2(60.0, 0.0)
+}
+
+/// Each pinch moved the clip or selected something as well. With a thumb on the edge of the screen there was no zoom.
+#[test]
+fn two_fingers_on_the_timeline_zoom_it_and_edit_nothing() {
+    use egui::TouchPhase::{End, Move, Start};
+    let made = |h: &Harness<SoundApp>| {
+        let (s, transport) = (h.state().engine.session(), &h.state().engine.transport);
+        let edit = soundcraft_model::EditState { zoom: Default::default(), ..s.edit.clone() };
+        (s.tracks.clone(), edit, transport.position)
+    };
+    let thumbs: [fn(&Harness<SoundApp>) -> Pos2; 2] = [status_bar, track_list];
+    // How long the first finger is alone, and how far it gets. In a browser the next one's press ends the gain's undo step (#3820).
+    let kinds = [("a clip", 20, vec2(3.0, 0.0)), ("a ruler", 0, vec2(8.0, 0.0)), ("a clip's gain", 0, vec2(0.0, 12.0))];
+    for ((what, alone, by), browser) in kinds.into_iter().flat_map(|kind| [(kind, false), (kind, true)]).take(5) {
+        let zooms = |thumb: Option<fn(&Harness<SoundApp>) -> Pos2>| {
+            let (mut h, mut at, _) = drag_for(if what == "a ruler" { "a clip" } else { what });
+            if what == "a ruler" {
+                at.y = h.state().edit_layout.body[1] + 10.0;
+                h.state_mut().engine.session_mut().edit.link_timeline_edit = false;
+            }
+            let thumb = thumb.map(|at| at(&h));
+            let other = h.state().engine.session().tracks.iter().flat_map(|t| t.clips()).next().unwrap().id.0;
+            for select in [json!({"clips": [other]}), json!({"tracks": ["Hats"], "exact": true})] {
+                h.state_mut().engine.execute("edit.select", &select).unwrap();
+            }
+            let between = |h: &Harness<SoundApp>| sample_at(h.state().engine.session(), timeline(h), at.x + 30.0);
+            let (before, wide, middle) = (made(&h), samples_per_px(&h), between(&h));
+            let first = |phase, by| match thumb {
+                Some(thumb) => next_finger(browser, 1, thumb, phase, at + by),
+                None => finger(browser, 1, phase, at + by),
+            };
+            let second = |from: f32, phase, x: f32| next_finger(browser, 2, thumb.unwrap_or(at + vec2(from, 0.0)), phase, at + vec2(x, 90.0));
+            let below = status_bar(&h) - vec2(300.0, 0.0);
+            let another = |id, from: f32| next_finger(browser, id, thumb.unwrap_or(at + vec2(from, 0.0)), Start, below);
+            let spread = |from: f32, next: Inputs| {
+                let moved = |by: f32| [first(Move, vec2(from - by, 0.0)), second(from - by, Move, from + 60.0 + by)].concat();
+                [second(from, Start, from + 60.0), next, moved(10.0), moved(20.0)].concat()
+            };
+            feed(&mut h, thumb.map_or_else(Vec::new, |thumb| finger(browser, 3, Start, thumb)));
+            feed(&mut h, first(Start, egui::Vec2::ZERO));
+            h.run_steps(alone);
+            feed(&mut h, [first(Move, by), spread(0.0, vec![])].concat());
+            let (once, moved) = (samples_per_px(&h), between(&h) - middle);
+            assert!((moved as f64).abs() < 2.0 * wide, "{what}, in a browser: {browser}, thumb: {thumb:?}: {moved} samples off");
+            feed(&mut h, [second(-20.0, End, 80.0), first(Move, vec2(30.0, 0.0)), spread(30.0, another(4, 30.0))].concat());
+            let twice = samples_per_px(&h);
+            feed(&mut h, [another(5, 10.0), first(Move, vec2(-10.0, 0.0)), second(-10.0, End, 110.0), first(End, vec2(-10.0, 0.0))].concat());
+            feed(&mut h, thumb.map_or_else(Vec::new, |thumb| finger(browser, 3, End, thumb)));
+            assert!(made(&h) == before, "{what}, in a browser: {browser}, thumb: {thumb:?}");
+            [wide, once, twice]
+        };
+        let alone = zooms(None);
+        assert!(alone.is_sorted_by(|a, b| a > b), "{what}, in a browser: {browser}: {alone:?}");
+        for thumb in thumbs.into_iter().filter(|_| what == "a clip") {
+            let beside = zooms(Some(thumb));
+            assert!(beside.iter().zip(alone).all(|(a, b)| (a / b - 1.0).abs() < 1e-6), "{what}, in a browser: {browser}: {beside:?}, not {alone:?}");
+        }
+    }
+}
+
+#[test]
+fn a_finger_on_a_menu_over_the_timeline_does_not_zoom_it() {
+    use egui::TouchPhase::{Move, Start};
+    let (mut h, at, _) = drag_for("a clip");
+    feed(&mut h, finger(false, 1, Start, at));
+    h.run_steps(60);
+    let (menu, wide) = (h.get_by_label("Rename...").rect().center(), samples_per_px(&h));
+    let second = |phase, x: f32| next_finger(false, 2, at, phase, menu + vec2(x, 0.0));
+    feed(&mut h, [second(Start, 0.0), second(Move, 30.0)].concat());
+    assert_eq!(samples_per_px(&h), wide);
+}
+
+#[test]
+fn a_finger_that_left_while_the_mix_window_was_shown_does_not_zoom() {
+    use egui::TouchPhase::{End, Move, Start};
+    let (mut h, at, to) = drag_for("a clip");
+    let (thumb, wide) = (status_bar(&h), samples_per_px(&h));
+    feed(&mut h, [finger(false, 1, Start, thumb), next_finger(false, 2, thumb, Start, at)].concat());
+    h.state_mut().ui.window = crate::MainWindow::Mix;
+    feed(&mut h, next_finger(false, 2, thumb, End, at));
+    h.state_mut().ui.window = crate::MainWindow::Edit;
+    feed(&mut h, [next_finger(false, 3, thumb, Start, at), next_finger(false, 3, thumb, Move, to)].concat());
+    assert_eq!(samples_per_px(&h), wide);
+}
+
+#[test]
+fn two_fingers_zoom_while_another_one_holds_something_else() {
+    use egui::TouchPhase::{Move, Start};
+    for (what, browser) in ["a track's height", "a level over the timeline"].into_iter().flat_map(|what| [(what, false), (what, true)]) {
+        let after = |pinch: bool| {
+            let (mut h, at, _) = drag_for("a clip");
+            let (from, by) = if what == "a track's height" {
+                let bottom = clip_on_screen(&h, |xs, xe| (xs..xe).contains(&at.x)).1.max.y;
+                (pos2(track_list(&h).x, bottom), vec2(0.0, 40.0))
+            } else {
+                h.state_mut().run("view.edit_io", json!({})).unwrap();
+                h.run_steps(3);
+                h.get_by_role_and_label(Role::Button, "Kick volume -3.0").click();
+                h.run_steps(3);
+                (h.get_by_label("Kick level").rect().center(), vec2(0.0, -12.0))
+            };
+            let held = |phase, times: f32| finger(browser, 3, phase, from + times * by);
+            let zoom = |id, phase, x: f32| next_finger(browser, id, from + by, phase, at + vec2(x, 0.0));
+            feed(&mut h, [held(Start, 0.0), held(Move, 1.0)].concat());
+            if pinch {
+                feed(&mut h, zoom(1, Start, 0.0));
+                h.run_steps(20);
+                feed(&mut h, [zoom(1, Move, 8.0), zoom(2, Start, 60.0), zoom(2, Move, 90.0)].concat());
+            }
+            let paused = h.state().engine.session().tracks.clone();
+            feed(&mut h, held(Move, 4.0));
+            let tracks = h.state().engine.session().tracks.clone();
+            (tracks != paused, tracks, samples_per_px(&h))
+        };
+        let ((_, tracks, wide), (follows, pinched, narrow)) = (after(false), after(true));
+        // In a browser the next finger's press moves what the first one holds (#3820).
+        assert!(follows && (browser || pinched == tracks) && narrow < wide, "{what}, in a browser: {browser}: {narrow} of {wide}");
+    }
+}
+
+#[test]
+fn fingers_on_the_timeline_leave_the_mouse_alone() {
+    use egui::TouchPhase::{Cancel, End, Start};
+    let moved = |to| vec![vec![egui::Event::PointerMoved(to)]];
+    for (what, browser) in ["a clip", "a selection"].into_iter().flat_map(|what| [(what, false), (what, true)]) {
+        let after = |before: &dyn Fn(Pos2) -> Inputs, during: &dyn Fn(Pos2) -> Inputs| {
+            let (mut h, from, to) = drag_for(what);
+            let press = vec![vec![egui::Event::PointerMoved(from), button(from, egui::PointerButton::Primary, true)]];
+            let drop = [moved(to), moved(to), vec![vec![release(to)]]].concat();
+            feed(&mut h, before(from));
+            feed(&mut h, [press, moved(from.lerp(to, 0.5)), during(from), drop].concat());
+            let s = h.state().engine.session();
+            if what == "a clip" { json!(s.tracks) } else { json!(s.edit.selection) }
+        };
+        let second = |phase, from: Pos2| next_finger(browser, 2, from + vec2(100.0, 150.0), phase, from + vec2(200.0, 150.0));
+        let two = |from: Pos2| [finger(browser, 1, Start, from + vec2(100.0, 150.0)), second(Start, from)].concat();
+        let again = |from: Pos2| [two(from), second(End, from), second(Start, from)].concat();
+        let none = |_: Pos2| Vec::new();
+        let taken_back = |from: Pos2| finger(browser, 1, Cancel, from + vec2(100.0, 150.0));
+        let alone = after(&none, &none);
+        assert!(after(&none, &two) == alone, "{what}, in a browser: {browser}, two fingers come");
+        assert!(after(&two, &none) == alone, "{what}, in a browser: {browser}, two fingers rest");
+        assert!(after(&two, &taken_back) == alone, "{what}, in a browser: {browser}, the system takes one back");
+        assert!(after(&again, &|from| second(Cancel, from)) == alone, "{what}, in a browser: {browser}, one that came back is taken back");
+    }
+}
+
+#[test]
+fn a_finger_that_moves_while_the_mouse_drags_zooms_only_after_that() {
+    use egui::TouchPhase::{End, Move, Start};
+    let (mut h, from, to) = drag_for("a clip");
+    let first = |phase| finger(false, 1, phase, from + vec2(100.0, 150.0));
+    let second = |phase, x| next_finger(false, 2, from + vec2(100.0, 150.0), phase, from + vec2(x, 150.0));
+    let mouse = |to| vec![vec![egui::Event::PointerMoved(to)]];
+    let wide = samples_per_px(&h);
+    let press = vec![vec![egui::Event::PointerMoved(from), button(from, egui::PointerButton::Primary, true)]];
+    feed(&mut h, [first(Start), second(Start, 200.0), press, mouse(to), second(Move, 260.0)].concat());
+    h.run_steps(20);
+    assert_eq!(samples_per_px(&h), wide, "the mouse drags");
+    feed(&mut h, [vec![vec![release(to)]], first(End), first(Start), second(Move, 320.0)].concat());
+    assert!(samples_per_px(&h) < wide, "the mouse has let go");
+}
+
+/// A thumb that rests on the edge of the screen made a pinch of every drag.
+#[test]
+fn a_finger_that_comes_during_a_drag_does_not_zoom() {
+    use egui::TouchPhase::{End, Move, Start};
+    let thumbs: [fn(&Harness<SoundApp>) -> Pos2; 3] = [status_bar, track_list, |h| timeline(h).center()];
+    for browser in [false, true] {
+        let after = |thumb: Option<fn(&Harness<SoundApp>) -> Pos2>| {
+            let (mut h, from, to) = drag_for("a clip");
+            let half = from.lerp(to, 0.5);
+            let thumb = thumb.map_or_else(Vec::new, |at| next_finger(browser, 2, half, Start, at(&h)));
+            feed(&mut h, [finger(browser, 1, Start, from), finger(browser, 1, Move, half)].concat());
+            h.run_steps(20);
+            feed(&mut h, [thumb, finger(browser, 1, Move, to), finger(browser, 1, End, to)].concat());
+            (h.state().engine.session().tracks.clone(), samples_per_px(&h))
+        };
+        let alone = after(None);
+        for (i, thumb) in thumbs.into_iter().enumerate() {
+            assert!(after(Some(thumb)) == alone, "thumb {i}, in a browser: {browser}");
+        }
+    }
+}
+
 #[test]
 fn a_click_after_a_drag_does_not_move_its_end_in_a_slow_frame() {
     let press = |at| button(at, egui::PointerButton::Primary, true);
