@@ -486,8 +486,7 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
     let ClipLane { app, painter, s, track, tl, lane, backdrop, .. } = *cl;
     let r = clip_rect(s, tl, lane, clip);
     let (x0, x1) = (r.min.x, r.max.x);
-    // The time selection counts on a selected track only.
-    let range = (s.edit.selected_tracks.contains(&track.id) && !s.edit.selection.is_empty()).then_some(s.edit.selection);
+    let range = super::tracks::shown_selection(app, s, track);
     let selected = s.edit.selected_clips.contains(&clip.id) || range.is_some_and(|sel| sel.start <= clip.start && sel.end >= clip.end());
     let greyed = clip.muted || dim;
     let color = clip.color.unwrap_or(track.color);

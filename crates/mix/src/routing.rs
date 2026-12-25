@@ -11,6 +11,36 @@ pub fn reads_bus(t: &Track) -> bool {
     matches!(t.kind, TrackKind::Aux | TrackKind::Folder)
 }
 
+/// The channel, counted from zero, at which the hardware input `name` starts: 2 for "In 3" and "In 3-4". `None` for a
+/// name with no number, such as a MIDI input's.
+pub(crate) fn input_channel(name: &str) -> Option<usize> {
+    name.trim_start_matches("In ").split(['-', ' ']).next()?.parse::<usize>().ok().map(|n| n.saturating_sub(1))
+}
+
+/// Whether `name` is the name of an audio input of the device and nothing else: "In 3" or "In 3-4" (the "In " may be
+/// left out, and a script may put spaces around the numbers, which `input_channel` reads past). A number with other
+/// text after it, such as "3 mic", is no audio input.
+fn is_audio_input_name(name: &str) -> bool {
+    let digits = |s: &str| !s.trim().is_empty() && s.trim().bytes().all(|b| b.is_ascii_digit());
+    let numbers = name.strip_prefix("In ").unwrap_or(name);
+    let (first, last) = numbers.split_once('-').map_or((numbers, None), |(first, last)| (first, Some(last)));
+    digits(first) && last.is_none_or(digits)
+}
+
+/// Whether a track plays a hardware input of the audio device at all times, without a monitor or record button: an
+/// aux or folder track that has one as its input. A name that isn't one of the device's inputs plays nothing.
+pub fn plays_live_input(t: &Track) -> bool {
+    reads_bus(t) && !t.inactive && matches!(&t.mixer.input, Route::Hardware(name) if is_audio_input_name(name) && input_channel(name).is_some())
+}
+
+/// Whether a track is heard with its audio input while the transport is stopped. Record-enable alone does not do that
+/// (#42): only the input-monitor switch, or Options > Monitor Input on Record-Enabled Tracks. An aux or folder on a
+/// hardware input plays it all the time.
+pub fn hears_audio_input(s: &Session) -> bool {
+    let armed_heard = crate::monitors_armed_input(s);
+    s.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard) || plays_live_input(t))
+}
+
 pub(crate) fn structure_fingerprint(s: &Session) -> usize {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
