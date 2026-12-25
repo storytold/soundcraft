@@ -39,7 +39,8 @@ const TRIM_PASSES: u32 = 64;
 const STALE_ROUNDS: u64 = 1024;
 const AHEAD: u64 = 6;
 const CUED: u64 = 2;
-/// Blocks the worker reads from one file before it goes to the next, when that many are missing.
+/// Blocks the worker reads from one file before it goes to the next, when that many are missing
+/// and none of the file's others is more urgent.
 /// On a hard disk going to another file takes longer than reading a block.
 const RUN: u64 = 4;
 /// Playback positions read ahead of in one render round: one per clip of the source that plays
@@ -1088,9 +1089,10 @@ fn worker_step() {
         .map(|(_, s)| Arc::clone(s))
         .collect();
     // Tier by tier: every stream's most urgent missing block is read, with up to [`RUN`] in a
-    // row, before any stream is served again, so many streams starting at once each get their
-    // next block in time. Each tier asks again what is wanted, so a stream that starts or moves
-    // meanwhile is served in the next.
+    // row (a run stops where the stream has a more urgent block missing), before any stream is
+    // served again, so many streams starting at once each get their next block in
+    // time. Each tier asks again what is wanted, so a stream that starts or moves meanwhile is
+    // served in the next.
     // A pass reads at most a cache's worth of tiers, then looks at the registry again, so a disk
     // slower than playback never keeps new streams waiting or dropped ones alive.
     let mut tried: Vec<Vec<u64>> = live.iter().map(|st| st.waiting_blocks()).collect();
@@ -1107,8 +1109,11 @@ fn worker_step() {
                 let size = st.size_of_block(idx);
                 if idx > first {
                     let may_fit = |rank| no_room.is_none_or(|(r, s)| rank < r || size < s);
+                    // The run stops when the file has a more urgent block missing: that one is next.
                     match st.missing_rank(idx) {
-                        Some(next) if may_fit(next) && !tried.contains(&idx) => rank = next,
+                        Some(next) if may_fit(next) && !tried.contains(&idx) && st.next_missing(tried, no_room).is_none_or(|(r, _)| r >= next) => {
+                            rank = next;
+                        }
                         _ => break,
                     }
                 }
