@@ -115,7 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Split into Mono",
             ["Track"],
             None,
-            "{tracks?} — new mono tracks with the level, pan, mute, solo, VCA, output, sends, folder and automation of the track they come from, so the mix stays the same (a side that isn't panned hard left or right gets quieter by the pan law, which stereo panners don't have); plug-ins, and the sends of a track wider than stereo, stay on the original → {tracks, plugins_left_out: how many plug-ins the new tracks do without}",
+            "{tracks?} — new mono tracks with the level, pan, mute, solo, VCA, output, sends, folder and automation of the track they come from, so the mix stays the same once the original is made inactive (it stays as it is and keeps sounding and feeding its output and sends, so until then the new tracks add to it; a side that isn't panned hard left or right gets quieter by the pan law, which stereo panners don't have); plug-ins, and the sends of a track wider than stereo, stay on the original → {tracks, plugins_left_out: how many plug-ins the new tracks do without}",
             has_selection,
             split_mono
         ),
