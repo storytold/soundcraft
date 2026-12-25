@@ -296,6 +296,18 @@ pub fn rec_toggle(ui: &mut Ui, size: egui::Vec2, on: bool, tip: &str) -> Respons
     resp.on_hover_text(tip)
 }
 
+/// [`rec_toggle`] of a track in Record Safe: greyed out, and said to assistive technology.
+pub(crate) fn record_safe_button(ui: &mut Ui, size: egui::Vec2, tip: &str) -> Response {
+    let t = Tokens::current();
+    let style = button_style(t.rec, t.text_dim, 2);
+    let resp = IconButton::new(tip, size, &style).selected(false).single_shape_frame().show(ui, |ui, r, _| {
+        key_light(ui.painter(), r.shrink(1.0));
+        crate::solo_mute::paint_record_safe(ui.painter(), r.center(), size.y * 0.27);
+    });
+    crate::solo_mute::describe_record_safe(&resp);
+    resp.on_hover_text(tip)
+}
+
 /// A dropdown-looking selector box. Returns the response (caller opens a menu on click).
 pub fn selector_box(ui: &mut Ui, width: f32, height: f32, text: &str, color: Color32) -> Response {
     selector_box_with_tooltip(ui, width, height, text, color, text)
@@ -986,7 +998,7 @@ pub fn surround_panner(
     if div > 0.01 {
         painter.circle(pp, 5.0 + div * half, colours.spread, Stroke::new(1.0, colours.spread_edge));
     }
-    painter.circle(pp, 5.0, t.counter_text, Stroke::new(1.0, Color32::BLACK));
+    painter.circle(pp, 5.0, colours.puck, Stroke::new(1.0, Color32::BLACK));
     if resp.has_focus() || depth.has_focus() {
         focus_ring(ui.painter(), r);
     }
@@ -1013,7 +1025,7 @@ pub fn surround_panner(
         ui.painter().rect_filled(
             Rect::from_min_max(track.min, pos2(track.min.x + track.width() * v.clamp(0.0, 1.0), track.max.y)),
             1.0,
-            t.counter_text,
+            colours.puck,
         );
         let mut pointer = None;
         if sresp.double_clicked() {

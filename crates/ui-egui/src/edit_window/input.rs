@@ -89,7 +89,7 @@ fn clip_gain_popup(ctx: &egui::Context, fader_bottom: Pos2, pos: f32) {
     let cap = Rect::from_center_size(pos2(track.center().x, track.max.y - CLIP_FADER_TRAVEL * pos), vec2(22.0, 9.0));
     p.rect(cap, 2.0, c.fader_cap, Stroke::new(1.0, c.fader_cap_edge), StrokeKind::Inside);
     let db = crate::widgets::clip_gain_from_pos(pos);
-    p.text(pos2(panel.center().x, panel.min.y + 12.0), Align2::CENTER_CENTER, format!("{db:+.1}"), regular(10.5), t.counter_text);
+    p.text(pos2(panel.center().x, panel.min.y + 12.0), Align2::CENTER_CENTER, format!("{db:+.1}"), regular(10.5), c.text);
 }
 
 /// What a lane interaction knows before it hit-tests: the lane, the session and the press point.
@@ -151,7 +151,7 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
     // Audio files dropped from the Clip List.
     if egui::DragAndDrop::has_payload_of_type::<crate::DragSource>(ui.ctx())
         && let Some(src) = resp.dnd_release_payload::<crate::DragSource>()
-        && let Some(p) = ui.ctx().pointer_latest_pos()
+        && let Some(p) = ui.ctx().pointer_interact_pos()
     {
         let s = app.engine.session();
         let at = drag_snap(s, sample_at(s, tl, p.x).max(0), ui.input(|i| i.modifiers.command));
@@ -383,8 +383,7 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
     {
         // Alt-click deletes a breakpoint, as in Pro Tools.
         if mods.alt {
-            let _ =
-                app.run("automation.clear", json!({"track": track.id.0, "param": automation_id(param), "start": at, "end": at.saturating_add(1)}));
+            let _ = app.run("automation.remove_point", json!({"track": track.id.0, "param": automation_id(param), "at": at}));
         }
     } else if resp.clicked() && curve_handle.is_none() {
         match eff {
@@ -478,7 +477,9 @@ fn gain_reset_release(ui: &Ui, lane_id: egui::Id, epoch: u64, icon_at: impl Fn(P
                     let plain_alt = modifiers.alt && !modifiers.shift && !modifiers.ctrl && !modifiers.command;
                     released = press.take().and_then(|(_, id)| (plain_alt && icon_at(*pos) == Some(id)).then_some(id));
                 }
-                egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
+                // A lifted finger is gone right after its release, which still counts.
+                egui::Event::PointerGone => press = None,
+                egui::Event::WindowFocused(false) => {
                     press = None;
                     released = None;
                 }
