@@ -1184,7 +1184,7 @@ impl Autosave {
     fn discard(self) {
         if let Some(left) = Leftover::newest(self.dir.clone()) {
             if left.owned_contents(Some(&self.history)).is_some() {
-                let _ = discard_locked(&left, &self.lock);
+                let _ = discard_locked(&left, self.lock);
             }
         } else if only_lock(&self.dir, LOCK) {
             drop(self.lock);
@@ -1243,7 +1243,7 @@ impl Leftover {
         }
         let Some(lock) = self.lock_current() else { return Ok(()) };
         if self.independent(None, e.session()) {
-            discard_locked(self, &lock)?;
+            discard_locked(self, lock)?;
         }
         Ok(())
     }
@@ -1261,7 +1261,7 @@ impl Leftover {
         if self.number == 0 || self.recording || self.earlier.iter().any(|older| older.recording) {
             return self.mark_saved();
         }
-        discard_locked(self, &lock).is_ok()
+        discard_locked(self, lock).is_ok()
     }
 
     fn mark_saved(&self) -> bool {
@@ -1847,12 +1847,24 @@ pub fn discard(left: &Leftover) -> Result<()> {
         return Ok(());
     }
     let lock = left.lock_current().ok_or_else(|| EngineError::Io("The backup is in use, has changed, or contains other files.".into()))?;
-    discard_locked(left, &lock)
+    discard_locked(left, lock)
 }
 
-fn discard_locked(left: &Leftover, _lock: &std::fs::File) -> Result<()> {
-    match std::fs::remove_dir_all(&left.dir) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(io_error(&left.dir, err)),
+fn discard_locked(left: &Leftover, lock: std::fs::File) -> Result<()> {
+    let removed = std::fs::remove_dir_all(&left.dir);
+    drop(lock);
+    finish_discard(&left.dir, removed)
+}
+
+// On SMB the deleted lock file can keep the folder nonempty until its handle closes.
+// Without the lock we may only remove an empty folder, never any new contents.
+fn finish_discard(dir: &Path, removed: std::io::Result<()>) -> Result<()> {
+    let result = match removed {
+        Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty => std::fs::remove_dir(dir),
+        other => other,
+    };
+    match result {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(io_error(dir, err)),
         _ => Ok(()),
     }
 }
@@ -3959,6 +3971,22 @@ mod tests {
         drop(writer);
         assert!(leftovers(root.path()).is_empty());
         assert!(part.is_dir() && !empty.exists());
+    }
+
+    #[test]
+    fn discard_retries_only_the_empty_folder_after_unlocking() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Recovery");
+        std::fs::create_dir(&dir).unwrap();
+        let pending = || Err(std::io::ErrorKind::DirectoryNotEmpty.into());
+        let other = dir.join("other.scraft");
+        std::fs::write(&other, b"new work").unwrap();
+        assert!(finish_discard(&dir, pending()).is_err());
+        assert_eq!(std::fs::read(&other).unwrap(), b"new work");
+
+        std::fs::remove_file(other).unwrap();
+        finish_discard(&dir, pending()).unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]
