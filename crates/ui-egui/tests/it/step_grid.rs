@@ -1028,6 +1028,82 @@ fn space_plays_after_a_step_menu_was_used_with_the_pointer() {
     }
 }
 
+#[test]
+fn space_plays_after_a_number_in_a_step_menu_was_clicked() {
+    for then in ["Spread evenly", "Enter", "nothing"] {
+        let mut h = harness();
+        click_button(&mut h, "Fill");
+        h.get_by_role_and_label(Role::SpinButton, "Hits in 16 steps").click();
+        h.run_steps(3);
+        match then {
+            "Enter" => press(&mut h, Key::Enter),
+            "nothing" => {}
+            button => click_button(&mut h, button),
+        }
+        press(&mut h, Key::Escape);
+        assert_eq!(expanded(&h, "Fill"), Some(false));
+        press(&mut h, Key::Space);
+        assert!(h.state().is_playing(), "after {then}");
+        assert_eq!(expanded(&h, "Fill"), Some(false), "after {then}");
+    }
+}
+
+#[test]
+fn space_plays_after_a_click_on_the_step_menu_item_that_had_the_keyboard() {
+    let mut h = harness();
+    h.get_by_role_and_label(Role::Button, "Fill").focus();
+    h.run_steps(3);
+    press(&mut h, Key::Enter);
+    assert!(h.get_by_role_and_label(Role::Button, "Every step").is_focused());
+    click_button(&mut h, "Every step");
+    press(&mut h, Key::Escape);
+    press(&mut h, Key::Space);
+    assert!(h.state().is_playing());
+    assert_eq!(expanded(&h, "Fill"), Some(false));
+}
+
+#[test]
+fn space_plays_after_the_keyboard_left_an_open_step_menu() {
+    let mut h = harness();
+    h.get_by_role_and_label(Role::Button, "Fill").focus();
+    h.run_steps(3);
+    press(&mut h, Key::Enter);
+    h.get_by_role_and_label(Role::Button, "Randomize").focus();
+    h.run_steps(3);
+    assert_eq!(expanded(&h, "Fill"), Some(true));
+    press(&mut h, Key::Escape);
+    press(&mut h, Key::Space);
+    assert!(h.state().is_playing());
+    assert_eq!(expanded(&h, "Fill"), Some(false));
+}
+
+#[test]
+fn a_click_on_the_other_step_menu_takes_the_keyboard_from_the_first() {
+    for (from, to, first) in [("Fill", "Randomize", (Role::CheckBox, "Steps")), ("Randomize", "Fill", (Role::Button, "Every step"))] {
+        let mut h = harness();
+        h.get_by_role_and_label(Role::Button, from).focus();
+        h.run_steps(2);
+        press(&mut h, Key::Enter);
+        click_button(&mut h, to);
+        assert_eq!((expanded(&h, from), expanded(&h, to)), (Some(false), Some(true)));
+        assert!(!h.get_by_role_and_label(Role::Button, from).is_focused(), "{from} lost the keyboard");
+        press(&mut h, Key::ArrowDown);
+        assert!(h.get_by_role_and_label(first.0, first.1).is_focused(), "an arrow key goes into {to}");
+    }
+}
+
+#[test]
+fn space_plays_after_a_step_menu_was_closed_with_its_button() {
+    let mut h = harness();
+    click_button(&mut h, "Fill");
+    h.get_by_role_and_label(Role::SpinButton, "Hits in 16 steps").click();
+    h.run_steps(3);
+    click_button(&mut h, "Fill");
+    assert_eq!(expanded(&h, "Fill"), Some(false));
+    press(&mut h, Key::Space);
+    assert!(h.state().is_playing());
+}
+
 /// High Tom (D2) is not in the default kit, so its row goes with its last step.
 #[test]
 fn an_open_step_menu_keeps_its_row_when_that_row_goes() {
@@ -1045,6 +1121,14 @@ fn an_open_step_menu_keeps_its_row_when_that_row_goes() {
     assert!(notes(&h).is_empty());
     click_button(&mut h, "Every 4th step");
     assert_eq!(notes(&h), [(50, 0), (50, 960), (50, 1920), (50, 2880)]);
+    // Opened again it works on the row the cursor is in by then.
+    press(&mut h, Key::Escape);
+    // The row above, which is in view.
+    h.query_all_by_role(Role::Cell).find(|n| n.accesskit_node().label().is_some_and(|l| l.ends_with("(F#1), step 2"))).unwrap().click();
+    h.run_steps(3);
+    click_button(&mut h, "Fill");
+    click_button(&mut h, "Every 4th step");
+    assert_eq!(notes(&h).iter().filter(|n| n.0 == 42).map(|n| n.1).collect::<Vec<_>>(), [0, 960, 1920, 2880]);
 }
 
 #[test]

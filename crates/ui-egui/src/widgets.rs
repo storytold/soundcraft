@@ -1861,13 +1861,15 @@ fn show_menu(resp: &Response, popup: egui::Popup<'_>, popup_id: egui::Id, by_key
     if by_key {
         ctx.data_mut(|d| d.insert_temp(pending, true));
     }
+    // Used, or closed, by the pointer: then the focus does not go back to `resp`, so Space still plays.
+    let pointer = ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_click());
     let Some(shown) = popup.show(add_contents) else {
         ctx.data_mut(|d| d.remove::<bool>(pending));
         // Escape clears the focus as it closes the menu, and a chosen item's focus dies with the menu:
         // give it back to the control the menu belongs to.
-        if let Some(item) = ctx.data(|d| d.get_temp::<egui::Id>(focus_inside)) {
-            ctx.data_mut(|d| d.remove::<egui::Id>(focus_inside));
-            if give_back && ctx.memory(|m| m.focused()).is_none_or(|f| f == item) {
+        if let Some((item, by_keys)) = ctx.data(|d| d.get_temp::<(egui::Id, bool)>(focus_inside)) {
+            ctx.data_mut(|d| d.remove::<(egui::Id, bool)>(focus_inside));
+            if give_back && by_keys && !pointer && ctx.memory(|m| m.focused()).is_none_or(|f| f == item) {
                 ctx.memory_mut(|m| m.request_focus(resp.id));
             }
         }
@@ -1878,7 +1880,12 @@ fn show_menu(resp: &Response, popup: egui::Popup<'_>, popup_id: egui::Id, by_key
     if let Some(f) = ctx.memory(|m| m.focused())
         && in_menu(ctx, menu, f)
     {
-        ctx.data_mut(|d| d.insert_temp(focus_inside, f));
+        // Whether the keyboard or a click, on a number field say, brought the focus there.
+        let before = ctx.data(|d| d.get_temp::<(egui::Id, bool)>(focus_inside));
+        let by_keys = !pointer && before.is_none_or(|(was, by_keys)| was != f || by_keys);
+        ctx.data_mut(|d| d.insert_temp(focus_inside, (f, by_keys)));
+    } else if pointer || ctx.memory(|m| m.focused()).is_some() {
+        ctx.data_mut(|d| d.remove::<(egui::Id, bool)>(focus_inside));
     }
 }
 

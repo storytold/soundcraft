@@ -21,9 +21,10 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: 
     let key = Id::unique("step_grid_tools");
     let mut set = ui.ctx().data(|d| d.get_temp(key)).unwrap_or(Settings { pulses: 4, rotation: 0, steps: true, velocity: false, density: 50 });
     let mut run: Option<(String, &str, Value)> = None;
+    let give_back = !crate::framework::dialog_open(app, ui.ctx());
 
     let fill = ui.button(localization::text("Fill")).on_hover_text(crate::localized_format!("Fill {row} with a pattern", row = row_name(pitch)));
-    menu(ui, &fill, clip, pitch, |ui, pitch| {
+    menu(ui, &fill, give_back, (clip, pitch), |ui, pitch| {
         ui.label(row_name(pitch));
         for (label, every) in [
             (localization::text("Every step"), 1),
@@ -45,7 +46,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: 
     });
 
     let randomize = ui.button(localization::text("Randomize"));
-    menu(ui, &randomize, clip, pitch, |ui, pitch| {
+    menu(ui, &randomize, give_back, (clip, pitch), |ui, pitch| {
         ui.checkbox(&mut set.steps, localization::text("Steps"));
         ui.add_enabled_ui(set.steps, |ui| number(ui, localization::text("Density"), &mut set.density, 0..=100, "%"));
         ui.checkbox(&mut set.velocity, localization::text("Velocity"));
@@ -81,12 +82,12 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: 
 
 /// A menu under `button` that stays open until Escape or a click outside. It works on the row the cursor was in when it
 /// opened: that row can lose its last step and go, and the next try must not land on another one.
-fn menu(ui: &Ui, button: &Response, clip: u64, pitch: u8, content: impl FnOnce(&mut Ui, u8)) {
+fn menu(ui: &Ui, button: &Response, give_back: bool, cursor: (u64, u8), content: impl FnOnce(&mut Ui, u8)) {
     let ctx = ui.ctx();
     let id = Popup::default_response_id(button);
     let key = id.with("row");
-    let row = ctx.data(|d| d.get_temp::<(u64, u8)>(key)).filter(|held| held.0 == clip).unwrap_or((clip, pitch));
-    crate::widgets::button_menu(button, true, PopupCloseBehavior::CloseOnClickOutside, |ui| content(ui, row.1));
+    let row = ctx.data(|d| d.get_temp::<(u64, u8)>(key)).filter(|held| held.0 == cursor.0).unwrap_or(cursor);
+    crate::widgets::button_menu(button, give_back, PopupCloseBehavior::CloseOnClickOutside, |ui| content(ui, row.1));
     let open = Popup::is_id_open(ctx, id);
     if open {
         ctx.data_mut(|d| d.insert_temp(key, row));
