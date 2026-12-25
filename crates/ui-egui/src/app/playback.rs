@@ -214,6 +214,8 @@ impl SoundApp {
         }
         if audio_tracks {
             self.ensure_input();
+            // The input can be open since long before this take (input monitoring).
+            self.say_fallback_input();
         }
         let takes = if audio_tracks {
             // An audio track is record-enabled: its audio has to be recordable. A pass that would
@@ -323,6 +325,19 @@ impl SoundApp {
         // without an autosave folder no temporary one is made for them.
         let unsaved_dir = if media_folder.is_some() && self.autosave_dir.is_none() { std::path::PathBuf::new() } else { self.unsaved_media_dir()? };
         let Some(r) = &mut self.recorder else { return Err(crate::localization::text("no audio input device").into()) };
+        // A replacement input is not what the tracks' input routes were set for: a track on a channel
+        // it does not have would record another one, wrapped into its range, and the take could not be
+        // put right afterwards. (An input the user chose, or the default, keeps that wrapping.)
+        if r.fell_back
+            && let Some((track, needed)) = soundcraft_engine::io::track_beyond_input(&self.engine, r.channels)
+        {
+            return Err(crate::localized_format!(
+                "the replacement input “{name}” has too few channels for the track “{track}”: it needs {needed}",
+                name = r.device_name,
+                track = track,
+                needed = needed
+            ));
+        }
         let mut plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels).map_err(|e| e.to_string())?;
         if plan.is_empty() {
             return Err(crate::localization::text("no audio track is record-enabled").into());
