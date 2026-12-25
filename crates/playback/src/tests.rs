@@ -87,8 +87,73 @@ fn output_config_uses_the_first_requested_rate_the_device_offers() {
     assert!(pick_output_config(&configs, &[192_000], 8).is_none());
 }
 
+/// An interface that offers only more channels than the mix (an RME Fireface UFX on Core Audio
+/// lists one 30-channel configuration) still opens at the chosen rate. The device default would
+/// be the rate the interface happens to run at; opening the input at the chosen rate then
+/// switches the device and ends the output stream.
+#[test]
+fn a_wider_only_device_still_opens_at_the_chosen_rate() {
+    let ufx = [range(30, 44_100, 192_000, cpal::SampleFormat::F32)];
+    assert!(pick_output_config(&ufx, &[48_000], 2).is_none(), "the main-width pick leaves it to the fallback");
+    let (config, buffers, format) = pick_wider_output_config(&ufx, &[48_000]).unwrap();
+    assert_eq!((config.sample_rate, config.channels, format), (48_000, 30, cpal::SampleFormat::F32));
+    assert_eq!(buffers, cpal::SupportedBufferSize::Range { min: 64, max: 1024 });
+    // The fewest channels above the mix win, then a preferred format; rates are tried in order.
+    let configs = [
+        range(16, 44_100, 48_000, cpal::SampleFormat::F32),
+        range(8, 44_100, 48_000, cpal::SampleFormat::I16),
+        range(8, 44_100, 48_000, cpal::SampleFormat::F32),
+        range(4, 96_000, 96_000, cpal::SampleFormat::F32),
+    ];
+    let (config, _, format) = pick_wider_output_config(&configs, &[192_000, 48_000]).unwrap();
+    assert_eq!((config.sample_rate, config.channels, format), (48_000, 8, cpal::SampleFormat::F32));
+    // Mono only, or no requested rate: the device default after all.
+    assert!(pick_wider_output_config(&[range(1, 44_100, 48_000, cpal::SampleFormat::F32)], &[48_000]).is_none());
+    assert!(pick_wider_output_config(&ufx, &[22_050]).is_none());
+}
+
+/// When the stream at the picked rate will not build (a device that refuses the rate change or
+/// does not settle in time), the device default is tried last, before the silent clock, with the
+/// chosen buffer size first. A default equal to the picked config is not tried twice.
+#[test]
+fn a_device_that_refuses_the_picked_rate_falls_back_to_its_default_config() {
+    let config = |rate, channels, buffer| cpal::StreamConfig { channels, sample_rate: rate, buffer_size: buffer };
+    let picked = (config(48_000, 30, cpal::BufferSize::Fixed(256)), cpal::SampleFormat::F32, Some((15, 3072)));
+    let default = (config(44_100, 30, cpal::BufferSize::Fixed(256)), cpal::SampleFormat::I32, None);
+    let attempts = output_attempts(Some(picked), Some(default));
+    let summary: Vec<_> = attempts.iter().map(|a| (a.config.sample_rate, a.config.buffer_size, a.default)).collect();
+    assert_eq!(
+        summary,
+        vec![
+            (48_000, cpal::BufferSize::Fixed(256), false),
+            (48_000, cpal::BufferSize::Default, false),
+            (44_100, cpal::BufferSize::Fixed(256), true),
+            (44_100, cpal::BufferSize::Default, true),
+        ]
+    );
+    let mut tried = Vec::new();
+    let won = first_started(
+        attempts,
+        |a: &OutputAttempt| {
+            tried.push(a.config.sample_rate);
+            if a.config.sample_rate == 48_000 { Err("the device did not settle at 48000 Hz".to_string()) } else { Ok(Fake { starts: true }) }
+        },
+        start_stream,
+    );
+    let (won, _) = won.expect("the default config opens");
+    assert_eq!((won.config.sample_rate, won.format, won.default), (44_100, cpal::SampleFormat::I32, true));
+    assert_eq!(won.config.buffer_size, cpal::BufferSize::Fixed(256), "the chosen buffer size still comes first");
+    assert_eq!(won.buffer_range, None, "the range reported is the one of the config that opened");
+    assert_eq!(tried, vec![48_000, 48_000, 44_100]);
+    // A default that is the picked config adds nothing; without a pick the default is all there is.
+    assert_eq!(output_attempts(Some(picked), Some(picked)).len(), 2);
+    let only_default = output_attempts(None, Some(default));
+    assert!(only_default.iter().all(|a| a.default && a.config.sample_rate == 44_100) && only_default.len() == 2);
+}
+
 /// At a supported rate, a preferred sample format wins over more channels; output stays between stereo and the
-/// requested channel cap, and mono-only or wider devices take the default path.
+/// requested channel cap. A mono-only device takes the default path, and a wider one is left to
+/// `pick_wider_output_config`.
 #[test]
 fn output_config_prefers_format_over_channels_and_needs_stereo_within_the_cap() {
     let configs = [range(8, 44_100, 48_000, cpal::SampleFormat::I16), range(2, 44_100, 48_000, cpal::SampleFormat::F32)];
@@ -113,9 +178,8 @@ fn output_config_can_use_the_full_device_width() {
 #[test]
 fn core_audio_opens_every_interface_output() {
     // An interface that offers a stereo configuration besides its full width: named paths on
-    // outputs 3 and up need the full width. (A device offering only its full width, as an RME
-    // Fireface UFX does under Core Audio, opens it at the rate it runs at; see
-    // `a_widened_output_opens_at_the_rate_the_interface_runs_at`.)
+    // outputs 3 and up need the full width. (A device offering only its full width opens all of
+    // its outputs at the chosen rate; see `a_widened_output_opens_at_the_chosen_rate`.)
     use crate::stream::output_width;
     let interface = [range(2, 44_100, 192_000, cpal::SampleFormat::F32), range(30, 44_100, 192_000, cpal::SampleFormat::F32)];
     let opened = |host: &str| pick_output_config(&interface, &[48_000], output_width(host, 2)).map(|(c, _, _)| c.channels);
@@ -129,41 +193,31 @@ fn core_audio_opens_every_interface_output() {
     }
 }
 
-/// Opening every output of an interface must not switch its hardware rate: an interface that
-/// lists only its full width (an RME Fireface UFX lists one 30-channel configuration per rate
-/// range under Core Audio) opens at the rate it runs at, and the mix resamples, as it did before
-/// the output was widened. Switching the device to the chosen rate made the late rate report end
-/// the stream (smoke check 3).
+/// An interface that lists only its full width (an RME Fireface UFX lists one 30-channel configuration per rate range
+/// under Core Audio) opens all of it at the chosen rate, and so does one that lists a stereo configuration besides.
+/// `settle_rate_switch` switches the device first, so the late rate report doesn't end the stream.
 #[test]
-fn a_widened_output_opens_at_the_rate_the_interface_runs_at() {
-    use crate::stream::pick_device_output_config;
+fn a_widened_output_opens_at_the_chosen_rate() {
+    use crate::stream::output_width;
     let ufx = [
         range(30, 44_100, 48_000, cpal::SampleFormat::F32),
         range(30, 88_200, 96_000, cpal::SampleFormat::F32),
         range(30, 176_400, 192_000, cpal::SampleFormat::F32),
     ];
-    let open = |host: &str, rates: &[u32], current: Option<u32>| {
-        pick_device_output_config(host, &ufx, rates, 2, || current).map(|(c, _, _)| (c.channels, c.sample_rate))
+    let open = |host: &str, configs: &[cpal::SupportedStreamConfigRange], rates: &[u32]| {
+        let picked = pick_output_config(configs, rates, output_width(host, 2)).or_else(|| pick_wider_output_config(configs, rates));
+        picked.map(|(c, _, _)| (c.channels, c.sample_rate))
     };
-    // Chosen 96 kHz (then the session's 44.1 kHz) while the interface runs at 48 kHz.
-    assert_eq!(open("CoreAudio", &[96_000, 44_100], Some(48_000)), Some((30, 48_000)));
-    assert_eq!(open("CoreAudio", &[44_100], Some(96_000)), Some((30, 96_000)));
-    // The interface's rate cannot be read: no picked configuration, so the caller opens the
-    // device's default configuration (at the rate it runs at) as before.
-    assert_eq!(open("CoreAudio", &[96_000], None), None);
-    // Hosts that open only the main mix's width find no stereo configuration here and fall back
-    // to the default configuration, as before.
-    assert_eq!(open("WASAPI", &[96_000], Some(48_000)), None);
-    // A device with a configuration within the main mix's width keeps the chosen rate, as before
-    // the output was widened (built-in speakers).
+    for host in ["CoreAudio", "WASAPI"] {
+        assert_eq!(open(host, &ufx, &[96_000, 44_100]), Some((30, 96_000)), "{host}");
+        assert_eq!(open(host, &ufx, &[22_050, 44_100]), Some((30, 44_100)), "{host}: the session's rate next");
+        assert_eq!(open(host, &ufx, &[22_050]), None, "{host}: the device's default");
+    }
     let builtin = [range(2, 44_100, 96_000, cpal::SampleFormat::F32)];
-    let picked = pick_device_output_config("CoreAudio", &builtin, &[96_000], 2, || Some(48_000));
-    assert_eq!(picked.map(|(c, _, _)| (c.channels, c.sample_rate)), Some((2, 96_000)));
-    // An interface listing a stereo configuration besides its full width opens all of it at the
-    // rate the stereo configuration would have used.
+    assert_eq!(open("CoreAudio", &builtin, &[96_000]), Some((2, 96_000)));
     let both = [range(2, 44_100, 192_000, cpal::SampleFormat::F32), range(30, 44_100, 192_000, cpal::SampleFormat::F32)];
-    let picked = pick_device_output_config("CoreAudio", &both, &[96_000], 2, || Some(48_000));
-    assert_eq!(picked.map(|(c, _, _)| (c.channels, c.sample_rate)), Some((30, 96_000)));
+    assert_eq!(open("CoreAudio", &both, &[96_000]), Some((30, 96_000)));
+    assert_eq!(open("WASAPI", &both, &[96_000]), Some((2, 96_000)), "no wider than the mix where it needn't be");
 }
 
 #[test]
@@ -5233,6 +5287,112 @@ fn sealing_for_transport_does_not_reclaim_before_the_command_is_sent() {
     st.fill(&mut [0.0; 256], 2);
     side.collect_garbage();
     assert_eq!(old.strong_count(), 0, "idle collection owns reclamation");
+}
+
+/// Core Audio can report a rate switch only after the stream that caused it is listening for it,
+/// which then ends that stream ("Device sample rate changed", seen on a Fireface UFX, BlackHole and
+/// the built-in speakers). There, a device that runs at another rate is switched by a throwaway
+/// stream first, and its late report is waited for, so the stream that plays opens with no switch.
+#[test]
+fn a_rate_switch_settles_on_a_throwaway_stream_before_the_stream_that_plays() {
+    use std::time::{Duration, Instant};
+    // Already at the rate, or a rate that cannot be read: nothing is built.
+    let mut built = 0;
+    assert!(!settle_rate_switch(
+        "macos",
+        || Some(48_000),
+        48_000,
+        |_, _| {
+            built += 1;
+            Some(())
+        },
+        Duration::from_secs(5)
+    ));
+    assert!(!settle_rate_switch(
+        "macos",
+        || None,
+        48_000,
+        |_, _| {
+            built += 1;
+            Some(())
+        },
+        Duration::from_secs(5)
+    ));
+    assert_eq!(built, 0);
+    // At another rate: the throwaway is built, and its late report ends the wait early.
+    let start = Instant::now();
+    let switched = settle_rate_switch(
+        "macos",
+        || Some(44_100),
+        48_000,
+        |_, report| {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                let _ = report.send(());
+            });
+            Some(())
+        },
+        Duration::from_secs(5),
+    );
+    assert!(switched);
+    assert!(start.elapsed() < Duration::from_secs(2), "waited {:?} after the report", start.elapsed());
+    // No report comes (the throwaway keeps its sender): the wait ends after its limit.
+    let start = Instant::now();
+    assert!(settle_rate_switch("macos", || Some(44_100), 48_000, |_, report| Some(report), Duration::from_millis(100)));
+    assert!(start.elapsed() >= Duration::from_millis(100));
+    // A throwaway that will not build at all switched nothing.
+    assert!(!settle_rate_switch("macos", || Some(44_100), 48_000, |_, _| None::<()>, Duration::from_secs(5)));
+    // cpal switches a Core Audio device's rate before it sets the buffer size, so a throwaway
+    // refused for the chosen buffer can still have switched it: one at the device's own buffer
+    // size then takes the report, and is waited for (#1749 review).
+    let mut tried = Vec::new();
+    let start = Instant::now();
+    let switched = settle_rate_switch(
+        "macos",
+        || Some(44_100),
+        48_000,
+        |device_buffer, report| {
+            tried.push(device_buffer);
+            device_buffer.then_some(report)
+        },
+        Duration::from_millis(100),
+    );
+    assert!(switched);
+    assert_eq!(tried, [false, true], "the chosen buffer first, then the device's");
+    assert!(start.elapsed() >= Duration::from_millis(100), "the second throwaway's report is waited for");
+}
+
+/// Only Core Audio reports a device's own rate switch late (see `settle_rate_switch` and the #1749
+/// review). WASAPI shared mode and ALSA send no such report, so a settle there would wait its whole
+/// budget on the UI thread for nothing and build an extra stream. The host is passed as a value, so
+/// this runs every host's case on whichever system runs the tests.
+#[test]
+fn a_rate_switch_reads_and_builds_nothing_off_core_audio() {
+    use std::cell::Cell;
+    use std::time::Duration;
+    let settle = |os: &str| {
+        let (read, built) = (Cell::new(0), Cell::new(0));
+        let switched = settle_rate_switch(
+            os,
+            || {
+                read.set(read.get() + 1);
+                Some(44_100)
+            },
+            48_000,
+            |_, report| {
+                built.set(built.get() + 1);
+                Some(report)
+            },
+            Duration::ZERO,
+        );
+        (switched, read.get(), built.get())
+    };
+    // The same device at another rate: Core Audio switches it on a throwaway stream...
+    assert_eq!(settle("macos"), (true, 1, 1));
+    // ...and every other host neither reads its rate nor builds a stream.
+    for os in ["windows", "linux", "freebsd", "android"] {
+        assert_eq!(settle(os), (false, 0, 0), "{os} must not settle a rate switch");
+    }
 }
 
 /// Edits that change the session's structure while it plays bring along what the audio thread needs for them, so that
