@@ -11,9 +11,9 @@ pub(super) fn same_document(saved: &Session, doc: &Session) -> bool {
 }
 
 /// Borrow the settings kept by name. Which playlist a track showed before is not one: it is where Toggle Recent
-/// Playlist goes.
+/// Playlist goes. Nor is the clip the MIDI Editor stays on: it follows the selection, so it is navigation.
 fn settings(edit: &EditState) -> impl Iterator<Item = (&String, &f64)> {
-    edit.values.iter().filter(|(name, _)| !name.starts_with("playlist.recent."))
+    edit.values.iter().filter(|(name, _)| !name.starts_with("playlist.recent.") && name.as_str() != crate::cmd::MIDI_HELD_CLIP)
 }
 
 /// Borrow persistent session fields; track fields are compared separately.

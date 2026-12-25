@@ -58,7 +58,7 @@ fn only_pencil_inserts_notes_in_the_midi_roll() {
         frame(&ctx, &mut app, vec![]);
     }
     let body = panel(&ctx);
-    let point = pos2(body.left() + 200.0, body.top() + 60.0);
+    let point = pos2(body.left() + 200.0, body.top() + 130.0);
     for tool in Tool::ALL.into_iter().filter(|tool| *tool != Tool::Pencil).chain([Tool::Pencil]) {
         app.run("edit.tool", json!({"tool": tool.id()})).unwrap();
         let before = app.engine.session().clone();
@@ -105,10 +105,15 @@ fn midi_harness(mut app: SoundApp) -> (Harness<'static, SoundApp>, ClipId) {
     (h, ClipId(clip))
 }
 
+/// The roll starts under the toolbar, whose lowest controls leave 4 points below them.
+fn roll_top(h: &Harness<'_, SoundApp>) -> f32 {
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Quantize").rect().bottom() + 4.0
+}
+
 fn click_note(h: &mut Harness<'_, SoundApp>, pitch: u8, start: i64) {
     let rect = panel(&h.ctx);
     let x = rect.left() + 48.0 + (start + 70) as f32 / 1920.0 * (rect.width() - 52.0);
-    let y = rect.top() + 22.0 + f32::from(127 - pitch) * 9.0 - h.state().midi.scroll + 4.5;
+    let y = roll_top(h) + f32::from(127 - pitch) * 9.0 - h.state().midi.scroll + 4.5;
     let point = pos2(x, y);
     h.event(Event::PointerMoved(point));
     h.event(button(point, true));
@@ -251,7 +256,7 @@ fn a_clip_switch_in_the_velocity_click_frame_edits_neither_clip() {
     }
 }
 
-/// The velocity button `label` steps the selected note to `stepped`; a click on it that lands
+/// The Actions menu's velocity item `label` steps the selected note to `stepped`; a click on it that lands
 /// after the editor switched clips edits neither clip.
 fn a_clip_switch_in_the_click_frame_of(label: &str, stepped: u8) {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
@@ -281,11 +286,16 @@ fn a_clip_switch_in_the_click_frame_of(label: &str, stepped: u8) {
     h.run_steps(6);
     h.state_mut().midi.selected = vec![0];
     h.step();
-    // A plain click steps A's selected note, so the click below does reach the button.
+    // A plain click steps A's selected note, so the click below does reach the item.
+    h.get_by_label("Actions").click();
+    h.run_steps(3);
     h.get_by_label(label).click();
     h.step();
     assert_eq!(notes(h.state(), a)[0].velocity, stepped, "{label}");
     let before = [notes(h.state(), a)[0].velocity, notes(h.state(), b)[0].velocity];
+    h.run_steps(2);
+    h.get_by_label("Actions").click();
+    h.run_steps(3);
     // The control channel retargets the editor after the click arrives and before the frame that handles it.
     h.get_by_label(label).click();
     h.state_mut().run("edit.select", json!({"clips": [b.0]})).unwrap();
@@ -631,10 +641,8 @@ fn the_selection_stays_on_its_voice_when_another_takes_its_old_value() {
 #[test]
 fn a_box_whose_finger_the_system_takes_back_adds_no_notes_to_the_next_drag() {
     let (mut h, clip) = midi_history_harness();
-    let (rect, scroll) = (panel(&h.ctx), h.state().midi.scroll);
-    let at = |pitch: u8, tick: f32| {
-        pos2(rect.left() + 48.0 + tick / 1920.0 * (rect.width() - 52.0), rect.top() + 26.5 + f32::from(127 - pitch) * 9.0 - scroll)
-    };
+    let (rect, top, scroll) = (panel(&h.ctx), roll_top(&h), h.state().midi.scroll);
+    let at = |pitch: u8, tick: f32| pos2(rect.left() + 48.0 + tick / 1920.0 * (rect.width() - 52.0), top + f32::from(127 - pitch) * 9.0 - scroll);
     let (above_the_last, below_the_second) = (at(68, 700.0), at(60, 250.0));
     for (phase, pos) in [(TouchPhase::Start, above_the_last), (TouchPhase::Move, below_the_second), (TouchPhase::Cancel, below_the_second)] {
         finger(&mut h, phase, pos);
@@ -697,7 +705,7 @@ fn a_box_drawn_with_a_finger_selects_the_notes_in_it() {
     let rect = panel(&h.ctx);
     let of = |h: &Harness<'_, SoundApp>, pitch: u8, start: f32| {
         let x = rect.left() + 48.0 + start / 1920.0 * (rect.width() - 52.0);
-        pos2(x, rect.top() + 22.0 + f32::from(127 - pitch) * 9.0 - h.state().midi.scroll)
+        pos2(x, roll_top(h) + f32::from(127 - pitch) * 9.0 - h.state().midi.scroll)
     };
     // Around the last two of the three notes.
     let (from, to) = (of(&h, 68, 250.0), of(&h, 60, 700.0));

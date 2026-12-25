@@ -72,7 +72,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Write Fret Note",
             [],
             None,
-            "{clip, string: 1-6 (1 = high E, standard tuning), fret: 0-24, start_ticks? (default: the insertion point, which then moves on by the length; playback goes on where it is), length_ticks? (default: the grid), velocity?: 100}",
+            "{clip, string: 1-6 (1 = high E, standard tuning), fret: 0-24, start_ticks? (default: the insertion point, which then moves on by the length; playback goes on where it is), length_ticks? (default: midi.note_length, the grid unless set), velocity?: 100}",
             always,
             fret_write
         ),
@@ -387,7 +387,8 @@ fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         at
     };
-    let length = i64_or(p, "length_ticks", grid_ticks(s, base.saturating_add(start))).max(1);
+    let new_length = super::MidiNoteLength::current(s).ticks().unwrap_or_else(|| grid_ticks(s, base.saturating_add(start)));
+    let length = i64_or(p, "length_ticks", new_length).max(1);
     let velocity = i64_or(p, "velocity", 100);
     let added = note_add(e, &json!({"clip": id.0, "pitch": pitch, "start_ticks": start, "length_ticks": length, "velocity": velocity}))?;
     let mut reply = json!({"index": added["index"], "notes": added["notes"], "pitch": pitch, "name": scientific_note_name(pitch), "start_ticks": start, "length_ticks": length, "note_map": added["note_map"]});

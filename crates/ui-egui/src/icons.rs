@@ -226,6 +226,12 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             painter.circle_stroke(p(r, 0.38, 0.72), r.width() * 0.16, s);
             painter.circle_stroke(p(r, 0.62, 0.72), r.width() * 0.16, s);
         }
+        "track_to_editor" => {
+            // A track row above, the editor below, and the line that ties them.
+            painter.line_segment([p(r, 0.12, 0.2), p(r, 0.88, 0.2)], s);
+            painter.line_segment([p(r, 0.5, 0.2), p(r, 0.5, 0.56)], s);
+            painter.rect_stroke(Rect::from_min_max(p(r, 0.12, 0.56), p(r, 0.88, 0.88)), 1.0, s, egui::StrokeKind::Middle);
+        }
         "insertion_follows" => {
             // The insertion line, a lead, and the playhead arrow it follows.
             painter.line_segment([p(r, 0.3, 0.14), p(r, 0.3, 0.86)], s);
