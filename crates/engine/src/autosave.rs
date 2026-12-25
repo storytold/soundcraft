@@ -4,7 +4,7 @@
 use crate::io::{Recording, followed_from, name_part, open_session_linked, sanitize_name, take_file, take_header, take_part};
 use crate::{Engine, EngineError, Result};
 use craft_audio::{BitDepth, EncodeOptions};
-use soundcraft_model::{Session, SourceAudio, SourceId};
+use soundcraft_model::{Session, Source, SourceAudio, SourceId};
 use soundcraft_time::MAX_POSITION;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -588,8 +588,8 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
 }
 
 /// Whether the session file `origin` names audio that is in the autosave folder `dir` and that it
-/// can't open anywhere else, as after saving a recovery that couldn't load it. `true` when `origin`
-/// can't be read and there is audio.
+/// can't be shown to have anywhere else ([`has_its_own`]), as after saving a recovery that couldn't
+/// load it. `true` when `origin` can't be read and there is audio.
 fn still_needed(origin: &Path, dir: &Path) -> bool {
     let audio = dir.join("Audio Files");
     let empty = match std::fs::read_dir(&audio) {
@@ -601,18 +601,116 @@ fn still_needed(origin: &Path, dir: &Path) -> bool {
     }
     let read = crate::io::read_session_text(origin).ok().and_then(|text| Session::from_json(&text).ok());
     let Some(saved) = read else { return true };
-    saved.sources.iter().filter(|src| holds_audio(dir, &src.path)).any(|src| {
-        let file = crate::io::stored_path(&src.path, origin).ok().filter(|file| file.is_file());
-        file.is_none_or(|file| file.parent().is_none_or(|parent| crate::io::same_path(parent, &audio)))
+    saved.sources.iter().filter_map(|src| Some((src, held_audio(dir, &src.path)?))).any(|(src, held)| {
+        let file = crate::io::stored_path(&src.path, origin).ok();
+        !file.is_some_and(|file| has_its_own(src, &file, &held, dir))
     })
 }
 
-/// Whether the autosave folder `dir` has an audio file of the name that `path` ends in, or that can't
-/// be told. By name: the folder may have moved since (a portable install on another drive letter, or
-/// on a system that separates folders the other way).
-fn holds_audio(dir: &Path, path: &str) -> bool {
-    let name = path.rsplit(['/', '\\']).next().filter(|name| !name.is_empty());
-    name.is_some_and(|name| dir.join("Audio Files").join(name).try_exists().unwrap_or(true))
+/// The audio file in the autosave folder `dir` of the name that `path` ends in, also when it can't be
+/// told whether there is one. By name: the folder may have moved since (a portable install on another
+/// drive letter, or on a system that separates folders the other way).
+fn held_audio(dir: &Path, path: &str) -> Option<PathBuf> {
+    let name = path.rsplit(['/', '\\']).next().filter(|name| !name.is_empty())?;
+    let held = dir.join("Audio Files").join(name);
+    held.try_exists().unwrap_or(true).then_some(held)
+}
+
+/// Whether `file` gives a saved session all the audio of `src` without `held`, the copy in the autosave
+/// folder `dir`: it is another file, outside the autosaves, opens undamaged at the length the session
+/// expects, and holds the audio of `held` unless that one is damaged itself. `false` when any of it
+/// can't be told.
+#[cfg(not(target_arch = "wasm32"))]
+fn has_its_own(src: &Source, file: &Path, held: &Path, dir: &Path) -> bool {
+    // Links are followed first: one that leads back into an autosave folder is no other copy.
+    let (Ok(file), Some(Ok(autosaves))) = (crate::io::canonical_path(file), dir.parent().map(crate::io::canonical_path)) else { return false };
+    if file.starts_with(&autosaves) || crate::io::one_file(&file, held) {
+        return false;
+    }
+    let Some(mut own) = Frames::open(&file) else { return false };
+    let (from, to) = (u64::from(src.sample_rate), u64::from(own.rate));
+    // At another rate the length was rounded once each way.
+    let expected = if from == to || from == 0 { src.frames } else { (src.frames.saturating_mul(to) / from).saturating_sub(to.div_ceil(from) + 1) };
+    let mut held = Frames::open(held);
+    if held.as_ref().is_some_and(|held| held.rate != own.rate) {
+        return false;
+    }
+    let mut frames = 0u64;
+    loop {
+        let Ok(block) = own.next(None) else { return false };
+        let len = block.first().map_or(0, Vec::len);
+        // At the end, anything `held` has left is audio that is only there.
+        let wanted = len.max(1);
+        if let Some(other) = &mut held {
+            match other.next(Some(wanted)) {
+                Ok(other) if len == 0 && other.first().is_none_or(Vec::is_empty) => {}
+                Ok(other) if other.first().map_or(0, Vec::len) < len => held = None,
+                Ok(other) if same_audio(&block, &other) => {}
+                Ok(_) => return false,
+                Err(()) => held = None,
+            }
+        }
+        if len == 0 {
+            return frames > 0 && frames >= expected;
+        }
+        frames += len as u64;
+    }
+}
+
+/// The browser keeps no autosave folders.
+#[cfg(target_arch = "wasm32")]
+fn has_its_own(_: &Source, _: &Path, _: &Path, _: &Path) -> bool {
+    false
+}
+
+/// Whether two blocks hold the same audio, apart from what saving it at a lower bit depth changes.
+#[cfg(not(target_arch = "wasm32"))]
+fn same_audio(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
+    const ROUNDING: f32 = 1.0 / 8192.0;
+    let same = |(x, y): (&f32, &f32)| x == y || (x - y).abs() <= ROUNDING;
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.len() == b.len() && a.iter().zip(b).all(same))
+}
+
+/// An audio file read from start to end, a block at a time.
+#[cfg(not(target_arch = "wasm32"))]
+struct Frames {
+    dec: craft_audio::Decoder<'static>,
+    rate: u32,
+    /// Decoded and not handed out yet, one entry per channel.
+    left: Vec<Vec<f32>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Frames {
+    fn open(path: &Path) -> Option<Frames> {
+        let file = crate::io::open_read(path).ok()?;
+        let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
+        let dec = craft_audio::Decoder::open(Arc::new(file), ext.as_deref(), &craft_audio::DecodeOptions::default()).ok()?;
+        let rate = dec.info().sample_rate;
+        (rate > 0).then_some(Frames { dec, rate, left: Vec::new() })
+    }
+
+    /// The next `len` frames, fewer only at the end of the file, or as many as come at once. An error
+    /// when the file is damaged there.
+    fn next(&mut self, len: Option<usize>) -> std::result::Result<Vec<Vec<f32>>, ()> {
+        while self.left.first().map_or(0, Vec::len) < len.unwrap_or(1) {
+            let block = self.dec.next_block().map_err(|_| ())?;
+            if self.dec.info().damaged > 0 {
+                return Err(());
+            }
+            let Some(block) = block else { break };
+            if self.left.is_empty() {
+                self.left = block.channels;
+            } else if self.left.len() == block.channels.len() {
+                self.left.iter_mut().zip(block.channels).for_each(|(left, new)| left.extend(new));
+            } else {
+                return Err(());
+            }
+        }
+        let have = self.left.first().map_or(0, Vec::len);
+        let take = len.unwrap_or(have).min(have);
+        Ok(self.left.iter_mut().map(|channel| channel.drain(..take).collect()).collect())
+    }
 }
 
 /// The autosave folder `dir`, which has no session file, is certain to hold no work: only the files
@@ -1149,7 +1247,7 @@ fn clear(dir: &Path) -> bool {
 /// The error is the folder when it couldn't be marked. A later launch may offer it again, but doesn't
 /// delete it by itself while the saved session needs its audio ([`still_needed`]).
 pub fn retire(claim: Claim, session: &Session) -> std::result::Result<(), PathBuf> {
-    let kept = session.sources.iter().filter(|src| session.pool.get(src.id).is_none()).any(|src| holds_audio(&claim.dir, &src.path));
+    let kept = session.sources.iter().filter(|src| session.pool.get(src.id).is_none()).any(|src| held_audio(&claim.dir, &src.path).is_some());
     if !kept {
         claim.discard();
         return Ok(());
@@ -3054,6 +3152,71 @@ mod tests {
                 assert!(leftovers(&root).is_empty());
                 assert_eq!(kept(), 0);
             }
+        }
+    }
+
+    /// What lies where the saved song looks for its audio only replaces the autosaved copy when it is a
+    /// whole file of its own with the same audio. Cut off, damaged, with other audio, or only another
+    /// name for the autosaved copy, it leaves the folder where it is.
+    #[test]
+    fn only_a_whole_copy_of_its_own_lets_the_autosaved_audio_go() {
+        type Put = fn(&Path, &Path) -> std::io::Result<()>;
+        fn wav(path: &Path, change: impl Fn(&mut Vec<f32>), depth: BitDepth) -> std::io::Result<()> {
+            let (_, mut audio) = craft_audio::decode(&std::fs::read(path)?, Some("wav")).unwrap();
+            audio.channels.iter_mut().for_each(change);
+            let bytes = craft_audio::encode(&audio, &EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(depth));
+            std::fs::write(path, bytes.unwrap())
+        }
+        let mut cases: Vec<(&str, bool, Put)> = vec![
+            ("nothing", true, |_, _| Ok(())),
+            ("not audio", true, |_, own| std::fs::write(own, b"damaged")),
+            ("cut off", true, |held, own| {
+                std::fs::copy(held, own)?;
+                let file = std::fs::File::options().write(true).open(own)?;
+                file.set_len(file.metadata()?.len() / 2)
+            }),
+            ("shorter", true, |held, own| {
+                std::fs::copy(held, own)?;
+                wav(own, |ch| ch.truncate(ch.len() / 2), BitDepth::Float32)
+            }),
+            ("silent from the middle on", true, |held, own| {
+                std::fs::copy(held, own)?;
+                wav(own, |ch| ch.iter_mut().skip(2400).for_each(|x| *x = 0.0), BitDepth::Float32)
+            }),
+            ("a hard link", true, |held, own| std::fs::hard_link(held, own)),
+            ("a copy", false, |held, own| std::fs::copy(held, own).map(|_| ())),
+            ("a copy at 16 bits", false, |held, own| {
+                std::fs::copy(held, own)?;
+                wav(own, |_| (), BitDepth::Int16)
+            }),
+            ("a copy, the autosaved one damaged", false, |held, own| {
+                std::fs::copy(held, own)?;
+                std::fs::write(held, b"damaged")
+            }),
+        ];
+        #[cfg(unix)]
+        cases.push(("a link", true, |held, own| std::os::unix::fs::symlink(held, own)));
+        for (what, stays, put) in cases {
+            let dir = Gone(folder("autosave-own-copy"));
+            let (root, path) = (dir.0.join("Autosave"), dir.0.join("Song/Song.scraft"));
+            let mut e = Engine::default();
+            crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+            backdate(&path);
+            record(&mut e, 0.5);
+            let mut a = Autosave::create(&root, "Song").unwrap();
+            a.write(e.session(), e.path.as_deref(), None).unwrap();
+            drop(a);
+            let left = leftovers(&root).remove(0);
+            let held = std::fs::read_dir(left.dir.join("Audio Files")).unwrap().next().unwrap().unwrap().path();
+            // The saved song names a file of that name beside it.
+            let own = dir.0.join("Song").join(held.file_name().unwrap());
+            let mut saved = Session::from_json(&std::fs::read_to_string(left.dir.join(SESSION)).unwrap()).unwrap();
+            saved.sources.iter_mut().for_each(|src| src.path = held.file_name().unwrap().to_string_lossy().into_owned());
+            std::fs::write(&path, saved.to_json().unwrap()).unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(left.saved + Duration::from_secs(2)).unwrap();
+            put(&held, &own).unwrap();
+            assert!(leftovers(&root).is_empty(), "{what}: not offered");
+            assert_eq!(held.exists(), stays, "{what}");
         }
     }
 

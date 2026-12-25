@@ -2589,13 +2589,13 @@ fn found_under(dir: &Path, file: &str, fold: &dyn Fn(&str) -> String, name: &dyn
 
 /// Whether two paths that may be read open one file, as the system identifies it.
 #[cfg(any(unix, windows))]
-fn one_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn one_file(a: &Path, b: &Path) -> bool {
     let handle = |p: &Path| open_read(p).ok().and_then(|f| same_file::Handle::from_file(f).ok());
     matches!((handle(a), handle(b)), (Some(x), Some(y)) if x == y)
 }
 
 #[cfg(not(any(unix, windows, target_arch = "wasm32")))]
-fn one_file(_: &Path, _: &Path) -> bool {
+pub(crate) fn one_file(_: &Path, _: &Path) -> bool {
     false
 }
 
