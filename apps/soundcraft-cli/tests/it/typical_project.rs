@@ -286,7 +286,6 @@ fn step3_damaged_session_and_audio_file_report_an_error() {
 }
 
 /// Runs `f` with `path` read-only, and makes it writable again.
-#[cfg(windows)]
 fn read_only<R>(path: &Path, f: impl FnOnce() -> R) -> R {
     let original = std::fs::metadata(path).unwrap().permissions();
     let mut locked = original.clone();
@@ -298,9 +297,6 @@ fn read_only<R>(path: &Path, f: impl FnOnce() -> R) -> R {
 }
 
 /// Step 4, save: a save that cannot write fails and leaves the old file as it was.
-// Windows only: `session.save` replaces the file by renaming a temp file over it, and on Unix a rename
-// ignores the read-only bit, so there the save succeeds and replaces the file (found by this test on Linux).
-#[cfg(windows)]
 #[test]
 fn step4_failed_save_over_a_read_only_file_keeps_the_old_file() {
     let dir = scratch("step4-save");
@@ -315,8 +311,6 @@ fn step4_failed_save_over_a_read_only_file_keeps_the_old_file() {
 }
 
 /// Step 4, export: a bounce that cannot write fails and leaves the old file as it was.
-// Windows only, for the same reason: the bounce also replaces the file by a rename (found on Linux).
-#[cfg(windows)]
 #[test]
 fn step4_failed_export_over_a_read_only_file_keeps_the_old_file() {
     let dir = scratch("step4-export");
