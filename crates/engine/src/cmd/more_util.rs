@@ -157,11 +157,21 @@ pub fn clip_db(c: &Clip, rel: Samples) -> f32 {
     c.gain_db + if c.gain_env.is_empty() { 0.0 } else { env_db(&c.gain_env, rel) }
 }
 
-/// Replace a clip's gain with an absolute envelope (sorted, deduplicated, clamped).
+/// Replace a clip's gain with an absolute envelope (sorted, deduplicated, clamped). Points past the clip's edges are
+/// those a trim or a cut has hidden: they stay, and don't change the level in sight.
 pub fn set_clip_env(c: &mut Clip, mut pts: Vec<(Samples, f32)>) {
-    pts.retain(|(o, v)| *o >= 0 && *o <= c.length && v.is_finite());
+    pts.retain(|(_, v)| v.is_finite());
     pts.sort_by_key(|p| p.0);
     pts.dedup_by_key(|p| p.0);
+    let in_sight = |p: &&(Samples, f32)| (0..=c.length).contains(&p.0);
+    let first = pts.iter().find(in_sight).map_or(0.0, |p| p.1);
+    let last = pts.iter().rev().find(in_sight).map_or(0.0, |p| p.1);
+    if pts.first().is_some_and(|p| p.0 < 0) && !pts.iter().any(|p| p.0 == 0) {
+        pts.insert(pts.partition_point(|p| p.0 < 0), (0, first));
+    }
+    if pts.last().is_some_and(|p| p.0 > c.length) && !pts.iter().any(|p| p.0 == c.length) {
+        pts.insert(pts.partition_point(|p| p.0 < c.length), (c.length, last));
+    }
     for p in &mut pts {
         p.1 = p.1.clamp(-144.0, 36.0);
     }

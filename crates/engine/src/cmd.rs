@@ -143,7 +143,8 @@ pub struct CommandInfo {
 
 impl CommandSpec {
     pub fn info(&self, e: &Engine) -> CommandInfo {
-        let en = (self.enabled)(e);
+        // `Engine::execute` refuses what waits for a take before it asks `enabled`.
+        let en = if e.blocked_while_recording(self.id) { Err("stop recording first".to_string()) } else { (self.enabled)(e) };
         CommandInfo {
             id: self.id.into(),
             label: self.label.into(),

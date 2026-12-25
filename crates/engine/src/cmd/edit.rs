@@ -193,7 +193,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Strip Silence",
             ["Edit"],
             Some("Cmd+U"),
-            "{threshold_db?: -48, min_length_ms?: 50, pad_before_ms?: 5, pad_after_ms?: 20, mode?: strip|extract|separate, name?, number?: 1, zeros?: 0, suffix?} (strip removes the silence; extract removes the audio and keeps the silence; separate separates the clips at the edges of the silence and does not remove any; with a name, the clips left in the selection are named name, zeros, a number counting up from number, suffix)",
+            "{threshold_db?: -48, min_length_ms?: 50, pad_before_ms?: 5, pad_after_ms?: 20, mode?: strip|extract|separate, name?, number?: 1, zeros?: 0, suffix?} (strip removes the silence; extract removes the audio and keeps the silence; separate separates the clips at the edges of the silence and does not remove any; with a name, the clips left in the selection are named name, zeros, a number counting up from number, suffix; MIDI clips and time- or edit-locked clips stay whole)",
             has_range,
             strip_silence
         ),
@@ -1022,7 +1022,7 @@ fn trim_to_file(e: &mut Engine, p: &Value, start: bool, end: bool) -> Result<Val
         {
             let (file_start, file_end) = file_span(c, frames);
             if start {
-                c.trim_start_to(file_start.max(lo));
+                ops::trim_start(c, file_start.max(lo));
             }
             if end {
                 c.trim_end_to(file_end.min(hi));
@@ -1076,7 +1076,7 @@ fn trim_to_fill(e: &mut Engine, p: &Value, cmd: &str, start: bool, end: bool) ->
 fn fill_edges(c: &mut Clip, frames: Samples, (lo, hi): (Samples, Samples), r: soundcraft_time::Range, start: bool, end: bool) {
     let (file_start, file_end) = file_span(c, frames);
     if start {
-        c.trim_start_to(r.start.max(file_start).max(lo));
+        ops::trim_start(c, r.start.max(file_start).max(lo));
     }
     if end {
         c.trim_end_to(r.end.min(file_end).min(hi));

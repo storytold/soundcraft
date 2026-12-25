@@ -3420,6 +3420,32 @@ mod tests {
         assert!(app.engine.session().tracks.is_empty(), "then the track");
     }
 
+    /// The track's right-click menu greys out Delete and the other Track commands that wait for
+    /// the take, as the Track menu does, so Delete asks nothing it can't do; a command that keeps
+    /// the track stays available, and after Stop Delete comes back.
+    #[test]
+    fn the_track_menu_greys_out_what_waits_for_the_take() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        let keys = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(0.0);
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+        app.handle_transport(0.5);
+        let enabled = |app: &SoundApp, cmd: &str| crate::edit_window::track_menu_item_enabled(app, cmd, &[keys.0]);
+        for cmd in ["track.delete", "track.split_into_mono", "track.move_to_new_folder"] {
+            assert!(!enabled(&app, cmd), "{cmd}: greyed out during the pass");
+        }
+        assert!(enabled(&app, "track.hide"), "a command that keeps the track stays available");
+        assert!(app.engine.transport.recording);
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert!(enabled(&app, "track.delete"), "Delete comes back after Stop");
+    }
+
     /// A menu command that waits for the take, picked where its greyed-out item is not checked
     /// (Search, or `ui.menu.invoke` from the control port), is refused as its shortcut is: New
     /// Session and Open Session reach no save question, which would stop the take, and Track ›
