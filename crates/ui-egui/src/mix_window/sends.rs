@@ -358,8 +358,11 @@ pub(crate) fn move_send_fader(app: &mut SoundApp, id: TrackId, slot: usize, db: 
         app.carried.clear();
     }
     let members: Vec<_> = super::ridden_members(app, id, Some(slot))
-        .filter(|t| t.mixer.sends.get(slot).is_some_and(Option::is_some))
-        .map(|t| (t.id, super::control_instance(app, t.id, Some(slot))))
+        // One whose send was removed during the ride stays listed with that send: Undo can bring it back.
+        .filter_map(|t| match t.mixer.sends.get(slot) {
+            Some(Some(_)) => Some((t.id, super::control_instance(app, t.id, Some(slot)))),
+            _ => app.carried.get(&t.id).map(|send| (t.id, *send)),
+        })
         // The held send itself is listed too: the ride the others join is the one of this send, not of what takes its slot.
         .chain([(id, super::control_instance(app, id, Some(slot)))])
         .collect();
@@ -379,7 +382,7 @@ fn linked_levels(app: &SoundApp, id: TrackId, slot: usize, held: bool) -> Vec<se
     let position = app.position();
     let stopped = !app.is_playing();
     super::ridden_members(app, id, Some(slot))
-        .filter(|t| !held || !super::carries(app, t.id, Some(slot)))
+        .filter(|t| !held || !super::carried_members(app, id, Some(slot)).any(|m| m.id == t.id))
         .filter(|t| t.mixer.automation_mode == soundcraft_model::AutomationMode::Touch || !app.touched_sends.contains(&(t.id, slot)))
         .filter(|t| !stopped || !app.stopped_send_overrides.contains(&(t.id, slot, super::control_instance(app, t.id, Some(slot)))))
         .filter_map(|t| {

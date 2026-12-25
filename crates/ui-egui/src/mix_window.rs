@@ -1419,7 +1419,7 @@ fn fader_is_grabbed(app: &SoundApp, id: TrackId) -> bool {
 
 /// The tracks in `lead`'s mix group whose faders (or, with `send`, whose sends in that slot) are written along when its
 /// own is ridden.
-fn ridden_members(app: &SoundApp, lead: TrackId, send: Option<usize>) -> impl Iterator<Item = &Track> {
+pub(crate) fn ridden_members(app: &SoundApp, lead: TrackId, send: Option<usize>) -> impl Iterator<Item = &Track> {
     use soundcraft_model::AutomationMode as M;
     let s = app.engine.session();
     soundcraft_engine::cmd::group_members(s, lead, send)
