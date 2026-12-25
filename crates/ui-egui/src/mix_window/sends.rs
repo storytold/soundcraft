@@ -214,7 +214,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
         .open(&mut open)
         .auto_sized()
         .collapsible(false)
-        .default_pos(ctx.pointer_latest_pos().map_or(pos2(200.0, 200.0), |p| p + vec2(24.0, -160.0)))
+        .default_pos(ctx.pointer_interact_pos().map_or(pos2(200.0, 200.0), |p| p + vec2(24.0, -160.0)))
         .show(ctx, |ui| {
             ui.set_width(150.0);
             ui.vertical_centered(|ui| {

@@ -97,6 +97,13 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Says where Send To wrote the score: without a `path` it picks the temporary folder itself.
+    fn report_sent_score(&mut self, v: &Value) {
+        if let Some(path) = v["path"].as_str() {
+            self.ui.say(crate::localized_format!("MusicXML saved to {path}", path = path));
+        }
+    }
+
     /// Said aloud too: the groups list that shows the change may be out of view or focus. Names the
     /// mode, not every group: one can be turned on again during a suspension.
     fn announce_group_suspension(&mut self) {
@@ -132,10 +139,14 @@ impl SoundApp {
         }
     }
 
-    /// After command `id` succeeded, let go of the autosave of a session it replaced (`replacing`;
+    /// After command `id` succeeded, forget the plugin edits a save couldn't read, and let go of the autosave of a session it replaced (`replacing`;
     /// kept when `keep_take`), or of one a save made unneeded, unless a take Stop couldn't read
     /// still waits in its plan.
     fn release_autosave_after(&mut self, id: &str, replacing: bool, keep_take: bool) {
+        // What a save couldn't take from a plugin was best effort: it isn't an unsaved change to ask about again.
+        if matches!(id, "session.save" | "session.save_as") {
+            self.editor_states_unread.clear();
+        }
         if replacing {
             self.release_autosave(keep_take);
         } else if id.starts_with("session.save") && !self.engine.is_dirty() && self.take_plan.is_none() {
@@ -146,11 +157,36 @@ impl SoundApp {
     /// Puts a command's error on the status line, where screen readers hear it, and keeps its text when a session
     /// replacement should clear it.
     pub(crate) fn show_command_error(&mut self, id: &str, e: &soundcraft_engine::EngineError) {
-        self.ui.say(crate::localization::error_text(&e.to_string()));
+        let refused = matches!(e, soundcraft_engine::EngineError::Disabled(_, why) if why == soundcraft_engine::record_safe::REFUSAL);
+        self.ui.say(if refused { crate::solo_mute::record_safe_refusal().to_string() } else { crate::localization::error_text(&e.to_string()) });
         // Only track bad arguments to edit commands. Device, I/O, and replacement errors keep their own lifetime.
         let document_error =
             matches!(e, soundcraft_engine::EngineError::BadParams(..)) && soundcraft_engine::find_command(id).is_some_and(|spec| spec.undoable);
         self.document_command_status = document_error.then(|| self.ui.status.clone());
+    }
+
+    /// Why `id` can't run while a session is being opened, if it can't.
+    fn refused_while_opening(&mut self, id: &str) -> Option<String> {
+        if !self.opening.pending() {
+            return None;
+        }
+        // The new session would cut a take short, and a save could replace the file being read.
+        // (the save before quitting goes ahead: the other session isn't opened after it)
+        let quitting = self.dialogs.saves_to_quit() && !self.remote_request;
+        let save = id.starts_with("session.save");
+        if self.opening.busy() && (id == "transport.record" || (save && !quitting)) {
+            self.ui.say(crate::opening::wait_for_it().into());
+            return Some(self.ui.status.clone());
+        }
+        // An agent's edit would land in the session about to be replaced, whether it asks for it or
+        // queued the input that does (a click in a dialog).
+        // (some commands write to the session without an undo step)
+        let agent = self.remote_request || crate::control::gesture_pending(self);
+        let writes =
+            ["session.", "track.", "clip.", "mix.", "midi.", "event.", "setup.", "options.", "video."].iter().any(|group| id.starts_with(group));
+        let edits = matches!(id, "edit.undo" | "edit.redo" | "mix.insert_state" | "transport.record")
+            || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable || (c.journal && writes && !save));
+        (agent && edits).then(|| "a session is being opened: wait until `ui.inspect` reports `opening` as null, or run `session.open.cancel`".into())
     }
 
     /// Stores the live settings of the plugins `id` makes again (moved, given a preset, or on a track it makes stereo).
@@ -239,6 +275,9 @@ impl SoundApp {
                 self.document_command_status = None;
             }
             return r;
+        }
+        if let Some(why) = self.refused_while_opening(id) {
+            return Err(why);
         }
         if crate::export::is_detached(id) {
             return self.run_detached_export(id, &params);
@@ -356,6 +395,8 @@ impl SoundApp {
                 self.release_autosave_after(id, replacing, keep_take);
                 if id == "app.quit" {
                     self.quit_requested = true;
+                    // Only a quit sent by a request keeps unsaved work: `control` sets this again after.
+                    self.quit_keeps_work = false;
                 }
                 if id == "options.scrolling" {
                     // Re-selecting a scrolling mode resumes the playhead follow.
@@ -372,15 +413,19 @@ impl SoundApp {
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
                 }
-                bounce::explain_failed_plugins(self, &v);
+                bounce::explain_what_is_missing(self, &v);
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
                     "edit.paste" => self.announce_paste(&v),
+                    "file.send_to_sibelius" => self.report_sent_score(&v),
                     "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
                     "track.group_suspend_all" => self.announce_group_suspension(),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     "edit.fades_create" => self.report_fades(&v),
+                    "mix.record_arm" => self.report_record_safe(&v),
+                    "mix.record_safe" => self.report_record_safe_switch(&v),
+                    "track.split_into_mono" => self.report_split(&v),
                     _ => {}
                 }
                 if id == "track.clear_clip_indicators" {
@@ -442,6 +487,38 @@ impl SoundApp {
             && let Some(p) = params.as_object_mut()
         {
             p.entry("width_px").or_insert(serde_json::json!(x1 - x0));
+        }
+    }
+
+    /// Says which way Record Safe was switched, in place of the hint a refused click may have left.
+    fn report_record_safe_switch(&mut self, v: &Value) {
+        let source = if v["value"] == true { "Record Safe on" } else { "Record Safe off" };
+        self.ui.status = crate::localization::text(source).to_string();
+        self.ui.announce_status();
+    }
+
+    /// Says how many tracks Record Safe kept from being record-enabled with the others.
+    fn report_record_safe(&mut self, v: &Value) {
+        self.ui.status = match v["record_safe"].as_array().map_or(0, Vec::len) {
+            0 => {
+                // Undo can have released the track the hint is about.
+                if self.ui.status == crate::solo_mute::record_safe_refusal() {
+                    self.ui.status.clear();
+                }
+                return;
+            }
+            1 => crate::localization::text("1 track in Record Safe was not record-enabled").to_string(),
+            n => crate::localized_format!("{n} tracks in Record Safe were not record-enabled", n = n),
+        };
+        self.ui.announce_status();
+    }
+
+    /// Says that Split into Mono left the track's plug-ins out of the new tracks, which can change how they sound.
+    fn report_split(&mut self, v: &Value) {
+        match v["plugins_left_out"].as_u64().unwrap_or(0) {
+            0 => {}
+            1 => self.ui.say(crate::localized_format!("Split into mono tracks without its plug-in, which stays on the original track")),
+            n => self.ui.say(crate::localized_format!("Split into mono tracks without the {n} plug-ins, which stay on the original track", n = n)),
         }
     }
 
