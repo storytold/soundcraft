@@ -260,13 +260,14 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
     count
 }
 
-/// Split every clip on a track's active playlist at each of `points`, in one pass over the
-/// playlist: [`separate_at_if`] once per point with `|_| false` (no piece takes an Auto Rename
-/// name here), without rebuilding the playlist per point. Returns the number of splits.
+/// Split every audio clip on a track's active playlist at each of `points`, except time- or
+/// edit-locked ones, in one pass over the playlist: [`separate_at_if`] once per point with
+/// `|_| false` (no piece takes an Auto Rename name here), without rebuilding the playlist per
+/// point. Returns the number of splits.
 /// `points` are sorted and deduplicated first, so the source offsets of stretched audio can differ
 /// from per-point calls given in another order (each trim rounds its own adjustment).
 pub fn separate_at_points(s: &mut Session, track: TrackId, points: &[Samples]) -> usize {
-    split_at_points(s, track, points, |_| false)
+    split_at_points(s, track, points, |c| !c.is_audio() || locked(c))
 }
 
 /// [`separate_at`] at each of `points`, in one pass over the playlist: the new pieces take their Auto
@@ -545,14 +546,17 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
     true
 }
 
-/// Insert `clips` (positions relative to 0) at `at`. Overwrites what's underneath unless
-/// `shuffle`, which first makes room for `length` (see [`make_room`], whose refusal it returns).
+/// Insert `clips` (positions relative to 0) at `at`. Overwrites what's underneath, from the first
+/// clip to the last with the gaps between them, unless `shuffle`, which first makes room for
+/// `length` (see [`make_room`], whose refusal it returns).
 /// Returns the ids of the new clips, in the order of `clips`: what `clips` have by their ids, such
 /// as Clip Effects, is for the caller to give them.
 pub fn paste(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip], length: Samples, shuffle: bool) -> Result<Vec<ClipId>, &'static str> {
     let length = length.max(clips.iter().map(Clip::end).max().unwrap_or(0));
     if shuffle {
         make_room(s, track, at, length)?;
+    } else if let (Some(first), Some(last)) = (clips.iter().map(|c| c.start).min(), clips.iter().map(Clip::end).max()) {
+        clear_range(s, track, Range::new(at + first, at + last), false);
     }
     let mut ids = Vec::new();
     let mut placed = Vec::new();

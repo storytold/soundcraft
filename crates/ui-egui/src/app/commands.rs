@@ -311,6 +311,7 @@ impl SoundApp {
             self.ops.forget_offset_drag();
         }
         let stored = self.store_moved_plugin_states(id, &params)?;
+        let mut unread = Vec::new();
         if !stored && stores_plugin_settings(id) {
             // Third-party plugins keep state the session can't see: store it first, so it is
             // saved and heard however the command was reached. An edit made in a plugin's editor
@@ -318,7 +319,7 @@ impl SoundApp {
             // the newer state.
             self.editor_poll_due = true;
             self.apply_editor_edits();
-            self.capture_plugin_states();
+            unread = self.capture_plugin_states_checked();
         } else {
             // A copy is made from the stored state, and Undo brings a replaced or removed plugin
             // back with it.
@@ -435,6 +436,7 @@ impl SoundApp {
                     midi_editor::patterns::forget_name(self);
                 }
                 bounce::explain_what_is_missing(self, &v);
+                self.report_settings_not_saved(id, &unread, &mut v);
                 self.announce_result(id, &params, &v);
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
