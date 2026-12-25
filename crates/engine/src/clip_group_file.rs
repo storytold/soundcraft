@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{Clip, ClipContent, ClipId, Session, SourceId, TrackId, TrackKind};
 use soundcraft_time::{MAX_POSITION, Range, Samples};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const EXTENSION: &str = "scgrp";
@@ -98,8 +98,15 @@ impl Beside {
     /// Puts it beside `c` in `s`.
     fn give(self, s: &mut Session, c: &Clip) {
         let clip = c.id;
-        let finite = self.effects.into_iter().filter(|(_, value)| value.is_finite());
-        s.edit.values.extend(finite.map(|(setting, value)| (format!("clip_fx.{}.{setting}", clip.0), value)));
+        // From a file, so it gets the bounds that `clip.effects_set` puts on a value, and only the settings that the mixer
+        // reads, which it visits at every block that plays the clip.
+        let known = effect_settings();
+        let usable = self.effects.into_iter().filter(|(setting, value)| value.is_finite() && known.contains(setting));
+        let capped = |setting: &str, value: f64| match setting {
+            "gain" => value.clamp(f64::from(soundcraft_dsp::MIN_DB), f64::from(soundcraft_mix::CLIP_FX_MAX_GAIN_DB)),
+            _ => value,
+        };
+        s.edit.values.extend(usable.map(|(setting, value)| (format!("clip_fx.{}.{setting}", clip.0), capped(&setting, value))));
         if self.effects_bypassed {
             s.edit.set_flag(&format!("clip_fx.bypass.{}", clip.0), true);
         }
@@ -112,6 +119,20 @@ impl Beside {
             }
         }
     }
+}
+
+/// The settings of Clip Effects that the mixer reads: the gain, and the parameters of the EQ and the compressor.
+fn effect_settings() -> BTreeSet<String> {
+    let params = |module: &str, prefix: &'static str| {
+        soundcraft_dsp::plugin_info(module)
+            .into_iter()
+            .flat_map(|info| info.params.iter())
+            .map(move |p| format!("{prefix}{}", p.id))
+            .collect::<Vec<_>>()
+    };
+    let mut known: BTreeSet<String> = params("eq_7band", "eq.").into_iter().chain(params("compressor", "comp.")).collect();
+    known.insert("gain".into());
+    known
 }
 
 /// What limits a MIDI clip of a group that comes in at another tempo.
