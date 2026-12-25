@@ -6663,3 +6663,31 @@ fn a_master_made_inactive_shows_no_level_and_no_gain_reduction() {
     s.track_mut(master).unwrap().inactive = true;
     assert_eq!(shown(&s), (0.0, 0.0));
 }
+
+/// A surround mix folded onto a stereo main device plays on that device's two outputs only, so a
+/// path on the outputs of a further device doesn't wait for the master fader's inserts.
+#[test]
+fn a_path_on_a_further_device_does_not_wait_for_a_wider_main_mix() {
+    let mut s = Session::default();
+    s.outputs[0].format = ChannelFormat::Surround51;
+    s.outputs.push(soundcraft_model::OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Stereo });
+    impulse_tracks(&mut s, 4096, 904, vec![Route::Hardware("Phones".into())]);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Surround51, None);
+    let mut comp = Insert::new("compressor");
+    comp.params.insert("lookahead".into(), 5.0);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(comp);
+    let arrives = |main: usize| {
+        let mut mix = MixEngine::new(48_000.0, 512);
+        mix.set_hardware_channels(4);
+        mix.set_main_device_outputs(main);
+        let mut out = vec![vec![0.0f32; 512]; 6];
+        let mut phones = Vec::new();
+        for pos in (0..4096).step_by(512) {
+            mix.render(&s, pos, 512, &mut out);
+            phones.extend_from_slice(&mix.hardware_output()[2][..512]);
+        }
+        impulse_at(&phones)
+    };
+    assert_eq!(arrives(2), [1000]);
+    assert!(arrives(0)[0] > 1000, "on one device the mix reaches those outputs too");
+}

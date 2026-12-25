@@ -749,7 +749,12 @@ fn a_lost_or_stalled_device_is_reported_once() {
     assert!(!stalled(&mut seen, 6, true), "it asked again");
     ago(&mut seen);
     assert!(!stalled(&mut seen, 6, false), "stopped, so nothing to ask for");
-    assert_eq!(Fault::default().trouble(true), Some(OutputTrouble::Stalled));
+    let fault = Fault::default();
+    assert!(fault.works());
+    assert_eq!(fault.trouble(true), Some(OutputTrouble::Stalled));
+    assert!(!fault.works() && fault.trouble(true).is_none(), "told once, and still stalled");
+    fault.beats.fetch_add(1, Ordering::Relaxed);
+    assert!(fault.works(), "it asks for audio again");
     let fault = Fault::default();
     fault.gone.store(true, Ordering::Relaxed);
     assert_eq!((fault.trouble(false), fault.trouble(true)), (Some(OutputTrouble::Gone), None));

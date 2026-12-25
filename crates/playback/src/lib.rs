@@ -448,9 +448,9 @@ impl Player {
         self.load.take()
     }
 
-    /// Whether the main output still plays: its device is there and the engine runs.
+    /// Whether the main output still plays: its device is there and asks for audio, and the engine runs.
     pub fn output_works(&self) -> bool {
-        !self.fault.failed.load(Ordering::Relaxed) && !self.fault.gone.load(Ordering::Relaxed)
+        self.fault.works()
     }
 
     /// What stopped the audio output, once: a bug in the engine, or the device went away or

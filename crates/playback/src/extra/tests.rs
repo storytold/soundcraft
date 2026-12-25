@@ -125,6 +125,22 @@ fn a_pause_of_either_side_fades_and_comes_back() {
     assert_eq!(ExtraState::Playing, pair.feed.state());
 }
 
+/// After a pause of the further device alone, short or long, its outputs are back in time at once instead of
+/// staying late by it.
+#[test]
+fn a_short_pause_of_the_further_device_leaves_it_in_time() {
+    for pause in [4_800.0, 28_800.0] {
+        let mut pair = Pair::new(480, 480, 1.0);
+        pair.run(48_000.0);
+        pair.next_read += pause;
+        let played = pair.run(48_000.0);
+        let behind = pair.rendered - pair.reader.at;
+        assert!(behind < 6 * 480, "{behind} frames behind after a pause of {pause}");
+        // The pause itself is a step: the outputs were silent in it.
+        assert!(jump(&played[2 * 480..]) < 0.05, "without a click: {}", jump(&played[2 * 480..]));
+    }
+}
+
 #[test]
 fn each_device_keeps_its_own_outputs() {
     let extra = |device: &str, first, channels| ExtraOutput { device: device.into(), first, channels };
@@ -142,6 +158,21 @@ fn each_device_keeps_its_own_outputs() {
     assert_eq!(wider.feeds().iter().map(|f| f.first).collect::<Vec<_>>(), [6]);
     // One device is a whole interface there.
     assert!(Extras::new("ASIO", &cfg, 2).status().is_empty());
+}
+
+/// A device is told about once, and again when it stops after it played in between.
+#[test]
+fn a_device_that_stops_again_is_told_again() {
+    let output = ExtraOutput { device: "A".into(), first: 2, channels: 2 };
+    let extras = Extras::new("WASAPI", &AudioConfig { extra_outputs: vec![output], ..Default::default() }, 2);
+    let told = |state: ExtraState| {
+        extras.feeds()[0].set_state(state);
+        extras.trouble().iter().map(|s| s.state).collect::<Vec<_>>()
+    };
+    assert_eq!(told(ExtraState::NotAnswering), [ExtraState::NotAnswering]);
+    assert_eq!(told(ExtraState::NotAnswering), []);
+    assert_eq!(told(ExtraState::Playing), []);
+    assert_eq!(told(ExtraState::Lost), [ExtraState::Lost]);
 }
 
 #[test]

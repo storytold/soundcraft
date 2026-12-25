@@ -244,9 +244,12 @@ impl Extras {
         state
     }
 
-    /// The devices that leave outputs silent, each once.
+    /// The devices that leave outputs silent, each once until it plays again.
     pub(crate) fn trouble(&self) -> Vec<ExtraStatus> {
-        let news = |(_, feed): &(ExtraOutput, Arc<Feed>)| self.state(feed).is_trouble() && !feed.told.swap(true, Ordering::Relaxed);
+        let news = |(_, feed): &(ExtraOutput, Arc<Feed>)| {
+            let trouble = self.state(feed).is_trouble();
+            !feed.told.swap(trouble, Ordering::Relaxed) && trouble
+        };
         self.lines
             .iter()
             .filter(|line| news(line))

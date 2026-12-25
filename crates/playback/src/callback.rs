@@ -21,6 +21,8 @@ pub(crate) struct Fault {
     pub(crate) beats: std::sync::atomic::AtomicU64,
     /// The UI has been told.
     reported: AtomicBool,
+    /// One more than `beats` when the device was last found stalled; 0 before that.
+    stalled_at: std::sync::atomic::AtomicU64,
     /// Underruns the device reported, callbacks that overran their buffer period, and the worst
     /// callback's share of its buffer time (‰), since the stream opened or the last
     /// [`Player::take_health`], and the device callbacks in that time.
@@ -47,6 +49,14 @@ pub struct AudioHealth {
 }
 
 impl Fault {
+    /// Whether the output still plays: the engine runs, and the device is there and has asked for audio since it was
+    /// last found stalled.
+    pub(crate) fn works(&self) -> bool {
+        !self.failed.load(Ordering::Relaxed)
+            && !self.gone.load(Ordering::Relaxed)
+            && self.stalled_at.load(Ordering::Relaxed) != self.beats.load(Ordering::Relaxed) + 1
+    }
+
     /// What stopped the output, once.
     pub(crate) fn trouble(&self, stalled: bool) -> Option<OutputTrouble> {
         let trouble = if self.failed.load(Ordering::Relaxed) {
@@ -54,6 +64,7 @@ impl Fault {
         } else if self.gone.load(Ordering::Relaxed) {
             OutputTrouble::Gone
         } else if stalled {
+            self.stalled_at.store(self.beats.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
             OutputTrouble::Stalled
         } else {
             return None;

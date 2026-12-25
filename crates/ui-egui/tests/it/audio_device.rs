@@ -294,13 +294,15 @@ fn the_playback_engine_sets_the_memory_for_files_played_from_disk() {
     h.state_mut().run("setup.disk_cache", json!({"limit_mb": null})).unwrap();
 }
 
-/// Four stereo devices of one audio system, as Windows lists one interface with eight outputs.
-fn four_pairs(system: &str) -> std::sync::Arc<Vec<soundcraft_playback::devices::AudioSystem>> {
+/// Four devices of one audio system, as Windows lists one interface with eight outputs: stereo ones, of which the
+/// first can also open with `main` outputs.
+fn four_pairs(system: &str, main: u16) -> std::sync::Arc<Vec<soundcraft_playback::devices::AudioSystem>> {
     let pair = |name: &str| soundcraft_playback::devices::DeviceInfo {
         name: name.into(),
         id: name.into(),
         is_default: name == "Line 1-2",
-        max_channels: 2,
+        max_channels: if name == "Line 1-2" { main } else { 2 },
+        channel_counts: if name == "Line 1-2" { vec![2, main] } else { vec![2] },
         sample_rates: vec![48_000],
         rate_ranges: vec![(48_000, 48_000)],
         buffer_min: None,
@@ -329,10 +331,10 @@ fn add_output(h: &mut Harness<'_, SoundApp>, device: &str) {
 fn a_further_output_device_keeps_its_outputs_when_another_is_removed() {
     let mut h = playback_engine_harness(256);
     // Not this computer's own systems: on Windows they include WASAPI.
-    h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("audio_systems"), four_pairs("ASIO")));
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("audio_systems"), four_pairs("ASIO", 2)));
     h.run_steps(2);
     assert!(h.query_by_label("More outputs").is_none(), "one device is a whole interface on this system");
-    h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("audio_systems"), four_pairs("WASAPI")));
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("audio_systems"), four_pairs("WASAPI", 8)));
     h.run_steps(2);
     add_output(&mut h, "Line 3-4 (2 ch)");
     add_output(&mut h, "Line 5-6 (2 ch)");

@@ -105,8 +105,8 @@ impl Reader {
             self.feed.gaps.fetch_add(1, Ordering::Relaxed);
             self.margin = (self.margin + block.max(frames) / 2).min(FRAMES / 8);
             self.empty();
-        } else if self.ready() > (FRAMES / 2 + frames) as i64 {
-            // This device paused for long. What it missed is old by now.
+        } else if self.ready() > (frames + self.margin + 2 * block + 2048) as i64 {
+            // This device paused. What it missed is old by now.
             self.empty();
         }
         for frame in out.chunks_exact_mut(width) {
