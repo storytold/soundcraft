@@ -308,12 +308,12 @@ pub(crate) fn backup_original(path: &Path, s: &Session) -> Option<PathBuf> {
     let folder = path.parent().filter(|f| f.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Backups")))?;
     // Only the numbers `back_up` gives count, written as it writes them.
     let numbered = number.parse::<u32>().is_ok_and(|n| (1..=super::BACKUP_RUN_LIMIT).contains(&n) && n.to_string() == number);
-    if !numbered || s.name.eq_ignore_ascii_case(stem) {
+    if !numbered || super::is_named(&path, &s.name) {
         return None;
     }
     let original = folder.with_file_name(format!("{name}.{ext}"));
     // A backup of a file renamed outside SoundCraft still has the older name in it.
-    (s.name.eq_ignore_ascii_case(name) || super::is_file(&original)).then_some(original)
+    (super::is_named(&path, &format!("{} backup {number}", s.name)) || super::is_file(&original)).then_some(original)
 }
 
 /// Decode one source's audio file at the session rate.
@@ -1698,6 +1698,60 @@ mod save_tests {
         assert!(backup.is_file(), "deleted as an old backup");
         assert!(!dir.join("Backups/Song backup 2.scraft").exists(), "the session's own old backups still go");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Mac's panels give a name with its accents split, whatever way it is stored: with the original gone, that is
+    /// still a backup's name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_backup_picked_with_split_accents_opens_without_its_original() {
+        let dir = Scratch::new("split-accents");
+        let path = dir.0.join("\u{c9}tude.scraft");
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        e.execute("track.new", &json!({"name": "Later"})).unwrap();
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut b = Engine::default();
+        assert_eq!(open_session(&mut b, dir.0.join("Backups/E\u{301}tude backup 1.scraft")).unwrap(), Vec::<String>::new());
+        assert!(b.path.is_none(), "Save would write over the backup");
+    }
+
+    /// A session saved over a backup keeps the file's old spelling on a Mac, and is no backup all the same.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_own_session_with_split_accents_is_not_pruned() {
+        let dir = Scratch::new("split-accents-own");
+        let path = dir.0.join("\u{c9}tude.scraft");
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        e.execute("track.new", &json!({"name": "Later"})).unwrap();
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        let own = dir.0.join("Backups/E\u{301}tude backup 1.scraft");
+        save_session(&mut with_take(0.25), &own.to_string_lossy()).unwrap();
+        for n in 0..10 {
+            e.execute("track.new", &json!({"name": format!("Edit {n}")})).unwrap();
+            save_session(&mut e, &path.to_string_lossy()).unwrap();
+        }
+        assert!(own.is_file(), "deleted as an old backup");
+    }
+
+    /// An own session saved over a backup by the panel's spelling, opened by the spelling the disk kept.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_own_session_with_split_accents_keeps_its_own_audio() {
+        let dir = Scratch::new("split-accents-disk");
+        let path = dir.0.join("\u{c9}tude.scraft");
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        e.execute("track.new", &json!({"name": "Later"})).unwrap();
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        save_session(&mut with_take(0.25), &dir.0.join("Backups/E\u{301}tude backup 1.scraft").to_string_lossy()).unwrap();
+        let on_disk = std::fs::read_dir(dir.0.join("Backups")).unwrap().map(|f| f.unwrap().path()).find(|f| f.is_file()).unwrap();
+        let mut b = Engine::default();
+        let missing = open_session(&mut b, &on_disk).unwrap();
+        let level = b.session().pool.get(b.session().sources[0].id).map(|a| a.buffer.channels[0][0]);
+        assert_eq!((missing, level, b.path.is_some()), (Vec::<String>::new(), Some(0.25), true), "{on_disk:?}");
     }
 
     /// The contents of every backup of `Song.scraft` in `dir` (every file in `Backups/`), sorted.

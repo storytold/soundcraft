@@ -2221,7 +2221,16 @@ fn back_up(file: &Path) {
 /// has. A backup has the name of the session it is a copy of.
 fn names_itself(path: &Path) -> bool {
     let name = read_session_text(path).ok().and_then(|text| Session::from_json(&text).ok()).map(|s| s.name);
-    name.is_some_and(|name| path.file_stem().and_then(OsStr::to_str).is_some_and(|stem| stem.eq_ignore_ascii_case(&name)))
+    name.is_some_and(|name| is_named(path, &name))
+}
+
+/// Whether the file at `path` has the name `name`, without its extension. The disk is asked too: a
+/// Mac finds a file with the accents of its name in one character or split.
+fn is_named(path: &Path, name: &str) -> bool {
+    let (Some(stem), Some(ext)) = (path.file_stem().and_then(OsStr::to_str), path.extension().and_then(OsStr::to_str)) else {
+        return false;
+    };
+    stem.eq_ignore_ascii_case(name) || same_path(&path.with_file_name(format!("{name}.{ext}")), path)
 }
 
 /// Writes the next backup with `write`, given its number, and returns the backups to prune now that
