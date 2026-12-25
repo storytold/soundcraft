@@ -100,6 +100,25 @@ fn a_cramped_editor_gets_lower_rows_than_a_roomy_one() {
     assert!(bottom(200.0) < bottom(320.0));
 }
 
+/// The room the editor gets on a 1366x768 laptop at 150%. Labels beside the values would take a further row there.
+const SMALL_SCREEN: egui::Vec2 = vec2(493.0, 260.0);
+
+/// Where there is still too little height the labels go, and with them a row. The tooltips say what the values are.
+#[test]
+fn a_small_screen_trades_the_labels_for_room_and_names_them_in_tooltips() {
+    let bottom = |h: &Harness<'_, SoundApp>| controls("piano_roll").into_iter().map(|name| control(h, name).rect().bottom()).fold(0.0, f32::max);
+    let (mut small, _) = harness(SMALL_SCREEN.x, SMALL_SCREEN.y, "piano_roll");
+    let (roomy, _) = harness(SMALL_SCREEN.x, 2.0 * SMALL_SCREEN.y, "piano_roll");
+    assert!(bottom(&small) < bottom(&roomy));
+    for name in ["Note color: ", "Grid: ", "Length: ", "Strength", "Swing"] {
+        let at = control(&small, name).rect().center();
+        small.hover_at(at);
+        small.run_steps(60);
+        let said = small.query_all_by_role(Role::Tooltip).any(|tip| tip.query_all_by_label_contains(name).count() > 0);
+        assert!(said, "the tooltip names {name}");
+    }
+}
+
 /// A long value (a dotted or triplet note) widens its menu instead of running past its edge.
 #[test]
 fn a_menu_grows_to_hold_a_longer_value() {

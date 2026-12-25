@@ -5,8 +5,10 @@
 //!
 //! The controls come in groups, as high as the Edit window's own toolbar buttons. With room the
 //! rows are [`FULL`]: a small label stands above each menu and field. A group that doesn't fit
-//! beside the others goes on a further row, and when the rows would leave the notes too little
-//! height they are all [`COMPACT`], if that helps: lower rows, with the label beside the value. Nothing is ever left out or cut off.
+//! beside the others goes on a further row. When the rows would leave the notes too little height
+//! they all get lower, if that helps: [`COMPACT`] has the label beside the value, and where that
+//! still leaves too little, [`BARE`] has the values alone and the tooltips name them. No control is
+//! ever left out or cut off.
 use super::{announce, clip_notes, follow_note_map, header_radio, tool_icon_and_name, view_icon_and_name};
 use crate::SoundApp;
 use crate::localization::text;
@@ -22,20 +24,29 @@ use soundcraft_time::{GridValue, NoteValue};
 /// A control's height, the least a click target may have.
 const CONTROL_H: f32 = 24.0;
 
-/// One of the toolbar's two sizes.
+/// Where a menu or field has its label.
+#[derive(Clone, Copy, PartialEq)]
+enum Labels {
+    Above,
+    Beside,
+    /// Only in the tooltip, and in the name a screen reader says.
+    InTooltip,
+}
+
+/// One of the toolbar's sizes.
 #[derive(Clone, Copy)]
 struct Size {
     /// The room above each row's controls, for the labels where they are above.
     above: f32,
     below: f32,
-    /// The labels stand above the menus and fields rather than beside the values.
-    labels_above: bool,
+    labels: Labels,
     view_w: f32,
     icon_w: f32,
 }
 
-const FULL: Size = Size { above: 14.0, below: 4.0, labels_above: true, view_w: 30.0, icon_w: 26.0 };
-const COMPACT: Size = Size { above: 2.0, below: 2.0, labels_above: false, view_w: 28.0, icon_w: 24.0 };
+const FULL: Size = Size { above: 14.0, below: 4.0, labels: Labels::Above, view_w: 30.0, icon_w: 26.0 };
+const COMPACT: Size = Size { above: 2.0, below: 2.0, labels: Labels::Beside, view_w: 28.0, icon_w: 24.0 };
+const BARE: Size = Size { labels: Labels::InTooltip, ..COMPACT };
 
 impl Size {
     fn row(self) -> f32 {
@@ -43,7 +54,7 @@ impl Size {
     }
 }
 
-/// The height the full-size toolbar must leave the notes and the velocity lane.
+/// The height the toolbar should leave the notes and the velocity lane.
 const MIN_BODY: f32 = 180.0;
 /// The toolbar's margin at each side.
 const MARGIN: f32 = 6.0;
@@ -217,10 +228,10 @@ fn width(app: &SoundApp, ui: &Ui, item: Item, size: Size) -> f32 {
         Item::Actions => text_width(ui, text("Actions"), font()) + PAD + 4.0 + CARET_W,
         Item::Strength | Item::Swing => {
             let label = field_label(item);
-            if size.labels_above {
-                field_width(item).max(text_width(ui, &label.to_uppercase(), label_font()))
-            } else {
-                text_width(ui, label, font()) + 5.0 + field_width(item)
+            match size.labels {
+                Labels::Above => field_width(item).max(text_width(ui, &label.to_uppercase(), label_font())),
+                Labels::Beside => text_width(ui, label, font()) + 5.0 + field_width(item),
+                Labels::InTooltip => field_width(item),
             }
         }
         Item::Color | Item::Grid | Item::Length => {
@@ -233,10 +244,11 @@ fn width(app: &SoundApp, ui: &Ui, item: Item, size: Size) -> f32 {
                 NoteValue::ALL.into_iter().map(|v| of(short_name(v))).fold(shown, f32::max)
             };
             let least = if item == Item::Color { 80.0 } else { 64.0 };
-            if size.labels_above {
-                (values + PAD + CARET_W).max(text_width(ui, &label.to_uppercase(), label_font())).max(least)
-            } else {
-                of(&name) - shown + values + PAD + CARET_W
+            let button = values + PAD + CARET_W;
+            match size.labels {
+                Labels::Above => button.max(text_width(ui, &label.to_uppercase(), label_font())).max(least),
+                Labels::Beside => of(&name) - shown + button,
+                Labels::InTooltip => button,
             }
         }
     }
@@ -264,10 +276,19 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, full: Rect, top: f32, clip: 
         (size, widths, placed)
     };
     let height = |(size, _, placed): &(Size, Vec<Vec<f32>>, Vec<Vec<(usize, f32)>>)| rows(placed) as f32 * size.row();
-    let (whole, compact) = (place(FULL), place(COMPACT));
-    // Labels beside the values can take the compact rows one line further, and then they save nothing.
-    let fits = full.max.y - top - height(&whole) >= MIN_BODY || height(&compact) >= height(&whole);
-    let (size, widths, placed) = if fits { whole } else { compact };
+    // The first size that leaves room enough. A smaller one is only taken when it is lower: labels beside the values can
+    // take the compact rows one line further, and then they save nothing.
+    let mut chosen = place(FULL);
+    for size in [COMPACT, BARE] {
+        if full.max.y - top - height(&chosen) >= MIN_BODY {
+            break;
+        }
+        let smaller = place(size);
+        if height(&smaller) < height(&chosen) {
+            chosen = smaller;
+        }
+    }
+    let (size, widths, placed) = chosen;
     let bar = Rect::from_min_max(pos2(full.min.x, top), pos2(full.max.x, top + rows(&placed) as f32 * size.row()));
     ui.painter().rect_filled(bar, 0.0, t.panel_bg2);
     ui.painter().hline(bar.x_range(), bar.max.y - 0.5, Stroke::new(1.0, t.border));
@@ -454,15 +475,23 @@ pub(super) fn paint_button(ui: &Ui, r: Rect, on: bool, lit: bool, focused: bool)
 /// What an open menu's items return: the choice made, and the item the keyboard starts on.
 type Chosen = (Option<Run>, Option<Id>);
 
-/// A menu showing its value under its label, or in the compact size its whole name.
+/// A menu showing its value, with its label where `size` has it.
 fn labelled_menu(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size, items: impl FnOnce(&mut Ui) -> Chosen) -> Option<Run> {
     let (label, value, name) = labelled(app, item)?;
-    if size.labels_above {
+    if size.labels == Labels::Above {
         above(ui, r, label);
     }
-    let (resp, picked) = menu(ui, r, label, if size.labels_above { &value } else { &name }, &name, items);
-    if item == Item::Grid && grid_note(app).is_none() {
-        resp.on_hover_text(text("The session's grid is not a note value; the editor snaps to 1/16 notes"));
+    let words = if size.labels == Labels::Beside { &name } else { &value };
+    let (resp, picked) = menu(ui, r, label, words, &name, items);
+    let named = (size.labels == Labels::InTooltip).then_some(name.as_str());
+    let no_note = item == Item::Grid && grid_note(app).is_none();
+    let note = no_note.then(|| text("The session's grid is not a note value; the editor snaps to 1/16 notes"));
+    if named.is_some() || note.is_some() {
+        resp.on_hover_ui(|ui| {
+            for line in named.into_iter().chain(note) {
+                ui.label(line);
+            }
+        });
     }
     picked
 }
@@ -592,13 +621,14 @@ fn actions(app: &SoundApp, ui: &mut Ui, r: Rect) -> Option<Run> {
 fn percent(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size) -> Option<Run> {
     let t = Tokens::current();
     let label = field_label(item);
-    let field = if size.labels_above {
-        above(ui, r, label);
-        r
-    } else {
-        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, label, font(), t.text);
-        Rect::from_min_max(pos2(r.max.x - field_width(item), r.min.y), r.max)
-    };
+    match size.labels {
+        Labels::Above => above(ui, r, label),
+        Labels::Beside => {
+            ui.painter().text(r.left_center(), Align2::LEFT_CENTER, label, font(), t.text);
+        }
+        Labels::InTooltip => {}
+    }
+    let field = if size.labels == Labels::Beside { Rect::from_min_max(pos2(r.max.x - field_width(item), r.min.y), r.max) } else { r };
     let now = MidiQuantize::current(app.engine.session());
     let (key, was, min, tip) = if item == Item::Swing {
         ("swing", now.swing, 0, text("How far Quantize delays every second grid line"))
@@ -630,7 +660,12 @@ fn percent(app: &SoundApp, ui: &mut Ui, item: Item, r: Rect, size: Size) -> Opti
         return None;
     }
     ui.data_mut(|d| d.remove_temp::<u8>(dragged));
-    resp.on_hover_text(tip);
+    resp.on_hover_ui(|ui| {
+        if size.labels == Labels::InTooltip {
+            ui.label(label);
+        }
+        ui.label(tip);
+    });
     (value != was).then(|| Run::Set("midi.quantize_settings", json!({key: value})))
 }
 
