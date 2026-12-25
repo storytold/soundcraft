@@ -1053,9 +1053,10 @@ fn freq_shifter_parameter_changes_do_not_click() {
 
 #[test]
 fn channel_strip_sections_switch_without_a_click() {
-    const AT: usize = 24_060;
-    // Each switch lands on a peak of the tone.
-    let x = sine(200.0, 0.5, 4 * AT);
+    // A cycle of the tone is 240 samples. A segment of half a cycle more than a whole number of
+    // them, on a tone that starts a quarter cycle in, puts every switch, off as well as on, on a peak.
+    const AT: usize = 24_120;
+    let x = sine(200.0, 0.5, 4 * AT + 60)[60..].to_vec();
     // Settings under which each section changes the level a lot, or the EQ the phase too.
     let set = [
         ("gate_threshold", 0.0),
