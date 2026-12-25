@@ -424,9 +424,8 @@ impl LandingTime {
     fn new(s: &Session, moving: &[MovingClip], anchor: Option<ClipId>, dest: &[(TrackId, TrackId)]) -> LandingTime {
         let clips = moving.iter().map(|c| {
             let midi = s.track(c.track).is_some_and(|t| t.kind.is_midi());
-            let track = ops::lands(dest, c.track);
-            let on_bars = s.track(track).is_some_and(|t| t.ticks_timebase);
-            ops::Moving { range: Range::new(c.start, c.start.saturating_add(c.length)), midi, track, on_bars }
+            let on_bars = s.track(ops::lands(dest, c.track)).is_some_and(|t| t.ticks_timebase);
+            ops::Moving { range: Range::new(c.start, c.start.saturating_add(c.length)), midi, on_bars }
         });
         let origin = moving.iter().filter(|c| anchor.is_none_or(|a| a == c.id)).map(|c| c.start).min().unwrap_or(0);
         LandingTime { tempo: s.tempo.clone(), sr: s.sample_rate, origin, clips: clips.collect() }
@@ -435,7 +434,7 @@ impl LandingTime {
     fn landings(&self, delta: Samples) -> Vec<Range> {
         let t = ops::TimeCtx { tempo: &self.tempo, sr: self.sr };
         let delta = ops::limited_together(t, &self.clips, self.origin, delta);
-        ops::landings(t, &self.clips, self.origin, delta)
+        self.clips.iter().map(|c| ops::landing(t, *c, self.origin, delta)).collect()
     }
 }
 

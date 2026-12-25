@@ -77,7 +77,12 @@ impl TickSpan {
         let there = self.land(TimeCtx::of(s), on_bars, c.range(), origin);
         c.start = there.start;
         if there.len() != c.length {
-            set_length(c, there.len());
+            c.length = there.len();
+            // Outside the shorter clip it marks nothing any more, as after a trim.
+            if c.sync_point >= c.length {
+                c.sync_point = 0;
+            }
+            c.clamp_fades();
         }
     }
 
@@ -99,65 +104,13 @@ impl TickSpan {
     }
 }
 
-/// Gives `c` another length. Outside the shorter clip the sync point marks nothing any more, as after a trim.
-fn set_length(c: &mut Clip, length: Samples) {
-    c.length = length;
-    if c.sync_point >= c.length {
-        c.sync_point = 0;
-    }
-    c.clamp_fades();
-}
-
-/// A clip of several that move together, as [`landing`] needs it: its range, whether it is MIDI, the track it goes to and
-/// whether that counts in bars and beats.
+/// A clip of several that move together, as [`landing`] needs it: its range, whether it is MIDI and whether the track it
+/// goes to counts in bars and beats.
 #[derive(Clone, Copy, Debug)]
 pub struct Moving {
     pub range: Range,
     pub midi: bool,
-    pub track: TrackId,
     pub on_bars: bool,
-}
-
-/// The clips that move together as [`TickSpan::fit`] has put them (`landed`, one range for each of `clips`): on a track that
-/// counts in samples a MIDI clip keeps its start and gets another length, so one that grew would run into the clip after
-/// it. It then ends where that clip, the next one that goes to the same track, starts, as it did before the move. Clips that
-/// overlapped before keep their overlap, as a crossfade.
-pub fn keep_apart(clips: &[Moving], landed: &mut [Range]) {
-    for (i, c) in clips.iter().enumerate().filter(|(_, c)| c.midi && !c.on_bars) {
-        let next = (0..clips.len()).filter(|j| clips[*j].track == c.track && landed[*j].start > landed[i].start).min_by_key(|j| landed[*j].start);
-        if let Some(j) = next.filter(|j| c.range.end <= clips[*j].range.start && landed[i].end > landed[*j].start) {
-            landed[i].end = landed[j].start;
-        }
-    }
-}
-
-/// [`keep_apart`] for the clips themselves, each with the track it goes to: `moved` are their places before the move, in
-/// the same order.
-pub(crate) fn keep_clips_apart(s: &Session, placed: &mut [(TrackId, &mut Clip)], moved: &[Range]) {
-    let clips: Vec<Moving> = placed
-        .iter()
-        .zip(moved)
-        .map(|((to, c), was)| Moving {
-            range: *was,
-            midi: matches!(c.content, ClipContent::Midi { .. }),
-            track: *to,
-            on_bars: s.track(*to).is_some_and(|t| t.ticks_timebase),
-        })
-        .collect();
-    let mut landed: Vec<Range> = placed.iter().map(|(_, c)| c.range()).collect();
-    keep_apart(&clips, &mut landed);
-    for ((_, c), there) in placed.iter_mut().zip(landed) {
-        if there.len() != c.length {
-            set_length(c, there.len());
-        }
-    }
-}
-
-/// [`landing`] of each of `clips` that move together, [`keep_apart`] included.
-pub fn landings(t: TimeCtx<'_>, clips: &[Moving], origin: Samples, delta: Samples) -> Vec<Range> {
-    let mut landed: Vec<Range> = clips.iter().map(|c| landing(t, *c, origin, delta)).collect();
-    keep_apart(clips, &mut landed);
-    landed
 }
 
 /// Where a clip lands when the clips it moves with go `delta` further. The one that starts at `origin` lands exactly
@@ -201,10 +154,9 @@ pub fn limited_move(s: &Session, ids: &[ClipId], delta: Samples, dest: &[(TrackI
     let ids: HashSet<ClipId> = ids.iter().copied().collect();
     let mut clips = Vec::new();
     for t in &s.tracks {
-        let track = lands(dest, t.id);
-        let on_bars = s.track(track).is_some_and(|t| t.ticks_timebase);
+        let on_bars = s.track(lands(dest, t.id)).is_some_and(|t| t.ticks_timebase);
         let moving = t.clips().iter().filter(|c| ids.contains(&c.id) && !locked(c));
-        clips.extend(moving.map(|c| Moving { range: c.range(), midi: matches!(c.content, ClipContent::Midi { .. }), track, on_bars }));
+        clips.extend(moving.map(|c| Moving { range: c.range(), midi: matches!(c.content, ClipContent::Midi { .. }), on_bars }));
     }
     let first = clips.iter().map(|c| c.range.start).min().unwrap_or(0);
     let origin = anchor.and_then(|id| s.find_clip(id)).map_or(first, |(_, c)| c.start);
@@ -1695,18 +1647,13 @@ fn move_clips_with(
         }
     }
     let n = moving.len();
-    let moved: Vec<Range> = moving.iter().map(|(_, c)| c.range()).collect();
-    let mut placed: Vec<(TrackId, Clip)> = moving
-        .into_iter()
-        .map(|(tid, mut c)| {
-            let (place, to) = (TickSpan::of(s, c.range(), origin), lands(dest, tid));
-            c.start = c.start.saturating_add(delta);
-            place.fit(s, to, &mut c, origin.saturating_add(delta));
-            (to, c)
-        })
-        .collect();
-    keep_clips_apart(s, &mut placed.iter_mut().map(|(to, c)| (*to, c)).collect::<Vec<_>>(), &moved);
-    put_clips(s, placed);
+    let placed = moving.into_iter().map(|(tid, mut c)| {
+        let (place, to) = (TickSpan::of(s, c.range(), origin), lands(dest, tid));
+        c.start = c.start.saturating_add(delta);
+        place.fit(s, to, &mut c, origin.saturating_add(delta));
+        (to, c)
+    });
+    put_clips(s, placed.collect());
     // Every span is left before any is written, so a move that overlaps its old place keeps its curve.
     let mut left: Vec<TrackId> = curves.iter().map(|(t, ..)| *t).collect();
     left.dedup();
@@ -1764,18 +1711,14 @@ pub fn copy_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Trac
     let mut points: Vec<Vec<(AutoParam, AutomationPoint)>> =
         placed.iter().map(|(t, d, c)| if held.contains(d) { copy_curves(s, *t, c.range()) } else { copy_automation(s, *t, c.range()) }).collect();
     let mut out = Vec::with_capacity(placed.len());
-    let moved: Vec<Range> = placed.iter().map(|(.., c)| c.range()).collect();
-    for (_, d, c) in placed.iter_mut() {
+    for ((_, d, c), points) in placed.iter_mut().zip(&mut points) {
         c.id = crate::clip_effects::id_for_copy(s, c.id);
         let place = TickSpan::of(s, c.range(), origin);
+        let was = c.start;
         c.start = c.start.saturating_add(delta);
         place.fit(s, *d, c, origin.saturating_add(delta));
+        automation_with_notes(s, c, was, points);
         out.push(c.id);
-    }
-    keep_clips_apart(s, &mut placed.iter_mut().map(|(_, d, c)| (*d, c)).collect::<Vec<_>>(), &moved);
-    // The points follow the notes as far as the clip reaches.
-    for ((_, _, c), (points, was)) in placed.iter().zip(points.iter_mut().zip(&moved)) {
-        automation_with_notes(s, c, was.start, points);
     }
     let mut left_out = LeftOut::new();
     for ((t, d, c), pts) in placed.iter().zip(&mut points) {

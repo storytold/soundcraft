@@ -549,11 +549,6 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
             place.fit(s, *t, c, at);
             c.start = c.start.saturating_sub(at);
         }
-        if !sh {
-            // On a track that counts in samples a clip that got longer stops at the next one, as it did before.
-            let was: Vec<soundcraft_time::Range> = copied.iter().map(Clip::range).collect();
-            ops::keep_clips_apart(s, &mut clips.iter_mut().map(|c| (*t, c)).collect::<Vec<_>>(), &was);
-        }
         let end = |clips: &[Clip]| clips.iter().map(Clip::end).max();
         if let (Some(was), Some(now)) = (end(copied), end(&clips)) {
             let fitted = !sh && copied.iter().any(|c| cb.midi_places.contains_key(&c.id));
