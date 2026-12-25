@@ -3,8 +3,8 @@ use super::state::MainWindow;
 use super::{
     ControlRequest, Engine, Gesture, HashMap, HashSet, MeterDisplay, OutputTrouble, Player, Range, Receiver, Samples, SoundApp, TrackId,
     TransportRequest, Trouble, UiState, Value, VecDeque, aaf_import, bounce, dialogs, edit_window, extra_windows, fonts, import, json, menus,
-    midi_editor, mix_window, ops_windows, palette, panels, preferences, recovery, sampler_window, score_editor, shortcuts, theme, updates_ui,
-    video_track, video_window, windows,
+    midi_editor, mix_window, opening, ops_windows, palette, panels, preferences, recovery, sampler_window, score_editor, shortcuts, theme,
+    updates_ui, video_track, video_window, windows,
 };
 
 mod audio;
@@ -48,8 +48,12 @@ impl SoundApp {
             record_start: 0,
             record_heard_lag: 0,
             punch: None,
+            selection_cued: false,
+            record_selection: None,
             recorder_failed: false,
+            output_wait_said: false,
             presses_after_panels: Vec::new(),
+            before_first_frame: true,
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
@@ -153,6 +157,8 @@ impl SoundApp {
             sim: None,
             record_hint: None,
             quit_requested: false,
+            bounce_close_pending: false,
+            bounce_close_decided: false,
             arrange_request: false,
             write_start: 0,
             touched: std::collections::HashSet::new(),
@@ -161,6 +167,7 @@ impl SoundApp {
             last_write_at: i64::MIN,
             write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
+            editor_states_unread: Vec::new(),
             linked_echoes: LinkEchoes::default(),
             panel_corrections: std::collections::HashSet::new(),
             editor_poll_due: true,
@@ -180,6 +187,7 @@ impl SoundApp {
             video: video_track::VideoPool::default(),
             bounce: None,
             imports: import::Imports::default(),
+            opening: opening::Opening::default(),
             #[cfg(any(unix, windows))]
             media: Default::default(),
             #[cfg(test)]
@@ -348,6 +356,7 @@ impl SoundApp {
         // polling are per host frame.
         if ctx.current_pass_index() == 0 {
             bounce::step(self, ctx);
+            opening::step(self);
             import::step(self, ctx);
             #[cfg(any(unix, windows))]
             crate::media_catalog::step(self, ctx);
@@ -378,6 +387,10 @@ impl SoundApp {
                 p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
             }
         }
+        // After the player has the session as it is now: the plugin states a late output takes
+        // over are read from the player's instances and stored by track and slot, so they must
+        // be the instances of the plugins the session has there, not of ones just replaced.
+        self.await_output();
         // While hidden the pointer state is stale (see above): a held audition ends.
         self.follow_auditions(!hidden && ctx.input(|i| i.pointer.any_down()));
         // Auditions go after the session that has their track.
@@ -392,7 +405,11 @@ impl SoundApp {
         self.write_automation();
         self.autosave();
         self.service_midi(self.uptime);
-        if self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
+        // Not while the output device's answer is outstanding: the input opens on this thread,
+        // through the audio system that has not answered, and would hold the window up as the
+        // output did (#2222). It opens on the first frame after the output is settled.
+        let output_pending = self.player.as_ref().is_some_and(Player::output_pending);
+        if !output_pending && self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
             self.ensure_input();
         }
         // Autosave and the macOS menu bar only run on frames, and plugin editors are native windows egui never hears from.
@@ -565,6 +582,7 @@ impl SoundApp {
         if self.ui.mix_separate {
             mix_window::show_separate(self, &ctx);
         }
+        let window_open = self.dialogs.open.is_some() || self.ui.show_preferences;
         panels::floating(self, &ctx);
         windows::show(self, &ctx);
         preferences::show(self, &ctx);
@@ -576,6 +594,7 @@ impl SoundApp {
         palette::show(self, ui);
         dialogs::show(self, ui);
         aaf_import::show(self, &ctx);
+        opening::show(self, &ctx, window_open);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
         mix_window::announce_send_pre_fader_changes(self, &ctx);

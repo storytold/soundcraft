@@ -110,7 +110,7 @@ pub fn run(app: &mut SoundApp, action: &Action) {
             // since (its own instrument moved away) is refused too.
             || app.engine.session().track(*track).and_then(crate::mix_window::midi_instrument_insert).is_some())
     {
-        app.ui.status = text("The selected track changed: choose the instrument again").to_string();
+        app.ui.say(text("The selected track changed: choose the instrument again").to_string());
         return;
     }
     match action {
