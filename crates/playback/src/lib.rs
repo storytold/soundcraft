@@ -71,8 +71,8 @@ use callback::{OPENING, STALL, copy_meter_snapshot};
 #[cfg(not(target_arch = "wasm32"))]
 use callback::{guarded_block, stalled};
 #[cfg(test)]
-use stream::pick_output_config;
-use stream::{Opened, Output, ReturnedOnDrop, build_output, first_started, open_device, running_buffer, start_stream};
+use stream::{NoneWorked, first_open, pick_output_config};
+use stream::{Opened, Output, ReturnedOnDrop, build_output, first_started, first_working, output_config, running_buffer, start_stream};
 
 /// Meter values for the UI: the highest peak (and gain reduction) of every block rendered since
 /// the UI last took them with [`Player::take_meters`]. The audio thread renders blocks faster than
@@ -138,11 +138,28 @@ impl MeterSnapshot {
         self.reset_levels();
     }
 
-    /// Drop the entries of deleted tracks.
-    fn forget(&mut self, gone: &[TrackId]) {
-        for id in gone {
-            self.tracks.remove(id);
+    /// Take out the entries of deleted tracks. They go to `old` as far as it has the room.
+    fn forget(&mut self, gone: &[TrackId], old: &mut Vec<StripMeter>) {
+        for m in gone.iter().filter_map(|id| self.tracks.remove(id)) {
+            if old.len() < old.capacity() {
+                old.push(m);
+            }
         }
+    }
+
+    /// Take in the empty entries of new tracks, made ahead in a map with room for every track. `new` is left with the
+    /// map it replaced, and with the entries of tracks that had one already.
+    fn expect(&mut self, new: &mut HashMap<TrackId, StripMeter>) {
+        if new.capacity() > self.tracks.capacity() {
+            std::mem::swap(&mut self.tracks, new);
+        }
+        new.retain(|id, m| {
+            let known = self.tracks.contains_key(id);
+            if !known {
+                self.tracks.insert(*id, std::mem::take(m));
+            }
+            known
+        });
     }
 }
 
@@ -621,9 +638,8 @@ impl Player {
     /// The player on what opening the output came to: the device, else a silent clock.
     fn on(tried: Tried, session: &Arc<Session>) -> Player {
         let new_side = |garbage: Receiver<Vec<Box<dyn Plugin>>>| {
-            let mut side = Side::new(session.sample_rate.as_f64() as f32, garbage);
-            side.gone_tracks(session);
-            Arc::new(Mutex::new(side))
+            // It learns of the opening session, its tracks included, when `started` publishes it.
+            Arc::new(Mutex::new(Side::new(session.sample_rate.as_f64() as f32, garbage)))
         };
         match tried {
             Tried::Opened(output) => {
@@ -817,6 +833,12 @@ impl Player {
     /// (`mix.insert_state`'s `generation`), so it can't replace a state given to the slot since.
     pub fn state_generation(&self, track: TrackId, slot: usize) -> Option<u64> {
         self.side().generation((track, slot))
+    }
+
+    /// Whether this slot's live instance can give its state at all: a plugin without a state
+    /// reader (a CLAP plugin without the state extension) never does, so a failed read says nothing.
+    pub fn reads_state(&self, track: TrackId, slot: usize) -> bool {
+        self.side().states.contains_key(&(track, slot))
     }
 
     /// Whether this slot's live instance refused its stored state, which saves keep until [`Player::open_editor`].
@@ -1179,48 +1201,68 @@ impl LivePlugins for PlayerLive {
 }
 
 /// Open the output device `cfg` chooses for `session`, trying the requested buffer size before the
-/// device default, and start its stream.
+/// device default, and start its stream. When the system default device cannot open or start, the
+/// fallback outputs are tried (see [`devices::fallback_devices`]).
 fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
     let want = session.sample_rate.hz();
     let want_ch = u16::try_from(main_channels(session)).unwrap_or(2);
-    let (device, config, format, name, buffer_range, host_name) = match open_device(want, want_ch, cfg) {
+    let shared = Shared::new();
+    // The audio system every candidate is found on. It does not depend on the device's own id.
+    let host_name = devices::host(cfg).id().name();
+    let (candidates, is_default, expected) = devices::candidates(cfg, true);
+    let opened = first_working(
+        candidates,
+        |device| {
+            output_config(device, want, want_ch, cfg).inspect_err(|e| {
+                log::warn!("cannot open audio output {}: {e}", devices::device_name(device).unwrap_or_default());
+            })
+        },
+        |device, (config, format, ..)| {
+            // The chosen buffer size first; if the device refuses it, its default.
+            let mut attempts = vec![*config];
+            if config.buffer_size != cpal::BufferSize::Default {
+                attempts.push(cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..*config });
+            }
+            first_started(
+                attempts,
+                |config: &cpal::StreamConfig| -> Result<Opened, cpal::Error> {
+                    let rate = config.sample_rate;
+                    let channels = usize::from(config.channels);
+                    let (tx, rx) = channel();
+                    let (gtx, grx) = channel();
+                    let (back, returned) = channel();
+                    let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), Arc::clone(session), f64::from(rate), gtx), back);
+                    let fault = Arc::new(Fault::default());
+                    let load = Arc::new(load::LoadMeter::new(Some(host_name)));
+                    let out = Output { channels, rate: f64::from(rate), fault: &fault, shared: &shared, load: &load };
+                    let stream = match format {
+                        cpal::SampleFormat::I32 => build_output::<i32>(device, *config, state, &out),
+                        cpal::SampleFormat::I16 => build_output::<i16>(device, *config, state, &out),
+                        _ => build_output::<f32>(device, *config, state, &out),
+                    }?;
+                    Ok(Opened { stream, tx, grx, fault, load, returned })
+                },
+                |opened| start_stream(&opened.stream),
+            )
+        },
+    );
+    let (i, device, (_, format, name, buffer_range), (config, opened)) = match opened {
         Ok(found) => found,
-        Err(e) => {
-            log::warn!("no audio output: {e}; using a silent clock");
+        Err(none) => {
+            if let Some(e) = &none.first_error {
+                log::warn!("no audio output: {e}");
+            }
+            if none.configured {
+                log::warn!("no usable audio stream; using a silent clock");
+                return Tried::NoStream;
+            }
+            log::warn!("no output device could be set up; using a silent clock");
             return Tried::NoDevice;
         }
     };
-    let shared = Shared::new();
-    // The chosen buffer size first; if the device refuses it, its default.
-    let mut attempts = vec![config];
-    if config.buffer_size != cpal::BufferSize::Default {
-        attempts.push(cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config });
+    if i >= expected && is_default {
+        log::warn!("the default audio output did not open; playing through {name} instead");
     }
-    let opened = first_started(
-        attempts,
-        |config: &cpal::StreamConfig| -> Result<Opened, cpal::Error> {
-            let rate = config.sample_rate;
-            let channels = usize::from(config.channels);
-            let (tx, rx) = channel();
-            let (gtx, grx) = channel();
-            let (back, returned) = channel();
-            let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), Arc::clone(session), f64::from(rate), gtx), back);
-            let fault = Arc::new(Fault::default());
-            let load = Arc::new(load::LoadMeter::new(Some(host_name)));
-            let out = Output { channels, rate: f64::from(rate), fault: &fault, shared: &shared, load: &load };
-            let stream = match format {
-                cpal::SampleFormat::I32 => build_output::<i32>(&device, *config, state, &out),
-                cpal::SampleFormat::I16 => build_output::<i16>(&device, *config, state, &out),
-                _ => build_output::<f32>(&device, *config, state, &out),
-            }?;
-            Ok(Opened { stream, tx, grx, fault, load, returned })
-        },
-        |opened| start_stream(&opened.stream),
-    );
-    let Some((config, opened)) = opened else {
-        log::warn!("no usable audio stream; using a silent clock");
-        return Tried::NoStream;
-    };
     let running = running_buffer(&opened.stream);
     log::info!(
         "audio device: {name} @ {} Hz, {} ch, {format}, buffer {}{}",
@@ -1276,7 +1318,7 @@ impl Drop for Player {
         // (CoreAudio's device monitors briefly hold the stream): wait for it, so the receiver is
         // still here. The wasm player renders on this thread and cannot block.
         if had_output && !came_back && cfg!(not(target_arch = "wasm32")) && !drop_returned(&self.returned, RETURN_TIMEOUT) {
-            log::warn!("audio state not handed back in time; its plugins may be released off the main thread");
+            log::warn!("audio state not handed back in time; its plugins are released once it is");
         }
         self.returned.try_iter().for_each(drop);
     }

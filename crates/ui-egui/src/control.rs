@@ -622,7 +622,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "engine.execute" | "command" => {
             let id = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("");
             let params = p.get("params").cloned().unwrap_or(json!({}));
-            match app.run(id, params) {
+            match app.run(id, params.clone()) {
+                Ok(v) if id == "app.quit" => ok(quit_unasked(app, &params, v)),
                 Ok(v) => ok(v),
                 Err(e) => err(e),
             }
@@ -787,11 +788,25 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 err(app.ui.status.clone())
             } else {
                 app.quit_requested = true;
-                ok(json!({}))
+                ok(quit_unasked(app, p, json!({})))
             }
         }
         other => err(format!("unknown method `{other}`")),
     })
+}
+
+/// What a quit sent by a request leaves behind. Nobody was asked to save, so unsaved work stays in its
+/// autosave for the next launch, unless the request says to `discard` it. Adds to `reply` whether there
+/// is any to keep. The quit itself is asked for by the caller, or by the command that ran.
+fn quit_unasked(app: &mut SoundApp, params: &Value, mut reply: Value) -> Value {
+    let discard = params.get("discard").and_then(Value::as_bool) == Some(true);
+    app.quit_keeps_work = !discard;
+    // A take stays whatever the request says (`close_autosave`).
+    let take = app.engine.transport.recording || app.take_plan.is_some();
+    let keep = take || (!discard && app.has_unsaved_changes());
+    // Written now, so `true` is only said of work that is on disk.
+    reply["unsaved_work_kept"] = json!(keep && app.write_autosave());
+    reply
 }
 
 /// Admit a `ui.screenshot` request with a checked byte reservation.

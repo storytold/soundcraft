@@ -250,6 +250,9 @@ pub struct Tokens {
     pub fret_note_text: Color32,
     pub fret_cursor: Color32,
     pub fret_cursor_text: Color32,
+    /// EQ 7-Band's bands, low to high: a band's circle and area on the graph and its knobs are one colour. `text_on`
+    /// gives the text on them.
+    pub eq_bands: [Color32; 7],
 }
 
 /// The colours of CleanQ's editor. Its graph and cards keep a look of their own, so they have their
@@ -515,6 +518,15 @@ impl Tokens {
         fret_note_text: Color32::from_rgb(255, 255, 255),
         fret_cursor: Color32::from_rgb(236, 186, 40),
         fret_cursor_text: Color32::from_rgb(20, 20, 20),
+        eq_bands: [
+            Color32::from_rgb(163, 174, 189),
+            Color32::from_rgb(169, 150, 245),
+            Color32::from_rgb(85, 168, 247),
+            Color32::from_rgb(63, 203, 176),
+            Color32::from_rgb(240, 184, 73),
+            Color32::from_rgb(247, 127, 99),
+            Color32::from_rgb(211, 163, 187),
+        ],
     };
 
     pub const LIGHT: Tokens = Tokens {
@@ -619,6 +631,15 @@ impl Tokens {
         fret_note_text: Color32::from_rgb(255, 255, 255),
         fret_cursor: Color32::from_rgb(236, 186, 40),
         fret_cursor_text: Color32::from_rgb(20, 20, 20),
+        eq_bands: [
+            Color32::from_rgb(86, 98, 115),
+            Color32::from_rgb(101, 70, 184),
+            Color32::from_rgb(21, 100, 179),
+            Color32::from_rgb(11, 114, 99),
+            Color32::from_rgb(138, 90, 0),
+            Color32::from_rgb(185, 58, 30),
+            Color32::from_rgb(132, 80, 106),
+        ],
     };
 
     /// The active palette, resolved from SoundCraft's craft-theme definition with the user's custom look on top.
@@ -1461,6 +1482,17 @@ mod tests {
             assert!(contrast(t.fret_note, t.fretboard).max(contrast(t.fret_string, t.fretboard)) >= 3.0, "{name}: marker rings");
             assert!(contrast(t.fret_note_text, t.fret_note) >= 4.5, "{name}: a written note's name");
             assert!(contrast(t.fret_cursor_text, t.fret_cursor) >= 4.5, "{name}: the cursor's note name");
+        }
+    }
+
+    #[test]
+    fn the_equalizers_band_colours_read_on_the_graph_and_the_panels() {
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            for (n, c) in t.eq_bands.into_iter().enumerate() {
+                assert!(contrast(c, t.slot_bg) >= 3.0, "{name}: band {} on the graph", n + 1);
+                assert!(contrast(c, t.panel_bg2) >= 3.0, "{name}: band {} on its panel", n + 1);
+                assert!(contrast(t.text_on(c), c) >= 4.5, "{name}: band {}'s name on its colour", n + 1);
+            }
         }
     }
 
