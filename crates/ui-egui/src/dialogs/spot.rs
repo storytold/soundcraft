@@ -19,9 +19,10 @@ pub enum Target {
     Trim { clip: ClipId, start: bool },
     /// A block on a closed folder's lane, moving as one, or copied with `copy`. OK is refused if its clips are others,
     /// somewhere else or locked by then.
-    MoveBlock { folder: TrackId, block: Block, clips: Vec<(ClipId, Samples, Samples)>, copy: bool },
-    /// The edge of a block on a closed folder's lane. OK is refused if other clips are there by then.
-    TrimBlock { folder: TrackId, block: Block, clips: Vec<(ClipId, Samples, Samples)>, start: bool },
+    MoveBlock { folder: TrackId, block: Block, clips: Vec<Value>, copy: bool },
+    /// The edge of a block on a closed folder's lane. OK is refused if other clips, or the same ones on other tracks
+    /// or somewhere else, are there by then.
+    TrimBlock { folder: TrackId, block: Block, clips: Vec<Value>, start: bool },
     /// An audio file dropped from the Clip List.
     Source { source: SourceId, track: TrackId },
 }
@@ -164,9 +165,10 @@ fn stamp_of(s: &Session, c: &Clip) -> Option<Samples> {
     Some(recorded_at(s, src.time_reference).saturating_add(c.source_offset()))
 }
 
-/// The clips of `block` as they are now: OK is refused when any of them is somewhere else by then.
-fn placed(s: &Session, block: &Block) -> Vec<(ClipId, Samples, Samples)> {
-    clips_in(s, block).iter().map(|(_, c)| (c.id, c.start, c.end())).collect()
+/// The clips of `block` as they are now, each as `[id, track, start, end]`: OK is refused when any of them is on another
+/// track or somewhere else by then.
+fn placed(s: &Session, block: &Block) -> Vec<Value> {
+    clips_in(s, block).iter().map(|(t, c)| json!([c.id, t.0, c.start, c.end()])).collect()
 }
 
 /// Timeline position of a BWF time stamp (samples since midnight).
