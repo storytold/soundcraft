@@ -1,18 +1,21 @@
 use super::sizer::{ViewSizer, sizing_rect};
 use std::ffi::{c_char, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_UPDATENOW, RedrawWindow};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::Foundation::{ERROR_INVALID_WINDOW_HANDLE, GetLastError, HWND, LPARAM, LRESULT, RECT, SetLastError, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_INTERNALPAINT, RDW_UPDATENOW, RedrawWindow};
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW, GetModuleHandleW,
+};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GW_OWNER,
-    GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetWindow, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsIconic, IsWindow,
-    IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNA,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WM_CLOSE, WM_NCDESTROY, WM_QUIT, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
-    WS_THICKFRAME,
+    AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumThreadWindows,
+    FindWindowExW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GWLP_HINSTANCE, GWLP_USERDATA, GetClientRect, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HWND_MESSAGE, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_NCDESTROY, WM_QUIT, WM_SIZE, WM_SIZING,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
 };
 
 pub const PLATFORM_TYPE: Option<*const c_char> = Some(vst3::Steinberg::kPlatformTypeHWND);
@@ -347,7 +350,7 @@ impl HostWindow {
         }
     }
 
-    /// Per-frame service on the main thread (#1447): while the transport plays eframe always keeps a
+    /// Regular service on the main thread (#1447): while the transport plays eframe always keeps a
     /// repaint pending, and Win32 only synthesizes `WM_TIMER` and `WM_PAINT` when the queue runs dry —
     /// so a timer-driven editor is starved until playback pauses. Dispatches the thread's pending
     /// timers (thread-wide on purpose: nothing else on this thread uses Win32 timers, and a timer
@@ -378,24 +381,184 @@ pub fn resize(window: *mut c_void, w: f64, h: f64) {
     unsafe { SetWindowPos(window, std::ptr::null_mut(), 0, 0, ow, oh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
-/// Dispatches up to 32 `WM_TIMER`s pending on this thread (main thread only). The cap keeps a timer
-/// that re-arms on every dispatch from starving the frame; leftovers are served next tick.
-fn pump_timers() {
+/// See [`crate::Repainter`].
+#[derive(Clone, Copy)]
+pub struct Repainter {
+    /// Our own hidden window, which paints `target` when it gets [`WM_APP`].
+    own: isize,
+    target: isize,
+}
+
+/// When the paint that is still waiting was asked for, in ms since the first one, plus one; 0 for none.
+static ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a paint may start now, see [`Repainter::allow`].
+static ALLOWED: AtomicBool = AtomicBool::new(false);
+
+impl Repainter {
+    /// Main thread only (`None` elsewhere). The hidden window stays until the process ends.
+    pub fn new(target: isize) -> Option<Repainter> {
+        static OWN: OnceLock<Option<isize>> = OnceLock::new();
+        if !on_main_thread() {
+            return None;
+        }
+        let own = (*OWN.get_or_init(|| {
+            let name = wide("SoundCraftRepaint");
+            // SAFETY: null asks for this process's module handle.
+            let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+            // SAFETY: an all-zero class description is valid; the fields needed are set below.
+            let mut wc: WNDCLASSEXW = unsafe { std::mem::zeroed() };
+            wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+            wc.lpfnWndProc = Some(repaint_proc);
+            wc.hInstance = instance;
+            wc.lpszClassName = name.as_ptr();
+            // SAFETY: the class description and its name outlive both calls; a message-only window, never shown.
+            let own = unsafe {
+                RegisterClassExW(&wc);
+                CreateWindowExW(0, name.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, std::ptr::null_mut(), instance, std::ptr::null())
+            };
+            (!own.is_null()).then_some(own as isize)
+        }))?;
+        Some(Repainter { own, target })
+    }
+
+    /// Whether a paint that was asked for may start, from now on (at first it may not). Turn it off while a frame runs
+    /// and before the app ends: a plugin that hands out messages until none is left would be painted in there, where no
+    /// frame can start. The app's event loop answers that with another paint, and so on without end. A paint that was
+    /// asked for before and is still waiting then does nothing.
+    pub fn allow(on: bool) {
+        ALLOWED.store(on, Ordering::Relaxed);
+    }
+
+    /// Any thread. One paint waits at a time: a main thread that was busy for long doesn't paint for
+    /// each time it was asked. After a second it is asked again, in case a plugin threw the message away.
+    pub fn ask(&self) {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+        let asked = ASKED.load(Ordering::Relaxed);
+        if asked != 0 && now.saturating_sub(asked) < 1000 {
+            return;
+        }
+        // Another thread that asked in the meantime has posted it.
+        if ASKED.compare_exchange(asked, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
+        // SAFETY: posting takes any window handle and fails for one that is gone; no pointers are passed.
+        if unsafe { PostMessageW(self.own as HWND, WM_APP, 0, self.target) } == 0 {
+            ASKED.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+unsafe extern "system" fn repaint_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_APP {
+        if ASKED.swap(0, Ordering::Relaxed) != 0 && ALLOWED.load(Ordering::Relaxed) {
+            // SAFETY: `RedrawWindow` accepts any value and fails when it names no window; no pointers are passed.
+            unsafe { RedrawWindow(lparam as HWND, std::ptr::null(), std::ptr::null_mut(), RDW_INTERNALPAINT | RDW_UPDATENOW) };
+        }
+        return 0;
+    }
+    // SAFETY: default handling of a message for the window it was sent to.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Hands the plugin whose code holds `code` the messages waiting for its own hidden windows on this
+/// thread. Plugins post themselves work there to finish on the main thread, through one window for
+/// all their instances. Call it before an instance goes: a message for it that arrives later finds
+/// it freed, and the plugin crashes. Messages of the app and of other plugins stay where they are, and
+/// so do those for windows a plugin gets from another library, unless they sit inside one of its own.
+pub fn deliver_waiting(code: *const c_void) {
+    unsafe extern "system" fn collect(h: HWND, out: LPARAM) -> i32 {
+        // SAFETY: `out` is the vector passed to `EnumThreadWindows` below, which outlives the call.
+        unsafe { (*(out as *mut Vec<HWND>)).push(h) };
+        1
+    }
+    let mut module = std::ptr::null_mut();
+    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    // SAFETY: with `FROM_ADDRESS` the second argument is an address, only looked up; `module` is writable.
+    if unsafe { GetModuleHandleExW(flags, code.cast(), &mut module) } == 0 {
+        return;
+    }
+    // SAFETY: takes no arguments and cannot fail.
+    let thread = unsafe { GetCurrentThreadId() };
+    let mut windows: Vec<HWND> = Vec::new();
+    // SAFETY: `collect` gets the vector's address, valid for the whole call.
+    unsafe { EnumThreadWindows(thread, Some(collect), &raw mut windows as LPARAM) };
+    let top_level = windows.len();
+    let mut h = std::ptr::null_mut();
+    let mut restarts = 0;
+    loop {
+        // SAFETY: only sets this thread's last error. The end of the list leaves an older one standing.
+        unsafe { SetLastError(0) };
+        // SAFETY: walks the message-only windows, which `EnumThreadWindows` leaves out; no class or title given.
+        h = unsafe { FindWindowExW(HWND_MESSAGE, h, std::ptr::null(), std::ptr::null()) };
+        if h.is_null() {
+            // SAFETY: reads this thread's last error.
+            if restarts < 3 && unsafe { GetLastError() } == ERROR_INVALID_WINDOW_HANDLE {
+                // The window it had got to went away meanwhile: start over.
+                restarts += 1;
+                windows.truncate(top_level);
+                continue;
+            }
+            break;
+        }
+        windows.push(h);
+    }
+    let started = std::time::Instant::now();
+    for h in windows {
+        // SAFETY: these accept any handle, also one of a window that is gone by now.
+        let own = unsafe {
+            GetWindowThreadProcessId(h, std::ptr::null_mut()) == thread
+                && GetWindowLongPtrW(h, GWLP_HINSTANCE) == module as isize
+                && IsWindowVisible(h) == 0
+        };
+        // A window that keeps sending itself messages must not hold the app up, nor use up the time
+        // of the ones after it: each gets what a plugin leaves waiting for one, whatever the time.
+        const ALWAYS: usize = 16;
+        let mut done = 0;
+        while own && done < 1000 && (done < ALWAYS || started.elapsed() < DELIVER_FOR) && dispatch(h, 0, 1) {
+            done += 1;
+        }
+    }
+}
+
+/// The longest [`deliver_waiting`] keeps handing out messages.
+const DELIVER_FOR: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Dispatches up to `limit` messages waiting on this thread for `hwnd` (null: any window), only
+/// those numbered `only` unless that is 0. False once none is waiting.
+fn dispatch(hwnd: HWND, only: u32, limit: usize) -> bool {
     // SAFETY: `PeekMessageW`/`DispatchMessageW`/`PostQuitMessage` on this thread's own queue;
     // `msg` outlives them all.
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
-        for _ in 0..32 {
-            if PeekMessageW(&mut msg, std::ptr::null_mut(), WM_TIMER, WM_TIMER, PM_REMOVE) == 0 {
-                break;
+        for _ in 0..limit {
+            if PeekMessageW(&mut msg, hwnd, only, only, PM_REMOVE) == 0 {
+                return false;
             }
             if msg.message == WM_QUIT {
                 // PeekMessageW returns WM_QUIT regardless of the filter — repost it with its
                 // exit code so the app's own message loop still sees the quit, and stop here.
                 PostQuitMessage(msg.wParam as i32);
-                break;
+                return false;
             }
             DispatchMessageW(&msg);
+        }
+    }
+    true
+}
+
+/// The longest [`pump_timers`] goes on to a next timer.
+const PUMP_FOR: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Dispatches the `WM_TIMER`s pending on this thread (main thread only), up to 32 and only for
+/// [`PUMP_FOR`]. Timers that re-arm while the others run are always pending again, and would hold the
+/// frame up for as long as they are served; leftovers are served next tick.
+fn pump_timers() {
+    let started = std::time::Instant::now();
+    for _ in 0..32 {
+        if !dispatch(std::ptr::null_mut(), WM_TIMER, 1) || started.elapsed() >= PUMP_FOR {
+            return;
         }
     }
 }
@@ -404,8 +567,9 @@ fn pump_timers() {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows_sys::Win32::Foundation::HINSTANCE;
     use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, PM_NOREMOVE, SetTimer};
 
     /// An editor window that Windows hides along with its minimized owner (the app window) stays
     /// open and comes back with it. Only the user's close (`WM_CLOSE`) closes it, for good.
@@ -487,6 +651,68 @@ mod tests {
             .expect("join");
     }
 
+    static HANDLED: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn count(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if msg == WM_APP {
+            HANDLED.fetch_add(w, Ordering::Relaxed);
+            return 0;
+        }
+        // SAFETY: the arguments this procedure was called with.
+        unsafe { DefWindowProcW(h, msg, w, l) }
+    }
+
+    /// A hidden window that counts its messages, made by the module `instance`.
+    fn hidden(parent: HWND, instance: HINSTANCE, class: &str) -> HWND {
+        let class = wide(class);
+        // SAFETY: the class name outlives both calls, the procedure lives as long as the test binary.
+        unsafe {
+            let mut c: WNDCLASSEXW = std::mem::zeroed();
+            c.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+            c.lpfnWndProc = Some(count);
+            c.hInstance = instance;
+            c.lpszClassName = class.as_ptr();
+            assert_ne!(RegisterClassExW(&c), 0, "a window class");
+            CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, parent, std::ptr::null_mut(), instance, std::ptr::null())
+        }
+    }
+
+    #[test]
+    fn a_plugin_gets_the_messages_waiting_for_its_hidden_windows_and_no_others() {
+        std::thread::spawn(|| {
+            // SAFETY: module lookups of loaded binaries: this one, and one that plays the other plugin.
+            let (this, other) = unsafe { (GetModuleHandleW(std::ptr::null()), GetModuleHandleW(wide("kernel32.dll").as_ptr())) };
+            let all = [
+                hidden(std::ptr::null_mut(), this, "sc-own"),
+                hidden(HWND_MESSAGE, this, "sc-own-message-only"),
+                hidden(std::ptr::null_mut(), other, "sc-other"),
+            ];
+            for (h, n) in all.into_iter().zip([1, 10, 100]) {
+                assert!(!h.is_null());
+                // SAFETY: a live window of this thread.
+                unsafe { PostMessageW(h, WM_APP, n, 0) };
+            }
+            // SAFETY: only posts to this thread's queue.
+            unsafe { PostQuitMessage(7) };
+            deliver_waiting(count as *const c_void);
+            assert_eq!(HANDLED.load(Ordering::Relaxed), 11, "both of its own, not the other's");
+            // SAFETY: `msg` is writable; the windows are this thread's.
+            unsafe {
+                let mut msg: MSG = std::mem::zeroed();
+                assert_ne!(PeekMessageW(&mut msg, all[2], WM_APP, WM_APP, PM_REMOVE), 0, "the other's still waits");
+                while msg.message != WM_QUIT {
+                    assert_ne!(PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE), 0, "the quit is still there");
+                }
+                assert_eq!(msg.wParam, 7);
+                for h in all {
+                    DestroyWindow(h);
+                }
+            }
+        })
+        .join()
+        .expect("join");
+    }
+
     unsafe extern "system" fn on_timer(hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
         FIRED.fetch_add(1, Ordering::Relaxed);
         // SAFETY: a live window of this thread.
@@ -516,6 +742,90 @@ mod tests {
                 // SAFETY: `GetUpdateRect` accepts any window; false means the paint was flushed.
                 assert_eq!(unsafe { GetUpdateRect(h, std::ptr::null_mut(), 0) }, 0, "the timer's paint is still pending");
                 unsafe { KillTimer(h, 1) };
+                window.close();
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+    }
+
+    /// Windows holds a paint back while messages wait, and a plugin can post them without end.
+    #[test]
+    fn a_window_is_painted_between_messages_that_never_stop() {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
+                let window = HostWindow::new("busy", 120.0, 80.0).expect("host window");
+                window.raise();
+                let h = window.raw() as HWND;
+                // SAFETY: a live window of this thread, here and below; no pointers are kept.
+                unsafe { InvalidateRect(h, std::ptr::null(), 1) };
+                // SAFETY: as above; false means nothing is left to paint.
+                let painted = || unsafe { GetUpdateRect(h, std::ptr::null_mut(), 0) } == 0;
+                let painter = Repainter::new(h as isize).expect("main thread");
+                let ask = move || std::thread::spawn(move || painter.ask()).join().expect("ask");
+                // As while the app ends: a plugin hands out all that waits, and the paint asked for before doesn't start.
+                Repainter::allow(true);
+                ask();
+                Repainter::allow(false);
+                // SAFETY: as above; the paint Windows sends by itself is left where it is.
+                unsafe {
+                    let mut msg = std::mem::zeroed();
+                    while PeekMessageW(&mut msg, painter.own as HWND, 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                assert!(!painted(), "painted while no paint may start");
+                Repainter::allow(true);
+                ask();
+                // A plugin that looks for messages sent by other threads, in the middle of its own work,
+                // must not find itself inside a frame of SoundCraft.
+                // SAFETY: as above; only looks, and takes nothing out.
+                unsafe { PeekMessageW(&mut std::mem::zeroed(), h, WM_CLOSE, WM_CLOSE, PM_NOREMOVE) };
+                assert!(!painted(), "painted inside another call");
+                let started = std::time::Instant::now();
+                while !painted() && started.elapsed().as_secs() < 30 {
+                    // SAFETY: as above.
+                    unsafe { PostMessageW(h, WM_APP, 0, 0) };
+                    dispatch(std::ptr::null_mut(), 0, 1);
+                }
+                assert!(painted(), "the paint never came");
+                window.close();
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+    }
+
+    unsafe extern "system" fn on_slow_timer(_hwnd: HWND, _msg: u32, _id: usize, _time: u32) {
+        SLOW.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(PUMP_FOR);
+    }
+    static SLOW: AtomicUsize = AtomicUsize::new(0);
+
+    /// Timers whose handlers take longer than their period are due again at once: serving them until
+    /// none is left would hold up the app for good.
+    #[test]
+    fn slow_timers_leave_the_app_its_time() {
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
+                let window = HostWindow::new("slow timers", 120.0, 80.0).expect("host window");
+                let h = window.raw() as HWND;
+                for id in 1..=4 {
+                    // SAFETY: live window of this thread; proc outlives the timers (killed below).
+                    unsafe { SetTimer(h, id, 10, Some(on_slow_timer)) };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                window.service();
+                let served = SLOW.load(Ordering::Relaxed);
+                assert!(served > 0 && served < 4, "served {served} of 4 slow timers at once");
+                for id in 1..=4 {
+                    // SAFETY: as above.
+                    unsafe { KillTimer(h, id) };
+                }
                 window.close();
             })
             .expect("spawn")

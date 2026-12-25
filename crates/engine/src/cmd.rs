@@ -1,12 +1,13 @@
 //! The command registry. One module per menu area; each exposes `specs()`.
 
 use crate::{Engine, EngineError, Result};
+pub(crate) use midi::NoteSteps;
 use serde_json::Value;
 use soundcraft_model::{ClipId, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::sync::OnceLock;
 
-pub use track_paths::{PathRef, PathView, path_view, tracks_using_path};
+pub use track_paths::{PathRef, PathView, feeds_output, path_view, tracks_using_path};
 
 mod aaf;
 mod audio_midi;
@@ -21,8 +22,10 @@ mod edit_more;
 mod event;
 pub(crate) mod event_more;
 mod file;
+pub mod folder_block;
 mod health;
 pub(crate) mod impulse;
+mod insert_sections;
 mod instrument;
 mod midi;
 pub(crate) mod midi_clipboard;
@@ -48,11 +51,13 @@ mod tab;
 pub(crate) mod track;
 pub(crate) mod track_more;
 mod track_paths;
+mod track_rename;
 mod transport;
 mod video;
 pub(crate) mod view;
 mod view_more;
 mod vst3;
+mod width_pan;
 mod zoom_toggle;
 
 /// See [`Engine::plugin_slots_moved`].
@@ -90,15 +95,18 @@ mod panic_probe {
 
 #[cfg(test)]
 pub(crate) use clap::leave_out_system_plugin_folders;
+pub use clip::elastic_ratio;
 pub use clip_more::is_looped;
 pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS};
 pub use file::bounce_job;
+pub use insert_sections::{INSERT_SECTIONS, InsertSection, SECTION_SLOTS};
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
+pub(crate) use midi::sort_edited_notes;
 pub use midi::{
     MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_editor_note_names, midi_reference_tracks, scientific_note_name,
 };
-pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
+pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute, group_members};
 
 pub(crate) use edit::remember_selection;
 pub(crate) use mix::current_value;
@@ -142,7 +150,8 @@ pub struct CommandInfo {
 
 impl CommandSpec {
     pub fn info(&self, e: &Engine) -> CommandInfo {
-        let en = (self.enabled)(e);
+        // `Engine::execute` refuses what waits for a take before it asks `enabled`.
+        let en = if e.blocked_while_recording(self.id) { Err("stop recording first".to_string()) } else { (self.enabled)(e) };
         CommandInfo {
             id: self.id.into(),
             label: self.label.into(),
@@ -178,8 +187,10 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(aaf::specs());
         v.extend(edit::specs());
         v.extend(edit_more::specs());
+        v.extend(folder_block::specs());
         v.extend(view::specs());
         v.extend(track::specs());
+        v.extend(track_rename::specs());
         v.extend(clip::specs());
         v.extend(event::specs());
         v.extend(mix::specs());
@@ -232,10 +243,16 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
 /// have them. The UI crate checks that it registers each one.
 pub const WINDOW_ONLY: &[&str] = &["window.plugin", "window.plugin_close", "window.plugin_keep"];
 
-/// Whether `id` is one of [`WINDOW_ONLY`]. A caller without the window (the CLI, headless MCP)
-/// says so instead of calling it an unknown command; any other unknown id stays unknown.
+/// Commands that start playback or recording. This registry has them, but all they do is ask the open
+/// window's audio engine to start.
+const STARTS_TRANSPORT: &[&str] =
+    &["transport.play", "transport.toggle", "transport.record", "transport.half_speed", "transport.play_selection", "edit.play_timeline"];
+
+/// Whether `id` does nothing without the open window: one of [`WINDOW_ONLY`], or a command that starts
+/// playback or recording. A caller without the window (the CLI, headless MCP) says so instead of calling
+/// it an unknown command or answering as if it had played; any other unknown id stays unknown.
 pub fn needs_window(id: &str) -> bool {
-    WINDOW_ONLY.contains(&id)
+    WINDOW_ONLY.contains(&id) || STARTS_TRANSPORT.contains(&id)
 }
 
 // ---- enablement --------------------------------------------------------------------------

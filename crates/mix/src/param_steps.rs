@@ -12,6 +12,11 @@ use soundcraft_time::Samples;
 pub(crate) const PARAM_STEP: usize = 64;
 const STEP: Samples = PARAM_STEP as Samples;
 
+/// The room [`run_plugin`] needs for one step on a strip of `ch` channels. An instrument plays in stereo on a mono track too.
+pub(crate) fn room(ch: usize) -> Vec<Vec<f32>> {
+    vec![vec![0.0; PARAM_STEP]; ch.max(2)]
+}
+
 /// The step that `pos` lies in: where the lanes are read for it, and where the next one starts. A
 /// step is a [`PARAM_STEP`] cell of the timeline, cut once at the last breakpoint inside it: a
 /// jump lands on its own sample unless another breakpoint follows it in the cell, and crowded

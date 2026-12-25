@@ -88,11 +88,11 @@ pub(crate) fn drop_instrument(app: &mut SoundApp, from: InstrumentDrag, to: Trac
     let ins = app.engine.session().track(to).and_then(|t| t.instrument.clone());
     let name = ins.map(|i| super::plugin_info(&i.plugin).map_or(i.plugin.clone(), |p| p.short_name.to_string())).unwrap_or_default();
     let place = app.slot_place((to, slot));
-    app.ui.status = if copy {
+    app.ui.say(if copy {
         crate::localized_format!("Copied {name} to {place}", name = name, place = place)
     } else {
         crate::localized_format!("Moved {name} to {place}", name = name, place = place)
-    };
+    });
     if !copy {
         super::insert_drag::follow(app, (from.track, slot), (to, slot));
     }
