@@ -703,7 +703,6 @@ fn vca_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
 /// A track's right-click menu. `opener` is the control it was opened from, which takes the keyboard focus back when
 /// a dialog this menu opens closes.
 pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, opener: egui::Id) {
-    crate::batch_rename::context_menu(app, ui, id, opener);
     let tid = id.0;
     let items: [(&str, &str); 11] = [
         ("Rename...", "ui.rename_track"),
@@ -746,6 +745,10 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
             } else {
                 let _ = app.run(cmd, json!({"tracks": selection}));
             }
+        }
+        // After the single-track Rename, which stays the first item a keyboard-opened menu focuses.
+        if cmd == "ui.rename_track" {
+            crate::batch_rename::context_menu(app, ui, id, opener);
         }
     }
     let folders: Vec<(u64, String)> = app

@@ -413,6 +413,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn track_context_menu_lists_batch_rename_after_rename() {
+        use egui_kittest::kittest::Queryable;
+        let app = app();
+        let id = app.engine.session().tracks[0].id;
+        let mut h = egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).build_ui_state(
+            move |ui, app: &mut SoundApp| crate::edit_window::track_context_menu(app, ui, id, egui::Id::unique("track-menu-order")),
+            app,
+        );
+        h.run();
+        let tops = ["Rename...", "Batch Rename Tracks…", "Duplicate..."].map(|label| h.get_by_label(label).rect().top());
+        assert!(tops[0] < tops[1] && tops[1] < tops[2], "{tops:?}");
+    }
+
     fn frame(ctx: &egui::Context, input: egui::RawInput, draw: impl FnMut(&mut egui::Ui)) {
         let mut output = ctx.run_ui(input, draw);
         // These CPU-only input checks deliberately do not render textures.
