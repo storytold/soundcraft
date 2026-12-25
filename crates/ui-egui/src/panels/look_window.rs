@@ -101,8 +101,6 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui) {
 }
 
 fn sidebar(app: &mut SoundApp, ui: &mut egui::Ui, current: usize) {
-    // The selected entry sits on the accent, where the ordinary text colour is hard to read.
-    ui.visuals_mut().selection.stroke.color = crate::theme::builtin_tokens(crate::look::showing()).on_selection;
     ui.add_space(4.0);
     ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
         for (i, s) in SECTIONS.iter().enumerate() {
