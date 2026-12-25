@@ -813,17 +813,18 @@ impl Player {
 
     /// [`Player::update_session`], with the auditions that changed with it (`Some`). The callback
     /// takes both at once, so it never plays an audition on the slot the old session had (an insert
-    /// moved while it is auditioned).
-    pub fn update_session_with(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) {
+    /// moved while it is auditioned). False when the output is gone or failed: the player then keeps the instances it
+    /// has, so what it says about them ([`Player::state_refused`]) isn't about `s`.
+    pub fn update_session_with(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) -> bool {
         if self.output_released() || self.fault.gone.load(Ordering::Relaxed) || self.fault.failed.load(Ordering::Relaxed) {
             // Nothing would take the snapshot or its instances; they would pile up until the
             // player goes. A reconnect makes a new player for the current session. The editors
             // of plugins removed or replaced meanwhile still go.
             self.side().forget_removed(&s);
-            return;
+            return false;
         }
         let mut side = self.side();
-        side.publish_session(&self.tx, s, gens, auditions);
+        side.publish_session(&self.tx, s, gens, auditions)
     }
 
     /// True once cpal has released the stream's callback (the device went away) and the audio
@@ -922,6 +923,12 @@ impl Player {
     #[doc(hidden)]
     pub fn set_state_refused(&self, track: TrackId, slot: usize) {
         self.side().refused.insert((track, slot));
+    }
+
+    /// Makes the output count as failed, as when its callback panicked, for tests of what the app does then.
+    #[doc(hidden)]
+    pub fn fail_output(&self) {
+        self.fault.failed.store(true, Ordering::Relaxed);
     }
 
     /// Opens the plugin's own editor window. Main thread only.
