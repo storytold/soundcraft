@@ -590,6 +590,12 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         muted_end = found.filter(|(muted, _)| *muted).map(|(_, end)| end);
                         starts.push(tick.max(starts.last().copied().unwrap_or(tick)));
                     }
+                    // The muted clip that reaches furthest so far and the furthest end of the unmuted ones: a clip that
+                    // ends inside a muted one, with no unmuted one over it, doesn't grow, and the notes after its end
+                    // that fall only on the muted clip go into that one.
+                    let mut cover: Option<(ClipId, Samples)> = None;
+                    let mut played_end: Option<Samples> = None;
+                    let mut gaps = Vec::new();
                     for (i, (hid, _)) in hosts.iter().enumerate() {
                         let next = hosts.get(i + 1).map(|(_, start)| *start);
                         let Some(h) = s.find_clip_mut(*hid) else { continue };
@@ -597,6 +603,26 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         let from = starts.get(i).copied().filter(|_| i > 0 || apart).unwrap_or(i64::MIN);
                         let mut to = starts.get(i + 1).copied().unwrap_or(i64::MAX);
                         let mut end = want_end.min(next.unwrap_or(Samples::MAX));
+                        if h.muted {
+                            if cover.is_none_or(|(_, far)| h.end() > far) {
+                                cover = Some((*hid, h.end()));
+                            }
+                        } else {
+                            let under = cover.filter(|(_, far)| *far > h.end() && played_end.is_none_or(|played| played <= h.end()));
+                            if let Some((muted_id, far)) = under {
+                                // Its own extent ends here. The muted clip takes the notes after it, up to its own end.
+                                let after = first_tick_from(&tempo, sr, h.end());
+                                let far_tick = first_tick_from(&tempo, sr, far);
+                                gaps.push((muted_id, after..to.min(far_tick)));
+                                let past = want_end.min(next.unwrap_or(Samples::MAX));
+                                if next.is_none_or(|n| n >= far) && past > far {
+                                    beside.push((Range::new(far, past), far_tick, to));
+                                }
+                                to = to.min(after);
+                                end = end.min(h.end());
+                            }
+                            played_end = Some(played_end.map_or(h.end(), |played| played.max(h.end())));
+                        }
                         if h.muted && end > h.end() {
                             // A note at or after the muted clip's end is the next clip's: the nearest tick can play inside it.
                             let after = first_tick_from(&tempo, sr, h.end());
@@ -614,6 +640,11 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         if longer {
                             h.trim_end_to(end);
                         }
+                    }
+                    for (muted_id, window) in gaps {
+                        let Some(h) = s.find_clip_mut(muted_id) else { continue };
+                        let host_tick = tempo.samples_to_ticks(h.start, sr);
+                        merge_events(h, &pasted, paste_tick, host_tick, window);
                     }
                     for (range, first, to) in beside {
                         let from = tempo.samples_to_ticks(range.start, sr);

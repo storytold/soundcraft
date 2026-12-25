@@ -336,6 +336,17 @@ fn merge_midi_past_a_muted_clip_keeps_the_notes_of_a_clip_under_it() {
     assert_eq!(after.len(), before.len() + 8, "all but the four that fall on the muted clip");
 }
 
+/// A short clip inside a longer muted one doesn't grow over it: the notes that fall only on the muted clip go into it.
+#[test]
+fn merge_midi_inside_a_muted_clip_keeps_the_notes_after_the_clip_silent() {
+    let (e, onto, before, after) = merged_over(&[(0, 288_000, 72, true, false), (96_000, 192_000, 74, false, false)]);
+    assert!(before.iter().all(|n| after.contains(n)), "{after:?}");
+    assert_eq!(after.len(), before.len() + 4, "only the four that fall on the unmuted clip are heard: {after:?}");
+    let clips = e.session().track(onto).unwrap().clips();
+    let ends: Vec<_> = clips.iter().map(|c| (c.start, c.end(), c.muted)).collect();
+    assert_eq!(ends, [(0, 288_000, true), (96_000, 192_000, false)]);
+}
+
 /// A copied note just before a muted clip is heard, also when the clip starts on no tick and the nearest is the note's.
 #[test]
 fn merge_midi_just_before_a_muted_clip_is_heard() {
