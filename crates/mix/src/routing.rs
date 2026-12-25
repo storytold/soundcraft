@@ -18,9 +18,10 @@ pub(crate) fn input_channel(name: &str) -> Option<usize> {
 }
 
 /// Whether `name` is the name of an audio input of the device and nothing else: "In 3" or "In 3-4" (the "In " may be
-/// left out). A number with other text after it, such as "3 mic", is no audio input.
+/// left out, and a script may put spaces around the numbers, which `input_channel` reads past). A number with other
+/// text after it, such as "3 mic", is no audio input.
 fn is_audio_input_name(name: &str) -> bool {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let digits = |s: &str| !s.trim().is_empty() && s.trim().bytes().all(|b| b.is_ascii_digit());
     let numbers = name.strip_prefix("In ").unwrap_or(name);
     let (first, last) = numbers.split_once('-').map_or((numbers, None), |(first, last)| (first, Some(last)));
     digits(first) && last.is_none_or(digits)

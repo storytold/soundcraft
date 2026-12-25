@@ -2647,15 +2647,18 @@ fn an_aux_or_folder_plays_its_hardware_input() {
             let mut s = Session::default();
             s.edit.click = false;
             let t = s.add_track(kind, format, None);
-            s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 3".into());
-            let mut eng = MixEngine::new(48_000.0, 512);
-            eng.input = [0.1, 0.2, 0.3, 0.4].iter().map(|x| vec![*x; 512]).collect();
-            let mut out = vec![vec![0.0; 512]; 2];
-            for stopped in [true, false] {
-                eng.monitor_only = stopped;
-                eng.render(&s, 0, 512, &mut out);
-                let got = [out[0][100], out[1][100]];
-                assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-3), "{kind:?} {format:?}, stopped {stopped}: {got:?}");
+            // A script can write the name with spaces around the numbers.
+            for name in ["In 3", "In 3 ", "In 3 - 4"] {
+                s.track_mut(t).unwrap().mixer.input = Route::Hardware(name.into());
+                let mut eng = MixEngine::new(48_000.0, 512);
+                eng.input = [0.1, 0.2, 0.3, 0.4].iter().map(|x| vec![*x; 512]).collect();
+                let mut out = vec![vec![0.0; 512]; 2];
+                for stopped in [true, false] {
+                    eng.monitor_only = stopped;
+                    eng.render(&s, 0, 512, &mut out);
+                    let got = [out[0][100], out[1][100]];
+                    assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-3), "{kind:?} {format:?} on {name:?}, stopped {stopped}: {got:?}");
+                }
             }
         }
     }
