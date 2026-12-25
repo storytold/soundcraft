@@ -5,7 +5,8 @@
 SoundCraft is a Cargo workspace of small crates with enforced layering (`cargo xtask layers`).
 Nothing below the UI knows about egui, so the interface can be replaced.
 
-The UI package pins `craft-ui` for common icon-button and track record-enable interactions.
+The UI package pins `craft-ui` for common icon-button and track record-enable interactions, and draws the
+Undo History window's steps with its List.
 SoundCraft supplies each state's colors, border, radius and icon painter; selection and command
 dispatch remain in the toolbar and track controls. The single-shape frame option preserves the
 existing fill/border blending when controls are disabled. Specialized transport Play/Stop/Record styling,
@@ -61,6 +62,13 @@ separate cpal streams; the mix renders 512-sample blocks and resamples to the de
 they differ. There is no device or buffer-size selection, no ASIO, and no MIDI device layer yet
 (see [`hardware-parity.md`](hardware-parity.md)). Sources are decoded whole into the `SourcePool`
 while recordings are written to disk as they record, a long take going on in a new file.
+
+Files played from disk (`crates/mix/src/stream.rs`) share one memory limit for the whole app, 1 GB
+unless `setup.disk_cache` or *Setup › Playback Engine* says otherwise. When it is full, blocks
+nothing plays go first, then the read-ahead furthest from playing. The block a clip plays and the
+next one are always read, even over the limit, for up to eight clips of one file playing at once
+(a ninth at another place in the file is not followed, so its block may not be there). The
+waveform overviews are not counted.
 
 `soundcraft-video` holds our own H.264, ProRes and Motion JPEG decoders and the ISO-BMFF demuxer
 for the video track. Hosted plugins (`clap-host`, `vst3-host`, `au-host`) are scanned, created and

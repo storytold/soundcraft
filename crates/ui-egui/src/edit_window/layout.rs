@@ -1,4 +1,5 @@
-use super::{Rect, Samples, Session, Track, pos2};
+use super::{Rect, Samples, Session, Track, TrackId, pos2};
+use soundcraft_engine::Engine;
 
 pub const HEADER_W: f32 = 136.0;
 
@@ -32,8 +33,33 @@ pub fn edit_columns(s: &Session) -> Vec<Column> {
     COLUMNS.into_iter().filter(|c| all || s.edit.flag(&format!("edit_view.{}", c.0))).collect()
 }
 
-pub fn header_width(cols: &[Column]) -> f32 {
-    HEADER_W + cols.iter().map(|c| c.3).sum::<f32>()
+/// The meter at the right of a track header: one bar per channel as Pro Tools draws it, at the
+/// density of the stereo meter (2.5 pt bars, 1 pt apart, inside a 1 pt rim). Mono and stereo
+/// meters share the stereo width.
+pub(super) const METER_W: f32 = 8.0;
+
+/// The width of a track header's meter for `channels` channels.
+pub fn meter_width(channels: usize) -> f32 {
+    let n = channels.clamp(1, soundcraft_mix::MAX_CHANNELS) as f32;
+    (2.0 + 2.5 * n + (n - 1.0)).max(METER_W)
+}
+
+/// How many bars a track's header meter has: its own channels, or the main output's for the
+/// master fader (as on its Mix window strip).
+pub fn meter_channels(s: &Session, t: &Track) -> usize {
+    let format = if t.kind == soundcraft_model::TrackKind::Master { s.main_format() } else { t.format };
+    format.channels().clamp(1, soundcraft_mix::MAX_CHANNELS)
+}
+
+/// The width of the track headers (without the optional columns). Like Pro Tools, it widens to fit
+/// the widest meter of the tracks shown, so every track's meter starts at the same place.
+pub fn track_header_width(s: &Session) -> f32 {
+    let widest = s.tracks.iter().filter(|t| super::tracks::in_edit_window(s, t)).map(|t| meter_channels(s, t)).max().unwrap_or(1);
+    HEADER_W + meter_width(widest) - METER_W
+}
+
+pub fn header_width(s: &Session, cols: &[Column]) -> f32 {
+    track_header_width(s) + cols.iter().map(|c| c.3).sum::<f32>()
 }
 
 pub const RULER_H: f32 = 17.0;
@@ -41,6 +67,9 @@ pub const RULER_H: f32 = 17.0;
 /// Geometry of the last frame, for hit testing and agents (`ui.inspect`).
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct EditLayout {
+    /// The Edit window's body the last frame laid out, from which [`super::track_area`] places the track area.
+    #[serde(skip)]
+    pub body: [f32; 4],
     pub timeline: [f32; 4],
     pub rows: Vec<(u64, [f32; 4])>,
     pub scroll_y: f32,
@@ -61,14 +90,32 @@ pub struct EditLayout {
     pub last_follow_to: Option<Samples>,
     #[serde(skip)]
     pub scroll_carry: f64,
+    /// Last pointer position while the middle button owns timeline navigation.
+    #[serde(skip)]
+    pub(super) middle_pan: Option<egui::Pos2>,
+    /// Also suppress lane gestures on the release or cancellation frame.
+    #[serde(skip)]
+    pub(super) middle_pan_frame: bool,
     /// The current swipe's movement per axis until either passes 6 points; it scrolls only along the larger.
     #[serde(skip)]
     pub(super) swipe: egui::Vec2,
+    /// This frame's marker lines, worked out once for the window and every lane.
+    #[serde(skip)]
+    pub(super) marker_lines: super::overlay::MarkerLines,
 }
 
 impl EditLayout {
+    pub(crate) fn cancel_middle_pan(&mut self) {
+        self.middle_pan = None;
+        self.middle_pan_frame = false;
+    }
+
+    pub(super) fn max_scroll_y(&self, view_h: f32) -> f32 {
+        (self.content_h - view_h + 40.0).max(0.0)
+    }
+
     pub fn scroll_by(&mut self, dy: f32, view_h: f32) {
-        self.scroll_y = (self.scroll_y + dy).clamp(0.0, (self.content_h - view_h + 40.0).max(0.0));
+        self.scroll_y = (self.scroll_y + dy).clamp(0.0, self.max_scroll_y(view_h));
     }
 
     /// Clears the vertical scroll position Zoom Toggle would restore, so Cancel Zoom Toggle keeps the current scroll.
@@ -81,8 +128,10 @@ pub fn rect([x0, y0, x1, y1]: [f32; 4]) -> Rect {
     Rect::from_min_max(pos2(x0, y0), pos2(x1, y1))
 }
 
-pub(super) fn lane_rect(track: &Track, row: Rect, tl: Rect) -> Rect {
-    Rect::from_min_max(pos2(tl.min.x, row.min.y), pos2(tl.max.x, row.min.y + track.height.points()))
+/// The main lane of a track's row: the row without the marker lane and the playlist lanes under it.
+pub(super) fn lane_rect(s: &Session, track: &Track, row: Rect, tl: Rect) -> Rect {
+    let below = super::track_markers::marker_lane_height(s, track) + playlist_lanes_h(track);
+    Rect::from_min_max(pos2(tl.min.x, row.min.y), pos2(tl.max.x, row.max.y - below))
 }
 
 pub fn x_of(s: &Session, tl: Rect, at: Samples) -> f32 {
@@ -95,7 +144,62 @@ pub fn sample_at(s: &Session, tl: Rect, x: f32) -> Samples {
 
 pub const LANE_H: f32 = 46.0;
 
-pub fn track_height(t: &Track) -> f32 {
-    let alt = if t.view == "playlists" { t.playlists.len().saturating_sub(1) as f32 * LANE_H } else { 0.0 };
-    t.height.points() + alt
+/// The gutter between two tracks.
+pub(super) const GUTTER: f32 = 1.0;
+
+/// The gutter above a folder and below its last shown member, so each folder reads as a block.
+pub(super) const FOLDER_GUTTER: f32 = 7.0;
+
+/// The gutters of `rows` (the tracks the Edit window shows, top to bottom): the one above the
+/// first row, then the one below each row. A gutter is [`FOLDER_GUTTER`] where the next row is a
+/// folder, sits in a folder the row is not in (a folder whose own row is hidden), or lies outside
+/// a folder the row is in (the row itself, when it is a folder), above a first row that is or sits
+/// in a folder, and below a last row that does; [`GUTTER`] between
+/// other rows, below a last row outside folders, and nothing above a first row outside folders.
+/// Each boundary gets one gutter, so a folder ending right where another starts doesn't double
+/// the gap.
+pub(super) fn gutters(s: &Session, rows: &[&Track]) -> (f32, Vec<f32>) {
+    let parents: std::collections::HashMap<_, _> = s.tracks.iter().map(|t| (t.id, t.folder)).collect();
+    // A track's folders, innermost first, itself included when it is one, into `chain`. Bounded
+    // by the track count, so a folder chain that loops can't hang the frame.
+    let folders = |t: &Track, chain: &mut Vec<TrackId>| {
+        chain.clear();
+        chain.extend(t.is_folder().then_some(t.id));
+        let mut current = t.folder;
+        while let Some(f) = current.filter(|f| chain.len() <= s.tracks.len() && parents.contains_key(f)) {
+            chain.push(f);
+            current = parents.get(&f).copied().flatten();
+        }
+    };
+    // Each row's chain is worked out once: the row's and the next row's, swapped as we go.
+    let (mut this, mut next) = (Vec::new(), Vec::new());
+    let Some(first) = rows.first() else { return (0.0, Vec::new()) };
+    folders(first, &mut this);
+    let above = if this.is_empty() { 0.0 } else { FOLDER_GUTTER };
+    let mut below = Vec::with_capacity(rows.len());
+    for after in rows.iter().skip(1).map(Some).chain([None]) {
+        let gutter = match after {
+            Some(after) => {
+                folders(after, &mut next);
+                // Above a folder the gutter is wide whatever the row leaves, and so is one where the rows enter or
+                // leave a folder, so a folder whose own row is hidden still gets a wide gutter on both sides.
+                let wide = after.is_folder() || this.iter().any(|f| !next.contains(f)) || next.iter().any(|f| !this.contains(f));
+                std::mem::swap(&mut this, &mut next);
+                if wide { FOLDER_GUTTER } else { GUTTER }
+            }
+            None if this.is_empty() => GUTTER,
+            None => FOLDER_GUTTER,
+        };
+        below.push(gutter);
+    }
+    (above, below)
+}
+
+fn playlist_lanes_h(t: &Track) -> f32 {
+    if t.view == "playlists" { t.playlists.len().saturating_sub(1) as f32 * LANE_H } else { 0.0 }
+}
+
+/// A track row's full height: its shown track height, marker lane, and alternate playlists.
+pub fn track_height(e: &Engine, t: &Track) -> f32 {
+    e.shown_height(t).points() + super::track_markers::marker_lane_height(e.session(), t) + playlist_lanes_h(t)
 }

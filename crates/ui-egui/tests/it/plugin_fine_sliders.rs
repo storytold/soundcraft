@@ -186,17 +186,19 @@ fn pressing_and_releasing_ctrl_during_a_drag_keeps_a_whole_number_slider_whole()
 fn a_small_ctrl_drag_at_the_low_end_of_a_log_slider_moves_the_value() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let attack = slider_params("compressor")[2];
+    assert_eq!(attack.id, "attack");
+    app.run("mix.insert_param", json!({"track": kick.0, "slot": 1, "param": "attack", "value": attack.min})).unwrap();
+    app.engine.end_merge();
     app.ui.plugin_windows = vec![(kick, 1)];
     let mut h = harness(app);
     let rails = window_sliders(&h, Id::unique(("plugin", kick.0, 1usize)));
-    let attack = slider_params("compressor")[2];
-    assert_eq!(attack.id, "attack");
     let from = rails[2].left_center() + vec2(1.0, 0.0);
     hold(&mut h, Modifiers::COMMAND);
     move_to(&mut h, from);
     press(&mut h, from, true, Modifiers::COMMAND);
     let start = insert_param(&h, kick, 1, attack);
-    assert_eq!(start, f64::from(attack.min), "the press did not put Attack at its lowest value");
+    assert_eq!(start, f64::from(attack.min), "the press moved Attack from its lowest value");
     move_to(&mut h, from + vec2(1.0, 0.0));
     let moved = insert_param(&h, kick, 1, attack);
     press(&mut h, from + vec2(1.0, 0.0), false, Modifiers::COMMAND);
@@ -209,10 +211,12 @@ fn a_small_ctrl_drag_at_the_low_end_of_a_log_slider_with_a_value_box_moves_the_v
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let clip = app.engine.session().track_by_name("Kick").unwrap().clips().iter().find(|c| c.is_audio()).unwrap().id;
     app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
-    app.ui.show_clip_effects = true;
-    let mut h = harness(app);
     let attack = slider_params("compressor")[2];
     assert_eq!(attack.id, "attack");
+    app.run("clip.effects_set", json!({"clips": [clip.0], "params": {"comp.attack": attack.min}})).unwrap();
+    app.engine.end_merge();
+    app.ui.show_clip_effects = true;
+    let mut h = harness(app);
     let key = format!("clip_fx.{}.comp.attack", clip.0);
     let from = h.get_by_role_and_label(Role::Slider, attack.name).rect().left_center() + vec2(1.0, 0.0);
     hold(&mut h, Modifiers::COMMAND);
@@ -357,4 +361,90 @@ fn audiosuite_value_boxes_move_a_tenth_as_far_with_ctrl_held() {
         let boxed = value_box(&h, rail);
         assert_tenth(label, plain_and_fine(&mut h, boxed, &read), 0.07..=0.13);
     }
+}
+
+/// A hosted plug-in's own curve sets where the handle sits (#1801): the middle of the rail is the
+/// plug-in's middle, the arrow keys move along the rail, and a screen reader still reads and sets
+/// the value itself. Asking for whole numbers as well must not round the travel to its two ends.
+#[test]
+fn a_slider_follows_the_plugins_own_curve() {
+    use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
+    use egui_kittest::kittest::NodeT as _;
+    use soundcraft_dsp::{ParamInfo, Taper, Unit};
+    let points: Vec<f32> = (0..=128).map(|i| 5000.0 * (i as f32 / 128.0).powi(3)).collect();
+    let taper = Taper::Curve(Box::leak(points.into_boxed_slice()));
+    let p = ParamInfo { id: "1", name: "Time", min: 0.0, max: 5000.0, default: 0.0, unit: Unit::Ms, taper, choices: &[], automatable: true };
+    let shown = p.clone();
+    let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counted = changes.clone();
+    let mut h = Harness::builder().with_size(egui::vec2(400.0, 100.0)).build_ui_state(
+        move |ui, value: &mut f64| {
+            let r = soundcraft_ui_egui::widgets::FineSlider::new(value, 0.0..=5000.0).text("Time").curve(&shown).integer().show(ui);
+            counted.set(counted.get() + u32::from(r.changed()));
+        },
+        40.0,
+    );
+    h.run_steps(2);
+    let slider = |h: &Harness<'_, f64>| h.get_by_role_and_label(egui::accesskit::Role::Slider, "Time").accesskit_node().numeric_value();
+    assert_eq!(slider(&h), Some(40.0), "the value, not the travel");
+
+    let rect = h.get_by_role_and_label(egui::accesskit::Role::Slider, "Time").rect();
+    let rail = h.ctx.global_style().spacing.slider_width;
+    let middle = egui::pos2(rect.min.x + rail / 2.0, rect.center().y);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerMoved(middle));
+        h.event(egui::Event::PointerButton { pos: middle, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.run_steps(1);
+    }
+    let at = |h: &Harness<'_, f64>| p.to_normalized(*h.state() as f32);
+    assert!((at(&h) - 0.5).abs() < 0.03, "the middle of the rail gives {} ({} of the travel)", h.state(), at(&h));
+
+    h.get_by_role_and_label(egui::accesskit::Role::Slider, "Time").focus();
+    h.run_steps(1);
+    let before = at(&h);
+    h.key_press(egui::Key::ArrowRight);
+    h.run_steps(2);
+    assert!(at(&h) > before && at(&h) < before + 0.05, "an arrow key moves a little along the rail: {before} to {}", at(&h));
+
+    let target_node = h.get_by_role_and_label(egui::accesskit::Role::Slider, "Time").accesskit_node().locate().0;
+    let before = changes.get();
+    for _ in 0..2 {
+        h.event(egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::SetValue,
+            target_tree: TreeId::ROOT,
+            target_node,
+            data: Some(ActionData::NumericValue(1234.0)),
+        }));
+        h.run_steps(2);
+        assert_eq!(*h.state(), 1234.0, "a screen reader sets the value itself");
+        assert_eq!(changes.get(), before + 1, "the same value again changes nothing");
+    }
+}
+
+/// The curve wins over a logarithmic rail and a value box asked for as well, in either order.
+#[test]
+fn a_curve_overrides_a_logarithmic_rail_and_a_value_box() {
+    use egui::accesskit::Role;
+    use soundcraft_dsp::{ParamInfo, Taper, Unit};
+    let points: Vec<f32> = (0..=128).map(|i| 20.0 + 5000.0 * (i as f32 / 128.0).powi(3)).collect();
+    let taper = Taper::Curve(Box::leak(points.into_boxed_slice()));
+    let p = ParamInfo { id: "1", name: "Time", min: 20.0, max: 5020.0, default: 20.0, unit: Unit::Ms, taper, choices: &[], automatable: true };
+    let shown = p.clone();
+    let mut h = Harness::builder().with_size(egui::vec2(400.0, 100.0)).build_ui_state(
+        move |ui, value: &mut f64| {
+            soundcraft_ui_egui::widgets::FineSlider::new(value, 20.0..=5020.0).text("Time").curve(&shown).logarithmic(true).show_value(true).show(ui);
+        },
+        40.0,
+    );
+    h.run_steps(2);
+    assert!(h.query_by_role(Role::SpinButton).is_none(), "a value box would show the travel");
+    let rect = h.get_by_role_and_label(Role::Slider, "Time").rect();
+    let middle = egui::pos2(rect.min.x + h.ctx.global_style().spacing.slider_width / 2.0, rect.center().y);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerMoved(middle));
+        h.event(egui::Event::PointerButton { pos: middle, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.run_steps(1);
+    }
+    let at = p.to_normalized(*h.state() as f32);
+    assert!((at - 0.5).abs() < 0.03, "the middle of the rail gives {at} of the travel");
 }

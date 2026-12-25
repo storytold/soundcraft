@@ -15,6 +15,8 @@ pub(crate) struct HostState {
     pub callback: AtomicBool,
     pub latency_changed: AtomicBool,
     pub params_rescan: AtomicBool,
+    /// Whether the plugin is active, and whose turn it is to say so.
+    pub activation: super::activation::Activation,
     /// `clap_host_state.mark_dirty`.
     pub dirty: AtomicBool,
     /// `clap_host_gui` requests, serviced by the editor's `idle` on the main thread.
@@ -41,6 +43,7 @@ impl Default for HostState {
             callback: AtomicBool::new(false),
             latency_changed: AtomicBool::new(false),
             params_rescan: AtomicBool::new(false),
+            activation: super::activation::Activation::default(),
             dirty: AtomicBool::new(false),
             gui_closed: AtomicBool::new(false),
             gui_destroyed: AtomicBool::new(false),
@@ -51,6 +54,40 @@ impl Default for HostState {
             #[cfg(all(unix, not(target_os = "macos")))]
             run_loop: super::run_loop::RunLoop::default(),
         }
+    }
+}
+
+/// `width << 32 | height`, as `gui_resize` holds a size.
+fn packed(width: u32, height: u32) -> u64 {
+    (u64::from(width) << 32) | u64::from(height)
+}
+
+impl HostState {
+    /// An embedded editor's `request_resize` to `width`×`height`, for the next `idle`.
+    pub(super) fn request_resize(&self, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            self.gui_resize.store(packed(width, height), Ordering::Relaxed);
+        }
+    }
+
+    /// Tells the plugin the size `width`×`height`, through `set_size` (returning its answer). A
+    /// request for that same size made during the call is the plugin echoing the size back (a
+    /// plugin answering `set_size` with `request_resize`): it is dropped, whatever the answer, or
+    /// every `idle` would apply it and ask again. A request for that size already waiting before
+    /// the call is the plugin's own: it is dropped only when the plugin took the size (the request
+    /// is met); when it declined (a plugin that thinks it is already that size), the next `idle`
+    /// still applies it, but only for a `user` resize. When `idle` itself applies a request
+    /// (`user` false), the host has just resized the window to that size, so a matching request
+    /// that arrived in between is met whatever the plugin answers, and is dropped too. A request
+    /// for another size, or one made after the call (a retry), stays.
+    pub(super) fn tell_size(&self, width: u32, height: u32, user: bool, set_size: impl FnOnce() -> bool) -> bool {
+        let size = packed(width, height);
+        let waiting = user && self.gui_resize.load(Ordering::Relaxed) == size;
+        let answer = set_size();
+        if answer || !waiting {
+            let _ = self.gui_resize.compare_exchange(size, 0, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        answer
     }
 }
 
@@ -133,11 +170,8 @@ unsafe extern "C" fn host_gui_request_resize(host: *const clap_host, width: u32,
     // Floating windows belong to the plugin, which resizes them itself; an embedded editor's host
     // window is resized by the editor's `idle` on the main thread.
     // SAFETY: the plugin passes back the host pointer we gave it.
-    if let Some(s) = unsafe { state(host) }
-        && width > 0
-        && height > 0
-    {
-        s.gui_resize.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
+    if let Some(s) = unsafe { state(host) } {
+        s.request_resize(width, height);
     }
     true
 }
@@ -277,4 +311,55 @@ unsafe extern "C" fn host_modify_fd(host: *const clap_host, fd: i32, flags: u32)
 unsafe extern "C" fn host_unregister_fd(host: *const clap_host, fd: i32) -> bool {
     // SAFETY: the plugin passes back the host pointer we gave it.
     unsafe { state(host) }.is_some_and(|s| s.run_loop.remove_fd(fd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plugin answering `set_size` by requesting the same size again has that echo dropped,
+    /// whether it accepted the size or declined it as already applied; so the next `idle` neither
+    /// resizes nor asks again.
+    #[test]
+    fn a_size_echoed_from_set_size_is_dropped() {
+        let host = HostState::default();
+        for answer in [true, false] {
+            let told = host.tell_size(800, 600, true, || {
+                host.request_resize(800, 600);
+                answer
+            });
+            assert_eq!(told, answer);
+            assert_eq!(host.gui_resize.load(Ordering::Relaxed), 0, "echo with answer {answer}");
+        }
+    }
+
+    /// A request made after `set_size` returned (a retry of a size the plugin refused) or for
+    /// another size during the call is kept for the next `idle`.
+    #[test]
+    fn a_retry_or_another_size_is_kept() {
+        let host = HostState::default();
+        assert!(!host.tell_size(800, 600, true, || false));
+        host.request_resize(800, 600);
+        assert_eq!(host.gui_resize.load(Ordering::Relaxed), packed(800, 600), "a retry after the call");
+        host.gui_resize.store(0, Ordering::Relaxed);
+        host.tell_size(800, 600, true, || {
+            host.request_resize(900, 700);
+            true
+        });
+        assert_eq!(host.gui_resize.load(Ordering::Relaxed), packed(900, 700), "another size during the call");
+    }
+
+    /// When `idle` applies a request, a matching one that arrived after `idle` took the slot is
+    /// met by that same resize: it is dropped even if the plugin declines, so the next `idle` does
+    /// not resize again. A user resize keeps it on a decline.
+    #[test]
+    fn an_idle_resize_drops_a_matching_request_even_when_declined() {
+        let host = HostState::default();
+        host.request_resize(800, 600);
+        assert!(!host.tell_size(800, 600, false, || false));
+        assert_eq!(host.gui_resize.load(Ordering::Relaxed), 0, "idle: met by the resize just applied");
+        host.request_resize(800, 600);
+        assert!(!host.tell_size(800, 600, true, || false));
+        assert_eq!(host.gui_resize.load(Ordering::Relaxed), packed(800, 600), "user: kept for the next idle");
+    }
 }
