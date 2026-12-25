@@ -159,7 +159,7 @@ fn reads_outside_the_read_root_are_refused_and_nothing_reaches_the_result() {
     // A missing movie inside the root is an ordinary error, not a refusal.
     let (failed, text) = run(&mut srv, "file.import_video", json!({"path": s(f.read.join("movie.mp4"))}));
     assert!(failed && !text.contains("read root"), "{text}");
-    ok(&mut srv, "session.new", json!({"template": s(f.read.join("song.scraft"))}));
+    ok(&mut srv, "session.new", json!({"template": s(f.read.join("song.scraft")), "replace": true}));
     ok(&mut srv, "session.open", json!({"path": s(f.read.join("song.scraft"))}));
     // The typed tools take the same path through the same checks.
     let r = srv
@@ -313,6 +313,15 @@ fn every_writing_command_is_refused_outside_the_write_root_and_writes_nothing() 
     // A save puts the audio in `Audio Files/` beside it, inside the root as well.
     assert!(f.write.join("Audio Files").is_dir());
     assert_eq!(listing(&f.outside), outside_before, "outside is as it was");
+}
+
+/// A `..` detour into the write root needs no read access there.
+#[test]
+fn a_copy_is_saved_through_dot_dot_into_a_write_root_that_cannot_be_read() {
+    let f = fixture("copy-detour");
+    let mut srv = demo_server(Some(&f.read), Some(&f.write));
+    ok(&mut srv, "session.save_copy", json!({"path": format!("{}/../out/c.scraft", s(&f.read))}));
+    assert!(f.write.join("c.scraft").is_file());
 }
 
 #[test]

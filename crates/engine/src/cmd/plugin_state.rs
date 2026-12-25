@@ -43,7 +43,11 @@ fn slot_param(p: &Value) -> Result<Option<usize>> {
 }
 
 fn stored_insert(e: &Engine, track: soundcraft_model::TrackId, slot: Option<usize>) -> Option<&soundcraft_model::Insert> {
-    let tr = e.session().track(track)?;
+    insert_in(e.session(), track, slot)
+}
+
+fn insert_in(s: &soundcraft_model::Session, track: soundcraft_model::TrackId, slot: Option<usize>) -> Option<&soundcraft_model::Insert> {
+    let tr = s.track(track)?;
     match slot {
         Some(i) => tr.mixer.inserts.get(i).and_then(Option::as_ref),
         None => tr.instrument.as_ref(),
@@ -55,6 +59,25 @@ fn insert_mut(s: &mut soundcraft_model::Session, track: soundcraft_model::TrackI
     match slot {
         Some(i) => tr.mixer.inserts.get_mut(i).and_then(Option::as_mut),
         None => tr.instrument.as_mut(),
+    }
+}
+
+impl Engine {
+    /// Gives each Undo and Redo snapshot in which this slot's plugin (an insert index or
+    /// `soundcraft_mix::INSTRUMENT_SLOT`) holds the state `refused` the state `usable` instead
+    /// (`None`: no state). For a state read from a live instance and then refused by a new one, so
+    /// that no undo step taken meanwhile brings it back. The document itself is left as it is.
+    pub fn replace_state_in_history(&mut self, track: soundcraft_model::TrackId, slot: usize, refused: &[u8], usable: Option<&[u8]>) {
+        let slot = (slot != soundcraft_mix::INSTRUMENT_SLOT).then_some(slot);
+        let Some(plugin) = stored_insert(self, track, slot).map(|i| i.plugin.clone()) else { return };
+        // With what a gesture's step displaced, which cancelling the gesture puts back.
+        let displaced = self.merge_start.iter_mut().flat_map(|m| m.redo.iter_mut().chain(&mut m.evicted));
+        for h in self.undo.iter_mut().chain(&mut self.redo).chain(displaced) {
+            let holds = insert_in(&h.doc, track, slot).is_some_and(|i| i.plugin == plugin && i.state_bytes().as_deref() == Some(refused));
+            if holds && let Some(ins) = insert_mut(std::sync::Arc::make_mut(&mut h.doc), track, slot) {
+                ins.set_state_bytes(usable.unwrap_or_default());
+            }
+        }
     }
 }
 
@@ -120,6 +143,9 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
         return Ok(json!({"bytes": n, "stored": false}));
     }
     let writes = param_writes(e, t, slot, p)?;
+    if echo.is_some() {
+        e.store_state_in_undone_steps(key, state.as_deref());
+    }
     // Plugins report changes that leave their state as it was: don't modify the session for those.
     // A held parameter that actually moved is part of the same edit, so it does not publish a
     // second revision on its own.
@@ -175,6 +201,67 @@ mod tests {
     use crate::Engine;
     use serde_json::json;
     use soundcraft_model::b64;
+
+    #[test]
+    fn a_refused_state_is_taken_out_of_undo_and_redo() {
+        for usable in [Some(&b"usable"[..]), None] {
+            let mut e = Engine::default();
+            e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+            let t = e.session().tracks[0].id;
+            e.execute("mix.instrument", &json!({"track": t.0, "plugin": "subtractive_synth"})).unwrap();
+            let refused = b64::encode(b"refused");
+            // A parameter stored with the state makes a step whose snapshot holds that state.
+            e.execute("mix.insert_state", &json!({"track": t.0, "slot": "instrument", "state": refused, "params": {"cutoff": 44.0}})).unwrap();
+            e.execute("track.rename", &json!({"track": t.0, "name": "Lead"})).unwrap();
+            assert!(e.undo());
+            e.replace_state_in_history(t, soundcraft_mix::INSTRUMENT_SLOT, b"refused", usable);
+            let state = |e: &Engine| e.session().track(t).unwrap().instrument.as_ref().unwrap().state_bytes();
+            assert_eq!(state(&e).as_deref(), Some(&b"refused"[..]), "the document is left as it is");
+            assert!(e.redo());
+            assert_eq!(state(&e).as_deref(), usable, "Redo");
+            assert!(e.undo() && e.undo());
+            assert_eq!(state(&e).as_deref(), usable, "Undo");
+        }
+    }
+
+    /// Undo of a width change then makes the plugin from the state the document had, not from the live one.
+    #[test]
+    fn a_hosted_plugin_gets_a_state_generation_of_its_own_at_each_width() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Vox", "format": "stereo"})).unwrap();
+        e.execute("track.new", &json!({"name": "Other", "format": "stereo"})).unwrap();
+        let [vox, other] = [0, 1].map(|i| e.session().tracks[i].id);
+        for t in [vox, other] {
+            e.session_mut().track_mut(t).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:test"));
+        }
+        let width = |format: &str| json!({"tracks": [vox.0], "format": format});
+        assert_eq!(e.plugin_slots_taken("track.change_width", &width("mono")), [(vox, 0)], "its live state is stored first");
+        let was = e.state_generation(vox, 0);
+        e.execute("track.change_width", &width("stereo")).unwrap();
+        assert_eq!(e.state_generation(vox, 0), was, "the same width");
+        e.execute("track.change_width", &width("mono")).unwrap();
+        let mono = e.state_generation(vox, 0);
+        assert_ne!(mono, was);
+        assert_eq!(e.state_generation(other, 0), 0, "a track that keeps its width");
+        assert!(e.undo());
+        assert_eq!(e.state_generation(vox, 0), was);
+        assert!(e.redo());
+        assert_eq!(e.state_generation(vox, 0), mono);
+    }
+
+    /// An instrument has a stereo output on a mono track too, so it plays on.
+    #[test]
+    fn a_hosted_instrument_that_keeps_its_own_width_keeps_its_state_generation() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Keys", "kind": "midi", "format": "mono"})).unwrap();
+        let keys = e.session().tracks[0].id;
+        e.session_mut().track_mut(keys).unwrap().instrument = Some(soundcraft_model::Insert::new("clap:test"));
+        let mut gen_at = |format: &str| {
+            e.execute("track.change_width", &json!({"tracks": [keys.0], "format": format})).unwrap();
+            e.state_generation(keys, soundcraft_mix::INSTRUMENT_SLOT)
+        };
+        assert_eq!(gen_at("mono"), gen_at("stereo"));
+    }
 
     #[test]
     fn stores_and_clears_state_without_undo() {

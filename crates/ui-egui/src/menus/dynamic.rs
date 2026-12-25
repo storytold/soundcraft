@@ -110,7 +110,7 @@ pub fn run(app: &mut SoundApp, action: &Action) {
             // since (its own instrument moved away) is refused too.
             || app.engine.session().track(*track).and_then(crate::mix_window::midi_instrument_insert).is_some())
     {
-        app.ui.status = text("The selected track changed: choose the instrument again").to_string();
+        app.ui.say(text("The selected track changed: choose the instrument again").to_string());
         return;
     }
     match action {
@@ -118,9 +118,9 @@ pub fn run(app: &mut SoundApp, action: &Action) {
         Action::ClearRecent => crate::recent::clear(app),
         Action::SetInstrument { track, plugin, .. } => crate::mix_window::pick_instrument(app, *track, plugin),
         Action::EditInstrument { track, .. } => {
-            let w = (*track, soundcraft_mix::INSTRUMENT_SLOT);
-            if !app.ui.plugin_windows.contains(&w) {
-                app.ui.plugin_windows.push(w);
+            let instrument = app.engine.session().track(*track).and_then(|t| t.instrument.as_ref());
+            if instrument.is_some_and(|i| can_edit_instrument(&i.plugin)) {
+                app.show_plugin_window((*track, soundcraft_mix::INSTRUMENT_SLOT), false);
             }
         }
         // The scan runs in helper processes while the window keeps drawing; the submenu shows how
@@ -178,6 +178,11 @@ fn before_scan(running: bool, progress: impl FnOnce() -> Option<(usize, usize)>,
     }
 }
 
+/// The native menu exposes parameter editing for built-in instruments only.
+fn can_edit_instrument(id: &str) -> bool {
+    !soundcraft_mix::is_third_party(id) && crate::mix_window::plugin_info(id).is_some()
+}
+
 /// Track › Instrument for the selected instrument track, or MIDI track: its instrument's name (and, for a
 /// built-in one, its parameters), then the built-in and hosted instruments, the current one
 /// checked. Disabled and empty with neither selected. For a MIDI track with no instrument of its own whose
@@ -197,7 +202,7 @@ fn instrument(app: &SoundApp) -> (bool, Vec<Entry>) {
         && let Some(info) = crate::mix_window::plugin_info(cur)
     {
         out.push(Entry::disabled(info.name));
-        if !soundcraft_mix::is_third_party(cur) {
+        if can_edit_instrument(cur) {
             out.push(Entry::item(text("Edit Parameters…"), Action::EditInstrument { document, track }));
         }
         out.push(Entry::Separator);
@@ -428,6 +433,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A recent session can't be opened during a pass: its entry is greyed out, and a pick from a menu one refresh
+    /// behind says why and leaves the take running. After Stop the same pick asks about the unsaved changes.
+    #[test]
+    fn a_recent_session_waits_for_the_take_being_recorded() {
+        let mut app = app();
+        let dir = std::env::temp_dir().join(format!("sc-recent-pass-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Other.scraft");
+        std::fs::write(&path, b"").unwrap();
+        app.run("track.new", json!({"kind": "audio"})).unwrap();
+        app.ui.recent_sessions = vec![path.to_string_lossy().into_owned()];
+        let entry = |app: &mut SoundApp| {
+            let [Contents { entries, .. }, _] = submenus(app);
+            entries
+                .into_iter()
+                .find_map(|e| match e {
+                    Entry::Item { action: Some(action @ Action::OpenRecent(_)), enabled, .. } => Some((action, enabled)),
+                    _ => None,
+                })
+                .expect("the session is listed")
+        };
+        let (action, enabled) = entry(&mut app);
+        assert!(enabled);
+        app.engine.transport.recording = true;
+        assert!(!entry(&mut app).1, "greyed out during the pass");
+        run(&mut app, &action);
+        assert!(app.engine.transport.recording, "the take goes on");
+        assert!(app.dialogs.open.is_none(), "no save question");
+        assert_eq!(app.ui.status, "Stop recording first");
+        app.engine.transport.recording = false;
+        assert!(entry(&mut app).1);
+        run(&mut app, &action);
+        assert!(app.dialogs.open.is_some(), "the save question");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_parameters_refuses_a_track_that_now_has_a_hosted_instrument() {
+        let mut app = app();
+        let track = app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+        app.run("edit.select", json!({"tracks": [track]})).unwrap();
+        app.run("mix.instrument", json!({"track": track, "plugin": "sampler"})).unwrap();
+        let [_, Contents { entries, .. }] = submenus(&mut app);
+        let action = entries
+            .iter()
+            .find_map(|entry| match entry {
+                Entry::Item { action: Some(action @ Action::EditInstrument { .. }), .. } => Some(action.clone()),
+                _ => None,
+            })
+            .expect("built-in instrument has Edit Parameters");
+        let id = soundcraft_model::TrackId(track);
+        app.engine.session_mut().track_mut(id).unwrap().instrument.as_mut().unwrap().plugin = "clap:not.installed".into();
+        let windows = app.ui.plugin_windows.clone();
+        let reusable = app.ui.reusable_plugin_window;
+        let focus = app.ui.plugin_window_focus.into;
+        run(&mut app, &action);
+        assert_eq!(app.ui.plugin_windows, windows);
+        assert_eq!(app.ui.reusable_plugin_window, reusable);
+        assert_eq!(app.ui.plugin_window_focus.into, focus);
+    }
+
     #[test]
     fn an_instrument_pick_for_a_track_no_longer_selected_is_refused() {
         let mut app = app();
@@ -456,7 +522,7 @@ mod tests {
         app.run("edit.select", json!({"tracks": [first]})).unwrap();
         let [_, Contents { entries, .. }] = submenus(&mut app);
         let sampler = picks(&entries).into_iter().find(|p| p.0 == "Sampler").map(|p| p.2.clone()).unwrap();
-        app.run("session.new", json!({})).unwrap();
+        app.run("session.new", json!({"replace": true})).unwrap();
         let second = app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
         assert_eq!(second, first, "the new session reuses the id, so only the session tells them apart");
         app.run("edit.select", json!({"tracks": [second]})).unwrap();

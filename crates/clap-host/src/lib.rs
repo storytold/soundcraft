@@ -42,6 +42,8 @@ mod ffi;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod isolated;
 #[cfg(not(target_arch = "wasm32"))]
+mod load_error;
+#[cfg(not(target_arch = "wasm32"))]
 mod plugin;
 #[cfg(not(target_arch = "wasm32"))]
 mod registry;
@@ -51,6 +53,7 @@ pub use plugin::ClapPlugin;
 
 use soundcraft_dsp::{Category, Plugin, PluginInfo};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 
 /// Prefix of every hosted-CLAP plugin id.
 pub const ID_PREFIX: &str = "clap:";
@@ -99,7 +102,7 @@ pub enum ClapError {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod api {
-    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, ScanRead, ScanState, registry};
+    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, Receiver, ScanRead, ScanState, registry};
 
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         registry::cached()
@@ -140,6 +143,9 @@ mod api {
     pub fn scan_in_background() -> ScanState {
         registry::scan_in_background()
     }
+    pub fn scan_new_in_background() -> Option<Receiver<ScanRead>> {
+        registry::scan_new_in_background()
+    }
     pub fn scan_running() -> bool {
         registry::scan_running()
     }
@@ -154,6 +160,9 @@ mod api {
     }
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
+    }
+    pub fn set_system_folders(on: bool) {
+        registry::set_system_folders(on);
     }
     pub fn scan_paths(dirs: &[PathBuf]) -> Vec<ClapDescriptor> {
         registry::scan_paths(dirs)
@@ -173,14 +182,18 @@ mod api {
     pub fn mono_to_stereo(id: &str) -> bool {
         registry::mono_to_stereo(id)
     }
+    pub fn release_dropped() {
+        crate::ffi::release_dropped();
+    }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
+        crate::ffi::release_dropped();
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 mod api {
-    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, ScanRead, ScanState};
+    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, Receiver, ScanRead, ScanState};
 
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         Some(Vec::new())
@@ -215,6 +228,9 @@ mod api {
     pub fn scan_in_background() -> ScanState {
         ScanState::Ready(Vec::new())
     }
+    pub fn scan_new_in_background() -> Option<Receiver<ScanRead>> {
+        None
+    }
     pub fn scan_running() -> bool {
         false
     }
@@ -230,6 +246,7 @@ mod api {
     pub fn add_search_dir(_dir: &Path) -> usize {
         0
     }
+    pub fn set_system_folders(_on: bool) {}
     pub fn scan_paths(_dirs: &[PathBuf]) -> Vec<ClapDescriptor> {
         Vec::new()
     }
@@ -248,6 +265,7 @@ mod api {
     pub fn mono_to_stereo(_id: &str) -> bool {
         false
     }
+    pub fn release_dropped() {}
     pub fn shutdown() {}
 }
 
@@ -338,6 +356,14 @@ pub fn scan_in_background() -> ScanState {
     api::scan_in_background()
 }
 
+/// Starts [`scan_new`] on the background thread [`scan_in_background`] uses, so a list that exists already takes in the
+/// new and changed files without the caller waiting. The receiver gets what the scan read once its list is published,
+/// or hangs up if the scan ended without one; [`scan_progress`] says how far it got. `None`, with nothing started,
+/// where [`scans_in_process`].
+pub fn scan_new_in_background() -> Option<Receiver<ScanRead>> {
+    api::scan_new_in_background()
+}
+
 /// A scan is running, or started on the background thread and not finished. False again once
 /// the scan stored its list, and also when it ended without one, so a caller waiting for the
 /// list can stop waiting.
@@ -363,10 +389,18 @@ pub fn is_scanned() -> bool {
     api::is_scanned()
 }
 
-/// Adds a folder to the search path and merges its plugins into the cache. Returns how many plugins the files read
-/// hold (a file that changed while its code is loaded isn't read again, and isn't counted).
+/// Adds a folder to the search path and returns how many plugins the files read hold (a file that changed while its
+/// code is loaded isn't read again, and isn't counted). A cached scan takes the folder's plugins now; with none
+/// cached, every root is scanned now, this folder's files kept as just read.
 pub fn add_search_dir(dir: &Path) -> usize {
     api::add_search_dir(dir)
+}
+
+/// Whether scans read the machine's standard plugin folders (on by default). A test harness
+/// turns them off, so tests load only fixtures and the `..._PATH` folders, never the installed
+/// plugins; changing it forgets the cached scan.
+pub fn set_system_folders(on: bool) {
+    api::set_system_folders(on);
 }
 
 /// Scans the given folders without touching the cache.
@@ -432,6 +466,13 @@ pub fn mono_to_stereo(id: &str) -> bool {
 /// next launch reads again. Call it once, when the app quits; there is no way back.
 pub fn shutdown() {
     api::shutdown();
+}
+
+/// Lets go of the plugins that were dropped on another thread than the main thread that made them:
+/// CLAP wants that done there, so they wait for this. Call it on the main thread now and then (a
+/// no-op elsewhere); making a plugin there and [`shutdown`] do it too.
+pub fn release_dropped() {
+    api::release_dropped();
 }
 
 /// Whether this thread may ask a CLAP plugin to turn text into a value. The plugin's parser is
@@ -500,6 +541,8 @@ mod tests {
 
     #[test]
     fn garbage_files_are_errors_not_crashes() {
+        // The unknown ids below are looked up by a scan: of the test folders only.
+        set_system_folders(false);
         let d = fresh_private_dir("soundcraft-clap-garbage");
         std::fs::create_dir_all(d.join("Bundle.clap/Contents/MacOS")).unwrap();
         std::fs::write(d.join("garbage.clap"), b"\x7fELF this is not a plugin \x00\x01\x02").unwrap();
@@ -526,6 +569,9 @@ mod tests {
         let msg = load_bundle(&f).err().map(|e| e.to_string()).unwrap_or_default();
         let reason = msg.split_once("failed: ").map_or("", |(_, r)| r.trim());
         assert!(!reason.is_empty(), "no reason in: {msg}");
+        if cfg!(windows) {
+            assert!(msg.contains("is damaged"), "nothing on what is wrong: {msg}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

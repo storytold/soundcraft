@@ -1,9 +1,11 @@
 //! The Output window, as in Pro Tools: one track's volume fader and readout, pan, Solo and Mute,
 //! floating over the Edit window. The fader button beside a track's Output selector opens it.
 
-use super::routing::route_name;
+use super::routing::output_name;
 use super::sends::{Readout, editable_readout, parse_db, parse_pan};
-use super::{SoundApp, Tokens, TrackId, TrackKind, db_text, fader, json, pan_knob, pan_text, pos2, surround_panned, text_toggle, vec2};
+use super::{
+    SoundApp, Tokens, TrackId, TrackKind, db_text, fader, json, mixer_display_volume_db, pan_knob, pan_text, pos2, surround_panned, text_toggle, vec2,
+};
 
 /// Open the Output window on `track`, or close it when it already shows that track.
 pub(crate) fn toggle_output_window(app: &mut SoundApp, track: TrackId) {
@@ -33,11 +35,11 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
         .open(&mut open)
         .auto_sized()
         .collapsible(false)
-        .default_pos(ctx.pointer_latest_pos().map_or(pos2(200.0, 200.0), |p| p + vec2(24.0, -160.0)))
+        .default_pos(ctx.pointer_interact_pos().map_or(pos2(200.0, 200.0), |p| p + vec2(24.0, -160.0)))
         .show(ctx, |ui| {
             ui.set_width(150.0);
             ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new(route_name(app, &track.mixer.output)).color(t.counter_text));
+                ui.label(egui::RichText::new(output_name(app, &track.mixer.output)).color(t.counter_text));
                 if track.kind != TrackKind::Master {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -78,7 +80,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                                     pr,
                                     ui.scope_id().with(("output_pan_value", doc, id.0, i)),
                                     Readout {
-                                        name: &format!("{name} output pan {} value", i + 1),
+                                        name: &crate::localized_format!("{} output pan {} value", name, i + 1),
                                         display: &pan_text(v),
                                         edit_initial: &format!("{:.0}", v * 100.0),
                                         parse: parse_pan,
@@ -98,12 +100,11 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     });
                 }
                 let (fr, _) = ui.allocate_exact_size(vec2(56.0, 220.0), egui::Sense::hover());
+                let display_db = mixer_display_volume_db(app, &track, id);
                 // Distinct from the strip's "<track> level", so a label query while the Mix window
                 // is open still picks one node.
-                if let Some(db) = fader(ui, fr, track.mixer.volume_db, ui.scope_id().with("output_fader"), &format!("{name} output level")) {
-                    app.gesture = Some(crate::Gesture::Fader { track: id, start_db: track.mixer.volume_db });
-                    // The strip's merge key: one undo step for a drag, whichever fader it uses.
-                    let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
+                if let Some(db) = fader(ui, fr, display_db, ui.scope_id().with("output_fader"), &format!("{name} output level")) {
+                    super::move_track_fader(app, id, display_db, db);
                 }
                 let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), egui::Sense::hover());
                 ui.painter().rect_filled(rr, 1.0, t.counter_bg);
@@ -112,15 +113,15 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     rr,
                     ui.scope_id().with(("output_volume_value", doc, id.0)),
                     Readout {
-                        name: &format!("{name} output volume"),
-                        display: &db_text(track.mixer.volume_db),
-                        edit_initial: &format!("{:.1}", track.mixer.volume_db),
+                        name: &crate::localized_format!("{name} output volume", name = name),
+                        display: &db_text(display_db),
+                        edit_initial: &format!("{display_db:.1}"),
                         parse: parse_db,
                         reset: 0.0,
                     },
                 );
                 if let Some(db) = typed {
-                    let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
+                    super::commit_volume(app, id, db);
                 }
             });
         });
@@ -284,7 +285,7 @@ mod tests {
         let (mut h, kick) = edit_window_with_io();
         open_kick_and_type_volume(&mut h, "-20");
 
-        h.state_mut().run("session.new", json!({"template": "demo"})).unwrap();
+        h.state_mut().run("session.new", json!({"template": "demo", "replace": true})).unwrap();
         assert_eq!(h.state().engine.session().track_by_name("Kick").unwrap().id, kick, "the new Kick reuses the id");
         let new_kick_db = kick_mixer(&h, kick).volume_db;
         h.run_steps(2);

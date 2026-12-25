@@ -1,12 +1,13 @@
 //! The command registry. One module per menu area; each exposes `specs()`.
 
 use crate::{Engine, EngineError, Result};
+pub(crate) use midi::NoteSteps;
 use serde_json::Value;
 use soundcraft_model::{ClipId, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::sync::OnceLock;
 
-pub use track_paths::{PathRef, PathView, path_view, tracks_using_path};
+pub use track_paths::{PathRef, PathView, feeds_output, path_view, tracks_using_path};
 
 mod aaf;
 mod audio_midi;
@@ -19,17 +20,24 @@ mod clip_more;
 mod edit;
 mod edit_more;
 mod event;
-mod event_more;
+pub(crate) mod event_more;
 mod file;
+pub mod folder_block;
 mod health;
 pub(crate) mod impulse;
+mod insert_sections;
 mod instrument;
 mod midi;
+pub(crate) mod midi_clipboard;
+mod midi_overlaps;
+mod midi_range;
+mod midi_set;
 mod mix;
 pub(crate) mod more_util;
 mod options;
 mod param_key;
 mod plugin_params;
+mod plugin_presets;
 mod plugin_state;
 mod plugins;
 mod query;
@@ -43,16 +51,23 @@ mod tab;
 pub(crate) mod track;
 pub(crate) mod track_more;
 mod track_paths;
+mod track_rename;
 mod transport;
 mod video;
-mod view;
+pub(crate) mod view;
 mod view_more;
 mod vst3;
+mod width_pan;
 mod zoom_toggle;
 
 /// See [`Engine::plugin_slots_moved`].
 pub(crate) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
     mix::plugin_slots_moved(e, id, p)
+}
+
+/// See [`Engine::plugin_slots_taken`].
+pub(crate) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
+    mix::plugin_slots_taken(e, id, p)
 }
 
 pub use mix::{send_level_target, send_slot_target};
@@ -78,20 +93,27 @@ mod panic_probe {
     }
 }
 
+#[cfg(test)]
+pub(crate) use clap::leave_out_system_plugin_folders;
+pub use clip::elastic_ratio;
 pub use clip_more::is_looped;
-pub use event_more::BEAT_ANALYSIS_MAX_MINUTES;
+pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS};
 pub use file::bounce_job;
+pub use insert_sections::{INSERT_SECTIONS, InsertSection, SECTION_SLOTS};
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
+pub(crate) use midi::sort_edited_notes;
 pub use midi::{
     MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_editor_note_names, midi_reference_tracks, scientific_note_name,
 };
-pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
+pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute, group_members};
 
 pub(crate) use edit::remember_selection;
+pub(crate) use mix::current_value;
+pub use mix::{route_to_track_destinations, route_to_track_refusal};
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
-pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes};
+pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.
@@ -128,7 +150,8 @@ pub struct CommandInfo {
 
 impl CommandSpec {
     pub fn info(&self, e: &Engine) -> CommandInfo {
-        let en = (self.enabled)(e);
+        // `Engine::execute` refuses what waits for a take before it asks `enabled`.
+        let en = if e.blocked_while_recording(self.id) { Err("stop recording first".to_string()) } else { (self.enabled)(e) };
         CommandInfo {
             id: self.id.into(),
             label: self.label.into(),
@@ -141,12 +164,15 @@ impl CommandSpec {
     }
 }
 
-/// `cmd!(id, label, [menu…], shortcut, params, enabled, run)`; `query`/`noundo`/`view` variants.
+/// `cmd!(id, label, [menu…], shortcut, params, enabled, run)`; `query`/`noundo`/`view`/`live`
+/// variants. A `live` command changes runtime state beside the document (an audition), so it is
+/// neither journaled nor undone.
 #[macro_export]
 macro_rules! cmd {
     (query $($t:tt)*) => { $crate::cmd!(@spec false, false, false; $($t)*) };
     (noundo $($t:tt)*) => { $crate::cmd!(@spec true, false, false; $($t)*) };
     (view $($t:tt)*) => { $crate::cmd!(@spec false, false, true; $($t)*) };
+    (live $($t:tt)*) => { $crate::cmd!(@spec false, false, false; $($t)*) };
     (@spec $journal:literal, $undoable:literal, $view:literal; $id:literal, $label:literal, [$($m:literal),*], $sc:expr, $params:literal, $en:expr, $run:expr) => {
         $crate::cmd::CommandSpec { id: $id, label: $label, menu: &[$($m),*], shortcut: $sc, params: $params, enabled: $en, run: $run, journal: $journal, undoable: $undoable, view: $view }
     };
@@ -161,8 +187,10 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(aaf::specs());
         v.extend(edit::specs());
         v.extend(edit_more::specs());
+        v.extend(folder_block::specs());
         v.extend(view::specs());
         v.extend(track::specs());
+        v.extend(track_rename::specs());
         v.extend(clip::specs());
         v.extend(event::specs());
         v.extend(mix::specs());
@@ -174,6 +202,10 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(audiosuite::specs());
         v.extend(audio_midi::specs());
         v.extend(midi::specs());
+        v.extend(midi_range::specs());
+        v.extend(midi_clipboard::specs());
+        v.extend(midi_overlaps::specs());
+        v.extend(midi_set::specs());
         v.extend(steps::specs());
         v.extend(view_more::specs());
         v.extend(track_more::specs());
@@ -187,6 +219,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(vst3::specs());
         v.extend(surround::specs());
         v.extend(plugin_params::specs());
+        v.extend(plugin_presets::specs());
         v.extend(plugin_state::specs());
         v.extend(plugins::specs());
         v.extend(instrument::specs());
@@ -210,10 +243,16 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
 /// have them. The UI crate checks that it registers each one.
 pub const WINDOW_ONLY: &[&str] = &["window.plugin", "window.plugin_close", "window.plugin_keep"];
 
-/// Whether `id` is one of [`WINDOW_ONLY`]. A caller without the window (the CLI, headless MCP)
-/// says so instead of calling it an unknown command; any other unknown id stays unknown.
+/// Commands that start playback or recording. This registry has them, but all they do is ask the open
+/// window's audio engine to start.
+const STARTS_TRANSPORT: &[&str] =
+    &["transport.play", "transport.toggle", "transport.record", "transport.half_speed", "transport.play_selection", "edit.play_timeline"];
+
+/// Whether `id` does nothing without the open window: one of [`WINDOW_ONLY`], or a command that starts
+/// playback or recording. A caller without the window (the CLI, headless MCP) says so instead of calling
+/// it an unknown command or answering as if it had played; any other unknown id stays unknown.
 pub fn needs_window(id: &str) -> bool {
-    WINDOW_ONLY.contains(&id)
+    WINDOW_ONLY.contains(&id) || STARTS_TRANSPORT.contains(&id)
 }
 
 // ---- enablement --------------------------------------------------------------------------
@@ -259,17 +298,29 @@ pub fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
 }
 
 pub(crate) fn validate_automation_target(e: &Engine, cmd: &str, tracks: &[TrackId], param: &soundcraft_model::AutoParam) -> Result<()> {
-    let soundcraft_model::AutoParam::Plugin { slot, param } = param else { return Ok(()) };
     for t in tracks {
-        let Some(tr) = e.session().track(*t) else { continue };
-        let Some(ins) = soundcraft_model::TrackPlugins::plugin_at(tr, *slot) else { continue };
-        let Some(info) = clap::plugin_info(&ins.plugin) else { continue };
-        let Some(pi) = info.param(param) else { continue };
-        if !pi.automatable {
-            return Err(bad(cmd, format!("{} parameter `{param}` is not automatable", info.name)));
+        if let Some((plugin, id)) = e.session().track(*t).and_then(|tr| not_automatable(tr, param)) {
+            return Err(bad(cmd, format!("{plugin} parameter `{id}` is not automatable")));
         }
     }
     Ok(())
+}
+
+/// The name of the plug-in in `param`'s slot on `track` and the parameter's id, when that plug-in
+/// marks the parameter as not automatable.
+pub(crate) fn not_automatable<'a>(track: &soundcraft_model::Track, param: &'a soundcraft_model::AutoParam) -> Option<(&'static str, &'a str)> {
+    let soundcraft_model::AutoParam::Plugin { slot, param } = param else { return None };
+    let ins = soundcraft_model::TrackPlugins::plugin_at(track, *slot)?;
+    let info = clap::plugin_info(&ins.plugin)?;
+    (!info.param(param)?.automatable).then_some((info.name, param.as_str()))
+}
+
+/// Whether automation of `param` that comes from another track can't go on `track`: the plug-in there marks the
+/// parameter as not automatable, or it is kept switched off and nothing is automated there yet. A lane holds its first
+/// and last value, so the new one would need the value the parameter stands at, which isn't known then.
+pub(crate) fn takes_no_automation(track: &soundcraft_model::Track, param: &soundcraft_model::AutoParam) -> bool {
+    let empty = || track.lane(param).is_none_or(|l| l.points.is_empty());
+    not_automatable(track, param).is_some() || (empty() && clap::held_lane(track, param).is_some())
 }
 
 pub fn f64_or(p: &Value, key: &str, d: f64) -> f64 {
@@ -508,6 +559,8 @@ mod tests {
 
     #[test]
     fn every_command_survives_empty_params() {
+        // Some commands scan for plugins: never the machine's installed ones.
+        crate::cmd::clap::leave_out_system_plugin_folders();
         // No command may panic with `{}` params on an empty or demo session.
         for demo in [false, true] {
             for c in command_specs() {

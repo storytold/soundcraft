@@ -50,6 +50,7 @@ fn a_plugin_that_ends_the_process_is_named_by_the_next_one() {
         (status.success(), notes)
     };
     let note = |action| vec![Note { plugin: "Fixture Gain".into(), format: "VST3".into(), action }];
+    assert_eq!(run("arrangement", false), (false, note(Action::Load)), "asked for a layout while it is loaded");
     assert_eq!(run("state", false), (false, note(Action::RestoreState)));
     assert_eq!(run("second_activate", false), (false, note(Action::SetUp)), "set up for the session, not only when it is made");
     assert_eq!(run("never", false), (true, Vec::new()), "a normal run leaves nothing to report");

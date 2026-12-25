@@ -1088,6 +1088,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Hardware..." => "Hardware...",
         "Harmonic" => "Armónicos",
         "Heal Separation" => "Reparar separación",
+        "Groups resumed" => "Grupos reanudados",
+        "Groups suspended" => "Grupos suspendidos",
         "HEAT" => "HEAT",
         "HF Damping" => "Amortiguación HF",
         "HF Freq" => "Frec HF",
@@ -1559,8 +1561,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Recording at 24-bit uses {per_min:.1} MB per mono track-minute" => "Grabar a 24 bits ocupa {per_min:.1} MB por minuto de pista mono",
         "Recover" => "Recuperar",
         "Recover Unsaved Work" => "Recuperar el trabajo sin guardar",
-        "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes." => {
-            "«{name}» recuperado, pero faltan {n} archivo(s) de audio. Guárdalo para conservar los cambios."
+        "Recovered “{name}”, but {n} audio file(s) are missing or cut off. Save it to keep the changes." => {
+            "«{name}» recuperado, pero {n} archivo(s) de audio faltan o están incompletos. Guárdalo para conservar los cambios."
         }
         "Recovered “{name}”. Save it to keep the changes." => "«{name}» recuperado. Guárdalo para conservar los cambios.",
         "Recti-Fi" => "Recti-Fi",
@@ -1801,6 +1803,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Space Clips…" => "Espaciar clips…",
         "Spanish" => "Español",
         "Simplified Chinese" => "Chino simplificado",
+        "Finnish" => "Finlandés",
         "Speed Ramp" => "Speed Ramp",
         "Splice" => "Splice",
         "Split into Mono" => "Dividir en mono",
@@ -1835,6 +1838,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Surround pan: drag the puck · double-click: front centre · Alt-drag: divergence" => {
             "Pan surround: arrastra el disco · doble clic: centro frontal · Alt-arrastrar: divergencia"
         }
+        "Suspend All Groups" => "Suspender todos los grupos",
         "Sustain" => "Sustain",
         "Swing %" => "Swing %",
         "Sync Point" => "Punto de sincronización",

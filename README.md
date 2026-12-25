@@ -168,7 +168,8 @@ cd apps/soundcraft-web && trunk serve --release   # then open http://127.0.0.1:8
 Useful shortcuts: <kbd>Space</kbd> play/stop, <kbd>⌘</kbd><kbd>=</kbd> Mix/Edit,
 <kbd>F1</kbd>–<kbd>F4</kbd> edit modes, <kbd>F5</kbd>–<kbd>F9</kbd> tools, <kbd>⌘</kbd><kbd>6</kbd> Pencil, <kbd>⌘</kbd><kbd>E</kbd>
 separate, <kbd>⌘</kbd><kbd>D</kbd> duplicate, <kbd>Enter</kbd> new marker, <kbd>⌘</kbd><kbd>⇧</kbd><kbd>N</kbd>
-new tracks. **Setup › Keyboard Shortcuts** lists them all.
+new tracks. **Setup › Keyboard Shortcuts** lists every command and changes its keys: choose a
+command's keys, then press the new ones.
 
 In **New Tracks**, each row has its own count, format, type, Samples/Ticks timebase and name.
 Use **+** to add a row below or **−** to remove it; **Create** makes all rows in order, with one
@@ -306,12 +307,14 @@ time. All these entries are covered by a test, placeholders match, keys are uniq
 `pt-BR` catalog is chosen automatically when `ui.language` is `pt-BR` (or "Portuguese (Brazil)")
 under `Setup › Appearance`. Engine errors keep their run-time values and a decimal comma in
 `pt-BR`. The remaining localization work is a native-speaker (human) review of wording plus CJK /
-Devanagari / Arabic font fallbacks and RTL layout — not new UI translation. The status, the stage
+Devanagari / Arabic font fallbacks and RTL layout — not new UI translation. A Finnish (`fi`) catalog
+covers most of the same strings (the rest show in English) and is checked by the same tests. The status, the stage
 and our effort estimates are in [`ROADMAP.md`](ROADMAP.md); the full assessment is in
 [`docs/target-app-parity.md`](docs/target-app-parity.md), the ranked list of what's missing in
 [`docs/gaps.md`](docs/gaps.md), and the menu-by-menu comparison in
 [`docs/parity-checklist.md`](docs/parity-checklist.md). Bug reports and wish lists are
-very welcome, in the issues or on Discord.
+very welcome, in the issues or on Discord. To help test recording, follow the steps in
+[`docs/recording-tests.md`](docs/recording-tests.md).
 
 ## Downloads
 

@@ -3,7 +3,7 @@ use egui::vec2;
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 use soundcraft_engine::autosave::leftovers;
-use soundcraft_ui_egui::{Services, SoundApp};
+use soundcraft_ui_egui::{ControlRequest, Services, SoundApp};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -127,6 +127,29 @@ fn recovering_keeps_the_unsaved_work_it_replaces() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file that is only shorter than the session expects still plays as far as it goes: the status says it may be cut off, not only missing (#3413).
+#[test]
+fn recovering_says_that_a_file_may_be_cut_off() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-cut-off");
+    let root = dir.join("Autosave");
+    let mut first = launch(&root);
+    first.engine = soundcraft_engine::demo::demo_engine();
+    let path = dir.join("Song").join("Song.scraft");
+    first.run("session.save_as", json!({"path": path})).unwrap();
+    // The autosave must be newer than the session file, also with coarse timestamps (#579).
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(then).unwrap();
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.close_autosave();
+    let audio = dir.join("Song").join(&first.engine.session().sources[0].path);
+    std::fs::File::options().write(true).open(&audio).unwrap().set_len(1_000).unwrap();
+    let mut next = launch(&root);
+    next.recover(&leftovers(&root)[0]);
+    assert!(next.ui.status.contains("but 1 audio file(s) are missing or cut off."), "{}", next.ui.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn closing_the_session_or_quitting_drops_its_autosave() {
     let _one = one_at_a_time();
@@ -140,10 +163,97 @@ fn closing_the_session_or_quitting_drops_its_autosave() {
         let left = next.leftovers[0].clone();
         next.recover(&left);
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "{end}");
-        next.run(end, json!({})).unwrap();
+        if end == "session.close" {
+            // A script or agent that closes without `replace` keeps the session and its autosave (#3446).
+            next.run(end, json!({})).unwrap_err();
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "{end} was refused");
+        }
+        next.run(end, json!({"replace": true})).unwrap();
         next.close_autosave();
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "{end}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A script isn't asked to save, so its quit leaves unsaved work for the next launch, however it is
+/// sent, unless it says to discard it. With nothing unsaved nothing is left behind.
+#[test]
+fn a_quit_sent_by_a_script_keeps_unsaved_work() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-script-quit");
+    let root = dir.join("Autosave");
+    let command = |params| ("engine.execute", json!({"command": "app.quit", "params": params}));
+    for ((method, params), edited, kept) in [
+        (("app.quit", json!({})), true, true),
+        (("app.quit", json!({"discard": true})), true, false),
+        (("app.quit", json!({})), false, false),
+        (command(json!({})), true, true),
+        (command(json!({"discard": true})), true, false),
+        (command(json!({})), false, false),
+    ] {
+        let mut app = launch(&root);
+        if edited {
+            app.run("track.new", json!({"name": "Vocal"})).unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        app = app.with_control(rx);
+        let (request, reply) = ControlRequest::new(method, params.clone());
+        tx.send(request).unwrap();
+        soundcraft_ui_egui::control::drain(&mut app, &egui::Context::default());
+        let reply = reply.recv().unwrap();
+        assert!(app.quit_requested, "{method} {params}");
+        app.close_autosave();
+        drop(app);
+        let left = leftovers(&root);
+        assert_eq!((left.len(), &reply["result"]["unsaved_work_kept"]), (usize::from(kept), &json!(kept)), "{method} {params}, edited: {edited}");
+        if let Some(left) = left.first() {
+            let mut next = launch(&root);
+            next.recover(left);
+            assert!(next.engine.session().track_by_name("Vocal").is_some());
+            next.run("app.quit", json!({})).unwrap();
+            next.close_autosave();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A take still recording is kept whatever the request says, and the reply says so.
+#[test]
+fn the_reply_to_a_quit_counts_a_take_still_recording() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-script-quit-recording");
+    let root = dir.join("Autosave");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = launch(&root).with_control(rx);
+    app.run("track.new", json!({"name": "Vocal"})).unwrap();
+    app.engine.transport.recording = true;
+    let (request, reply) = ControlRequest::new("app.quit", json!({"discard": true}));
+    tx.send(request).unwrap();
+    soundcraft_ui_egui::control::drain(&mut app, &egui::Context::default());
+    app.close_autosave();
+    drop(app);
+    assert_eq!(leftovers(&root).len(), 1, "the next launch offers it");
+    assert_eq!(reply.recv().unwrap()["result"]["unsaved_work_kept"], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An autosave that can't be written keeps nothing, and the reply to a script's quit says so.
+#[test]
+fn the_reply_to_a_quit_says_when_the_work_couldnt_be_kept() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-script-quit-unwritable");
+    let root = dir.join("Autosave");
+    std::fs::write(&root, b"in the way").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = launch(&root).with_control(rx);
+    app.run("track.new", json!({"name": "Vocal"})).unwrap();
+    let (request, reply) = ControlRequest::new("app.quit", json!({}));
+    tx.send(request).unwrap();
+    soundcraft_ui_egui::control::drain(&mut app, &egui::Context::default());
+    app.close_autosave();
+    drop(app);
+    assert!(leftovers(&root).is_empty());
+    assert_eq!(reply.recv().unwrap()["result"]["unsaved_work_kept"], false);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -202,11 +312,11 @@ fn the_plugin_that_was_running_at_a_crash_is_named_before_recovery_is_offered() 
     app.engine.plugin_crashes = vec![note.clone()];
     let second = Note { plugin: "Bad Delay".into(), format: "CLAP".into(), action: Action::SetUp };
     app.plugin_crash_notices = vec![note, second];
-    // A session given at launch may hold the same plugin.
+    // A session given at launch or dropped on the window may hold the same plugin.
     let song = dir.join("Song.scraft");
     let mut other = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     other.run("session.save_as", json!({"path": song})).unwrap();
-    app.open_after_crash_notice = vec![song.clone()];
+    soundcraft_ui_egui::dialogs::open_path(&mut app, &song);
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -230,6 +340,14 @@ fn the_plugin_that_was_running_at_a_crash_is_named_before_recovery_is_offered() 
         h.get_by_label("OK").click();
         h.run_steps(3);
     });
+    // The session is read on a thread of its own, which can take a while.
+    for _ in 0..500 {
+        if h.state().engine.path.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.run_steps(2);
+    }
     let _ = std::fs::remove_dir_all(&elsewhere);
     assert!(h.query_by_label_contains("Bad Delay").is_none() && h.query_by_label("Recover").is_some());
     assert_eq!(h.state().engine.path, Some(song.to_string_lossy().into_owned()));
@@ -393,7 +511,7 @@ fn a_session_opened_before_the_crash_notice_is_closed_stays_open() {
     let _one = one_at_a_time();
     let dir = folder("recovery-later-choice");
     let mut app = launch(&dir.join("Autosave"));
-    app.open_after_crash_notice = vec![dir.join("Launch.scraft")];
+    app.open_after_crash_notice = vec![(dir.join("Launch.scraft"), None)];
     app.run("session.new", json!({})).unwrap();
     assert!(app.open_after_crash_notice.is_empty());
     drop(app);

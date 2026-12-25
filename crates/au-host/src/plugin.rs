@@ -153,10 +153,12 @@ impl Plugin for AuPlugin {
         let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return false };
         let (Some(pi), Some(&aid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
         let v = pi.clamp(value);
+        if !self.inst.set_param(aid, v) {
+            return false;
+        }
         if let Some(slot) = self.values.get_mut(i) {
             *slot = v;
         }
-        self.inst.set_param(aid, v);
         true
     }
 
@@ -375,6 +377,10 @@ impl PluginEditor for AuEditor {
         self.link.is_open()
     }
 
+    fn set_aside(&mut self, aside: bool) {
+        self.link.set_aside(aside);
+    }
+
     fn idle(&mut self) -> Vec<(String, f32)> {
         // The user closed the window: its teardown happens in this call.
         let closing = self.link.close_pending().then(|| note(crate::FORMAT, self.info.name, Action::CloseWindow));
@@ -398,6 +404,12 @@ impl PluginEditor for AuEditor {
         if let (Some(p), Some(&aid)) = (self.info.params.get(i), self.ids.get(i)) {
             self.link.set_param(aid, p.clamp(value));
         }
+    }
+
+    /// A value set through the link is the unit's, and its view hears of it. For a unit without a view `set_param` sets
+    /// nothing.
+    fn shows_host_values(&self) -> bool {
+        self.windowed
     }
 
     fn has_window(&self) -> bool {

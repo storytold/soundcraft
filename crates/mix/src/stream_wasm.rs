@@ -5,7 +5,24 @@ use std::sync::Arc;
 
 pub const STREAM_BLOCK: usize = 1 << 15;
 pub const STREAM_CACHE_BLOCKS: usize = 32;
+pub const STREAM_CACHE_MIN: u64 = 128 << 20;
+pub const STREAM_CACHE_MAX: u64 = 64 << 30;
+const STREAM_CACHE_DEFAULT: u64 = 1 << 30;
 pub const OVERVIEW_FRAMES: usize = 256;
+
+pub fn stream_cache_default() -> u64 {
+    STREAM_CACHE_DEFAULT
+}
+
+pub fn stream_cache_limit() -> u64 {
+    STREAM_CACHE_DEFAULT
+}
+
+pub fn stream_cache_used() -> u64 {
+    0
+}
+
+pub fn set_stream_cache_limit(_: u64) {}
 
 #[derive(Debug)]
 pub struct StreamedAudio(Infallible);
@@ -32,6 +49,10 @@ impl StreamedAudio {
     }
 
     pub fn whole_reads(&self) -> u64 {
+        match self.0 {}
+    }
+
+    pub fn decode_span(&self, _: u64, _: usize) -> Result<Vec<Vec<f32>>, String> {
         match self.0 {}
     }
 
@@ -66,7 +87,7 @@ pub fn open_streamed_until(_: &Path, _: u32, _: u64, _: &dyn Fn() -> bool) -> Re
     Ok(None)
 }
 
-pub(crate) fn render_streamed(_: &SourceAudio, _: impl FnOnce(&mut dyn FnMut(usize, i64) -> f32), _: i64) -> bool {
+pub(crate) fn render_streamed(_: &SourceAudio, _: impl FnOnce(&mut dyn FnMut(usize, i64) -> f32), _: Option<i64>) -> bool {
     false
 }
 
@@ -96,4 +117,8 @@ pub fn read_failures_since(_: &soundcraft_model::Session, _: soundcraft_time::Ra
 
 pub fn registry_misses() -> u64 {
     0
+}
+
+pub fn playback_reading() -> bool {
+    false
 }

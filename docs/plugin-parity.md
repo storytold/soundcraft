@@ -1,19 +1,20 @@
 # Plugin parity: built-in processors and plugin hosting
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-22 · **Change:** minor (IR Reverb; previously minor: Editors: AU Cocoa views on macOS (#501); previously minor: resizable plugin editor windows; previously minor: CleanQ, a 24-band dynamic EQ; previously trivial: Frequency Shifter; previously minor: editors: VST3 and embedded CLAP editors on Linux/X11; previously trivial: the desktop app no longer loads a temporary plugin to read parameter text; text values are read in the units `display` shows, also for built-ins; a parameter key may be an id, a number, or a name; in the app, parameter text and `mix.plugin_params` probe read the live plugin instance instead of creating a temporary one; plugin parameters accept text; `mix.plugin_params` parameter discovery; hosted instruments' parameters and automation by command (#1065); previously trivial: Auto Pan stereo balance) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-23 · **Change:** trivial (VST3 editors stay open while the app is deactivated (macOS) or minimized (Windows), and embedded CLAP editors while it is minimized (Windows); previously minor: Preset files of hosted plugins; previously minor: CleanQ's own window; previously minor: IR Reverb; previously minor: Editors: AU Cocoa views on macOS (#501); previously minor: resizable plugin editor windows; previously minor: CleanQ, a 24-band dynamic EQ; previously trivial: Frequency Shifter; previously minor: editors: VST3 and embedded CLAP editors on Linux/X11; previously trivial: the desktop app no longer loads a temporary plugin to read parameter text; text values are read in the units `display` shows, also for built-ins; a parameter key may be an id, a number, or a name; in the app, parameter text and `mix.plugin_params` probe read the live plugin instance instead of creating a temporary one; plugin parameters accept text; `mix.plugin_params` parameter discovery; hosted instruments' parameters and automation by command (#1065); previously trivial: Auto Pan stereo balance) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Pro Tools users live in plugins: the bundled set covers everyday mixing, and third-party plugins
 cover the rest. This doc tracks both. Our plugins have our own names and are written from
 scratch (clean-room rule): Avid plugin names are not used here, only categories.
 
 **Built-in plugins and AudioSuite: breadth ~40 %, ready ~35 %** (80–120 h).
-**Third-party hosting: breadth ~70 %, ready ~45 %** (40–60 h). Both estimated.
+**Third-party hosting: breadth ~70 %, ready ~45 %** (40–60 h). Both estimated. How installed plugins
+are tried by hand: [plugin-matrix.md](plugin-matrix.md).
 
 ## Built-in processors (measured from `crates/dsp/src/plugins`)
 
 | Category | Pro Tools bundles (approx., by category) | SoundCraft (ids) | Gap |
 |---|---|---|---|
-| EQ | 1-band and 7-band EQ, channel strip, vintage EQ models | `eq_1band`, `eq_7band`, `channel_strip`, `cleanq` (24 bands: bell, shelves, cuts at 6 to 96 dB/oct, notch, band pass; stereo, left, right, mid or side; dynamic bells and shelves; solo, auto gain; zero latency) | Vintage models, linear phase; parametric UI (#139); CleanQ's presets and its own window (#2341, #2195) |
+| EQ | 1-band and 7-band EQ, channel strip, vintage EQ models | `eq_1band`, `eq_7band`, `channel_strip`, `cleanq` (24 bands: bell, shelves, cuts at 6 to 96 dB/oct, notch, band pass; stereo, left, right, mid or side; dynamic bells and shelves; solo, auto gain; zero latency; its own window with a graph of draggable bands and a band card) | Vintage models, linear phase; parametric UI (#139); CleanQ's presets (#2341) |
 | Dynamics | compressor/limiter, expander/gate, de-esser, maximizer, vintage compressors, multiband | `compressor`, `expander_gate`, `de_esser`, `maximizer` | Vintage/opto models, multiband, sidechain input (no key input anywhere) |
 | Reverb | algorithmic room/plate/hall; convolution (paid tier) | `room_reverb`, `plate_reverb`, `ir_reverb` (plays an impulse response loaded from an audio file with `mix.impulse_load` or the window's Load Impulse Response…; mono and stereo responses, their first 30 s; no latency) | Hall/chamber, early-reflection editor; convolution: true-stereo and surround responses, a response library, an AudioSuite process |
 | Delay | modulated delay, tape/analog delays | `mod_delay` | Tape, ping-pong, multi-tap, tempo-sync depth |
@@ -43,6 +44,7 @@ User report #152: a saved instrument level does not reach the bounce.
 | Audio, parameters, automation, latency (PDC) | ✅ | ✅ | `mix.plugin_params` lists built-in and hosted plugins' parameter ids and metadata. A parameter key may be an id, a number, or a name (case-insensitive; ids win), at most 200 characters; the session stores the id. An automation slot that is empty, or holds a plugin whose parameters aren't known here, keeps the key as given; `automation.clear` also removes a replaced plugin's lane by its exact stored id. Parameter values may also be text, read in the units `display` shows: a Toggle/Choice label, a hosted plugin's own text, or a built-in's display (`-3 dB`, `1.2 kHz`); a number is the stored value. In the app, text and a probe read the live instance in that slot when it holds the same plugin; otherwise text for a hosted plugin is refused and a probe answers with the session's values and a warning, while the CLI and MCP without the app create a temporary one. `track.view` takes a parameter by name too and stores its id. Hosted instruments too: `mix.insert_param` with `slot: "instrument"`, `plugin:instrument:<id or name>` lanes (#1065) |
 | Notes / MIDI to instruments | ✅ | ✅ | But no live MIDI input (G-02) |
 | State saved in sessions, presets | ✅ | ✅ | |
+| Preset files | ✅ | 🟡 `.vstpreset` and `.aupreset` listed and loaded by command (`mix.plugin_presets`, `mix.load_plugin_preset`); an insert's plugin window loads one with Presets ▸ Load Preset File… | CLAP presets; an instrument's window has no Presets menu (#2688) |
 | Create/destroy off the audio thread | ✅ | ✅ | |
 | Editors: CLAP | — | 🟡 floating windows; embedded editors on Windows and Linux/X11 (verified with Graillon and Surge XT Effects); on Windows the window is resizable when the plugin `can_resize` (`adjust_size`/`set_size`; unit-tested, not yet resized by hand) | Embedded on macOS missing (#485) |
 | Editors: VST3 | — | ✅ macOS (verified with a commercial pitch editor), Windows (verified with a free JUCE compressor) and Linux/X11 through XWayland on Wayland (verified with Graillon and Surge XT Effects); on macOS and Windows, resizable views (`canResize`) get a resizable window, user resizes negotiated through `checkSizeConstraint`/`onSize` (fixture-tested; not yet resized by hand with a commercial plugin) | Resizing on Linux/X11; content scaling (`IPlugViewContentScaleSupport`) |
@@ -52,12 +54,15 @@ User report #152: a saved instrument level does not reach the bounce.
 | Sidechain / key input | ✅ | ❌ | All three hosts |
 | ARA 2 (pitch/time editors in the timeline) | ✅ | ❌ | Menu leaves Track/Clip/Window ▸ ARA still missing |
 | Crash isolation | in-process (DSP on HDX) | in-process | Out-of-process hosting would beat Pro Tools |
-| Plugin delay reporting changes on the fly | ✅ | 🟡 | Aux insert latency bug #103 (PR #133). Offline renders follow a latency a hosted plugin finds once it runs (CLAP restart, VST3 asked between blocks, #1287); realtime playback doesn't follow it yet |
+| Plugin delay reporting changes on the fly | ✅ | 🟡 | Aux insert latency bug #103 (PR #133). Offline renders follow a latency a hosted plugin finds once it runs (CLAP restart, VST3 asked between blocks, #1287). Realtime playback follows built-ins, VST3 plugins that announce it, and CLAP plugins, which get the restart they ask for while they play (silent for that moment). Not yet: VST3 plugins that announce it late or never, and Audio Units |
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-23 | trivial | Editors: VST3 (macOS, Windows) and embedded CLAP (Windows) editors no longer close when SoundCraft is deactivated (macOS) or minimized (Windows): a window the system hides no longer counts as closed |
+| 2026-12-23 | trivial | Playback follows a CLAP plugin's latency change, and the other tracks stay lined up through a latency change, without a gap up to 4,095 samples (a jump past that starts with a short silence, and makes a longer line on the audio thread) |
+| 2026-12-23 | minor | Preset files of hosted VST3 and Audio Unit plugins are listed and loaded by command, or loaded from an insert's plugin window (#2688, part 1) |
 | 2026-12-22 | minor | Offline renders run hosted instruments on silence for a quarter of a second first, then wait as long in real time, so a note at the very start keeps its attack and is not cut off (#2958) |
 | 2026-12-22 | trivial | Audio Units are told when they render offline, as VST3 and CLAP plugins are |
 | 2026-12-22 | trivial | In the app, `mix.plugin_params` with `probe` no longer loads a hosted plugin that isn't running in its slot; `track.view` stores a plugin parameter given by name under its id, so the lane on show is the one edits write to |

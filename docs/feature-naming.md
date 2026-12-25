@@ -24,6 +24,7 @@ The algorithm labels describe the existing behavior. This change does not add a 
 | Date | Name | Decision |
 | --- | --- | --- |
 | 2026-12-15 | Monitor Input on Record-Enabled Tracks (`options.monitor_record_enabled_input`) | Says what the option does in ordinary words; the incumbent's own name for this option is not used. No trademark register search was run (rule 4 of the naming standard): the name describes the behaviour rather than branding it |
+| 2026-12-24 | Headphone Mix (`mix.headphone_mix`) | Says what it is for in ordinary words: a mix of its own on an output path, for a performer's headphones. No trademark register search was run |
 
 ## Deferred to RFC-0029
 
@@ -37,7 +38,7 @@ Four features we do not have keep their five catalog leaves: Tempo Sync (the inc
 
 Adding a placeholder means adding its catalog path to `PLACEHOLDERS` in `crates/engine/src/catalog.rs`; an engine test checks that each one is still a catalog entry with a descriptive label, and a UI test opens each one and checks that it is still in the menu and stays disabled. A placeholder becomes a feature by wiring a command and removing its path from that list.
 
-The window keeps a second, UI-only list for commands that exist but whose feature does not yet: `NOT_IMPLEMENTED` in `crates/ui-egui/src/menus.rs`. Most are View and Options switches whose setting no code reads; the engine still stores it, and says in the command's help and reply that nothing uses it. Their menu leaves are disabled with the same "Not available yet." hover, Search leaves them out and `ui.menu.invoke` refuses them. A leaf without a command of its own is listed by its path in `NOT_AVAILABLE_YET` beside it (today View › Mix Window Views › Object, until object routing exists). Remove an entry when its feature lands, and `unused` from its line in the engine.
+The window keeps a second, UI-only list for commands that exist but whose feature does not yet: `NOT_IMPLEMENTED` in `crates/ui-egui/src/menus.rs`. Most are View and Options switches whose setting no code reads; the engine still stores it, and says in the command's help and reply that nothing uses it. Setup › Disk Allocation... (`setup.disk_allocation`) is there too, until it has a window to choose the record folders: its command still sets them from `{path}` or `{track, path}`, but run from the menu it has no parameters and would do nothing. Their menu leaves are disabled with the same "Not available yet." hover, Search leaves them out and `ui.menu.invoke` refuses them, whether the caller gives the command or the menu path; direct engine calls are not affected. A leaf without a command of its own, or that shares its command with leaves that work (today View › Mix Window Views › Object, until object routing exists), is listed by its path in `NOT_AVAILABLE_YET` beside it; it is disabled the same way, Search leaves it out and `ui.menu.invoke` refuses it by that path. Remove an entry when its feature lands, and `unused` from its line in the engine.
 
 ## Offline processor names
 
