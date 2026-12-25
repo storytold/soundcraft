@@ -275,7 +275,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert Volume Automation to Clip Gain",
             ["Edit", "Automation"],
             None,
-            "{tracks?}",
+            "{tracks?} — only audio tracks, as other clips don't play clip gain",
             has_range,
             vol_to_clip_gain
         ),
@@ -284,7 +284,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert Clip Gain to Volume Automation",
             ["Edit", "Automation"],
             None,
-            "{tracks?} — what the volume can't play, over 12 dB, stays as clip gain; refused for a track in Off or Write, which doesn't play its volume automation",
+            "{tracks?} — what the volume can't play, over 12 dB, stays as clip gain; only audio tracks, as other clips don't play clip gain; refused for a track in Off or Write, which doesn't play its volume automation",
             has_range,
             clip_gain_to_vol
         ),
@@ -2610,9 +2610,17 @@ fn reset_volume_lane(tr: &mut soundcraft_model::Track, lane: &soundcraft_model::
     }
 }
 
+/// The ones of `tracks` whose clips play their gain: the audio tracks. MIDI clips don't, and a bus has none, so there the
+/// level would change if it moved between the clips and the volume line. Refused when none is left.
+fn tracks_with_clip_gain(s: &Session, cmd: &str, mut tracks: Vec<TrackId>) -> Result<Vec<TrackId>> {
+    tracks.retain(|t| s.track(*t).is_some_and(|t| t.kind == soundcraft_model::TrackKind::Audio));
+    if tracks.is_empty() { Err(bad(cmd, "only audio clips play clip gain: select an audio track")) } else { Ok(tracks) }
+}
+
 fn vol_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.volume_to_clip_gain", p)?;
     let r = range_param(e, "automation.volume_to_clip_gain", p)?;
+    let tracks = tracks_with_clip_gain(e.session(), "automation.volume_to_clip_gain", tracks)?;
     let s = e.session_mut();
     for t in &tracks {
         let Some(tr) = s.track_mut(*t) else { continue };
@@ -2865,6 +2873,7 @@ pub(super) fn keep_gain_in_overlaps(tr: &mut soundcraft_model::Track, kept: Vec<
 fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.clip_gain_to_volume", p)?;
     let r = range_param(e, "automation.clip_gain_to_volume", p)?;
+    let tracks = tracks_with_clip_gain(e.session(), "automation.clip_gain_to_volume", tracks)?;
     require_volume_line_plays(e.session(), "automation.clip_gain_to_volume", &tracks, r)?;
     let s = e.session_mut();
     for t in &tracks {

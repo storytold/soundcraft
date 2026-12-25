@@ -3678,3 +3678,42 @@ fn clip_gain_to_volume_is_refused_while_the_track_does_not_play_its_volume_line(
         }
     }
 }
+
+#[test]
+fn moving_gain_between_clips_and_volume_leaves_instruments_and_buses_at_their_level() {
+    let commands = [
+        "automation.clip_gain_to_volume",
+        "automation.volume_to_clip_gain",
+        "edit.automation_coalesce_clip_gain_to_volume",
+        "edit.automation_coalesce_volume_to_clip_gain",
+    ];
+    for command in commands {
+        let (mut e, audio) = tone_session(&[]);
+        let s = e.session_mut();
+        let synth = s.add_track(TrackKind::Instrument, ChannelFormat::Mono, Some("Synth"));
+        let id = s.new_clip_id();
+        let mut clip = Clip::midi(id, "notes", 0, 8192, Default::default());
+        clip.gain_db = 12.0;
+        clip.gain_env = vec![(0, 0.0), (8000, 6.0)];
+        let tr = s.track_mut(synth).unwrap();
+        tr.playlist_mut().unwrap().clips.push(clip);
+        tr.lane_mut(&AutoParam::Volume).set_point(0, -12.0);
+        let bus = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Bus"));
+        s.track_mut(bus).unwrap().lane_mut(&AutoParam::Volume).set_point(0, -12.0);
+        let level = |e: &Engine| {
+            [synth, bus].map(|id| {
+                let t = e.session().track(id).unwrap();
+                t.lane(&AutoParam::Volume).map(|l| [0, 4000, 8191].map(|at| l.value_at(at, t.mixer.volume_db)))
+            })
+        };
+        let before = level(&e);
+        // Together with an audio track the others are passed over; on their own the Convert commands say why not.
+        e.execute(command, &json!({"tracks": [synth.0, bus.0, audio.0], "start": 0, "end": 8192})).unwrap();
+        assert_eq!(level(&e), before, "{command}");
+        for track in [synth, bus] {
+            let alone = e.execute(command, &json!({"tracks": [track.0], "start": 0, "end": 8192}));
+            assert_eq!(alone.is_err(), command.starts_with("automation."), "{command}: {alone:?}");
+            assert_eq!(level(&e), before, "{command}");
+        }
+    }
+}
