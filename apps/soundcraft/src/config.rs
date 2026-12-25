@@ -94,13 +94,8 @@ fn save_ui_with(path: &std::path::Path, ui: &soundcraft_ui_egui::UiState, follow
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    // A missing entry or a read error is not a link: the shared writer then decides (and reports) as for any path.
-    let is_link = std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
-    let written = if is_link && !follow_links {
-        crate::nightly_session::atomic_write_no_follow(path, &bytes)
-    } else {
-        craft_atomic::atomic_write(path, &bytes)
-    };
+    // Nightly doesn't first ask whether `path` is a link: one put there after the answer would be followed.
+    let written = if follow_links { craft_atomic::atomic_write(path, &bytes) } else { crate::nightly_session::atomic_write_no_follow(path, &bytes) };
     written.map_err(|error| format!("Settings could not be saved: {error}"))
 }
 
@@ -140,14 +135,17 @@ mod config_tests {
         let directory = std::env::temp_dir().join(format!("soundcraft-held-prefs-{}", std::process::id()));
         let path = directory.join("ui.json");
         save_ui(&path, &soundcraft_ui_egui::UiState::default()).unwrap();
-        let held = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path).unwrap();
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(60));
-            drop(held);
-        });
-        let saved = save_ui(&path, &soundcraft_ui_egui::UiState::default());
-        release.join().unwrap();
-        assert_eq!(saved, Ok(()));
+        // Stable's writer, then Nightly's.
+        for follow_links in [true, false] {
+            let held = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path).unwrap();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                drop(held);
+            });
+            let saved = save_ui_with(&path, &soundcraft_ui_egui::UiState::default(), follow_links);
+            release.join().unwrap();
+            assert_eq!(saved, Ok(()));
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -188,7 +186,14 @@ mod config_tests {
         let ui = soundcraft_ui_egui::UiState { narrow_mix: true, ..Default::default() };
         // A link to a valid settings file, then a dangling one.
         for target in [stable.clone(), directory.join("missing.json")] {
-            link(&target, &path).unwrap();
+            if let Err(error) = link(&target, &path) {
+                // Without Developer Mode or the right to create links (ERROR_PRIVILEGE_NOT_HELD),
+                // Windows refuses the link, so there is no linked settings file to test.
+                assert_eq!(error.raw_os_error(), Some(1314), "could not create the link: {error}");
+                eprintln!("skipped: this account may not create links ({error})");
+                let _ = std::fs::remove_dir_all(&directory);
+                return;
+            }
             save_ui_with(&path, &ui, false).unwrap();
             assert!(!path.symlink_metadata().unwrap().file_type().is_symlink());
             assert!(load_ui(&path).unwrap().unwrap().narrow_mix);
