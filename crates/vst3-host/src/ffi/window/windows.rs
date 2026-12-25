@@ -3,23 +3,24 @@ use std::cell::RefCell;
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use windows_sys::Win32::Foundation::{ERROR_INVALID_WINDOW_HANDLE, GetLastError, HANDLE, HWND, LPARAM, LRESULT, RECT, SetLastError, WPARAM};
+use windows_sys::Win32::Foundation::{ERROR_INVALID_WINDOW_HANDLE, GetLastError, HANDLE, HMODULE, HWND, LPARAM, LRESULT, RECT, SetLastError, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_INTERNALPAINT, RDW_UPDATENOW, RedrawWindow};
 use windows_sys::Win32::System::LibraryLoader::{
-    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW, GetModuleHandleW,
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CallWindowProcA, CallWindowProcW, CreateWindowExW, DefWindowProcA, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, EnumChildWindows, EnumThreadWindows, FindWindowExW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GWLP_HINSTANCE,
-    GWLP_USERDATA, GWLP_WNDPROC, GetClientRect, GetPropW, GetWindow, GetWindowLongPtrA, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HWND_MESSAGE, IDC_ARROW, IsIconic, IsWindow, IsWindowUnicode, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RemovePropW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetPropW, SetWindowLongPtrA, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE,
-    WM_CREATE, WM_IME_COMPOSITION, WM_IME_COMPOSITIONFULL, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_SELECT, WM_IME_SETCONTEXT,
-    WM_IME_STARTCOMPOSITION, WM_NCDESTROY, WM_PARENTNOTIFY, WM_QUIT, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CLIPCHILDREN,
-    WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
+    AdjustWindowRectEx, CS_GLOBALCLASS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CallWindowProcA, CallWindowProcW, CreateWindowExW, DefWindowProcA,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows, EnumThreadWindows, FindWindowExW, GCLP_WNDPROC, GW_OWNER, GWL_EXSTYLE,
+    GWL_STYLE, GWLP_HINSTANCE, GWLP_USERDATA, GWLP_WNDPROC, GetClassInfoExW, GetClassLongPtrA, GetClassLongPtrW, GetClassNameW, GetClientRect,
+    GetPropW, GetWindow, GetWindowLongPtrA, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IDC_ARROW, IsIconic, IsWindow,
+    IsWindowUnicode, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RemovePropW,
+    SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetPropW, SetWindowLongPtrA, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_CREATE, WM_IME_COMPOSITION,
+    WM_IME_COMPOSITIONFULL, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_SELECT, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_NCDESTROY,
+    WM_PARENTNOTIFY, WM_QUIT, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 use windows_sys::core::{PCWSTR, w};
 
@@ -500,7 +501,7 @@ fn guard_text_input(window: HWND) {
 fn guard_window(h: HWND) {
     // SAFETY: these only read, and accept a handle whose window is gone.
     let ours = unsafe { GetWindowThreadProcessId(h, std::ptr::null_mut()) == GetCurrentThreadId() && GetPropW(h, OWN_PROCEDURE).is_null() };
-    if !ours {
+    if !ours || is_windows_own(h) {
         return;
     }
     // SAFETY: a live window of this thread. Its procedure is replaced by one that hands it every message, asked for and
@@ -518,6 +519,46 @@ fn guard_window(h: HWND) {
             RemovePropW(h, OWN_PROCEDURE);
         }
     }
+}
+
+/// Whether a window is one of Windows' own controls, such as a text field. Plugins put procedures of their own before
+/// those, and often keep the one they found in a single place for all their fields. That has to stay Windows' own.
+fn is_windows_own(h: HWND) -> bool {
+    let mut name = [0u16; 64];
+    // SAFETY: an all-zero class description is valid; its size is set below.
+    let mut class: WNDCLASSEXW = unsafe { std::mem::zeroed() };
+    class.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+    // SAFETY: both only read, and write to the buffers given. No module is named, so a class a plugin keeps to itself isn't found.
+    let found = unsafe {
+        GetClassNameW(h, name.as_mut_ptr(), name.len() as i32) != 0 && GetClassInfoExW(std::ptr::null_mut(), name.as_ptr(), &mut class) != 0
+    };
+    // A plugin can offer a class of its own to the whole app, and that one is found as well.
+    found && (class.style & CS_GLOBALCLASS == 0 || comes_with_windows(class_procedure(h)))
+}
+
+/// The procedure of a window's class, in the window's own kind (Unicode or not). 0 for a window that is gone.
+fn class_procedure(h: HWND) -> usize {
+    // SAFETY: these only read, and accept a handle whose window is gone.
+    unsafe { if IsWindowUnicode(h) != 0 { GetClassLongPtrW(h, GCLP_WNDPROC) } else { GetClassLongPtrA(h, GCLP_WNDPROC) } }
+}
+
+/// Whether the code at `address` is in a file inside Windows' folder. Of the libraries with controls, some are in its
+/// system folder and some in others.
+fn comes_with_windows(address: usize) -> bool {
+    let folders = |module: HMODULE| {
+        let mut path = [0u16; 512];
+        // SAFETY: a module of this process, and a buffer of the length given.
+        let length = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+        String::from_utf16_lossy(&path[..length.min(path.len())]).to_lowercase()
+    };
+    let mut module: HMODULE = std::ptr::null_mut();
+    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    // SAFETY: only looks the address up, and writes the module to `module`. The library's name lives on.
+    let (known, user32) = unsafe { (GetModuleHandleExW(flags, address as PCWSTR, &mut module) != 0, GetModuleHandleW(w!("user32.dll"))) };
+    // `C:\Windows\System32\user32.dll`, without its last two parts.
+    let user32 = folders(user32);
+    let windows = user32.rsplitn(3, '\\').nth(2).unwrap_or_default();
+    known && !windows.is_empty() && folders(module).strip_prefix(windows).is_some_and(|rest| rest.starts_with('\\'))
 }
 
 /// A message `ImmIsUIMessageW` sends on as well (seen on Windows 11), which Microsoft doesn't document.
@@ -544,6 +585,21 @@ fn start_answering(input: Input) -> Option<usize> {
     ANSWERING.try_with(start).unwrap_or(Some(0))
 }
 
+/// Hands a message to the procedure of the window's class. A plugin that kept [`in_front`] from one of its windows may call
+/// it for another one of the same class, which doesn't have it.
+fn for_its_class(h: HWND, unicode: bool, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // SAFETY: the window and arguments `in_front` was called with. The class holds a procedure, or nothing for a window
+    // that is gone, which is `None`; it's asked for and called in the window's own kind.
+    unsafe {
+        match (std::mem::transmute::<usize, WNDPROC>(class_procedure(h)), unicode) {
+            (None, true) => DefWindowProcW(h, msg, w, l),
+            (None, false) => DefWindowProcA(h, msg, w, l),
+            (class, true) => CallWindowProcW(class, h, msg, w, l),
+            (class, false) => CallWindowProcA(class, h, msg, w, l),
+        }
+    }
+}
+
 /// Hands a plugin's inner window its messages. Only a text input message that comes while the window still answers the
 /// same one gets Windows' ordinary answer instead (see [`guard_text_input`]).
 unsafe extern "system" fn in_front(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -557,7 +613,7 @@ unsafe extern "system" fn in_front(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
         match (own, unicode) {
             (Some(_), true) => CallWindowProcW(own, h, msg, w, l),
             (Some(_), false) => CallWindowProcA(own, h, msg, w, l),
-            (None, _) => ordinary(),
+            (None, _) => for_its_class(h, unicode, msg, w, l),
         }
     };
     match msg {
@@ -695,7 +751,7 @@ fn pump_timers() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
     use windows_sys::Win32::Foundation::HINSTANCE;
     use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect};
     use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, PM_NOREMOVE, SendMessageW, SetTimer};
@@ -824,14 +880,16 @@ mod tests {
     /// one that was there when the editor opened, nor one made later, inside another, or moved in from elsewhere.
     #[test]
     fn a_control_that_sends_itself_the_text_input_message_gets_it_once() {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExA, SetParent, WS_CHILD};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExA, RegisterClassExA, SetParent, WNDCLASSEXA, WS_CHILD};
         use windows_sys::core::s;
         std::thread::Builder::new()
             .name("main".into())
             .spawn(|| {
                 let _ui = crate::ffi::claim_test_ui_thread();
                 let class = wide("sc-sends-to-itself");
-                let control = |parent: HWND| {
+                // One the plugin offers to the whole app.
+                let offered = wide("sc-sends-to-itself-offered");
+                let of_class = |class: &[u16], parent: HWND| {
                     let style = if parent.is_null() { 0 } else { WS_CHILD };
                     // SAFETY: the class name outlives the call; the parent is null or a live window of this thread.
                     unsafe {
@@ -852,7 +910,8 @@ mod tests {
                         )
                     }
                 };
-                // SAFETY: the class name outlives the call, the procedure lives as long as the test binary.
+                let control = |parent: HWND| of_class(&class, parent);
+                // SAFETY: the class names outlive the calls, the procedure lives as long as the test binary.
                 unsafe {
                     let mut c: WNDCLASSEXW = std::mem::zeroed();
                     c.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
@@ -860,6 +919,9 @@ mod tests {
                     c.hInstance = GetModuleHandleW(std::ptr::null());
                     c.lpszClassName = class.as_ptr();
                     assert_ne!(RegisterClassExW(&c), 0, "a window class");
+                    c.style = CS_GLOBALCLASS;
+                    c.lpszClassName = offered.as_ptr();
+                    assert_ne!(RegisterClassExW(&c), 0, "a window class for the whole app");
                 }
                 // How deep a message gets, and how many come.
                 let answer = |h: HWND, msg: u32, w: WPARAM| {
@@ -897,32 +959,127 @@ mod tests {
                     assert_eq!(answer(there, msg, 0), (times, times), "message {msg:#x}");
                 }
                 let new = control(window.raw());
-                for h in [new, control(new)] {
+                for h in [new, control(new), of_class(&offered, window.raw())] {
                     assert_eq!(answers(h), [(1, 1); 2], "one that takes the keyboard as soon as it is made");
                 }
-                // SAFETY: a control Windows has, in a live window of this thread.
+                // SAFETY: the class name lives on, the procedure lives as long as the test binary; the parent is a live window.
                 let ansi = unsafe {
                     let instance = GetModuleHandleW(std::ptr::null());
-                    CreateWindowExA(
-                        0,
-                        s!("EDIT"),
-                        std::ptr::null(),
-                        WS_CHILD,
-                        0,
-                        0,
-                        9,
-                        9,
-                        window.raw(),
-                        std::ptr::null_mut(),
-                        instance,
-                        std::ptr::null(),
-                    )
+                    let mut c: WNDCLASSEXA = std::mem::zeroed();
+                    c.cbSize = std::mem::size_of::<WNDCLASSEXA>() as u32;
+                    c.lpfnWndProc = Some(DefWindowProcA);
+                    c.hInstance = instance;
+                    c.lpszClassName = s!("sc-ansi");
+                    assert_ne!(RegisterClassExA(&c), 0, "a window class");
+                    let (none, nobody) = (std::ptr::null(), std::ptr::null_mut());
+                    CreateWindowExA(0, s!("sc-ansi"), none, WS_CHILD, 0, 0, 9, 9, window.raw(), nobody, instance, std::ptr::null())
                 };
                 // SAFETY: only reads.
                 assert!(unsafe { !GetPropW(ansi, OWN_PROCEDURE).is_null() && IsWindowUnicode(ansi) == 0 }, "text still comes to it as before");
                 window.close();
                 // SAFETY: `IsWindow` accepts any value.
                 assert_eq!(unsafe { IsWindow(moved) }, 0, "all went with the editor");
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
+    }
+
+    /// How deep the procedure below is in calling itself, and the deepest it got.
+    static NESTED: AtomicUsize = AtomicUsize::new(0);
+    static MOST_NESTED: AtomicUsize = AtomicUsize::new(0);
+    /// The one procedure a plugin kept from before its own, for all its text fields.
+    static KEPT: AtomicIsize = AtomicIsize::new(0);
+
+    /// A plugin's procedure before its text fields. It stops after 50, where a real one goes on until the stack is full.
+    unsafe extern "system" fn plugin_field(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        let depth = NESTED.fetch_add(1, Ordering::Relaxed) + 1;
+        MOST_NESTED.fetch_max(depth, Ordering::Relaxed);
+        let answer = if depth < 50 {
+            // SAFETY: `KEPT` holds what Windows gave for a field of the same class, or null; the arguments are this procedure's.
+            unsafe { CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(KEPT.load(Ordering::Relaxed)), h, msg, w, l) }
+        } else {
+            0
+        };
+        NESTED.fetch_sub(1, Ordering::Relaxed);
+        answer
+    }
+
+    /// Text fields keep working in a plugin that puts its procedure before all of them and keeps the one it found in a
+    /// single place, as Windows' documentation shows: in the editor, in a dialog of its own, and when it puts it back.
+    #[test]
+    fn a_plugin_that_keeps_one_procedure_for_all_its_text_fields_can_still_use_them() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, WM_CHAR, WS_CHILD, WS_EX_NOPARENTNOTIFY, WS_POPUP};
+        std::thread::Builder::new()
+            .name("main".into())
+            .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
+                // A field of the plugin's own class, made from Windows' one.
+                let of_plugin = wide("sc-plugin-field");
+                // SAFETY: the names outlive the calls, and the class description is written before it is read.
+                unsafe {
+                    let mut c: WNDCLASSEXW = std::mem::zeroed();
+                    c.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+                    assert_ne!(GetClassInfoExW(std::ptr::null_mut(), w!("EDIT"), &mut c), 0, "Windows' text field");
+                    c.style &= !CS_GLOBALCLASS;
+                    c.hInstance = GetModuleHandleW(std::ptr::null());
+                    c.lpszClassName = of_plugin.as_ptr();
+                    assert_ne!(RegisterClassExW(&c), 0, "a window class");
+                }
+                let field = |class: PCWSTR, parent: HWND, quiet: bool| {
+                    let style = if parent.is_null() { WS_POPUP } else { WS_CHILD };
+                    let extended = if quiet { WS_EX_NOPARENTNOTIFY } else { 0 };
+                    let (none, nobody) = (std::ptr::null(), std::ptr::null_mut());
+                    // SAFETY: the class name outlives the call; the parent is null or a live window of this thread.
+                    let h = unsafe {
+                        CreateWindowExW(extended, class, none, style, 0, 0, 90, 20, parent, nobody, GetModuleHandleW(none), std::ptr::null())
+                    };
+                    assert!(!h.is_null(), "a text field");
+                    h
+                };
+                // The plugin puts its procedure before a field and keeps the one it found.
+                let take = |h: HWND| {
+                    // SAFETY: a live window of this thread; the procedure lives as long as the test binary.
+                    let found = unsafe { SetWindowLongPtrW(h, GWLP_WNDPROC, plugin_field as *const () as isize) };
+                    KEPT.store(found, Ordering::Relaxed);
+                };
+                // How deep the plugin's procedure gets for one letter, and how many letters the field then holds.
+                let typed = |h: HWND| {
+                    MOST_NESTED.store(0, Ordering::Relaxed);
+                    // SAFETY: a live window of this thread.
+                    unsafe { SendMessageW(h, WM_CHAR, usize::from(b'a'), 1) };
+                    // Read first: asking for the length goes through the procedure too.
+                    let deep = MOST_NESTED.load(Ordering::Relaxed);
+                    // SAFETY: as above.
+                    (deep, unsafe { GetWindowTextLengthW(h) })
+                };
+                let window = HostWindow::new("Editor", 200.0, 100.0).expect("window");
+                for (class, which) in [(w!("EDIT"), "Windows' own field"), (of_plugin.as_ptr(), "the plugin's own field")] {
+                    let inside = field(class, window.raw(), false);
+                    take(inside);
+                    let dialog = field(class, std::ptr::null_mut(), false);
+                    // SAFETY: a live window of this thread; the procedure lives as long as the test binary.
+                    unsafe { SetWindowLongPtrW(dialog, GWLP_WNDPROC, plugin_field as *const () as isize) };
+                    assert_eq!((typed(dialog), typed(inside)), ((1, 1), (1, 1)), "{which} in a dialog outside the editor");
+                    // SAFETY: a live window of this thread.
+                    unsafe { DestroyWindow(dialog) };
+                }
+                // From a dialog template: it doesn't tell the editor that it was made, so a frame finds it later.
+                let quiet = field(w!("EDIT"), window.raw(), true);
+                take(quiet);
+                window.service();
+                take(field(w!("EDIT"), window.raw(), false));
+                assert_eq!(typed(quiet), (1, 1), "a field the editor learns about later, once there is another one");
+                // A plugin that looks whether its procedure is still the first, and puts it back if not.
+                let checked = field(w!("EDIT"), window.raw(), true);
+                take(checked);
+                window.service();
+                // SAFETY: a live window of this thread; only reads.
+                if unsafe { GetWindowLongPtrW(checked, GWLP_WNDPROC) } != plugin_field as *const () as isize {
+                    take(checked);
+                }
+                assert_eq!(typed(checked), (1, 1), "a field whose procedure the plugin puts back");
+                window.close();
             })
             .expect("spawn")
             .join()
