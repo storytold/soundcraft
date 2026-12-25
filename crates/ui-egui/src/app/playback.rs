@@ -374,10 +374,14 @@ impl SoundApp {
                 self.recent_changed = true;
             }
         }
+        let no_input = || crate::localization::text("no audio input device").to_string();
+        if self.recorder.is_none() {
+            return Err(no_input());
+        }
         // Takes recorded into a Media Folder don't need a folder for a session never saved, so
         // without an autosave folder no temporary one is made for them.
         let unsaved_dir = if media_folder.is_some() && self.autosave_dir.is_none() { std::path::PathBuf::new() } else { self.unsaved_media_dir()? };
-        let Some(r) = &mut self.recorder else { return Err(crate::localization::text("no audio input device").into()) };
+        let r = self.recorder.as_mut().ok_or_else(no_input)?;
         // A replacement input is not what the tracks' input routes were set for: a track on a channel
         // it does not have would record another one, wrapped into its range, and the take could not be
         // put right afterwards. (An input the user chose, or the default, keeps that wrapping.)
@@ -2706,6 +2710,16 @@ mod tests {
         assert!(a.is_dir());
         assert_eq!(app.fallback_take_dir().unwrap(), a, "the same folder for the rest of the run");
         let _ = std::fs::remove_dir_all(&a);
+    }
+
+    #[test]
+    fn a_recording_refused_without_an_input_makes_no_folder() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Vox", "kind": "audio", "format": "mono"})).unwrap();
+        app.run("mix.record_arm", json!({"value": true})).unwrap();
+        app.start_recording(None);
+        assert!(app.ui.status.contains("no audio input device"), "{}", app.ui.status);
+        assert_eq!(app.fallback_take_dir, None);
     }
 
     /// An instrument track recording MIDI from 192 000, half a second into the pass, with a note

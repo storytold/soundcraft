@@ -993,7 +993,11 @@ fn write_score(e: &mut Engine, p: &Value, id: &str, svg: bool) -> Result<Value> 
             refuse_replacing(e, id, std::path::Path::new(path), p)?;
             path.to_string()
         }
-        None => std::env::temp_dir().join(format!("{}.{ext}", crate::io::sanitize_name(&setup.title))).to_string_lossy().to_string(),
+        None => {
+            let name = format!("{}.{ext}", crate::io::sanitize_name(&setup.title));
+            // The browser has no folders: `write_file` hands the file over by its name there.
+            if cfg!(target_arch = "wasm32") { name } else { std::env::temp_dir().join(name).to_string_lossy().to_string() }
+        }
     };
     crate::io::write_file(&path, text.as_bytes())?;
     e.wrote_other_session(std::path::Path::new(&path));
