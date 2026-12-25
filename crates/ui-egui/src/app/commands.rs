@@ -291,6 +291,7 @@ impl SoundApp {
             self.ops.forget_offset_drag();
         }
         let stored = self.store_moved_plugin_states(id, &params)?;
+        let mut unread = Vec::new();
         if !stored && stores_plugin_settings(id) {
             // Third-party plugins keep state the session can't see: store it first, so it is
             // saved and heard however the command was reached. An edit made in a plugin's editor
@@ -298,7 +299,7 @@ impl SoundApp {
             // the newer state.
             self.editor_poll_due = true;
             self.apply_editor_edits();
-            self.capture_plugin_states();
+            unread = self.capture_plugin_states_checked();
         } else {
             // A copy is made from the stored state, and Undo brings a replaced or removed plugin
             // back with it.
@@ -413,6 +414,7 @@ impl SoundApp {
                     self.dialogs.history_moved();
                 }
                 bounce::explain_what_is_missing(self, &v);
+                self.report_settings_not_saved(id, &unread, &mut v);
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
                     "edit.paste" => self.announce_paste(&v),

@@ -195,6 +195,8 @@ pub(crate) struct Strip {
     pub(crate) align: DelayLine,
     pub(crate) align_pre: DelayLine,
     pub(crate) out_extra: DelayLine,
+    /// The extra delay of each send slot to the main mix or an output path (see `route_wait`).
+    pub(crate) send_extra: Vec<DelayLine>,
     /// The last block ended on this track's live input, so its delay lines hold that input: when
     /// the track stops hearing it ([`listens`]), the lines are emptied ([`Strip::forget_delay`]). A
     /// block that ended on its clips leaves this false, so the clip audio in the lines plays out.
@@ -332,6 +334,7 @@ impl Strip {
         self.align.clear();
         self.align_pre.clear();
         self.out_extra.clear();
+        self.send_extra.iter_mut().for_each(DelayLine::clear);
     }
 
     /// Every buffer a block of `mb` frames in `ch` channels needs, also those a pre-fader send or delay compensation
@@ -374,6 +377,7 @@ impl Strip {
             align: DelayLine::default(),
             align_pre: DelayLine::default(),
             out_extra: DelayLine::default(),
+            send_extra: Vec::new(),
             listening: false,
             outbuf: Vec::new(),
             lfe: super::lfe::LfeFeeds::new(),
