@@ -477,6 +477,34 @@ fn bounce_preserves_a_file_published_by_another_job() {
 }
 
 #[test]
+fn a_cancelled_second_bounce_does_not_disturb_the_first_to_the_same_path() {
+    let e = soundcraft_engine::demo::demo_engine();
+    let s = e.session();
+    let dir = scratch("bounce-overlap");
+    let (reference_dir, target_dir) = (dir.join("reference"), dir.join("target"));
+    std::fs::create_dir_all(&reference_dir).unwrap();
+    std::fs::create_dir_all(&target_dir).unwrap();
+    let r = Range::new(s.sample_rate.samples(10.0), s.sample_rate.samples(11.0));
+    let job = |path: &std::path::Path| Bounce::new(e.session_arc(), path, r, &EncodeOptions::default(), None, false, false).unwrap();
+    let reference = reference_dir.join("Mix.wav");
+    job(&reference).run().unwrap();
+    let path = target_dir.join("Mix.wav");
+    let mut first = job(&path);
+    for _ in 0..4 {
+        assert_eq!(first.step(|| false).unwrap(), None);
+    }
+    let mut second = job(&path);
+    assert_eq!(second.step(|| false).unwrap(), None);
+    drop(second);
+    assert!(!path.exists());
+    assert_eq!(bounce_entries(&target_dir), 1, "only the first bounce's staging is left");
+    first.run().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), std::fs::read(&reference).unwrap());
+    assert_eq!(bounce_entries(&target_dir), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn bounce_leaves_a_session_media_destination_reserved() {
     let mut e = soundcraft_engine::demo::demo_engine();
     let dir = scratch("bounce-reserved");

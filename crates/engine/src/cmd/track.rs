@@ -151,7 +151,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Change Track Width",
             ["Track", "Change Track Width"],
             None,
-            "{tracks?, format: mono|stereo|…}",
+            "{tracks?, format: mono|stereo|…} — between mono and stereo the pan and its automation stay in place",
             has_selection,
             change_width
         ),
@@ -1385,7 +1385,7 @@ fn flag(
 }
 
 /// A routing folder owns its summing bus; never reuse a user bus with the same name.
-fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
+pub(super) fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
     for suffix in 1..=s.busses.len().saturating_add(2) {
         let candidate = if suffix == 1 { base.to_string() } else { format!("{base} {suffix}") };
         if !s.busses.iter().any(|bus| bus.name == candidate && Some(bus.id) != own) {
@@ -1604,19 +1604,34 @@ fn remove_from_folder(e: &mut Engine, p: &Value) -> Result<Value> {
 fn change_width(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.change_width", p)?;
     let f = str_param(p, "format").and_then(ChannelFormat::from_id).ok_or_else(|| bad("track.change_width", "`format` required"))?;
+    // Nothing changes when every track has the width already (or is missing): no revision, no Undo step.
+    if tracks.iter().all(|t| e.session().track(*t).is_none_or(|tr| tr.format == f)) {
+        return Ok(json!({"format": f}));
+    }
+    let before = e.session_arc();
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
             set_width(tr, f);
         }
     }
+    e.replace_rewidened_states(&before);
     Ok(json!({"format": f}))
 }
 
-/// Gives the track width `f`, with that width's default pan.
+/// Gives the track width `f`. Between mono and stereo the pan and its automation keep their place; the other widths take
+/// their default pan.
 pub(super) fn set_width(tr: &mut soundcraft_model::Track, f: ChannelFormat) {
+    if tr.format == f {
+        return;
+    }
+    let pan = match (tr.format, f) {
+        (ChannelFormat::Mono, ChannelFormat::Stereo) => super::width_pan::to_stereo(tr),
+        (ChannelFormat::Stereo, ChannelFormat::Mono) => super::width_pan::to_mono(tr),
+        _ => soundcraft_model::Mixer::new(f).pan,
+    };
     tr.format = f;
-    tr.mixer.pan = soundcraft_model::Mixer::new(f).pan;
+    tr.mixer.pan = pan;
 }
 
 /// The nearest ancestor folder of `folder` that is not itself being deleted (walks at most 64 levels).

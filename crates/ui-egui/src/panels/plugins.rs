@@ -127,13 +127,21 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 if !instrument {
                     ui.label(egui::RichText::new(&ins.preset).color(Tokens::current().text_dim));
                     let label = crate::localization::text(if ins.bypass { "BYPASSED" } else { "Bypass" });
-                    if ui.button(label).clicked() {
+                    let bypass = ui.button(label);
+                    bypass.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), ins.bypass, label));
+                    if bypass.clicked() {
                         let _ = app.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
                     }
                     let presets = crate::widgets::menu_with_a_field(ui, crate::localization::text("Presets v"), |ui| {
                         popups.push((ui.layer_id(), at));
                         preset_menu(app, ui, tid, slot, info, &ins);
                         ui.will_parent_close()
+                    });
+                    // Read after the menu was shown: a click that closed it this frame has already said so.
+                    let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&presets.response));
+                    ui.ctx().accesskit_node_builder(presets.response.id, |node| {
+                        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+                        node.set_expanded(menu_open);
                     });
                     // An item that closed the menu had the focus: it goes back to the menu's button.
                     if presets.inner == Some(true) {
@@ -265,19 +273,26 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         };
                         // The grid cell's painted label is not an accesskit name; tie the
                         // combo box or slider to it so screen readers and label queries find it.
-                        resp.labelled_by(label.id);
+                        let resp = resp.labelled_by(label.id);
                         // A built-in continuous parameter's value takes typed text. A third-party
                         // plugin's keeps the plugin's own readout, and so does a whole-number one
                         // (the sampler's notes, read by name, and velocities), which takes no fraction.
                         let whole = instrument && crate::sampler_window::whole_number(&ins.plugin, p.id);
                         let typed = p.choices.is_empty() && p.unit != soundcraft_dsp::Unit::Toggle && localize_params && !whole;
                         let x = edit_param(app, ui, &at_param, p, label_text, [v, x], typed.then_some(None));
-                        if !typed {
+                        if typed {
+                            // The field beside the slider writes the region's decimal mark, so the slider says it too.
+                            let decimal = craft_ui::runtime::env::Env::of(ui).units().reader(None).decimal_separator();
+                            crate::widgets::say_value(&resp, || p.format(x).replace('.', decimal.encode_utf8(&mut [0; 4])));
+                        } else {
                             let shown = if instrument {
                                 crate::sampler_window::format_param(&ins.plugin, p, x)
                             } else {
                                 app.player().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
                             };
+                            if p.choices.is_empty() {
+                                crate::widgets::say_value(&resp, || shown.clone());
+                            }
                             ui.label(egui::RichText::new(shown).font(mono(11.0)));
                         }
                         ui.end_row();

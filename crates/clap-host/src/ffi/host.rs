@@ -1,5 +1,5 @@
 use super::{
-    AtomicBool, AtomicU64, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_LOG, CLAP_EXT_PARAMS, CLAP_EXT_STATE, CLAP_LOG_ERROR, CLAP_LOG_FATAL,
+    AtomicBool, AtomicU8, AtomicU64, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_LOG, CLAP_EXT_PARAMS, CLAP_EXT_STATE, CLAP_LOG_ERROR, CLAP_LOG_FATAL,
     CLAP_LOG_WARNING, CStr, EDIT_CAP, Mutex, Ordering, c_char, c_void, clap_host, clap_host_gui, clap_host_latency, clap_host_log, clap_host_params,
     clap_host_state, clap_id, clap_log_severity, clap_param_clear_flags, clap_param_rescan_flags, read_cstr,
 };
@@ -7,6 +7,11 @@ use super::{
 use super::{CLAP_EXT_POSIX_FD_SUPPORT, CLAP_EXT_TIMER_SUPPORT, clap_host_posix_fd_support, clap_host_timer_support};
 
 // ---- host side -----------------------------------------------------------------------------
+
+/// `gui_closed`: the floating window was closed.
+pub(super) const GUI_CLOSED: u8 = 1;
+/// `gui_closed`: the plugin lost its GUI, which is still to be destroyed.
+pub(super) const GUI_DESTROYED: u8 = 2;
 
 /// Flags the plugin raises through the host callbacks (any thread).
 pub(crate) struct HostState {
@@ -20,8 +25,8 @@ pub(crate) struct HostState {
     /// `clap_host_state.mark_dirty`.
     pub dirty: AtomicBool,
     /// `clap_host_gui` requests, serviced by the editor's `idle` on the main thread.
-    pub gui_closed: AtomicBool,
-    pub gui_destroyed: AtomicBool,
+    /// 0, `GUI_CLOSED` or `GUI_DESTROYED`: one value, so a notice from another thread is never seen half done.
+    pub gui_closed: AtomicU8,
     pub gui_show: AtomicBool,
     pub gui_hide: AtomicBool,
     /// A size an embedded editor asked for (`width << 32 | height`; 0 = none pending).
@@ -47,8 +52,7 @@ impl Default for HostState {
             params_rescan: AtomicBool::new(false),
             activation: super::activation::Activation::default(),
             dirty: AtomicBool::new(false),
-            gui_closed: AtomicBool::new(false),
-            gui_destroyed: AtomicBool::new(false),
+            gui_closed: AtomicU8::new(0),
             gui_show: AtomicBool::new(false),
             gui_hide: AtomicBool::new(false),
             gui_resize: AtomicU64::new(0),
@@ -204,10 +208,8 @@ unsafe extern "C" fn host_gui_request_hide(host: *const clap_host) -> bool {
 unsafe extern "C" fn host_gui_closed(host: *const clap_host, was_destroyed: bool) {
     // SAFETY: the plugin passes back the host pointer we gave it.
     if let Some(s) = unsafe { state(host) } {
-        if was_destroyed {
-            s.gui_destroyed.store(true, Ordering::Relaxed);
-        }
-        s.gui_closed.store(true, Ordering::Relaxed);
+        // The higher of the two stays: a later plain close doesn't undo a lost GUI.
+        s.gui_closed.fetch_max(if was_destroyed { GUI_DESTROYED } else { GUI_CLOSED }, Ordering::Relaxed);
     }
 }
 
