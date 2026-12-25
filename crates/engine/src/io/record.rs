@@ -541,9 +541,12 @@ fn place_take(
         let frames = i64::try_from(soundcraft_mix::source_frames(&audio)).unwrap_or(0);
         let span = Range::new(span.start, span.start.saturating_add(frames.min(span.len())));
         let name = file.name;
+        // (where the file's first sample was recorded: a clip cut from it counts on from there)
+        let stamp = super::time_stamp(s, start.saturating_add(span.start), s.sample_rate);
         let src = add_source_audio(s, &name, audio, Some(&file.path.to_string_lossy()), FileFormat::Wav);
         if let Some(x) = s.sources.last_mut() {
             x.unsaved = file.unsaved;
+            x.time_reference = stamp.time_reference;
             if let Some(link) = file.link {
                 x.name.clone_from(&name);
                 link.attach(x);
@@ -556,7 +559,7 @@ fn place_take(
         if index > 0
             && let Some(t) = s.track_mut(tid)
         {
-            t.playlists.push(soundcraft_model::Playlist::new(format!("{}.{:02}", t.name, t.playlists.len() + 1)));
+            t.playlists.push(soundcraft_model::Playlist::new(crate::cmd::more_util::new_playlist_name(t)));
             let last = t.playlists.len() - 1;
             crate::cmd::more_util::activate_playlist(s, tid, last);
         }
@@ -620,7 +623,7 @@ pub fn live_span(start: Samples, pass: Option<Samples>, punch: Option<Range>, le
 
 #[cfg(test)]
 mod record_tests {
-    use super::super::plan_takes;
+    use super::super::{plan_takes, track_beyond_input};
     use super::*;
     use serde_json::json;
 
@@ -636,6 +639,31 @@ mod record_tests {
         bytes.extend((0..frames).flat_map(|i| (i as f32 / frames as f32 - 0.5).to_le_bytes()));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
+    }
+
+    /// A replacement input (a fallback) must be refused for a track on a channel it does not have,
+    /// which `plan_takes` would wrap into the device's range (a mono input records its one channel
+    /// for a track on "In 3").
+    #[test]
+    fn a_track_on_a_channel_the_input_lacks_is_found() {
+        let mut e = Engine::default();
+        assert_eq!(track_beyond_input(&e, 1), None, "no track is armed");
+        let vox = armed(&mut e, "Vox", "mono", "In 3");
+        assert_eq!(plan_takes(&e, &std::env::temp_dir(), 1).unwrap()[0].1, vec![0], "wrapped onto the one channel");
+        assert_eq!(track_beyond_input(&e, 1), Some(("Vox".to_string(), 3)));
+        assert_eq!(track_beyond_input(&e, 2), Some(("Vox".to_string(), 3)));
+        assert_eq!(track_beyond_input(&e, 3), None, "exactly the channels it needs");
+        // A stereo track on In 2-3 needs three channels too.
+        e.execute("mix.record_arm", &json!({"tracks": [vox.0], "value": false})).unwrap();
+        armed(&mut e, "Gtr", "stereo", "In 2-3");
+        assert_eq!(track_beyond_input(&e, 2), Some(("Gtr".to_string(), 3)));
+        assert_eq!(track_beyond_input(&e, 3), None);
+        // A track with no input records silence and needs no channel.
+        let silent = armed(&mut e, "Quiet", "mono", "In 1");
+        let gtr = e.session().tracks[1].id;
+        e.execute("mix.record_arm", &json!({"tracks": [gtr.0], "value": false})).unwrap();
+        e.execute("track.input", &json!({"tracks": [silent.0], "input": "none"})).unwrap();
+        assert_eq!(track_beyond_input(&e, 1), None);
     }
 
     #[test]
@@ -1044,6 +1072,39 @@ mod record_tests {
         place_recording(&mut e, &plan, takes);
         assert_eq!(passes(&e, vox), [vec![("Vox_01".into(), 1_800, 200, 800), ("Vox_01-2".into(), 2_000, 200, 0)]]);
         assert_eq!(e.session().sources.len(), sources + 2, "the third file holds nothing inside the punch");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each file of a take has the timecode its first sample was recorded at, so a clip moved away can
+    /// go back: the stamp and the clip's place in the file give its position. This also holds after a
+    /// pre-roll, where the file starts earlier than the clip, for the first pass of a loop, and for an
+    /// input at another rate than the session's.
+    #[test]
+    fn a_take_is_stamped_with_where_it_was_recorded() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-stamp-{}", std::process::id()));
+        let selection = Some(Range::new(96_300, 97_300));
+        for (rate, pass, punch) in [(48_000, None, None), (48_000, None, selection), (48_000, Some(1_000), selection), (44_100, None, None)] {
+            let _ = std::fs::remove_dir_all(&dir);
+            let first = dir.join("Audio Files/Vox_01.wav");
+            let files = [first.clone(), take_part(&first, 2)];
+            std::fs::create_dir_all(dir.join("Audio Files")).unwrap();
+            for f in &files {
+                std::fs::write(f, [craft_audio::wav_float_header(rate, 1, 800).unwrap(), vec![0; 3_200]].concat()).unwrap();
+            }
+            let mut e = Engine::default();
+            let vox = armed(&mut e, "Vox", "mono", "In 1");
+            e.execute("setup.current_timecode", &json!({"timecode": "01:00:00:00"})).unwrap();
+            let plan = Recording { start: 96_000, pass, punch, rate, takes: Vec::new() };
+            place_recording(&mut e, &plan, files.iter().map(|f| (vox, f.clone())).collect());
+            let s = e.session();
+            assert_eq!(s.format_position(0, soundcraft_time::TimeFormat::Timecode), "01:00:00:00");
+            let clips = &s.track(vox).unwrap().playlists[0].clips;
+            assert_eq!(clips.len(), 2, "one from each file");
+            for c in clips {
+                let stamp = s.source(c.source().unwrap()).unwrap().time_reference;
+                assert_eq!(stamp as i64 - s.timecode_start + c.source_offset(), c.start, "{} at {rate} Hz, {pass:?}, {punch:?}", c.name);
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

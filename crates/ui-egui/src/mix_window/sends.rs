@@ -416,7 +416,7 @@ pub(super) fn dragged_send_db(db: f32, dy: f32, fine: bool) -> f32 {
 
 /// What an [`editable_readout`] shows and how a typed value is parsed.
 pub(crate) struct Readout<'a> {
-    /// Accessible name of the text field shown while editing.
+    /// Accessible name of the text field shown while editing, and what the button that opens it is named for.
     pub(crate) name: &'a str,
     /// The value painted while not editing.
     pub(crate) display: &'a str,
@@ -436,12 +436,26 @@ pub(crate) fn editable_readout(ui: &mut Ui, r: Rect, id: egui::Id, readout: Read
     let active_id = id.with("active");
     let text_id = id.with("text");
     let typed_id = id.with("typed");
+    let by_key_id = id.with("by_key");
     let mut active: bool = ui.data(|d| d.get_temp(active_id)).unwrap_or(false);
+    // A held Enter counts once: its repeats neither close the field it opened nor open the one it closed.
+    if active || ui.memory(|m| m.has_focus(id)) {
+        ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: true, .. })));
+    }
     let mut started = false;
     let mut response = None;
     let mut value = None;
     if !active {
         let resp = ui.interact(r, id, Sense::click_and_drag());
+        // A button that opens the text field, so its name can be told from the field's and the fader's.
+        resp.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), crate::localized_format!("Type {name}", name = name));
+            info.current_text_value = Some(display.to_owned());
+            info
+        });
+        if resp.has_focus() {
+            crate::widgets::focus_ring(ui.painter(), r);
+        }
         let alt = ui.input(|i| i.modifiers.alt);
         if resp.clicked() && alt {
             value = Some(reset);
@@ -449,9 +463,11 @@ pub(crate) fn editable_readout(ui: &mut Ui, r: Rect, id: egui::Id, readout: Read
         if resp.clicked() && !alt && !resp.double_clicked() {
             active = true;
             started = true;
+            let by_key = !resp.clicked_by(egui::PointerButton::Primary);
             ui.data_mut(|d| {
                 d.insert_temp(text_id, edit_initial.to_string());
                 d.insert_temp(typed_id, false);
+                d.insert_temp(by_key_id, by_key);
             });
         } else {
             ui.painter().with_clip_rect(r).text(r.center(), Align2::CENTER_CENTER, display, regular(9.0), t.counter_text);
@@ -473,7 +489,8 @@ pub(crate) fn editable_readout(ui: &mut Ui, r: Rect, id: egui::Id, readout: Read
             edit_resp.request_focus();
         }
         let typed = edit_resp.changed() || ui.data(|d| d.get_temp(typed_id)).unwrap_or(false);
-        let (enter, escape) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        // The Enter that opened the field doesn't also close it.
+        let (enter, escape) = ui.input(|i| (!started && i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
         if escape {
             active = false;
         } else if (enter && edit_resp.has_focus()) || edit_resp.lost_focus() {
@@ -486,6 +503,12 @@ pub(crate) fn editable_readout(ui: &mut Ui, r: Rect, id: egui::Id, readout: Read
             }
         } else if !started && !edit_resp.has_focus() {
             active = false;
+        }
+        // Opened from the keyboard, Enter and Escape go back to the button. After a click the keys are the session's again.
+        if !active && (enter || escape) && ui.data(|d| d.get_temp(by_key_id)).unwrap_or(false) {
+            // A popup around the button stays open.
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            ui.memory_mut(|m| m.request_focus(id));
         }
         ui.data_mut(|d| {
             d.insert_temp(text_id, text);
