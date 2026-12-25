@@ -170,6 +170,19 @@ fn heard(s: &Session, track: TrackId) -> impl Iterator<Item = TrackId> {
     std::iter::once(track).chain(freeze_feeds(s, track))
 }
 
+/// Whether what `track` plays has the very same audio in `a` and `b`. Undo gives a source's number
+/// back, so other audio can have it by now.
+fn same_audio(a: &Session, b: &Session, track: TrackId) -> bool {
+    let played = heard(a, track).filter_map(|t| a.track(t)).flat_map(|t| {
+        let clips = t.clips().iter().filter_map(|c| c.source());
+        clips.chain(crate::plugin_sources(t)).chain(frozen_source(a, t))
+    });
+    played.into_iter().all(|id| match (a.pool.get(id), b.pool.get(id)) {
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        (x, y) => x.is_none() && y.is_none(),
+    })
+}
+
 /// The tracks a freeze holds the sound of: the frozen ones and what feeds them.
 pub(crate) fn held(s: &Session, is_frozen: impl Fn(&Track) -> bool) -> BTreeSet<TrackId> {
     s.tracks.iter().filter(|t| is_frozen(t)).flat_map(|t| heard(s, t.id)).collect()
@@ -214,7 +227,9 @@ pub(crate) fn command(e: &mut Engine, p: &Value) -> Result<Value> {
         return Ok(json!({"value": false, "tracks": tracks}));
     }
     let Some(mut job) = FreezeJob::new(e, p)? else { return Ok(json!({"value": true, "tracks": []})) };
-    let fits = |r: &RenderedFreeze| r.asked == job.asked && job.asked.iter().all(|id| same_freeze(&r.session, e.session(), *id));
+    let fits = |r: &RenderedFreeze| {
+        r.asked == job.asked && job.asked.iter().all(|id| same_freeze(&r.session, e.session(), *id) && same_audio(&r.session, e.session(), *id))
+    };
     let rendered = match offered {
         Some(r) if fits(&r) => r,
         // Rendering it all again here would hold up the window the render was made behind.

@@ -312,6 +312,7 @@ fn a_width_change_tried_again_still_goes_back_to_the_settings_the_plugin_takes()
     player.set_state_reader(vox, 0, Box::new(|| Some(vec![0xff; 16])));
     player.set_state_reader(vox, 1, Box::new(|| Some(vec![0; b64::MAX_DECODED_BYTES + 3])));
     assert!(app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).is_err());
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(vec![0xfe; 16])));
     app.player().unwrap().set_state_reader(vox, 1, Box::new(|| Some(gain_state(1.5))));
     app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
     h.run_steps(2);
@@ -427,4 +428,209 @@ fn a_choice_in_the_plugins_window_stays_with_the_steps_after_the_knob() {
     }
     assert_eq!(live(&app)[8..], 1.0f64.to_le_bytes());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plugin whose settings can't be read would go on with older ones at the new width.
+#[test]
+fn a_width_change_waits_for_plugin_settings_that_can_be_read() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-width-unread-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions(&dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    next_frame(&app);
+    let vox = app.engine.session().tracks[0].id;
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| None));
+    let before = app.engine.session_arc();
+    assert!(app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).is_err());
+    assert_eq!(app.engine.session().tracks, before.tracks);
+    assert!(!app.ui.status.is_empty() && app.ui.announcement == app.ui.status, "screen readers hear why");
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(gain_state(1.5))));
+    app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
+    next_frame(&app);
+    assert_eq!(live(&app), gain_state(1.5));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plugin that never gives its settings, and has none in the session, has none to lose.
+#[test]
+fn a_plugin_that_never_gives_its_settings_does_not_hold_a_width_change_back() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-never-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions(&dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    app.run("mix.insert", json!({"track": "Vox", "slot": "b", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    next_frame(&app);
+    let vox = app.engine.session().tracks[0].id;
+    let player = app.player().unwrap();
+    player.set_state_reader(vox, 0, Box::new(|| Some(gain_state(1.5))));
+    player.set_state_reader(vox, 1, Box::new(|| None));
+    assert_eq!(app.engine.session().tracks[0].mixer.inserts[1].as_ref().unwrap().state_bytes(), None);
+    app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
+    next_frame(&app);
+    assert_eq!(app.engine.session().tracks[0].format, soundcraft_model::ChannelFormat::Mono);
+    let beside = app.player().unwrap().capture_states().into_iter().find(|(_, slot, _)| *slot == 0).unwrap();
+    assert_eq!(beside.2, gain_state(1.5), "the plugin beside it keeps its settings");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plugin that makes a mono aux stereo has the aux's other plugins made again, as a width change does.
+#[test]
+fn a_plugin_that_refuses_its_own_settings_on_a_widened_aux_goes_back_to_the_stored_ones() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-widened-{}", std::process::id()));
+    let inserted = json!({"track": "Verb", "slot": "b", "plugin": "plate_reverb"});
+    let dragged = json!({"track": "Other", "slot": "a", "to_track": "Verb", "to_slot": "b"});
+    for (id, params) in [("mix.insert", inserted), ("mix.insert_transfer", dragged)] {
+        let (mut app, [first, _]) = two_sessions_with(&dir, |e, gain| {
+            e.execute("track.new", &json!({"name": "Verb", "kind": "aux", "format": "mono"})).unwrap();
+            e.execute("mix.insert", &json!({"track": "Verb", "slot": "a", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+            e.execute("mix.insert_state", &json!({"track": "Verb", "slot": "a", "state": b64::encode(&gain_state(gain))})).unwrap();
+            e.execute("track.new", &json!({"name": "Other", "kind": "aux", "format": "stereo"})).unwrap();
+            e.execute("mix.insert", &json!({"track": "Other", "slot": "a", "plugin": "plate_reverb"})).unwrap();
+        });
+        app.run("session.open", json!({"path": first})).unwrap();
+        let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
+        h.run_steps(2);
+        let app = h.state_mut();
+        let verb = app.engine.session().tracks[0].id;
+        let mono = app.engine.session().tracks[0].format;
+        app.player().unwrap().set_state_reader(verb, 0, Box::new(|| Some(vec![0xff; 16])));
+        app.run(id, params).unwrap();
+        assert_ne!(app.engine.session().tracks[0].format, mono, "the reverb made the aux stereo");
+        h.run_steps(2);
+        assert_eq!(live(h.state()), gain_state(0.5), "{id}");
+        h.state_mut().run("session.save", json!({})).unwrap();
+        assert_eq!(stored(h.state()), Some(gain_state(0.5)), "{id}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An instrument has a stereo output on a mono track too, so it plays on, with settings it can't give or wouldn't take back.
+#[test]
+fn a_midi_tracks_instrument_plays_on_when_the_track_gets_another_width() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-instrument-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions_with(&dir, |e, gain| {
+        e.execute("track.new", &json!({"name": "Keys", "kind": "midi", "format": "mono"})).unwrap();
+        // The gain stands in for an instrument that gives its settings.
+        let keys = e.session().tracks[0].id;
+        e.session_mut().track_mut(keys).unwrap().instrument = Some(soundcraft_model::Insert::new("clap:org.soundcraft.test.gain"));
+        e.execute("mix.insert_state", &json!({"track": "Keys", "slot": "instrument", "state": b64::encode(&gain_state(gain))})).unwrap();
+    });
+    app.run("session.open", json!({"path": first})).unwrap();
+    next_frame(&app);
+    let keys = app.engine.session().tracks[0].id;
+    for (format, given) in [("stereo", None), ("mono", Some(vec![0xff; 16]))] {
+        let reader = given.clone();
+        app.player().unwrap().set_state_reader(keys, soundcraft_mix::INSTRUMENT_SLOT, Box::new(move || reader.clone()));
+        app.run("track.change_width", json!({"tracks": ["Keys"], "format": format})).unwrap();
+        next_frame(&app);
+        // Made again, it would answer with the settings it was made from.
+        let live = app.player().unwrap().capture_states().pop().map(|s| s.2);
+        assert_eq!(live, given, "{format}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The app with the first session open and its plugin silent when asked for its settings.
+fn with_a_silent_plugin(dir: &std::path::Path) -> SoundApp {
+    let (mut app, [first, _]) = two_sessions(dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    next_frame(&app);
+    let vox = app.engine.session().tracks[0].id;
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| None));
+    app
+}
+
+/// The status line says that the plugin on Vox was saved with older settings.
+fn told(app: &SoundApp) -> bool {
+    app.ui.status.contains("could not be read") && app.ui.status.contains("on Vox")
+}
+
+#[test]
+fn every_save_says_which_plugin_did_not_hand_over_its_settings() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-unread-{}", std::process::id()));
+    let mut app = with_a_silent_plugin(&dir);
+    for (id, params) in [
+        ("session.save", json!({})),
+        ("session.save_as", json!({"path": dir.join("As.scraft")})),
+        ("session.save_copy", json!({"path": dir.join("Copy.scraft")})),
+        ("session.save_template", json!({"path": dir.join("Template.scraft")})),
+    ] {
+        app.ui.status.clear();
+        app.ui.announcement.clear();
+        let reply = app.run(id, params).unwrap();
+        assert!(told(&app), "{id}: {:?}", app.ui.status);
+        assert_eq!(app.ui.announcement, app.ui.status, "{id}: a screen reader hears it");
+        assert_eq!(reply["unread_plugins"][0]["track"], "Vox", "{id}: {reply}");
+        assert!(reply["warning"].as_str().is_some_and(|w| w.contains("on Vox")), "{id}: {reply}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_save_that_reads_the_settings_takes_the_note_away() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-reread-{}", std::process::id()));
+    let mut app = with_a_silent_plugin(&dir);
+    app.run("session.save", json!({})).unwrap();
+    assert!(told(&app));
+    let vox = app.engine.session().tracks[0].id;
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(gain_state(1.5))));
+    let reply = app.run("session.save", json!({})).unwrap();
+    assert!(app.ui.status.is_empty(), "{:?}", app.ui.status);
+    assert!(reply.get("unread_plugins").is_none() && reply.get("warning").is_none(), "{reply}");
+    // Another message isn't the note's to clear.
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| None));
+    app.run("session.save", json!({})).unwrap();
+    app.ui.status = "Something else".into();
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(gain_state(1.5))));
+    app.run("session.save", json!({})).unwrap();
+    assert_eq!(app.ui.status, "Something else");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The note is about the session that was saved: it goes with it, and another message stays.
+#[test]
+fn the_note_goes_with_its_session() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-gone-{}", std::process::id()));
+    for (id, params) in [("session.close", json!({})), ("session.new", json!({"sample_rate": 48000}))] {
+        for other in [None, Some("Something else")] {
+            let mut app = with_a_silent_plugin(&dir);
+            app.run("session.save", json!({})).unwrap();
+            assert!(told(&app), "{id}: {:?}", app.ui.status);
+            if let Some(other) = other {
+                app.ui.status = other.into();
+            }
+            app.run(id, params.clone()).unwrap();
+            assert!(!told(&app), "{id}: {:?}", app.ui.status);
+            assert!(other.is_none_or(|other| app.ui.status == other), "{id}: {:?}", app.ui.status);
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// The save dialog closes and the window draws on: nothing puts another message over the note.
+#[test]
+fn the_note_stays_after_the_save_dialog_closes() {
+    use soundcraft_ui_egui::dialogs::Dialog;
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-note-{}", std::process::id()));
+    for id in ["session.save_as", "session.save_copy"] {
+        let mut app = with_a_silent_plugin(&dir);
+        soundcraft_ui_egui::menus::invoke_menu(&mut app, id, "");
+        let Some(Dialog::PathPrompt { path, .. }) = &mut app.dialogs.open else { panic!("no save prompt: {:?}", app.dialogs.open) };
+        *path = dir.join("Dialog.scraft").to_string_lossy().into_owned();
+        let mut h = egui_kittest::Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(3);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(20);
+        assert!(h.state().dialogs.open.is_none(), "{id}: {:?}", h.state().dialogs.open);
+        assert!(dir.join("Dialog.scraft").exists(), "{id}");
+        assert!(told(h.state()), "{id}: {:?}", h.state().ui.status);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

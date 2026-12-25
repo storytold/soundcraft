@@ -182,6 +182,57 @@ fn a_render_handed_over_is_used_only_while_it_is_right() {
     assert!(apart(&live, &mix(&e)) < 1e-4, "the edit after the render is heard");
 }
 
+/// Undo gives an import's number back, so the next one, on the same spot, has it too.
+#[test]
+fn a_freeze_of_audio_that_was_undone_is_never_played_for_the_audio_after_it() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-freeze-reused-number-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "audio", "format": "mono", "name": "Part"})).unwrap();
+    let id = track(e.session(), "Part").id;
+    let params = json!({"tracks": ["Part"], "value": true});
+    let import = |e: &mut Engine, value: f32| {
+        let path = dir.join("Part.wav");
+        let mut bytes = craft_audio::wav_float_header(48_000, 1, 20_000).unwrap();
+        bytes.extend((0..20_000).flat_map(|_| value.to_le_bytes()));
+        std::fs::write(&path, bytes).unwrap();
+        e.execute("file.import_audio", &json!({"path": path.to_string_lossy(), "track": id.0, "at": 0})).unwrap();
+        track(e.session(), "Part").clips()[0].source().unwrap()
+    };
+    let mut mixer = soundcraft_mix::MixEngine::new(48_000.0, 1_024);
+    let mut played = |e: &Engine| {
+        let mut out = vec![vec![0.0; 1_024]; 2];
+        for _ in 0..2 {
+            mixer.render(e.session(), 8_192, 1_024, &mut out);
+        }
+        out[0][1_000]
+    };
+
+    let first = import(&mut e, 0.5);
+    let live = played(&e);
+    assert!(live > 0.1);
+    e.execute("track.freeze", &params).unwrap();
+    assert!((played(&e) - live).abs() < 1e-4);
+    e.execute("edit.undo", &json!({})).unwrap();
+    // A render of the first import, handed over only once the second is there.
+    let late = rendered(&e, &params);
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(import(&mut e, -0.25), first, "the number is given again");
+    assert!((played(&e) + live / 2.0).abs() < 1e-4, "live");
+    e.offer_freeze(late);
+    let refused = e.execute("track.freeze", &params);
+    assert!((played(&e) + live / 2.0).abs() < 1e-4, "a render of the audio undone plays");
+    assert!(refused.unwrap_err().to_string().contains("while it was rendering"));
+    e.execute("track.freeze", &params).unwrap();
+    assert!(source(&e, "Part").is_some());
+    assert!((played(&e) + live / 2.0).abs() < 1e-4, "frozen");
+    e.execute("edit.undo", &json!({})).unwrap();
+    e.execute("edit.redo", &json!({})).unwrap();
+    assert!((played(&e) + live / 2.0).abs() < 1e-4, "after Redo");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn what_cannot_be_frozen_says_why_and_changes_nothing() {
     let mut e = demo_engine();
@@ -532,8 +583,12 @@ fn undo_and_redo_do_not_bring_back_a_freeze_with_other_midi_settings() {
         };
         let frozen = |e: &Engine| track(e.session(), &keys.name).frozen;
 
-        // The edit takes the freeze back, and so does Undo of the edit once the setting has changed.
+        // Set to what a track without the setting plays.
         freeze(&mut e, &keys.name);
+        set(&mut e, &as_rendered);
+        assert!(frozen(&e), "{command}: it changes nothing");
+
+        // The edit takes the freeze back, and so does Undo of the edit once the setting has changed.
         e.execute("clip.gain", &json!({"clips": [clip], "db": -6.0})).unwrap();
         assert!(!frozen(&e));
         assert!(e.undo());
@@ -568,4 +623,35 @@ fn undo_and_redo_do_not_bring_back_a_freeze_with_other_midi_settings() {
         assert!(e.undo() && e.undo());
         assert!(frozen(&e), "{command}: another track");
     }
+}
+
+/// A muted track keeps its pre-fader sends in the mix, so it gets a stem with just those. Frozen, it is that same stem.
+#[test]
+fn the_stem_of_a_muted_track_that_still_sends_is_the_same_frozen() {
+    use soundcraft_model::{ChannelFormat, Route, SendSlot, TrackKind};
+    let mut e = demo_engine();
+    let at = track(e.session(), "Kick").clips()[0].start;
+    let s = e.session_mut();
+    let bus = Route::Bus(s.add_bus("Kick Room", ChannelFormat::Stereo));
+    let room = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Kick Room"));
+    s.track_mut(room).unwrap().mixer.input = bus.clone();
+    let kick = s.track_by_name("Kick").unwrap().id;
+    let mixer = &mut s.track_mut(kick).unwrap().mixer;
+    mixer.mute = true;
+    let mut send = SendSlot::new(bus);
+    (send.pre_fader, send.level_db) = (true, 0.0);
+    mixer.sends[0] = Some(send);
+    let dir = tempfile::tempdir().unwrap();
+    let stem = |e: &Engine, folder: &str| {
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+        let files = soundcraft_engine::io::bounce_stems(e, &dir.path().join(folder).to_string_lossy(), Range::new(at, at + 48_000), &opts).unwrap();
+        let kick = files.iter().find(|f| f.ends_with(" - Kick.wav")).unwrap_or_else(|| panic!("no stem of Kick: {files:?}"));
+        craft_audio::decode(&std::fs::read(kick).unwrap(), None).unwrap().1.channels
+    };
+    let live = stem(&e, "live");
+    assert!(live.iter().flatten().any(|v| v.abs() > 0.01));
+    freeze(&mut e, "Kick");
+    assert!(apart(&live, &stem(&e, "frozen")) < 1e-4);
+    freeze(&mut e, "Kick Room");
+    assert!(apart(&live, &stem(&e, "with its return frozen")) < 1e-4);
 }

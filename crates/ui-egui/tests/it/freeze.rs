@@ -264,7 +264,15 @@ fn only_a_change_somebody_made_in_a_plugin_unfreezes_its_track() {
 
     // A value reported with no editor open, polled in a frame.
     report(&app, "Kick", vec![("7".into(), 0.5001)]);
-    let mut h = Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
+    app.player().unwrap().value_set(kick.id, 0);
+    let mut h = Harness::new_ui_state(
+        |ui, app: &mut SoundApp| {
+            // (the editors are read once per frame of the host)
+            app.raw_input_hook(ui.ctx(), &mut egui::RawInput::default());
+            app.logic(ui.ctx());
+        },
+        app,
+    );
     h.run_steps(2);
     let app = h.state_mut();
     let params = &app.engine.session().track(kick.id).unwrap().mixer.inserts[0].as_ref().unwrap().params;

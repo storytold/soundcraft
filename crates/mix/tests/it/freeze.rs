@@ -85,7 +85,7 @@ fn frozen(s: &Session, track: TrackId) -> Vec<Vec<f32>> {
     r.step(|| true).unwrap().unwrap()
 }
 
-fn freeze(s: &mut Session, track: TrackId) {
+pub(super) fn freeze(s: &mut Session, track: TrackId) {
     let mut r = FreezeRender::new(s, track).unwrap();
     let audio = r.step(|| true).unwrap().unwrap();
     let id = source(s, 1_000 + track.0, audio);
@@ -121,6 +121,35 @@ fn the_mix_sounds_the_same_with_any_of_its_tracks_frozen() {
     }
 }
 
+/// A headphone mix on its own outputs, fed by sends before and after the fader.
+#[test]
+fn a_headphone_mix_sounds_the_same_with_the_tracks_it_hears_frozen() {
+    let Song { mut s, vox, keys, .. } = song(ChannelFormat::Stereo);
+    s.outputs.push(soundcraft_model::OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Stereo });
+    for (track, pre_fader) in [(vox, false), (keys, true)] {
+        s.track_mut(track).unwrap().mixer.sends[1] = Some(SendSlot { level_db: -3.0, pre_fader, ..SendSlot::new(Route::Hardware("Phones".into())) });
+    }
+    // In blocks as long as those a freeze is made in, as plugin automation moves once per block.
+    let phones = |s: &Session| {
+        let mut e = MixEngine::new(48_000.0, 1024);
+        e.set_hardware_channels(4);
+        let (mut out, mut heard) = (vec![vec![0.0f32; 1024]; 2], vec![Vec::new(); 2]);
+        for at in (0..LEN + 4_800).step_by(1024) {
+            e.render(s, at, 1024, &mut out);
+            heard.iter_mut().zip(&e.hardware_output()[2..]).for_each(|(h, o)| h.extend_from_slice(&o[..1024]));
+        }
+        heard
+    };
+    let live = phones(&s);
+    assert!(loudest(&live) > 0.1);
+    for tracks in [vec![vox], vec![keys], vec![vox, keys]] {
+        let mut f = s.clone();
+        tracks.iter().for_each(|t| freeze(&mut f, *t));
+        let off = difference(&live, &phones(&f));
+        assert!(off < 1e-4, "{tracks:?} frozen: {off}");
+    }
+}
+
 /// The render has no delay, the live plugins do: each curve still acts on the same sound.
 #[test]
 fn automation_acts_on_the_same_sound_of_a_frozen_track_as_behind_its_plugins() {
@@ -144,6 +173,7 @@ fn automation_acts_on_the_same_sound_of_a_frozen_track_as_behind_its_plugins() {
             (track, AutoParam::Mute, [1.0, 0.0]),
             (track, AutoParam::Pan(0), [-1.0, 1.0]),
             (vca, AutoParam::Volume, db),
+            (vca, AutoParam::Mute, [1.0, 0.0]),
             (vox, AutoParam::SendLevel(0), db),
             (vox, AutoParam::SendMute(0), [1.0, 0.0]),
         ] {
@@ -253,6 +283,12 @@ fn a_track_that_may_hear_something_else_plays_live() {
     };
     assert!(live(|m| m.solo = true) > 0.01, "a solo changes what reaches the return");
     assert!(live(|m| m.input_monitor = true) > 0.01, "and so does live input");
+    // An aux on a hardware input plays it at all times.
+    let mic = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(mic).unwrap().mixer.output = s.track(verb).unwrap().mixer.input.clone();
+    assert_eq!(loudest(&mix(&s)), 0.0);
+    s.track_mut(mic).unwrap().mixer.input = Route::Hardware("In 3".into());
+    assert!(loudest(&mix(&s)) > 0.01, "also one that hears it without a button");
 }
 
 #[test]
@@ -394,6 +430,12 @@ fn a_return_frozen_while_its_fader_moves_goes_on_with_the_same_ride() {
     t.mixer.automation_mode = AutomationMode::Read;
     // Every sample of the ride has its own level, and the freeze falls into it.
     t.automation = vec![lane(AutoParam::Volume, &[(14_000, -12.0), (17_000, 0.0)])];
+    // Its VCA Master mutes it now and then on the way.
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, Some("Returns"));
+    s.track_mut(verb).unwrap().mixer.vca = Some(vca.0);
+    let v = s.track_mut(vca).unwrap();
+    v.mixer.automation_mode = AutomationMode::Read;
+    v.automation = vec![lane(AutoParam::Mute, &(0..300).map(|i| (12_000 + i * 20, (i % 2) as f32)).collect::<Vec<_>>())];
     let live = played(&mut s, false, |_, _| ());
     let audio = frozen(&s, verb);
     let render = source(&mut s, 1_000, audio);
@@ -403,6 +445,34 @@ fn a_return_frozen_while_its_fader_moves_goes_on_with_the_same_ride() {
         }
     });
     let off = difference(&live, &joined);
+    assert!(off < 1e-4, "off by {off}");
+}
+
+/// A monitored input skips delay compensation. The render that plays again after it must not.
+#[test]
+fn a_frozen_track_is_in_time_again_after_its_input_was_monitored() {
+    let Song { mut s, vox, .. } = song(ChannelFormat::Stereo);
+    // Nothing that sounds on after the input: not even a return.
+    let m = &mut s.track_mut(vox).unwrap().mixer;
+    (m.sends[0], m.input) = (None, Route::Hardware("In 1".into()));
+    freeze(&mut s, vox);
+    let mut last_blocks = |monitored: std::ops::Range<i64>| {
+        let mut e = MixEngine::new(48_000.0, 512);
+        e.input = vec![vec![0.5; 512]; 2];
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let mut last = vec![Vec::new(); 2];
+        for block in 0..40 {
+            s.track_mut(vox).unwrap().mixer.input_monitor = monitored.contains(&block);
+            e.render(&s, block * 512, 512, &mut out);
+            if block >= 27 {
+                last.iter_mut().zip(&out).for_each(|(l, o)| l.extend_from_slice(o));
+            }
+        }
+        last
+    };
+    let undisturbed = last_blocks(0..0);
+    assert!(loudest(&undisturbed) > 0.1);
+    let off = difference(&undisturbed, &last_blocks(15..25));
     assert!(off < 1e-4, "off by {off}");
 }
 
@@ -568,4 +638,37 @@ fn a_bypassed_plugins_tail_does_not_make_the_render_longer() {
     let bypassed = blocks(&s);
     assert!(played > none, "the test plugin says that it rings on");
     assert_eq!(bypassed, none);
+}
+
+/// A clip whose effects look ahead is read early, live and for a freeze: it lies where it did, and is there at once
+/// when the track plays live again, also just before the clip starts.
+#[test]
+fn a_clip_with_lookahead_stays_in_place_frozen_and_when_unfrozen_during_playback() {
+    let Song { mut s, vox, .. } = song(ChannelFormat::Stereo);
+    let start = s.track(vox).unwrap().clips()[0].start;
+    s.track_mut(vox).unwrap().mixer.inserts.iter_mut().for_each(|i| *i = None);
+    let plain = mix(&s);
+    let clip = s.track(vox).unwrap().clips()[0].id.0;
+    // (the clip effects' own gain: the compressor's would glide to its value in a mix that has just started)
+    for (param, value) in [("comp.lookahead", 10.0), ("comp.ratio", 1.0), ("gain", 6.0)] {
+        s.edit.values.insert(format!("clip_fx.{clip}.{param}"), value);
+    }
+    let live = mix(&s);
+    assert!(difference(&plain, &live) > 0.05, "the effects are heard");
+    let mut f = s.clone();
+    freeze(&mut f, vox);
+    let off = difference(&live, &mix(&f));
+    assert!(off < 1e-4, "frozen: {off}");
+
+    const N: i64 = 256;
+    for at in [start / N - 1, start / N, (start + LEN / 4) / N] {
+        let (mut stays, mut thaws) = (MixEngine::new(48_000.0, N as usize), MixEngine::new(48_000.0, N as usize));
+        let (mut a, mut b) = (vec![vec![0.0; N as usize]; 2], vec![vec![0.0; N as usize]; 2]);
+        for block in 0..at + 20 {
+            stays.render(&s, block * N, N as usize, &mut a);
+            thaws.render(if block < at { &f } else { &s }, block * N, N as usize, &mut b);
+            let off = difference(&a, &b);
+            assert!(off < 1e-4, "live again from block {at}, block {block}: {off}");
+        }
+    }
 }

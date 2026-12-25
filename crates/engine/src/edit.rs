@@ -256,17 +256,32 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
     pl.sort();
     s.auto_names = schemes;
     let count = pieces.len();
+    share_tempo(s, &pieces);
     crate::clip_effects::share(s, pieces);
     count
 }
 
-/// Split every clip on a track's active playlist at each of `points`, in one pass over the
-/// playlist: [`separate_at_if`] once per point with `|_| false` (no piece takes an Auto Rename
-/// name here), without rebuilding the playlist per point. Returns the number of splits.
+/// Gives each new piece, the second of a pair, the tempo that Conform to Tempo recorded for the clip it was cut from.
+/// Not for a warped clip: its audio was rendered at another speed, and only the clip itself can go back to the original.
+fn share_tempo(s: &mut Session, pieces: &[(ClipId, ClipId)]) {
+    for (clip, piece) in pieces {
+        if s.edit.values.contains_key(&format!("elastic.{}.src", clip.0)) {
+            continue;
+        }
+        if let Some(bpm) = s.edit.values.get(&format!("clip.bpm.{}", clip.0)).copied() {
+            s.edit.values.insert(format!("clip.bpm.{}", piece.0), bpm);
+        }
+    }
+}
+
+/// Split every audio clip on a track's active playlist at each of `points`, except time- or
+/// edit-locked ones, in one pass over the playlist: [`separate_at_if`] once per point with
+/// `|_| false` (no piece takes an Auto Rename name here), without rebuilding the playlist per
+/// point. Returns the number of splits.
 /// `points` are sorted and deduplicated first, so the source offsets of stretched audio can differ
 /// from per-point calls given in another order (each trim rounds its own adjustment).
 pub fn separate_at_points(s: &mut Session, track: TrackId, points: &[Samples]) -> usize {
-    split_at_points(s, track, points, |_| false)
+    split_at_points(s, track, points, |c| !c.is_audio() || locked(c))
 }
 
 /// [`separate_at`] at each of `points`, in one pass over the playlist: the new pieces take their Auto
@@ -313,6 +328,7 @@ fn split_at_points(s: &mut Session, track: TrackId, points: &[Samples], skip: im
     }
     pl.clips = out;
     pl.sort();
+    share_tempo(s, &pieces);
     crate::clip_effects::share(s, pieces);
     n_split
 }
@@ -481,14 +497,108 @@ fn take_out_clips(s: &mut Session, ids: &[ClipId], shuffle: bool) -> usize {
     n
 }
 
-/// Copy the material inside `range` (clips trimmed to the range), relative to `range.start`.
+/// `c` with each crossfade fade that an edge of `range` cuts turned into points on its clip gain line, to be
+/// trimmed to the range; None when the range cuts none. `clips` are the clips of the playlist it comes from.
+///
+/// A [`Fade`] always runs from silence to full level over its own length, so it can't say "the rest of a longer
+/// fade": trimmed, one side of the crossfade would start or stop at full level on top of the other. A fade no
+/// other clip overlaps is left as it is.
+pub(crate) fn keep_cut_crossfades(c: &Clip, clips: &[Clip], range: Range) -> Option<Clip> {
+    if !c.is_audio() {
+        return None;
+    }
+    let cut = |span: Range| {
+        [range.start, range.end].iter().any(|at| span.start < *at && *at < span.end)
+            && clips.iter().any(|o| o.id != c.id && o.is_audio() && o.range().overlaps(&span))
+    };
+    let rises = cut(Range::new(c.start, c.start.saturating_add(c.fade_in.len)));
+    let falls = cut(Range::new(c.end().saturating_sub(c.fade_out.len), c.end()));
+    if !rises && !falls {
+        return None;
+    }
+    let mut part = c.clone();
+    if rises {
+        let fade = std::mem::take(&mut part.fade_in);
+        let len = fade.len;
+        fade_to_gain_line(&mut part, 0, len, |at| fade.gain(at as f32 / len as f32));
+    }
+    if falls {
+        let fade = std::mem::take(&mut part.fade_out);
+        let (len, end) = (fade.len, part.length);
+        fade_to_gain_line(&mut part, end.saturating_sub(len), end, |at| fade.gain(end.saturating_sub(at) as f32 / len as f32));
+    }
+    Some(part)
+}
+
+/// Add `gain` (linear, by offset from the clip start) over `from..=to` to the clip gain line of `c`, which plays
+/// straight lines in dB between its points. It gets as many points as keep it within half a percent of full level.
+fn fade_to_gain_line(c: &mut Clip, from: Samples, to: Samples, gain: impl Fn(Samples) -> f32) {
+    const PARTS: Samples = 8;
+    const NEAR: f32 = 0.005;
+    const SILENT_DB: f32 = -144.0;
+    let db = |at: Samples| {
+        let g = gain(at);
+        if g > 0.0 { (20.0 * g.log10()).max(SILENT_DB) } else { SILENT_DB }
+    };
+    let len = to.saturating_sub(from);
+    let mut at: Vec<Samples> = (0..=PARTS).map(|i| from.saturating_add(len / PARTS * i + len % PARTS * i / PARTS)).collect();
+    let mut open: Vec<(Samples, Samples)> = at.windows(2).filter_map(|w| Some((*w.first()?, *w.get(1)?))).collect();
+    while let Some((a, b)) = open.pop() {
+        let mid = a.saturating_add(b.saturating_sub(a) / 2);
+        if mid <= a {
+            continue;
+        }
+        let line = db(a) + (db(b) - db(a)) * (mid.saturating_sub(a) as f32 / b.saturating_sub(a) as f32);
+        if (10f32.powf(line / 20.0) - gain(mid)).abs() > NEAR {
+            at.push(mid);
+            open.extend([(a, mid), (mid, b)]);
+        }
+    }
+    // The line the clip has already keeps its own points.
+    at.extend(c.gain_env.iter().map(|&(t, _)| t).filter(|t| (from..=to).contains(t)));
+    at.sort_unstable();
+    at.dedup();
+    let points: Vec<(Samples, f32)> = {
+        let env_at = env_lookup(c);
+        at.into_iter().map(|t| (t, (env_at(t) + db(t)).max(SILENT_DB))).collect()
+    };
+    c.gain_env.retain(|(t, _)| !(from..=to).contains(t));
+    c.gain_env.extend(points);
+    c.gain_env.sort_by_key(|&(t, _)| t);
+}
+
+/// The value in dB of the gain line `env` at an offset, as [`Clip::env_db_at`] gives it. A line in time order is
+/// searched, so a line of many points costs one pass here and a logarithmic search per offset, not a pass per
+/// offset; any other line is read the way `env_db_at` reads it.
+fn env_lookup(c: &Clip) -> impl Fn(Samples) -> f32 + '_ {
+    let env = c.gain_env.as_slice();
+    let sorted = env.windows(2).all(|w| matches!((w.first(), w.get(1)), (Some(a), Some(b)) if a.0 <= b.0));
+    move |at| {
+        if !sorted {
+            return c.env_db_at(at);
+        }
+        let next = env.partition_point(|p| p.0 < at);
+        match (next.checked_sub(1).and_then(|i| env.get(i)), env.get(next)) {
+            (Some(&(pt, pv)), Some(&(t, v))) if t > pt => {
+                let elapsed = i128::from(at).saturating_sub(i128::from(pt));
+                let span = i128::from(t).saturating_sub(i128::from(pt));
+                pv + (v - pv) * (elapsed as f32 / span as f32)
+            }
+            (_, Some(&(_, v))) => v,
+            (prev, None) => prev.map_or(0.0, |p| p.1),
+        }
+    }
+}
+
+/// Copy the material inside `range` (clips trimmed to the range), relative to `range.start`. A crossfade that an
+/// edge of the range cuts keeps its level.
 pub fn copy_range(s: &Session, track: TrackId, range: Range) -> Vec<Clip> {
     let t = TimeCtx::of(s);
     let Some(tr) = s.track(track) else { return Vec::new() };
     let mut out = Vec::new();
     for c in tr.clips() {
         let Some(isect) = c.range().intersect(&range) else { continue };
-        let mut part = c.clone();
+        let mut part = keep_cut_crossfades(c, tr.clips(), range).unwrap_or_else(|| c.clone());
         if isect.start > part.start {
             let old = part.start;
             trim_start(&mut part, isect.start);
@@ -539,20 +649,26 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
             }
         }
     }
-    merged.sort();
+    // Not `Sequence::sort`: notes that start together on one pitch keep their order, as in `cmd::midi::sort_tracked`.
+    merged.notes.sort_by_key(|n| (n.start, n.pitch));
+    merged.ctrls.sort_by_key(|c| c.tick);
+    merged.sysex.sort_by_key(|e| e.tick);
     let id = s.new_clip_id();
     place_clip(s, track, Clip::midi(id, name, range.start, range.len(), merged));
     true
 }
 
-/// Insert `clips` (positions relative to 0) at `at`. Overwrites what's underneath unless
-/// `shuffle`, which first makes room for `length` (see [`make_room`], whose refusal it returns).
+/// Insert `clips` (positions relative to 0) at `at`. Overwrites what's underneath, from the first
+/// clip to the last with the gaps between them, unless `shuffle`, which first makes room for
+/// `length` (see [`make_room`], whose refusal it returns).
 /// Returns the ids of the new clips, in the order of `clips`: what `clips` have by their ids, such
 /// as Clip Effects, is for the caller to give them.
 pub fn paste(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip], length: Samples, shuffle: bool) -> Result<Vec<ClipId>, &'static str> {
     let length = length.max(clips.iter().map(Clip::end).max().unwrap_or(0));
     if shuffle {
         make_room(s, track, at, length)?;
+    } else if let (Some(first), Some(last)) = (clips.iter().map(|c| c.start).min(), clips.iter().map(Clip::end).max()) {
+        clear_range(s, track, Range::new(at + first, at + last), false);
     }
     let mut ids = Vec::new();
     let mut placed = Vec::new();
@@ -594,6 +710,42 @@ pub fn shift_from(s: &mut Session, track: TrackId, from: Samples, by: Samples) {
         for c in pl.clips.iter_mut().filter(|c| c.start >= from) {
             c.start = c.start.saturating_add(by);
         }
+    }
+}
+
+/// Takes the time `range` out of a lane, as Cut Time does with the clips: what comes after it moves up to its start,
+/// and what is heard on either side keeps its values. The points inside go.
+pub fn cut_time_from_lane(l: &mut AutomationLane, range: Range) {
+    let edges = (!steady_over(l, range)).then(|| (l.value_at(range.start.saturating_sub(1), 0.0), l.value_at(range.end, 0.0)));
+    l.clear_range(range.start, range.end);
+    l.shift_from(range.end, -range.len());
+    if let Some((before, after)) = edges {
+        if range.start > 0 {
+            l.set_point(range.start - 1, before);
+        }
+        l.set_point(range.start, after);
+    }
+}
+
+/// Puts the time `range` into a lane, as Insert Time does with the clips: what was at its start or later moves to its
+/// end, and what is heard on either side keeps its values. The new time has the value there was at its start.
+pub fn insert_time_in_lane(l: &mut AutomationLane, range: Range) {
+    let held = (!steady_over(l, Range::new(range.start, range.start))).then(|| l.value_at(range.start, 0.0));
+    l.shift_from(range.start, range.len());
+    if let Some(held) = held {
+        l.set_point(range.start, held);
+        l.set_point(range.end, held);
+    }
+}
+
+/// Whether a lane has no points in `range` and keeps one value from the point before it to the one after it.
+fn steady_over(l: &AutomationLane, range: Range) -> bool {
+    let before = l.points.iter().rev().find(|p| p.at < range.start);
+    let after = l.points.iter().find(|p| p.at >= range.start);
+    match (before, after) {
+        (_, Some(after)) if after.at < range.end => false,
+        (Some(before), Some(after)) => before.value == after.value,
+        _ => true,
     }
 }
 
@@ -1189,7 +1341,13 @@ fn heal_pair(
         return Err("looped");
     }
     // Pieces of one clip have the same Clip Effects, and so does the clip they are joined to.
-    if crate::ClipEffects::of(s, a.id) != crate::ClipEffects::of(s, b.id) || has_heal_metadata(s, a.id) || has_heal_metadata(s, b.id) {
+    // The same goes for the tempo that Conform to Tempo recorded.
+    let tempo = |c: &Clip| s.edit.values.get(&format!("clip.bpm.{}", c.id.0));
+    if crate::ClipEffects::of(s, a.id) != crate::ClipEffects::of(s, b.id)
+        || tempo(a) != tempo(b)
+        || has_heal_metadata(s, a.id)
+        || has_heal_metadata(s, b.id)
+    {
         return Err("clip_metadata");
     }
     Ok((length, parent))
@@ -1198,7 +1356,7 @@ fn heal_pair(
 fn has_heal_metadata(s: &Session, id: ClipId) -> bool {
     let has_prefix = |prefix: String| s.edit.values.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(&prefix));
     has_prefix(format!("elastic.{}.", id.0))
-        || ["pitch", "bpm", "len0"].iter().any(|key| s.edit.values.contains_key(&format!("clip.{key}.{}", id.0)))
+        || ["pitch", "len0"].iter().any(|key| s.edit.values.contains_key(&format!("clip.{key}.{}", id.0)))
         || s.midi_originals.contains_key(&id.0)
 }
 
@@ -1781,6 +1939,18 @@ pub fn trim_clip(s: &mut Session, id: ClipId, start: Option<Samples>, end: Optio
 /// The clip [`trim_clip`] would leave, without changing the session, so a trim drag can draw it
 /// before release. None for a missing or edit-locked clip.
 pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option<Samples>, shuffle: bool) -> Option<Clip> {
+    trimmed_with(s, id, start, end, shuffle, &[])
+}
+
+/// [`trimmed_clip`] for one of the clips `together`, which are trimmed to the same place: they don't stop one another.
+pub(crate) fn trimmed_with(
+    s: &Session,
+    id: ClipId,
+    start: Option<Samples>,
+    end: Option<Samples>,
+    shuffle: bool,
+    together: &[ClipId],
+) -> Option<Clip> {
     let (track, old) = s.find_clip(id).filter(|(_, c)| !c.edit_locked)?;
     let (mut lo, mut hi) = (Samples::MIN, Samples::MAX);
     if shuffle {
@@ -1788,7 +1958,7 @@ pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option
         lo = old.start.saturating_sub(room);
         hi = old.end().saturating_add(room);
     } else {
-        let others = s.track(track).map(|t| t.clips()).unwrap_or_default().iter().filter(|c| c.id != id);
+        let others = s.track(track).map(|t| t.clips()).unwrap_or_default().iter().filter(|c| c.id != id && !together.contains(&c.id));
         if let Some(prev) = others.clone().filter(|c| c.start < old.start).map(Clip::end).max() {
             lo = lo.max(prev.min(old.start));
         }
@@ -1885,7 +2055,9 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
         let (Some(a), Some(b)) = (pl.clips.get(i).cloned(), pl.clips.get(i + 1).cloned()) else { continue };
         let boundary = a.end();
         if b.start == boundary && range.start < boundary && range.end > boundary {
-            let before = boundary - range.start.max(a.start);
+            // `b` keeps starting after `a`: clips with the same start have no order between them, and
+            // the crossfade could then be taken for its reverse.
+            let before = boundary - range.start.max(a.start + 1);
             let after = range.end.min(b.end()) - boundary;
             let a_handle = handles(&a).0;
             let b_handle = handles(&b).1;
@@ -1958,7 +2130,8 @@ pub fn delete_fades(s: &mut Session, track: TrackId, range: Range) -> usize {
         }
     }
     // Overlapping (crossfaded) neighbours in the range are trimmed back to the midpoint; other overlaps stay as they are.
-    pl.sort();
+    // Of two that start together, the one that ends first is the earlier one.
+    pl.clips.sort_by_key(|c| (c.start, c.end(), c.id.0));
     for i in 0..pl.clips.len().saturating_sub(1) {
         let (Some(a_end), Some(b_start)) = (pl.clips.get(i).map(Clip::end), pl.clips.get(i + 1).map(|c| c.start)) else { continue };
         let in_range = pl.clips.get(i).is_some_and(|a| touched.contains(&a.id)) || pl.clips.get(i + 1).is_some_and(|b| touched.contains(&b.id));

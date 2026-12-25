@@ -106,7 +106,7 @@ pub(crate) fn play(audio: &SourceAudio, pos: Samples, frames: usize, buf: &mut [
                 }
             }
         },
-        pos.max(0),
+        Some(pos.max(0)),
     );
     if streamed {
         return;
@@ -454,7 +454,7 @@ pub fn feeds(s: &Session, track: TrackId) -> Vec<TrackId> {
 /// while a solo or a feeder's live input may change what reaches it, play live; so does everything
 /// while the transport is stopped, when only live input is heard.
 pub(crate) fn plays_frozen(s: &Session, t: &Track, strip: &Strip, stopped: bool, any_solo: bool) -> bool {
-    let hears_input = |t: &Track| t.mixer.record_arm || t.mixer.input_monitor;
+    let hears_input = |t: &Track| t.mixer.record_arm || t.mixer.input_monitor || crate::plays_live_input(t);
     strip.frozen.is_some()
         && !stopped
         && !hears_input(t)
