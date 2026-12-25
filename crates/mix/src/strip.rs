@@ -1,5 +1,5 @@
 use super::automation::{FaderEnd, Level, apply_gain, fader_ramp, transport_at, trim_level, volume_level};
-use super::clips::{ClipFx, clip_fx_params, render_clip};
+use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
@@ -581,24 +581,29 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
         if clip.muted || !clip.is_audio() {
             continue;
         }
-        if !clip.range().overlaps(&block) {
+        let playing = clip.range().overlaps(&block);
+        if !playing {
             if clip.start >= block.end && clip.start - block.end < crate::stream::STREAM_BLOCK as i64 {
                 crate::stream::hint_upcoming(s, clip);
             }
-            continue;
+            if !within_lookahead(s, clip, block.end) {
+                continue;
+            }
         }
         match clip_fx_params(s, clip.id.0) {
-            None => render_clip(s, clip, pos, frames, &mut strip.buf, &mut strip.scratch),
+            None if playing => render_clip(s, clip, pos, frames, &mut strip.buf, &mut strip.scratch),
+            None => {}
             Some(params) => {
                 let nch = strip.buf.len();
+                let fx = strip.clip_fx.entry(clip.id.0).or_insert_with(|| ClipFx::new(s.sample_rate.as_f64() as f32, nch));
+                fx.configure(params);
+                if clip.start >= block.end.saturating_add(fx.lookahead()) {
+                    continue;
+                }
                 if strip.clipbuf.len() != nch || strip.clipbuf.first().map_or(0, Vec::len) < frames {
                     strip.clipbuf = vec![vec![0.0; frames.max(strip.scratch.len())]; nch];
                 }
-                zero_buf(&mut strip.clipbuf, frames);
-                render_clip(s, clip, pos, frames, &mut strip.clipbuf, &mut strip.scratch);
-                let fx = strip.clip_fx.entry(clip.id.0).or_insert_with(|| ClipFx::new(s.sample_rate.as_f64() as f32, nch));
-                fx.configure(params);
-                fx.process(&mut strip.clipbuf, frames);
+                fx.render(s, clip, pos, frames, &mut strip.clipbuf);
                 for (d, c) in strip.buf.iter_mut().zip(strip.clipbuf.iter()) {
                     for (x, y) in d.iter_mut().zip(c.iter()).take(frames) {
                         *x += *y;

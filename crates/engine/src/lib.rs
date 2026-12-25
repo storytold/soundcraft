@@ -1757,7 +1757,7 @@ impl Engine {
                 // Commands must not leave half-applied edits behind.
                 self.state_gens = gens;
                 if !Arc::ptr_eq(&before, &self.doc) {
-                    self.doc = before;
+                    self.doc = io::still_write_again(before, &self.doc);
                     self.revision = self.revision.wrapping_add(1);
                     self.dirty = dirty;
                 }
