@@ -49,10 +49,10 @@ pub(crate) fn structure_fingerprint(s: &Session) -> usize {
 
 /// Audio/instrument tracks first, then auxes ordered so bus producers come before consumers.
 pub(crate) fn processing_order(s: &Session) -> Vec<usize> {
+    let late = crate::key::late_tracks(s);
     let mut order: Vec<usize> =
-        (0..s.tracks.len()).filter(|&i| s.tracks.get(i).is_some_and(|t| !matches!(t.kind, TrackKind::Aux | TrackKind::Folder))).collect();
-    let mut auxes: Vec<usize> =
-        (0..s.tracks.len()).filter(|&i| s.tracks.get(i).is_some_and(|t| matches!(t.kind, TrackKind::Aux | TrackKind::Folder))).collect();
+        (0..s.tracks.len()).filter(|&i| s.tracks.get(i).is_some_and(|t| !reads_bus(t)) && !late.get(i).is_some_and(|l| *l)).collect();
+    let mut auxes = second_phase(s, &late);
     if let Some(depths) = acyclic_aux_depths(s, &auxes) {
         // Stable sorting preserves session order among auxes at the same longest-path depth.
         auxes.sort_by_key(|&i| depths.get(i).copied().unwrap_or(0));
@@ -66,6 +66,16 @@ pub(crate) fn processing_order(s: &Session) -> Vec<usize> {
     order
 }
 
+/// The auxes and folders, and the tracks rendered among them.
+fn second_phase(s: &Session, late: &[bool]) -> Vec<usize> {
+    s.tracks.iter().enumerate().filter(|(i, t)| reads_bus(t) || late.get(*i).is_some_and(|l| *l)).map(|(i, _)| i).collect()
+}
+
+/// Whether the auxes, with the `late` tracks among them, can be put in an order where each comes after all it hears.
+pub(crate) fn has_order(s: &Session, late: &[bool]) -> bool {
+    acyclic_aux_depths(s, &second_phase(s, late)).is_some()
+}
+
 /// What an aux waits for: a bus it reads, or a track one of its sidechains listens to.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum AuxFeed {
@@ -75,7 +85,7 @@ enum AuxFeed {
 
 /// The feeds of an aux, without repeats: its input, and what its sidechains listen to.
 fn aux_feeds(t: &Track) -> Vec<AuxFeed> {
-    let input = if let Route::Bus(bus) = &t.mixer.input { Some(AuxFeed::Bus(*bus)) } else { None };
+    let input = if let (true, Route::Bus(bus)) = (reads_bus(t), &t.mixer.input) { Some(AuxFeed::Bus(*bus)) } else { None };
     let keys = t.mixer.inserts.iter().flatten().filter_map(crate::key::key_source).map(|k| match k {
         crate::key::KeySource::Bus(b) => AuxFeed::Bus(b),
         crate::key::KeySource::Track(id) => AuxFeed::Track(id),

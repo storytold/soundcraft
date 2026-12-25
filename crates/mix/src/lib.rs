@@ -95,7 +95,7 @@ pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_specs,
     is_third_party, made_outside, param_text_on_this_thread,
 };
-pub use key::{KeySource, can_listen, is_key_param, keep_keys, key_source, makes_a_loop, set_key_source, takes_key, unheard_auxes};
+pub use key::{KeySource, can_listen, is_key_param, key_source, makes_a_loop, set_key_source, takes_key, unheard_auxes};
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{
     AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,
@@ -207,8 +207,16 @@ pub struct MixEngine {
     ordered: (usize, usize, usize),
     /// Whether the solo mutes each track of the session in this block.
     solo_muted: Vec<bool>,
-    /// The wave each track's strip is rendered in (see [`key::waves`]), worked out with `order`.
-    waves: Vec<u8>,
+    /// Those and the auxes only they play into; which of them are rendered all the same, for a sidechain (see [`key::Plan::ghosts`]), and what they play.
+    silent: Vec<bool>,
+    ghosts: Vec<bool>,
+    ghost_busses: HashMap<BusId, BusBuf>,
+    /// A stem: a track that the solo mutes puts nothing into the busses, not even by a pre-fader send.
+    stem: bool,
+    /// When and how late each strip is rendered, worked out with `order`.
+    plan: key::Plan,
+    /// How late each level of the plan is, in samples (all 0 with Delay Compensation off).
+    targets: Vec<usize>,
     /// Current total compensation delay (samples) of the main mix: the slowest track and aux
     /// returns, and the master faders' inserts.
     pub latency: usize,
@@ -217,9 +225,7 @@ pub struct MixEngine {
     /// that lines direct outputs up with aux returns stays in `latency` and is removed
     /// only from the main mix.
     track_latency: usize,
-    /// Busses an aux returns onto, and the latency of the slowest aux return: audio written onto
-    /// such a bus waits for it, so a bounce of the bus drops it as well.
-    aux_fed: Vec<BusId>,
+    /// How much later than that the slowest aux return is.
     aux_latency: usize,
     /// Live input for the next block (planar), set by the audio host for input monitoring.
     pub input: Vec<Vec<f32>>,
@@ -307,10 +313,14 @@ impl MixEngine {
             order: Vec::new(),
             ordered: (usize::MAX, usize::MAX, usize::MAX),
             solo_muted: Vec::new(),
-            waves: Vec::new(),
+            silent: Vec::new(),
+            ghosts: Vec::new(),
+            ghost_busses: HashMap::new(),
+            stem: false,
+            plan: key::Plan::default(),
+            targets: Vec::new(),
             latency: 0,
             track_latency: 0,
-            aux_fed: Vec::new(),
             aux_latency: 0,
             input: Vec::new(),
             midi: Vec::new(),
@@ -726,12 +736,21 @@ impl MixEngine {
             self.sync(s);
             if key != self.ordered {
                 self.order = processing_order(s);
-                self.waves = key::waves(s);
-                if !self.waves.is_empty() {
-                    let wave = |i: usize| self.waves.get(i).copied().unwrap_or(0);
-                    self.order.sort_by_key(|&i| (s.tracks.get(i).is_some_and(is_aux), wave(i)));
+                self.plan = key::Plan::new(s, &self.order);
+                if !self.plan.waves.is_empty() {
+                    let wave = |i: usize| self.plan.waves.get(i).copied().unwrap_or(0);
+                    self.order.sort_by_key(|&i| (s.tracks.get(i).is_some_and(|t| self.plan.is_second(i, t)), wave(i)));
                 }
-                key::sync(s, &mut self.strips, self.max_block);
+                key::sync(s, &mut self.strips, &self.plan, self.max_block);
+                self.targets.clear();
+                self.targets.reserve(self.plan.main + 1);
+                self.silent.reserve(s.tracks.len());
+                self.ghosts.reserve(s.tracks.len());
+                self.ghost_busses.clear();
+                if self.plan.has_keys() {
+                    let empty = |b: &BusBuf| BusBuf { fmt: b.fmt, buf: b.buf.clone(), age: send_automation::SignalAge::Empty };
+                    self.ghost_busses.extend(self.busses.iter().map(|(id, b)| (*id, empty(b))));
+                }
                 self.ordered = key;
             }
             self.synced = key;
@@ -772,6 +791,7 @@ impl MixEngine {
         let start = if self.monitor_only { pos } else { self.moved_to };
         let blk = Block { pos, start, frames, soloed_out: false };
         solo_muted_tracks(s, &mut self.solo_muted);
+        self.plan.ghosts(&self.solo_muted, self.stem, &mut self.silent, &mut self.ghosts);
         let armed_input = self.armed_input(pos, frames);
         self.drop_silent_auditions(s);
         let order = std::mem::take(&mut self.order);
@@ -779,8 +799,9 @@ impl MixEngine {
         let mut work = std::mem::take(&mut self.work);
         work.clear();
         for &i in &order {
-            let Some(t) = s.tracks.get(i).filter(|t| is_live(t) && !is_aux(t)) else { continue };
-            if let Some(st) = self.strips.remove(&t.id) {
+            let Some(t) = s.tracks.get(i).filter(|t| is_live(t) && !self.plan.is_second(i, t)) else { continue };
+            if let Some(mut st) = self.strips.remove(&t.id) {
+                (st.soloed_out, st.ghost) = self.solo_state(i);
                 work.push((i, st));
             }
         }
@@ -794,8 +815,7 @@ impl MixEngine {
         }
         let busses = std::mem::take(&mut self.busses);
         let live_in = self.live_input(armed_input);
-        let solo_muted = &self.solo_muted;
-        let wave = |(i, _): &(usize, Strip)| self.waves.get(*i).copied().unwrap_or(0);
+        let wave = |(i, _): &(usize, Strip)| self.plan.waves.get(*i).copied().unwrap_or(0);
         let mut from = 0;
         while let Some(now) = work.get(from).map(wave) {
             let len = work.iter().skip(from).take_while(|w| wave(w) == now).count();
@@ -806,7 +826,7 @@ impl MixEngine {
             }
             run_strips(strips, |(i, st)| {
                 if let Some(t) = s.tracks.get(*i) {
-                    let blk = Block { soloed_out: solo_muted.get(*i).copied().unwrap_or(false), ..blk };
+                    let blk = Block { soloed_out: st.soloed_out && !st.ghost, ..blk };
                     process_strip(s, t, st, &busses, &live_in, blk);
                 }
             });
@@ -868,7 +888,14 @@ impl MixEngine {
             monitor_only: self.monitor_only,
             recording: self.recording,
             armed_input,
+            ghosts: &self.ghost_busses,
         }
+    }
+
+    /// Whether the solo mutes the track at `i`, and whether it is a ghost.
+    fn solo_state(&self, i: usize) -> (bool, bool) {
+        let is = |of: &[bool]| of.get(i).copied().unwrap_or(false);
+        (is(&self.solo_muted) || is(&self.ghosts), is(&self.ghosts))
     }
 
     /// Silence what a seek leaves ringing, sync to the session and clear the block's accumulators.
@@ -900,7 +927,7 @@ impl MixEngine {
         for st in self.strips.values_mut() {
             st.clip_fx.retain(|&clip, _| clips::stored_clip_fx_params(s, clip).is_some());
         }
-        for b in self.busses.values_mut() {
+        for b in self.busses.values_mut().chain(self.ghost_busses.values_mut()) {
             b.age = send_automation::SignalAge::Empty;
             for c in b.buf.iter_mut() {
                 c.iter_mut().take(frames).for_each(|x| *x = 0.0);
@@ -920,39 +947,27 @@ impl MixEngine {
                 if let Some(st) = self.strips.get_mut(&t.id) {
                     // The buses of this block are not mixed yet: they are as late as in the last one.
                     let age = st.input_age;
-                    note_insert_latency(t, st, blk, age);
+                    note_insert_latency(t, st, blk, age, &[]);
                 }
             }
         }
         let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
-        let lmax_a =
-            if pdc { self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(is_aux)).map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
+        self.set_targets(s, lmax_t, blk);
+        let lmax_a = self.target(self.plan.main).saturating_sub(lmax_t);
         // The master faders' inserts delay the whole main mix, so their latency is part of the
         // mix's too (the faders run one after the other: it adds up).
         let mut lmax_m = 0usize;
         if pdc {
             for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
                 if let Some(st) = self.strips.get_mut(&t.id) {
-                    note_insert_latency(t, st, blk, send_automation::SignalAge::Known(0).delayed(lmax_t + lmax_a + lmax_m));
+                    note_insert_latency(t, st, blk, send_automation::SignalAge::Known(0).delayed(lmax_t + lmax_a + lmax_m), &[]);
                     lmax_m = lmax_m.saturating_add(st.latency);
                 }
             }
         }
         self.track_latency = lmax_t;
         self.latency = lmax_t + lmax_a + lmax_m;
-        // An aux that returns onto a bus delays it by the slowest aux return, so the tracks routed
-        // to that bus wait as well (as the ones routed to the main mix do) and the bus lines up.
         self.aux_latency = lmax_a;
-        self.aux_fed.clear();
-        if pdc {
-            for t in s.tracks.iter().filter(|t| is_aux(t) && is_live(t)) {
-                if let Route::Bus(b) = &t.mixer.output
-                    && !self.aux_fed.contains(b)
-                {
-                    self.aux_fed.push(*b);
-                }
-            }
-        }
         for (i, st) in work.iter_mut() {
             let Some(t) = s.tracks.get(*i) else { continue };
             let ch = st.buf.len();
@@ -967,12 +982,7 @@ impl MixEngine {
                 // Nothing goes in: what it holds is no longer the audio just before.
                 st.align_pre.clear();
             }
-            let waits = match &t.mixer.output {
-                Route::Main => true,
-                Route::Bus(b) => self.aux_fed.contains(b),
-                _ => false,
-            };
-            st.out_extra.set(if waits { lmax_a } else { 0 }, ch);
+            st.out_extra.set(self.output_wait(t, lmax_t), ch);
         }
         for (i, st) in work.iter_mut() {
             if let Some(t) = s.tracks.get(*i) {
@@ -986,32 +996,85 @@ impl MixEngine {
         }
     }
 
-    /// Phase 2: auxes in dependency order (they read busses).
+    /// How late the strips of level `level` are, once aligned.
+    fn target(&self, level: usize) -> usize {
+        self.targets.get(level).or(self.targets.last()).copied().unwrap_or(0)
+    }
+
+    /// Works out how late each level of the plan is: as late as the latest strip in it. The tracks' level is `tracks` late.
+    fn set_targets(&mut self, s: &Session, tracks: usize, blk: Block) {
+        let mut targets = std::mem::take(&mut self.targets);
+        targets.clear();
+        targets.push(tracks);
+        for level in 1..=self.plan.main {
+            let mut at = targets.last().copied().unwrap_or(0);
+            let here = |i: usize| self.plan.level.get(i) == Some(&level);
+            for (i, t) in s.tracks.iter().enumerate().filter(|(i, t)| s.edit.delay_compensation && is_live(t) && here(*i)) {
+                let Some(st) = self.strips.get_mut(&t.id) else { continue };
+                if !is_aux(t) {
+                    note_insert_latency(t, st, blk, send_automation::SignalAge::Known(0), &targets);
+                }
+                at = at.max(natural_delay(&self.plan, &targets, i, t, st));
+            }
+            targets.push(at);
+        }
+        self.targets = targets;
+    }
+
+    /// How much longer than the rest of the strip its output waits: where it goes, others can come later than `own`. An
+    /// aux that returns onto a bus delays it, so the tracks routed to that bus wait as well (as the ones routed to the
+    /// main mix do) and the bus lines up.
+    fn output_wait(&self, t: &Track, own: usize) -> usize {
+        let there = match &t.mixer.output {
+            Route::Main => self.plan.main,
+            Route::Bus(b) => self.plan.bus_level(*b),
+            _ => return 0,
+        };
+        self.target(there).saturating_sub(own)
+    }
+
+    /// Phase 2: auxes in dependency order (they read busses), and the tracks that listen to them.
     fn render_auxes(&mut self, s: &Session, order: &[usize], blk: Block) {
         let Block { pos, frames, .. } = blk;
         let pdc = s.edit.delay_compensation;
-        let lmax_a = self.aux_latency;
         let armed_input = self.armed_input(pos, frames);
-        for (i, t) in order.iter().filter_map(|&i| Some((i, s.tracks.get(i)?))).filter(|(_, t)| is_live(t) && is_aux(t)) {
+        for (i, t) in order.iter().filter_map(|&i| Some((i, s.tracks.get(i)?))).filter(|(_, t)| is_live(t)) {
+            if !self.plan.is_second(i, t) {
+                continue;
+            }
             let Some(mut st) = self.strips.remove(&t.id) else { continue };
-            let blk = Block { soloed_out: self.solo_muted.get(i).copied().unwrap_or(false), ..blk };
+            (st.soloed_out, st.ghost) = self.solo_state(i);
+            let blk = Block { soloed_out: st.soloed_out && !st.ghost, ..blk };
             if st.scratch.len() < self.max_block {
                 st.scratch.resize(self.max_block, 0.0);
             }
             if self.lfe_lowpass_hz > 0.0 {
                 st.lfe.prepare(t.mixer.sends.len(), self.max_block);
             }
-            key::feed_late(s, &mut st, &self.strips, &self.busses, frames);
+            key::feed_late(s, &mut st, &self.heard(), frames);
             let live_in = self.live_input(armed_input);
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
             let ch = st.buf.len();
-            st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
+            let target = self.target(self.plan.level.get(i).copied().unwrap_or(0));
+            let wait = if pdc { target.saturating_sub(natural_delay(&self.plan, &self.targets, i, t, &st)) } else { 0 };
+            st.align.set(wait, ch);
             st.align.process(&mut st.buf, frames);
             st.send_post_age = st.send_post_age.delayed(st.align.len);
-            st.out_extra.set(0, ch);
+            if !is_aux(t) && t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
+                st.align_pre.set(wait, ch);
+                st.align_pre.process(&mut st.pre, frames);
+                st.send_pre_age = st.send_pre_age.delayed(st.align_pre.len);
+            } else {
+                st.align_pre.clear();
+            }
+            st.out_extra.set(self.output_wait(t, target), ch);
             self.route_strip(t, &mut st, blk);
             self.strips.insert(t.id, st);
         }
+    }
+
+    fn heard(&self) -> key::Heard<'_> {
+        key::Heard { strips: &self.strips, busses: &self.busses, ghosts: &self.ghost_busses, targets: &self.targets }
     }
 
     /// Master faders process the main mix.
@@ -1023,7 +1086,7 @@ impl MixEngine {
         let mut age = send_automation::SignalAge::Known(0).delayed(self.track_latency + self.aux_latency);
         for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
             if let Some(mut strip) = self.strips.remove(&t.id) {
-                key::feed_late(s, &mut strip, &self.strips, &self.busses, frames);
+                key::feed_late(s, &mut strip, &self.heard(), frames);
                 for (dst, src) in strip.buf.iter_mut().zip(self.main.iter()) {
                     if let (Some(d), Some(sr)) = (dst.get_mut(..frames), src.get(..frames)) {
                         d.copy_from_slice(sr);
@@ -1094,7 +1157,7 @@ impl MixEngine {
     /// The delay-compensation latency written onto `bus`: the slowest track insert, plus the
     /// slowest aux return when an aux returns onto this bus.
     fn bus_latency(&self, bus: BusId) -> usize {
-        self.track_latency + if self.aux_fed.contains(&bus) { self.aux_latency } else { 0 }
+        self.target(self.plan.bus_level(bus))
     }
 
     /// Copy one rendered block of `bus` into `out`. A missing bus stays silent.
@@ -1125,7 +1188,8 @@ impl MixEngine {
     fn route_strip_feeds(&mut self, t: &Track, strip: &mut Strip, blk: Block) {
         let frames = blk.frames;
         let m = self.meters.entry(t.id).or_default();
-        m.measure(&strip.buf, frames, strip.gr);
+        // Nobody hears a ghost: its meter is empty, as the others' that the solo mutes.
+        m.measure(&strip.buf, if strip.ghost { 0 } else { frames }, strip.gr);
         m.plugin_failures = strip.failures;
         m.late = Late {
             fader: strip.clock.late(),
@@ -1156,7 +1220,10 @@ impl MixEngine {
             let age = if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age };
             let clock = blk.clock(age);
             let Route::Bus(b) = &snd.target else { continue };
-            let Some(dst) = self.busses.get_mut(b) else { continue };
+            // The solo leaves pre-fader sends alone, except in a stem. An aux that is a ghost plays what others do.
+            let silenced = strip.soloed_out && (self.stem || !snd.pre_fader || (strip.ghost && is_aux(t)));
+            let busses = (&mut self.busses, &mut self.ghost_busses);
+            let Some(dst) = heard_bus(busses, b, silenced, strip.ghost) else { continue };
             let ordinary = !src_fmt.is_ambisonic() && !dst.fmt.is_ambisonic();
             let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(0))).flatten();
             if mute.is_none() && snd.mute {
@@ -1249,8 +1316,9 @@ impl MixEngine {
             _ => 2,
         };
         let (dst, dst_fmt) = match &t.mixer.output {
+            Route::Main if strip.ghost => return,
             Route::Main => (&mut self.main, self.main_fmt),
-            Route::Bus(b) => match self.busses.get_mut(b) {
+            Route::Bus(b) => match heard_bus((&mut self.busses, &mut self.ghost_busses), b, strip.ghost, strip.ghost) {
                 Some(d) => {
                     d.age.include(strip.send_post_age.delayed(strip.out_extra.len));
                     (&mut d.buf, d.fmt)
@@ -1301,6 +1369,23 @@ std::thread_local! {
 /// passes no audio at all.
 pub fn has_pan_and_sends(kind: TrackKind) -> bool {
     !matches!(kind, TrackKind::Master | TrackKind::Vca)
+}
+
+type Busses = HashMap<BusId, BusBuf>;
+
+/// Where a strip's sound for bus `b` goes: into the mix, or, `silenced` by the solo, to the sidechains when it is a ghost.
+fn heard_bus<'a>((mix, ghosts): (&'a mut Busses, &'a mut Busses), b: &BusId, silenced: bool, ghost: bool) -> Option<&'a mut BusBuf> {
+    match (silenced, ghost) {
+        (false, _) => mix.get_mut(b),
+        (true, true) => ghosts.get_mut(b),
+        (true, false) => None,
+    }
+}
+
+/// How late the sound of the aux or late track at `i` is by itself, before it is aligned to its level.
+fn natural_delay(plan: &key::Plan, targets: &[usize], i: usize, t: &Track, st: &Strip) -> usize {
+    let input = if is_aux(t) { plan.input.get(i).and_then(|l| targets.get(*l)).copied().unwrap_or(0) } else { 0 };
+    input.saturating_add(st.latency)
 }
 
 fn is_live(t: &Track) -> bool {

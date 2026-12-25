@@ -2556,7 +2556,7 @@ fn places(eng: &MixEngine) -> Vec<(usize, usize)> {
     busses.sort_by_key(|(id, _)| **id);
     let mut meters: Vec<_> = eng.meters.iter().collect();
     meters.sort_by_key(|(id, _)| **id);
-    let mut out = vec![place(&eng.work), place(&eng.order), place(&eng.aux_fed), place(&eng.main), place(&eng.main_meter.peaks)];
+    let mut out = vec![place(&eng.work), place(&eng.order), place(&eng.targets), place(&eng.main), place(&eng.main_meter.peaks)];
     out.extend(eng.main.iter().map(place));
     out.extend(strips.iter().flat_map(|(_, st)| st.places()));
     out.extend(busses.iter().flat_map(|(_, b)| b.buf.iter().map(place)));

@@ -3348,12 +3348,52 @@ fn a_sidechain_that_can_not_work_is_refused() {
 
 #[test]
 fn a_sidechain_says_which_auxes_it_does_not_hear() {
-    let (mut e, ..) = key_session();
+    let (mut e, bass, _) = key_session();
     e.execute("track.new", &json!({"kind": "aux", "format": "stereo", "name": "Verb"})).unwrap();
     let bus = e.session().busses[0].id;
-    e.session_mut().tracks.iter_mut().find(|t| t.name == "Verb").unwrap().mixer.output = soundcraft_model::Route::Bus(bus);
-    let r = e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0, "source_bus": "Drums"})).unwrap();
-    assert_eq!(r["unheard"], json!(["Verb"]));
+    let input = e.session_mut().add_bus("Verb In", ChannelFormat::Stereo);
+    let verb = &mut e.session_mut().tracks.iter_mut().find(|t| t.name == "Verb").unwrap().mixer;
+    (verb.input, verb.output) = (soundcraft_model::Route::Bus(input), soundcraft_model::Route::Bus(bus));
+    let set = json!({"track": "Bass", "slot": 0, "source_bus": "Drums"});
+    assert_eq!(e.execute("mix.insert_key", &set).unwrap()["unheard"], json!([]), "an aux is heard");
+    let send = soundcraft_model::SendSlot::new(soundcraft_model::Route::Bus(input));
+    e.session_mut().track_mut(bass).unwrap().mixer.sends[0] = Some(send);
+    assert_eq!(e.execute("mix.insert_key", &set).unwrap()["unheard"], json!(["Verb"]), "but not one the track plays into");
+}
+
+/// A stem is what the track sounds like in the mix: ducked by what the other tracks play into the sidechain's bus, through
+/// an aux and a pre-fader send too, and with none of their sound.
+#[test]
+fn a_stem_is_ducked_as_in_the_mix() {
+    use soundcraft_model::{Route, SendSlot};
+    let dir = std::env::temp_dir().join(format!("sc-stem-key-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut e, bass, kick) = key_session();
+    let s = e.session_mut();
+    let k = s.busses[0].id;
+    let (direct, verb) = (s.add_bus("In", ChannelFormat::Stereo), s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb")));
+    let m = &mut s.track_mut(verb).unwrap().mixer;
+    (m.input, m.output) = (Route::Bus(direct), Route::Bus(k));
+    for (t, level) in [(bass, 0.05f32), (kick, 0.9)] {
+        let id = SourceId(s.alloc());
+        let half = |i: usize| if t == kick && i < 24_000 { 0.0 } else { (i as f32 * 0.05).sin() * level };
+        s.pool.insert(id, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![(0..48_000).map(half).collect()] })));
+        let clip = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "c", id, 0, 0, 48_000));
+    }
+    s.track_mut(kick).unwrap().mixer.output = Route::None;
+    s.track_mut(kick).unwrap().mixer.sends[0] = Some(SendSlot { level_db: 0.0, pre_fader: true, ..SendSlot::new(Route::Bus(direct)) });
+    e.execute("mix.insert_params", &json!({"track": bass.0, "slot": 0, "params": {"threshold": -40.0, "ratio": 20.0, "release": 20.0}})).unwrap();
+    e.execute("mix.insert_key", &json!({"track": bass.0, "slot": 0, "source_bus": k.0})).unwrap();
+    let mix = soundcraft_mix::render_range(e.session(), Range::new(0, 48_000), 512);
+    let peak = |x: &[f32]| x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak(&mix[0][36_000..]) < peak(&mix[0][5_000..20_000]) * 0.3, "ducked in the mix");
+    e.execute("file.bounce_stems", &json!({"dir": dir.to_string_lossy(), "start": 0, "end": 48_000, "bit_depth": "32f"})).unwrap();
+    let file = std::fs::read_dir(&dir).unwrap().filter_map(|f| f.ok()).find(|f| f.file_name().to_string_lossy().contains("Bass")).unwrap();
+    let (_, stem) = craft_audio::decode(&std::fs::read(file.path()).unwrap(), None).unwrap();
+    let worst = mix[0].iter().zip(&stem.channels[0]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(worst < 1e-4, "the stem is the track as mixed: {worst}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

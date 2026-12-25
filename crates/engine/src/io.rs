@@ -701,6 +701,8 @@ pub struct Bounce {
     destination: PathBuf,
     requested_path: PathBuf,
     replace: bool,
+    /// See [`soundcraft_mix::RangeRender::set_stem`].
+    stem: bool,
     write_roots: Option<Arc<crate::file_access::AutomationRoots>>,
     range: Range,
     sample_rate: SampleRate,
@@ -880,6 +882,7 @@ impl Bounce {
             session: s,
             destination: path,
             requested_path,
+            stem: false,
             replace: false,
             write_roots: crate::file_access::current(),
             range: r,
@@ -1030,6 +1033,9 @@ impl Bounce {
                     self.delivered_at = 0;
                     self.measuring = false;
                     self.render = soundcraft_mix::RangeRender::new(&self.session, self.bus, self.range, 1024);
+                    if self.stem {
+                        self.render.set_stem();
+                    }
                     if self.conversion.is_some() {
                         self.conversion = Some(soundcraft_dsp::offline::StreamResampler::new(
                             self.block.len(),
@@ -1111,6 +1117,12 @@ impl Bounce {
     /// Allow replacement only when the caller explicitly confirmed it.
     pub fn with_replace(mut self, replace: bool) -> Self {
         self.replace = replace;
+        self
+    }
+
+    fn with_stem(mut self) -> Self {
+        self.stem = true;
+        self.render.set_stem();
         self
     }
 
@@ -1717,27 +1729,6 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             // Solo Safe keeps a return in the stem of what feeds it. Another track that is Solo Safe has a stem of its own.
             t.mixer.solo_safe &= matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
         }
-        // A pre-fader send keeps sending when its track is soloed out, so another track's
-        // send would put its signal into this stem through a shared return. Clearing the
-        // slots (rather than muting them) cannot be undone by a send-mute lane. An aux or
-        // folder the solo leaves sounding (fed by the stem's track, or Solo Safe) is the
-        // stem's own effects chain and keeps its sends; one the solo mutes is cleared too,
-        // as it can make sound of its own.
-        let cleared: Vec<TrackId> = solo
-            .tracks
-            .iter()
-            .filter(|t| t.id != id)
-            .filter(|t| match t.kind {
-                TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi => true,
-                TrackKind::Aux | TrackKind::Folder => soundcraft_mix::solo_mutes(&solo, t),
-                _ => false,
-            })
-            .map(|t| t.id)
-            .collect();
-        for t in solo.tracks.iter_mut().filter(|t| cleared.contains(&t.id)) {
-            t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
-        }
-        soundcraft_mix::keep_keys(s, &mut solo, id);
         let name = render::stem_name(&s.name, &name);
         let mut path = Path::new(dir).join(format!("{name}.{ext}"));
         // Two tracks can end up at one file: `Vox?` and `Vox*` give the same file name, and `Kick` and `kick` are one
@@ -1764,7 +1755,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         // destination does not require the stronger checks needed to replace existing media.
         let replace = writable_entry_found(&path);
         preflight_bounce_destination(e, &path, replace)?;
-        let done = Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.with_replace(replace).run()?;
+        let done = Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.with_replace(replace).with_stem().run()?;
         let file = path.file_name().unwrap_or_default().to_string_lossy();
         for mut f in done.failed_plugins {
             // An aux is in every stem that feeds it.

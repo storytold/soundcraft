@@ -132,7 +132,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Sidechain",
             [],
             None,
-            "{track?, slot: index from 0 | letter from a, source_track?: id | name, source_bus?: id | name} (neither: no sidechain) → {track, slot, source: {track|bus, name} | null, unheard: [names of auxes]}. What the insert listens to instead of its own track, e.g. the kick for a compressor on the bass. A track is heard after its inserts, before its fader, mute and solo; a bus as the outputs and sends that play into it. For the built-in compressor and gate, and VST3, CLAP and Audio Unit plugins with a sidechain input. An audio, MIDI or instrument track doesn't hear what auxes put on a bus (`unheard`): those are mixed after it.",
+            "{track?, slot: index from 0 | letter from a, source_track?: id | name, source_bus?: id | name} (neither: no sidechain) → {track, slot, source: {track|bus, name} | null, unheard: [names of auxes]}. What the insert listens to instead of its own track, e.g. the kick for a compressor on the bass. A track is heard after its inserts, before its fader, mute and solo; a bus as all that plays into it, whatever is soloed. For the built-in compressor and gate, and VST3, CLAP and Audio Unit plugins with a sidechain input. A track that itself plays into an aux on that bus hears the bus without that aux (`unheard`).",
             has_selection,
             insert_key
         ),

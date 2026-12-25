@@ -3,7 +3,11 @@
 //!
 //! The strips of audio, instrument and MIDI tracks are rendered before any bus is mixed, so a key is made straight from
 //! the strips that feed it: those are rendered in an earlier wave ([`waves`]). Auxes, folders and master faders come
-//! after the busses and read them.
+//! after the busses and read them, and so does a track that listens to what an aux or a folder makes
+//! ([`late_tracks`]): it is rendered among them.
+//!
+//! A sidechain hears its source whatever is soloed. What the solo silences and only a sidechain needs is rendered as a
+//! ghost ([`Plan::ghosts`]): it plays into busses of its own, which only sidechains and other ghosts read.
 //!
 //! Every key is brought to the time of the sound its insert gets: what is early is delayed, and when the source itself
 //! comes late (a plugin with latency on it), the listening strip waits, which counts as latency of its own.
@@ -100,7 +104,9 @@ pub(crate) struct KeyIn {
     /// Bring the key and the insert's sound together (Delay Compensation is on).
     align: bool,
     /// The strip may wait for a late key.
-    may_wait: bool,
+    pub(crate) may_wait: bool,
+    /// How late the source is, as an index into the engine's targets ([`Plan`]).
+    pub(crate) source_level: usize,
     delay: DelayLine,
     wait: DelayLine,
     scratch: Vec<Vec<f32>>,
@@ -126,6 +132,7 @@ impl KeyIn {
             age: 0,
             align: true,
             may_wait: false,
+            source_level: 0,
             delay,
             wait,
             scratch: room(KEY_CHANNELS),
@@ -215,10 +222,11 @@ fn feeders<'a>(s: &'a Session, listener: TrackId, source: KeySource, busses: &'a
 
 /// The wave each track's strip is rendered in, by its place in the session: after everything its sidechains listen to.
 /// Empty when no insert has a sidechain.
-pub(crate) fn waves(s: &Session) -> Vec<u8> {
+fn waves(s: &Session, late: &[bool]) -> Vec<u8> {
     let sources = |t: &Track| t.mixer.inserts.iter().flatten().filter_map(key_source).collect::<Vec<_>>();
     let mut needs: Vec<(usize, Vec<usize>)> = Vec::new();
-    for (i, t) in s.tracks.iter().enumerate().filter(|(_, t)| is_live(t) && !is_aux(t)) {
+    let early = |i: usize, t: &Track| is_live(t) && !is_aux(t) && !is_late(late, i);
+    for (i, t) in s.tracks.iter().enumerate().filter(|(i, t)| early(*i, t)) {
         let mut on = Vec::new();
         for source in sources(t) {
             let busses = heard_busses(s, source);
@@ -249,13 +257,19 @@ pub(crate) fn waves(s: &Session) -> Vec<u8> {
 }
 
 /// Gives each strip the keys its track's inserts ask for. For when the session's structure changed: it allocates.
-pub(crate) fn sync(s: &Session, strips: &mut HashMap<TrackId, Strip>, max_block: usize) {
-    for t in &s.tracks {
+pub(crate) fn sync(s: &Session, strips: &mut HashMap<TrackId, Strip>, plan: &Plan, max_block: usize) {
+    for (i, t) in s.tracks.iter().enumerate() {
         let tapped = s.tracks.iter().flat_map(|o| o.mixer.inserts.iter().flatten()).any(|i| key_source(i) == Some(KeySource::Track(t.id)));
         let Some(strip) = strips.get_mut(&t.id) else { continue };
         strip.tapped = tapped;
         strip.keys.resize_with(t.mixer.inserts.len(), || None);
-        let early = !is_aux(t) && t.kind != TrackKind::Master;
+        let own = !is_aux(t) && t.kind != TrackKind::Master;
+        let early = own && !is_late(&plan.late, i);
+        if plan.any_late() && is_aux(t) && is_live(t) {
+            // Room to wait for later ones: auxes don't always have to.
+            strip.out_extra.reserve(strip.buf.len());
+            strip.outbuf.resize_with(strip.buf.len(), || Vec::with_capacity(max_block));
+        }
         for (key, ins) in strip.keys.iter_mut().zip(&t.mixer.inserts) {
             let Some(source) = ins.as_ref().and_then(|i| heard_source(s, t, i)) else {
                 *key = None;
@@ -265,9 +279,14 @@ pub(crate) fn sync(s: &Session, strips: &mut HashMap<TrackId, Strip>, max_block:
                 *key = Some(Box::new(KeyIn::new(source, max_block)));
             }
             let Some(k) = key else { continue };
-            k.may_wait = early;
-            if early {
+            k.may_wait = own;
+            k.source_level = plan.level_of(s, source);
+            if own {
                 k.wait.reserve(strip.buf.len());
+            }
+            if !early {
+                k.feeds.clear();
+            } else {
                 k.busses = heard_busses(s, source);
                 let old = std::mem::take(&mut k.feeds);
                 let mut old: HashMap<TrackId, Feed> = old.into_iter().map(|f| (f.track, f)).collect();
@@ -350,19 +369,35 @@ fn add_routed(
     }
 }
 
-/// Makes the keys of an aux, a folder or a master fader: the busses are mixed by then.
-pub(crate) fn feed_late(s: &Session, strip: &mut Strip, strips: &HashMap<TrackId, Strip>, busses: &HashMap<BusId, BusBuf>, frames: usize) {
+/// What the strips rendered after the busses can hear.
+pub(crate) struct Heard<'a> {
+    pub(crate) strips: &'a HashMap<TrackId, Strip>,
+    pub(crate) busses: &'a HashMap<BusId, BusBuf>,
+    /// What ghosts play into the busses.
+    pub(crate) ghosts: &'a HashMap<BusId, BusBuf>,
+    /// How late each level is ([`Plan`]).
+    pub(crate) targets: &'a [usize],
+}
+
+/// Makes the keys of an aux, a folder, a master fader or a late track: the busses it listens to are mixed by then.
+pub(crate) fn feed_late(s: &Session, strip: &mut Strip, heard: &Heard<'_>, frames: usize) {
     for key in strip.keys.iter_mut().flatten() {
         key.begin(s, frames);
         match key.source {
             KeySource::Bus(b) => {
-                if let Some(bus) = busses.get(&b) {
+                let mut age = SignalAge::Empty;
+                for bus in [heard.busses.get(&b), heard.ghosts.get(&b)].into_iter().flatten().filter(|bus| bus.age != SignalAge::Empty) {
                     fold(&bus.buf, bus.fmt, frames, &mut key.buf);
-                    key.age = known(bus.age).unwrap_or(0);
+                    age.include(bus.age);
                 }
+                key.age = match age {
+                    SignalAge::Empty => 0,
+                    SignalAge::Known(n) => n,
+                    SignalAge::Mixed => heard.targets.get(key.source_level).and_then(|n| u64::try_from(*n).ok()).unwrap_or(0),
+                };
             }
             KeySource::Track(id) => {
-                if let (Some(t), Some(st)) = (s.track(id).filter(|t| is_live(t)), strips.get(&id)) {
+                if let (Some(t), Some(st)) = (s.track(id).filter(|t| is_live(t)), heard.strips.get(&id)) {
                     fold(&st.pre, strip_format(t, st.pre.len()), frames, &mut key.buf);
                     key.age = known(st.send_pre_age).unwrap_or(0);
                 }
@@ -371,75 +406,271 @@ pub(crate) fn feed_late(s: &Session, strip: &mut Strip, strips: &HashMap<TrackId
     }
 }
 
-/// Every track that `track` needs to sound as it does because of its sidechains, straight or through one another, with
-/// the busses it is heard through (none for a track that is listened to itself).
-pub(crate) fn needed_for(s: &Session, track: TrackId) -> HashMap<TrackId, Vec<BusId>> {
-    let mut out: HashMap<TrackId, Vec<BusId>> = HashMap::new();
-    let mut open = vec![track];
+fn is_late(late: &[bool], i: usize) -> bool {
+    late.get(i).copied().unwrap_or(false)
+}
+
+/// The tracks that play into bus `b` by their output or a send.
+fn plays_into(s: &Session, b: BusId) -> impl Iterator<Item = &Track> {
+    let on = move |r: &Route| *r == Route::Bus(b);
+    s.tracks.iter().filter(move |o| is_live(o) && (on(&o.mixer.output) || o.mixer.sends.iter().flatten().any(|x| on(&x.target))))
+}
+
+/// The tracks that make `source` as it is after the busses are mixed.
+fn makers(s: &Session, source: KeySource) -> Vec<TrackId> {
+    match source {
+        KeySource::Track(id) => vec![id],
+        KeySource::Bus(b) => plays_into(s, b).map(|t| t.id).collect(),
+    }
+}
+
+fn heard_sources<'a>(s: &'a Session, t: &'a Track) -> impl Iterator<Item = KeySource> + 'a {
+    t.mixer.inserts.iter().flatten().filter_map(move |i| heard_source(s, t, i))
+}
+
+/// Whether what makes `source`, followed all the way back, takes in `t`.
+fn depends_on(s: &Session, source: KeySource, t: TrackId) -> bool {
+    let mut open = makers(s, source);
+    let mut seen = std::collections::HashSet::new();
     while let Some(id) = open.pop() {
-        let Some(t) = s.track(id) else { continue };
-        for source in t.mixer.inserts.iter().flatten().filter_map(key_source) {
-            let busses = heard_busses(s, source);
-            for f in feeders(s, id, source, &busses).filter(|f| f.id != track) {
-                if !out.contains_key(&f.id) {
-                    open.push(f.id);
+        if id == t {
+            return true;
+        }
+        let Some(on) = s.track(id).filter(|_| seen.insert(id)) else { continue };
+        open.extend(heard_sources(s, on).flat_map(|k| makers(s, k)));
+        if let (true, Route::Bus(b)) = (is_aux(on), &on.mixer.input) {
+            open.extend(plays_into(s, *b).map(|f| f.id));
+        }
+    }
+    false
+}
+
+/// The audio, MIDI and instrument tracks rendered among the auxes, by their place in the session: what they listen to is
+/// made by an aux or a folder. One whose own sound is part of that stays with the others and hears only the tracks in it.
+pub(crate) fn late_tracks(s: &Session) -> Vec<bool> {
+    let mut late = vec![false; s.tracks.len()];
+    let mut listeners: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (i, t) in s.tracks.iter().enumerate().filter(|(_, t)| is_live(t) && !is_aux(t)) {
+        let sources: Vec<KeySource> = heard_sources(s, t).collect();
+        if !sources.is_empty() && !sources.iter().any(|k| depends_on(s, *k, t.id)) {
+            listeners.push((i, sources.iter().flat_map(|k| makers(s, *k)).filter_map(|id| s.track_index(id)).collect()));
+        }
+    }
+    let mut moved = true;
+    while moved {
+        moved = false;
+        for (i, on) in &listeners {
+            let after = on.iter().any(|f| is_late(&late, *f) || s.tracks.get(*f).is_some_and(|t| is_aux(t) && is_live(t)));
+            if let Some(l) = late.get_mut(*i).filter(|l| after && !**l) {
+                *l = true;
+                moved = true;
+            }
+        }
+    }
+    // Auxes in a circle have no order that a track could be put into.
+    if late.contains(&true) && !super::routing::has_order(s, &late) {
+        late.fill(false);
+    }
+    late
+}
+
+/// In which order and how late everything is rendered. Strips of level 0 are rendered first, those of a level after
+/// all they hear, and each level is brought to one time, that of the latest strip in it.
+#[derive(Default)]
+pub(crate) struct Plan {
+    pub(crate) waves: Vec<u8>,
+    pub(crate) late: Vec<bool>,
+    /// The level of each track, by its place in the session, and of the bus it reads.
+    pub(crate) level: Vec<usize>,
+    pub(crate) input: Vec<usize>,
+    /// The level of what is on each bus; 0 for one not in it.
+    pub(crate) busses: HashMap<BusId, usize>,
+    /// The highest level: that of the main mix.
+    pub(crate) main: usize,
+    needs: Vec<Need>,
+}
+
+/// One track needs another for a sidechain, both by their place in the session.
+struct Need {
+    /// `usize::MAX` for a master fader, which no solo mutes.
+    by: usize,
+    on: usize,
+    /// `by` listens to it with a sidechain; else it is an aux that reads the bus `on` plays into,
+    key: bool,
+    /// and by a pre-fader send, which goes on when the solo mutes `on`.
+    pre: bool,
+}
+
+impl Plan {
+    /// `order`: the tracks as they are rendered ([`super::processing_order`]).
+    pub(crate) fn new(s: &Session, order: &[usize]) -> Plan {
+        let late = late_tracks(s);
+        let waves = waves(s, &late);
+        let n = s.tracks.len();
+        let mut plan = Plan { waves, late, level: vec![0; n], input: vec![0; n], ..Plan::default() };
+        plan.needs = needs(s, &plan.late);
+        if plan.any_late() {
+            plan.set_levels(s, order);
+        } else {
+            // All auxes at one level.
+            for (t, level) in s.tracks.iter().zip(&mut plan.level).filter(|(t, _)| is_aux(t)) {
+                *level = 1;
+                if let (true, Route::Bus(b)) = (is_live(t), &t.mixer.output) {
+                    plan.busses.insert(*b, 1);
                 }
-                let through = out.entry(f.id).or_default();
-                through.extend(busses.iter().filter(|b| !through.contains(b)).copied().collect::<Vec<_>>());
+            }
+            plan.main = 1;
+        }
+        plan
+    }
+
+    fn set_levels(&mut self, s: &Session, order: &[usize]) {
+        let bus = |level: &[usize], b: BusId| plays_into(s, b).filter_map(|f| level.get(s.track_index(f.id)?)).max().copied().unwrap_or(0);
+        for &i in order {
+            let Some(t) = s.tracks.get(i).filter(|t| is_aux(t) || is_late(&self.late, i)) else { continue };
+            let input = if let (true, Route::Bus(b)) = (is_aux(t), &t.mixer.input) { bus(&self.level, *b) } else { 0 };
+            let keys = heard_sources(s, t).map(|k| match k {
+                KeySource::Bus(b) => bus(&self.level, b),
+                KeySource::Track(id) => s.track_index(id).and_then(|i| self.level.get(i)).copied().unwrap_or(0),
+            });
+            let level = keys.max().unwrap_or(0).max(input).saturating_add(1);
+            for (all, one) in [(&mut self.level, level), (&mut self.input, input)] {
+                if let Some(x) = all.get_mut(i) {
+                    *x = one;
+                }
+            }
+        }
+        self.busses = s.busses.iter().map(|b| (b.id, bus(&self.level, b.id))).collect();
+        self.main = self.level.iter().max().copied().unwrap_or(0);
+    }
+
+    pub(crate) fn any_late(&self) -> bool {
+        self.late.contains(&true)
+    }
+
+    /// Whether the track at `i` is rendered after the busses of others, as auxes are.
+    pub(crate) fn is_second(&self, i: usize, t: &Track) -> bool {
+        is_aux(t) || is_late(&self.late, i)
+    }
+
+    pub(crate) fn has_keys(&self) -> bool {
+        !self.needs.is_empty()
+    }
+
+    pub(crate) fn bus_level(&self, b: BusId) -> usize {
+        self.busses.get(&b).copied().unwrap_or(0)
+    }
+
+    fn level_of(&self, s: &Session, source: KeySource) -> usize {
+        match source {
+            KeySource::Bus(b) => self.bus_level(b),
+            KeySource::Track(id) => s.track_index(id).and_then(|i| self.level.get(i)).copied().unwrap_or(0),
+        }
+    }
+
+    /// Marks in `ghosts` the tracks that the solo silences and a sidechain that is heard needs, straight or through
+    /// others. `muted` are those the solo mutes; `silent` gets them and the auxes that only they play into (a new aux is
+    /// Solo Safe). An aux that others play into as well is heard, so it stays as it is. In a `stem` pre-fader sends are
+    /// silenced too. Allocates only when the session got more tracks.
+    pub(crate) fn ghosts(&self, muted: &[bool], stem: bool, silent: &mut Vec<bool>, ghosts: &mut Vec<bool>) {
+        let is = |of: &[bool], i: usize| of.get(i).copied().unwrap_or(false);
+        silent.clear();
+        silent.extend_from_slice(muted);
+        ghosts.clear();
+        ghosts.resize(muted.len(), false);
+        if self.needs.is_empty() || !muted.contains(&true) {
+            return;
+        }
+        let mut moved = true;
+        while moved {
+            moved = false;
+            for n in self.needs.iter().filter(|n| !n.key) {
+                let heard = |x: &Need| !x.key && x.by == n.by && (!is(silent, x.on) || (x.pre && !stem && is(muted, x.on)));
+                if !is(silent, n.by)
+                    && !self.needs.iter().any(heard)
+                    && let Some(x) = silent.get_mut(n.by)
+                {
+                    *x = true;
+                    moved = true;
+                }
+            }
+        }
+        moved = true;
+        while moved {
+            moved = false;
+            for n in &self.needs {
+                if is(silent, n.on) && !is(ghosts, n.on) && (is(ghosts, n.by) || (n.key && !is(silent, n.by))) {
+                    if let Some(g) = ghosts.get_mut(n.on) {
+                        *g = true;
+                    }
+                    moved = true;
+                }
+            }
+        }
+    }
+}
+
+/// See [`Need`]. Empty without sidechains.
+fn needs(s: &Session, late: &[bool]) -> Vec<Need> {
+    let mut out = Vec::new();
+    let place = |id: TrackId| s.track_index(id);
+    for (i, t) in s.tracks.iter().enumerate().filter(|(_, t)| !t.inactive) {
+        let early = is_live(t) && !is_aux(t) && !is_late(late, i);
+        let by = if t.kind == TrackKind::Master { usize::MAX } else { i };
+        for source in heard_sources(s, t) {
+            let on: Vec<TrackId> = if early { feeders(s, t.id, source, &heard_busses(s, source)).map(|f| f.id).collect() } else { makers(s, source) };
+            out.extend(on.into_iter().filter_map(place).map(|on| Need { by, on, key: true, pre: false }));
+        }
+    }
+    if !out.is_empty() {
+        for (i, t) in s.tracks.iter().enumerate().filter(|(_, t)| is_live(t) && is_aux(t)) {
+            if let Route::Bus(b) = &t.mixer.input {
+                let pre = |f: &Track| f.mixer.sends.iter().flatten().any(|x| x.pre_fader && x.target == Route::Bus(*b));
+                out.extend(plays_into(s, *b).filter_map(|f| Some(Need { by: i, on: place(f.id)?, key: false, pre: pre(f) })));
             }
         }
     }
     out
 }
 
-/// For a stem of `track`, made from `s` with `track` soloed in `solo`: the busses its sidechains listen to keep what the
-/// other tracks play into them, on busses of their own that nothing else hears.
-pub fn keep_keys(s: &Session, solo: &mut Session, track: TrackId) {
-    let needed = needed_for(s, track);
-    let mut own: HashMap<BusId, BusId> = HashMap::new();
-    for bus in needed.values().flatten() {
-        if !own.contains_key(bus) {
-            let id = BusId(solo.alloc());
-            own.insert(*bus, id);
-            solo.busses.push(soundcraft_model::Bus { id, name: format!("sidechain {}", id.0), format: ChannelFormat::Stereo });
+/// Every track that `track` needs to sound as it does because of its sidechains, straight or through others, with the
+/// busses it is heard through (none for a track that is listened to itself).
+pub(crate) fn needed_for(s: &Session, track: TrackId) -> HashMap<TrackId, Vec<BusId>> {
+    let needs = needs(s, &late_tracks(s));
+    let mut out: HashMap<TrackId, Vec<BusId>> = HashMap::new();
+    let mut open = vec![track];
+    while let Some(id) = open.pop() {
+        let Some(t) = s.track(id) else { continue };
+        let mut busses: Vec<BusId> = heard_sources(s, t).flat_map(|k| if let KeySource::Bus(b) = k { vec![b] } else { heard_busses(s, k) }).collect();
+        if let (true, true, Route::Bus(b)) = (id != track, is_aux(t), &t.mixer.input) {
+            busses.push(*b);
         }
-    }
-    if own.is_empty() {
-        return;
-    }
-    let moved = |r: &Route| if let Route::Bus(b) = r { own.get(b).map(|b| Route::Bus(*b)) } else { None };
-    for t in solo.tracks.iter_mut() {
-        if let (Some(_), Some(was)) = (needed.get(&t.id), s.track(t.id)) {
-            t.mixer.solo_safe = true;
-            t.mixer.output = moved(&was.mixer.output).unwrap_or(Route::None);
-            t.mixer.sends.clone_from(&was.mixer.sends);
-            for slot in &mut t.mixer.sends {
-                *slot = slot.take().and_then(|x| Some(soundcraft_model::SendSlot { target: moved(&x.target)?, ..x }));
+        busses.extend(heard_sources(s, t).flat_map(|k| heard_busses(s, k)));
+        let on = needs.iter().filter(|n| s.track_index(id) == Some(n.by) && (n.key || id != track));
+        for f in on.filter_map(|n| s.tracks.get(n.on)).filter(|f| f.id != track) {
+            if !out.contains_key(&f.id) {
+                open.push(f.id);
             }
-        }
-        if t.id == track || needed.contains_key(&t.id) {
-            for ins in t.mixer.inserts.iter_mut().flatten() {
-                if let Some(KeySource::Bus(b)) = key_source(ins) {
-                    set_key_source(ins, own.get(&b).map(|b| KeySource::Bus(*b)));
+            let through = out.entry(f.id).or_default();
+            for b in &busses {
+                if !through.contains(b) {
+                    through.push(*b);
                 }
             }
         }
     }
+    out
 }
 
 /// Whether `t` listening to `source` would make tracks wait for one another in a circle.
 pub fn makes_a_loop(s: &Session, t: &Track, source: KeySource) -> bool {
-    let plays_into = |b: BusId| {
-        let on = move |r: &Route| *r == Route::Bus(b);
-        s.tracks.iter().filter(move |o| is_live(o) && (on(&o.mixer.output) || o.mixer.sends.iter().flatten().any(|x| on(&x.target))))
-    };
     let heard = |by: &Track, source: KeySource| -> Vec<TrackId> {
         if !is_aux(by) {
             return feeders(s, by.id, source, &heard_busses(s, source)).map(|f| f.id).collect();
         }
         match source {
             KeySource::Track(id) => vec![id],
-            KeySource::Bus(b) => plays_into(b).map(|f| f.id).collect(),
+            KeySource::Bus(b) => plays_into(s, b).map(|f| f.id).collect(),
         }
     };
     let mut open = heard(t, source);
@@ -451,19 +682,18 @@ pub fn makes_a_loop(s: &Session, t: &Track, source: KeySource) -> bool {
         let Some(on) = s.track(id).filter(|_| seen.insert(id)) else { continue };
         open.extend(on.mixer.inserts.iter().flatten().filter_map(|i| heard_source(s, on, i)).flat_map(|k| heard(on, k)));
         if let (true, Route::Bus(b)) = (is_aux(on), &on.mixer.input) {
-            open.extend(plays_into(*b).map(|f| f.id));
+            open.extend(plays_into(s, *b).map(|f| f.id));
         }
     }
     false
 }
 
-/// The auxes whose sound `t` can't hear in `source`: they are mixed after the audio, MIDI and instrument tracks.
+/// The auxes whose sound `t` can't hear in `source`, because its own sound is part of theirs: only an audio, MIDI or
+/// instrument track, which hears just the tracks then.
 pub fn unheard_auxes(s: &Session, t: &Track, source: KeySource) -> Vec<TrackId> {
-    if is_aux(t) || t.kind == TrackKind::Master {
+    if is_aux(t) || t.kind == TrackKind::Master || !depends_on(s, source, t.id) {
         return Vec::new();
     }
     let busses = heard_busses(s, source);
-    let on = |r: &Route| matches!(r, Route::Bus(b) if busses.contains(b));
-    let late = |o: &&Track| o.kind == TrackKind::Aux && is_live(o) && (on(&o.mixer.output) || o.mixer.sends.iter().flatten().any(|x| on(&x.target)));
-    s.tracks.iter().filter(late).map(|o| o.id).collect()
+    s.tracks.iter().filter(|o| o.kind == TrackKind::Aux && busses.iter().any(|b| plays_into(s, *b).any(|x| x.id == o.id))).map(|o| o.id).collect()
 }

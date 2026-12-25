@@ -173,6 +173,9 @@ pub(crate) struct Strip {
     pub(crate) keys: Vec<Option<Box<crate::key::KeyIn>>>,
     /// A sidechain listens to this track: [`Strip::pre`] is kept for it.
     pub(crate) tapped: bool,
+    /// The solo mutes this track. As a ghost it is rendered anyway, for the sidechains that listen to it.
+    pub(crate) soloed_out: bool,
+    pub(crate) ghost: bool,
 }
 
 /// Most clip notes a strip keeps track of for their note-offs.
@@ -336,6 +339,8 @@ impl Strip {
             failures: PluginFailures::default(),
             keys: Vec::new(),
             tapped: false,
+            soloed_out: false,
+            ghost: false,
         }
     }
 }
@@ -434,6 +439,8 @@ pub(crate) struct LiveInput<'a> {
     pub(crate) recording: bool,
     /// Where in the block record-armed tracks hear their input while recording.
     pub(crate) armed_input: ArmedInput,
+    /// What ghosts play into the busses, for the auxes that are ghosts too.
+    pub(crate) ghosts: &'a HashMap<BusId, BusBuf>,
 }
 
 /// Where in a block record-armed audio tracks hear their input instead of their clips.
@@ -574,7 +581,6 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
     if let Route::Bus(b) = &t.mixer.input
         && let Some(src) = busses.get(b)
     {
-        let input_age = src.age.input();
         let (ns, nd) = (src.buf.len(), strip.buf.len());
         let dst_fmt = strip_format(t, nd);
         let m = if src.fmt == dst_fmt && ns == nd {
@@ -590,9 +596,9 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
             build_matrix(src.fmt, ns, dst_fmt, nd, &PanSpec { stereo, surround: None }, PanLaw::Minus3)
         };
         apply_matrix(&src.buf, frames, &mut strip.buf, &m, 1.0);
-        return input_age;
+        return src.age;
     }
-    SignalAge::Known(0)
+    SignalAge::Empty
 }
 
 /// Render the track's instrument into the strip.
@@ -910,7 +916,11 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
                 && !live.audition.iter().any(|a| a.track == t.id) => {}
         TrackKind::Audio => render_audio_clips(s, t, strip, blk, &transport),
         TrackKind::Aux | TrackKind::Folder => {
-            input_age = read_aux_bus(t, strip, busses, frames);
+            let mut age = read_aux_bus(t, strip, busses, frames);
+            if strip.ghost {
+                age.include(read_aux_bus(t, strip, live.ghosts, frames));
+            }
+            input_age = age.input();
         }
         TrackKind::Instrument | TrackKind::Midi => render_instrument(s, t, strip, live, blk, &transport),
         _ => {}
@@ -970,7 +980,9 @@ pub(crate) fn strip_format(t: &Track, n: usize) -> ChannelFormat {
 
 /// Record insert latency without processing audio, so this block can compensate for it. `age` is how
 /// late the sound is that the inserts will get.
-pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, blk: Block, age: SignalAge) {
+///
+/// `targets` tells how late each level is ([`crate::key::Plan`]), for a track that waits for its sidechain.
+pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, blk: Block, age: SignalAge, targets: &[usize]) {
     let mut latency = 0usize;
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
@@ -978,6 +990,9 @@ pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, blk: Block, age:
             continue;
         }
         apply_params(slot, ins, t, i, blk.clock(age.delayed(latency)).at(0));
+        if let Some(key) = strip.keys.get(i).and_then(Option::as_ref).filter(|k| k.may_wait && slot.plugin.key_channels() > 0) {
+            latency = latency.max(targets.get(key.source_level).copied().unwrap_or(0));
+        }
         latency = latency.saturating_add(slot.plugin.latency());
     }
     strip.latency = latency.min(MAX_LATENCY);

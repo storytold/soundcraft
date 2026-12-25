@@ -99,6 +99,12 @@ impl RangeRender {
         RangeRender { eng, bus, tmp, start: range.start, done: 0, total: len, latency: 0 }
     }
 
+    /// Renders a stem: the tracks the solo mutes put nothing into the busses, not even by a pre-fader send, which would
+    /// be heard through a shared return. A sidechain still hears them.
+    pub fn set_stem(&mut self) {
+        self.eng.stem = true;
+    }
+
     /// The engine, for tests that hand it fake hosted plugins.
     #[cfg(test)]
     pub(crate) fn engine(&mut self) -> &mut MixEngine {
