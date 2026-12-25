@@ -672,7 +672,11 @@ fn has_pressure(ctrls: &[soundcraft_midi::CtrlEvent]) -> bool {
 }
 
 /// Finds the notes of a key that sound at a tick.
-struct NotesByKey(std::collections::HashMap<(u8, u8), Vec<KeyNote>>);
+struct NotesByKey {
+    keys: std::collections::HashMap<(u8, u8), Vec<KeyNote>>,
+    /// The channels the notes are on.
+    channels: Vec<u8>,
+}
 
 struct KeyNote {
     note: Note,
@@ -696,12 +700,13 @@ impl NotesByKey {
                 n.last_end = last;
             }
         }
-        NotesByKey(keys)
+        let channels: std::collections::BTreeSet<u8> = keys.keys().map(|(channel, _)| *channel).collect();
+        NotesByKey { keys, channels: channels.into_iter().collect() }
     }
 
     /// The notes that sound at `tick`, the last one first; one that ends there still does.
     fn sounding(&self, channel: u8, key: u8, tick: i64) -> impl Iterator<Item = &KeyNote> {
-        let notes = self.0.get(&(channel, key)).map_or(&[][..], Vec::as_slice);
+        let notes = self.keys.get(&(channel, key)).map_or(&[][..], Vec::as_slice);
         let began = notes.partition_point(|n| n.note.start <= tick);
         notes.iter().take(began).rev().take_while(move |n| n.last_end >= tick).filter(move |n| n.note.end() >= tick)
     }
@@ -709,16 +714,17 @@ impl NotesByKey {
     /// The notes that sound at `tick` on a key, of any channel: playback sends the notes of every channel on one, so
     /// aftertouch of two channels meets there.
     fn sounding_key(&self, key: u8, tick: i64) -> impl Iterator<Item = &KeyNote> {
-        (0..=u8::MAX).flat_map(move |channel| self.sounding(channel, key, tick))
+        self.channels.iter().flat_map(move |channel| self.sounding(*channel, key, tick))
     }
 }
 
 /// Where an aftertouch event goes: its channel, key and tick.
 type Spot = (u8, u8, i64);
 
-/// Puts the aftertouch events where `places` say (`None`: where they are). Aftertouch is per key, so an event that
-/// goes to another key stays where it is instead when an event already left on that key was played over the same note
-/// there: the two could not be told apart. That keeps one more event behind, so it goes on until none is added.
+/// Puts the aftertouch events where `places` say: `None` for one this move has nothing to do with, and its own spot for
+/// one the move holds back. Aftertouch is per key, so an event that goes to another key stays where it is instead when
+/// an event held back on that key was played over the same note there: the two could not be told apart. That keeps one
+/// more event behind, so it goes on until none is added.
 /// `are` holds the notes as they are now.
 fn settle_pressure(ctrls: &mut [soundcraft_midi::CtrlEvent], mut places: Vec<Option<Spot>>, are: &NotesByKey) {
     use soundcraft_midi::CtrlKind;
@@ -728,7 +734,7 @@ fn settle_pressure(ctrls: &mut [soundcraft_midi::CtrlEvent], mut places: Vec<Opt
     };
     let mut stay: std::collections::HashMap<u8, Vec<i64>> = std::collections::HashMap::new();
     for (c, place) in ctrls.iter().zip(&places) {
-        if let (Some(key), None) = (key_of(c), place) {
+        if let Some(key) = key_of(c).filter(|key| *place == Some((c.channel, *key, c.tick))) {
             stay.entry(key).or_default().push(c.tick);
         }
     }
@@ -799,13 +805,11 @@ pub(super) fn pressure_follows(ctrls: &mut [soundcraft_midi::CtrlEvent], before:
         };
         let taken = || {
             // On a new key the notes of every channel count; on the same key, those of its new channel.
-            let channels = if new.pitch == key { new.channel..=new.channel } else { 0..=u8::MAX };
-            channels
-                .flat_map(|channel| are.sounding(channel, new.pitch, tick))
-                .any(|n| n.index != owner.index && !along(n.index) && sounds(&n.note, tick))
+            let other = |n: &KeyNote| n.index != owner.index && !along(n.index) && sounds(&n.note, tick);
+            if new.pitch == key { are.sounding(new.channel, key, tick).any(other) } else { are.sounding_key(new.pitch, tick).any(other) }
         };
-        let spot = (new.channel, new.pitch, tick);
-        (!shared && spot != (c.channel, key, at) && !taken()).then_some(spot)
+        let (home, spot) = ((c.channel, key, at), (new.channel, new.pitch, tick));
+        (spot != home).then(|| if shared || taken() { home } else { spot })
     };
     let places = ctrls
         .iter()
@@ -839,7 +843,7 @@ pub(super) fn pressure_transposes(ctrls: &mut [soundcraft_midi::CtrlEvent], befo
                     && !(c.value == 0 && n.note.start == c.tick)
                     && before.get(n.index).is_some_and(|o| o.pitch != key)
             };
-            (to != key && !are.sounding_key(to, c.tick).any(foreign)).then_some((c.channel, to, c.tick))
+            (to != key).then(|| (c.channel, if are.sounding_key(to, c.tick).any(foreign) { key } else { to }, c.tick))
         })
         .collect();
     settle_pressure(ctrls, places, &are);
@@ -1782,6 +1786,29 @@ mod tests {
         let (mut e, clip) = stacked_notes(&[(125, 0), (126, 0), (127, 0)]);
         e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0, 1, 2], "semitones": 1})).unwrap();
         assert_eq!(aftertouch(&mut e, clip), [(100, 125), (100, 126), (100, 127)]);
+    }
+
+    #[test]
+    fn aftertouch_of_notes_that_do_not_move_holds_none_back() {
+        // What a deleted note left on its key.
+        let (mut e, clip) = stacked_notes(&[(60, 0), (64, 0)]);
+        e.execute("midi.note_delete", &json!({"clip": clip, "indices": [1]})).unwrap();
+        e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0], "semitones": 4})).unwrap();
+        assert_eq!(aftertouch(&mut e, clip), [(100, 64), (100, 64)]);
+        // A long note moves onto the key of a later, shorter one: only what comes during that one stays behind.
+        let (mut e, clip) = stacked_notes(&[(60, 0), (64, 0)]);
+        let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
+        seq.notes[0].length = 1920;
+        seq.notes[1].start = 960;
+        seq.ctrls[1].tick = 1000;
+        seq.ctrls.push(soundcraft_midi::CtrlEvent { tick: 1000, ..seq.ctrls[0] });
+        let before = aftertouch(&mut e, clip);
+        e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0], "semitones": 4})).unwrap();
+        assert_eq!(aftertouch(&mut e, clip), [(100, 64), (1000, 60), (1000, 64)]);
+        // And what went along comes back with the note, also after another edit.
+        e.execute("midi.note_edit", &json!({"clip": clip, "index": 1, "velocity": 50})).unwrap();
+        e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0], "semitones": -4})).unwrap();
+        assert_eq!(aftertouch(&mut e, clip), before);
     }
 
     #[test]
