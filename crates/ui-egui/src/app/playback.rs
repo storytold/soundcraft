@@ -1076,17 +1076,21 @@ impl SoundApp {
 
     /// Cmd+. (Ctrl+. off macOS). While recording it stops and discards the take: its files leave
     /// the disk, no clip or playlist is added and nothing reaches the undo history; in Loop Record
-    /// every pass of it goes. Destructive Record does not allow it. Otherwise it is Stop.
-    fn cancel_take(&mut self) {
+    /// every pass of it goes. Destructive Record does not allow it. While only playing it is Stop;
+    /// stopped, it changes nothing. Returns what it did, for the reply to a control request
+    /// ([`Self::run`]).
+    pub(super) fn cancel_take(&mut self) -> serde_json::Value {
         if !self.engine.transport.recording {
             if self.is_playing() {
                 self.stop_play();
+                return json!({"result": "stopped", "reason": "no take was recording; playback stopped"});
             }
-            return;
+            return json!({"result": "nothing", "reason": "no take was recording and the transport was stopped"});
         }
         if self.engine.session().edit.record_mode == "destructive" {
-            self.ui.status = crate::localization::text("Cannot cancel the take while Destructive Record is on").into();
-            return;
+            let why = crate::localization::text("Cannot cancel the take while Destructive Record is on");
+            self.ui.status = why.into();
+            return json!({"result": "refused", "reason": why});
         }
         let looped = self.take_plan.as_ref().is_some_and(|p| p.pass.is_some());
         let kept = self.discard_recording();
@@ -1097,10 +1101,11 @@ impl SoundApp {
             crate::localization::text("Record take cancelled: nothing was kept")
         }
         .to_string();
-        if let Some(p) = kept {
+        if let Some(p) = &kept {
             log::warn!("cancelled take: {p}");
             self.ui.status = format!("{} ({p})", self.ui.status);
         }
+        json!({"result": "cancelled", "status": self.ui.status, "not_deleted": kept})
     }
 
     /// Ends recording without placing anything: the audio input and the MIDI pass stop as for
@@ -2098,7 +2103,9 @@ impl SoundApp {
                         self.start_recording(asked);
                     }
                 }
-                TransportRequest::CancelTake => self.cancel_take(),
+                TransportRequest::CancelTake => {
+                    self.cancel_take();
+                }
                 // Recording goes on: the selection the command moved applies after Stop.
                 TransportRequest::Cue(_) if self.engine.transport.recording => self.selection_cued = true,
                 TransportRequest::Locate(at) | TransportRequest::Cue(at) => {
@@ -5573,6 +5580,28 @@ mod tests {
         assert!(take.exists() && app.ui.status.contains("take.wav"), "{}", app.ui.status);
         assert_eq!(plans(), 0, "no take plan is left in the autosave");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A control request is told what Cancel Take did: refused with the reason, cancelled, or that
+    /// there was nothing to cancel.
+    #[test]
+    fn a_control_request_is_told_what_cancel_take_did() {
+        let take = take_file("cancel-reply", 48_000);
+        let (mut app, _) = recording_into(&take, None);
+        app.remote_request = true;
+        app.run("options.destructive_record", json!({"value": true})).unwrap();
+        let reply = app.run("transport.cancel_take", json!({})).unwrap();
+        assert_eq!(reply["result"], "refused", "{reply}");
+        assert!(reply["reason"].as_str().is_some_and(|r| r.contains("Destructive Record")), "{reply}");
+        assert!(app.engine.transport.recording && take.exists());
+        app.run("options.destructive_record", json!({"value": false})).unwrap();
+        let reply = app.run("transport.cancel_take", json!({})).unwrap();
+        assert_eq!(reply["result"], "cancelled", "{reply}");
+        assert!(!app.engine.transport.recording && !take.exists());
+        assert!(app.engine.transport_requests.is_empty(), "carried out, not left queued");
+        let reply = app.run("transport.cancel_take", json!({})).unwrap();
+        assert_eq!(reply["result"], "nothing", "{reply}");
+        let _ = std::fs::remove_dir_all(take.parent().unwrap());
     }
 
     /// A take file that cannot be removed is reported, not passed over: the take is still not
