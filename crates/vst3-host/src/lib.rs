@@ -78,6 +78,10 @@ use std::sync::mpsc::Receiver;
 /// Prefix of every hosted-VST3 plugin id.
 pub const ID_PREFIX: &str = "vst3:";
 
+/// The format's name in plugin activity notes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const FORMAT: &str = "VST3";
+
 /// The factory class category of audio processors (the only classes SoundCraft lists).
 pub const AUDIO_MODULE_CLASS: &str = "Audio Module Class";
 
@@ -450,6 +454,13 @@ pub fn cached() -> Option<Vec<Vst3Descriptor>> {
 pub fn register_ui_thread() {
     api::register_ui_thread()
 }
+
+/// Paints the app's window from a helper thread. Windows sends a paint only once no other message
+/// waits, which plugin windows can keep up for good; one asked for here waits its turn among them.
+/// It is not sent directly: that would start a frame inside whatever call of a plugin looks for
+/// messages just then, and the frame may close that very plugin.
+#[cfg(windows)]
+pub use ffi::window::Repainter;
 
 /// How many times the list of the last scan was replaced: a window that shows the catalog compares two of these to see
 /// that a scan, run from anywhere (a menu's background scan, a script's rescan), published again, whatever it found.
