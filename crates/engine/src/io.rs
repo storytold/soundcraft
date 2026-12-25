@@ -17,6 +17,7 @@ mod import;
 pub mod managed;
 mod midi;
 mod midi_take;
+mod open;
 #[cfg(not(target_arch = "wasm32"))]
 mod overviews;
 #[cfg(target_arch = "wasm32")]
@@ -47,6 +48,7 @@ pub use midi_take::{
     MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs,
     records_midi,
 };
+pub use open::{LoadedSession, OpenProgress, OpenRequest};
 #[cfg(test)]
 pub(crate) use record::{FAIL_TAKE_READS, REFUSE_PUBLICATION};
 pub use record::{
@@ -54,12 +56,17 @@ pub use record::{
     take_file_samples, take_header, take_into, take_part,
 };
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
-pub use render::{commit_track, consolidate, merge_to_stereo, name_part, refuse_longer, render_clip_gain, render_limit, sanitize_name};
-pub(crate) use render::{refuse_missing_audio, refuse_missing_clip, render_track_checked};
+pub use render::{
+    FailedPlugin, MissingAudio, NAMED_MISSING_AUDIO, commit_track, consolidate, merge_to_stereo, name_part, refuse_longer, render_clip_gain,
+    render_limit, sanitize_name,
+};
+pub(crate) use render::{
+    missing_audio, note_failed_plugins, refuse_missing_audio, refuse_missing_clip, render_track_checked, report_failed_plugins, report_missing_audio,
+};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::save_session_copy_to;
-pub(crate) use session::{SourceReader, cut_short, frames_to_save, linked, open_session_linked};
+pub(crate) use session::{SourceReader, cut_short, followed_from, frames_to_save, linked, open_session_linked};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
@@ -447,6 +454,25 @@ pub(crate) fn check_folder(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The folder the file system holding `folder` is mounted at; `None` when that is the root of the
+/// disk, and on Windows, where a folder on a drive that is away can't be opened.
+/// A path rather than the drive's number or name: those can change each time it is mounted, and a
+/// network share may have none. Nothing is read but which file system the folders are on, for a
+/// Media Folder that was checked and the folders above it, which can be outside the read root.
+#[cfg(unix)]
+pub(crate) fn mount_of(folder: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let device = |dir: &Path| std::fs::metadata(dir).map(|m| m.dev()).ok();
+    let folder = std::fs::canonicalize(folder).ok()?;
+    let on = device(&folder)?;
+    folder.ancestors().find(|dir| dir.parent().and_then(device).is_some_and(|above| above != on)).map(Path::to_owned)
+}
+
+#[cfg(windows)]
+pub(crate) fn mount_of(_: &Path) -> Option<PathBuf> {
+    None
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// A file [`open_read`] or [`create_new_file`] opened.
 pub(crate) type OpenFile = std::fs::File;
@@ -710,9 +736,17 @@ pub struct Bounce {
     integer: bool,
     enc: Option<craft_audio::FileEncoder<Out>>,
     reads: Vec<(soundcraft_model::SourceId, u64)>,
+    /// The plugins that dropped out in a pass already done.
+    failed_plugins: Vec<FailedPlugin>,
+    /// The audio that is missing from the passes already done.
+    missing_audio: Vec<MissingAudio>,
     /// The error that stopped the bounce. A later `step` returns it again instead of finishing a file that is
     /// missing the block that failed.
     failed: Option<EngineError>,
+    #[cfg(not(target_arch = "wasm32"))]
+    background_publication: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    publication: Option<std::thread::JoinHandle<Result<Bounced>>>,
 }
 
 /// The Broadcast Wave stamp of timeline position `at`: the session's timecode start plus `at`, in
@@ -765,7 +799,7 @@ const CEILING_TOLERANCE_DB: f32 = 0.001;
 pub const LOUDNESS_TOLERANCE_LU: f32 = 0.5;
 
 /// A finished bounce: the size of its file and its levels (`lufs` and `true_peak_db` as written).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Bounced {
     pub bytes: u64,
     pub peak_db: f32,
@@ -775,6 +809,10 @@ pub struct Bounced {
     pub gain_db: f32,
     /// Set when the bounce was normalized to a loudness.
     pub loudness: Option<LoudnessOutcome>,
+    /// The plugins missing from part of it.
+    pub failed_plugins: Vec<FailedPlugin>,
+    /// The audio it was rendered without, because the file is missing.
+    pub missing_audio: Vec<MissingAudio>,
 }
 
 /// Settings for the delivered mix; rendering and plugins stay at the session rate.
@@ -877,7 +915,13 @@ impl Bounce {
             enc: Some(enc),
             integer: opts.bit_depth != craft_audio::BitDepth::Float32,
             reads,
+            failed_plugins: Vec::new(),
+            missing_audio: Vec::new(),
             failed: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            background_publication: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            publication: None,
         })
     }
 
@@ -922,17 +966,39 @@ impl Bounce {
     /// Renders blocks until `more` returns false (at least one per call). Returns the finished
     /// bounce once its file is complete. After an error every later call returns that error.
     pub fn step(&mut self, more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
+        self.step_inner(more, None)
+    }
+
+    /// The desktop passes the live document at the publication boundary, not just the render
+    /// snapshot. The host must keep media adoption and competing writes out until publication ends.
+    pub fn step_for_live_session(&mut self, more: impl FnMut() -> bool, live: &Engine) -> Result<Option<Bounced>> {
+        self.step_inner(more, Some(live))
+    }
+
+    fn step_inner(&mut self, more: impl FnMut() -> bool, live: Option<&Engine>) -> Result<Option<Bounced>> {
         if let Some(err) = &self.failed {
             return Err(err.clone());
         }
-        let out = self.render_blocks(more);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.is_publishing() {
+            return if self.publication.as_ref().is_some_and(std::thread::JoinHandle::is_finished) {
+                let out = self.wait_for_publication();
+                if let Err(err) = &out {
+                    self.failed = Some(err.clone());
+                }
+                out
+            } else {
+                Ok(None)
+            };
+        }
+        let out = self.render_blocks(more, live);
         if let Err(err) = &out {
             self.failed = Some(err.clone());
         }
         out
     }
 
-    fn render_blocks(&mut self, mut more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
+    fn render_blocks(&mut self, mut more: impl FnMut() -> bool, live: Option<&Engine>) -> Result<Option<Bounced>> {
         loop {
             match self.render.next_block(&self.session) {
                 Some((chunk, n)) => {
@@ -958,8 +1024,13 @@ impl Bounce {
                             return Err(bounce_error("resampler did not deliver the planned frame count"));
                         }
                     }
+                    note_failed_plugins(&mut self.failed_plugins, &self.session, &self.render.failed_plugins(&self.session));
+                    // (without the latency flush past the end)
+                    let start = self.render.rendered().start;
+                    let range = Range::new(start, start.saturating_add(i64::try_from(self.source_frames).unwrap_or(i64::MAX)));
+                    self.missing_audio = missing_audio(&self.session, &self.render.tracks_heard(&self.session), range);
                     if !self.measuring {
-                        return self.finish().map(Some);
+                        return self.finish(live);
                     }
                     self.gain = match self.loudness {
                         Some(t) => self.loudness_gain(t),
@@ -1045,6 +1116,11 @@ impl Bounce {
             if let Some(done) = self.step(|| true)? {
                 return Ok(done);
             }
+            if self.is_publishing()
+                && let Some(done) = self.wait_for_publication()?
+            {
+                return Ok(done);
+            }
         }
     }
 
@@ -1073,7 +1149,53 @@ impl Bounce {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<Bounced> {
+    /// Keep publication (including the FAT fallback copy and file sync) off the GUI thread.
+    /// Rendering remains sliced on the calling thread. Headless callers retain synchronous finish.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_background_publication(mut self) -> Self {
+        self.background_publication = true;
+        self
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn with_background_publication(self) -> Self {
+        self
+    }
+
+    /// Once the completed output is being published, cancellation cannot safely undo it.
+    pub fn is_publishing(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.publication.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    /// Wait only on shutdown, not during normal frame polling. An in-progress publication must
+    /// not be detached from the app and outlive its owner.
+    pub fn wait_for_publication(&mut self) -> Result<Option<Bounced>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let result = self
+                .publication
+                .take()
+                .map(|worker| worker.join().map_err(|_| bounce_error("bounce publication worker failed")).and_then(|result| result))
+                .transpose();
+            if let Err(err) = &result {
+                self.failed = Some(err.clone());
+            }
+            result
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(None)
+        }
+    }
+
+    fn finish(&mut self, live: Option<&Engine>) -> Result<Option<Bounced>> {
         // The second pass measures what was written: check it before calling the target reached.
         self.meter.flush_true_peak();
         let (lufs, true_peak) = (self.meter.integrated_lufs(), self.meter.true_peak_db());
@@ -1089,29 +1211,72 @@ impl Bounce {
         {
             self.outcome = Some(LoudnessOutcome::CeilingExceeded);
         }
-        let bytes = match self.enc.take() {
-            Some(enc) => {
-                crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
-                crate::file_access::confine(self.write_roots.as_ref(), || {
-                    crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
-                    if self.replace && bounce_targets_media(&self.session, &self.destination, None, true) {
-                        return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
-                    }
-                    enc.finish()
-                        .map_err(|err| EngineError::Io(format!("{}: {err}", self.destination.display())))?
-                        .complete(&self.destination, self.replace)
-                })?
-            }
-            None => 0,
-        };
-        Ok(Bounced {
-            bytes,
+        let mut done = Bounced {
+            bytes: 0,
             peak_db: soundcraft_dsp::gain_to_db(self.peak),
             lufs,
             true_peak_db: true_peak,
             gain_db: self.gain_db,
             loudness: self.outcome,
-        })
+            failed_plugins: std::mem::take(&mut self.failed_plugins),
+            missing_audio: std::mem::take(&mut self.missing_audio),
+        };
+        let Some(enc) = self.enc.take() else { return Ok(Some(done)) };
+        crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
+        let staged = crate::file_access::confine(self.write_roots.as_ref(), || {
+            crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
+            if let Some(live) = live {
+                if live.transport.recording {
+                    return Err(EngineError::Disabled("file.bounce_mix".into(), "stop recording first".into()));
+                }
+                preflight_bounce_destination(live, &self.destination, self.replace)?;
+            }
+            if self.replace && bounce_targets_media(&self.session, &self.destination, None, true) {
+                return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
+            }
+            enc.finish().map_err(|err| EngineError::Io(format!("{}: {err}", self.destination.display())))
+        })?;
+        let destination = self.destination.clone();
+        let replace = self.replace;
+        let roots = self.write_roots.clone().or_else(crate::file_access::current);
+        let session = Arc::clone(&self.session);
+        let publish = move || {
+            let complete = || {
+                crate::file_access::check_write(&destination).map_err(EngineError::Io)?;
+                // Recheck the media guard after handing off, rather than relying on the
+                // result from before the worker was scheduled.
+                if replace && bounce_targets_media(&session, &destination, None, true) {
+                    return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
+                }
+                done.bytes = staged.complete(&destination, replace)?;
+                Ok(done)
+            };
+            // Carry the effective file-access scope explicitly to the new thread, including a
+            // GUI caller's unconfined scope on an otherwise confined process.
+            match roots {
+                Some(roots) => crate::file_access::confine(Some(&roots), complete),
+                None => crate::file_access::unconfined(complete),
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.background_publication {
+            self.publication = Some(
+                std::thread::Builder::new()
+                    .name("bounce-publication".into())
+                    .spawn(publish)
+                    .map_err(|err| EngineError::Io(format!("{}: {err}", self.destination.display())))?,
+            );
+            return Ok(None);
+        }
+        publish().map(Some)
+    }
+}
+
+impl Drop for Bounce {
+    fn drop(&mut self) {
+        if let Err(err) = self.wait_for_publication() {
+            log::warn!("bounce publication on close: {err}");
+        }
     }
 }
 
@@ -1147,6 +1312,12 @@ pub(crate) fn preflight_bounce_destination(e: &Engine, path: &Path, replace: boo
         }
     }
     Ok(())
+}
+
+/// Whether a bounce replacing `destination` could change the file at `media`, compared as the
+/// session-media guard compares them. For a host's files that aren't in the session yet.
+pub fn same_bounce_file(destination: &Path, media: &Path) -> bool {
+    bounce_media_matches(destination, media, true)
 }
 
 // Compare the existing target, or its parent and leaf when the leaf is missing.
@@ -1330,6 +1501,87 @@ mod bounce_publication_tests {
     }
 
     #[test]
+    fn step_polls_a_blocked_publication_without_waiting_for_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let mut job =
+            Bounce::new(Arc::new(crate::Engine::default().session().clone()), &path, Range::new(0, 1024), &opts, None, false, false).unwrap();
+        // Keep a real exclusive copy blocked until step returns. A broken blocking poll would
+        // time out with an error rather than hanging the suite indefinitely.
+        let (release, gate) = std::sync::mpsc::channel();
+        let output = path.clone();
+        job.publication = Some(std::thread::spawn(move || {
+            gate.recv_timeout(std::time::Duration::from_secs(5)).map_err(|err| bounce_error(&err.to_string()))?;
+            copy_new_bounce(&mut &b"completed mix"[..], &output, 13).map_err(|err| EngineError::Io(err.to_string()))?;
+            Ok(Bounced {
+                bytes: 13,
+                peak_db: 0.0,
+                lufs: 0.0,
+                true_peak_db: 0.0,
+                gain_db: 0.0,
+                loudness: None,
+                failed_plugins: Vec::new(),
+                missing_audio: Vec::new(),
+            })
+        }));
+        assert!(job.step(|| false).unwrap().is_none());
+        assert!(job.is_publishing());
+        assert!(!path.exists());
+        release.send(()).unwrap();
+        assert_eq!(job.wait_for_publication().unwrap().unwrap().bytes, 13);
+        assert_eq!(std::fs::read(path).unwrap(), b"completed mix");
+    }
+
+    #[test]
+    fn background_publication_error_is_returned_and_leaves_existing_file_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let mut job = Bounce::new(Arc::new(crate::Engine::default().session().clone()), &path, Range::new(0, 1024), &opts, None, false, false)
+            .unwrap()
+            .with_background_publication();
+        std::fs::write(&path, b"other writer").unwrap();
+        // Rendering can finish while publication remains in flight, not report a false success.
+        assert!(job.step(|| true).unwrap().is_none());
+        assert!(job.is_publishing());
+        while job.publication.as_ref().is_some_and(|worker| !worker.is_finished()) {
+            std::thread::yield_now();
+        }
+        let err = job.step(|| true).unwrap_err();
+        assert_eq!(job.step(|| true).unwrap_err().to_string(), err.to_string());
+        assert_eq!(std::fs::read(path).unwrap(), b"other writer");
+    }
+
+    #[test]
+    fn explicit_wait_preserves_publication_failure_for_later_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let mut job = Bounce::new(Arc::new(crate::Engine::default().session().clone()), &path, Range::new(0, 1024), &opts, None, false, false)
+            .unwrap()
+            .with_background_publication();
+        std::fs::write(&path, b"other writer").unwrap();
+        assert!(job.step(|| true).unwrap().is_none());
+        let err = job.wait_for_publication().unwrap_err();
+        assert_eq!(job.step(|| true).unwrap_err().to_string(), err.to_string());
+        assert_eq!(std::fs::read(path).unwrap(), b"other writer");
+    }
+
+    #[test]
+    fn run_with_background_publication_waits_for_the_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Mix.wav");
+        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let job = Bounce::new(Arc::new(crate::Engine::default().session().clone()), &path, Range::new(0, 1024), &opts, None, false, false)
+            .unwrap()
+            .with_background_publication();
+        let done = job.run().unwrap();
+        assert!(done.bytes > 0);
+        assert_eq!(done.bytes, std::fs::metadata(path).unwrap().len());
+    }
+
+    #[test]
     fn exclusive_bounce_copy_reports_an_incomplete_transfer() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Mix.wav");
@@ -1464,18 +1716,28 @@ fn file_id(path: &Path) -> Option<PathBuf> {
 /// Bounce one file per audio/instrument track (each soloed, so its sends and auxes are included)
 /// into `dir`. Returns the written paths.
 pub fn bounce_stems(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions) -> Result<Vec<String>> {
-    bounce_stems_with(e, dir, r, opts, false)
+    bounce_stems_with(e, dir, r, opts, false).map(|stems| stems.files)
+}
+
+/// The files of [`bounce_stems_with`], and what is missing from them.
+#[derive(Debug, Default)]
+pub struct Stems {
+    pub files: Vec<String>,
+    /// The plugins missing from part of a stem, and those stems.
+    pub failed_plugins: Vec<FailedPlugin>,
+    /// The audio a stem was rendered without, because the file is missing.
+    pub missing_audio: Vec<MissingAudio>,
 }
 
 /// [`bounce_stems`] in the main format, or folded down to stereo when `fold_stereo`.
-pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool) -> Result<Vec<String>> {
+pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool) -> Result<Stems> {
     let s = e.session();
     if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
         return Err(EngineError::BadParams("file.bounce_stems".into(), "bounces are limited to 4 hours".into()));
     }
     make_dir(dir)?;
     let ext = opts.format.extension();
-    let mut out = Vec::new();
+    let mut out = Stems::default();
     let mut written: Vec<PathBuf> = Vec::new();
     let stems: Vec<(TrackId, String)> = s
         .tracks
@@ -1536,10 +1798,25 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         // destination does not require the stronger checks needed to replace existing media.
         let replace = writable_entry_found(&path);
         preflight_bounce_destination(e, &path, replace)?;
-        Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.with_replace(replace).run()?;
-        out.push(path.to_string_lossy().into_owned());
+        let done = Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.with_replace(replace).run()?;
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        for mut f in done.failed_plugins {
+            // An aux is in every stem that feeds it.
+            match out.failed_plugins.iter_mut().find(|known| known.place == f.place) {
+                Some(known) => known.files.push(file.to_string()),
+                None => {
+                    f.files.push(file.to_string());
+                    out.failed_plugins.push(f);
+                }
+            }
+        }
+        out.missing_audio.extend(done.missing_audio);
+        out.files.push(path.to_string_lossy().into_owned());
         written.push(path);
     }
+    // (an aux with a sample is in every stem that feeds it)
+    let mut seen = std::collections::HashSet::new();
+    out.missing_audio.retain(|m| seen.insert(m.place));
     Ok(out)
 }
 
@@ -3417,13 +3694,42 @@ fn has_take_parts(names: &[String], first: &Path) -> bool {
     })
 }
 
-/// Checks that `path` is a file directly inside the media folder `media_dir` once both are
-/// canonical (symlinks resolved), so a plan handed to an import cannot name media elsewhere.
-pub(crate) fn check_in_media_dir(path: &Path, media_dir: &Path) -> Result<()> {
+/// The end of the name of the folder an AAF's separate audio files are in, beside the AAF: `Song Audio Files` for
+/// `Song.aaf`.
+const AAF_AUDIO_FOLDER: &str = " Audio Files";
+
+/// Whether the real path `folder` is an AAF's audio folder ([`AAF_AUDIO_FOLDER`]) directly inside the real path `dir`.
+fn is_aaf_audio_folder(folder: &Path, dir: &Path) -> bool {
+    folder.parent() == Some(dir) && folder.file_name().and_then(OsStr::to_str).is_some_and(|name| name.ends_with(AAF_AUDIO_FOLDER))
+}
+
+/// The real path of the AAF's audio folder `name` in `dir`, itself a real path. A link is refused by its own entry,
+/// before anything looks up where it leads.
+fn aaf_audio_folder(dir: &Path, name: &OsStr) -> Option<PathBuf> {
+    let folder = dir.join(name);
+    if !is_aaf_audio_folder(&folder, dir) || crate::file_access::names_no_file(name) || !std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir())
+    {
+        return None;
+    }
+    crate::file_access::check_read_canonical(&folder).ok()?;
+    std::fs::canonicalize(&folder).ok().filter(|folder| is_aaf_audio_folder(folder, dir))
+}
+
+/// Checks that `path` is a file directly inside the media folder `media_dir`, or, with `audio_folders` (a WAV),
+/// inside an AAF's audio folder in it, once both are canonical (symlinks resolved), so a plan handed to an import
+/// cannot name media elsewhere. A link to another computer is refused from its text, before it is followed.
+pub(crate) fn check_in_media_dir(path: &Path, media_dir: &Path, audio_folders: bool) -> Result<()> {
+    // As before the read: the file's own entry can be a link, judged before anything looks up where it leads.
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
     let dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(format!("media folder {}: {e}", media_dir.display())))?;
+    let outside = || EngineError::Io(format!("{} is outside the media folder {}", path.display(), dir.display()));
+    // Without read roots, as in the window, the check above lets every link through.
+    if !crate::file_access::links_stay_on_disk(path, &[media_dir, &dir]) {
+        return Err(outside());
+    }
     let file = std::fs::canonicalize(path).map_err(|e| EngineError::Io(format!("{}: {e}", path.display())))?;
-    if file.parent() != Some(dir.as_path()) {
-        return Err(EngineError::Io(format!("{} is outside the media folder {}", path.display(), dir.display())));
+    if !file.parent().is_some_and(|folder| folder == dir || audio_folders && is_aaf_audio_folder(folder, &dir)) {
+        return Err(outside());
     }
     Ok(())
 }
@@ -3448,17 +3754,29 @@ impl MediaFolder {
 /// `path`, a file in `media_dir` as a caller's plan names it, rebuilt from the folder as given
 /// (made absolute) and the file's name. The plan may name the folder another way: as its real path
 /// (which preview hands back, and which on a mapped drive names the share the local scope refuses
-/// as text), in another case, or through a link. A folder that names another computer or a device
-/// is refused from its text; any other is looked up and must be the media folder itself.
+/// as text), in another case, or through a link. A folder that names another computer or a device,
+/// or is reached through a link to one (other than the media folder's own share), is refused from
+/// that text; any other is looked up and must be the media folder itself or an AAF's
+/// audio folder in it. One named directly in the media folder is found as preview finds it ([`aaf_audio_folder`]).
 /// [`check_in_media_dir`] still checks the rebuilt path's real folder.
 pub(crate) fn media_file_path(path: &str, media_dir: &MediaFolder) -> Result<String> {
     let MediaFolder { text, given, real } = media_dir;
     let outside = || EngineError::Io(format!("{path} is outside the media folder {text}"));
     let (Some(folder), Some(name)) = (Path::new(path).parent(), Path::new(path).file_name()) else { return Err(outside()) };
     if folder != given && folder != real {
+        let within = |dir: &Path| is_aaf_audio_folder(folder, dir);
+        if let Some(inside) = folder.file_name().filter(|_| within(given) || within(real)) {
+            aaf_audio_folder(real, inside).ok_or_else(outside)?;
+            return Ok(given.join(inside).join(name).to_string_lossy().into_owned());
+        }
         crate::file_access::refuse_network_and_device(folder).map_err(|_| outside())?;
-        if std::fs::canonicalize(folder).ok().as_ref() != Some(real) {
+        if !crate::file_access::links_stay_on_disk(folder, &[given, real]) {
             return Err(outside());
+        }
+        let found = std::fs::canonicalize(folder).map_err(|_| outside())?;
+        if found != *real {
+            let inside = found.file_name().filter(|_| is_aaf_audio_folder(&found, real)).ok_or_else(outside)?;
+            return Ok(given.join(inside).join(name).to_string_lossy().into_owned());
         }
     }
     Ok(given.join(name).to_string_lossy().into_owned())
@@ -3536,8 +3854,9 @@ impl AafStamp {
 }
 
 /// Reads an AAF with the pure-Rust interchange reader. Only the user-chosen AAF and media folder
-/// are opened; every referenced WAV must be named in that folder (exact name, no search). MXF
-/// recordings are only named, not looked for.
+/// are opened; every referenced WAV must be named in that folder (exact name, no search), or, when it
+/// is the AAF's own folder, in the AAF's audio folder there ([`BesideAaf`]). MXF recordings are only
+/// named, not looked for.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
     use soundcraft_interchange::aaf::{AafOptions, read_aaf, read_turnover_from};
@@ -3550,7 +3869,8 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
     let base = aaf.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = aaf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let options = AafOptions { composition, base_dir: &base, default_name: &stem };
-    let mut media = LocalMedia { media_dir: Some(media_dir) };
+    let audio_folder = std::fs::canonicalize(&base).is_ok_and(|own| own == media_dir).then(|| format!("{stem}{AAF_AUDIO_FOLDER}"));
+    let mut media = BesideAaf { media_dir, audio_folder };
     let reader = file.try_clone().map_err(|e| EngineError::Io(e.to_string()))?;
     let plan = match read_turnover_from(reader, &options, &mut media) {
         Ok(plan) => Ok(plan),
@@ -3563,6 +3883,50 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
     };
     let plan = plan.map_err(|e| EngineError::Io(e.to_string()))?;
     serde_json::to_value(plan).map_err(|e| EngineError::Io(e.to_string()))
+}
+
+/// Resolves the locators of an AAF by file name in `media_dir` ([`LocalMedia`]). When that is the AAF's
+/// own folder, each file is also looked for in the audio folder beside the AAF: the one its locator
+/// names, which stays right when the AAF is renamed, or the one named after the AAF.
+#[cfg(not(target_arch = "wasm32"))]
+struct BesideAaf {
+    /// Canonical.
+    media_dir: PathBuf,
+    /// The name of the folder named after the AAF, when `media_dir` is where the AAF is.
+    audio_folder: Option<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BesideAaf {
+    /// The audio folder `name` in the media folder, unless it is a link or leads elsewhere.
+    fn folder(&self, name: &str) -> Option<LocalMedia> {
+        Some(LocalMedia { media_dir: Some(aaf_audio_folder(&self.media_dir, OsStr::new(name))?) })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl soundcraft_interchange::aaf::MediaResolver for BesideAaf {
+    fn resolve(&mut self, locator: &Path) -> std::result::Result<soundcraft_interchange::aaf::MediaInfo, soundcraft_interchange::aaf::MediaError> {
+        use soundcraft_interchange::aaf::MediaError;
+        let mut chosen = LocalMedia { media_dir: Some(self.media_dir.clone()) };
+        let Some(after_aaf) = &self.audio_folder else { return chosen.resolve(locator) };
+        // The folder the locator names comes first: a file of the same name beside the AAF is another one.
+        // Off Windows a backslash can be part of a folder's name, so the whole name between slashes is tried before its end.
+        let folders = locator.to_str().map(|text| [text.rsplit('/').nth(1), text.rsplit(['/', '\\']).nth(1)]);
+        if let Some(mut folder) = folders.into_iter().flatten().flatten().find_map(|name| self.folder(name)) {
+            match folder.resolve(locator) {
+                Err(MediaError::Missing(_)) => {}
+                found => return found,
+            }
+        }
+        match chosen.resolve(locator) {
+            Err(MediaError::Missing(path)) => match self.folder(after_aaf).map(|mut folder| folder.resolve(locator)) {
+                None | Some(Err(MediaError::Missing(_))) => Err(MediaError::Missing(path)),
+                Some(found) => found,
+            },
+            found => found,
+        }
+    }
 }
 
 /// Resolves AAF locators to local WAV files, optionally relinking by exact file name.
