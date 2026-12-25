@@ -39,6 +39,17 @@ pub fn default_search_paths() -> Vec<PathBuf> {
     default_search_paths_with(Os::current(), |name| std::env::var_os(name), std::env::current_exe().ok())
 }
 
+/// Only the entries of `VST3_PATH`: what the registry scans once a test harness has turned the
+/// system folders off (`set_system_folders(false)`), since tests must not load the machine's
+/// installed plugins, some of which never let the process exit once loaded.
+pub fn env_search_paths() -> Vec<PathBuf> {
+    env_entries(|name| std::env::var_os(name))
+}
+
+fn env_entries(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    var("VST3_PATH").map(|cp| std::env::split_paths(&cp).filter(|p| !p.as_os_str().is_empty()).collect()).unwrap_or_default()
+}
+
 /// [`default_search_paths`] with the environment lookup and executable path injected, so the
 /// Windows common-files fallback, `VST3_PATH` and the application-local folders are testable.
 fn default_search_paths_with(os: Os, var: impl Fn(&str) -> Option<std::ffi::OsString>, executable: Option<PathBuf>) -> Vec<PathBuf> {
@@ -51,9 +62,7 @@ fn default_search_paths_with(os: Os, var: impl Fn(&str) -> Option<std::ffi::OsSt
         var("LOCALAPPDATA").map(PathBuf::from),
         executable,
     );
-    if let Some(cp) = var("VST3_PATH") {
-        v.extend(std::env::split_paths(&cp).filter(|p| !p.as_os_str().is_empty()));
-    }
+    v.extend(env_entries(var));
     v
 }
 
@@ -124,13 +133,19 @@ pub fn is_vst3_path(p: &Path) -> bool {
 /// Recursively collects `.vst3` bundles and files under `dirs` (missing directories are skipped).
 /// A `.vst3` directory is a bundle and is not descended into. The result is sorted and deduplicated.
 pub fn find_bundles(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    find_bundles_within(dirs, |_| true)
+}
+
+/// [`find_bundles`], not following a link to a folder that `keep` refuses (one outside an agent's roots): nothing
+/// there is walked, so it neither reaches the caller nor uses up the walk's budget.
+pub fn find_bundles_within(dirs: &[PathBuf], keep: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut budget = MAX_ENTRIES;
     for d in dirs {
         if is_vst3_path(d) && d.exists() {
             out.push(d.clone());
         } else {
-            walk(d, 0, &mut out, &mut budget);
+            walk(d, 0, &mut out, &mut budget, &keep);
         }
     }
     out.sort();
@@ -139,7 +154,7 @@ pub fn find_bundles(dirs: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize) {
+fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize, keep: &dyn Fn(&Path) -> bool) {
     if depth > MAX_DEPTH || out.len() >= MAX_BUNDLES {
         return;
     }
@@ -154,14 +169,14 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize) {
         let Ok(md) = std::fs::metadata(&p) else { continue };
         if is_vst3_path(&p) {
             out.push(p);
-        } else if md.is_dir() {
-            walk(&p, depth + 1, out, budget);
+        } else if md.is_dir() && !(entry.file_type().is_ok_and(|t| t.is_symlink()) && !keep(&p)) {
+            walk(&p, depth + 1, out, budget, keep);
         }
     }
 }
 
 /// The `Contents/<dir>` folder names that hold this machine's binaries, most specific first.
-fn arch_dirs(os: Os) -> &'static [&'static str] {
+pub(crate) fn arch_dirs(os: Os) -> &'static [&'static str] {
     match os {
         Os::MacOs => &["MacOS"],
         Os::Windows => {
@@ -267,6 +282,30 @@ pub fn is_instrument<S: AsRef<str>>(subs: &[S]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A link in a folder to a folder `keep` refuses (outside an agent's roots) isn't walked; a link it accepts is.
+    #[test]
+    fn a_linked_folder_refused_by_the_check_is_not_walked() {
+        let dir = std::env::temp_dir().join(format!("sc-vst3-walk-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(outside.join("deep")).unwrap();
+        std::fs::write(outside.join("deep").join("Far.vst3"), b"x").unwrap();
+        let link = inside.join("linked");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        // A junction needs no privilege on Windows, and std reads it as a link too.
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&outside).output().is_ok_and(|o| o.status.success());
+        if made {
+            let far = std::fs::canonicalize(&outside).unwrap();
+            let found = find_bundles_within(std::slice::from_ref(&inside), |p| std::fs::canonicalize(p).map_or(true, |c| !c.starts_with(&far)));
+            assert!(found.is_empty(), "the link out isn't followed: {found:?}");
+            assert_eq!(find_bundles(std::slice::from_ref(&inside)).len(), 1, "without a check it is (plugins are often linked in)");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
@@ -338,6 +377,25 @@ mod tests {
     #[test]
     fn default_paths_are_not_empty() {
         assert!(!default_search_paths().is_empty());
+    }
+
+    /// The system folders come with every scan's roots unless a test harness turns them off;
+    /// no environment variable leaves them out, so a debug app started from a shell that exported
+    /// the old test switch still finds its plugins. `VST3_PATH` counts either way.
+    #[test]
+    fn only_the_harness_switch_leaves_out_the_system_folders() {
+        let extra = std::env::join_paths(["/opt/vst-a", "/opt/vst-b"]).unwrap();
+        let env = |k: &str| match k {
+            "SOUNDCRAFT_NO_SYSTEM_PLUGINS" => Some("1".into()),
+            "HOME" => Some("/home/u".into()),
+            "VST3_PATH" => Some(extra.clone()),
+            _ => None,
+        };
+        let only_path = vec![PathBuf::from("/opt/vst-a"), PathBuf::from("/opt/vst-b")];
+        let system = search_paths(Os::Unix, Some("/home/u".into()), None, None, None, None);
+        assert!(!system.is_empty());
+        assert_eq!(default_search_paths_with(Os::Unix, env, None), [system, only_path.clone()].concat());
+        assert_eq!(env_entries(env), only_path);
     }
 
     #[test]

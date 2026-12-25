@@ -31,8 +31,11 @@ overrides:
     depends:
       - libc6 (>= 2.35)
       - libgcc-s1
-      - libasound2 | libasound2t64
+      # The real library first: on Ubuntu 24.04 `libasound2` is only a name that others provide too.
+      - libasound2t64 | libasound2
       - libxkbcommon0
+      # Loaded at startup on X11, where the app stops without it.
+      - libxkbcommon-x11-0
       - libvulkan1 | libegl1
     recommends:
       - libwayland-client0

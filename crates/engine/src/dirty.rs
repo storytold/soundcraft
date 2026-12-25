@@ -5,8 +5,15 @@ use soundcraft_model::{EditState, Mixer, Session, Track};
 /// Equal apart from navigation and live input flags, without copying document data.
 pub(super) fn same_document(saved: &Session, doc: &Session) -> bool {
     document_values(saved, &saved.edit) == document_values(doc, &saved.edit)
+        && settings(&saved.edit).eq(settings(&doc.edit))
         && saved.tracks.len() == doc.tracks.len()
         && saved.tracks.iter().zip(&doc.tracks).all(|(saved, doc)| track_values(saved) == track_values(doc))
+}
+
+/// Borrow the settings kept by name. Which playlist a track showed before is not one: it is where Toggle Recent
+/// Playlist goes.
+fn settings(edit: &EditState) -> impl Iterator<Item = (&String, &f64)> {
+    edit.values.iter().filter(|(name, _)| !name.starts_with("playlist.recent."))
 }
 
 /// Borrow persistent session fields; track fields are compared separately.
@@ -118,7 +125,8 @@ fn edit_values<'a>(edit: &'a EditState, navigation: &'a EditState) -> impl Parti
         main_counter,
         sub_counter,
         zoom: _,
-        zoom_toggle,
+        // View state: Undo keeps it, and a session opens with it off.
+        zoom_toggle: _,
         rulers,
         link_timeline_edit,
         link_track_edit,
@@ -146,7 +154,8 @@ fn edit_values<'a>(edit: &'a EditState, navigation: &'a EditState) -> impl Parti
         keyboard_focus,
         timeline_selection: _,
         flags,
-        values,
+        // `settings` borrows these.
+        values: _,
     } = edit;
     // Borrow the saved navigation on both sides instead of overwriting a document clone.
     // Keeping these values in the comparison also preserves PartialEq for non-finite zooms.
@@ -167,7 +176,7 @@ fn edit_values<'a>(edit: &'a EditState, navigation: &'a EditState) -> impl Parti
         ),
         (
             &navigation.zoom,
-            zoom_toggle,
+            &navigation.zoom_toggle,
             rulers,
             link_timeline_edit,
             link_track_edit,
@@ -202,7 +211,6 @@ fn edit_values<'a>(edit: &'a EditState, navigation: &'a EditState) -> impl Parti
             keyboard_focus,
             &navigation.timeline_selection,
             flags,
-            values,
         ),
     )
 }
@@ -224,6 +232,10 @@ mod tests {
         to.selected_clips.clone_from(&from.selected_clips);
         to.playhead = from.playhead;
         to.zoom = from.zoom;
+        to.zoom_toggle.clone_from(&from.zoom_toggle);
+        let recent = |name: &String| name.starts_with("playlist.recent.");
+        to.values.retain(|name, _| !recent(name));
+        to.values.extend(from.values.iter().filter(|(name, _)| recent(name)).map(|(name, playlist)| (name.clone(), *playlist)));
         for (saved, doc) in saved.tracks.iter().zip(&mut doc.tracks) {
             doc.mixer.record_arm = saved.mixer.record_arm;
             doc.mixer.input_monitor = saved.mixer.input_monitor;
@@ -251,6 +263,8 @@ mod tests {
         doc.edit.zoom.scroll = 600;
         doc.edit.zoom.waveform_zoom = 2.0;
         doc.edit.zoom.presets = [1.0; 5];
+        doc.edit.zoom_toggle = Some(ZoomToggle { samples_per_px: 64.0, scroll: 0, heights: Vec::new() });
+        doc.edit.values.insert("playlist.recent.50".into(), 1.0);
         check(&saved, &doc, true, "navigation");
     }
 
@@ -269,7 +283,6 @@ mod tests {
             ("grid_clips_markers", |e| e.grid_clips_markers = !e.grid_clips_markers),
             ("main_counter", |e| e.main_counter = TimeFormat::Samples),
             ("sub_counter", |e| e.sub_counter = None),
-            ("zoom_toggle", |e| e.zoom_toggle = Some(ZoomToggle { samples_per_px: 64.0, scroll: 0, heights: Vec::new() })),
             ("rulers", |e| e.rulers.clear()),
             ("link_timeline_edit", |e| e.link_timeline_edit = !e.link_timeline_edit),
             ("link_track_edit", |e| e.link_track_edit = !e.link_track_edit),
@@ -324,6 +337,9 @@ mod tests {
         let mut doc = saved.clone();
         doc.pool.remove(SourceId(900));
         check(&saved, &doc, false, "decoded audio removed");
+        let mut doc = saved.clone();
+        doc.room_tone = Some(soundcraft_model::RoomTone { source: SourceId(900), offset: 0, length: 10, gain_db: 0.0 });
+        check(&saved, &doc, false, "session room tone");
         let mut doc = saved.clone();
         doc.folder = Some(std::path::PathBuf::from("session"));
         check(&saved, &doc, false, "session folder");

@@ -186,8 +186,10 @@ pub struct MidiFeed {
     /// `lost`; `i64::MIN` before the first time. Kept apart from `lost_at`, which a later close
     /// of the port moves on.
     overflow_at: Vec<AtomicI64>,
-    /// Where the audio thread's playhead stood when it finished `stop_pass`.
+    /// Where the playhead the player heard stood when the audio thread finished `stop_pass`.
     stop_at: AtomicI64,
+    /// Where the render position stood then: how far the transport had got.
+    stop_rendered: AtomicI64,
     stop_pass: AtomicU64,
     /// A clock set by a test in place of the real one (`i64::MIN`: the real one).
     #[cfg(test)]
@@ -217,6 +219,7 @@ impl Default for MidiFeed {
             begin_pending: AtomicBool::new(false),
             overflow_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
             stop_at: AtomicI64::new(0),
+            stop_rendered: AtomicI64::new(0),
             stop_pass: AtomicU64::new(0),
             #[cfg(test)]
             test_clock: AtomicI64::new(i64::MIN),
@@ -500,10 +503,16 @@ impl MidiFeed {
     }
 
     /// Audio thread: recording was switched off for `pass`, and everything played before that is
-    /// recorded. `at` is where the playhead stood then: the positions in the take, and the marks
-    /// of the loop going round, are all from before it.
-    pub(crate) fn capture_done(&self, pass: u64, at: Samples) {
+    /// recorded. `at` is where the heard playhead stood then (the render position less the
+    /// output latency), and not before anything the take holds in that round: the positions in
+    /// the take, and the marks of the loop going round, are all from before it or at it.
+    /// `rendered` is the render position then: how far the transport had got, which tells a
+    /// pass that ran to the end of its range from one stopped just before (the heard position
+    /// alone cannot: it is held at the first position heard, and lags by the output latency at the
+    /// transport speed of the capture).
+    pub(crate) fn capture_done(&self, pass: u64, at: Samples, rendered: Samples) {
         self.stop_at.store(at, Ordering::Release);
+        self.stop_rendered.store(rendered, Ordering::Release);
         self.stop_pass.store(pass, Ordering::Release);
         // The last pass that was ended: its cutoff goes, before the UI can see the answer and
         // begin another pass.
@@ -514,11 +523,18 @@ impl MidiFeed {
     }
 
     /// Where the pass stopped, once the audio thread has confirmed it ([`Self::captured`]): the
-    /// playhead as the take saw it. The player's position may be further on by then (in the
+    /// heard playhead as the take saw it. The player's position may be further on by then (in the
     /// next round of a loop, which the take knows nothing about). `None` while the pass is not
     /// confirmed, or when it was let go without an answer ([`Self::forgive_passes`]).
     pub fn stopped_at(&self, pass: u64) -> Option<Samples> {
         (self.captured(pass) && self.stop_pass.load(Ordering::Acquire) == pass).then(|| self.stop_at.load(Ordering::Acquire))
+    }
+
+    /// Where the render position stood when the audio thread confirmed `pass`
+    /// ([`Self::stopped_at`] is the heard position of the same answer): how far the transport
+    /// had got by the end of the pass. `None` as for [`Self::stopped_at`].
+    pub fn stopped_rendered_at(&self, pass: u64) -> Option<Samples> {
+        (self.captured(pass) && self.stop_pass.load(Ordering::Acquire) == pass).then(|| self.stop_rendered.load(Ordering::Acquire))
     }
 
     /// Whether the audio thread has seen the end of `pass` ([`Self::end_pass`]) and has written
@@ -873,6 +889,39 @@ fn assign_names(known: &mut Vec<(String, String)>, found: &[(String, String)]) -
     found.iter().map(|(identity, _)| known.iter().find(|(k, _)| k == identity).map(|(_, name)| name.clone()).unwrap_or_default()).collect()
 }
 
+/// The ports that are there but could not be opened: `(identity, error, attempts)`. Every scan tries them again, which
+/// is every two seconds, and the log gets a line only when that is news (#1837).
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[derive(Default)]
+struct FailedPorts(Vec<(String, String, u32)>);
+
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl FailedPorts {
+    /// Forgets the ports that went away: one that comes back and fails again is news.
+    fn keep_listed(&mut self, found: &[(String, String)]) {
+        self.0.retain(|(identity, ..)| found.iter().any(|(f, _)| f == identity));
+    }
+
+    /// Counts a failed attempt. Whether to log it: the port's first, or the first with this error.
+    fn failed(&mut self, identity: &str, error: &str) -> bool {
+        let Some((_, last, attempts)) = self.0.iter_mut().find(|(i, ..)| i == identity) else {
+            self.0.push((identity.to_owned(), error.to_owned(), 1));
+            return true;
+        };
+        *attempts = attempts.saturating_add(1);
+        let changed = last != error;
+        if changed {
+            *last = error.to_owned();
+        }
+        changed
+    }
+
+    /// The port is open: how many attempts failed before.
+    fn opened(&mut self, identity: &str) -> u32 {
+        self.0.iter().position(|(i, ..)| i == identity).map_or(0, |at| self.0.swap_remove(at).2)
+    }
+}
+
 /// The names a first scan gives the ports with these system names, in order.
 #[cfg(test)]
 fn unique_names(raw: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -881,7 +930,7 @@ fn unique_names(raw: impl IntoIterator<Item = String>) -> Vec<String> {
 }
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod backend {
-    use super::{Gate, MidiFeed, MidiPort, assign_names};
+    use super::{FailedPorts, Gate, MidiFeed, MidiPort, assign_names};
     use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
@@ -897,6 +946,8 @@ mod backend {
         names: Vec<(String, String)>,
         /// The open connections: `(identity, name, gate, connection)`.
         open: Vec<(String, String, Gate, MidiInputConnection<()>)>,
+        /// The enabled ports that are there and not open.
+        failed: FailedPorts,
     }
 
     /// What tells a port apart from another with the same name: the system's id for it (an ALSA
@@ -945,6 +996,7 @@ mod backend {
             // scans comes back under the same name, and its old connection's releases never
             // come. What the new connection sends is stamped after this and is kept.
             super::retire(&mut self.open, &listed, disabled, feed);
+            self.failed.keep_listed(&listed);
             let mut out = Vec::with_capacity(names.len());
             for ((name, port), (id, _)) in names.into_iter().zip(found.iter()).zip(listed.iter()) {
                 let enabled = !disabled.contains(&name);
@@ -952,11 +1004,18 @@ mod backend {
                 if enabled && !open {
                     match connect(&name, port, feed) {
                         Ok((gate, c)) => {
-                            log::info!("MIDI input: {name}");
+                            match self.failed.opened(id) {
+                                0 => log::info!("MIDI input: {name}"),
+                                n => log::info!("MIDI input {name}: opened after {n} failed attempt(s)"),
+                            }
                             self.open.push((id.clone(), name.clone(), gate, c));
                             open = true;
                         }
-                        Err(e) => log::warn!("MIDI input {name}: {e}"),
+                        Err(e) => {
+                            if self.failed.failed(id, &e) {
+                                log::warn!("MIDI input {name}: {e}");
+                            }
+                        }
                     }
                 }
                 out.push(MidiPort { name, enabled, open });
@@ -999,6 +1058,27 @@ mod backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A port that cannot be opened is tried with every scan, and logged when that is news (#1837).
+    #[test]
+    fn a_port_that_stays_unopenable_is_logged_once() {
+        let listed = |ports: &[&str]| -> Vec<(String, String)> { ports.iter().map(|p| ((*p).to_owned(), String::new())).collect() };
+        let (keys, pads) = ("1 Keys", "2 Pads");
+        let mut ports = FailedPorts::default();
+        let mut scan = |found: &[&str], failing: &[(&str, &str)]| -> Vec<String> {
+            ports.keep_listed(&listed(found));
+            failing.iter().filter(|(port, error)| ports.failed(port, error)).map(|(port, _)| (*port).to_owned()).collect()
+        };
+        assert_eq!(scan(&[keys, pads], &[(keys, "in use"), (pads, "in use")]), [keys, pads], "each port's first failure");
+        for _ in 0..100 {
+            assert!(scan(&[keys, pads], &[(keys, "in use"), (pads, "in use")]).is_empty(), "nothing changed");
+        }
+        assert_eq!(scan(&[keys, pads], &[(keys, "no driver"), (pads, "in use")]), [keys], "another error");
+        assert!(scan(&[keys], &[(keys, "no driver")]).is_empty(), "the other port went away");
+        assert_eq!(scan(&[keys, pads], &[(keys, "no driver"), (pads, "in use")]), [pads], "it came back");
+        assert_eq!((ports.opened(keys), ports.opened(keys)), (104, 0), "the attempts that failed, once");
+        assert!(ports.failed(keys, "no driver"), "a port that had opened fails again");
+    }
 
     #[test]
     fn port_names_lose_addresses_and_repeated_client_names() {

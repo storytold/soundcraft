@@ -5,36 +5,18 @@ use std::path::{Path, PathBuf};
 
 use soundcraft_ui_egui::docking;
 
-/// Portable mode (#268): this file beside the executable keeps settings, autosaves, presets and
-/// logs in [`PORTABLE_DATA_DIR`] next to it instead of the user profile.
-pub(crate) const PORTABLE_MARKER: &str = "portable.txt";
-pub(crate) const PORTABLE_DATA_DIR: &str = "SoundCraftData";
+pub(crate) use soundcraft_automation::profile::PORTABLE_MARKER;
+use soundcraft_automation::profile::Platform;
 
-#[derive(Clone, Copy)]
-enum Platform {
-    Mac,
-    Windows,
-    Other,
-}
-
-/// SoundCraft's settings folder, resolved from the variable lookup `get` (see `Env::from_lookup`).
-/// A nonempty `$SOUNDCRAFT_CONFIG_DIR` overrides the platform default and is the complete
-/// directory; no application-name suffix is appended. An explicitly empty value means no settings
-/// folder instead of a fallback to a personal profile (the documented exception to RFC-0012 rule
-/// 1.7). Otherwise `portable.txt` beside the executable selects `<exe dir>/SoundCraftData`, when
-/// that folder can be written (a read-only medium falls back to the platform default).
+/// SoundCraft's settings folder, resolved from the variable lookup `get` (see `Env::from_lookup`):
+/// a validated Nightly profile, otherwise the Stable folder `soundcraft-cli mcp` also finds
+/// (`soundcraft_automation::profile::config_dir_with`: `$SOUNDCRAFT_CONFIG_DIR`, `portable.txt`
+/// beside the executable, the platform default).
 pub fn resolve_config_dir(get: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let platform = if cfg!(target_os = "macos") {
-        Platform::Mac
-    } else if cfg!(windows) {
-        Platform::Windows
-    } else {
-        Platform::Other
-    };
     let exe = std::env::current_exe().ok();
     // The one place a validated Nightly profile replaces every data root: ui.json, Autosave/,
     // Presets/ and logs/ all hang off this folder, before any of them is first used.
-    config_dir_with(platform, get, exe.as_deref().and_then(Path::parent), crate::launch_profile::current().root())
+    config_dir_with(Platform::current(), get, exe.as_deref().and_then(Path::parent), crate::launch_profile::current().root())
 }
 
 fn config_dir_with(platform: Platform, env: impl Fn(&str) -> Option<OsString>, exe_dir: Option<&Path>, nightly: Option<&Path>) -> Option<PathBuf> {
@@ -43,45 +25,7 @@ fn config_dir_with(platform: Platform, env: impl Fn(&str) -> Option<OsString>, e
     if let Some(root) = nightly {
         return Some(root.to_path_buf());
     }
-    if let Some(dir) = env(crate::env::CONFIG_DIR) {
-        return (!dir.is_empty()).then(|| PathBuf::from(dir));
-    }
-    if let Some(exe_dir) = exe_dir.filter(|d| d.join(PORTABLE_MARKER).is_file()) {
-        let data = exe_dir.join(PORTABLE_DATA_DIR);
-        match writable(&data) {
-            Ok(()) => return Some(data),
-            Err(e) => log::warn!("portable mode: {} can't be written ({e}); using the user profile instead", data.display()),
-        }
-    }
-    match platform {
-        Platform::Mac => env("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/SoundCraft")),
-        Platform::Windows => env("APPDATA").map(|a| PathBuf::from(a).join("SoundCraft")),
-        Platform::Other => {
-            env("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".config"))).map(|c| c.join("soundcraft"))
-        }
-    }
-}
-
-/// Create `dir` if needed and prove a file can be written in it. The Nightly profile validator
-/// injects this same exclusive probe.
-///
-/// The probe never replaces an existing entry: `create_new` cannot truncate one, and a name that is
-/// already taken (an interrupted run, or a file someone else made) is left untouched while the next
-/// name is tried. Only a file this call created is removed again.
-pub(crate) fn writable(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    for attempt in 0..8u32 {
-        let probe = dir.join(format!(".write-test-{}-{attempt}", std::process::id()));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
-            Ok(file) => {
-                drop(file);
-                return std::fs::remove_file(probe);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free write-probe name"))
+    soundcraft_automation::profile::config_dir_with(platform, env, exe_dir)
 }
 
 /// Read bounded settings, recovering unreadable docking metadata independently of other settings.
@@ -132,6 +76,11 @@ pub fn save_ui(path: &std::path::Path, ui: &soundcraft_ui_egui::UiState) -> Resu
     let mut saved = ui.clone();
     saved.plugin_windows.clear();
     saved.status.clear();
+    // Shortcuts changed in the open Keyboard Shortcuts dialog are in force but not accepted: the file keeps what Cancel
+    // there goes back to, so a quit with the dialog open cannot make them permanent.
+    if let Some(before) = &ui.shortcut_edit {
+        saved.shortcuts = before.clone();
+    }
     saved.docking_version = docking::LAYOUT_VERSION;
     let bytes = serde_json::to_vec_pretty(&saved).map_err(|error| error.to_string())?;
     if bytes.len() as u64 > MAX_UI_BYTES {
@@ -158,6 +107,29 @@ pub fn save_ui(path: &std::path::Path, ui: &soundcraft_ui_egui::UiState) -> Resu
 #[cfg(test)]
 mod config_tests {
     use super::*;
+
+    /// A quit with the Keyboard Shortcuts dialog open: what was changed there and not accepted is in force, but the file
+    /// keeps the shortcuts Cancel goes back to.
+    #[test]
+    fn shortcuts_changed_in_the_open_dialog_are_not_saved_until_accepted() {
+        use soundcraft_ui_egui::{Services, SoundApp};
+        let directory = std::env::temp_dir().join(format!("soundcraft-shortcut-prefs-{}", std::process::id()));
+        let path = directory.join("ui.json");
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.ui.shortcuts.set("session.save", Some("Cmd+Alt+F9")).unwrap();
+        let accepted = app.ui.shortcuts.clone();
+        app.ui.shortcut_edit = Some(accepted.clone());
+        app.ui.shortcuts.set("window.shortcuts", Some("Cmd+Alt+K")).unwrap();
+        assert_ne!(app.ui.shortcuts, accepted);
+        save_ui(&path, &app.ui).unwrap();
+        assert_eq!(load_ui(&path).unwrap().unwrap().shortcuts, accepted, "the unaccepted change is not saved");
+        assert_ne!(app.ui.shortcuts, accepted, "and it stays in force while the dialog is open");
+        app.ui.shortcut_edit = None;
+        save_ui(&path, &app.ui).unwrap();
+        assert_eq!(load_ui(&path).unwrap().unwrap().shortcuts, app.ui.shortcuts, "accepted, it is saved");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn native_file_reload_preserves_edit_mix_and_hidden_floating_panels() {
