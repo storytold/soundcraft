@@ -460,6 +460,18 @@ fn a_pitch_shifter_back_at_no_shift_plays_the_sound_as_it_was() {
 }
 
 #[test]
+fn a_pitch_shifter_at_no_shift_is_clean_at_every_rate() {
+    for sr in [44_100.0, 48_000.0, 88_200.0, 96_000.0] {
+        let mut p = create("pitch_shifter").unwrap();
+        p.prepare(sr, BLOCK, 1);
+        // A tone near the top of what is heard.
+        let x: Vec<f32> = (0..24_000).map(|i| 0.5 * (TAU * 15_000.0 * i as f32 / sr).sin()).collect();
+        let out = run(p.as_mut(), std::slice::from_ref(&x)).remove(0);
+        assert!(peak(&out[12_000..]) > 0.49, "at {sr}: a tone of 0.5 comes out at {}", peak(&out[12_000..]));
+    }
+}
+
+#[test]
 fn reverb_has_tail_and_decays() {
     for id in ["room_reverb", "plate_reverb"] {
         let mut p = prepared(id);
