@@ -9,6 +9,7 @@ use soundcraft_time::MAX_POSITION;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -34,6 +35,10 @@ pub struct Autosaver {
     jobs: Option<Sender<Job>>,
     thread: Option<std::thread::JoinHandle<()>>,
     failure: Arc<Mutex<Option<String>>>,
+    worked: Arc<AtomicBool>,
+    /// How many writes were handed over, and the count the newest one on disk had.
+    handed: AtomicU64,
+    saved: Arc<AtomicU64>,
 }
 
 enum Job {
@@ -48,18 +53,31 @@ impl Autosaver {
     pub fn new(root: PathBuf) -> Autosaver {
         let (tx, rx) = channel();
         let failure = Arc::new(Mutex::new(None));
-        let writer =
-            Writer { root, failure: Arc::clone(&failure), folder: None, pending: None, take_folders: Vec::new(), last: None, written: Ok(()) };
+        let worked = Arc::new(AtomicBool::new(false));
+        let saved = Arc::new(AtomicU64::new(0));
+        let writer = Writer {
+            root,
+            failure: Arc::clone(&failure),
+            worked: Arc::clone(&worked),
+            received: 0,
+            saved: Arc::clone(&saved),
+            folder: None,
+            pending: None,
+            take_folders: Vec::new(),
+            last: None,
+            written: Ok(()),
+        };
         let thread = std::thread::Builder::new().name("soundcraft-autosave".into()).spawn(move || writer.run(&rx));
         if let Err(e) = &thread {
             report(&failure, format!("{STOPPED}: {e}"));
         }
-        Autosaver { jobs: Some(tx), thread: thread.ok(), failure }
+        Autosaver { jobs: Some(tx), thread: thread.ok(), failure, worked, handed: AtomicU64::new(0), saved }
     }
 
     /// Autosave `session`, opened from the session file `origin`, soon, with the plan of the
     /// recording running in it.
     pub fn write(&self, session: Arc<Session>, origin: Option<String>, recording: Option<Recording>) {
+        self.handed.fetch_add(1, Ordering::Relaxed);
         self.send(Job::Write(session, origin, recording));
     }
 
@@ -99,6 +117,17 @@ impl Autosaver {
         self.failure.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
+    /// Whether an autosave was written without a failure since the last call.
+    pub fn worked(&self) -> bool {
+        self.worked.swap(false, Ordering::Acquire)
+    }
+
+    /// Whether the newest write handed over is the one on disk: [`Self::worked`] can be about an older one while the
+    /// newest still waits, or is being written.
+    pub fn newest_saved(&self) -> bool {
+        self.saved.load(Ordering::Relaxed) == self.handed.load(Ordering::Relaxed)
+    }
+
     fn send(&self, job: Job) {
         if self.jobs.as_ref().is_none_or(|tx| tx.send(job).is_err()) {
             report(&self.failure, STOPPED.into());
@@ -135,6 +164,11 @@ impl Drop for Autosaver {
 struct Writer {
     root: PathBuf,
     failure: Arc<Mutex<Option<String>>>,
+    /// Set by every write without a failure (`Autosaver::worked`).
+    worked: Arc<AtomicBool>,
+    /// How many writes came in, and what that was at the last one without a failure (`Autosaver::newest_saved`).
+    received: u64,
+    saved: Arc<AtomicU64>,
     /// The open session's folder.
     folder: Option<Autosave>,
     /// The newest session not written yet.
@@ -155,6 +189,7 @@ impl Writer {
             };
             match jobs.recv_timeout(wait) {
                 Ok(Job::Write(session, origin, recording)) => {
+                    self.received += 1;
                     // Noted for every change handed over, as only the newest of them is written.
                     if recording.is_some() {
                         let folder = take_folder(&self.root, &session.name, origin.as_deref());
@@ -193,6 +228,7 @@ impl Writer {
     fn write_pending(&mut self) {
         let Some((session, origin, recording)) = self.pending.take() else { return };
         self.last = Some(Instant::now());
+        let mut folders_noted = true;
         // This write goes over the last one: how that went no longer matters.
         self.failure.lock().unwrap_or_else(PoisonError::into_inner).take();
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
@@ -215,6 +251,7 @@ impl Writer {
                         return Err(err);
                     }
                     report(&self.failure, err.to_string());
+                    folders_noted = false;
                 }
             }
             a.write(&session, origin.as_deref(), recording.as_ref())?;
@@ -228,8 +265,13 @@ impl Writer {
             Ok(written) => written.map_err(|e| e.to_string()),
             Err(_) => Err("internal error (see the log)".into()),
         };
-        if let Err(e) = &self.written {
-            report(&self.failure, e.clone());
+        match &self.written {
+            Ok(()) if folders_noted => {
+                self.saved.store(self.received, Ordering::Relaxed);
+                self.worked.store(true, Ordering::Release);
+            }
+            Ok(()) => {}
+            Err(e) => report(&self.failure, e.clone()),
         }
     }
 }
@@ -1881,6 +1923,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// An older write that worked says nothing of a newer one still waiting for its turn.
+    #[test]
+    fn the_newest_write_counts_as_saved_only_once_it_is_written() {
+        let root = folder("autosave-newest");
+        let w = Autosaver::new(root.clone());
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        w.write(e.session_arc(), None, None);
+        w.flush().unwrap();
+        assert!(w.newest_saved());
+        w.write(e.session_arc(), None, None);
+        assert!(w.worked() && !w.newest_saved(), "only the older one is on disk");
+        w.flush().unwrap();
+        assert!(w.worked() && w.newest_saved());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_flush_that_succeeds_drops_the_failure_of_an_older_write() {
         let dir = folder("autosave-superseded");
@@ -2720,6 +2779,9 @@ mod tests {
             let mut w = Writer {
                 root: dir.0.join("Writer"),
                 failure: Arc::clone(&failure),
+                worked: Arc::default(),
+                received: 0,
+                saved: Arc::default(),
                 folder: None,
                 pending,
                 take_folders: Vec::new(),

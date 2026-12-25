@@ -17,6 +17,7 @@ pub mod aaf_import;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
 pub mod appearance;
+mod batch_rename;
 pub mod bounce;
 pub mod channel_titles;
 pub mod control;
@@ -66,6 +67,7 @@ use std::sync::mpsc::Receiver;
 
 pub use control::ControlRequest;
 pub use dialogs::ops_windows;
+use dialogs::plugin_crash;
 use dialogs::recent;
 pub use dialogs::recovery;
 pub use dialogs::spot;
@@ -143,7 +145,7 @@ pub struct UiState {
     pub show_midi_editor: bool,
     pub show_universe: bool,
     pub narrow_mix: bool,
-    /// Mix window sections: inserts_ae, inserts_fj, sends_ae, sends_fj, io, comments, eq_curve, color.
+    /// Mix window sections: those of `INSERT_SECTIONS` (inserts_ae, inserts_fj…), sends_ae, sends_fj, io, comments, eq_curve, color.
     pub mix_views: Vec<String>,
     /// Edit window track-header columns: io, inserts_ae, sends_ae, comments, color.
     pub edit_views: Vec<String>,
@@ -174,6 +176,10 @@ pub struct UiState {
     /// as the last one is heard again.
     #[serde(skip)]
     pub announcements: u64,
+    /// Announcements that stay a live region for a while even when the status line moves on
+    /// ([`UiState::say_for_sure`]).
+    #[serde(skip)]
+    pub kept_announcements: Vec<KeptAnnouncement>,
     pub show_automation: bool,
     pub show_color_palette: bool,
     /// Color Palette's Hold: the swatch marked as chosen stays on `color_palette_held` while the selection changes.
@@ -247,6 +253,14 @@ pub struct UiState {
     pub video_fullscreen: bool,
     pub video_window_rect: Option<[f32; 4]>,
     pub workspace_dir: String,
+    /// The Workspace window's list: the column it is sorted by, and whether from the largest down.
+    pub workspace_sort: panels::workspace::Column,
+    pub workspace_descending: bool,
+    /// How files are listened to there: the level in dB, whether one starts over at its end, and
+    /// whether choosing one plays it.
+    pub workspace_volume: f64,
+    pub workspace_loop: bool,
+    pub workspace_auto_play: bool,
     pub configurations: Vec<(String, Value)>,
     /// Interface language (`ui.language`).
     pub language: localization::Language,
@@ -263,6 +277,16 @@ pub struct UiState {
     pub midi_inputs_off: Vec<String>,
 }
 
+/// An announcement of [`UiState::say_for_sure`].
+#[derive(Clone, Debug)]
+pub struct KeptAnnouncement {
+    /// Its count in `UiState::announcements`.
+    pub number: u64,
+    pub message: String,
+    /// When it goes (egui's time), known once it was published.
+    pub until: Option<f64>,
+}
+
 impl UiState {
     /// Has screen readers hear the status line's current message (see `app::status_live_region`),
     /// again even when it is the same as the last one.
@@ -276,6 +300,13 @@ impl UiState {
     pub fn say(&mut self, message: String) {
         self.status = message;
         self.announce_status();
+    }
+
+    /// [`Self::say`] for a message said only once: screen readers hear it even when another message
+    /// takes its place on the status line, or the line is cleared, before the pass is over.
+    pub(crate) fn say_for_sure(&mut self, message: String) {
+        self.say(message.clone());
+        self.kept_announcements.push(KeptAnnouncement { number: self.announcements, message, until: None });
     }
 }
 
@@ -316,6 +347,7 @@ impl Default for UiState {
             status: String::new(),
             announcement: String::new(),
             announcements: 0,
+            kept_announcements: Vec::new(),
             show_automation: false,
             show_color_palette: false,
             color_palette_hold: false,
@@ -363,6 +395,11 @@ impl Default for UiState {
             video_fullscreen: false,
             video_window_rect: None,
             workspace_dir: String::new(),
+            workspace_sort: Default::default(),
+            workspace_descending: false,
+            workspace_volume: 0.0,
+            workspace_loop: false,
+            workspace_auto_play: false,
             configurations: Vec::new(),
             language: localization::Language::default(),
             theme: theme::ThemeMode::Dark,
@@ -469,6 +506,20 @@ pub enum Gesture {
         kept: Vec<TrackId>,
         /// A range a Shift-press inside the selection keeps: the drag only grows it.
         hold: Option<soundcraft_time::Range>,
+    },
+    /// A range dragged out on an alternate playlist's lane, which the main playlist takes on release.
+    Comp {
+        track: TrackId,
+        /// The main playlist's index, and the take's index and clips, as the drag began: a command may change them.
+        main: usize,
+        playlist: usize,
+        clips: Vec<soundcraft_model::ClipId>,
+        /// Where the press was on the screen, until the pointer has gone too far to the side of it for a click.
+        from_x: Option<f32>,
+        /// Where the press was in the song. That near to it there is no range.
+        from: Samples,
+        anchor: Samples,
+        to: Option<Samples>,
     },
     MoveClips(edit_window::ClipDrag),
     /// A block on a closed folder's lane, or one of its edges.
@@ -595,6 +646,8 @@ pub struct SoundApp {
     /// The Plugin Browser's filters, cards and keyboard place.
     pub plugin_browser: plugin_browser::PluginBrowser,
     pub plugin_slot: plugin_slot::SlotPanel,
+    /// The Workspace window's chosen file and the one being listened to.
+    pub workspace: panels::workspace::WorkspacePanel,
     /// The session path as of the last frame, and whether the recent list changed since the host
     /// last saved it (see `recent`).
     recent_seen: Option<String>,
@@ -607,7 +660,8 @@ pub struct SoundApp {
     record_start: Samples,
     /// How far behind `record_start` the player was hearing when the pass was punched in on the
     /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
-    /// MIDI take starts that much earlier: MIDI is placed where it was heard.
+    /// MIDI take (and its preview while the pass records) starts that much earlier: MIDI is
+    /// placed where it was heard.
     record_heard_lag: Samples,
     /// Punch range to trim the take to (pre/post-roll recordings), or the loop range the passes
     /// start at when loop recording.
@@ -632,6 +686,8 @@ pub struct SoundApp {
     /// No frame has looked for the output device's answer yet: the status line may hold notices
     /// from before the first frame.
     before_first_frame: bool,
+    /// What SoundCraft measured about the input's signal (see `SoundApp::watch_signal`).
+    signal: app::SignalWatch,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
@@ -640,6 +696,8 @@ pub struct SoundApp {
     midi_take: Vec<soundcraft_playback::midi::RecordedMidi>,
     /// Recorded MIDI events of the current pass that were dropped before they got here.
     midi_take_lost: u64,
+    /// What the current pass has recorded so far, as the Edit window draws it.
+    midi_preview: app::MidiPreview,
     /// Per-track routes and the recording filter captured when this pass started.
     midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
     /// The loop the transport is playing round, when it was started with one.
@@ -681,8 +739,16 @@ pub struct SoundApp {
     autosaved_rev: u64,
     /// Unsaved work that earlier runs left in the autosave folder, offered for recovery.
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
+    /// Plugins an earlier run was inside when it ended unexpectedly, still to be shown.
+    pub plugin_crash_notices: Vec<soundcraft_dsp::plugin_activity::Note>,
+    /// Files given at launch or dropped on the window, opened once those notices were seen: a session among them may load the same
+    /// plugin and crash again. A session being opened or asked about goes first, and drops them if it opens.
+    /// Each with the roots it was given with, as in `Opening::after`.
+    pub open_after_crash_notice: Vec<(std::path::PathBuf, Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>)>,
     /// The document revision last autosaved after a caught panic.
     panic_rev: u64,
+    /// Screen readers were told that autosave fails, and no autosave has worked since.
+    autosave_failure_heard: bool,
     /// Folder for user plugin presets (native apps set it).
     pub preset_dir: Option<std::path::PathBuf>,
     last_autosave: Option<std::time::Instant>,
@@ -706,6 +772,10 @@ pub struct SoundApp {
     pub preferences: preferences::PreferencesState,
     /// Bring the separate Mix window to the front on the next frame.
     pub(crate) focus_mix: bool,
+    /// Whether a text field had the keyboard in the separate Mix window when it last drew. egui
+    /// keeps keyboard focus per window, so the main window's `text_edit_focused` can't see it,
+    /// and the macOS menu bar needs to. Counts only while Mix is in its own window.
+    pub text_focused_in_other_window: bool,
     pub(crate) video_window: video_window::SeparateState,
     /// The first PRE value per changed send, to speak only its final state on the next focused draw.
     pending_send_pre_fader: HashMap<(TrackId, usize), bool>,
@@ -876,6 +946,9 @@ pub struct SoundApp {
     /// Plugins whose edit left their editor but whose state the session doesn't hold: the plugin gave
     /// none, or the session couldn't store it. Opening another session asks about them (see `opening`).
     editor_states_unread: Vec<(TrackId, usize)>,
+    /// The states width changes stored in each plugin slot, oldest first, each with the one it replaced (see
+    /// `update_player_session`).
+    replaced_states: std::collections::BTreeMap<(TrackId, usize), Vec<(Vec<u8>, Option<Vec<u8>>)>>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
     /// Source controls updated by the panel since the last editor poll.

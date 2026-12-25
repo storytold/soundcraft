@@ -41,6 +41,8 @@ mod new_track_rows;
 mod paste_tracks;
 mod playlist_copies;
 mod plugin_presets;
+#[cfg(windows)]
+mod preview_online;
 mod processing_keeps_crossfades;
 mod random_edits;
 mod record_safe;
@@ -58,3 +60,4 @@ mod track_name_collisions;
 mod track_palette_color;
 mod trim_to_selection;
 mod undo_midi_settings;
+mod width_pan;

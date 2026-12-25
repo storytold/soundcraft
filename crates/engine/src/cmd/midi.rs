@@ -332,10 +332,10 @@ fn grid_ticks(s: &Session, at: i64) -> i64 {
 }
 
 /// Whether the transport plays once the requests already waiting for the host have run.
-fn plays_on(e: &Engine) -> bool {
+pub(super) fn plays_on(e: &Engine) -> bool {
     use crate::TransportRequest as R;
     e.transport_requests.iter().fold(e.transport.playing, |playing, r| match r {
-        R::Play | R::PlayFrom(_) | R::PlaySelection => true,
+        R::Play | R::PlayFrom(_) | R::PlaySelection | R::PlayRange(_) => true,
         R::Stop | R::CancelTake | R::Pause | R::ResetSession => false,
         R::TogglePlay => !playing,
         _ => playing,
@@ -858,13 +858,15 @@ fn seq_mut_copy(e: &Engine, id: ClipId, cmd: &str) -> Result<Sequence> {
 }
 
 /// Make the clip `kept` plus `new`, sorted, and say where `new` ended up. Matching by value would
-/// pick the wrong one of two equal notes.
-fn replace_notes(seq: &mut Sequence, kept: Vec<Note>, new: Vec<Note>) -> Vec<usize> {
-    let mut notes: Vec<(Note, bool)> = kept.into_iter().map(|n| (n, false)).chain(new.into_iter().map(|n| (n, true))).collect();
-    notes.sort_by_key(|(n, _)| (n.start, n.pitch, n.channel, n.length, n.velocity));
-    let indices = notes.iter().enumerate().filter(|(_, n)| n.1).map(|(i, _)| i).collect();
-    seq.notes = notes.into_iter().map(|n| n.0).collect();
-    seq.sort();
+/// pick the wrong one of two equal notes. Each note comes with the index it had, or the note it was made from had:
+/// notes that start together on one pitch stay in that order.
+fn replace_notes(seq: &mut Sequence, kept: Vec<(usize, Note)>, new: Vec<(usize, Note)>) -> Vec<usize> {
+    let mut notes: Vec<(usize, Note, bool)> =
+        kept.into_iter().map(|(i, n)| (i, n, false)).chain(new.into_iter().map(|(i, n)| (i, n, true))).collect();
+    notes.sort_by_key(|(i, n, _)| (n.start, n.pitch, *i));
+    let indices = notes.iter().enumerate().filter(|(_, n)| n.2).map(|(at, _)| at).collect();
+    seq.notes = notes.into_iter().map(|n| n.1).collect();
+    sort_tracked(seq);
     indices
 }
 
@@ -904,7 +906,7 @@ fn notes_split(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut split = 0;
     for (i, n) in seq.notes.iter().enumerate() {
         if !idx.contains(&i) {
-            kept.push(*n);
+            kept.push((i, *n));
             continue;
         }
         // In `i128`: a note near the last tick can end past the largest `i64`.
@@ -921,7 +923,7 @@ fn notes_split(e: &mut Engine, p: &Value) -> Result<Value> {
                 return Err(bad(CMD, "too many pieces: use a coarser grid or fewer notes"));
             }
             made += 1;
-            pieces.push(Note { start: from, length: cut.saturating_sub(from), ..*n });
+            pieces.push((i, Note { start: from, length: cut.saturating_sub(from), ..*n }));
             from = cut;
         }
         if from != n.start {
@@ -932,7 +934,7 @@ fn notes_split(e: &mut Engine, p: &Value) -> Result<Value> {
             made += 1;
         }
         // What the cuts left of its length.
-        pieces.push(Note { start: from, length: n.length.saturating_sub(from.saturating_sub(n.start)), ..*n });
+        pieces.push((i, Note { start: from, length: n.length.saturating_sub(from.saturating_sub(n.start)), ..*n }));
     }
     let indices = if split > 0 {
         let indices = replace_notes(&mut seq, kept, pieces);
@@ -953,24 +955,24 @@ fn notes_join(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut kept = Vec::new();
     let mut chosen = Vec::new();
     for (i, n) in seq.notes.iter().enumerate() {
-        if idx.contains(&i) { chosen.push(*n) } else { kept.push(*n) }
+        if idx.contains(&i) { chosen.push((i, *n)) } else { kept.push((i, *n)) }
     }
     let before = chosen.len();
-    chosen.sort_by_key(|n| (n.channel, n.pitch, n.start));
+    chosen.sort_by_key(|(_, n)| (n.channel, n.pitch, n.start));
     // In `i128`: a note near the last tick can end past the largest `i64`.
     let end_of = |n: &Note| i128::from(n.start) + i128::from(n.length);
-    let mut joined: Vec<Note> = Vec::with_capacity(before);
-    for n in chosen {
+    let mut joined: Vec<(usize, Note)> = Vec::with_capacity(before);
+    for (i, n) in chosen {
         let end = end_of(&n);
         match joined.last_mut() {
             // The earliest note gives the velocity, the one that ends last the release velocity.
-            Some(last) if last.channel == n.channel && last.pitch == n.pitch && i128::from(n.start) <= end_of(last) => {
+            Some((_, last)) if last.channel == n.channel && last.pitch == n.pitch && i128::from(n.start) <= end_of(last) => {
                 if end > end_of(last) {
                     last.length = i64::try_from(end - i128::from(last.start)).map_err(|_| bad(CMD, "the joined note would be too long"))?;
                     last.release_velocity = n.release_velocity;
                 }
             }
-            _ => joined.push(n),
+            _ => joined.push((i, n)),
         }
     }
     let removed = before - joined.len();
@@ -1060,14 +1062,39 @@ pub(super) fn note_map(id: ClipId, new_of: impl IntoIterator<Item = Option<usize
     json!({"clip": id.0, "new_of": new_of.into_iter().collect::<Vec<_>>()})
 }
 
-/// [`Sequence::sort`], returning the new index of every note by its old index. The notes are
-/// put in order here with the same stable sort and key, so notes the key ties (identical except
-/// for release velocity) keep their order and each one's new place is known; `Sequence::sort` then
-/// finds the notes already in order and sorts only the controllers and SysEx.
+/// Puts an edited clip's notes in order by start and pitch, and its controllers and SysEx by tick,
+/// and returns the new index of every note by its old index. Velocity, channel and length stay out
+/// of the order, unlike in [`Sequence::sort`]: of notes that start together on one pitch the last is
+/// the one a synth plays and a step shows, so an edit elsewhere in the clip must not swap them.
 pub(super) fn sort_tracked(seq: &mut Sequence) -> Vec<usize> {
-    let new_of = sort_notes_by(seq, |a| (a.start, a.pitch, a.channel, a.length, a.velocity));
-    seq.sort();
+    let new_of = sort_notes_by(seq, |a| (a.start, a.pitch));
+    seq.ctrls.sort_by_key(|c| c.tick);
+    seq.sysex.sort_by_key(|e| e.tick);
     new_of
+}
+
+/// [`sort_tracked`] after an operation that can bring notes together (Quantize). `was` is each note's start and pitch
+/// before it: notes that started together keep their order, and of those that meet now, the ones from the place that
+/// sounded louder go last.
+pub(super) fn sort_moved(seq: &mut Sequence, was: &[(i64, u8)]) -> Vec<usize> {
+    // The velocity heard at each old place: the last note's there.
+    let heard: std::collections::HashMap<(i64, u8), u8> = was.iter().copied().zip(seq.notes.iter().map(|n| n.velocity)).collect();
+    let mut order: Vec<usize> = (0..seq.notes.len()).collect();
+    order.sort_by_key(|&i| was.get(i).and_then(|w| heard.get(w)));
+    seq.notes = order.iter().filter_map(|&i| seq.notes.get(i).copied()).collect();
+    let new_of = sort_tracked(seq);
+    let mut tracked = vec![0; order.len()];
+    for (at, &i) in order.iter().enumerate() {
+        if let (Some(slot), Some(&to)) = (tracked.get_mut(i), new_of.get(at)) {
+            *slot = to;
+        }
+    }
+    tracked
+}
+
+/// [`sort_tracked`] for a sequence whose old indices nobody holds.
+pub(crate) fn sort_edited_notes(seq: &mut Sequence) {
+    sort_tracked(seq);
 }
 
 /// Puts the notes in order by `key` with a stable sort, so notes it ties keep their places, and
