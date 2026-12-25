@@ -166,6 +166,23 @@ struct Shared {
     dead: Option<String>,
 }
 
+/// Why a wait for the compositor ended without its answer.
+enum Waited {
+    /// The deadline passed; the connection may still be fine.
+    Late,
+    /// The connection failed.
+    Lost(String),
+}
+
+impl Waited {
+    fn why(self) -> String {
+        match self {
+            Waited::Late => "the Wayland compositor stopped answering".into(),
+            Waited::Lost(e) => e,
+        }
+    }
+}
+
 enum State {
     Unopened,
     Open(Box<Shared>),
@@ -227,9 +244,9 @@ impl Shared {
         conn.display().get_registry(&queue.handle(), ());
         let mut sh = Shared { conn, queue, globals: Globals::default(), dead: None };
         let until = Instant::now() + wait;
-        sh.roundtrip(until)?;
+        sh.roundtrip(until).map_err(Waited::why)?;
         // The seat's capabilities, then its keyboard's keymap.
-        sh.roundtrip(until)?;
+        sh.roundtrip(until).map_err(Waited::why)?;
         if sh.globals.compositor.is_none() || sh.globals.shm.is_none() || sh.globals.wm.is_none() {
             return Err("the Wayland compositor lacks xdg-shell windows".into());
         }
@@ -263,19 +280,19 @@ impl Shared {
     }
 
     /// Waits until the compositor has handled everything sent so far, but not past `until`.
-    fn roundtrip(&mut self, until: Instant) -> Result<(), String> {
+    fn roundtrip(&mut self, until: Instant) -> Result<(), Waited> {
         let done = Arc::new(AtomicBool::new(false));
         self.conn.display().sync(&self.queue.handle(), Arc::clone(&done));
         loop {
-            self.dispatch()?;
+            self.dispatch().map_err(Waited::Lost)?;
             if done.load(Ordering::Relaxed) {
                 return Ok(());
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err("the Wayland compositor stopped answering".into());
+                return Err(Waited::Late);
             }
-            self.read(left)?;
+            self.read(left).map_err(Waited::Lost)?;
         }
     }
 
@@ -311,11 +328,19 @@ impl Shared {
         window.surface.commit();
         let until = Instant::now() + CONFIGURE_WAIT;
         while !window.flags.configured.load(Ordering::Relaxed) {
-            if let Err(e) = self.roundtrip(until) {
-                self.destroy(&window);
-                // A compositor that leaves a window unconfigured would do it again.
-                self.dead = Some(format!("the editor window was not configured: {e}"));
-                return Err(e);
+            match self.roundtrip(until) {
+                Ok(()) => {}
+                // Only this window failed: the editors already open go on, and this view may
+                // still open on X11.
+                Err(Waited::Late) => {
+                    self.destroy(&window);
+                    return Err("the Wayland compositor did not show the editor window in time".into());
+                }
+                Err(Waited::Lost(e)) => {
+                    self.destroy(&window);
+                    self.dead = Some(e.clone());
+                    return Err(e);
+                }
             }
         }
         if let Err(e) = self.paint(&window, width, height) {
@@ -460,6 +485,15 @@ impl Parent for Window {
         }
         // The size is settled: the buffer of the one before is no longer needed.
         self.buffers.lock().unwrap_or_else(PoisonError::into_inner).drop_spare();
+        self.commit_surface();
+    }
+}
+
+impl Window {
+    /// Commits the surface, which places the plugin's subsurface, without settling a resize: a
+    /// raise while the view is still deciding on a size (a plugin pumping a nested event loop in
+    /// `onSize`) keeps the buffer it may go back to.
+    fn commit_surface(&self) {
         self.surface.commit();
         let _ = with_shared(|sh| {
             let _ = sh.queue.flush();
@@ -489,8 +523,11 @@ impl HostWindow {
     }
 
     pub fn raise(&self) {
+        if !on_main_thread() {
+            return;
+        }
         self.0.shown.store(true, Ordering::Relaxed);
-        self.0.commit();
+        self.0.commit_surface();
     }
 
     /// Whether the window is still shown: not closed by the user, and its connection alive.

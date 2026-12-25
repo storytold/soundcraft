@@ -19,6 +19,12 @@ pub fn platform_types(supports: impl Fn(*const c_char) -> bool) -> Vec<*const c_
     ordered(supports, wayland::offers_title_bars)
 }
 
+/// The window types a view supports, without asking the compositor anything (for a probe that
+/// opens no window: a compositor that doesn't answer must not turn Wayland off for later editors).
+pub fn supported_types(supports: impl Fn(*const c_char) -> bool) -> Vec<*const c_char> {
+    ordered(supports, || false)
+}
+
 /// Wayland first only where the compositor draws title bars: without one (GNOME) the window can't
 /// be moved or closed by its frame, so a view that also supports X11 gets an X11 window, which
 /// has one. A view that supports only Wayland still gets a Wayland window, bare or not.

@@ -224,16 +224,17 @@ impl IPlugFrameTrait for PlugFrame {
     }
 }
 
-/// The window types a view supports here (`supports`), most preferred first.
+/// The window types a view supports here (`supports`), most preferred first when `opening` (the
+/// order may ask the compositor); in no particular order, asking nothing, otherwise.
 #[cfg(target_os = "linux")]
-fn platform_types(supports: impl Fn(*const std::ffi::c_char) -> bool) -> Vec<*const std::ffi::c_char> {
-    window::platform_types(supports)
+fn platform_types(supports: impl Fn(*const std::ffi::c_char) -> bool, opening: bool) -> Vec<*const std::ffi::c_char> {
+    if opening { window::platform_types(supports) } else { window::supported_types(supports) }
 }
 
 /// The window type a view may be attached with here, if it supports it (none where editors
 /// aren't hosted).
 #[cfg(not(target_os = "linux"))]
-fn platform_types(supports: impl Fn(*const std::ffi::c_char) -> bool) -> Vec<*const std::ffi::c_char> {
+fn platform_types(supports: impl Fn(*const std::ffi::c_char) -> bool, _opening: bool) -> Vec<*const std::ffi::c_char> {
     window::PLATFORM_TYPE.into_iter().filter(|&p| supports(p)).collect()
 }
 
@@ -343,13 +344,13 @@ impl EditorLink {
         unsafe { ComPtr::from_raw(raw) }.ok_or_else(|| "this plugin has no editor".to_string())
     }
 
-    /// The window types `view` supports here, most preferred first.
-    fn supported_platforms(view: &ComPtr<sb::IPlugView>) -> Result<Vec<*const std::ffi::c_char>, String> {
+    /// The window types `view` supports here, most preferred first when `opening`.
+    fn supported_platforms(view: &ComPtr<sb::IPlugView>, opening: bool) -> Result<Vec<*const std::ffi::c_char>, String> {
         if window::PLATFORM_TYPE.is_none() {
             return Err("VST3 editors are not hosted on this platform yet".into());
         }
         // SAFETY: valid view; each type is a static NUL-terminated string.
-        let ok = platform_types(|p| unsafe { view.isPlatformTypeSupported(p) } == sb::kResultTrue);
+        let ok = platform_types(|p| unsafe { view.isPlatformTypeSupported(p) } == sb::kResultTrue, opening);
         if ok.is_empty() {
             return Err("the editor does not support this platform's windows".into());
         }
@@ -361,7 +362,7 @@ impl EditorLink {
     pub fn probe(&self) -> Result<(u32, u32), String> {
         let g = self.lock();
         let view = EditorLink::create_view(g.controller.as_ref())?;
-        EditorLink::supported_platforms(&view)?;
+        EditorLink::supported_platforms(&view, false)?;
         let mut r = sb::ViewRect { left: 0, top: 0, right: 0, bottom: 0 };
         // SAFETY: valid view; `r` is writable.
         if !ok(unsafe { view.getSize(&mut r) }) {
@@ -413,7 +414,7 @@ impl EditorLink {
             }
         }
         let view = EditorLink::create_view(g.controller.as_ref())?;
-        let platforms = EditorLink::supported_platforms(&view)?;
+        let platforms = EditorLink::supported_platforms(&view, true)?;
         let controller = g.controller.clone();
         let g = &mut *g;
         // The first window type the view attaches to, in the order `platform_types` gives.
