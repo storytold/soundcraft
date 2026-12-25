@@ -983,25 +983,68 @@ fn the_fill_menu_fills_the_row_of_the_cursor() {
     assert_eq!(notes(&h).len(), 4, "each fill is its own undo step");
 }
 
+fn expanded(h: &Harness<'_, SoundApp>, button: &str) -> Option<bool> {
+    let node = h.get_by_role_and_label(Role::Button, button).accesskit_node();
+    assert!(node.has_popup().is_some(), "{button} says it opens a menu");
+    node.data().is_expanded()
+}
+
 #[test]
-fn escape_closes_a_step_menu_and_gives_the_keyboard_back_to_its_button() {
-    let mut h = harness();
-    for (button, item) in [("Fill", "Every 4th step"), ("Randomize", "Randomize every row")] {
-        let expanded = |h: &Harness<'_, SoundApp>| {
-            let node = h.get_by_role_and_label(Role::Button, button).accesskit_node();
-            assert!(node.has_popup().is_some(), "{button} says it opens a menu");
-            node.data().is_expanded()
-        };
-        assert_eq!(expanded(&h), Some(false));
-        click_button(&mut h, button);
-        assert_eq!(expanded(&h), Some(true));
-        h.get_by_role_and_label(Role::Button, item).focus();
+fn the_step_menus_work_by_keyboard_and_escape_gives_it_back_to_the_button() {
+    for (button, first, tabs, item) in
+        [("Fill", (Role::Button, "Every step"), 3, "Every 4th step"), ("Randomize", (Role::CheckBox, "Steps"), 4, "Randomize every row")]
+    {
+        let mut h = harness();
+        h.get_by_role_and_label(Role::Button, button).focus();
         h.run_steps(2);
+        assert_eq!(expanded(&h, button), Some(false));
+        press(&mut h, Key::Enter);
+        assert_eq!(expanded(&h, button), Some(true));
+        assert!(h.get_by_role_and_label(first.0, first.1).is_focused(), "{button}: the first item has the keyboard");
+        for _ in 0..tabs {
+            press(&mut h, Key::Tab);
+        }
+        assert!(h.get_by_role_and_label(Role::Button, item).is_focused(), "Tab reaches {item}");
+        press(&mut h, Key::Enter);
+        assert!(!notes(&h).is_empty(), "{item} ran");
+        assert_eq!(expanded(&h, button), Some(true), "{button} stays open for another try");
         press(&mut h, Key::Escape);
-        h.run_steps(2);
-        assert_eq!(expanded(&h), Some(false));
+        assert_eq!(expanded(&h, button), Some(false));
         assert!(h.get_by_role_and_label(Role::Button, button).is_focused(), "{button} has the keyboard again");
     }
+}
+
+#[test]
+fn space_plays_after_a_step_menu_was_used_with_the_pointer() {
+    for (button, item) in [("Fill", "Every 4th step"), ("Randomize", "Randomize every row")] {
+        let mut h = harness();
+        click_button(&mut h, button);
+        click_button(&mut h, item);
+        press(&mut h, Key::Escape);
+        assert_eq!(expanded(&h, button), Some(false));
+        press(&mut h, Key::Space);
+        assert!(h.state().is_playing(), "Space plays after {button}");
+        assert_eq!(expanded(&h, button), Some(false), "and does not open the menu again");
+    }
+}
+
+/// High Tom (D2) is not in the default kit, so its row goes with its last step.
+#[test]
+fn an_open_step_menu_keeps_its_row_when_that_row_goes() {
+    let mut h = harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().run("midi.step_set", json!({"clip": clip.0, "pitch": 50, "step": 0, "on": true})).unwrap();
+    h.run_steps(3);
+    for _ in 0..8 {
+        press(&mut h, Key::ArrowDown);
+    }
+    assert!(focused_label(&h).is_some_and(|l| l.ends_with("(D2), step 1")), "{:?}", focused_label(&h));
+    click_button(&mut h, "Fill");
+    h.state_mut().run("midi.step_set", json!({"clip": clip.0, "pitch": 50, "step": 0, "on": false})).unwrap();
+    h.run_steps(3);
+    assert!(notes(&h).is_empty());
+    click_button(&mut h, "Every 4th step");
+    assert_eq!(notes(&h), [(50, 0), (50, 960), (50, 1920), (50, 2880)]);
 }
 
 #[test]

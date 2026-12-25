@@ -1839,11 +1839,12 @@ pub fn context_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(
 
 /// The menu a press of the button `resp` opens, by the pointer or by Enter or Space, with the
 /// keyboard and focus rules of [`context_menu`]. Opened by the pointer it leaves the focus alone until an
-/// arrow key is pressed, so Space still plays after a choice made with the pointer.
-pub fn button_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(&mut Ui)) {
+/// arrow key is pressed, so Space still plays after a choice made with the pointer. `close` says whether a choice
+/// closes the menu.
+pub fn button_menu(resp: &Response, give_back: bool, close: egui::PopupCloseBehavior, add_contents: impl FnOnce(&mut Ui)) {
     let by_key = resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary);
     let popup_id = egui::Popup::default_response_id(resp);
-    show_menu(resp, egui::Popup::menu(resp), popup_id, by_key, give_back, add_contents);
+    show_menu(resp, egui::Popup::menu(resp).close_behavior(close), popup_id, by_key, give_back, add_contents);
     let ctx = &resp.ctx;
     let arrow = ctx.input(|i| i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::ArrowUp));
     if arrow && egui::Popup::is_id_open(ctx, popup_id) && !crate::framework::widget_has_keyboard(ctx) {

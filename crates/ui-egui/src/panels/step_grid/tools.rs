@@ -16,14 +16,14 @@ struct Settings {
     density: i64,
 }
 
-/// `pitch` is the row the menus work on: the one the keyboard cursor is in. `rows` are all rows shown.
+/// `pitch` is the row the keyboard cursor is in: a menu works on it. `rows` are all rows shown.
 pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: &[u8]) {
     let key = Id::unique("step_grid_tools");
     let mut set = ui.ctx().data(|d| d.get_temp(key)).unwrap_or(Settings { pulses: 4, rotation: 0, steps: true, velocity: false, density: 50 });
     let mut run: Option<(String, &str, Value)> = None;
 
     let fill = ui.button(localization::text("Fill")).on_hover_text(crate::localized_format!("Fill {row} with a pattern", row = row_name(pitch)));
-    menu(ui, &fill, |ui| {
+    menu(ui, &fill, clip, pitch, |ui, pitch| {
         ui.label(row_name(pitch));
         for (label, every) in [
             (localization::text("Every step"), 1),
@@ -45,7 +45,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: 
     });
 
     let randomize = ui.button(localization::text("Randomize"));
-    menu(ui, &randomize, |ui| {
+    menu(ui, &randomize, clip, pitch, |ui, pitch| {
         ui.checkbox(&mut set.steps, localization::text("Steps"));
         ui.add_enabled_ui(set.steps, |ui| number(ui, localization::text("Density"), &mut set.density, 0..=100, "%"));
         ui.checkbox(&mut set.velocity, localization::text("Velocity"));
@@ -79,20 +79,24 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: 
     }
 }
 
-/// A menu under `button` that stays open until Escape or a click outside. Escape gives the keyboard back to the button.
-fn menu(ui: &Ui, button: &Response, content: impl FnOnce(&mut Ui)) {
+/// A menu under `button` that stays open until Escape or a click outside. It works on the row the cursor was in when it
+/// opened: that row can lose its last step and go, and the next try must not land on another one.
+fn menu(ui: &Ui, button: &Response, clip: u64, pitch: u8, content: impl FnOnce(&mut Ui, u8)) {
     let ctx = ui.ctx();
     let id = Popup::default_response_id(button);
-    let was_open = Popup::is_id_open(ctx, id);
-    Popup::menu(button).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(content);
+    let key = id.with("row");
+    let row = ctx.data(|d| d.get_temp::<(u64, u8)>(key)).filter(|held| held.0 == clip).unwrap_or((clip, pitch));
+    crate::widgets::button_menu(button, true, PopupCloseBehavior::CloseOnClickOutside, |ui| content(ui, row.1));
     let open = Popup::is_id_open(ctx, id);
+    if open {
+        ctx.data_mut(|d| d.insert_temp(key, row));
+    } else {
+        ctx.data_mut(|d| d.remove::<(u64, u8)>(key));
+    }
     ctx.accesskit_node_builder(button.id, |node| {
         node.set_has_popup(egui::accesskit::HasPopup::Menu);
         node.set_expanded(open);
     });
-    if was_open && !open && crate::framework::escape_pressed(ctx) {
-        button.request_focus();
-    }
 }
 
 /// A labelled number field.
