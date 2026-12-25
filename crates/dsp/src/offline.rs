@@ -4,6 +4,7 @@
 //! rates and ratios are sanitized and output sizes are capped at [`MAX_OFFLINE_SAMPLES`] per
 //! channel.
 
+use crate::follow;
 use std::f64::consts::PI;
 use std::ops::Range;
 
@@ -222,22 +223,48 @@ impl SincTable {
 fn resample_channel(x: &[f32], ratio: f64, out_len: usize, table: &SincTable) -> Vec<f32> {
     let len = x.len() as i64;
     let hw = table.half_width;
-    (0..out_len)
-        .map(|n| {
-            let t = n as f64 / ratio;
-            let lo = (t - hw).ceil().max(0.0) as i64;
-            let hi = ((t + hw).floor() as i64).min(len - 1);
-            let mut acc = 0.0f32;
-            let mut j = lo;
-            while j <= hi {
-                if let Some(&v) = x.get(j as usize) {
-                    acc += v * table.at(t - j as f64);
-                }
-                j += 1;
+    followed(out_len, |n| {
+        let t = n as f64 / ratio;
+        let lo = (t - hw).ceil().max(0.0) as i64;
+        let hi = ((t + hw).floor() as i64).min(len - 1);
+        let mut acc = 0.0f32;
+        let mut j = lo;
+        while j <= hi {
+            if let Some(&v) = x.get(j as usize) {
+                acc += v * table.at(t - j as f64);
             }
-            acc
-        })
-        .collect()
+            j += 1;
+        }
+        acc
+    })
+}
+
+/// The `len` samples `sample` gives, saying how far it is ([`follow`]) as it goes. Silent from
+/// where it was cancelled.
+fn followed(len: usize, sample: impl Fn(usize) -> f32) -> Vec<f32> {
+    followed_blocks(len, |block| block.map(&sample))
+}
+
+/// [`followed`] for samples made a block of [`FOLLOW_BLOCK`] at a time.
+fn followed_blocks<S: IntoIterator<Item = f32>>(len: usize, block: impl Fn(Range<usize>) -> S) -> Vec<f32> {
+    let mut out = Vec::with_capacity(len);
+    for from in (0..len).step_by(FOLLOW_BLOCK) {
+        if !follow::at(from, len) {
+            break;
+        }
+        out.extend(block(from..(from + FOLLOW_BLOCK).min(len)));
+    }
+    out.resize(len, 0.0);
+    out
+}
+
+/// Samples made between two looks at whether the work was cancelled.
+const FOLLOW_BLOCK: usize = 1 << 14;
+
+/// `make` for each channel, each an equal part of the work.
+fn each_channel(ch: &[Vec<f32>], make: impl Fn(&Vec<f32>) -> Vec<f32>) -> Vec<Vec<f32>> {
+    let all = ch.len() as f32;
+    ch.iter().enumerate().map(|(i, c)| follow::part(i as f32 / all, (i + 1) as f32 / all, || make(c))).collect()
 }
 
 fn resample_ratio(ch: &[Vec<f32>], ratio: f64, out_len: usize) -> Vec<Vec<f32>> {
@@ -247,7 +274,7 @@ fn resample_ratio(ch: &[Vec<f32>], ratio: f64, out_len: usize) -> Vec<Vec<f32>> 
     // Anti-alias below the lower of the two Nyquists, with a little transition room.
     let cutoff = if ratio < 1.0 { ratio * 0.94 } else { 0.97 };
     let table = SincTable::new(cutoff);
-    ch.iter().map(|c| resample_channel(c, ratio, out_len, &table)).collect()
+    each_channel(ch, |c| resample_channel(c, ratio, out_len, &table))
 }
 
 /// Most kernel weights a [`Polyphase`] bank may hold (16 MiB of f32).
@@ -426,15 +453,13 @@ pub fn resample(ch: &[Vec<f32>], from: u32, to: u32) -> Vec<Vec<f32>> {
     let cutoff = if ratio < 1.0 { ratio * 0.94 } else { 0.97 };
     let table = SincTable::new(cutoff);
     let bank = Polyphase::new(from, to, &table);
-    ch.iter()
-        .map(|c| {
-            let out_len = resampled_len(c.len(), from, to);
-            match &bank {
-                Some(b) => b.fill(c, 0, 0..out_len as u64),
-                None => resample_channel(c, ratio, out_len, &table),
-            }
-        })
-        .collect()
+    each_channel(ch, |c| {
+        let out_len = resampled_len(c.len(), from, to);
+        match &bank {
+            Some(b) => followed_blocks(out_len, |out| b.fill(c, 0, out.start as u64..out.end as u64)),
+            None => resample_channel(c, ratio, out_len, &table),
+        }
+    })
 }
 
 /// The kernel a [`StreamResampler`] applies.
@@ -685,7 +710,7 @@ pub fn time_stretch(ch: &[Vec<f32>], ratio: f64, sample_rate: f32) -> Vec<Vec<f3
     let mut k = 0usize;
     loop {
         let out_pos = k * hop;
-        if out_pos >= out_len {
+        if out_pos >= out_len || !follow::at(out_pos, out_len) {
             break;
         }
         let in_pos = if k == 0 { 0 } else { best_start(&g, (out_pos as f64 / ratio).round() as i64, prev_in + hop as i64, tol, hop) };
@@ -707,19 +732,21 @@ pub fn pitch_shift(ch: &[Vec<f32>], semitones: f32, sample_rate: f32) -> Vec<Vec
     let factor = 2f64.powf(f64::from(st) / 12.0);
     // time_stretch clamps to 0.1..=10, short of the 16x (or 1/16) that ±48 needs: stretch twice by
     // the square root instead.
-    let stretched = if (0.1..=10.0).contains(&factor) {
-        time_stretch(ch, factor, sample_rate)
-    } else {
-        let half = factor.sqrt();
-        time_stretch(&time_stretch(ch, half, sample_rate), half, sample_rate)
-    };
+    let stretched = follow::part(0.0, 0.3, || {
+        if (0.1..=10.0).contains(&factor) {
+            time_stretch(ch, factor, sample_rate)
+        } else {
+            let half = factor.sqrt();
+            time_stretch(&time_stretch(ch, half, sample_rate), half, sample_rate)
+        }
+    });
     let len = max_len(ch);
     let slen = max_len(&stretched);
     if slen == 0 || len == 0 {
         return ch.iter().map(|c| vec![0.0; c.len()]).collect();
     }
     let ratio = len as f64 / slen as f64;
-    let mut out = resample_ratio(&stretched, ratio, len);
+    let mut out = follow::part(0.3, 1.0, || resample_ratio(&stretched, ratio, len));
     for (o, c) in out.iter_mut().zip(ch) {
         o.truncate(c.len());
     }
@@ -775,27 +802,23 @@ pub fn speed_ramp(ch: &[Vec<f32>], change: SpeedRampChange, selection: SpeedRamp
     };
     // The interpolation reads the first or last sample of the input for taps before or after it.
     let last = (len as i64 - 1).max(0);
-    ch.iter()
-        .map(|x| {
-            (0..out_len)
-                .map(|n| {
-                    let (pos, speed) = at(n as f64 / total);
-                    let t = first + played * pos;
-                    let lo = (t - hw).ceil() as i64;
-                    let hi = (t + hw).floor() as i64;
-                    let mut acc = 0.0f32;
-                    let mut j = lo;
-                    while j <= hi {
-                        if let Some(&v) = x.get(j.clamp(0, last) as usize) {
-                            acc += v * table.at(t - j as f64);
-                        }
-                        j += 1;
-                    }
-                    if fades { acc * speed as f32 } else { acc }
-                })
-                .collect()
+    each_channel(ch, |x| {
+        followed(out_len, |n| {
+            let (pos, speed) = at(n as f64 / total);
+            let t = first + played * pos;
+            let lo = (t - hw).ceil() as i64;
+            let hi = (t + hw).floor() as i64;
+            let mut acc = 0.0f32;
+            let mut j = lo;
+            while j <= hi {
+                if let Some(&v) = x.get(j.clamp(0, last) as usize) {
+                    acc += v * table.at(t - j as f64);
+                }
+                j += 1;
+            }
+            if fades { acc * speed as f32 } else { acc }
         })
-        .collect()
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1045,37 +1068,76 @@ pub fn apply_plugin_with_tail(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_r
 }
 
 fn render(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_len: usize) -> Vec<Vec<f32>> {
+    let mut run = PluginRun::new(plugin, ch.len(), sample_rate, out_len);
+    let mut out: Vec<Vec<f32>> = (0..ch.len()).map(|_| Vec::with_capacity(out_len)).collect();
+    run.push(ch, max_len(ch), &mut out);
+    run.finish(&mut out);
+    out
+}
+
+/// [`apply_plugin`] on audio given a piece at a time, the same to the bit whatever the pieces'
+/// lengths.
+pub struct PluginRun<'a> {
+    plugin: &'a mut dyn Plugin,
+    /// The block the plugin gets next, its first `held` frames filled.
+    scratch: Vec<Vec<f32>>,
+    held: usize,
+    latency: usize,
+    done: usize,
+    total: usize,
+}
+
+impl<'a> PluginRun<'a> {
     const BLOCK: usize = 1024;
-    let sr = sane_sr(sample_rate);
-    let channels = ch.len();
-    plugin.prepare(sr, BLOCK, channels);
-    plugin.reset();
-    let lat = plugin.latency().min(MAX_OFFLINE_SAMPLES);
-    let mut out: Vec<Vec<f32>> = (0..channels).map(|_| vec![0.0; out_len]).collect();
-    let mut scratch: Vec<Vec<f32>> = (0..channels).map(|_| vec![0.0; BLOCK]).collect();
-    let total = out_len + lat;
-    let mut done = 0usize;
-    while done < total {
-        let n = BLOCK.min(total - done);
-        for (s, c) in scratch.iter_mut().zip(ch) {
-            for (i, v) in s.iter_mut().enumerate() {
-                *v = if i < n { c.get(done + i).copied().unwrap_or(0.0) } else { 0.0 };
-            }
-        }
-        plugin.process(&mut scratch, n);
-        for (s, o) in scratch.iter().zip(out.iter_mut()) {
-            for (i, v) in s.iter().take(n).enumerate() {
-                let idx = done + i;
-                if idx >= lat
-                    && let Some(d) = o.get_mut(idx - lat)
-                {
-                    *d = if v.is_finite() { *v } else { 0.0 };
+
+    /// Prepares `plugin` for `channels` channels, `len` frames in all.
+    pub fn new(plugin: &'a mut dyn Plugin, channels: usize, sample_rate: f32, len: usize) -> Self {
+        plugin.prepare(sane_sr(sample_rate), Self::BLOCK, channels);
+        plugin.reset();
+        let latency = plugin.latency().min(MAX_OFFLINE_SAMPLES);
+        let scratch = vec![vec![0.0; Self::BLOCK]; channels];
+        PluginRun { plugin, scratch, held: 0, latency, done: 0, total: len + latency }
+    }
+
+    /// Adds `frames` frames of input (silence where a channel is shorter), and adds the output
+    /// they complete to the end of `out`.
+    pub fn push(&mut self, input: &[Vec<f32>], frames: usize, out: &mut [Vec<f32>]) {
+        let mut at = 0;
+        while at < frames && self.done < self.total {
+            let block = Self::BLOCK.min(self.total - self.done);
+            let n = (block - self.held).min(frames - at);
+            for (s, c) in self.scratch.iter_mut().zip(input) {
+                for (i, v) in s.iter_mut().skip(self.held).take(n).enumerate() {
+                    *v = c.get(at + i).copied().unwrap_or(0.0);
                 }
             }
+            at += n;
+            self.held += n;
+            if self.held == block {
+                self.process(out);
+            }
         }
-        done += n;
     }
-    out
+
+    /// Ends the input, and adds the rest of the output to the end of `out`.
+    pub fn finish(mut self, out: &mut [Vec<f32>]) {
+        while self.done < self.total {
+            self.held = Self::BLOCK.min(self.total - self.done);
+            self.process(out);
+        }
+    }
+
+    fn process(&mut self, out: &mut [Vec<f32>]) {
+        let n = std::mem::take(&mut self.held);
+        self.plugin.process(&mut self.scratch, n);
+        let skip = self.latency.saturating_sub(self.done).min(n);
+        for (s, o) in self.scratch.iter_mut().zip(out) {
+            o.extend(s.iter().take(n).skip(skip).map(|v| if v.is_finite() { *v } else { 0.0 }));
+            // Whatever isn't filled before the next block is silence.
+            s.fill(0.0);
+        }
+        self.done += n;
+    }
 }
 
 /// Peak level of the buffers in dBFS (-144 for silence).

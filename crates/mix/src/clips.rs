@@ -281,35 +281,58 @@ fn render_silenced(s: &Session, clip: &Clip, pos: Samples, frames: usize, buf: &
 
 /// [`render_clip`], asking for read-ahead of a clip that plays from disk only with `hint`.
 fn render_clip_hinted(s: &Session, clip: &Clip, pos: Samples, frames: usize, buf: &mut [Vec<f32>], hint: bool) {
-    let ClipContent::Audio { source, offset } = clip.content else { return };
+    render_clip_part(s, clip, pos, frames, Part { samples: 0..frames, step: 0, hint }, buf);
+}
+
+/// Which samples of a clip's block to render ([`render_clip_part`]).
+pub(crate) struct Part {
+    pub(crate) samples: std::ops::Range<usize>,
+    /// Where the gain step starts that the part before it ended in, 0 for the first.
+    pub(crate) step: usize,
+    /// Asks for read-ahead of a clip that plays from disk.
+    pub(crate) hint: bool,
+}
+
+/// Adds the samples of `part` of what [`render_clip`] gives for `frames` from `pos` to the start of
+/// `buf`. Rendered part after part they are the same to the bit as all at once: the gain moves in
+/// steps, so each part goes on in the step the one before it ended in ([`Part::step`]).
+/// Returns where the next part's step starts.
+pub(crate) fn render_clip_part(s: &Session, clip: &Clip, pos: Samples, frames: usize, part: Part, buf: &mut [Vec<f32>]) -> usize {
+    let Part { samples: part, step, hint } = part;
+    let ClipContent::Audio { source, offset } = clip.content else { return step };
     let block = Range { start: pos, end: pos.saturating_add(frames as i64) };
-    let Some(isect) = clip.range().intersect(&block) else { return };
-    let Some(audio) = s.pool.get(source) else { return };
+    let Some(isect) = clip.range().intersect(&block) else { return step };
+    let Some(audio) = s.pool.get(source) else { return step };
     let nsrc = audio.buffer.channels.len();
     if nsrc == 0 {
-        return;
+        return step;
     }
     let stretch = if clip.stretch.is_finite() && clip.stretch > 0.0 { clip.stretch } else { 1.0 };
     let i0 = usize::try_from(isect.start - pos).unwrap_or(0);
     let i1 = usize::try_from(isect.end - pos).unwrap_or(0).min(frames);
-    let span = Span { clip, pos, i0, i1, offset, stretch };
+    if i0.max(part.start) >= i1.min(part.end) {
+        return step;
+    }
+    let span = Span { clip, pos, step: step.max(i0), i1, part, offset, stretch };
+    let mut next = step;
     let first = (offset as f64 + isect.start.saturating_sub(clip.start) as f64 / stretch).floor() as i64;
     let streamed = crate::stream::render_streamed(
         audio,
         |at| {
             for (ch, dst) in buf.iter_mut().enumerate() {
-                span.mix(dst, |x| at(ch % nsrc, x));
+                next = span.mix(dst, |x| at(ch % nsrc, x));
             }
         },
         hint.then_some(first),
     );
     if streamed {
-        return;
+        return next;
     }
     for (ch, dst) in buf.iter_mut().enumerate() {
         let src = audio.buffer.channels.get(ch % nsrc).map(Vec::as_slice).unwrap_or(&[]);
-        span.mix(dst, |x| usize::try_from(x).ok().and_then(|x| src.get(x)).copied().unwrap_or(0.0));
+        next = span.mix(dst, |x| usize::try_from(x).ok().and_then(|x| src.get(x)).copied().unwrap_or(0.0));
     }
+    next
 }
 
 /// Curved fades and stretches between gain points shorter than this many samples are read at every
@@ -350,15 +373,19 @@ fn gain_from(clip: &Clip, points: &[(Samples, f32)], rel: Samples) -> f32 {
 struct Span<'a> {
     clip: &'a Clip,
     pos: Samples,
-    i0: usize,
+    /// Where the first gain step starts.
+    step: usize,
     i1: usize,
+    /// The samples wanted; the first goes to the start of the buffer.
+    part: std::ops::Range<usize>,
     offset: Samples,
     stretch: f64,
 }
 
 impl Span<'_> {
-    fn mix(&self, dst: &mut [f32], mut at: impl FnMut(i64) -> f32) {
-        let Span { clip, pos, i0, i1, offset, stretch } = *self;
+    /// Returns the start of the gain step the part ends in, or of the one after it.
+    fn mix(&self, dst: &mut [f32], mut at: impl FnMut(i64) -> f32) -> usize {
+        let Span { clip, pos, step, i1, ref part, offset, stretch } = *self;
         // Gain is evaluated every 32 samples and interpolated (fades and envelopes stay smooth),
         // except where it moves too fast for that ([`SHORT`]).
         const STEP: usize = 32;
@@ -370,8 +397,8 @@ impl Span<'_> {
         // by time. A song file can hold them out of order (the editing commands never write that): then
         // the gain follows `Clip::gain_at` itself, as it did before.
         let sorted = clip.gain_env.is_sorted_by_key(|p| p.0);
-        let mut i = i0;
-        while i < i1 {
+        let mut i = step;
+        while i < i1.min(part.end) {
             let mut seg_end = (i + STEP).min(i1);
             for rel in [fade_in_end, fade_out_start].into_iter().flatten() {
                 let at_index = rel.saturating_add(clip.start).saturating_sub(pos);
@@ -393,7 +420,7 @@ impl Span<'_> {
             let every_sample = (short_curve(clip.fade_in) && rel0 < clip.fade_in.len)
                 || (short_curve(clip.fade_out) && clip.length.saturating_sub(rel1) <= clip.fade_out.len)
                 || points.windows(2).any(|w| matches!(w, [a, b] if b.0.saturating_sub(a.0) < SHORT));
-            for k in i..seg_end {
+            for k in i.max(part.start)..seg_end.min(part.end) {
                 let rel = pos.saturating_add(k as i64).saturating_sub(clip.start);
                 let v = if (stretch - 1.0).abs() < 1e-9 {
                     at(offset.saturating_add(rel))
@@ -411,11 +438,15 @@ impl Span<'_> {
                     (true, false) => clip.gain_at(rel),
                     (false, _) => g0 + (g1 - g0) * t,
                 };
-                if let Some(d) = dst.get_mut(k) {
+                if let Some(d) = dst.get_mut(k - part.start) {
                     *d += v * g;
                 }
             }
+            if seg_end > part.end {
+                break;
+            }
             i = seg_end;
         }
+        i
     }
 }

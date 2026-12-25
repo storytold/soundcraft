@@ -542,6 +542,10 @@ fn finish(app: &mut SoundApp) {
         }
         return;
     }
+    // A command rendering in the background holds the session as it is: place the import after it.
+    if app.work.busy() {
+        return;
+    }
     let Some(r) = &app.imports.running else { return };
     let done = match r.rx.try_recv() {
         Ok(done) => done,

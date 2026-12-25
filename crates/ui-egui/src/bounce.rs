@@ -213,10 +213,13 @@ pub(crate) fn explain_what_is_missing(app: &mut SoundApp, reply: &Value) {
     }
 }
 
-/// Refuses to replace the session while a bounce holds its own copy, or another session is being
-/// opened: two large sessions could run out of memory. A control request is also refused while one
-/// that is read waits for an answer. True when refused; the status line says why.
+/// Refuses to replace the session while a bounce, or a command running in the background, holds its own copy, or
+/// another session is being opened: two large sessions could run out of memory. A control request is also refused while
+/// one that is read waits for an answer. True when refused; the status line says why.
 pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
+    if crate::work::refuses(app, "session.open") {
+        return true;
+    }
     let opening = app.opening.busy() || (app.remote_request && app.opening.pending());
     if let Some(job) = &app.bounce {
         let message = if job.is_publishing() { "Wait for the bounce to finish publishing" } else { "Finish or cancel the bounce first" };

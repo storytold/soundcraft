@@ -685,6 +685,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
                 // Refused while a take records: the caller is told, not given the receipt of a dispatch.
                 Some(id) if let Some(why) = crate::menus::refuse_while_recording(app, &id) => err(why),
+                Some(id) if crate::work::refuses(app, &id) => err(app.ui.status.clone()),
                 Some(id) => {
                     if let Some(result) = crate::bounce::publication_command(app, &id) {
                         return Some(match result {
@@ -697,7 +698,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                             return Some(err(message));
                         }
                     } else {
-                        crate::menus::invoke_menu(app, &id, path);
+                        // The answer comes when the command is done, as every other control call's does.
+                        crate::work::at_once(app, |app| crate::menus::invoke_menu(app, &id, path));
                     }
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
                 }
@@ -793,6 +795,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             if crate::bounce::refuse_during_publication(app) {
                 err(app.ui.status.clone())
             } else {
+                crate::work::cancel(app);
                 app.quit_requested = true;
                 ok(quit_unasked(app, p, json!({})))
             }

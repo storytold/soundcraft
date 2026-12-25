@@ -3,6 +3,7 @@ use super::{
     Arc, AudioBuffer, ChannelFormat, Clip, Engine, EngineError, FileFormat, OsStr, Path, PathBuf, Result, Samples, Session, Source, SourceAudio,
     SourceId, TrackId, TrackKind, Value, file_found, file_key, json, read_file, stored_path,
 };
+use std::collections::HashSet;
 
 /// Largest import we accept (samples per channel × channels), ~4 GiB of f32.
 pub(crate) const MAX_IMPORT_SAMPLES: usize = 1 << 30;
@@ -16,6 +17,12 @@ thread_local! {
 thread_local! {
     /// How many imports on this thread read their file whole before decoding it.
     pub(crate) static WHOLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many more blocks a [`WavSink`] on this thread writes before its disk is full.
+    pub(crate) static BLOCKS_UNTIL_FULL: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -181,6 +188,293 @@ pub(super) fn add_source_audio(s: &mut Session, name: &str, audio: Arc<SourceAud
     s.pool.insert(id, audio);
     id
 }
+
+/// The files [`add_rendered`] wrote for the commands running on a thread.
+struct Rendered {
+    /// How many commands are running, one inside the other.
+    running: usize,
+    files: Vec<PathBuf>,
+}
+
+thread_local! {
+    static RENDERED: std::cell::RefCell<Rendered> = const { std::cell::RefCell::new(Rendered { running: 0, files: Vec::new() }) };
+}
+
+/// Begins a command, and gives the mark to end it with ([`end_rendered`]).
+pub(crate) fn begin_rendered() -> usize {
+    RENDERED.with_borrow_mut(|r| {
+        r.running += 1;
+        r.files.len()
+    })
+}
+
+/// Ends the command that began at `mark` ([`begin_rendered`]). One that failed, and put the session
+/// back, leaves nothing that plays what it rendered: those files are removed. One that worked
+/// keeps its files, unless a command it ran inside fails later.
+pub(crate) fn end_rendered(mark: usize, failed: bool) {
+    let mut files = take_rendered(mark);
+    if !failed {
+        // The command this one ran in, if any, answers for them now.
+        RENDERED.with_borrow_mut(|r| {
+            if r.running > 0 {
+                r.files.append(&mut files.0);
+            }
+        });
+        files.keep();
+    }
+}
+
+/// Ends the command that began at `mark`, giving the files it wrote.
+pub(crate) fn take_rendered(mark: usize) -> RenderedFiles {
+    RenderedFiles(RENDERED.with_borrow_mut(|r| {
+        r.running = r.running.saturating_sub(1);
+        r.files.split_off(mark.min(r.files.len()))
+    }))
+}
+
+/// Files rendered for a session that doesn't use them yet: removed when this is dropped, unless
+/// they are kept.
+#[derive(Debug)]
+pub(crate) struct RenderedFiles(Vec<PathBuf>);
+
+impl RenderedFiles {
+    /// The session uses them now.
+    pub(crate) fn keep(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for RenderedFiles {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|f| super::remove_written(f));
+    }
+}
+
+/// Audio a command renders for the session, at the session's rate.
+pub(crate) struct Render<'a> {
+    pub name: &'a str,
+    pub channels: usize,
+    pub frames: usize,
+    /// Renders it from the start, handing it over a block at a time.
+    pub run: &'a dyn Fn(&mut RenderOut) -> Result<()>,
+}
+
+/// Where a render's blocks go: the first frames, as many as the number says, of each channel.
+pub(crate) type RenderOut<'a> = dyn FnMut(&[Vec<f32>], usize) -> Result<()> + 'a;
+
+/// What a [`Render`] became, for [`add_rendered`].
+pub(crate) enum RenderedAudio {
+    /// Played from the file at this path, stored as the session names it.
+    #[cfg(not(target_arch = "wasm32"))]
+    File(String, Arc<SourceAudio>),
+    Memory(AudioBuffer),
+}
+
+/// Renders audio for `s`. Audio long enough for a saved session to play from disk is written into
+/// the session's `Audio Files` folder as it is made (`folder`, from [`RenderFolder::for_session`])
+/// and plays from there, as a long take does, so it is never in memory as a whole. Shorter audio, a
+/// session never saved, and audio that can't be written there are kept in memory, for the next save
+/// to write. A render that fails leaves no file.
+pub(crate) fn render_audio(s: &Session, folder: Option<&RenderFolder>, r: &Render) -> Result<RenderedAudio> {
+    if let Some(audio) = render_to_file(s, folder, r)? {
+        return Ok(audio);
+    }
+    let channels = collect_blocks(r.channels, r.frames, r.run)?;
+    if channels.iter().any(|c| c.len() != r.frames) {
+        return Err(wrong_length(r));
+    }
+    Ok(RenderedAudio::Memory(AudioBuffer { sample_rate: s.sample_rate.hz(), channels }))
+}
+
+/// All the audio `run` hands over, in memory.
+pub(super) fn collect_blocks(channels: usize, frames: usize, run: impl FnOnce(&mut RenderOut) -> Result<()>) -> Result<Vec<Vec<f32>>> {
+    let mut all: Vec<Vec<f32>> = (0..channels).map(|_| Vec::with_capacity(frames)).collect();
+    let mut done = 0usize;
+    run(&mut |block, n| {
+        for (c, b) in all.iter_mut().zip(block) {
+            c.extend_from_slice(b.get(..n).unwrap_or(b));
+        }
+        done = done.saturating_add(n);
+        go_on(done, frames)
+    })?;
+    Ok(all)
+}
+
+/// Says that `done` of `all` frames are rendered, and stops the render when it was cancelled.
+pub(crate) fn go_on(done: usize, all: usize) -> Result<()> {
+    if soundcraft_dsp::follow::at(done, all) { Ok(()) } else { Err(EngineError::Io("cancelled".into())) }
+}
+
+/// [`render_audio`] when the result belongs in a file. `None` when it doesn't, or when the file
+/// can't be written.
+fn render_to_file(s: &Session, folder: Option<&RenderFolder>, r: &Render) -> Result<Option<RenderedAudio>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(folder) = folder
+        && (r.frames as u64).saturating_mul(r.channels as u64) >= super::session::stream_min_samples()
+    {
+        // A name the session already uses is not taken even when its file is missing: that clip
+        // would come back playing this audio.
+        let used = file_names(s.sources.iter().map(|src| src.path.as_str()));
+        // (most of these documents have the same sources)
+        let kept: HashSet<&str> = folder.kept.iter().flat_map(|s| s.sources.iter().map(|src| src.path.as_str())).collect();
+        let kept = file_names(kept);
+        let taken = |file: &str| {
+            let file = file.to_lowercase();
+            used.contains(&file) || kept.contains(&file)
+        };
+        match store_rendered(&folder.files, s.sample_rate.hz(), r, &taken) {
+            Ok((path, audio)) => {
+                RENDERED.with_borrow_mut(|r| {
+                    if r.running > 0 {
+                        r.files.push(PathBuf::from(&path));
+                    }
+                });
+                return Ok(Some(RenderedAudio::File(path, audio)));
+            }
+            Err(NotStored::Render(err)) => return Err(err),
+            Err(NotStored::File(err)) => log::warn!("{} stays in memory until the session is saved: {err}", r.name),
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    // (there are no files there)
+    let _ = (s, r, folder.map(|f| (&f.files, &f.kept)));
+    Ok(None)
+}
+
+/// Where a render of the session goes ([`render_audio`]).
+pub(crate) struct RenderFolder {
+    files: LargeImport,
+    /// The documents that Undo, Redo or opening the saved session again bring back.
+    kept: Vec<Arc<Session>>,
+}
+
+impl RenderFolder {
+    /// The `Audio Files` folder of `e`'s session. None when it was never saved.
+    pub(crate) fn for_session(e: &Engine) -> Option<RenderFolder> {
+        let files = LargeImport::for_session(e, None)?;
+        Some(RenderFolder { files, kept: e.kept_doc_arcs().map(Arc::clone).collect() })
+    }
+}
+
+/// The file names in `paths`, in lower case.
+fn file_names<'a>(paths: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
+    paths.into_iter().filter_map(|p| Path::new(p).file_name()?.to_str().map(str::to_lowercase)).collect()
+}
+
+fn wrong_length(r: &Render) -> EngineError {
+    EngineError::Io(format!("{}: the render did not give all of its audio", r.name))
+}
+
+/// Registers rendered audio as a new source of the session ([`render_audio`]).
+pub(crate) fn add_rendered(s: &mut Session, name: &str, audio: RenderedAudio) -> SourceId {
+    match audio {
+        RenderedAudio::Memory(buf) => add_source(s, name, buf, None, FileFormat::Wav),
+        #[cfg(not(target_arch = "wasm32"))]
+        RenderedAudio::File(path, audio) => {
+            let id = add_source_audio(s, name, audio, Some(&path), FileFormat::Wav);
+            if let Some(src) = s.sources.last_mut() {
+                src.unsaved = false;
+            }
+            id
+        }
+    }
+}
+
+/// [`render_audio`] and [`add_rendered`] for audio that had to be made in memory as a whole.
+pub(crate) fn add_whole(s: &mut Session, folder: Option<&RenderFolder>, name: &str, buf: AudioBuffer) -> SourceId {
+    let run = |out: &mut RenderOut| copy_blocks(&buf.channels, out);
+    let stored = render_to_file(s, folder, &Render { name, channels: buf.channels.len(), frames: buf.frames(), run: &run });
+    let audio = stored.ok().flatten().unwrap_or(RenderedAudio::Memory(buf));
+    add_rendered(s, name, audio)
+}
+
+/// Why a render is not in a file.
+#[cfg(not(target_arch = "wasm32"))]
+enum NotStored {
+    /// There was no audio to write.
+    Render(EngineError),
+    /// The file couldn't be written, or not played again.
+    File(EngineError),
+}
+
+/// Writes `r` to a new file in `folder` as it is rendered, under a name that is not `taken`, and
+/// opens it to play from disk. Returns the path a session stores for it. A failure leaves no file.
+#[cfg(not(target_arch = "wasm32"))]
+fn store_rendered(
+    folder: &LargeImport,
+    rate: u32,
+    r: &Render,
+    taken: &dyn Fn(&str) -> bool,
+) -> std::result::Result<(String, Arc<SourceAudio>), NotStored> {
+    let io = |why: String| NotStored::File(EngineError::Io(format!("{}: {why}", r.name)));
+    // Stored absolute, as a take's path is (see [`place_decoded`]).
+    let dir = std::path::absolute(&folder.dir).map_err(|err| io(err.to_string()))?;
+    // Where the automation roots allow writing but not reading, it could not be played again.
+    crate::file_access::check_read(&dir).map_err(|err| NotStored::File(EngineError::Io(err)))?;
+    // Removes the file however this ends, a panic in the render included, unless it is kept.
+    // (declared before the sink, which has the file open and so must be dropped first)
+    let mut unfinished = Unfinished(None);
+    let mut sink = WavSink::create(&LargeImport { dir, ..folder.clone() }, r.name, rate, rate, r.channels, taken).map_err(NotStored::File)?;
+    let path = sink.path.clone();
+    unfinished.0 = Some(path.clone());
+    let (mut full, mut frames) = (None, 0usize);
+    let rendered = (r.run)(&mut |block, n| {
+        frames = frames.saturating_add(n);
+        sink.write(block, n).map_err(|why| {
+            full = Some(why.clone());
+            EngineError::Io(why)
+        })?;
+        go_on(frames, r.frames)
+    });
+    if let Some(why) = full {
+        return Err(io(why));
+    }
+    rendered.map_err(NotStored::Render)?;
+    if frames != r.frames {
+        return Err(NotStored::Render(wrong_length(r)));
+    }
+    sink.finish().map_err(io)?;
+    let stored = path.to_str().map(str::to_owned).ok_or_else(|| io("its folder's name isn't valid Unicode".into()))?;
+    let audio = match soundcraft_mix::open_streamed(&path, rate, 0).map_err(io)? {
+        Some(audio) if soundcraft_mix::source_frames(&audio) == r.frames => audio,
+        _ => return Err(io("the file written can't be played from disk".into())),
+    };
+    unfinished.0 = None;
+    // The next save finds the file written already, and syncs only the folders it writes to.
+    super::sync_dir(&folder.dir);
+    Ok((stored, audio))
+}
+
+/// A file not finished yet: removed when this is dropped.
+#[cfg(not(target_arch = "wasm32"))]
+struct Unfinished(Option<PathBuf>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            super::remove_written(path);
+        }
+    }
+}
+
+/// Hands `audio` to `out` a block at a time.
+pub(crate) fn copy_blocks(audio: &[Vec<f32>], out: &mut RenderOut) -> Result<()> {
+    let frames = audio.iter().map(Vec::len).min().unwrap_or(0);
+    let mut block = vec![Vec::new(); audio.len()];
+    for at in (0..frames).step_by(RENDER_BLOCK) {
+        let n = RENDER_BLOCK.min(frames - at);
+        for (b, c) in block.iter_mut().zip(audio) {
+            b.clear();
+            b.extend_from_slice(c.get(at..at + n).unwrap_or_default());
+        }
+        out(&block, n)?;
+    }
+    Ok(())
+}
+
+/// The most frames a render hands over at once (fewer in tests, so a short one takes several).
+pub(crate) const RENDER_BLOCK: usize = if cfg!(test) { 1 << 10 } else { 1 << 16 };
 
 /// A BWF time stamp (samples at the file's rate) at the session's rate, as the audio is resampled.
 pub(crate) fn stamp_at_rate(stamp: u64, file_rate: u32, session_rate: u32) -> u64 {
@@ -636,15 +930,16 @@ fn length_at(path: &Path, rate: u32) -> Length {
     Length::Fits
 }
 
-/// A new file in `dir` named after `stem`, never one that exists already or is in `named`.
+/// A new file in `dir` named after `stem`, never one that exists already or whose name is `taken`.
 #[cfg(not(target_arch = "wasm32"))]
-fn new_wav(dir: &Path, stem: &str, named: &std::collections::HashSet<String>) -> Result<(PathBuf, super::OpenFile)> {
+fn new_wav(dir: &Path, stem: &str, taken: &dyn Fn(&str) -> bool) -> Result<(PathBuf, super::OpenFile)> {
     let stem = sanitize_name(stem);
     for n in 1..=10_000u32 {
-        let path = if n == 1 { dir.join(format!("{stem}.wav")) } else { dir.join(format!("{stem}-{n}.wav")) };
-        if path.file_name().and_then(OsStr::to_str).is_some_and(|name| named.contains(&super::fold_case(name))) {
+        let file = if n == 1 { format!("{stem}.wav") } else { format!("{stem}-{n}.wav") };
+        if taken(&file) {
             continue;
         }
+        let path = dir.join(file);
         if let Some(f) = super::create_new_file(&path)? {
             return Ok((path, f));
         }
@@ -666,8 +961,8 @@ struct WavSink {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl WavSink {
-    /// Creates the file for audio of `channels` at `from` Hz, converted to `rate`.
-    fn create(large: &LargeImport, name: &str, from: u32, rate: u32, channels: usize) -> Result<WavSink> {
+    /// Creates the file for audio of `channels` at `from` Hz, converted to `rate` ([`new_wav`]).
+    fn create(large: &LargeImport, name: &str, from: u32, rate: u32, channels: usize, taken: &dyn Fn(&str) -> bool) -> Result<WavSink> {
         if u64::from(rate) > u64::from(from) * u64::from(MAX_RATE_EXPANSION) {
             return Err(EngineError::Io(format!("{name}: {}", RateError::Ratio { from, to: rate }.message(""))));
         }
@@ -678,7 +973,7 @@ impl WavSink {
             super::make_dir(&large.dir)?
         }
         let stem = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap_or(name);
-        let (path, f) = new_wav(&large.dir, stem, &large.named)?;
+        let (path, f) = new_wav(&large.dir, stem, &|file| taken(file) || large.named.contains(&super::fold_case(file)))?;
         // 32-bit float, as the engine writes every other imported or in-memory audio: an integer
         // file clamps decoded audio that goes over full scale, which a short import keeps.
         let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
@@ -694,8 +989,7 @@ impl WavSink {
     /// [`WavSink::push`] for audio of any length, a bounded chunk at a time, so the resampler
     /// never copies (or makes) more than a chunk of it. Stops between chunks once `cancel` is set.
     fn push_chunked(&mut self, audio: &[Vec<f32>], cancel: &std::sync::atomic::AtomicBool) -> std::result::Result<(), String> {
-        // (smaller in tests, so a short file spills in several)
-        const CHUNK: usize = if cfg!(test) { 1 << 10 } else { 1 << 16 };
+        const CHUNK: usize = RENDER_BLOCK;
         let frames = audio.iter().map(Vec::len).min().unwrap_or(0);
         for at in (0..frames).step_by(CHUNK) {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -710,11 +1004,15 @@ impl WavSink {
 
     fn push(&mut self, block: &[Vec<f32>]) -> std::result::Result<(), String> {
         let out = self.rs.push(block);
-        self.write(&out)
+        self.write(&out, out.first().map_or(0, Vec::len))
     }
 
-    fn write(&mut self, block: &[Vec<f32>]) -> std::result::Result<(), String> {
-        let n = block.first().map_or(0, Vec::len);
+    /// Writes the first `n` frames of `block`, which is at the file's rate.
+    fn write(&mut self, block: &[Vec<f32>], n: usize) -> std::result::Result<(), String> {
+        #[cfg(test)]
+        if let Some(left) = BLOCKS_UNTIL_FULL.get() {
+            BLOCKS_UNTIL_FULL.set(Some(left.checked_sub(1).ok_or("no space left on device")?));
+        }
         if n > 0 {
             self.enc.write(block, n).map_err(|e| e.to_string())?;
         }
@@ -725,7 +1023,7 @@ impl WavSink {
     fn finish(mut self) -> std::result::Result<(), String> {
         use std::io::Write;
         let tail = self.rs.finish();
-        self.write(&tail)?;
+        self.write(&tail, tail.first().map_or(0, Vec::len))?;
         let mut w = self.enc.finish().map_err(|e| e.to_string())?;
         w.flush().map_err(|e| e.to_string())?;
         w.get_ref().sync_all().map_err(|e| e.to_string())
@@ -789,7 +1087,7 @@ fn decode_streaming(
                     continue;
                 }
                 // Too long to hold: write what is held so far, and the rest after it.
-                let mut s = WavSink::create(large, name, from, rate, width)?;
+                let mut s = WavSink::create(large, name, from, rate, width, &|_| false)?;
                 let so_far = std::mem::take(&mut held);
                 let r = s.push_chunked(&so_far, &large.cancel);
                 drop(so_far);
@@ -1051,7 +1349,7 @@ mod tests {
     fn a_cancel_stops_a_spill_between_chunks() {
         let dir = std::env::temp_dir().join(format!("sc-spill-cancel-{}", std::process::id()));
         let large = LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Arc::default(), named: Default::default() };
-        let mut sink = WavSink::create(&large, "held.flac", 48_000, 48_000, 1).unwrap();
+        let mut sink = WavSink::create(&large, "held.flac", 48_000, 48_000, 1, &|_| false).unwrap();
         let held = vec![vec![0.0f32; 10_000]];
         assert!(sink.push_chunked(&held, &large.cancel).is_ok());
         large.cancel.store(true, std::sync::atomic::Ordering::Relaxed);

@@ -709,7 +709,7 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         ui.separator();
         for (label, cmd) in edits {
             if menu_button(ui, label, cmd, true) {
-                let _ = app.run(cmd, json!({}));
+                let _ = crate::work::run(app, cmd, json!({}));
             }
         }
     }

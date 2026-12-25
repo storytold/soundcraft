@@ -14,8 +14,10 @@ pub(crate) fn ask_before_replacing(app: &mut SoundApp, id: &str, params: &Value,
     {
         return false;
     }
-    // Refused while another session is being opened: the command says so, there is nothing to ask.
-    if id != "app.quit" && (app.opening.busy() || (app.remote_request && app.opening.pending())) {
+    if id == "app.quit" {
+        crate::work::cancel(app);
+    } else if app.opening.busy() || (app.remote_request && app.opening.pending()) {
+        // Refused while another session is being opened: the command says so, there is nothing to ask.
         return false;
     }
     // Refused during a pass, by the command or by who asks: the question would end the take.

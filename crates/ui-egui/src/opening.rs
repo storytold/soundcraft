@@ -113,7 +113,7 @@ impl Opening {
 }
 
 /// Runs `id`, reading the session on a worker when it opens one. Null when it is still being read:
-/// [`step`] finishes it.
+/// [`step`] finishes it. Any other command runs as [`crate::work::run`] does.
 pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
     start_opening(app, id, params, false)
 }
@@ -132,7 +132,7 @@ fn start_opening(app: &mut SoundApp, id: &str, params: Value, answering: bool) -
     };
     // The browser has no threads. Without a path, or while recording, the command says why not.
     let Some(path) = path.filter(|_| !cfg!(target_arch = "wasm32") && !app.engine.transport.recording) else {
-        return app.run(id, params);
+        return crate::work::run(app, id, params);
     };
     if crate::bounce::refuses_session_switch(app) {
         return Err(app.ui.status.clone());
@@ -470,6 +470,8 @@ mod tests {
             assert!(app.run(no_undo_step, json!({"feet_frames": "12+08"})).unwrap_err().contains("being opened"), "{no_undo_step}");
         }
         app.run("transport.stop", json!({})).unwrap();
+        // Nor does one start in the background, to end up in the new session or be lost.
+        assert!(crate::work::run(&mut app, "audiosuite.process", json!({"process": "reverse"})).is_err() && !app.work.busy());
         // The new session would cut a take short, and a save could replace the file being read.
         assert!(app.run("transport.record", json!({})).is_err());
         assert!(app.run("session.save", json!({"path": saved.song(), "replace": true})).is_err());

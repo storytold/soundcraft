@@ -203,6 +203,7 @@ impl SoundApp {
             video: video_track::VideoPool::default(),
             bounce: None,
             imports: import::Imports::default(),
+            work: crate::work::Works::default(),
             opening: opening::Opening::default(),
             #[cfg(any(unix, windows))]
             media: Default::default(),
@@ -375,6 +376,7 @@ impl SoundApp {
             bounce::step(self, ctx);
             opening::step(self);
             import::step(self, ctx);
+            crate::work::step(self, ctx);
             #[cfg(any(unix, windows))]
             crate::media_catalog::step(self, ctx);
             updates_ui::tick(self, ctx);

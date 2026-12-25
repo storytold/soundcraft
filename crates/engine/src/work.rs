@@ -1,0 +1,185 @@
+//! Commands that render a lot of audio, run on a worker thread. [`Engine::work`] takes what such a
+//! command needs: the session as it is now, sharing all of its audio. [`Work::run`] runs the command
+//! on that copy, off the UI thread, followed and cancelled through a [`Follow`]. The result is handed
+//! back with [`Engine::offer_work`] before [`Engine::execute`] runs the command, which then only puts
+//! the result in place: Undo, the journal, the CLI, MCP and the control channel see the same command.
+//! Until that moment the session is untouched, so a cancel, an error or a crash leaves it as it was.
+
+use crate::dirty::same_document;
+use crate::{Engine, EngineError, Result, find_command, io, panic_message};
+use serde_json::Value;
+use soundcraft_dsp::follow::Follow;
+use soundcraft_model::Session;
+use std::sync::Arc;
+
+/// The commands that can run this way. They only change the document, and run no hosted plugin
+/// (those stay on the thread that made them).
+const COMMANDS: [&str; 2] = ["audiosuite.process", "edit.consolidate"];
+
+/// Whether command `id` can run as [`Work`].
+pub fn runs_apart(id: &str) -> bool {
+    COMMANDS.contains(&id)
+}
+
+/// A command to run away from the engine it is for.
+#[derive(Debug)]
+pub struct Work {
+    call: Call,
+    /// The file the session is saved as.
+    path: Option<String>,
+    /// The versions of the session Undo, Redo and the saved file hold: a new file must not take the
+    /// name of one they use.
+    kept: Vec<Arc<Session>>,
+    follow: Arc<Follow>,
+}
+
+/// Which command ran, and on what.
+#[derive(Debug)]
+struct Call {
+    id: String,
+    params: Value,
+    start: Arc<Session>,
+    /// See [`Engine::session_serial`].
+    serial: u64,
+}
+
+/// What a [`Work`] made. The files it wrote are removed when it is dropped without being used.
+#[derive(Debug)]
+pub struct Done {
+    call: Call,
+    value: Value,
+    messages: Vec<String>,
+    undo_name: Option<&'static str>,
+    // (declared before the files: it holds them open)
+    doc: Arc<Session>,
+    files: io::RenderedFiles,
+}
+
+/// A [`Done`] fitted to the document `base`, waiting for its command.
+#[derive(Debug)]
+pub(crate) struct Offered {
+    base: Arc<Session>,
+    done: Done,
+}
+
+impl Work {
+    /// To see how far it is, and to cancel it.
+    pub fn follow(&self) -> Arc<Follow> {
+        Arc::clone(&self.follow)
+    }
+
+    /// Runs the command. Slow: call it off the UI thread, with the automation roots of whoever
+    /// asked for it in force.
+    pub fn run(self) -> Result<Done> {
+        let Work { call, path, kept, follow } = self;
+        let spec = find_command(&call.id).ok_or_else(|| EngineError::UnknownCommand(call.id.clone()))?;
+        let mut e = Engine { path, kept_elsewhere: kept, ..Engine::default() };
+        e.doc = Arc::clone(&call.start);
+        e.saved = Arc::clone(&call.start);
+        let mark = io::begin_rendered();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| follow.watch(|| (spec.run)(&mut e, &call.params))));
+        let files = io::take_rendered(mark);
+        let value = match result {
+            Ok(Ok(value)) if !follow.is_cancelled() => value,
+            other => {
+                // Its audio holds the files open: let go of it before they are removed.
+                drop(e);
+                drop(files);
+                return Err(match other {
+                    Ok(Ok(_)) => EngineError::Io("cancelled".into()),
+                    Ok(Err(err)) => err,
+                    Err(p) => EngineError::Internal(call.id, panic_message(&*p)),
+                });
+            }
+        };
+        let (messages, undo_name) = (std::mem::take(&mut e.messages), e.undo_name);
+        Ok(Done { call, value, messages, undo_name, doc: Arc::clone(&e.doc), files })
+    }
+}
+
+impl Offered {
+    fn is_for(&self, id: &str, params: &Value, doc: &Arc<Session>) -> bool {
+        self.done.call.id == id && self.done.call.params == *params && Arc::ptr_eq(&self.base, doc)
+    }
+
+    /// Puts the result in `e`, whose document is the one it was fitted to.
+    pub(crate) fn place(self, e: &mut Engine) -> Value {
+        let Done { value, messages, undo_name, doc, files, .. } = self.done;
+        if !Arc::ptr_eq(&e.doc, &doc) {
+            e.doc = doc;
+            e.revision = e.revision.wrapping_add(1);
+            e.dirty = true;
+        }
+        e.undo_name = undo_name;
+        messages.into_iter().for_each(|m| e.message(m));
+        files.keep();
+        value
+    }
+}
+
+impl Engine {
+    /// Command `id` as work for another thread. An error is the one [`Engine::execute`] gives when the
+    /// command isn't available, or says that it can't run this way.
+    pub fn work(&self, id: &str, params: &Value) -> Result<Work> {
+        let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        if !runs_apart(id) {
+            return Err(EngineError::Unsupported(format!("`{id}` can't run in the background")));
+        }
+        self.check_available(spec, params)?;
+        Ok(Work {
+            call: Call { id: id.to_string(), params: params.clone(), start: self.session_arc(), serial: self.serial },
+            path: self.path.clone(),
+            kept: self.kept_doc_arcs().map(Arc::clone).collect(),
+            follow: Arc::default(),
+        })
+    }
+
+    /// Hands over what a [`Work`] made: the next [`Engine::execute`] of the same command puts it in
+    /// place instead of running it again. False, dropping it, when the session changed since in a way
+    /// it doesn't fit. What the mixer, the automation and the view became meanwhile is kept.
+    pub fn offer_work(&mut self, mut done: Done) -> bool {
+        self.offered = None;
+        if done.call.serial != self.serial {
+            return false;
+        }
+        if !Arc::ptr_eq(&done.call.start, &self.doc) {
+            match carry_over(&done.call.start, &self.doc, &done.doc) {
+                Some(doc) => done.doc = Arc::new(doc),
+                None => return false,
+            }
+        }
+        self.offered = Some(Offered { base: Arc::clone(&self.doc), done });
+        true
+    }
+
+    /// The result offered for this call, if there is one. One for another call or another document is
+    /// dropped.
+    pub(crate) fn take_offered(&mut self, id: &str, params: &Value) -> Option<Offered> {
+        self.offered.take().filter(|o| o.is_for(id, params, &self.doc))
+    }
+}
+
+/// `made` with what changed from `start` to `now` in each track's mixer, instrument, automation and comments and
+/// in the view and edit settings. `None` when anything else changed, or `made` changed the same thing.
+/// A plugin's own window and a separate Mix window stay usable while a command renders, and playback goes on: none of
+/// it must cost the render.
+fn carry_over(start: &Session, now: &Session, made: &Session) -> Option<Session> {
+    /// Moves a change of `now` into `made`, and out of `rest`, which then holds what is left.
+    fn carry<T: Clone + PartialEq>(start: &T, rest: &mut T, made: Option<&mut T>) -> Option<()> {
+        if start != rest {
+            let made = made.filter(|made| *made == start)?;
+            *made = std::mem::replace(rest, start.clone());
+        }
+        Some(())
+    }
+    let (mut rest, mut made) = (now.clone(), made.clone());
+    carry(&start.edit, &mut rest.edit, Some(&mut made.edit))?;
+    for t in &mut rest.tracks {
+        let was = start.track(t.id)?;
+        carry(&was.mixer, &mut t.mixer, made.track_mut(t.id).map(|m| &mut m.mixer))?;
+        carry(&was.instrument, &mut t.instrument, made.track_mut(t.id).map(|m| &mut m.instrument))?;
+        carry(&was.automation, &mut t.automation, made.track_mut(t.id).map(|m| &mut m.automation))?;
+        carry(&was.comments, &mut t.comments, made.track_mut(t.id).map(|m| &mut m.comments))?;
+    }
+    same_document(start, &rest).then_some(made)
+}

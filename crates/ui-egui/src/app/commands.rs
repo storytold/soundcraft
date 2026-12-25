@@ -324,6 +324,9 @@ impl SoundApp {
             return result;
         }
         self.add_timeline_width(id, &mut params);
+        if crate::work::refuses(self, id) {
+            return Err(self.ui.status.clone());
+        }
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
         }
@@ -450,6 +453,7 @@ impl SoundApp {
                 }
                 self.release_autosave_after(id, replacing, keep_take);
                 if id == "app.quit" {
+                    crate::work::cancel(self);
                     self.quit_requested = true;
                     // Only a quit sent by a request keeps unsaved work: `control` sets this again after.
                     self.quit_keeps_work = false;

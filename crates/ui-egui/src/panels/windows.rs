@@ -224,19 +224,25 @@ fn active_plugin_instances(session: &soundcraft_model::Session) -> usize {
 fn task_manager(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_task_manager;
     win(ctx, &mut open, "Task Manager", vec2(320.0, 120.0), |ui| {
-        match &app.bounce {
-            Some(b) => {
+        match (&app.bounce, app.work.progress()) {
+            (Some(b), _) => {
                 ui.label(crate::localized_format!("Bouncing {} ({:.0}%)", b.path().display(), b.progress() * 100.0));
                 ui.add(egui::ProgressBar::new(b.progress()));
             }
-            None => {
+            (None, Some((name, progress))) => {
+                ui.label(format!("{name} ({:.0}%)", progress * 100.0));
+                ui.add(egui::ProgressBar::new(progress));
+            }
+            (None, None) => {
                 ui.label(crate::localization::text("No background tasks are running."));
             }
         }
         ui.label(
-            egui::RichText::new(crate::localization::text("Renders and AudioSuite processes run to completion before returning."))
-                .small()
-                .color(Tokens::current().text_dim),
+            egui::RichText::new(crate::localization::text(
+                "Bounce Mix, Consolidate and AudioSuite show their progress. Other renders finish before the window answers again.",
+            ))
+            .small()
+            .color(Tokens::current().text_dim),
         );
     });
     app.ui.show_task_manager = open;

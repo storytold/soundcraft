@@ -434,6 +434,11 @@ impl SoundApp {
         // same message, so playback never pairs the new session with the old slots.
         let auditions = self.audition_changes();
         if let Some(p) = &self.player {
+            // A command during playback can put audio not read from disk yet under the playhead: a
+            // new render, one Redo or unmuting brings back, or the copies Save As plays from.
+            if self.engine.transport.playing {
+                soundcraft_mix::prime_streams(self.engine.session(), self.engine.transport.position, self.play_loop.map(|l| l.start));
+            }
             p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
         }
     }
