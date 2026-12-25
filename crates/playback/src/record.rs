@@ -152,6 +152,10 @@ pub struct Recorder {
     pub device_name: String,
     /// The open device's id, as in [`crate::devices::DeviceInfo::id`].
     pub device_id: String,
+    /// True when the chosen input isn't there, or the system default would not open or the host
+    /// has none, and this is another one (another device than the user expects, which the app
+    /// says, since a take from the wrong microphone is only noticed afterwards).
+    pub fell_back: bool,
     pub sample_rate: u32,
     pub channels: usize,
     /// The buffer it was opened with (`None`: the device default), the range its driver reports
@@ -238,6 +242,76 @@ fn pick_input_config(configs: &[cpal::SupportedStreamConfigRange], rate: u32) ->
         .map(|(_, _, config)| config)
 }
 
+/// The input configuration for `device`: at the chosen rate when the device offers it, so input
+/// and output run together (the best format first, then the most channels), else the device's
+/// default input configuration in a format the callbacks decode.
+fn input_config(device: &cpal::Device, audio: &crate::AudioConfig) -> Result<(cpal::SupportedStreamConfig, cpal::SampleFormat), String> {
+    use cpal::traits::DeviceTrait;
+    let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_input_configs().map(|configs| configs.collect()).unwrap_or_default();
+    let at_rate = audio.sample_rate.and_then(|r| pick_input_config(&configs, r));
+    let cfg = match at_rate {
+        Some(c) => c,
+        None => {
+            let d = device.default_input_config().map_err(|e| e.to_string())?;
+            // cpal 0.18's default can name a format these callbacks do not decode (I24, F64);
+            // open the same rate and channels in a format they do.
+            if crate::devices::format_rank(d.sample_format()).is_some() {
+                d
+            } else {
+                crate::devices::supported_format_config(&configs, d.sample_rate(), d.channels())
+                    .ok_or_else(|| format!("unsupported input sample format {:?}", d.sample_format()))?
+            }
+        }
+    };
+    let format = cfg.sample_format();
+    if crate::devices::format_rank(format).is_none() {
+        return Err(format!("unsupported input sample format {format:?}"));
+    }
+    Ok((cfg, format))
+}
+
+/// An input stream (not yet started) on `device` with its capture ring and monitor, at the chosen
+/// buffer size first and, if the device refuses it, its default.
+fn open_input(
+    device: &cpal::Device,
+    audio: &crate::AudioConfig,
+    cfg: &cpal::SupportedStreamConfig,
+    format: cpal::SampleFormat,
+) -> Result<(cpal::Stream, Arc<Shared>, Arc<InputRing>, cpal::StreamConfig), String> {
+    let mut config = cfg.config();
+    let want = crate::devices::runnable_buffer(device, audio.buffer_size, config.sample_rate);
+    config.buffer_size = crate::devices::buffer_size(want, cfg.buffer_size());
+    let channels = usize::from(config.channels).max(1);
+    let ring = CaptureRing::new((config.sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
+    let shared = Arc::new(Shared::new(ring));
+    let monitor = InputRing::new(usize::from(config.channels), config.sample_rate);
+    let build = |config: cpal::StreamConfig| match format {
+        cpal::SampleFormat::I32 => build_input::<i32>(device, config, &shared, &monitor),
+        cpal::SampleFormat::I16 => build_input::<i16>(device, config, &shared, &monitor),
+        _ => build_input::<f32>(device, config, &shared, &monitor),
+    };
+    let stream = match build(config) {
+        Ok(s) => s,
+        Err(e) if config.buffer_size != cpal::BufferSize::Default => {
+            log::warn!("cannot open the input with buffer {:?}: {e}; using the device default", config.buffer_size);
+            config.buffer_size = cpal::BufferSize::Default;
+            build(config).map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    Ok((stream, shared, monitor, config))
+}
+
+/// Whether the input that opened, candidate `i` of a list that starts with `expected` candidates
+/// that are not fallbacks ([`crate::devices::candidates`]), is not the one the user expects.
+/// `is_default`: no input of the choice is there, so the default (then its fallbacks) was tried.
+/// `chosen`: the settings name an input, so the default is only tried when the host doesn't have
+/// that input, and it is another input then too. A host with no default has `expected` 0: the
+/// first candidate is a fallback, though it is at place 0.
+fn fell_back(is_default: bool, chosen: bool, i: usize, expected: usize) -> bool {
+    is_default && (chosen || i >= expected)
+}
+
 impl Recorder {
     /// Open the default input device. Errors when there is none (the caller shows a message).
     pub fn open() -> Result<Recorder, String> {
@@ -246,57 +320,36 @@ impl Recorder {
 
     /// Open the input device `audio` chooses (else the default) at its chosen rate and buffer
     /// size when the device offers them, else at the device's defaults. Integer devices (ASIO
-    /// drivers usually are) are converted to f32.
+    /// drivers usually are) are converted to f32. When the system default will not open, the
+    /// fallback inputs are tried as for playback (see [`crate::devices::fallback_devices`]) and
+    /// [`Recorder::fell_back`] is set, also when the host has no default and a fallback opens, and
+    /// as it is when the chosen device isn't there and the default opens instead; a chosen device
+    /// that is there has no fallback. The error is the first device's.
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
-        use cpal::traits::{DeviceTrait, StreamTrait};
-        let host = crate::devices::host(audio);
-        let device = crate::devices::device(&host, audio.input.as_deref(), false).ok_or("no audio input device")?;
+        use cpal::traits::StreamTrait;
+        let (candidates, is_default, expected) = crate::devices::candidates(audio, false);
+        let (i, device, ((stream, shared, monitor, config), buffer_range)) = crate::stream::first_open(
+            candidates,
+            |device| {
+                input_config(device, audio).inspect_err(|e| {
+                    log::warn!("cannot open audio input {}: {e}", crate::devices::device_name(device).unwrap_or_default());
+                })
+            },
+            |device, (cfg, format)| {
+                let opened = open_input(device, audio, cfg, *format).and_then(|opened| opened.0.play().map(|()| opened).map_err(|e| e.to_string()));
+                opened.map(|opened| (opened, crate::devices::buffer_range(cfg.buffer_size()))).inspect_err(|e| {
+                    log::warn!("cannot start audio input {}: {e}", crate::devices::device_name(device).unwrap_or_default());
+                })
+            },
+            "no audio input device",
+        )?;
         let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
-        // At the chosen rate when the device offers it, so input and output run together: the
-        // best format first, then the most channels.
-        let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_input_configs().map(|configs| configs.collect()).unwrap_or_default();
-        let at_rate = audio.sample_rate.and_then(|r| pick_input_config(&configs, r));
-        let cfg = match at_rate {
-            Some(c) => c,
-            None => {
-                let d = device.default_input_config().map_err(|e| e.to_string())?;
-                // cpal 0.18's default can name a format these callbacks do not decode (I24, F64);
-                // open the same rate and channels in a format they do.
-                if crate::devices::format_rank(d.sample_format()).is_some() {
-                    d
-                } else {
-                    crate::devices::supported_format_config(&configs, d.sample_rate(), d.channels())
-                        .ok_or_else(|| format!("unsupported input sample format {:?}", d.sample_format()))?
-                }
-            }
-        };
-        let format = cfg.sample_format();
-        if crate::devices::format_rank(format).is_none() {
-            return Err(format!("unsupported input sample format {format:?}"));
+        let fell_back = fell_back(is_default, audio.input.is_some(), i, expected);
+        if fell_back {
+            let expected = audio.input.as_deref().unwrap_or("the default audio input");
+            log::warn!("{expected} did not open; recording from {name} instead");
         }
-        let mut config = cfg.config();
-        let want = crate::devices::runnable_buffer(&device, audio.buffer_size, config.sample_rate);
-        config.buffer_size = crate::devices::buffer_size(want, cfg.buffer_size());
         let channels = usize::from(config.channels).max(1);
-        let ring = CaptureRing::new((config.sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
-        let shared = Arc::new(Shared::new(ring));
-        let monitor = InputRing::new(usize::from(config.channels), config.sample_rate);
-        let build = |config: cpal::StreamConfig| match format {
-            cpal::SampleFormat::I32 => build_input::<i32>(&device, config, &shared, &monitor),
-            cpal::SampleFormat::I16 => build_input::<i16>(&device, config, &shared, &monitor),
-            _ => build_input::<f32>(&device, config, &shared, &monitor),
-        };
-        // The chosen buffer size first; if the device refuses it, its default.
-        let stream = match build(config) {
-            Ok(s) => s,
-            Err(e) if config.buffer_size != cpal::BufferSize::Default => {
-                log::warn!("cannot open the input with buffer {:?}: {e}; using the device default", config.buffer_size);
-                config.buffer_size = cpal::BufferSize::Default;
-                build(config).map_err(|e| e.to_string())?
-            }
-            Err(e) => return Err(e.to_string()),
-        };
-        stream.play().map_err(|e| e.to_string())?;
         let buffer = match config.buffer_size {
             cpal::BufferSize::Fixed(n) => Some(n),
             cpal::BufferSize::Default => None,
@@ -306,11 +359,12 @@ impl Recorder {
             monitor,
             shared,
             buffer,
-            buffer_range: crate::devices::buffer_range(cfg.buffer_size()),
+            buffer_range,
             buffer_running: crate::stream::running_buffer(&stream),
             _stream: Some(stream),
             device_name: name,
             device_id,
+            fell_back,
             sample_rate: config.sample_rate,
             channels,
             writer: None,
@@ -665,6 +719,21 @@ mod tests {
         assert!(pick_input_config(&configs, 192_001).is_none(), "an unsupported rate falls back to the device default");
     }
 
+    /// The input that opens is "another one" unless it is the chosen device or the default itself,
+    /// also when the host has no default and a fallback is the first candidate.
+    #[test]
+    fn an_input_is_a_fallback_unless_it_is_the_one_expected() {
+        // The default opens first: nothing to say. A fallback opened after it: say it.
+        assert!(!fell_back(true, false, 0, 1));
+        assert!(fell_back(true, false, 1, 1));
+        // No default on the host: the first fallback is at place 0 and still not the default.
+        assert!(fell_back(true, false, 0, 0));
+        // A chosen input that is there is the only candidate; one that isn't means the default opens.
+        assert!(!fell_back(false, true, 0, 1));
+        assert!(fell_back(true, true, 0, 1));
+        assert!(fell_back(true, true, 0, 0));
+    }
+
     fn recorder(shared: &Arc<Shared>) -> Recorder {
         Recorder {
             shared: Arc::clone(shared),
@@ -672,6 +741,7 @@ mod tests {
             _stream: None,
             device_name: "Mic In".into(),
             device_id: "mic".into(),
+            fell_back: false,
             sample_rate: 48_000,
             channels: 1,
             buffer: None,
