@@ -120,7 +120,11 @@ impl SoundApp {
 
     pub(crate) fn run_detached_export(&mut self, id: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         self.take_editor_edits_for_export();
-        let result = self.export_engine().execute(id, params).map_err(|error| error.to_string());
+        let mut exporter = self.export_engine();
+        exporter.keep_saved_copy();
+        let result = exporter.execute(id, params).map_err(|error| error.to_string());
+        // A copy that failed can have written audio too.
+        soundcraft_engine::io::follow_saved_copy(&mut self.engine, &mut exporter);
         match &result {
             Ok(reply) => crate::bounce::explain_what_is_missing(self, reply),
             Err(error) => {

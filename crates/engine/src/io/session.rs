@@ -166,15 +166,20 @@ fn write_again_where_taken(e: &mut Engine, file: &Path, given: &NewFiles) {
     // that has a file of its own is written once more.
     let on_disk = |path: &str| Some(dir.join(path)).filter(|p| crate::file_access::check_read(p).is_ok()).map(|p| super::file_key(&p));
     let found: Vec<_> = given.iter().map(|(path, new)| (path.to_lowercase(), on_disk(path), new)).collect();
-    let again = |s: &Session| -> Vec<_> {
+    let now_at = |path: &str| -> Vec<&NewFile> {
+        if let Some(new) = given.get(path) {
+            return vec![new];
+        }
+        let (lower, key) = (path.to_lowercase(), on_disk(path));
+        found.iter().filter(|(name, at, _)| *name == lower || (key.is_some() && *at == key)).map(|(.., new)| *new).collect()
+    };
+    // The versions in the history mostly name the same files: each is looked up on disk once.
+    let mut looked_up = std::collections::HashMap::new();
+    let mut again = |s: &Session| -> Vec<_> {
         let taken = |src: &&Source| {
             let Some((audio, path)) = s.pool.get(src.id).zip(saved_here(src, dir)) else { return false };
             let own = |new: &NewFile| new.whole && (Arc::ptr_eq(&new.audio, audio) || new.sources.contains(&src.id));
-            if let Some(new) = given.get(&path) {
-                return !own(new);
-            }
-            let (lower, key) = (path.to_lowercase(), on_disk(&path));
-            found.iter().any(|(name, at, new)| (*name == lower || (key.is_some() && *at == key)) && !own(new))
+            looked_up.entry(path).or_insert_with_key(|path| now_at(path)).iter().any(|new| !own(new))
         };
         s.sources.iter().filter(taken).map(|src| src.id).collect()
     };
@@ -258,7 +263,18 @@ pub(crate) fn save_session_copy_to(e: &mut Engine, file: PathBuf) -> Result<usiz
     let saved = write_session_at(e.session(), file.clone(), false, &mut given);
     // Beside the open session, whose own files can be gone from there, the copy can take their names.
     write_again_where_taken(e, &file, &given);
+    if let Some(kept) = &mut e.saved_copy {
+        *kept = super::SavedCopy { file, given };
+    }
     saved.map(|(_, n, _)| n)
+}
+
+/// Tells `open` which files `exporter`, an engine made from its session, wrote for the copy it saved:
+/// the copy can have taken names of the open session's own audio (see [`save_session_copy`]).
+pub fn follow_saved_copy(open: &mut Engine, exporter: &mut Engine) {
+    if let Some(super::SavedCopy { file, given }) = exporter.saved_copy.take() {
+        write_again_where_taken(open, &file, &given);
+    }
 }
 
 /// Open a `.scraft` session and decode its audio files (files that are missing or were cut short are reported,
