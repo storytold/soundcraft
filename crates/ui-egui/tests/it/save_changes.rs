@@ -207,6 +207,12 @@ fn dont_save_lets_open_session_replace_the_modified_one() {
     steps(&mut h);
     assert_eq!(h.state().dialogs.open_name(), Some("save_changes"));
     click(&mut h, "Don't Save");
+    // The session is read on a thread of its own, which can take a while.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while h.state().opening.busy() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.step();
+    }
     assert!(h.state().dialogs.open.is_none());
     assert!(!h.state().engine.is_dirty(), "the open went through and dropped the change");
     assert!(!h.state().engine.session().track_by_name("Kick").unwrap().mixer.mute);
