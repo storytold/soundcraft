@@ -2002,7 +2002,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         .collect();
     for (id, name, muted) in stems {
         let mut solo = s.clone();
-        let behind = soundcraft_mix::returns_behind(s, id);
+        let behind = soundcraft_mix::returns_behind(s, id, r);
         for t in &mut solo.tracks {
             t.mixer.solo = t.id == id;
             // Solo Safe keeps a return in the stem of what feeds it. Another track that is Solo Safe has a stem of its own.

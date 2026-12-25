@@ -1527,3 +1527,35 @@ fn stems_hold_what_comes_through_several_returns_in_a_row() {
         }
     }
 }
+
+/// A return that makes a sound of its own, behind a send or return that stays silent, is in no stem. One that is
+/// opened later is.
+#[test]
+fn stems_leave_out_a_return_that_nothing_reaches() {
+    use serde_json::json;
+    use soundcraft_model::AutoParam;
+    /// Whether the tone of "Second" is in the stems of "Vox" and "Bass".
+    fn tone_in_stems(change: impl Fn(&mut soundcraft_model::Track)) -> Vec<bool> {
+        let mut e = two_returns_in_a_row("aux", true);
+        let stems = |e: &soundcraft_engine::Engine| -> Vec<_> {
+            let dir = tempfile::tempdir().unwrap();
+            let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+            let files = bounce_stems(e, &dir.path().to_string_lossy(), Range::new(0, 2_000), &opts).unwrap();
+            files.iter().map(|f| craft_audio::decode(&std::fs::read(f).unwrap(), None).unwrap().1.channels).collect()
+        };
+        change(e.session_mut().tracks.iter_mut().find(|t| t.name == "First").unwrap());
+        let without = stems(&e);
+        e.execute("mix.insert", &json!({"track": "Second", "slot": 0, "plugin": "signal_generator"})).unwrap();
+        stems(&e).iter().zip(&without).map(|(with, without)| with != without).collect()
+    }
+    let send_muted = |t: &mut soundcraft_model::Track| t.mixer.sends[0].as_mut().unwrap().mute = true;
+    assert_eq!(tone_in_stems(send_muted), [false, false], "a muted send");
+    assert_eq!(tone_in_stems(|t| t.mixer.mute = true), [false, false], "a muted return");
+    let opened_later = |t: &mut soundcraft_model::Track| {
+        send_muted(t);
+        t.lane_mut(&AutoParam::SendMute(0)).set_point(0, 1.0);
+        t.lane_mut(&AutoParam::SendMute(0)).set_point(1_000, 0.0);
+    };
+    assert_eq!(tone_in_stems(opened_later), [true, true], "a send that automation opens");
+    assert_eq!(tone_in_stems(|_| {}), [true, true], "an open send");
+}
