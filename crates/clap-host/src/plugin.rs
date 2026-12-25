@@ -2,6 +2,7 @@
 
 use crate::ffi::{EVENT_CAP, Event, GuiLink, Hosted, Instance, NotePort, PortBuffers, ProcessInput};
 use clap_sys::ext::note_ports::{CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI};
+use soundcraft_dsp::plugin_activity::{Action, note};
 use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -58,6 +59,8 @@ pub struct ClapPlugin {
     latency: usize,
     /// What the last `prepare` was asked for, to restart the plugin the same way.
     prepared: Option<(f32, usize, usize)>,
+    /// How many times `idle` restarted it and it is running again.
+    restarts: usize,
     steady: i64,
     transport: Option<Transport>,
 }
@@ -83,6 +86,7 @@ impl ClapPlugin {
             max_block: 0,
             latency: 0,
             prepared: None,
+            restarts: 0,
             steady: 0,
             transport: None,
         }
@@ -284,6 +288,7 @@ impl Plugin for ClapPlugin {
     }
 
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize) {
+        let _activity = note(crate::FORMAT, self.info.name, Action::SetUp);
         self.prepared = Some((sample_rate, max_block, channels));
         let sr = if sample_rate.is_finite() && sample_rate > 0.0 { f64::from(sample_rate) } else { 48_000.0 };
         let mb = max_block.clamp(1, MAX_BLOCK);
@@ -475,11 +480,20 @@ impl Plugin for ClapPlugin {
         if self.inst.state().restart.swap(false, Ordering::Relaxed) {
             if let Some((sr, mb, ch)) = self.prepared {
                 self.prepare(sr, mb, ch);
+                // Only a restart that left the plugin running counts: a rejected layout or a failed
+                // activation leaves it inactive, with nothing to warm up again.
+                if self.inst.is_active() {
+                    self.restarts = self.restarts.saturating_add(1);
+                }
             }
         } else if self.inst.is_active() && self.inst.state().latency_changed.swap(false, Ordering::Relaxed) {
             self.inst.refresh_latency();
             self.latency = self.inst.latency() as usize;
         }
+    }
+
+    fn restarts(&self) -> usize {
+        self.restarts
     }
 
     fn set_transport(&mut self, transport: &Transport) {
@@ -525,6 +539,7 @@ impl Plugin for ClapPlugin {
     }
 
     fn load_state(&mut self, data: &[u8]) -> bool {
+        let _activity = note(crate::FORMAT, self.info.name, Action::RestoreState);
         let ok = self.inst.load_state(data);
         if ok {
             self.refresh_values();
@@ -533,6 +548,7 @@ impl Plugin for ClapPlugin {
     }
 
     fn open_editor(&mut self) -> Result<(), String> {
+        let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
         let link = self.inst.gui().ok_or_else(|| "this plugin has no editor".to_string())?;
         link.open(self.info.name)
     }
@@ -550,7 +566,11 @@ impl Plugin for ClapPlugin {
 
     fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
         let link = self.inst.state_link()?;
-        Some(Box::new(move || link.save_state()))
+        let name = self.info.name;
+        Some(Box::new(move || {
+            let _activity = note(crate::FORMAT, name, Action::SaveState);
+            link.save_state()
+        }))
     }
 }
 
@@ -590,6 +610,7 @@ impl PluginEditor for ClapEditor {
     fn open(&mut self) -> Result<(), String> {
         // Edits reported before the editor opened are stale.
         let _ = self.link.idle();
+        let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
         self.link.open(self.info.name)
     }
 
