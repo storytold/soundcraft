@@ -134,12 +134,18 @@ fn a_selection_that_starts_or_ends_inside_a_crossfade_keeps_its_level() {
     // Inside it early, halfway and late, at its start or end, and with both edges in it. The mixer works out the
     // gain every 32 samples, counted from another place in the copy, so the crossfade is much longer than that.
     let ranges = [(2000, 4800), (1100, 4800), (2900, 4800), (0, 2000), (0, 1100), (0, 2900), (1500, 2500), (1000, 4800), (0, 3000)];
-    for shape in FadeShape::ALL {
+    // Also loud: clip gain plus gain line is above the 48 dB the mixer caps it at, and the line crosses that cap inside
+    // each fade, so the cap has to apply before the fade does.
+    for (shape, loud) in FadeShape::ALL.into_iter().flat_map(|shape| [(shape, false), (shape, true)]) {
         for (start, end) in ranges {
             for how in COPIES {
                 let (mut e, t) = crossfade_of(2000);
                 let clips = &mut e.session_mut().track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips;
                 (clips[0].fade_out.shape, clips[1].fade_in.shape) = (shape, shape);
+                if loud {
+                    (clips[0].gain_db, clips[0].gain_env) = (36.0, vec![(0, 0.0), (3000, 20.0)]);
+                    (clips[1].gain_db, clips[1].gain_env) = (36.0, vec![(0, 20.0), (4000, 0.0)]);
+                }
                 let play = |e: &Engine, index: usize, by: i64| {
                     let mut s = e.session().clone();
                     s.track_mut(t).unwrap().active_playlist = index;
@@ -148,8 +154,10 @@ fn a_selection_that_starts_or_ends_inside_a_crossfade_keeps_its_level() {
                 let before = play(&e, 0, 0);
                 let (index, by) = copied(&mut e, how, start, end);
                 let after = play(&e, index, by);
+                // The loud case plays at a much higher level, so it is held to 2% of its loudest sample instead.
+                let near = if loud { before.iter().fold(0.0f32, |m, s| m.max(s.abs())) * 0.02 } else { 0.01 };
                 for (i, (was, is)) in before.iter().zip(&after).enumerate() {
-                    assert!((was - is).abs() < 0.01, "{how}, {start}..{end}, {shape:?}, at {i}: {was} became {is}");
+                    assert!((was - is).abs() < near, "{how}, {start}..{end}, {shape:?}, loud {loud}, at {i}: {was} became {is}");
                 }
             }
         }

@@ -504,8 +504,26 @@ pub(crate) fn keep_cut_crossfades(c: &Clip, clips: &[Clip], range: Range) -> Opt
     Some(part)
 }
 
+/// The clip gain line `env` (dB, sorted by time) at `at`, as [`Clip::env_db_at`] gives it, from the points around
+/// `at` only: a line can hold many points, too many to go through for each one of them.
+fn line_db_at(env: &[(Samples, f32)], at: Samples) -> f32 {
+    let next = env.partition_point(|p| p.0 < at);
+    match (next.checked_sub(1).and_then(|i| env.get(i)), env.get(next)) {
+        (Some(&(t0, v0)), Some(&(t1, v1))) if t1 > t0 => {
+            let (elapsed, span) = (i128::from(at).saturating_sub(i128::from(t0)), i128::from(t1).saturating_sub(i128::from(t0)));
+            v0 + (v1 - v0) * (elapsed as f32 / span as f32)
+        }
+        (_, Some(&(_, v))) | (Some(&(_, v)), None) => v,
+        (None, None) => 0.0,
+    }
+}
+
 /// Add `gain` (linear, by offset from the clip start) over `from..=to` to the clip gain line of `c`, which plays
 /// straight lines in dB between its points. It gets as many points as keep it within half a percent of full level.
+///
+/// The mixer caps clip gain plus gain line at 48 dB and only then applies a fade, so the line is capped at what is
+/// left of 48 dB over the clip gain before the fade goes on top of it. Points go where the line crosses that cap,
+/// so the straight lines between the points stay on either side of it.
 fn fade_to_gain_line(c: &mut Clip, from: Samples, to: Samples, gain: impl Fn(Samples) -> f32) {
     const PARTS: Samples = 8;
     const NEAR: f32 = 0.005;
@@ -532,9 +550,32 @@ fn fade_to_gain_line(c: &mut Clip, from: Samples, to: Samples, gain: impl Fn(Sam
     at.extend(c.gain_env.iter().map(|&(t, _)| t).filter(|t| (from..=to).contains(t)));
     at.sort_unstable();
     at.dedup();
-    let points: Vec<(Samples, f32)> = at.into_iter().map(|t| (t, (c.env_db_at(t) + db(t)).max(SILENT_DB))).collect();
-    c.gain_env.retain(|(t, _)| !(from..=to).contains(t));
-    c.gain_env.extend(points);
+    let env = std::mem::take(&mut c.gain_env);
+    let cap = 48.0 - c.gain_db;
+    // Between the points around the fade the line is straight; where it crosses the cap it needs a point. The
+    // points next to the fade count, as the capped line leaves the fade for them.
+    let mut around = Vec::with_capacity(at.len() + 2);
+    around.extend(env.partition_point(|p| p.0 < from).checked_sub(1).and_then(|i| env.get(i)).map(|p| p.0));
+    around.extend(at.iter().copied());
+    around.extend(env.get(env.partition_point(|p| p.0 <= to)).map(|p| p.0));
+    let crossings: Vec<Samples> = around
+        .windows(2)
+        .filter_map(|w| {
+            let (a, b) = (*w.first()?, *w.get(1)?);
+            let (above_a, above_b) = (line_db_at(&env, a) - cap, line_db_at(&env, b) - cap);
+            let crosses = above_a * above_b < 0.0;
+            let x = a.saturating_add((b.saturating_sub(a) as f64 * f64::from(-above_a / (above_b - above_a))).round() as Samples);
+            (crosses && a < x && x < b).then_some(x)
+        })
+        .collect();
+    let (inside, outside): (Vec<Samples>, Vec<Samples>) = crossings.into_iter().partition(|t| (from..=to).contains(t));
+    at.extend(inside);
+    at.sort_unstable();
+    at.dedup();
+    let mut points: Vec<(Samples, f32)> = at.into_iter().map(|t| (t, (line_db_at(&env, t).min(cap) + db(t)).max(SILENT_DB))).collect();
+    // Where the line crosses the cap outside the fade it is at the cap.
+    points.extend(outside.into_iter().map(|t| (t, cap)));
+    c.gain_env = env.into_iter().filter(|(t, _)| !(from..=to).contains(t)).chain(points).collect();
     c.gain_env.sort_by_key(|&(t, _)| t);
 }
 
