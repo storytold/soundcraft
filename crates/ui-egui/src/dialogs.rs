@@ -1260,6 +1260,14 @@ fn dialog_title(d: &Dialog) -> &str {
     }
 }
 
+/// Says in the question whether to save that a recording is lost without it, when there is one.
+fn warn_of_unsaved_recording(ui: &mut egui::Ui, e: &Engine) {
+    if e.has_unsaved_recording() {
+        let lost = crate::localization::text("The new recording isn't saved yet. If you don't save, it will be lost.");
+        ui.label(egui::RichText::new(lost).font(bold(13.0)));
+    }
+}
+
 /// Show the open dialog, if any.
 pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
@@ -1617,6 +1625,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         }
                     } else {
                         ui.label(crate::localized_format!("Save changes to “{name}” before closing?", name = name));
+                        warn_of_unsaved_recording(ui, &app.engine);
                         ui.separator();
                         ui.horizontal(|ui| {
                             if ui.button(crate::localization::text("Don't Save")).clicked() {

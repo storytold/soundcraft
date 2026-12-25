@@ -393,6 +393,7 @@ fn add_recording_in(
     }
     if !out.is_empty() {
         e.push_undo("Record", before);
+        e.note_recorded(&out);
     }
     Placed { clips: out, unused, unread, retry }
 }
@@ -725,6 +726,55 @@ mod record_tests {
         assert_eq!((src.name.as_str(), src.path.as_str(), src.unsaved, src.frames), ("Vox_02", "Audio Files/Vox_02.wav", false, 4_800));
         e.execute("edit.undo", &json!({})).unwrap();
         assert!(e.session().find_clip(clips[0]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The session file holds a take only once it is saved after the take was placed.
+    #[test]
+    fn a_recording_is_unsaved_until_the_session_is_saved_with_it() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-unsaved-take-{}", std::process::id()));
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let session = dir.join("Song.scraft").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&dir).unwrap();
+        e.execute("session.save_as", &json!({"path": session})).unwrap();
+        e.execute("mix.mute", &json!({"tracks": [vox.0]})).unwrap();
+        assert!(!e.has_unsaved_recording(), "another change isn't a recording");
+
+        let take = dir.join("Audio Files/Vox_01.wav");
+        write_take(&take, 4_800);
+        add_recording(&mut e, 0, vec![(vox, take)], None);
+        assert!(e.has_unsaved_recording());
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(!e.has_unsaved_recording(), "undone, there is no take to lose");
+        e.execute("edit.redo", &json!({})).unwrap();
+        assert!(e.has_unsaved_recording());
+        save_session(&mut e, &session).unwrap();
+        assert!(!e.has_unsaved_recording());
+        e.execute("mix.mute", &json!({"tracks": [vox.0]})).unwrap();
+        assert!(e.is_dirty() && !e.has_unsaved_recording(), "a later change leaves the saved take alone");
+
+        // Saved without the take, which Undo then brings back.
+        let sources: Vec<u64> = e.session().sources.iter().map(|s| s.id.0).collect();
+        e.execute("clip.clear", &json!({"sources": sources, "with_clips": true})).unwrap();
+        save_session(&mut e, &session).unwrap();
+        assert!(!e.has_unsaved_recording());
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(e.has_unsaved_recording(), "the file was saved without it");
+        save_session(&mut e, &session).unwrap();
+        assert!(!e.has_unsaved_recording());
+
+        // Undo takes back the ids too, and the next take gets them again.
+        while !e.session().sources.is_empty() {
+            assert!(e.undo());
+        }
+        let next = dir.join("Audio Files/Vox_02.wav");
+        write_take(&next, 4_800);
+        add_recording(&mut e, 0, vec![(vox, next)], None);
+        assert!(e.has_unsaved_recording(), "taken for the one saved before");
+        assert!(e.undo());
+        e.execute("file.import_audio", &json!({"path": dir.join("Audio Files/Vox_01.wav")})).unwrap();
+        assert!(e.is_dirty() && !e.has_unsaved_recording(), "an import isn't a recording");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

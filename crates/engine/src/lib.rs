@@ -35,7 +35,7 @@ mod selection_repeat;
 mod undo_options;
 
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, Session, Track, TrackHeight, TrackId, ZoomState};
+use soundcraft_model::{Clip, ClipId, Session, SourceId, Track, TrackHeight, TrackId, ZoomState};
 use soundcraft_time::Samples;
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
@@ -578,6 +578,8 @@ struct HistoryEntry {
     midi_moved: undo_options::MidiNames,
     /// The plugin-state generations that went with `doc` (see [`Engine::state_generations`]).
     gens: Arc<StateGenerations>,
+    /// The takes that went with `doc` (see [`Engine::note_recorded`]).
+    takes: Arc<Vec<RecordedTake>>,
     /// Tracks whose height edit separates this snapshot from its neighbor.
     /// A cancelled fit can make the heights equal without removing the edit.
     height_boundaries: Vec<TrackId>,
@@ -611,6 +613,44 @@ struct MergeStart {
 const MAX_OFFERED_IMPORTS: usize = 4;
 
 pub use cmd::midi_clipboard::NoteClipboard;
+/// A take recording placed. Undo hands out the ids of what it takes back again, so a take goes by a
+/// number of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecordedTake {
+    number: u64,
+    /// The source of an audio take. It stays in the session when its clip is split, consolidated or
+    /// cleared, and once it is gone there is nothing left to save. Notes have none: editing gives
+    /// them to other clips.
+    source: Option<SourceId>,
+}
+
+/// What the MIDI of `clips` holds, without when: how many of each note, and which controller values.
+/// Cutting, joining and moving clips keeps that.
+fn midi_material<'a>(clips: impl Iterator<Item = &'a Clip>) -> std::collections::BTreeMap<(u8, u8, u8, i32), usize> {
+    use soundcraft_midi::CtrlKind;
+    let mut out = std::collections::BTreeMap::new();
+    for clip in clips {
+        let soundcraft_model::ClipContent::Midi { sequence } = &clip.content else { continue };
+        for n in &sequence.notes {
+            *out.entry((0, n.channel, n.pitch, i32::from(n.velocity))).or_default() += 1;
+        }
+        // Cutting or joining clips can repeat a controller's value: each counts once.
+        for c in &sequence.ctrls {
+            let (kind, number) = match c.kind {
+                CtrlKind::Cc(n) => (1, n),
+                CtrlKind::PitchBend => (2, 0),
+                CtrlKind::ChannelPressure => (3, 0),
+                CtrlKind::PolyPressure(n) => (4, n),
+                CtrlKind::Program => (5, 0),
+            };
+            out.insert((kind, c.channel, number, c.value), 1);
+        }
+        for x in &sequence.sysex {
+            *out.entry((6, x.status, 0, i32::try_from(x.data.len()).unwrap_or(i32::MAX))).or_default() += 1;
+        }
+    }
+    out
+}
 
 /// Where send slot 0 sits in [`StateGenerations`]: past every plugin slot, below `soundcraft_mix::INSTRUMENT_SLOT`.
 const SEND_GENERATION_BASE: usize = 1 << 20;
@@ -658,6 +698,12 @@ pub struct Engine {
     dirty: bool,
     /// The document as last opened or saved, for `is_dirty`.
     saved: Arc<Session>,
+    /// What recording placed in the document since the session was opened, saved or not. Undo and
+    /// Redo move it with the document.
+    takes: Arc<Vec<RecordedTake>>,
+    /// The `takes` of `saved`.
+    saved_takes: Arc<Vec<RecordedTake>>,
+    next_take: u64,
     /// Whether the session's file no longer holds `saved`: a command replaced it with something else.
     file_replaced: bool,
     /// `is_dirty` as of a revision.
@@ -881,6 +927,9 @@ impl Engine {
             #[cfg(any(unix, windows))]
             defer_catalog: false,
             saved: Arc::clone(&doc),
+            takes: Arc::default(),
+            saved_takes: Arc::default(),
+            next_take: 0,
             doc,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -1184,6 +1233,7 @@ impl Engine {
         self.transport_requests.push(TransportRequest::ResetSession);
         self.doc = Arc::new(s);
         self.saved = Arc::clone(&self.doc);
+        (self.takes, self.saved_takes) = Default::default();
         self.clear_auditions();
         self.inserts_retaken += 1;
         self.undo.clear();
@@ -1242,6 +1292,41 @@ impl Engine {
         self.dirty_at.set((self.revision, dirty));
         dirty
     }
+    /// Remembers the clips recording just placed as takes of the document, for
+    /// [`Self::has_unsaved_recording`]. Call it once their undo step is pushed: that keeps the takes
+    /// there were before, which Undo brings back with its document.
+    pub(crate) fn note_recorded(&mut self, clips: &[ClipId]) {
+        for id in clips {
+            let Some(clip) = self.doc.all_clips().find(|c| c.id == *id) else { continue };
+            let take = RecordedTake { number: self.next_take, source: clip.source() };
+            self.next_take = self.next_take.wrapping_add(1);
+            Arc::make_mut(&mut self.takes).push(take);
+        }
+    }
+
+    /// Whether the session holds a recording that the session as last saved doesn't, so closing
+    /// without saving loses it. After another session was written over the session's file
+    /// ([`Self::wrote_other_session`]), nothing of what the session holds is in it until a save.
+    pub fn has_unsaved_recording(&self) -> bool {
+        let there = |take: &RecordedTake| take.source.is_none_or(|id| self.doc.sources.iter().any(|src| src.id == id));
+        let midi_back = std::cell::LazyCell::new(|| {
+            let saved = midi_material(self.saved.all_clips());
+            let file_lacks = |held: std::collections::BTreeMap<_, _>| held.iter().any(|(key, n)| saved.get(key).is_none_or(|have| have < n));
+            // Only Undo past the save, or pasting what was cut before it, brings a take back. Notes
+            // drawn since the save are no recording.
+            let undone = !Arc::ptr_eq(&self.takes, &self.saved_takes);
+            (undone || file_lacks(midi_material(self.clipboard.tracks.iter().flatten()))) && file_lacks(midi_material(self.doc.all_clips()))
+        });
+        // A save while the take was cleared didn't write it, and Undo can bring it back since.
+        let back = |take: &RecordedTake| match take.source {
+            Some(id) => !self.saved.sources.iter().any(|src| src.id == id),
+            // Notes can be in any clip by now, so any the file lacks may be the take's: better the
+            // warning once too often than a take lost without it.
+            None => *midi_back,
+        };
+        self.takes.iter().any(|take| there(take) && (self.file_replaced || !self.saved_takes.contains(take) || back(take)))
+    }
+
     /// Whether the document changed since `before`, by [`Engine::is_dirty`]'s measure: selecting,
     /// locating and zooming don't count.
     pub fn edited_since(&self, before: &Arc<Session>) -> bool {
@@ -1260,6 +1345,9 @@ impl Engine {
     pub fn mark_clean(&mut self) {
         self.dirty = false;
         self.file_replaced = false;
+        // A list of its own, so a document from before this save is known by its older one.
+        self.takes = Arc::new(self.takes.to_vec());
+        self.saved_takes = Arc::clone(&self.takes);
         self.saved = Arc::clone(&self.doc);
     }
 
@@ -1411,6 +1499,7 @@ impl Engine {
         self.tap_step = None;
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
+        let takes = std::mem::replace(&mut self.takes, h.takes);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
@@ -1419,7 +1508,7 @@ impl Engine {
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
-        self.redo.push(HistoryEntry { doc: cur, gens, before, after, ..h });
+        self.redo.push(HistoryEntry { doc: cur, gens, takes, before, after, ..h });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -1434,6 +1523,7 @@ impl Engine {
         self.merge_start = None;
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
+        let takes = std::mem::replace(&mut self.takes, h.takes);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
@@ -1442,7 +1532,7 @@ impl Engine {
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
-        self.undo.push(HistoryEntry { doc: cur, gens, before, after, ..h });
+        self.undo.push(HistoryEntry { doc: cur, gens, takes, before, after, ..h });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -1591,10 +1681,12 @@ impl Engine {
         // The clips that the edit took out leave no Clip Effects behind. Undo has them in `before`.
         clip_effects::forget_gone(&before, &mut self.doc);
         let (from, to) = (undo_options::Options::of(&before.edit), undo_options::Options::of(&self.doc.edit));
+        let takes = Arc::clone(&self.takes);
         self.undo.push(HistoryEntry {
             label: label.to_string(),
             doc: before,
             gens,
+            takes,
             before: from,
             after: to,
             midi_moved: Default::default(),
@@ -1941,6 +2033,7 @@ impl Engine {
         let Some(h) = self.undo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.state_gens = h.gens;
+        self.takes = h.takes;
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);

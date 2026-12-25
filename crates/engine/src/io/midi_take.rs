@@ -437,6 +437,7 @@ pub fn add_midi_recording_from(
     if !out.clips.is_empty() && !same_pass {
         e.push_undo("Record", before);
     }
+    e.note_recorded(&out.clips);
     out
 }
 
@@ -489,6 +490,157 @@ mod tests {
         sequence
     }
 
+    /// Its notes are as unsaved as before once an edit gives them to a new clip.
+    #[test]
+    fn a_midi_take_stays_unsaved_when_it_is_consolidated_or_split() {
+        for split in [false, true] {
+            let mut e = Engine::default();
+            let keys = armed(&mut e, "Keys", "none");
+            let events = [ev(48_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0), ev(80_000, 0, 0x90, 64, 100), ev(90_000, 0, 0x80, 64, 0)];
+            let take = add_midi_recording(&mut e, Range::new(48_000, 96_000), &events, &["Keys".to_string()], false).clips[0];
+            if split {
+                e.execute("edit.separate", &json!({"tracks": [keys.0], "at": 72_000})).unwrap();
+                e.execute("edit.select", &json!({"clips": [take.0]})).unwrap();
+                e.execute("edit.clear", &json!({})).unwrap();
+            } else {
+                e.execute("edit.consolidate", &json!({"tracks": [keys.0], "start": 48_000, "end": 96_000})).unwrap();
+            }
+            assert!(e.session().find_clip(take).is_none() && !e.session().track(keys).unwrap().clips().is_empty());
+            assert!(e.has_unsaved_recording(), "split: {split}");
+            e.mark_clean();
+            assert!(!e.has_unsaved_recording(), "split: {split}");
+            e.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(e.has_unsaved_recording(), split, "only what was cleared isn't in the file");
+        }
+    }
+
+    /// Saved with something else in the take's place, then brought back by Undo: other clips in the
+    /// file, even ones with the same notes, don't pass for the take, whatever clip its notes are in.
+    #[test]
+    fn a_midi_take_that_undo_brings_back_is_not_taken_for_another_clip_in_the_file() {
+        let events = [ev(48_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0), ev(80_000, 0, 0x90, 64, 100), ev(90_000, 0, 0x80, 64, 0)];
+        let range = Range::new(48_000, 96_000);
+        for case in
+            ["empty clip in its place", "consolidated and cleared", "half of it cleared", "another track plays the same", "other part in its place"]
+        {
+            let mut e = Engine::default();
+            let keys = armed(&mut e, "Keys", "none");
+            if case == "another track plays the same" {
+                add_midi_recording(&mut e, range, &events, &["Keys".to_string()], false);
+                e.execute("track.duplicate", &json!({"tracks": [keys.0]})).unwrap();
+                e.mark_clean();
+                let first = e.session().track(keys).unwrap().clips()[0].id;
+                e.execute("clip.clear", &json!({"clips": [first.0]})).unwrap();
+            }
+            add_midi_recording(&mut e, range, &events, &["Keys".to_string()], false);
+            let first = |e: &Engine| e.session().track(keys).unwrap().clips()[0].id.0;
+            match case {
+                "empty clip in its place" => e.execute("midi.new_clip", &json!({"track": keys.0, "start": 48_000, "end": 96_000})),
+                "consolidated and cleared" => {
+                    e.execute("edit.consolidate", &json!({"tracks": [keys.0], "start": 48_000, "end": 96_000})).unwrap();
+                    let clip = first(&e);
+                    e.execute("clip.clear", &json!({"clips": [clip]}))
+                }
+                "half of it cleared" => {
+                    e.execute("edit.separate", &json!({"tracks": [keys.0], "at": 72_000})).unwrap();
+                    let clip = first(&e);
+                    e.execute("clip.clear", &json!({"clips": [clip]}))
+                }
+                "another track plays the same" => {
+                    let clip = first(&e);
+                    e.execute("clip.clear", &json!({"clips": [clip]}))
+                }
+                _ => {
+                    // The same keys, played softer.
+                    let softer = events.map(|x| ev(x.at, x.device, x.status, x.data1, x.data2 / 2));
+                    add_midi_recording(&mut e, range, &softer, &["Keys".to_string()], false);
+                    Ok(json!({}))
+                }
+            }
+            .unwrap();
+            e.mark_clean();
+            assert!(!e.has_unsaved_recording(), "{case}: just saved");
+            e.execute("edit.undo", &json!({})).unwrap();
+            assert!(e.has_unsaved_recording(), "{case}: the file was saved without it");
+            e.execute("edit.redo", &json!({})).unwrap();
+            assert!(!e.has_unsaved_recording(), "{case}: as saved again");
+            e.execute("edit.undo", &json!({})).unwrap();
+            e.mark_clean();
+            assert!(!e.has_unsaved_recording(), "{case}: saved with it");
+        }
+    }
+
+    #[test]
+    fn a_midi_take_cut_before_a_save_and_pasted_after_it_is_unsaved() {
+        let mut e = Engine::default();
+        armed(&mut e, "Keys", "none");
+        let events = [ev(48_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0)];
+        let take = add_midi_recording(&mut e, Range::new(48_000, 96_000), &events, &["Keys".to_string()], false).clips[0];
+        e.execute("edit.select", &json!({"clips": [take.0]})).unwrap();
+        e.execute("edit.cut", &json!({})).unwrap();
+        e.mark_clean();
+        assert!(!e.has_unsaved_recording());
+        e.execute("edit.paste", &json!({})).unwrap();
+        assert!(e.has_unsaved_recording(), "the file was saved without it");
+        e.mark_clean();
+        assert!(!e.has_unsaved_recording());
+        e.execute("edit.paste", &json!({"at": 480_000})).unwrap();
+        assert!(e.is_dirty() && !e.has_unsaved_recording(), "one more copy of a take the file has");
+    }
+
+    /// Edits after a save, and Undo of them, don't make a saved take a new recording.
+    #[test]
+    fn notes_drawn_after_a_save_are_not_a_new_recording() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let events = [ev(48_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0)];
+        add_midi_recording(&mut e, Range::new(48_000, 96_000), &events, &["Keys".to_string()], false);
+        e.mark_clean();
+        e.execute("track.duplicate", &json!({"tracks": [keys.0]})).unwrap();
+        assert!(e.is_dirty() && !e.has_unsaved_recording(), "more notes than the file, none of them recorded");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(!e.has_unsaved_recording());
+    }
+
+    #[test]
+    fn a_midi_take_that_undo_brings_back_after_a_save_without_it_is_unsaved() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let events = [ev(48_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0)];
+        let take = add_midi_recording(&mut e, Range::new(48_000, 96_000), &events, &["Keys".to_string()], false).clips[0];
+        e.execute("edit.select", &json!({"clips": [take.0]})).unwrap();
+        e.execute("edit.clear", &json!({})).unwrap();
+        e.mark_clean();
+        assert!(!e.has_unsaved_recording());
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(e.session().find_clip(take).is_some() && e.has_unsaved_recording());
+        // The other playlists are in the session, and in the file, as well.
+        e.execute("track.playlist_new", &json!({"track": keys.0})).unwrap();
+        assert!(e.session().find_clip(take).is_none() && e.has_unsaved_recording());
+        e.mark_clean();
+        e.execute("track.playlist_select", &json!({"track": keys.0, "index": 0})).unwrap();
+        assert!(e.session().find_clip(take).is_some() && !e.has_unsaved_recording());
+    }
+
+    /// A save of the take is gone from the file once a template is written over it.
+    #[test]
+    fn a_saved_midi_take_is_unsaved_again_once_a_template_replaces_the_session_file() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-replaced-take-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = Engine::default();
+        armed(&mut e, "Keys", "none");
+        let events = [ev(48_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0)];
+        add_midi_recording(&mut e, Range::new(48_000, 96_000), &events, &["Keys".to_string()], false);
+        let session = dir.join("Song.scraft").to_string_lossy().into_owned();
+        e.execute("session.save_as", &json!({"path": session})).unwrap();
+        assert!(!e.has_unsaved_recording());
+        e.execute("session.save_template", &json!({"path": session, "replace": true})).unwrap();
+        assert!(e.has_unsaved_recording(), "the file holds the template now");
+        e.execute("session.save", &json!({"replace": true})).unwrap();
+        assert!(!e.has_unsaved_recording());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn midi_played_during_a_pass_becomes_a_clip_on_each_record_enabled_midi_track() {
         let mut e = Engine::default();
@@ -513,6 +665,7 @@ mod tests {
         let range = Range::new(48_000, 96_000);
         let before = e.session().tracks.iter().map(|t| t.clips().len()).sum::<usize>();
         let take = add_midi_recording(&mut e, range, &events, &devices, false);
+        assert!(e.has_unsaved_recording());
         assert_eq!((before, take.clips.len(), take.gaps), (0, 2, 0), "the track whose device was silent gets no clip");
         let keys = sequence(&e, all, range);
         let notes: Vec<(u8, u8, i64, i64, u8)> = keys.notes.iter().map(|n| (n.channel, n.pitch, n.start, n.length, n.release_velocity)).collect();
