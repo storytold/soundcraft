@@ -742,6 +742,34 @@ mod tests {
         assert_eq!(p["end_bpm"], 140.0);
     }
 
+    /// The menu item opens the window on Change Velocity, and only Apply changes the notes.
+    #[test]
+    fn change_velocity_from_the_menu_opens_the_window() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"kind": "instrument"})).unwrap();
+        let t = app.engine.session().tracks.last().unwrap().id;
+        app.run("event.retrospective_record", json!({"track": t.0, "notes": [{"pitch": 60, "start_ticks": 0, "velocity": 50}]})).unwrap();
+        let clip = app.engine.session().track(t).unwrap().clips()[0].clone();
+        app.run("edit.select", json!({"tracks": [t.0], "start": clip.start, "end": clip.end(), "clips": [clip.id.0]})).unwrap();
+        let before = app.engine.undo_history().len();
+        let path = "Event > MIDI Operations > Change Velocity...";
+        let id = crate::menus::command_for_path(path, &crate::menus::ui_aliases()).unwrap();
+        crate::menus::invoke_menu(&mut app, &id, path);
+        assert!(std::mem::take(&mut app.ui.show_midi_ops));
+        assert!(crate::menus::invoke_shortcut_dialog(&mut app, &id) && app.ui.show_midi_ops, "from a shortcut");
+        assert_eq!(app.engine.undo_history().len(), before, "nothing changes before Apply");
+        app.ops.velocity_add = 20;
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .build_ui_state(|ui, app: &mut SoundApp| midi_ops(app, ui.ctx()), app);
+        h.run_steps(2);
+        h.get_by_label("Apply").click();
+        h.run_steps(2);
+        let soundcraft_model::ClipContent::Midi { sequence } = &h.state().engine.session().track(t).unwrap().clips()[0].content else { panic!() };
+        assert_eq!(sequence.notes[0].velocity, 70);
+    }
+
     /// Scale works on the edit selection, as the window says. Without one it changes the whole session, and the window
     /// says that too.
     #[test]
@@ -779,6 +807,47 @@ mod tests {
         assert_eq!(rtp_params(RtpChanged::default(), &ops), None, "no control moved, no command");
     }
 
+    /// The menu items that need a value open the window on their own operation. Before, they ran without one and failed.
+    #[test]
+    fn time_operation_menu_items_open_the_window_on_their_operation() {
+        use egui_kittest::kittest::Queryable;
+        for (leaf, op) in [("Move Song Start...", "move song start"), ("Insert Time...", "insert")] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            // (something for the inserted time to move)
+            app.run("markers.add", json!({"name": "Verse", "start": 144_000})).unwrap();
+            app.run("track.new", json!({"kind": "audio"})).unwrap();
+            app.engine.session_mut().edit.selection = soundcraft_time::Range::point(96_000);
+            app.ops.time_op = "cut".into();
+            let before = app.engine.undo_history();
+            let path = format!("Event > Time Operations > {leaf}");
+            let id = crate::menus::command_for_path(&path, &crate::menus::ui_aliases()).unwrap();
+            crate::menus::invoke_menu(&mut app, &id, &path);
+            assert!(std::mem::take(&mut app.ui.show_time_ops), "{leaf}");
+            assert!(crate::menus::invoke_shortcut_dialog(&mut app, &id) && app.ui.show_time_ops, "{leaf} from a shortcut");
+            assert_eq!(app.ops.time_op, op);
+            assert_eq!(app.engine.undo_history(), before, "nothing changes before Apply");
+            let mut h = egui_kittest::Harness::builder()
+                .with_context_setup(crate::framework::install_headless)
+                .build_ui_state(|ui, app: &mut SoundApp| time_ops(app, ui.ctx()), app);
+            h.run_steps(2);
+            h.get_by_label("Apply").click();
+            h.run_steps(2);
+            assert_eq!(h.state().engine.undo_history().len(), before.len() + 1, "{leaf}");
+        }
+    }
+
+    /// With time selected, Insert Time knows how much to insert and does it at once.
+    #[test]
+    fn insert_time_from_the_menu_takes_the_selection() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"kind": "audio"})).unwrap();
+        app.run("markers.add", json!({"name": "Verse", "start": 96_000})).unwrap();
+        app.engine.session_mut().edit.selection = soundcraft_time::Range::new(0, 48_000);
+        crate::menus::invoke_menu(&mut app, "event.insert_time", "Event > Time Operations > Insert Time...");
+        assert!(!app.ui.show_time_ops);
+        assert_eq!(app.engine.session().markers[0].start, 144_000);
+    }
+
     /// The form reads the target's own values when the window opens or the selection changes.
     #[test]
     fn the_rtp_form_shows_the_target_tracks_values() {
@@ -788,6 +857,38 @@ mod tests {
         e.execute("event.midi_rtp", &json!({"track": t.0, "velocity": -12, "transpose": 7, "duration": 50.0, "delay": 480})).unwrap();
         assert_eq!(rtp_form_values(e.session(), &[]), (0, 0, 100.0, 0), "no target: the neutral defaults");
         assert_eq!(rtp_form_values(e.session(), &[t]), (-12, 7, 50.0, 480));
+    }
+
+    /// Each menu item opens the window on its own operation, and Apply runs that one. Before, they ran without a tempo.
+    #[test]
+    fn tempo_operation_menu_items_open_the_window_on_their_operation() {
+        use egui_kittest::kittest::Queryable;
+        for (leaf, command) in [
+            ("Constant...", "event.tempo_constant"),
+            ("Linear...", "event.tempo_linear"),
+            ("Parabolic...", "event.tempo_parabolic"),
+            ("S-Curve...", "event.tempo_s_curve"),
+            ("Scale...", "event.tempo_scale"),
+            ("Stretch...", "event.tempo_stretch"),
+        ] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.engine.session_mut().edit.selection = soundcraft_time::Range::new(96_000, 192_000);
+            let before = app.engine.undo_history().len();
+            let path = format!("Event > Tempo Operations > {leaf}");
+            let id = crate::menus::command_for_path(&path, &crate::menus::ui_aliases()).unwrap();
+            crate::menus::invoke_menu(&mut app, &id, &path);
+            assert!(std::mem::take(&mut app.ui.show_tempo_ops), "{leaf}");
+            assert!(crate::menus::invoke_shortcut_dialog(&mut app, &id) && app.ui.show_tempo_ops, "{leaf} from a shortcut");
+            assert_eq!(tempo_ops_apply(&app.ops.tempo_curve, 100.0, 120.0).0, command);
+            assert_eq!(app.engine.undo_history().len(), before, "nothing changes before Apply");
+            let mut h = egui_kittest::Harness::builder()
+                .with_context_setup(crate::framework::install_headless)
+                .build_ui_state(|ui, app: &mut SoundApp| tempo_ops(app, ui.ctx()), app);
+            h.run_steps(2);
+            h.get_by_label("Apply").click();
+            h.run_steps(2);
+            assert_eq!(h.state().engine.undo_history().len(), before + 1, "{leaf}");
+        }
     }
 
     /// Undo keeps the same targets but changes their stored values: the form follows.

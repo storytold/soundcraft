@@ -219,8 +219,12 @@ mod api {
     pub fn set_waiting(on: bool) -> bool {
         crate::isolated::set_waiting(on)
     }
+    pub fn release_dropped() {
+        ffi::release_dropped();
+    }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
+        ffi::release_dropped();
         ffi::exit_modules();
     }
     pub fn register_ui_thread() {
@@ -308,6 +312,7 @@ mod api {
     pub fn set_waiting(_on: bool) -> bool {
         true
     }
+    pub fn release_dropped() {}
     pub fn shutdown() {}
     pub fn register_ui_thread() {}
 }
@@ -473,6 +478,13 @@ pub fn published_version() -> u64 {
 /// using them end with their files unread, which the next launch reads again.
 pub fn shutdown() {
     api::shutdown()
+}
+
+/// Lets go of the plugins that were dropped on another thread than the UI thread that made them:
+/// VST3 wants that done there, so they wait for this. Call it on the UI thread now and then (a
+/// no-op elsewhere); making a plugin there and [`shutdown`] do it too.
+pub fn release_dropped() {
+    api::release_dropped();
 }
 
 /// The audio module classes in one `.vst3` bundle or file.
