@@ -56,7 +56,7 @@ zip.workspace = true
 winsafe = { version = "0.0.29", features = ["psapi"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-nix = { version = "0.31", features = ["resource"] }
+nix = { version = "0.32", features = ["resource"] }
 
 [lints]
 workspace = true
