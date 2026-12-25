@@ -46,6 +46,15 @@ impl SoundApp {
             return;
         }
         let Some(slot) = inserted["slot"].as_u64().and_then(|s| usize::try_from(s).ok()) else { return };
+        if self.ui.insert_slots == crate::mix_window::InsertLayout::List {
+            // The lists have every slot: they only have to scroll to it.
+            let one = inserted["track"].as_u64();
+            let many = inserted["inserted"].as_array().into_iter().flatten().filter_map(|t| t["track"].as_u64());
+            for track in one.into_iter().chain(many) {
+                self.extra.insert_reveals.ask(TrackId(track), slot);
+            }
+            return;
+        }
         let Some(section) = INSERT_SECTIONS.iter().rfind(|s| s.first <= slot) else { return };
         let hidden = |shown: &[&str]| INSERT_SECTIONS.iter().any(|s| shown.contains(&s.id)) && !shown.contains(&section.id);
         let mix: Vec<&str> = self.ui.mix_views.iter().map(String::as_str).collect();

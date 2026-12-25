@@ -432,6 +432,20 @@ fn general_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
     if let Some(mode) = chosen {
         let _ = app.run("ui.theme", json!({"mode": mode.id()}));
     }
+    let mut layout = None;
+    let choice = egui::ComboBox::from_label(text("Insert slots")).selected_text(text(app.ui.insert_slots.label())).show_ui(ui, |ui| {
+        for choice in crate::mix_window::InsertLayout::ALL {
+            if ui.selectable_label(app.ui.insert_slots == choice, text(choice.label())).clicked() {
+                layout = Some(choice);
+            }
+        }
+    });
+    choice.response.on_hover_text(text(
+        "The list scrolls when a track has more plugins than fit. Its size follows the insert sections shown in the View menu: ten rows in the Mix window for two sections or more, and a column for each in the Edit window.",
+    ));
+    if let Some(layout) = layout {
+        let _ = app.run("ui.insert_slots", json!({"layout": layout.id()}));
+    }
     crate::widgets::checkbox(ui, &mut app.extra.auto_update_config, text("Auto-update configuration"));
 }
 

@@ -324,6 +324,10 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "null goes back to SoundCraft's, and without `color` it reads. ui.theme.colors lists the tokens. `mode` is the one ",
             "on screen when left out. Reply: {token, mode, color, custom: bool, warnings: [{with, ratio, minimum}]}"
         ),
+        "ui.insert_slots" => concat!(
+            "{layout?: \"sections\"|\"list\"} — show each track's insert slots in sections of five, or in one list that ",
+            "scrolls. Without `layout` it reads."
+        ),
         "ui.theme.reset" => concat!(
             "{section?: \"general\"|\"edit\", mode?: \"dark\"|\"light\"} — clear custom colours: every section without `section`, ",
             "both modes without `mode`. Reply: {reset: n}"

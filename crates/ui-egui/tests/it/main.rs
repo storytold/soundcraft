@@ -50,6 +50,7 @@ mod input_names;
 mod insert_bypass_gestures;
 mod insert_drag;
 mod insert_instruments;
+mod insert_list;
 mod insert_on_many_tracks;
 mod insert_sections;
 mod instrument_drag;

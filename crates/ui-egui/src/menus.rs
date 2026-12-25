@@ -114,6 +114,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.theme.export", "Export Look", "", None),
     ("ui.theme.import", "Import Look", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
+    ("ui.insert_slots", "Insert Slots Layout", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
@@ -1381,6 +1382,16 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             };
             app.ui.reduce_visual_effects = mode;
             json!({"mode": mode.id()})
+        }
+        "ui.insert_slots" => {
+            let Some(layout) = p.get("layout").and_then(Value::as_str) else {
+                return Some(Ok(json!({"layout": app.ui.insert_slots.id()})));
+            };
+            let Some(layout) = crate::mix_window::InsertLayout::parse(layout) else {
+                return Some(Err(format!("unknown insert slots layout `{layout}` (sections or list)")));
+            };
+            app.ui.insert_slots = layout;
+            json!({"layout": layout.id()})
         }
         "ui.undo_levels" => {
             if let Some(levels) = p.get("levels").and_then(Value::as_u64) {

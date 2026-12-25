@@ -29,6 +29,11 @@ pub(super) fn columns() -> impl Iterator<Item = Column> {
     ])
 }
 
+/// Whether column `id` holds insert slots.
+pub(super) fn is_insert_column(id: &str) -> bool {
+    INSERT_SECTIONS.iter().any(|s| s.id == id)
+}
+
 /// Optional Edit-window columns (View › Edit Window Views) that are switched on, left to right.
 pub fn edit_columns(s: &Session) -> Vec<Column> {
     let all = s.edit.flag("edit_view.all");
@@ -101,6 +106,9 @@ pub struct EditLayout {
     /// The current swipe's movement per axis until either passes 6 points; it scrolls only along the larger.
     #[serde(skip)]
     pub(super) swipe: egui::Vec2,
+    /// Where the insert lists that can scroll were drawn: the wheel over them is theirs, not the track list's.
+    #[serde(skip)]
+    pub(super) insert_lists: Vec<Rect>,
     /// This frame's marker lines, worked out once for the window and every lane.
     #[serde(skip)]
     pub(super) marker_lines: super::overlay::MarkerLines,

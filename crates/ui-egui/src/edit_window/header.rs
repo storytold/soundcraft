@@ -8,6 +8,7 @@ use super::{
     Align2, Color32, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, bold, groove, json,
     level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
 };
+use crate::mix_window::{ListPlace, insert_list};
 
 /// Draw one track header: resize edge, selection and context menu, options control, automation-lane toggle,
 /// a folder's open/close button, name and the remaining track controls.
@@ -1072,12 +1073,42 @@ fn pan_sliders(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     }
 }
 
+/// How many rows of slots fit in a column `height` tall.
+fn slot_rows(height: f32) -> usize {
+    if height < 16.0 { 0 } else { ((height - 16.0) / 18.0) as usize + 1 }
+}
+
+/// A track's inserts as one scrolling list over its `cols` insert columns, `r`: as many rows as the track is tall, or
+/// on tracks too short for three of them, rows of five squares.
+pub(super) fn insert_list_columns(app: &mut SoundApp, ui: &mut Ui, track: &Track, cols: usize, r: Rect) {
+    let t = Tokens::current();
+    ui.painter().rect_filled(r, 0.0, t.slot_well);
+    let rows = slot_rows(r.height()).min(soundcraft_model::INSERT_SLOTS);
+    if rows == 0 {
+        return;
+    }
+    let w = r.width() / cols as f32;
+    let at = |col: isize, row: isize| r.min + vec2(4.0 + col as f32 * w, 1.0 + row as f32 * 18.0);
+    let squares = |col: isize, slot: isize| {
+        let min = at(col, slot.div_euclid(5)) + vec2(slot.rem_euclid(5) as f32 * 14.0, 0.0);
+        Rect::from_min_size(min, vec2(10.0, 15.0))
+    };
+    let cells = |col: isize, row: isize| Rect::from_min_size(at(col, row), vec2(w - 8.0, 15.0));
+    let short = rows < 3;
+    let area = r.with_max_y((r.min.y + rows as f32 * 18.0).min(r.max.y));
+    let bar = Rect::from_min_max(pos2(r.max.x - 2.5, area.min.y), pos2(r.max.x - 0.5, area.max.y));
+    let place = ListPlace { area, cols, per: if short { rows * 5 } else { rows }, cell: if short { &squares } else { &cells }, bar };
+    if insert_list(app, ui, track, &place).scrolls {
+        app.edit_layout.insert_lists.push(area.intersect(ui.clip_rect()));
+    }
+}
+
 /// Inserts, sends or the instrument, laid out as Pro Tools does: 15-point cells every 18 points
 /// on a neutral well, or on tracks too short for three of them, a row of squares.
 fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect) {
     let t = Tokens::current();
     ui.painter().rect_filled(r, 0.0, t.slot_well);
-    let rows = if r.height() < 16.0 { 0 } else { ((r.height() - 16.0) / 18.0) as usize + 1 };
+    let rows = slot_rows(r.height());
     let cell = |row: usize| Rect::from_min_size(pos2(r.min.x + 4.0, r.min.y + 1.0 + row as f32 * 18.0), vec2(r.width() - 8.0, 15.0));
     let square = |i: usize, row: usize| Rect::from_min_size(cell(row).min + vec2(i as f32 * 14.0, 0.0), vec2(10.0, 15.0));
     let mut ui = column_ui(ui, col, r);
