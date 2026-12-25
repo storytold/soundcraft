@@ -332,6 +332,9 @@ impl Shared {
         let buffer = black_buffer(shm, width, height, &qh)?;
         w.top.set_min_size(width, height);
         w.top.set_max_size(width, height);
+        // Without it the window is the box around our surface and the plugin's subsurface,
+        // which still has its old size when a plugin shrinks: the window would stay larger.
+        w.xdg.set_window_geometry(0, 0, width, height);
         w.surface.attach(Some(&buffer), 0, 0);
         w.surface.damage(0, 0, width, height);
         w.surface.commit();
