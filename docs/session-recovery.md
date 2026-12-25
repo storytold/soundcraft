@@ -51,6 +51,10 @@ project, recordings and externally linked media on another device.
 
 ## What survives an interrupted write
 
+A crash while rotating backups can leave an eleventh version. Recovery
+includes it if it is complete. A version already being removed is never
+offered. Discard still refuses to delete unrecognized files.
+
 The writer syncs new audio before publishing a numbered directory containing
 the session, its original path, the project file length, the base for relative
 media paths and any recording plan. A BLAKE3 checksum covers these fields. Recovery skips incomplete

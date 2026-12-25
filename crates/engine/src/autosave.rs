@@ -228,8 +228,19 @@ mod history {
                     let parent = fs::canonicalize(dir).map_err(|e| io_error(dir, e))?;
                     let from = parent.join(format!(".pending-{}", self.next));
                     let to = parent.join(format!("version-{:016}", self.next));
-                    winsafe::MoveFileEx(&path(&from)?, Some(&path(&to)?), winsafe::co::MOVEFILE::WRITE_THROUGH)
-                        .map_err(|err| EngineError::Io(err.to_string()))?;
+                    let (from, to) = (path(&from)?, path(&to)?);
+                    // A reader can briefly block a directory rename on Windows.
+                    // Retry only on the writer thread and never replace a destination.
+                    let publish = || winsafe::MoveFileEx(&from, Some(&to), winsafe::co::MOVEFILE::WRITE_THROUGH);
+                    let mut moved = publish();
+                    for ms in [2, 8, 32] {
+                        if !matches!(moved, Err(winsafe::co::ERROR::ACCESS_DENIED | winsafe::co::ERROR::SHARING_VIOLATION)) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        moved = publish();
+                    }
+                    moved.map_err(|err| EngineError::Io(err.to_string()))?;
                 }
                 #[cfg(not(windows))]
                 fs::rename(&staging, &committed).map_err(|e| io_error(&committed, e))?;
@@ -323,14 +334,17 @@ mod history {
     // Old, unnumbered autosaves have no published digest. Compute one so
     // saving a recovery acknowledges only the exact files that were opened.
     fn snapshot(path: &Path) -> Option<Checkpoint> {
+        snapshot_with_text(path, &crate::io::read_session_text(path.join(SESSION)).ok()?)
+    }
+
+    fn snapshot_with_text(path: &Path, text: &str) -> Option<Checkpoint> {
         let origin = read_small(&path.join(ORIGIN))?;
         let len = path.join(ORIGIN_LEN);
         let length = if len.try_exists().ok()? { Some(read_small(&len)?) } else { None };
         let plan = if path.join(RECORDING).try_exists().ok()? { read_small(&path.join(RECORDING)).filter(|s| !s.is_empty())? } else { String::new() };
-        let text = crate::io::read_session_text(path.join(SESSION)).ok()?;
         let links = path.join(LINKS);
         let links = if links.try_exists().ok()? { Some(read_small(&links)?) } else { None };
-        let sum = digest(&text, &origin, &plan, length.as_deref(), links.as_deref());
+        let sum = digest(text, &origin, &plan, length.as_deref(), links.as_deref());
         let origin_len = length.as_deref().and_then(|s| s.parse().ok());
         Some(Checkpoint { origin, origin_len, recording: !plan.is_empty(), digest: sum, legacy: length.is_none() })
     }
@@ -418,7 +432,7 @@ mod history {
                 let name = filename.to_str()?;
                 if !entry.file_type().ok()?.is_file()
                     || !(matches!(name, SESSION | ORIGIN | ORIGIN_LEN | RECORDING | DIGEST | LINKS)
-                        || allow_markers && matches!(name, "saved" | ".saved.tmp"))
+                        || allow_markers && matches!(name, "saved" | ".saved.tmp" | ".DS_Store"))
                 {
                     return None;
                 }
@@ -426,20 +440,28 @@ mod history {
             Some(())
         }
 
-        // A torn checkpoint can leave only its flat mirror usable. Allow an
-        // explicit discard if the mirror accounts for the writer's digest and
-        // the damaged document hasn't been replaced by another project.
+        fn version_id(name: &str) -> Option<u64> {
+            let id = name.strip_prefix("version-")?.parse::<u64>().ok()?;
+            (id > 0 && name == format!("version-{id:016}")).then_some(id)
+        }
+
+        // Rotation unlinks the document first. Only an older, canonically
+        // named checkpoint can be in that state, never an arbitrary folder.
+        fn interrupted_rotation(&self, folder: &Path, id: u64) -> Option<()> {
+            (id < self.number && self.earlier.len() >= KEEP - 1 && !folder.join(SESSION).try_exists().ok()?).then_some(())?;
+            Self::version_files(folder, true)
+        }
+
+        // Explicit Discard may also cover a truncated newest document when
+        // the mirror reproduces its checksum with that version's own metadata.
         fn owns_damaged_version(&self, folder: &Path) -> Option<()> {
-            let id = folder.file_name()?.to_str()?.strip_prefix("version-")?.parse::<u64>().ok()?;
-            if id == 0 || self.dir.join(format!("version-{id:016}")) != folder {
-                return None;
-            }
             Self::version_files(folder, true)?;
             let text = crate::io::read_session_text(folder.join(SESSION)).ok()?;
-            if serde_json::from_str::<serde::de::IgnoredAny>(&text).is_ok() || read_small(&folder.join(DIGEST))? != snapshot(&self.dir)?.digest {
-                return None;
-            }
-            Some(())
+            let mirror = crate::io::read_session_text(self.dir.join(SESSION)).ok()?;
+            (mirror.starts_with(&text)
+                && serde_json::from_str::<serde::de::IgnoredAny>(&text).is_err_and(|e| e.is_eof())
+                && read_small(&folder.join(DIGEST))? == snapshot_with_text(folder, &mirror)?.digest)
+                .then_some(())
         }
 
         // A pending directory is never a published version. Its contents can
@@ -474,7 +496,7 @@ mod history {
             if writer.is_some_and(|history| !history.owns(self)) {
                 return None;
             }
-            let mut damaged = self.number == 0 && !self.latest;
+            let mut damaged = !self.latest;
             let marker = self.marker();
             for entry in fs::read_dir(&self.dir).ok()? {
                 let entry = entry.ok()?;
@@ -483,7 +505,7 @@ mod history {
                 let name = name.to_str()?;
                 if kind.is_file() {
                     let known = name == marker
-                        || matches!(name, SESSION | ORIGIN | ORIGIN_LEN | RECORDING | LINKS | super::TAKE_FOLDERS)
+                        || matches!(name, SESSION | ORIGIN | ORIGIN_LEN | RECORDING | LINKS | super::TAKE_FOLDERS | ".DS_Store")
                         || marker == "lock" && matches!(name, "saved" | ".saved.tmp")
                         || self.number != 0
                             && matches!(
@@ -497,11 +519,17 @@ mod history {
                     continue;
                 } else if self.number != 0 && name.starts_with(".pending-") {
                     Self::pending(&entry.path())?;
-                } else if damaged {
-                    self.owns_damaged_version(&entry.path())?;
-                    damaged = false;
                 } else if !self.versions().any(|v| v.location() == entry.path()) {
-                    return None;
+                    let id = Self::version_id(name)?;
+                    if damaged && id > self.number {
+                        self.owns_damaged_version(&entry.path())?;
+                        damaged = false;
+                    } else {
+                        // A live writer already checked the identity of each
+                        // remaining file. Never override its refusal to retire.
+                        writer.is_none().then_some(())?;
+                        self.interrupted_rotation(&entry.path(), id)?;
+                    }
                 }
             }
             (!damaged).then_some(())?;
@@ -521,9 +549,11 @@ mod history {
             // its metadata. It may still be any retained version, or absent.
             let mirror = self.dir.join(SESSION);
             let mut unmatched = if self.number != 0 && mirror.try_exists().ok()? { Some(crate::io::read_session_text(mirror).ok()?) } else { None };
-            for left in self.versions() {
-                let folder = left.location();
-                if left.number != 0 {
+            // For a verified truncated newest version its audio is listed
+            // in the mirror, not necessarily in the previous good version.
+            let fallback = (!self.latest && self.number != 0).then(|| self.dir.clone());
+            for folder in self.versions().map(Self::location).chain(fallback) {
+                if folder != self.dir {
                     Self::version_files(&folder, allow_markers)?;
                 }
                 if !check_audio && unmatched.is_none() {
@@ -547,7 +577,7 @@ mod history {
                     if !entry.file_type().ok()?.is_file() {
                         return None;
                     }
-                    if !paths.contains(&entry.path()) {
+                    if entry.file_name() != ".DS_Store" && !paths.contains(&entry.path()) {
                         (self.number != 0).then_some(())?;
                         interrupted_copy(&entry.path())?;
                     }
@@ -559,8 +589,7 @@ mod history {
             let mut ids = Vec::new();
             for entry in fs::read_dir(&dir).ok()?.flatten() {
                 if entry.file_type().is_ok_and(|t| t.is_dir())
-                    && let Some(n) = entry.file_name().to_str().and_then(|s| s.strip_prefix("version-")).and_then(|s| s.parse::<u64>().ok())
-                    && n > 0
+                    && let Some(n) = entry.file_name().to_str().and_then(Self::version_id)
                 {
                     ids.push(n);
                 }
@@ -602,7 +631,9 @@ mod history {
                 Some(left)
             };
             let legacy = ids.is_empty() && dir.join("lock").is_file() && matches!(dir.join(super::LOCK).try_exists(), Ok(false));
-            let mut found = ids.into_iter().enumerate().filter_map(candidate).take(KEEP);
+            // A crash can leave the newly published checkpoint alongside
+            // all ten predecessors. Account for all verified files on disk.
+            let mut found = ids.into_iter().enumerate().filter_map(candidate);
             let Some(mut newest) = found.next() else {
                 // The compatibility files weren't published together. Never
                 // write back to their origin or repair an unverified take.
@@ -1253,7 +1284,7 @@ impl Leftover {
         if self.latest {
             current.copy = self.copy;
         }
-        if current != *self || !self.latest && self.number != 0 {
+        if current != *self {
             return None;
         }
         self.owned_contents(None)?;
@@ -2396,6 +2427,7 @@ mod tests {
         e.session_mut().sources[0].unsaved = false;
         let mut autosave = Autosave::create(&root.path().join("Autosave"), "Song").unwrap();
         std::fs::write(&origin, e.session().to_json().unwrap()).unwrap();
+        backdate(&origin);
         autosave.write(e.session(), origin.to_str(), None).unwrap();
         let mut recovered = Engine::default();
         drop(autosave);
@@ -2600,6 +2632,8 @@ mod tests {
         a.write(&moved, Some(&elsewhere), None).unwrap();
         assert_ne!(std::fs::read(a.dir.join(SESSION)).unwrap(), snapshot);
         std::fs::write(a.dir.join(SESSION), &snapshot).unwrap();
+        // The second checkpoint has not been published at the simulated crash.
+        std::fs::remove_dir_all(a.dir.join("version-0000000000000002")).unwrap();
         drop(a);
         let mut third = Engine::default();
         assert!(recover(&mut third, &leftovers(&dir.0.join("Interrupted")).remove(0)).unwrap().is_empty());
@@ -3527,6 +3561,13 @@ mod tests {
         recover(&mut r, &previous).unwrap();
         assert_eq!(levels(&r), [0.5]);
         assert!(r.path.is_none());
+        assert!(discard(&previous).is_err(), "a substituted project is not ours");
+        // Only a truncated version whose full document survives in the
+        // mirror can be discarded alongside the previous good version.
+        std::fs::write(left.location().join(SESSION), "{").unwrap();
+        let fallback = leftovers(root.path()).remove(0);
+        discard(&fallback).unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]
@@ -3924,7 +3965,9 @@ mod tests {
     fn interrupted_writes_allow_discard_and_retirement_after_save() {
         use std::fs;
         let mut failures = Vec::new();
-        for interruption in ["checkpoint", "old mirror", "no mirror", "temporary", "partial audio", "unpublished audio"] {
+        for interruption in
+            ["checkpoint", "old mirror", "no mirror", "temporary", "partial audio", "unpublished audio", "published", "retiring", "finder"]
+        {
             for save in [false, true] {
                 let root = tempfile::tempdir().unwrap();
                 let backups = root.path().join("Backups");
@@ -3935,10 +3978,41 @@ mod tests {
                 let dir = writer.dir.clone();
                 let mirror = dir.join(SESSION);
                 let first = fs::read(&mirror).unwrap();
+                let rotating = matches!(interruption, "published" | "retiring");
+                let oldest = dir.join("version-0000000000000001");
+                let aside = root.path().join("aside");
+                if rotating {
+                    for n in 2..=10 {
+                        e.session_mut().name = format!("Edit {n}");
+                        writer.write(e.session(), None, None).unwrap();
+                    }
+                    // Restore the disk state between publishing version 11 and
+                    // retiring version 1, before the mirror advances past 10.
+                    fs::rename(&oldest, &aside).unwrap();
+                    fs::copy(&mirror, root.path().join("previous")).unwrap();
+                }
                 e.session_mut().name = "Latest edit".into();
                 writer.write(e.session(), None, None).unwrap();
                 drop(writer);
                 match interruption {
+                    "published" | "retiring" => {
+                        fs::rename(aside, &oldest).unwrap();
+                        fs::copy(root.path().join("previous"), &mirror).unwrap();
+                        if interruption == "retiring" {
+                            fs::remove_file(oldest.join(SESSION)).unwrap();
+                            fs::write(oldest.join(".DS_Store"), b"view").unwrap();
+                            let other = oldest.join("Notes.txt");
+                            fs::write(&other, "keep me").unwrap();
+                            assert!(discard(&leftovers(&backups)[0]).is_err());
+                            assert_eq!(fs::read_to_string(&other).unwrap(), "keep me");
+                            fs::remove_file(other).unwrap();
+                        }
+                    }
+                    "finder" => {
+                        for folder in [&dir, &oldest, &dir.join("Audio Files")] {
+                            fs::write(folder.join(".DS_Store"), b"view").unwrap();
+                        }
+                    }
                     "checkpoint" => {
                         let staging = dir.join(".pending-3");
                         fs::create_dir(&staging).unwrap();
@@ -3993,7 +4067,7 @@ mod tests {
         let take = fs::read_dir(&audio).unwrap().next().unwrap().unwrap().path();
         let data = fs::read(take).unwrap();
         fs::create_dir(left.dir.join(".pending-2")).unwrap();
-        for name in [".pending-2/Keep.scraft", "other.tmp", "Audio Files/Take 2.wav"] {
+        for name in [".pending-2/Keep.scraft", "other.tmp", "Audio Files/Take 2.wav", "Audio Files/.DS_Store.wav"] {
             let other = left.dir.join(name);
             fs::write(&other, &data).unwrap();
             assert!(discard(&left).is_err(), "{name}");

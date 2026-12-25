@@ -416,7 +416,8 @@ mod tests {
         before.run("track.new", serde_json::json!({"count": 1, "format": "mono", "name": "Vox"})).unwrap();
         before.close_autosave();
         let left = autosave::leftovers(&root);
-        let session = before.latest_autosave().unwrap();
+        // Take away the verified document selected by Recover, not its flat mirror.
+        let session = left[0].dir.join(format!("version-{:016}", left[0].number())).join("session.scraft");
         let away = dir.path().join("away.scraft");
         std::fs::rename(&session, &away).unwrap();
         let mut app = app();
