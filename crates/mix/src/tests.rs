@@ -1475,10 +1475,74 @@ fn nan_from_an_instrument_or_a_master_insert_is_contained() {
     assert_eq!(eng.meters[&b].plugin_failures, PluginFailures::default());
     let m = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
     s.track_mut(m).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.nan"));
+    let failed = |eng: &MixEngine, s: &Session, bus| eng.failed_plugins(s, bus, Range::new(0, 4096));
     eng.adopt(nan(m, 0, 2));
     assert_eq!(render_block(&mut eng, &s, 512), 0.0);
     assert_eq!(eng.meters[&m].plugin_failures, PluginFailures { count: 1, last: 0 });
     assert_eq!(render_block(&mut eng, &s, 1024), only_b);
+    assert_eq!(failed(&eng, &s, None), [(synth, INSTRUMENT_SLOT), (m, 0)]);
+    // Muted, the synth is heard only by a send before its fader.
+    s.track_mut(synth).unwrap().mixer.mute = true;
+    render_block(&mut eng, &s, 1536);
+    assert_eq!(failed(&eng, &s, None), [(m, 0)]);
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    s.track_mut(synth).unwrap().mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+    let send = |s: &mut Session, change: fn(&mut soundcraft_model::SendSlot)| change(s.track_mut(synth).unwrap().mixer.sends[0].as_mut().unwrap());
+    send(&mut s, |x| x.pre_fader = true);
+    render_block(&mut eng, &s, 2048);
+    assert_eq!(failed(&eng, &s, Some(bus)), [], "a new send is all the way down");
+    send(&mut s, |x| x.level_db = 0.0);
+    assert_eq!(failed(&eng, &s, None), [(m, 0)], "nothing plays the bus");
+    assert_eq!(failed(&eng, &s, Some(bus)), [(synth, INSTRUMENT_SLOT)], "the master fader comes after the busses");
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    render_block(&mut eng, &s, 2560);
+    assert_eq!(failed(&eng, &s, None), [(synth, INSTRUMENT_SLOT), (m, 0)]);
+    s.track_mut(aux).unwrap().mixer.volume_db = -144.0;
+    assert_eq!(failed(&eng, &s, None), [(m, 0)], "a fader all the way down");
+    // Its VCA master and trim automation add to it before silence is decided.
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.vca = Some(vca.0);
+    s.track_mut(vca).unwrap().mixer.volume_db = 12.0;
+    let all = [(synth, INSTRUMENT_SLOT), (m, 0)];
+    assert_eq!(failed(&eng, &s, None), all, "the VCA lifts it");
+    for t in [aux, vca] {
+        s.track_mut(t).unwrap().mixer.volume_db = -80.0;
+    }
+    assert_eq!(failed(&eng, &s, None), [(m, 0)], "-160 dB together");
+    let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
+    s.track_mut(aux).unwrap().lane_mut(&trim).points =
+        [(0, 0.0), (100, 30.0), (200, 0.0)].map(|(at, value)| soundcraft_model::AutomationPoint { at, value }).into();
+    assert_eq!(failed(&eng, &s, None), all, "trim lifts it for a while");
+    for (range, heard) in [((200, 4096), &all[1..]), ((0, 40), &all[1..]), ((60, 90), &all[..]), ((110, 4096), &all[..])] {
+        assert_eq!(eng.failed_plugins(&s, None, Range::new(range.0, range.1)), heard, "{range:?}");
+    }
+    s.track_mut(vca).unwrap().inactive = true;
+    s.track_mut(aux).unwrap().lane_mut(&trim).points.clear();
+    assert_eq!(failed(&eng, &s, None), all, "the mixer leaves an inactive VCA out");
+    // A master turned all the way down lets nothing through, and doesn't touch the busses.
+    s.track_mut(m).unwrap().mixer.volume_db = -144.0;
+    assert_eq!((failed(&eng, &s, None), failed(&eng, &s, Some(bus))), (vec![], vec![(synth, INSTRUMENT_SLOT)]));
+    s.track_mut(m).unwrap().mixer.volume_db = 0.0;
+    s.track_mut(vca).unwrap().mixer.volume_db = 0.0;
+    s.track_mut(aux).unwrap().mixer.volume_db = 0.0;
+    s.track_mut(aux).unwrap().mixer.mute = true;
+    render_block(&mut eng, &s, 3072);
+    assert_eq!(failed(&eng, &s, None), [(m, 0)]);
+    // A muted send counts again once a mute lane is read, and not by a lane the mixer skips.
+    let heard = [(synth, INSTRUMENT_SLOT)];
+    send(&mut s, |x| x.mute = true);
+    assert_eq!(failed(&eng, &s, Some(bus)), []);
+    s.track_mut(synth).unwrap().lane_mut(&AutoParam::SendMute(0)).points.push(soundcraft_model::AutomationPoint { at: 0, value: 0.0 });
+    assert_eq!(failed(&eng, &s, Some(bus)), heard);
+    s.busses.iter_mut().find(|b| b.id == bus).unwrap().format = ChannelFormat::Ambisonics(1);
+    assert_eq!(failed(&eng, &s, Some(bus)), [], "the mixer reads no mute lane into an ambisonic bus");
+    s.busses.iter_mut().find(|b| b.id == bus).unwrap().format = ChannelFormat::Stereo;
+    s.track_mut(synth).unwrap().mixer.automation_mode = soundcraft_model::AutomationMode::Off;
+    assert_eq!(failed(&eng, &s, Some(bus)), []);
+    // The mixer plays no send to the main mix.
+    send(&mut s, |x| (x.mute, x.target) = (false, Route::Main));
+    assert_eq!(failed(&eng, &s, None), [(m, 0)]);
 }
 
 #[test]
@@ -2557,6 +2621,115 @@ fn playback_keeps_its_render_buffers_where_they_are() {
         assert_eq!(places(&eng), before, "block {b}");
     }
     assert_eq!(most_held, 12, "the notes sounded after the first blocks");
+}
+
+fn knob(s: &mut Session, param: &str, value: f32) {
+    s.tracks[0].mixer.inserts[0].as_mut().unwrap().params.insert(param.into(), value);
+}
+
+/// In realtime use a strip has room for what an edit asks of it during playback: a knob and automation of a plugin
+/// that had none, a first pre-fader send, and delay compensation for a plugin that got later.
+#[test]
+fn first_edits_of_a_track_need_no_new_buffers_in_realtime_use() {
+    let mut s = Session::default();
+    let bus = s.add_bus("fx", ChannelFormat::Stereo);
+    let [a, b] = [(); 2].map(|()| s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None));
+    s.track_mut(a).unwrap().mixer.inserts[0] = Some(Insert::new("compressor"));
+    s.track_mut(b).unwrap().mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let mut out = vec![vec![0.0; 512]; 2];
+    let mut at = 0;
+    let mut render = |eng: &mut MixEngine, s: &Session| {
+        for _ in 0..4 {
+            eng.render(s, at, 512, &mut out);
+            at += 512;
+        }
+        places(eng)
+    };
+    let before = render(&mut eng, &s);
+    let latency = eng.strips[&b].align.len;
+    let edits: [(&str, fn(&mut Session)); 4] = [
+        ("a knob", |s| knob(s, "threshold", -30.0)),
+        ("a lane", |s| s.tracks[0].lane_mut(&AutoParam::Plugin { slot: 0, param: "ratio".into() }).set_point(0, 3.0)),
+        ("a pre-fader send", |s| s.tracks[1].mixer.sends[0].as_mut().unwrap().pre_fader = true),
+        ("lookahead", |s| knob(s, "lookahead", 10.0)),
+    ];
+    for (what, edit) in edits {
+        edit(&mut s);
+        assert_eq!(render(&mut eng, &s), before, "{what}");
+    }
+    assert!(eng.strips[&b].align.len > latency, "the other track waits for the lookahead");
+}
+
+/// Parts made ahead are the ones the engine would make itself: the same edits sound the same with and without them.
+#[test]
+fn parts_made_ahead_sound_like_the_engines_own() {
+    let mut s = Session::default();
+    let bus = s.add_bus("fx", ChannelFormat::Stereo);
+    let noise = (0..96_000_u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 16) as f32 / 65_536.0 - 0.5).collect();
+    s.pool.insert(SourceId(904), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![noise] })));
+    let add = |s: &mut Session| {
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let cid = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "x", SourceId(904), 0, 0, 96_000));
+        t
+    };
+    let first = add(&mut s);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    let mut engines = [(); 2].map(|()| {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng
+    });
+    let mut maker = PartsMaker::default();
+    let mut second = None;
+    for step in 0..60_i64 {
+        match step {
+            10 => s.track_mut(first).unwrap().mixer.inserts[0] = Some(Insert::new("compressor")),
+            15 => second = Some(add(&mut s)),
+            20 => s.track_mut(first).unwrap().mixer.output = Route::Bus(bus),
+            25 => s.track_mut(aux).unwrap().mixer.inserts[2] = Some(Insert::new("room_reverb")),
+            35 => s.track_mut(first).unwrap().mixer.inserts[0] = Some(Insert::new("pitch_shifter")),
+            45 => s.tracks.retain(|t| Some(t.id) != second),
+            _ => {}
+        }
+        if let Some((parts, now)) = maker.parts(&s, 48_000.0, 512, &[], &[]) {
+            assert!(engines[0].offer(parts).is_none());
+            maker = now;
+        }
+        let [with, without] = [0, 1].map(|i| {
+            let mut out = vec![vec![0.0; 512]; 2];
+            engines[i].render(&s, step * 512, 512, &mut out);
+            out
+        });
+        assert!(with.iter().flatten().any(|x| *x != 0.0));
+        assert_eq!(with, without, "block {step}");
+        engines[0].take_offered(&mut offers());
+    }
+    assert_eq!(engines[0].parts_made_here(), 0);
+    assert!(engines[1].parts_made_here() > 0);
+}
+
+/// An engine that was offered more than it keeps gives the parts back and goes on with its own.
+#[test]
+fn an_engine_with_too_many_offers_makes_its_own_parts() {
+    let mut s = Session::default();
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let mut maker = PartsMaker::default();
+    let mut refused = 0;
+    for _ in 0..MAX_OFFERS + 3 {
+        s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let (parts, now) = maker.parts(&s, 48_000.0, 512, &[], &[]).unwrap();
+        refused += usize::from(eng.offer(parts).is_some());
+        maker = now;
+    }
+    assert!(refused > 0);
+    eng.render(&s, 0, 512, &mut [vec![0.0; 512], vec![0.0; 512]]);
+    assert_eq!(eng.strips.len(), s.tracks.len());
+    assert!(eng.parts_made_here() > 0);
 }
 
 /// Every edit is followed by a re-sync on the audio thread: a fader move keeps the processing

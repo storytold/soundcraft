@@ -1,11 +1,11 @@
 use super::bundle::save_session_bundle;
 #[cfg(test)]
 use super::import::add_source;
-use super::import::{MAX_IMPORT_SAMPLES, at_rate, relink_videos};
+use super::import::{MAX_IMPORT_SAMPLES, at_rate, relink_videos_saved_to};
 use super::overviews::Overviews;
 use super::{
     Arc, Engine, EngineError, OsStr, Path, PathBuf, Result, Session, Source, SourceAudio, file_key, read_file, read_session_text, stored_path,
-    write_session,
+    write_session, write_session_at,
 };
 
 /// Save the session to `path` (a `.scraft` file). Audio that only exists in memory is written
@@ -179,19 +179,40 @@ pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
 /// File › Save Session Copy In: a normal session folder that does not rename, retarget or
 /// clean the session that stays open.
 pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, false).map(|(_, n, _)| n)
+    save_session_copy_to(e, super::session_file(path))
+}
+
+/// Save to the same resolved name checked by the command, including an extensionless file that
+/// may disappear between the replace confirmation and the write.
+pub(crate) fn save_session_copy_to(e: &Engine, file: PathBuf) -> Result<usize> {
+    let bad = |message: &str| EngineError::BadParams("session.save_copy".into(), message.into());
+    crate::file_access::check_write(&file).map_err(EngineError::Io)?;
+    // Traversal under a missing folder may acquire a different meaning when the writer creates
+    // it; refuse ambiguous paths before creating any directories. An existing alias is resolved
+    // normally by the destination comparison.
+    if file.components().any(|c| matches!(c, std::path::Component::ParentDir)) && file.parent().is_some_and(|parent| !super::folder_resolves(parent))
+    {
+        return Err(bad("choose a destination without parent traversal through a missing folder"));
+    }
+    if let Some(open) = e.path.as_deref().map(Path::new)
+        && (super::same_save_destination(open, &file) || super::same_save_destination(open, &file.with_extension("scraft.tmp")))
+    {
+        return Err(bad("choose a destination other than the open session"));
+    }
+    write_session_at(e.session(), file, false).map(|(_, n, _)| n)
 }
 
 /// Open a `.scraft` session and decode its audio files (files that are missing or were cut short are reported,
 /// not fatal).
 pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String>> {
     let path = path.as_ref();
-    open_session_linked(e, path, path)
+    open_session_linked(e, path, path, None)
 }
 
 /// [`open_session`], following the media paths in it as if they were stored in the session file
 /// `links` (crash recovery: the session written beside the autosave, its paths from the original).
-pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> Result<Vec<String>> {
+/// `origin` is the session file it is saved to, for the full paths [`followed_from`] takes from it.
+pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path, origin: Option<&Path>) -> Result<Vec<String>> {
     let text = read_session_text(path)?;
     let mut s = Session::from_json(&text).map_err(|err| EngineError::Io(err.to_string()))?;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -205,7 +226,8 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
     let mut order: Vec<_> = s.sources.iter_mut().collect();
     order.sort_by_key(|x| !samples.contains(&x.id));
     for src in order {
-        match reader.read(src, links, samples.contains(&src.id)) {
+        let from = followed_from(&src.path, links, origin);
+        match reader.read(src, from, samples.contains(&src.id)) {
             Ok(audio) => {
                 missing.extend(cut_short(src, &audio));
                 s.pool.insert(src.id, audio);
@@ -213,7 +235,7 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
             Err(err) => missing.push(err),
         }
     }
-    missing.extend(relink_videos(&mut s, links));
+    missing.extend(relink_videos_saved_to(&mut s, links, origin));
     s.folder = Some(dir);
     e.replace_session(s);
     // Save writes back to `e.path`, which is text: a session at a name that isn't valid Unicode
@@ -223,6 +245,13 @@ pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> 
         e.message(format!("missing media: {m}"));
     }
     Ok(missing)
+}
+
+/// The session file to follow the stored path `stored` from: `links`, or `origin` for a full path that
+/// only opens from there. Full paths are followed onto the network share of the session file alone, and
+/// after Undo past a Save As the session being saved to can be on another share than `links`.
+pub(crate) fn followed_from<'a>(stored: &str, links: &'a Path, origin: Option<&'a Path>) -> &'a Path {
+    origin.filter(|o| Path::new(stored).is_absolute() && stored_path(stored, links).is_err() && stored_path(stored, o).is_ok()).unwrap_or(links)
 }
 
 /// Decode one source's audio file at the session rate.
@@ -280,6 +309,9 @@ pub(crate) struct SourceReader {
     overviews: Option<Overviews>,
     #[cfg(any(unix, windows))]
     finder: super::managed::Finder,
+    /// This computer's Media Folders, also where `finder` leaves the search for later.
+    #[cfg(any(unix, windows))]
+    folders: super::managed::Settings,
     /// The verified recordings read so far, by the path and digest saved for them.
     #[cfg(any(unix, windows))]
     recordings: std::collections::HashMap<(String, Option<[u8; 32]>), Vec<(Source, Found)>>,
@@ -298,6 +330,8 @@ impl SourceReader {
             overviews: None,
             #[cfg(any(unix, windows))]
             finder: super::managed::Finder::new(e),
+            #[cfg(any(unix, windows))]
+            folders: e.media_catalog.clone(),
             #[cfg(any(unix, windows))]
             recordings: Default::default(),
         }
@@ -348,6 +382,8 @@ impl SourceReader {
             return Err("unverified MXF recording: scan Media Folders to resolve it".into());
         }
         let why = match &saved {
+            // The session's own audio beside it is used wherever it is; a linked recording was on the drive.
+            Ok(path) if linked(src) && self.folders.left_behind(path) => format!("{}: its drive isn't connected", path.display()),
             Ok(path) => match if unresolved { self.finder.load_candidate(src, path, None, want) } else { load_source(src, path, want) } {
                 Ok(loaded) => {
                     if unresolved && let Some(identity) = &src.media_identity {
@@ -2073,7 +2109,7 @@ mod save_tests {
 
 #[cfg(test)]
 mod open_tests {
-    use super::super::{AudioBuffer, ChannelFormat, Clip, EncodeOptions, Engine, FileFormat, SourceId, TrackKind};
+    use super::super::{AudioBuffer, ChannelFormat, Clip, EncodeOptions, Engine, FileFormat, SourceId, TrackKind, relink_videos};
     use super::*;
     use serde_json::json;
 
@@ -2311,4 +2347,27 @@ mod pipe_tests {
         assert_eq!(opened.unwrap(), [fifo.display().to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn save_session_copy_writes_the_exact_checked_extensionless_path() {
+    // The extensionless file is chosen while it exists. If it disappears before writing, the
+    // normal path resolver would otherwise redirect this copy over the open .scraft file.
+    let dir = std::env::temp_dir().join(format!("soundcraft-copy-resolved-path-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let open = dir.join("Song.scraft");
+    let extensionless = dir.join("Song");
+    let mut e = Engine::default();
+    save_session(&mut e, open.to_str().unwrap()).unwrap();
+    let before = std::fs::read(&open).unwrap();
+    std::fs::write(&extensionless, b"old copy").unwrap();
+    let resolved = super::session_file(extensionless.to_str().unwrap());
+    assert_eq!(resolved, extensionless);
+    std::fs::remove_file(&extensionless).unwrap();
+    assert_eq!(super::session_file(extensionless.to_str().unwrap()), open);
+    save_session_copy_to(&e, resolved).unwrap();
+    assert!(extensionless.is_file());
+    assert_eq!(std::fs::read(&open).unwrap(), before);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

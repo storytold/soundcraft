@@ -388,6 +388,37 @@ fn saving_missing_audio_from_a_folder_that_is_not_unicode_is_refused() {
 }
 
 #[test]
+fn session_open_refuses_to_discard_unsaved_changes() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-open-dirty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+    let mut e = Engine::default();
+    e.execute("session.save_as", &json!({"path": path})).unwrap();
+    e.execute("track.new", &json!({"count": 1, "name": "Keys", "format": "mono"})).unwrap();
+    assert!(e.is_dirty());
+
+    let err = e.execute("session.open", &json!({"path": path})).unwrap_err();
+    assert!(err.to_string().contains("unsaved changes"), "{err}");
+    assert!(e.is_dirty());
+    assert_eq!(e.session().tracks.len(), 1, "the dirty session must not have been replaced");
+
+    for malformed in [json!("true"), json!(1), json!(null)] {
+        let err = e.execute("session.open", &json!({"path": path, "replace": malformed})).unwrap_err().to_string();
+        assert!(err.contains("`replace` must be true or false"), "{err}");
+        assert!(e.is_dirty());
+        assert_eq!(e.session().tracks.len(), 1, "a malformed `replace` must not have replaced the dirty session");
+    }
+
+    e.execute("session.open", &json!({"path": path, "replace": true})).unwrap();
+    assert!(!e.is_dirty());
+    assert_eq!(e.session().tracks.len(), 0);
+    // A clean session opens whatever `replace` holds: the flag only matters when there is something to discard.
+    e.execute("session.open", &json!({"path": path, "replace": "true"})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn saving_a_session_without_audio_creates_its_folder() {
     let dir = std::env::temp_dir().join(format!("soundcraft-new-folder-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -613,6 +644,50 @@ fn import_surround_creates_a_matching_track() {
             }
         }
     }
+}
+
+#[test]
+fn an_imported_file_gets_a_track_with_the_speakers_it_names() {
+    let imported = |mask: u32, channels: usize| {
+        let layout = craft_audio::ChannelLayout::from_mask_and_channels(mask, u16::try_from(channels).unwrap());
+        let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 32]; channels] };
+        let bytes = craft_audio::encode(&buf, &EncodeOptions::default().with_layout(layout)).unwrap();
+        let mut e = Engine::default();
+        crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, None, 0).unwrap();
+        e.session().tracks[0].format
+    };
+    // A WAV file names one speaker per channel, except those of Ambisonics and the .6 beds. 6.1 is
+    // also what seven channels without names are read as, so it isn't taken at its word.
+    let named = |f: &ChannelFormat| f.channel_mask().count_ones() as usize == f.channels() && *f != ChannelFormat::Surround61;
+    for format in ChannelFormat::ALL.into_iter().filter(named) {
+        assert_eq!(imported(format.channel_mask(), format.channels()), format, "as a bounce in this format is written");
+    }
+    // A bed with its surrounds named as sides is no format of its own, with or without heights.
+    assert_eq!(imported(0x60F, 6), ChannelFormat::Surround51);
+    assert_eq!(imported(0x560F, 8), ChannelFormat::Atmos512);
+    assert_eq!(imported(0x2_D60F, 10), ChannelFormat::Atmos514);
+}
+
+/// Export Clips and Save name a file's speakers from its channel count alone: seven are named as 6.1.
+#[test]
+fn a_7_0_clip_comes_back_as_7_0() {
+    let dir = std::env::temp_dir().join(format!("sc-7-0-back-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let layout = craft_audio::ChannelLayout::from_mask(ChannelFormat::Surround70.channel_mask());
+    let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 4_800]; 7] };
+    std::fs::write(dir.join("bed.wav"), craft_audio::encode(&buf, &EncodeOptions::default().with_layout(layout)).unwrap()).unwrap();
+    let mut e = Engine::default();
+    let clip = e.execute("file.import_audio", &json!({"path": dir.join("bed.wav")})).unwrap()["imported"][0]["clip"].clone();
+    e.execute("file.export_clips", &json!({"dir": dir.join("Out"), "clips": [clip]})).unwrap();
+    e.execute("session.save_as", &json!({"path": dir.join("Song.scraft")})).unwrap();
+    for folder in ["Out", "Audio Files"] {
+        let file = std::fs::read_dir(dir.join(folder)).unwrap().next().unwrap().unwrap().path();
+        e.execute("file.import_audio", &json!({"path": file})).unwrap();
+    }
+    let formats: Vec<_> = e.session().tracks.iter().map(|t| t.format).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(formats, [ChannelFormat::Surround70; 3], "the import, its export, its file in the session");
 }
 
 #[test]
@@ -972,7 +1047,7 @@ fn a_long_import_gets_another_name_than_a_missing_file() {
         let large = large.or_else(|| crate::io::LargeImport::for_session(&e, None));
         e.offer_import(crate::io::decode_import_into(&flac, 48_000, large.as_ref()).unwrap());
         e.execute("file.import_audio", &json!({"path": flac})).unwrap();
-        crate::io::save_session_copy(&e, &path).unwrap();
+        crate::io::save_session(&mut e, &path).unwrap();
         assert!(!missing.exists());
     }
     drop(_limit);
