@@ -244,32 +244,24 @@ fn pick_input_config(configs: &[cpal::SupportedStreamConfigRange], rate: u32) ->
         .map(|(_, _, config)| config)
 }
 
-/// The input configuration for `device`: at the chosen rate when the device offers it, so input
-/// and output run together (the best format first, then the most channels), else the device's
-/// default input configuration in a format the callbacks decode.
-fn input_config(device: &cpal::Device, audio: &crate::AudioConfig) -> Result<(cpal::SupportedStreamConfig, cpal::SampleFormat), String> {
+/// The input configuration the recorder opens, which the routing menu also uses for its width:
+/// at the chosen rate when the device offers it, so input and output run together (the best
+/// format first, then the most channels); else the device default in a format these callbacks
+/// decode.
+pub(crate) fn input_config(device: &cpal::Device, audio: &crate::AudioConfig) -> Result<cpal::SupportedStreamConfig, String> {
     use cpal::traits::DeviceTrait;
     let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_input_configs().map(|configs| configs.collect()).unwrap_or_default();
-    let at_rate = audio.sample_rate.and_then(|r| pick_input_config(&configs, r));
-    let cfg = match at_rate {
-        Some(c) => c,
-        None => {
-            let d = device.default_input_config().map_err(|e| e.to_string())?;
-            // cpal 0.18's default can name a format these callbacks do not decode (I24, F64);
-            // open the same rate and channels in a format they do.
-            if crate::devices::format_rank(d.sample_format()).is_some() {
-                d
-            } else {
-                crate::devices::supported_format_config(&configs, d.sample_rate(), d.channels())
-                    .ok_or_else(|| format!("unsupported input sample format {:?}", d.sample_format()))?
-            }
-        }
-    };
-    let format = cfg.sample_format();
-    if crate::devices::format_rank(format).is_none() {
-        return Err(format!("unsupported input sample format {format:?}"));
+    if let Some(config) = audio.sample_rate.and_then(|rate| pick_input_config(&configs, rate)) {
+        return Ok(config);
     }
-    Ok((cfg, format))
+    let default = device.default_input_config().map_err(|e| e.to_string())?;
+    if crate::devices::format_rank(default.sample_format()).is_some() {
+        return Ok(default);
+    }
+    // cpal 0.18's default can name a format these callbacks do not decode (I24, F64); open the
+    // same rate and channels in a format they do.
+    crate::devices::supported_format_config(&configs, default.sample_rate(), default.channels())
+        .ok_or_else(|| format!("unsupported input sample format {:?}", default.sample_format()))
 }
 
 /// An input stream (not yet started) on `device` with its capture ring and monitor, at the chosen
@@ -278,8 +270,8 @@ fn open_input(
     device: &cpal::Device,
     audio: &crate::AudioConfig,
     cfg: &cpal::SupportedStreamConfig,
-    format: cpal::SampleFormat,
 ) -> Result<(cpal::Stream, Arc<Shared>, Arc<InputRing>, cpal::StreamConfig), String> {
+    let format = cfg.sample_format();
     let mut config = cfg.config();
     let want = crate::devices::runnable_buffer(device, audio.buffer_size, config.sample_rate);
     config.buffer_size = crate::devices::buffer_size(want, cfg.buffer_size());
@@ -337,8 +329,8 @@ impl Recorder {
                     log::warn!("cannot open audio input {}: {e}", crate::devices::device_name(device).unwrap_or_default());
                 })
             },
-            |device, (cfg, format)| {
-                let opened = open_input(device, audio, cfg, *format).and_then(|opened| opened.0.play().map(|()| opened).map_err(|e| e.to_string()));
+            |device, cfg| {
+                let opened = open_input(device, audio, cfg).and_then(|opened| opened.0.play().map(|()| opened).map_err(|e| e.to_string()));
                 opened.map(|opened| (opened, crate::devices::buffer_range(cfg.buffer_size()))).inspect_err(|e| {
                     log::warn!("cannot start audio input {}: {e}", crate::devices::device_name(device).unwrap_or_default());
                 })

@@ -141,7 +141,7 @@ pub(crate) fn refuse_missing_clip(s: &Session, cmd: &str, c: &Clip) -> Result<()
 }
 
 /// [`refuse_missing_clip`] for every clip of `track` heard in `range`.
-pub(crate) fn refuse_missing_audio(s: &Session, cmd: &str, track: TrackId, range: Range) -> Result<()> {
+fn refuse_missing_audio(s: &Session, cmd: &str, track: TrackId, range: Range) -> Result<()> {
     let clips = s.track(track).map_or(&[][..], |t| t.clips());
     clips.iter().filter(|c| !c.muted && c.range().overlaps(&range)).try_for_each(|c| refuse_missing_clip(s, cmd, c))
 }
@@ -314,6 +314,31 @@ fn move_curve(lane: &mut AutomationLane, moves: &[(Samples, Samples)]) {
     lane.points = moved;
 }
 
+/// The curves of the two panners of a stereo track that place its sound as `lane`, the curve of the one panner of a mono
+/// instrument, does.
+fn stereo_pan_lanes(lane: &AutomationLane) -> [AutomationLane; 2] {
+    let mut lanes = [0, 1].map(|side| AutomationLane { param: AutoParam::Pan(side), points: Vec::new(), ..*lane });
+    let mut add = |at: Samples, pan: f32| {
+        for (lane, value) in lanes.iter_mut().zip(soundcraft_mix::mono_instrument_pan(pan)) {
+            lane.points.push(AutomationPoint { at, value });
+        }
+    };
+    let mut last: Option<&AutomationPoint> = None;
+    for p in &lane.points {
+        // Of the two, one stands still on each side of the middle, so there is a corner where the one panner crosses it:
+        // between two samples, which both keep their values.
+        if let Some(from) = last.replace(p).filter(|from| from.value * p.value < 0.0) {
+            let share = f64::from(from.value) / (f64::from(from.value) - f64::from(p.value));
+            let at = from.at.saturating_add((p.at.saturating_sub(from.at) as f64 * share) as Samples);
+            for at in [at, at.saturating_add(1)].into_iter().filter(|at| from.at < *at && *at < p.at) {
+                add(at, lane.value_at(at, 0.0));
+            }
+        }
+        add(p.at, p.value);
+    }
+    lanes
+}
+
 /// Commit a track's inserts into a new audio track (Track › Commit). Plugins that drop out of the
 /// render are added to `failed`.
 pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) -> Result<Option<TrackId>> {
@@ -340,11 +365,13 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
     let too_long = || EngineError::BadParams("track.commit".into(), format!("`{}` is too long to commit within the offline render limit", tr.name));
     let end = end.checked_add(s.sample_rate.samples(2.0)).ok_or_else(too_long)?;
     let frames = usize::try_from(end).map_err(|_| too_long())?;
-    // The shared renderer uses a stereo main mix for mono, then folds it back to mono.
+    // The shared renderer uses a stereo main mix for a mono track, too, and may fold it back to mono.
     // Reject requests it would truncate before rendering or replacing the source track.
     if frames > soundcraft_mix::MAX_RENDER_SAMPLES / fmt.channels().max(2) {
         return Err(too_long());
     }
+    // An instrument plays in stereo on a mono track, too.
+    let fmt = soundcraft_mix::strip_processing_format(tr, fmt.channels());
     let range = Range::new(0, end);
     refuse_missing_audio(s, "track.commit", t, range)?;
     // An insert that is off or bypassed isn't heard, so its sample isn't needed.
@@ -365,12 +392,18 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
         return Err(EngineError::Io("track commit did not render the complete channel format and range".into()));
     }
     let name = format!("{}.cm", tr.name);
-    let (mixer, mut automation) = (tr.mixer.clone(), tr.automation.clone());
+    let (mut mixer, mut automation) = (tr.mixer.clone(), tr.automation.clone());
     automation.retain(|lane| !matches!(lane.param, AutoParam::Plugin { slot, .. } if slot != u8::MAX));
     // The mixer reads a curve where its sound comes from on the timeline (docs/send-automation.md). Where the clip is
     // late against the timeline it can't tell that any more, so the points go with the sound.
     for lane in &mut automation {
         move_curve(lane, &late);
+    }
+    if fmt.channels() > tr.channels() {
+        mixer.pan = soundcraft_mix::mono_instrument_pan(mixer.pan.first().copied().unwrap_or(0.0)).to_vec();
+        let pan = automation.iter().find(|lane| lane.param == AutoParam::Pan(0)).map(stereo_pan_lanes);
+        automation.retain(|lane| !matches!(lane.param, AutoParam::Pan(_)));
+        automation.extend(pan.into_iter().flatten());
     }
     let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
     let s = e.session_mut();
