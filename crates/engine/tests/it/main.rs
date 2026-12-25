@@ -43,6 +43,7 @@ mod playlist_copies;
 mod plugin_presets;
 mod processing_keeps_crossfades;
 mod random_edits;
+mod random_session;
 mod record_safe;
 mod recording;
 mod selection_repeat;
