@@ -433,3 +433,14 @@ fn a_copy_cut_between_two_ticks_restores_only_what_it_showed() {
     restore(&mut e, &copy);
     assert_eq!(heard(&e, track), [(60, 20)]);
 }
+
+/// The part ends five samples after the second note starts, so its copy plays that note, also once restored.
+#[test]
+fn a_note_in_the_last_tick_of_a_copy_comes_back() {
+    let (mut e, track, _) = quantized_take(&[(60, 20), (62, 1950)]);
+    e.execute("edit.copy_to_new_playlist", &json!({"tracks": [track], "start": at(0), "end": at(1920) + 5})).unwrap();
+    assert_eq!(heard(&e, track), [(60, 0), (62, 1920)]);
+    let copy = clip_ids(&e, track);
+    restore(&mut e, &copy);
+    assert_eq!(heard(&e, track), [(60, 20), (62, 1920)]);
+}

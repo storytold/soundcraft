@@ -669,7 +669,12 @@ pub(crate) fn copied_performances(s: &Session, track: TrackId, range: Range, par
         if end < clip.end()
             && let ClipContent::Midi { sequence } = &part.content
         {
-            let cut = t.ticks(end).saturating_sub(t.ticks(start));
+            let from = t.ticks(start);
+            let mut cut = t.ticks(end).saturating_sub(from);
+            // The tick the part ends in still plays when it starts before the end.
+            if t.tempo.tick_to_samples(from.saturating_add(cut), t.sr) < end {
+                cut = cut.saturating_add(1);
+            }
             let shown = shown_starts(&played, sequence, &[cut]);
             for (n, &at) in played.notes.iter_mut().zip(&shown).filter(|(n, _)| n.start >= 0) {
                 if at < cut {
