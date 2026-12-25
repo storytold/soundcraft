@@ -173,6 +173,21 @@ fn a_device_that_stops_again_is_told_again() {
     assert_eq!(told(ExtraState::NotAnswering), []);
     assert_eq!(told(ExtraState::Playing), []);
     assert_eq!(told(ExtraState::Lost), [ExtraState::Lost]);
+    assert_eq!(told(ExtraState::Playing), []);
+    // Its last outputs were silent, now all of them are.
+    assert_eq!(told(ExtraState::Narrow), [ExtraState::Narrow]);
+    assert_eq!(told(ExtraState::Lost), [ExtraState::Lost]);
+}
+
+/// A choice that is turned down takes no outputs from the next one, and outputs without a device are known.
+#[test]
+fn a_device_that_is_turned_down_blocks_no_other() {
+    let extra = |device: &str, first, channels| ExtraOutput { device: device.into(), first, channels };
+    let cfg = AudioConfig { extra_outputs: vec![extra("2-4", 1, 3), extra("3-4", 2, 2), extra("7-8", 6, 2)], ..Default::default() };
+    let extras = Extras::new("WASAPI", &cfg, 2);
+    assert_eq!(extras.status().iter().map(|s| s.state).collect::<Vec<_>>(), [ExtraState::Taken, ExtraState::Opening, ExtraState::Opening]);
+    assert!(extras.have(2, 0..4) && extras.have(2, 6..8));
+    assert!(!extras.have(2, 4..6) && !extras.have(2, 3..7), "no device plays 5 and 6");
 }
 
 #[test]

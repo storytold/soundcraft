@@ -431,6 +431,12 @@ impl Player {
         self.extras.status()
     }
 
+    /// Whether each hardware output of `outputs`, from 0, belongs to an output device: the numbers of
+    /// a further device that was removed stay free.
+    pub fn has_outputs(&self, outputs: std::ops::Range<usize>) -> bool {
+        self.extras.have(usize::from(self.main_device_channels), outputs)
+    }
+
     /// The further output devices that leave outputs silent, each told once.
     pub fn extra_trouble(&self) -> Vec<extra::ExtraStatus> {
         self.extras.trouble()

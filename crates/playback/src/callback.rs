@@ -19,8 +19,9 @@ pub(crate) struct Fault {
     pub(crate) gone: AtomicBool,
     /// Blocks so far, to tell a device that stopped asking for audio.
     pub(crate) beats: std::sync::atomic::AtomicU64,
-    /// The UI has been told.
+    /// The UI has been told that the output ended for good, and of the stall it is in now.
     reported: AtomicBool,
+    stall_reported: AtomicBool,
     /// One more than `beats` when the device was last found stalled; 0 before that.
     stalled_at: std::sync::atomic::AtomicU64,
     /// Underruns the device reported, callbacks that overran their buffer period, and the worst
@@ -57,15 +58,16 @@ impl Fault {
             && self.stalled_at.load(Ordering::Relaxed) != self.beats.load(Ordering::Relaxed) + 1
     }
 
-    /// What stopped the output, once.
+    /// What stopped the output, once. A stall may pass, so each one is told, and an end after it too.
     pub(crate) fn trouble(&self, stalled: bool) -> Option<OutputTrouble> {
+        let told = self.stall_reported.swap(stalled, Ordering::Relaxed);
         let trouble = if self.failed.load(Ordering::Relaxed) {
             OutputTrouble::Bug
         } else if self.gone.load(Ordering::Relaxed) {
             OutputTrouble::Gone
         } else if stalled {
             self.stalled_at.store(self.beats.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
-            OutputTrouble::Stalled
+            return (!told).then_some(OutputTrouble::Stalled);
         } else {
             return None;
         };

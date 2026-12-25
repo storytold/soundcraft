@@ -11,7 +11,7 @@
 use super::devices;
 use super::{Arc, AtomicU32, AtomicU64, AudioConfig, Ordering};
 use soundcraft_mix::MAX_HARDWARE_CHANNELS;
-use std::sync::atomic::{AtomicBool, AtomicU8};
+use std::sync::atomic::AtomicU8;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod reader;
@@ -69,7 +69,16 @@ pub enum ExtraState {
 impl ExtraState {
     /// Whether some of its outputs are silent.
     pub fn is_trouble(self) -> bool {
-        !matches!(self, ExtraState::Opening | ExtraState::Playing)
+        self.silent() > 0
+    }
+
+    /// How much is silent: 0 for none of its outputs, 1 for some, 2 for all.
+    fn silent(self) -> u8 {
+        match self {
+            ExtraState::Opening | ExtraState::Playing => 0,
+            ExtraState::Narrow => 1,
+            ExtraState::Unavailable | ExtraState::Lost | ExtraState::Taken | ExtraState::NotAnswering => 2,
+        }
     }
 }
 
@@ -112,23 +121,33 @@ pub(crate) struct Feed {
     state: AtomicU8,
     /// How often the reader ran out of audio.
     gaps: AtomicU64,
-    /// The user was told that this device does not play.
-    told: AtomicBool,
+    /// What the user was last told of this device ([`ExtraState::silent`]).
+    told: AtomicU8,
 }
 
 impl Feed {
     pub(crate) fn new(first: usize, channels: usize) -> Feed {
-        let channels = channels.max(1);
+        Feed::holding(FRAMES, first, channels.max(1))
+    }
+
+    /// For a device that is turned down. It gets no audio, so it keeps no room for any.
+    fn taken(first: usize) -> Feed {
+        let feed = Feed::holding(0, first, 1);
+        feed.set_state(ExtraState::Taken);
+        feed
+    }
+
+    fn holding(frames: usize, first: usize, channels: usize) -> Feed {
         Feed {
             first,
             channels,
-            samples: (0..FRAMES * channels).map(|_| AtomicU32::new(0)).collect(),
+            samples: (0..frames * channels).map(|_| AtomicU32::new(0)).collect(),
             written: AtomicU64::new(0),
             kept: AtomicU64::new(0),
             block: AtomicU32::new(0),
             state: AtomicU8::new(0),
             gaps: AtomicU64::new(0),
-            told: AtomicBool::new(false),
+            told: AtomicU8::new(0),
         }
     }
 
@@ -208,19 +227,28 @@ impl Extras {
                 continue;
             }
             let first = usize::from(wanted.first);
-            let feed = Feed::new(first, usize::from(wanted.channels));
-            let free = first >= main_channels && extras.lines.iter().all(|(o, _)| wanted.end() <= usize::from(o.first) || first >= o.end());
-            if !free {
-                feed.set_state(ExtraState::Taken);
-            }
+            // One that is turned down keeps no outputs from those after it.
+            let free = first >= main_channels && extras.playing().all(|(o, _)| wanted.end() <= usize::from(o.first) || first >= o.end());
+            let feed = if free { Feed::new(first, usize::from(wanted.channels)) } else { Feed::taken(first) };
             extras.lines.push((wanted.clone(), Arc::new(feed)));
         }
         extras
     }
 
+    /// The devices that were given their outputs.
+    fn playing(&self) -> impl Iterator<Item = &(ExtraOutput, Arc<Feed>)> {
+        self.lines.iter().filter(|(_, f)| f.state() != ExtraState::Taken)
+    }
+
     /// The feeds the main output writes.
     pub(crate) fn feeds(&self) -> Vec<Arc<Feed>> {
-        self.lines.iter().filter(|(_, f)| f.state() != ExtraState::Taken).map(|(_, f)| Arc::clone(f)).collect()
+        self.playing().map(|(_, f)| Arc::clone(f)).collect()
+    }
+
+    /// Whether each hardware output of `outputs` has a device, beside a main one of `main_channels`. Removing one of
+    /// several devices leaves a hole in the numbering.
+    pub(crate) fn have(&self, main_channels: usize, mut outputs: std::ops::Range<usize>) -> bool {
+        outputs.all(|c| c < main_channels || self.playing().any(|(o, _)| (usize::from(o.first)..o.end()).contains(&c)))
     }
 
     /// The hardware outputs there are with a main device of `main_channels`.
@@ -244,11 +272,11 @@ impl Extras {
         state
     }
 
-    /// The devices that leave outputs silent, each once until it plays again.
+    /// The devices that leave outputs silent, each once until it plays again or more of it is silent.
     pub(crate) fn trouble(&self) -> Vec<ExtraStatus> {
         let news = |(_, feed): &(ExtraOutput, Arc<Feed>)| {
-            let trouble = self.state(feed).is_trouble();
-            !feed.told.swap(trouble, Ordering::Relaxed) && trouble
+            let silent = self.state(feed).silent();
+            silent > feed.told.swap(silent, Ordering::Relaxed)
         };
         self.lines
             .iter()
@@ -264,7 +292,7 @@ impl Extras {
     pub(crate) fn open(&mut self, cfg: &AudioConfig, rate: u32, main: String) {
         self.asked = Some(std::time::Instant::now());
         let used = Arc::new(std::sync::Mutex::new(vec![main]));
-        for (output, feed) in self.lines.iter().filter(|(_, f)| f.state() != ExtraState::Taken) {
+        for (output, feed) in self.playing() {
             if Arc::strong_count(&OPENING) > MAX_OPENING {
                 log::warn!("earlier audio devices have not answered; `{}` is not asked", output.device);
                 feed.set_state(ExtraState::NotAnswering);

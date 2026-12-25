@@ -347,7 +347,7 @@ fn a_further_output_device_keeps_its_outputs_when_another_is_removed() {
 
     h.get_by_role_and_label(Role::ComboBox, "More outputs").click();
     h.run_steps(2);
-    assert!(h.query_by_label("Line 1-2 (2 ch)").is_none(), "the main device is not offered again");
+    assert!(h.query_by_label("Line 1-2 (8 ch)").is_none(), "the main device is not offered again");
     assert!(h.query_by_label("Line 5-6 (2 ch)").is_none(), "nor one that is in use");
 }
 

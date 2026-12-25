@@ -1302,6 +1302,7 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
         let name = (1..=paths.len() + busses.len() + 1).map(|index| format!("Output {index}")).find(|name| !taken(name));
         if let Some(name) = name {
             let first = (0..channels)
+                .filter(|channel| super::more_outputs::connected(app, *channel, 1))
                 .find(|channel| {
                     !paths.iter().any(|path| {
                         let first = usize::from(path.first_channel);
@@ -1368,7 +1369,12 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                     let _ = io_run(app, ui.ctx(), "setup.io", args);
                 }
                 ui.horizontal(|ui| {
-                    if channels > 0 && first - 1 + format.channels() > channels && (index != 0 || first > 1) {
+                    let fits = if index == 0 {
+                        channels == 0 || first == 1 || first - 1 + format.channels() <= channels
+                    } else {
+                        super::more_outputs::connected(app, first - 1, format.channels())
+                    };
+                    if !fits {
                         ui.label(crate::localization::text(if index == 0 { "Playing from channel 1" } else { "Unavailable" }));
                     }
                     if index != 0 && ui.small_button(crate::localization::text("Delete")).clicked() {
