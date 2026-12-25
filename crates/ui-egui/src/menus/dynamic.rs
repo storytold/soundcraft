@@ -461,7 +461,7 @@ mod tests {
         run(&mut app, &action);
         assert!(app.engine.transport.recording, "the take goes on");
         assert!(app.dialogs.open.is_none(), "no save question");
-        assert!(app.ui.status.contains("stop recording first"), "{}", app.ui.status);
+        assert_eq!(app.ui.status, "Stop recording first");
         app.engine.transport.recording = false;
         assert!(entry(&mut app).1);
         run(&mut app, &action);
