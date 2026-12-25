@@ -47,7 +47,9 @@ pub fn raise_audio_priority() -> Result<(), PriorityRefused> {
     }
     let cap = getrlimit(Resource::Rttime);
     if let Some(us) = cap.current.or(cap.maximum) {
-        return Err(PriorityRefused::Capped(us));
+        // PipeWire's library sets the cap itself, inside the program, for a user without the right:
+        // it is the right that is missing then.
+        return Err(if may_be_realtime() { PriorityRefused::Capped(us) } else { PriorityRefused::NotAllowed });
     }
     let priority = PRIORITY.try_into().map(ThreadPriority::Crossplatform).map_err(|_| PriorityRefused::Failed(0))?;
     thread_priority::set_thread_priority_and_policy(thread, priority, REALTIME).map_err(|e| match e {
@@ -56,6 +58,11 @@ pub fn raise_audio_priority() -> Result<(), PriorityRefused> {
         Error::OS(code) => PriorityRefused::Failed(code),
         _ => PriorityRefused::Failed(0),
     })
+}
+
+/// If the user's limit allows our priority. Root may have it whatever the limit says.
+fn may_be_realtime() -> bool {
+    getrlimit(Resource::Rtprio).current.is_none_or(|most| most >= u64::from(PRIORITY))
 }
 
 /// Takes back what [`raise_audio_priority`] gave the calling thread; true if it had it. Another
@@ -120,19 +127,25 @@ mod tests {
 
     #[test]
     fn a_thread_that_linux_would_end_the_program_for_stays_as_it_was() {
-        let (before, cap, asked, after) = on_a_thread(|| {
+        let (before, asked, without_the_right, after) = on_a_thread(|| {
             let now = || thread_schedule_policy_param(thread_native_id()).unwrap();
-            let (before, limit) = (now(), getrlimit(Resource::Rttime));
+            let (before, time, right) = (now(), getrlimit(Resource::Rttime), getrlimit(Resource::Rtprio));
             let minute = 60_000_000;
-            let cap = limit.maximum.map_or(minute, |most| most.min(minute));
+            let cap = time.maximum.map_or(minute, |most| most.min(minute));
             // For the whole process: the other tests here allow for a refusal.
-            setrlimit(Resource::Rttime, Rlimit { current: Some(cap), maximum: limit.maximum }).unwrap();
-            let asked = raise_audio_priority();
+            setrlimit(Resource::Rttime, Rlimit { current: Some(cap), maximum: time.maximum }).unwrap();
+            let asked = may_be_realtime().then(|| (raise_audio_priority(), Err(PriorityRefused::Capped(cap))));
+            setrlimit(Resource::Rtprio, Rlimit { current: Some(0), maximum: right.maximum }).unwrap();
+            let without_the_right = raise_audio_priority();
             let after = now();
-            setrlimit(Resource::Rttime, limit).unwrap();
-            (before, cap, asked, after)
+            setrlimit(Resource::Rtprio, right).unwrap();
+            setrlimit(Resource::Rttime, time).unwrap();
+            (before, asked, without_the_right, after)
         });
-        assert_eq!((asked, after), (Err(PriorityRefused::Capped(cap)), before));
+        if let Some((asked, capped)) = asked {
+            assert_eq!(asked, capped);
+        }
+        assert_eq!((without_the_right, after), (Err(PriorityRefused::NotAllowed), before), "the missing right is named first");
     }
 
     #[test]
