@@ -115,16 +115,30 @@ impl Opening {
 /// Runs `id`, reading the session on a worker when it opens one. Null when it is still being read:
 /// [`step`] finishes it.
 pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
-    start_opening(app, id, params, false)
+    start_opening(app, id, params, Going::Unasked)
 }
 
-/// As [`run`], for what the question about the open session's changes carries on with: only this
-/// takes the session read before the question, and the folders it was asked for with.
+/// As [`run`], for what the question about the open session's changes carries on with when they may
+/// go: only this and [`after_save`] take the session read before the question, and the folders it was
+/// asked for with.
 pub(crate) fn answer(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
-    start_opening(app, id, params, true)
+    start_opening(app, id, params, Going::WithoutSaving)
 }
 
-fn start_opening(app: &mut SoundApp, id: &str, params: Value, answering: bool) -> Result<Value, String> {
+/// As [`answer`], when the changes were saved: one made since then is asked about.
+pub(crate) fn after_save(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
+    start_opening(app, id, params, Going::Saved)
+}
+
+/// What the question about the open session's changes was answered with, if it was asked.
+#[derive(Clone, Copy, PartialEq)]
+enum Going {
+    Unasked,
+    Saved,
+    WithoutSaving,
+}
+
+fn start_opening(app: &mut SoundApp, id: &str, params: Value, going: Going) -> Result<Value, String> {
     let path = match id {
         "session.open" => params.get("path").and_then(Value::as_str).map(PathBuf::from),
         "session.revert" => app.engine.path.clone().map(PathBuf::from),
@@ -137,7 +151,7 @@ fn start_opening(app: &mut SoundApp, id: &str, params: Value, answering: bool) -
     if crate::bounce::refuses_session_switch(app) {
         return Err(app.ui.status.clone());
     }
-    let asked = app.opening.asked.take().filter(|a| answering && a.id == id && a.path == path);
+    let asked = app.opening.asked.take().filter(|a| going != Going::Unasked && a.id == id && a.path == path);
     let answered = asked.is_some();
     // Files still waiting were for an open this one takes the place of.
     if !answered {
@@ -151,9 +165,12 @@ fn start_opening(app: &mut SoundApp, id: &str, params: Value, answering: bool) -
     let now = file_access::confine(roots.as_ref(), || stamp(&path));
     let worker = held.filter(|(_, was)| Some(*was) == now).map(|(loaded, _)| already_read(loaded));
     app.opening.installed = None;
+    if going == Going::WithoutSaving {
+        // What a plugin's window still reports goes with the other changes, so it isn't a new one once the read ends.
+        app.capture_plugin_states();
+    }
     let leaving = app.engine.session_arc();
-    // (with those whose window still reports a change: it is not read before the question when the session has others)
-    let let_go = if answering { app.editor_states.iter().chain(&app.unstored_plugins).copied().collect() } else { Vec::new() };
+    let let_go = if going == Going::WithoutSaving { app.unstored_plugins.clone() } else { Vec::new() };
     app.opening.job = Some(Job { id: id.to_owned(), params, path, stamp: now, roots, leaving, progress: Arc::default(), worker, let_go });
     if let Some(done) = advance(app, QUICK) {
         if done.is_err() {
@@ -923,6 +940,41 @@ mod tests {
         settle(&mut app);
         assert_eq!(app.dialogs.open_name(), None, "asked twice");
         assert_eq!(app.engine.path.as_deref().map(Path::new), Some(saved.song().as_path()));
+    }
+
+    /// The same when the plugin's settings can be read at the answer: they go with the rest.
+    #[test]
+    fn a_change_that_can_be_read_at_the_answer_is_asked_about_once() {
+        let saved = Saved::new("asked-once-readable");
+        let (mut app, readable) = crate::tests::app_with_an_unread_change();
+        app.run("track.new", json!({"count": 1, "format": "mono", "name": "New"})).unwrap();
+        app.editor_states = std::mem::take(&mut app.unstored_plugins);
+        readable.store(true, std::sync::atomic::Ordering::Relaxed);
+        let path = saved.song().to_string_lossy().into_owned();
+        crate::dialogs::run_or_ask(&mut app, "session.open", json!({"path": path})).unwrap();
+        assert_eq!(app.dialogs.open_name(), Some("save_changes"));
+        // Don't Save.
+        app.dialogs.open = None;
+        answer(&mut app, "session.open", json!({"path": path, "replace": true})).unwrap();
+        settle(&mut app);
+        assert_eq!(app.dialogs.open_name(), None, "asked twice");
+        assert_eq!(app.engine.path.as_deref().map(Path::new), Some(saved.song().as_path()));
+    }
+
+    /// Save kept what there was. A change the plugin's window reports after it, and that can't be read, is asked about.
+    #[test]
+    fn a_change_made_after_the_save_is_asked_about() {
+        let saved = Saved::new("after-save");
+        let (mut app, readable) = crate::tests::app_with_an_unread_change();
+        let slots = app.unstored_plugins.clone();
+        readable.store(true, std::sync::atomic::Ordering::Relaxed);
+        app.run("session.save", json!({"path": saved.0.join("Mine.scraft"), "replace": true})).unwrap();
+        assert!(app.unstored_plugins.is_empty() && !app.engine.is_dirty());
+        readable.store(false, std::sync::atomic::Ordering::Relaxed);
+        app.editor_states = slots;
+        after_save(&mut app, "session.open", json!({"path": saved.song()})).unwrap();
+        settle(&mut app);
+        assert_eq!(app.dialogs.open_name(), Some("save_changes"));
     }
 
     /// The edit is in the session as the instrument's parameters: no question follows. With nothing holding it, one does.

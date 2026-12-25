@@ -1727,7 +1727,7 @@ fn run_after_save(app: &mut SoundApp, done: bool) {
     if then == "app.quit" {
         crate::opening::cancel(app);
     }
-    if let Err(e) = run_then(app, &then, params, true) {
+    if let Err(e) = run_then(app, &then, params, crate::opening::after_save) {
         app.ui.status = crate::localization::error_text(&e);
     }
 }
@@ -1744,7 +1744,7 @@ fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -
         crate::import::start_video(app, params);
         return (d.floats(), true);
     }
-    match run_then(app, cmd, params, matches!(d, Dialog::SaveChanges { .. })) {
+    match run_then(app, cmd, params, if matches!(d, Dialog::SaveChanges { .. }) { crate::opening::answer } else { crate::opening::run }) {
         Ok(v) => report(app, cmd, &v),
         Err(e) => {
             app.ui.status = crate::localization::error_text(&e);
@@ -1772,8 +1772,8 @@ fn number_params(cmd: &str, key: &str, value: f64) -> Value {
     if key == "by_seconds" { json!({"by": {"seconds": value}}) } else { json!({key: value}) }
 }
 
-/// Runs a dialog's command, or what `SaveChanges` carries on with (`answering`).
-fn run_then(app: &mut SoundApp, cmd: &str, params: Value, answering: bool) -> Result<Value, String> {
+/// Runs a dialog's command, or what `SaveChanges` carries on with, through `open`.
+fn run_then(app: &mut SoundApp, cmd: &str, params: Value, open: fn(&mut SoundApp, &str, Value) -> Result<Value, String>) -> Result<Value, String> {
     if cmd == OPEN_PENDING {
         open_pending_session(app);
         return Ok(Value::Null);
@@ -1784,7 +1784,7 @@ fn run_then(app: &mut SoundApp, cmd: &str, params: Value, answering: bool) -> Re
         app.bounce_close_decided = true;
         return Ok(Value::Null);
     }
-    if answering { crate::opening::answer(app, cmd, params) } else { crate::opening::run(app, cmd, params) }
+    open(app, cmd, params)
 }
 
 /// Cancel/OK row; returns true when OK was pressed (or Enter).
@@ -2473,7 +2473,7 @@ mod tests {
             assert!(app.bounce.is_some() && std::time::Instant::now() < deadline, "{}", app.ui.status);
             crate::bounce::step(&mut app, &ctx);
         }
-        assert!(run_then(&mut app, "app.quit", json!({}), false).is_ok());
+        assert!(run_then(&mut app, "app.quit", json!({}), crate::opening::run).is_ok());
         assert!(!app.quit_requested, "the quit waits for the write");
         let mut closed = false;
         while app.bounce.is_some() {

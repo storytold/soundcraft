@@ -217,12 +217,12 @@ impl SoundApp {
             self.offer_again(left);
             return;
         }
+        // A plugin's change that couldn't be read may be readable by now. Before the take is kept, which writes the autosave.
+        self.retry_unstored_plugins();
         let Ok((mut keep_current, take_note)) = self.preserve_unplaced_take() else {
             self.offer_again(left);
             return;
         };
-        // A plugin's change that couldn't be read may be readable by now.
-        self.retry_unstored_plugins();
         if !keep_current && self.autosave_dir.is_some() && self.has_unsaved_changes() {
             self.capture_plugin_states();
             if !self.write_autosave() {

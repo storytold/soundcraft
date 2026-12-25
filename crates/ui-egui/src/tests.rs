@@ -4689,6 +4689,37 @@ fn a_plugin_that_cannot_be_read_is_not_tried_again_on_every_frame() {
     assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), once);
 }
 
+/// With a take that isn't placed yet, Recover keeps the session for that take. What a plugin gives by then is in it too.
+#[test]
+fn recover_keeps_a_plugin_change_beside_an_unplaced_take() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Autosave");
+    let mut earlier = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    earlier.run("track.new", json!({"count": 1, "format": "mono", "name": "Earlier"})).unwrap();
+    earlier.autosave_dir = Some(root.clone());
+    earlier.close_autosave();
+    let left = soundcraft_engine::autosave::leftovers(&root);
+    let (mut app, _) = app_with_an_unread_change();
+    let own = dir.path().join("Own");
+    app.autosave_dir = Some(own.clone());
+    app.take_plan = Some(soundcraft_engine::io::Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: Vec::new() });
+    // Busy once more, then it gives its settings.
+    let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+    let busy = std::sync::atomic::AtomicBool::new(true);
+    let read = move || (!busy.swap(false, std::sync::atomic::Ordering::Relaxed)).then(|| vec![1, 2, 3]);
+    app.player.as_ref().unwrap().set_state_reader(keys, soundcraft_mix::INSTRUMENT_SLOT, Box::new(read));
+    app.recover(&left[0]);
+    assert!(app.engine.session().track_by_name("Earlier").is_some(), "{}", app.ui.status);
+    app.release_autosave(true);
+    drop(app);
+    let kept = soundcraft_engine::autosave::leftovers(&own).iter().any(|l| {
+        let mut next = soundcraft_engine::Engine::default();
+        soundcraft_engine::autosave::recover(&mut next, l).is_ok()
+            && next.session().track_by_name("Keys").and_then(|t| t.instrument.as_ref()?.state_bytes()).as_deref() == Some(&[1, 2, 3])
+    });
+    assert!(kept);
+}
+
 /// A change that couldn't be read when it was made, and can be now: Recover keeps it, or replaces nothing.
 #[test]
 fn recover_keeps_a_change_that_can_be_read_by_now() {
