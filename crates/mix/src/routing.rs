@@ -164,7 +164,7 @@ fn bounded_aux_depths(s: &Session) -> Vec<usize> {
 
 /// The active VCA masters of a session by id, so finding a member's doesn't go through every track.
 #[derive(Default)]
-pub(crate) struct Vcas(Vec<(u64, usize)>);
+pub(crate) struct Vcas(pub(crate) Vec<(u64, usize)>);
 
 impl Vcas {
     pub(crate) fn new(s: &Session) -> Vcas {
@@ -247,11 +247,15 @@ fn send_opens(s: &Session, t: &Track, slot: usize, send: &SendSlot, range: Range
     ever_opens(&[level], range)
 }
 
+/// The VCA Master `t` is a member of. An inactive one counts for nothing.
+pub(crate) fn active_vca<'a>(s: &'a Session, t: &Track) -> Option<&'a Track> {
+    let id = t.mixer.vca?;
+    s.tracks.iter().find(|v| v.id.0 == id && v.kind == TrackKind::Vca && !v.inactive)
+}
+
 /// Whether the fader of `t`, with its trim automation and its VCA master, is above silence anywhere in `range`.
-/// As in the mix, an inactive VCA master counts for nothing.
 fn fader_opens(s: &Session, t: &Track, range: Range) -> bool {
-    let vca = s.tracks.iter().find(|v| t.mixer.vca == Some(v.id.0) && v.kind == TrackKind::Vca && !v.inactive);
-    ever_opens(&[volume_level(t), trim_level(t), vca.map_or(Level::Fixed(0.0), volume_level)], range)
+    ever_opens(&[volume_level(t), trim_level(t), active_vca(s, t).map_or(Level::Fixed(0.0), volume_level)], range)
 }
 
 /// Implicit solo: an aux is not muted when a soloed track feeds its input bus.
