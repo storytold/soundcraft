@@ -1,6 +1,7 @@
 //! Batch track naming controls; all planning and mutation live in engine commands.
 
 use crate::SoundApp;
+use crate::dialogs::Dialog;
 use crate::localization::{error_text, text};
 use crate::theme::Tokens;
 use serde_json::{Value, json};
@@ -275,20 +276,25 @@ fn count(ui: &mut egui::Ui, label: &str, value: &mut u64, max: u64) {
     });
 }
 
-/// Context actions retain a selected group; clicking outside the group explicitly selects one.
-pub fn open_for_track(app: &mut SoundApp, id: TrackId) -> bool {
+/// Context actions retain a selected group; clicking outside the group explicitly selects one. Of the selection, only
+/// the tracks in `selected` are renamed: the Mix window leaves out those Find or Spill keeps off screen.
+pub fn open_for_track(app: &mut SoundApp, id: TrackId, selected: &[TrackId]) -> bool {
     if app.engine.session().track(id).is_none() {
         return false;
     }
     if !app.engine.session().edit.selected_tracks.contains(&id) && app.run("edit.select", json!({"tracks":[id.0],"exact":true})).is_err() {
         return false;
     }
-    app.dialogs.open_for_command(&app.engine, "track.batch_rename")
+    let opened = app.dialogs.open_for_command(&app.engine, "track.batch_rename");
+    if opened && let Some(Dialog::BatchRenameTracks(dialog)) = &mut app.dialogs.open {
+        dialog.tracks.retain(|&t| t == id.0 || selected.contains(&TrackId(t)));
+    }
+    opened
 }
 
-pub fn context_menu(app: &mut SoundApp, ui: &mut egui::Ui, id: TrackId, opener: egui::Id) {
+pub fn context_menu(app: &mut SoundApp, ui: &mut egui::Ui, id: TrackId, opener: egui::Id, selected: &[TrackId]) {
     if ui.button(text("Batch Rename Tracks…")).clicked() {
-        if open_for_track(app, id) {
+        if open_for_track(app, id, selected) {
             app.dialogs.return_focus_to(opener);
         }
         ui.close();
@@ -299,7 +305,6 @@ pub fn context_menu(app: &mut SoundApp, ui: &mut egui::Ui, id: TrackId, opener: 
 mod tests {
     use super::*;
     use crate::Services;
-    use crate::dialogs::Dialog;
     use soundcraft_model::{ChannelFormat, Session, TrackKind};
 
     fn app() -> SoundApp {
@@ -315,10 +320,10 @@ mod tests {
     fn batch_rename_context_captures_selected_group_or_clicked_track() {
         let mut app = app();
         let ids: Vec<_> = app.engine.session().tracks.iter().map(|t| t.id).collect();
-        assert!(open_for_track(&mut app, ids[1]));
+        assert!(open_for_track(&mut app, ids[1], &ids[..2]));
         let Some(Dialog::BatchRenameTracks(d)) = &app.dialogs.open else { panic!("missing dialog") };
         assert_eq!(d.tracks, vec![ids[0].0, ids[1].0]);
-        assert!(open_for_track(&mut app, ids[2]));
+        assert!(open_for_track(&mut app, ids[2], &ids[..2]));
         let Some(Dialog::BatchRenameTracks(d)) = &app.dialogs.open else { panic!("missing dialog") };
         assert_eq!(d.tracks, vec![ids[2].0]);
     }

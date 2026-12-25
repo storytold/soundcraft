@@ -210,6 +210,40 @@ fn the_name_menu_leaves_selected_tracks_alone_that_are_not_shown() {
     assert_eq!(inactive(&mut h), [true, true], "with every strip shown the whole selection takes it");
 }
 
+/// Batch Rename from the name menu takes the same tracks as the rest of that menu.
+#[test]
+fn batch_rename_from_the_name_menu_leaves_out_selected_tracks_that_are_not_shown() {
+    let mut h = mix();
+    let ids = {
+        let s = h.state().engine.session();
+        ["Bass", "Kick", "Keys"].map(|name| s.track_by_name(name).unwrap().id)
+    };
+    let renamed = |h: &mut Harness<'_, SoundApp>| {
+        h.state_mut().engine.session_mut().edit.selected_tracks = ids.to_vec();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Kick track name").click_secondary();
+        h.run_steps(3);
+        h.get_by_label("Batch Rename Tracks…").click();
+        h.run_steps(3);
+        h.get_by_label("4. Numbering").click();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Apply").click();
+        h.run_steps(3);
+        let s = h.state().engine.session();
+        ids.map(|id| s.track(id).unwrap().name.clone())
+    };
+    run(&mut h, "view.mix_find", json!({"text": "k"}));
+    assert!(!strips(&h).contains(&"Bass".to_owned()), "Find leaves Bass out");
+    let [bass, kick, keys] = renamed(&mut h);
+    assert_eq!(bass, "Bass", "a track that isn't shown keeps its name");
+    assert!(kick != "Kick" && keys != "Keys", "both tracks shown are renamed: {kick}, {keys}");
+    run(&mut h, "edit.undo", json!({}));
+
+    run(&mut h, "view.mix_find", json!({"text": null}));
+    let [bass, kick, keys] = renamed(&mut h);
+    assert!(bass != "Bass" && kick != "Kick" && keys != "Keys", "with every strip shown the whole selection is renamed: {bass}, {kick}, {keys}");
+}
+
 #[test]
 fn a_track_just_made_is_shown() {
     let mut h = mix();

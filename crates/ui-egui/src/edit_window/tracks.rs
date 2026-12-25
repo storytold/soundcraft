@@ -850,7 +850,7 @@ pub(crate) fn track_context_menu_among(app: &mut SoundApp, ui: &mut Ui, id: Trac
         }
         // After the single-track Rename, which stays the first item a keyboard-opened menu focuses.
         if cmd == "ui.rename_track" {
-            crate::batch_rename::context_menu(app, ui, id, opener);
+            crate::batch_rename::context_menu(app, ui, id, opener, selected);
         }
     }
     let folders: Vec<(u64, String)> = app
