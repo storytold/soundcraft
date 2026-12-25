@@ -333,9 +333,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 // From the first clip copied to the last, the main playlist takes what the source holds,
                 // its gaps included. The empty edges of the range, before the first clip and after the
                 // last, leave the main playlist's material where it is.
-                let first = clips.iter().map(|c| c.start).min().unwrap_or(0);
-                let last = clips.iter().map(|c| c.end()).max().unwrap_or(0);
-                crate::edit::clear_range(s, t, soundcraft_time::Range::new(r.start + first, r.start + last), false);
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
                 crate::clip_effects::share(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()));
                 Ok(json!({"clips": ids}))
@@ -350,7 +347,9 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             |e, p| route(e, p, true)
         ),
-        cmd!("track.output", "Track Output", [], None, "{tracks?, output: main|none|bus name}", has_selection, |e, p| route(e, p, false)),
+        cmd!("track.output", "Track Output", [], None, "{tracks?, output: main|none|output path or bus name}", has_selection, |e, p| route(
+            e, p, false
+        )),
         cmd!("track.timebase", "Track Timebase", [], None, "{tracks?, ticks: bool}", has_selection, |e, p| flag(
             e,
             p,
@@ -2113,6 +2112,17 @@ pub(crate) fn built_in_route(v: &str) -> Option<Route> {
     }
 }
 
+/// The route to the output path `name`: the main path (by its name, `main` or `Out 1-2`) or an
+/// output path in I/O Setup; `None` otherwise. Only the paths I/O Setup holds can be chosen.
+pub(crate) fn output_path_route(s: &soundcraft_model::Session, name: &str) -> Option<Route> {
+    let name = name.trim();
+    if parse_route(s, name) == Route::Main {
+        return Some(Route::Main);
+    }
+    let (index, path) = s.outputs.iter().enumerate().find(|(_, path)| path.name.eq_ignore_ascii_case(name))?;
+    Some(if index == 0 { Route::Main } else { Route::Hardware(path.name.clone()) })
+}
+
 /// Whether the name `v` is one the input menus and the MIDI input selector submit for a hardware input ("In 3",
 /// "In 1-2") or a MIDI device and channel ("MIDI:…"). `track.input` takes a bus of that name before the hardware path,
 /// and the MIDI reader takes any bus there for every device and channel, so a bus must not get such a name on its own.
@@ -2163,6 +2173,26 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
         midi_tracks_take_midi_inputs(e.session(), &tracks, &r)?;
     }
     let s = e.session_mut();
+    if !input
+        && matches!(r, Route::Hardware(_) | Route::Bus(_))
+        && (!create_bus || !matches!(r, Route::Bus(_)))
+        && let Some((index, path)) = s.outputs.iter().enumerate().find(|(_, path)| path.name.eq_ignore_ascii_case(&v))
+    {
+        r = if index == 0 { Route::Main } else { Route::Hardware(path.name.clone()) };
+    }
+    // A route names a bus or an output path, so no bus is made with an output path's name; an
+    // input cannot come from an output path either. A hardware input ("In 1") or MIDI input name
+    // is an input whatever an output path is called.
+    if let Route::Hardware(name) = &r
+        && input
+        && create_bus
+        && !hardware
+        && !name.to_ascii_lowercase().starts_with("in ")
+        && !name.starts_with("MIDI:")
+        && s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name))
+    {
+        return Err(bad("track.route", format!("`{name}` is an output path, not an input or a bus")));
+    }
     if cascade {
         // Checked before anything changes: a bus or "none" has no next channel.
         let first = match &r {
@@ -2194,6 +2224,7 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
         && create_bus
         && !hardware
         && !name.to_ascii_lowercase().starts_with("in ")
+        && !s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name))
         // A MIDI input (device and channel) of a MIDI or instrument track, see `MidiInput`.
         && !name.starts_with("MIDI:")
     {
@@ -2259,6 +2290,58 @@ mod tests {
         assert_eq!(MidiInput::of(&set(text)), MidiInput { device: Some("Launchkey MK3:MIDI 1"), channel: Some(9) });
         // "none" takes the choice away: all devices, all channels.
         assert_eq!(MidiInput::of(&set("none")), MidiInput::default());
+    }
+
+    #[test]
+    fn output_commands_preserve_main_and_validate_named_paths() {
+        let mut e = crate::demo::demo_engine();
+        let main = e.session().outputs[0].name.clone();
+        let step = |e: &mut Engine, args| e.execute("setup.io", &args);
+        assert!(step(&mut e, json!({"action":"delete_output","name":main})).is_err());
+        assert!(step(&mut e, json!({"action":"create_output","name":"Master"})).is_err());
+        assert!(step(&mut e, json!({"action":"create_output","name":"Cue","first_channel":1023})).is_err());
+        step(&mut e, json!({"action":"create_output","name":"Cue","format":"mono"})).unwrap();
+        step(&mut e, json!({"action":"set_output","name":"Cue","first_channel":7})).unwrap();
+        assert_eq!(e.session().outputs[1].first_channel, 7);
+        assert!(step(&mut e, json!({"action":"set_output","name":"Cue","first_channel":-1})).is_err());
+        assert!(step(&mut e, json!({"action":"set_output","name":main,"format":"mono"})).is_err());
+        assert!(step(&mut e, json!({"action":"rename_output","name":"Cue","new_name":main.to_uppercase()})).is_err());
+        let buses = e.session().busses.len();
+        e.execute("track.output", &json!({"track":"Kick","output":"cue","create_bus":true})).unwrap();
+        assert_eq!(e.session().track_by_name("Kick").unwrap().mixer.output, Route::Hardware("Cue".into()));
+        assert_eq!(e.session().busses.len(), buses);
+        step(&mut e, json!({"action":"rename_output","name":"cUE","new_name":"Headphones"})).unwrap();
+        assert_eq!(e.session().track_by_name("Kick").unwrap().mixer.output, Route::Hardware("Headphones".into()));
+        e.execute("track.output", &json!({"track":"Kick","output":"main","create_bus":false})).unwrap();
+        assert_eq!(e.session().track_by_name("Kick").unwrap().mixer.output, Route::Main);
+        // A route names a bus or an output path, so the two never share a name.
+        let verb = e.session().busses[0].name.to_uppercase();
+        assert!(step(&mut e, json!({"action":"create_output","name":verb})).is_err());
+        assert!(step(&mut e, json!({"action":"rename_output","name":"Headphones","new_name":verb})).is_err());
+        assert!(step(&mut e, json!({"action":"create_bus","name":"headphones"})).is_err());
+        let bus = e.session().busses[0].name.clone();
+        assert!(step(&mut e, json!({"action":"rename_bus","name":bus,"new_name":"HEADPHONES"})).is_err());
+    }
+    /// A track output chooses among the paths I/O Setup holds: an interface pair's
+    /// default name ("Out 9-10") with no path of that name is an unknown name like any other, and
+    /// makes no path. Once Default makes the paths, the name routes to its path.
+    #[test]
+    fn an_output_pair_without_a_path_is_an_unknown_name() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+        let output = |e: &Engine| e.session().track_by_name("Vox").unwrap().mixer.output.clone();
+        e.execute("track.output", &json!({"track": "Vox", "output": "out 9-10", "create_bus": false})).unwrap();
+        assert_eq!(e.session().outputs.len(), 1, "no output path is made");
+        assert!(e.session().busses.is_empty());
+        // The protocol's default (`create_bus: true`) makes a bus of an unknown name, as on `main`.
+        e.execute("track.output", &json!({"track": "Vox", "output": "Out 3-4"})).unwrap();
+        assert!(matches!(output(&e), Route::Bus(_)));
+        assert_eq!(e.session().outputs.len(), 1, "no output path is made");
+
+        e.execute("setup.io", &json!({"action": "default_outputs", "channels": 10})).unwrap();
+        e.execute("track.output", &json!({"track": "Vox", "output": "out 9-10"})).unwrap();
+        assert_eq!(output(&e), Route::Hardware("Out 9-10".into()));
+        assert_eq!(e.session().busses.len(), 1, "a path's name makes no bus");
     }
 
     #[test]
