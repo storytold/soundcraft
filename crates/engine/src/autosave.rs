@@ -3198,6 +3198,7 @@ mod tests {
             let bytes = craft_audio::encode(&audio, &EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(depth));
             std::fs::write(path, bytes.unwrap())
         }
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut cases: Vec<(&str, bool, Put)> = vec![
             ("nothing", true, |_, _| Ok(())),
             ("not audio", true, |_, own| std::fs::write(own, b"damaged")),
