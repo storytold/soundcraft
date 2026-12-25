@@ -527,6 +527,14 @@ impl SoundApp {
         self.correct_editor(t, slot, param, held);
     }
 
+    /// A value of `t`'s instrument was set in SoundCraft's own panel: the others the plugin reports
+    /// as a result are edits (inserts say so through [`Self::correct_editor`]).
+    pub(crate) fn instrument_value_set(&self, t: TrackId) {
+        if let Some(p) = self.player.as_ref() {
+            p.value_set(t, soundcraft_mix::INSTRUMENT_SLOT);
+        }
+    }
+
     /// Shows `held` in the editor of insert `slot` on `t`. False when that editor can't show it.
     pub(crate) fn correct_editor(&mut self, t: TrackId, slot: usize, param: &str, held: f32) -> bool {
         #[cfg(test)]
