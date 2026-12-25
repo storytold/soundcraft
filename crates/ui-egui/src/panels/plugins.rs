@@ -67,6 +67,12 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 None => 340.0,
             })
             .default_pos(egui::pos2(ctx.content_rect().width() - 380.0, 120.0));
+        // EQ 7-Band has every control on show, so its window opens wide enough for them, and stays so when it takes the
+        // place of a smaller one; a screen with less room scrolls them.
+        if !instrument && ins.plugin == super::eq_panel::PLUGIN {
+            let room = ctx.content_rect().size() - egui::vec2(24.0, 60.0);
+            window = window.min_width(super::eq_panel::WINDOW.x.min(room.x)).default_height(super::eq_panel::WINDOW.y.min(room.y));
+        }
         // The reusable window now showing another plugin stays where it stood.
         if let Some((new, old)) = app.ui.plugin_window_focus.replaced
             && new == at
@@ -189,7 +195,8 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             // scrolled to, until a value applies (typed, stepped or dragged). It belongs to this window
             // while it stays open on this plugin: one left from a closed window, or from the plugin
             // that was in the slot before, is dropped.
-            let refusal_id = egui::Id::unique(("plugin_refused", tid.0, slot));
+            let at_param = ParamAt { tid, slot, instrument, plugin: &ins.plugin };
+            let refusal_id = at_param.refusal_id();
             let pass = ui.ctx().cumulative_pass_nr();
             let refusal = ui.data_mut(|d| match d.get_temp::<Refusal>(refusal_id) {
                 Some((seen, plugin, said)) if seen + 1 >= pass && plugin == ins.plugin => {
@@ -205,6 +212,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             if let Some(said) = refusal {
                 // In the theme's text colour, which reads in every theme; the words say it is a refusal.
                 ui.label(egui::RichText::new(said).color(Tokens::current().text).strong());
+            }
+            if super::eq_panel::shows(&at_param) {
+                super::eq_panel::eq_panel(app, ui, &at_param, info, &ins.params);
+                return;
             }
             egui::ScrollArea::vertical().show(ui, |ui| {
                 egui::Grid::new(("pg", tid.0, slot)).num_columns(3).show(ui, |ui| {
@@ -254,124 +265,13 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         };
                         // The grid cell's painted label is not an accesskit name; tie the
                         // combo box or slider to it so screen readers and label queries find it.
-                        let resp = resp.labelled_by(label.id);
+                        resp.labelled_by(label.id);
                         // A built-in continuous parameter's value takes typed text. A third-party
                         // plugin's keeps the plugin's own readout, and so does a whole-number one
                         // (the sampler's notes, read by name, and velocities), which takes no fraction.
                         let whole = instrument && crate::sampler_window::whole_number(&ins.plugin, p.id);
                         let typed = p.choices.is_empty() && p.unit != soundcraft_dsp::Unit::Toggle && localize_params && !whole;
-                        // A typed value is an undo step of its own, apart from a drag before or after it;
-                        // a drag stays one step, as its frames merge.
-                        let mut fence = false;
-                        let mut cancelled = None;
-                        let mut committed = false;
-                        let mut scrubbing = false;
-                        // The values this field's drag has written, so a cancel that stops partway can tell the
-                        // drag's own first half from an edit made by something else.
-                        let wrote_id = egui::Id::unique(("plugin_drag_wrote", tid.0, slot, p.id));
-                        // The drag's merge key, built only when it is needed.
-                        let merge =
-                            || if instrument { format!("instrument_param:{}:{}", tid.0, p.id) } else { format!("param:{}:{slot}:{}", tid.0, p.id) };
-                        if typed {
-                            let (entry, edges) = value_field(ui, label_text, p, x);
-                            // Each of the field's gestures is a gesture of its own: one that begins does not join
-                            // an earlier drag still merging (the app ends a merge only once no widget holds
-                            // the keyboard and the pointer is up), and so Escape can only take back the drag
-                            // it ends. A drag cancelled in the same pass as a new one begins is still taken back
-                            // below, so its merge is left to the cancel.
-                            if edges.began && !matches!(entry, Entry::Cancelled(_)) {
-                                ui.data_mut(|d| d.remove::<Scrub>(wrote_id));
-                                if app.engine.merge_key() == Some(merge().as_str()) {
-                                    app.engine.end_merge();
-                                }
-                            }
-                            committed = edges.committed;
-                            match entry {
-                                Entry::Value(entered) => {
-                                    ui.data_mut(|d| d.remove::<Refusal>(refusal_id));
-                                    // Any different value typed applies, however close: a typed value is exact.
-                                    if entered != v {
-                                        x = entered;
-                                        fence = true;
-                                        app.engine.end_merge();
-                                    }
-                                }
-                                // A scrub of the field's body is a drag: its frames merge into one undo step.
-                                Entry::Scrubbed(scrubbed) => {
-                                    ui.data_mut(|d| d.remove::<Refusal>(refusal_id));
-                                    x = scrubbed;
-                                    scrubbing = true;
-                                }
-                                Entry::Cancelled(before) => {
-                                    ui.data_mut(|d| d.remove::<Refusal>(refusal_id));
-                                    cancelled = Some(before);
-                                }
-                                Entry::Refused(said) => {
-                                    ui.data_mut(|d| d.insert_temp::<Refusal>(refusal_id, (pass, ins.plugin.clone(), said)));
-                                }
-                                Entry::None => {}
-                            }
-                        }
-                        // A cancelled drag takes back its step, so the history is as it was before it. When
-                        // it has no step to take back (it ended this pass), the value from before it is
-                        // applied instead. A step taken back holds the value from where that step began:
-                        // a change elsewhere during the drag (a command, the end of an automation pass)
-                        // begins a new step. If the value left is one the drag wrote itself, the rest of the
-                        // way back is a step of its own; one it never wrote is another edit's, which stays (the
-                        // field lets go of a drag whose value changes under it, so this is a guard).
-                        if let Some(before) = cancelled {
-                            let wrote = ui.data_mut(|d| d.remove_temp::<Scrub>(wrote_id)).unwrap_or_default();
-                            if app.engine.cancel_merge(&merge()) {
-                                let now = app
-                                    .engine
-                                    .session()
-                                    .track(tid)
-                                    .and_then(|t| if instrument { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() })
-                                    .map_or(p.default, |i| i.params.get(p.id).copied().unwrap_or(p.default));
-                                let ours = wrote.values.iter().any(|w| (w - now).abs() <= f32::EPSILON);
-                                if (now - before).abs() > f32::EPSILON && ours {
-                                    x = before;
-                                    fence = true;
-                                } else if !instrument {
-                                    app.correct_editor(tid, slot, p.id, now);
-                                    app.restore_linked_editors(wrote.siblings, slot, p);
-                                }
-                            } else {
-                                x = before;
-                            }
-                        }
-                        // A drag's frames move by more than a rounding error; a typed value moves however it was typed.
-                        // Near the foot of a hosted plugin's curve a step may be smaller than that, and is still a step.
-                        let curve = matches!(p.taper, soundcraft_dsp::Taper::Curve(_));
-                        let moved = fence || (x - v).abs() > f32::EPSILON || (curve && x != v);
-                        if moved {
-                            let applied = if instrument {
-                                app.engine
-                                    .execute_merged("mix.instrument_param", &json!({"track": tid.0, "param": p.id, "value": x}), &merge())
-                                    .ok()
-                                    .map(|_| (x, Vec::new()))
-                            } else {
-                                app.edit_insert_param(tid, slot, p.id, x, &merge(), true)
-                            };
-                            if scrubbing && let Some((value, siblings)) = applied {
-                                ui.data_mut(|d| {
-                                    let wrote = d.get_temp_mut_or_default::<Scrub>(wrote_id);
-                                    wrote.values.push(value);
-                                    wrote.siblings = siblings;
-                                });
-                            }
-                        }
-                        let _ = resp;
-                        if fence {
-                            app.engine.end_merge();
-                        }
-                        // A drag that was let go is done: its step is no longer one a cancel can take back.
-                        if committed {
-                            ui.data_mut(|d| d.remove::<Scrub>(wrote_id));
-                            if app.engine.merge_key() == Some(merge().as_str()) {
-                                app.engine.end_merge();
-                            }
-                        }
+                        let x = edit_param(app, ui, &at_param, p, label_text, [v, x], typed.then_some(None));
                         if !typed {
                             let shown = if instrument {
                                 crate::sampler_window::format_param(&ins.plugin, p, x)
@@ -437,6 +337,149 @@ pub(crate) fn plugin_window_has_keyboard(app: &SoundApp, ctx: &egui::Context) ->
     app.ui.plugin_windows.iter().any(|&at| layer.id == crate::plugin_windows::window_id(at))
 }
 
+/// The insert (or instrument) a plugin window's controls edit.
+pub(super) struct ParamAt<'a> {
+    pub tid: TrackId,
+    pub slot: usize,
+    pub instrument: bool,
+    pub plugin: &'a str,
+}
+
+impl ParamAt<'_> {
+    /// Where the window keeps its last refused entry.
+    fn refusal_id(&self) -> egui::Id {
+        egui::Id::unique(("plugin_refused", self.tid.0, self.slot))
+    }
+}
+
+/// Applies what a parameter's control did this pass, `x` against the value `v` it holds. With `field` the parameter's
+/// value also shows as a field that takes typed text, drawn here: in that rect, or where the `Ui` stands. Returns the
+/// value the control shows now.
+pub(super) fn edit_param(
+    app: &mut SoundApp,
+    ui: &mut Ui,
+    at: &ParamAt<'_>,
+    p: &soundcraft_dsp::ParamInfo,
+    name: &str,
+    [v, mut x]: [f32; 2],
+    field: Option<Option<egui::Rect>>,
+) -> f32 {
+    let ParamAt { tid, slot, instrument, plugin } = *at;
+    let refusal_id = at.refusal_id();
+    let pass = ui.ctx().cumulative_pass_nr();
+    // A typed value is an undo step of its own, apart from a drag before or after it;
+    // a drag stays one step, as its frames merge.
+    let mut fence = false;
+    let mut cancelled = None;
+    let mut committed = false;
+    let mut scrubbing = false;
+    // The values this field's drag has written, so a cancel that stops partway can tell the
+    // drag's own first half from an edit made by something else.
+    let wrote_id = egui::Id::unique(("plugin_drag_wrote", tid.0, slot, p.id));
+    // The drag's merge key, built only when it is needed.
+    let merge = || if instrument { format!("instrument_param:{}:{}", tid.0, p.id) } else { format!("param:{}:{slot}:{}", tid.0, p.id) };
+    if let Some(rect) = field {
+        let (entry, edges) = value_field(ui, name, p, x, rect);
+        // Each of the field's gestures is a gesture of its own: one that begins does not join
+        // an earlier drag still merging (the app ends a merge only once no widget holds
+        // the keyboard and the pointer is up), and so Escape can only take back the drag
+        // it ends. A drag cancelled in the same pass as a new one begins is still taken back
+        // below, so its merge is left to the cancel.
+        if edges.began && !matches!(entry, Entry::Cancelled(_)) {
+            ui.data_mut(|d| d.remove::<Scrub>(wrote_id));
+            if app.engine.merge_key() == Some(merge().as_str()) {
+                app.engine.end_merge();
+            }
+        }
+        committed = edges.committed;
+        match entry {
+            Entry::Value(entered) => {
+                ui.data_mut(|d| d.remove::<Refusal>(refusal_id));
+                // Any different value typed applies, however close: a typed value is exact.
+                if entered != v {
+                    x = entered;
+                    fence = true;
+                    app.engine.end_merge();
+                }
+            }
+            // A scrub of the field's body is a drag: its frames merge into one undo step.
+            Entry::Scrubbed(scrubbed) => {
+                ui.data_mut(|d| d.remove::<Refusal>(refusal_id));
+                x = scrubbed;
+                scrubbing = true;
+            }
+            Entry::Cancelled(before) => {
+                ui.data_mut(|d| d.remove::<Refusal>(refusal_id));
+                cancelled = Some(before);
+            }
+            Entry::Refused(said) => {
+                ui.data_mut(|d| d.insert_temp::<Refusal>(refusal_id, (pass, plugin.to_owned(), said)));
+            }
+            Entry::None => {}
+        }
+    }
+    // A cancelled drag takes back its step, so the history is as it was before it. When
+    // it has no step to take back (it ended this pass), the value from before it is
+    // applied instead. A step taken back holds the value from where that step began:
+    // a change elsewhere during the drag (a command, the end of an automation pass)
+    // begins a new step. If the value left is one the drag wrote itself, the rest of the
+    // way back is a step of its own; one it never wrote is another edit's, which stays (the
+    // field lets go of a drag whose value changes under it, so this is a guard).
+    if let Some(before) = cancelled {
+        let wrote = ui.data_mut(|d| d.remove_temp::<Scrub>(wrote_id)).unwrap_or_default();
+        if app.engine.cancel_merge(&merge()) {
+            let now = app
+                .engine
+                .session()
+                .track(tid)
+                .and_then(|t| if instrument { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() })
+                .map_or(p.default, |i| i.params.get(p.id).copied().unwrap_or(p.default));
+            let ours = wrote.values.iter().any(|w| (w - now).abs() <= f32::EPSILON);
+            if (now - before).abs() > f32::EPSILON && ours {
+                x = before;
+                fence = true;
+            } else if !instrument {
+                app.correct_editor(tid, slot, p.id, now);
+                app.restore_linked_editors(wrote.siblings, slot, p);
+            }
+        } else {
+            x = before;
+        }
+    }
+    // A drag's frames move by more than a rounding error; a typed value moves however it was typed.
+    // Near the foot of a hosted plugin's curve a step may be smaller than that, and is still a step.
+    let curve = matches!(p.taper, soundcraft_dsp::Taper::Curve(_));
+    let moved = fence || (x - v).abs() > f32::EPSILON || (curve && x != v);
+    if moved {
+        let applied = if instrument {
+            app.engine
+                .execute_merged("mix.instrument_param", &json!({"track": tid.0, "param": p.id, "value": x}), &merge())
+                .ok()
+                .map(|_| (x, Vec::new()))
+        } else {
+            app.edit_insert_param(tid, slot, p.id, x, &merge(), true)
+        };
+        if scrubbing && let Some((value, siblings)) = applied {
+            ui.data_mut(|d| {
+                let wrote = d.get_temp_mut_or_default::<Scrub>(wrote_id);
+                wrote.values.push(value);
+                wrote.siblings = siblings;
+            });
+        }
+    }
+    if fence {
+        app.engine.end_merge();
+    }
+    // A drag that was let go is done: its step is no longer one a cancel can take back.
+    if committed {
+        ui.data_mut(|d| d.remove::<Scrub>(wrote_id));
+        if app.engine.merge_key() == Some(merge().as_str()) {
+            app.engine.end_merge();
+        }
+    }
+    x
+}
+
 /// A plugin window's last refused entry: the pass it was last shown in, the plugin it was refused
 /// by, and the words.
 type Refusal = (u64, String, String);
@@ -467,7 +510,7 @@ struct Edges {
 /// A parameter's value as a field that takes typed text, with or without its unit ("-6 dB", "2.5k"):
 /// Enter applies it and Escape leaves the value as it was. Text that is no value, blank text
 /// included, is refused and said so through the live region.
-fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32) -> (Entry, Edges) {
+fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32, rect: Option<egui::Rect>) -> (Entry, Edges) {
     use craft_ui::contract::{Bind, Show as _};
     use soundcraft_dsp::Unit;
     let (unit, most, least) = match p.unit {
@@ -501,7 +544,10 @@ fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32) -
     if let Some(unit) = unit {
         field = field.unit(unit);
     }
-    let out = field.show(ui);
+    let out = match rect {
+        Some(rect) => field.show_at(ui, rect),
+        None => field.show(ui),
+    };
     let edges =
         Edges { began: out.edit.events.began(), committed: matches!(out.edit.events.ended(), Some(craft_behavior::EditEvent::Commit { .. })) };
     if out.edit.escaped {
