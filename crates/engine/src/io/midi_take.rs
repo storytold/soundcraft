@@ -285,7 +285,7 @@ pub fn add_midi_recording(e: &mut Engine, range: Range, events: &[MidiTakeEvent]
 }
 
 /// Input, message kinds and Input Quantize selected for a track at the start of a MIDI record pass.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MidiRecordInput {
     track: TrackId,
     route: Route,
@@ -438,6 +438,49 @@ pub fn add_midi_recording_from(
         e.push_undo("Record", before);
     }
     out
+}
+
+/// Where a MIDI record pass goes, settled when it starts: what a recovery needs to turn the events
+/// played before a crash into the clips Stop would have made.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MidiRecording {
+    pub start: Samples,
+    pub punch: Option<Range>,
+    /// The loop the pass goes round.
+    pub looped: Option<Range>,
+    /// The device names, by [`MidiTakeEvent::device`].
+    pub devices: Vec<String>,
+    pub inputs: Vec<MidiRecordInput>,
+}
+
+/// Make the clips of a pass that a crash cut off when the playhead was at `playhead`; keys still
+/// down end there. `lost`: some of what was played is in `events` neither itself nor as a mark, so that may be
+/// the mark of the loop going round, and keys still down in a loop are held to its end, as Stop does.
+/// `same_pass` as in [`add_midi_recording`].
+pub fn place_midi_recording(
+    e: &mut Engine,
+    plan: &MidiRecording,
+    events: &[MidiTakeEvent],
+    playhead: Samples,
+    lost: bool,
+    same_pass: bool,
+) -> MidiTake {
+    // The playhead is noted now and then, so the last events can be past it; the range takes them in.
+    // The mark of a round is no event: after a loop that was left, it says nothing of where the pass got to.
+    let played = events.iter().filter(|ev| ev.status != MidiTakeEvent::WRAP);
+    let stopped = played.map(|ev| ev.at.saturating_add(1)).fold(playhead, Samples::max);
+    let (range, pass) = match (plan.looped, plan.punch) {
+        (Some(l), _) => {
+            // The playhead goes round before what is heard does: one behind the newest event is in the
+            // next round, and the keys still down were held to the end of this one.
+            let round = events.rsplit(|ev| ev.status == MidiTakeEvent::WRAP).next().unwrap_or_default();
+            let stopped = (!lost && round.last().is_none_or(|ev| ev.at <= playhead)).then_some(playhead);
+            (l, MidiPass::Loop { stopped, marked: true })
+        }
+        (None, Some(p)) => (Range { start: p.start, end: p.end.min(stopped) }, MidiPass::Linear),
+        (None, None) => (Range { start: plan.start, end: stopped }, MidiPass::Linear),
+    };
+    add_midi_recording_from(e, range, pass, events, &plan.devices, &plan.inputs, same_pass)
 }
 
 #[cfg(test)]
@@ -1130,5 +1173,19 @@ mod tests {
         let take = add_midi_recording(&mut e, range, &events, &[], false);
         assert_eq!((take.clips.len(), take.gaps), (1, 1), "the cut is reported");
         assert_eq!(notes_of(&sequence(&e, t, range)).iter().map(|n| n.1).collect::<Vec<_>>(), [60]);
+    }
+
+    /// After a jump back inside the loop, a note from further on doesn't make a key held at the crash any longer.
+    #[test]
+    fn a_jump_back_in_a_loop_pass_leaves_a_key_held_at_a_crash_as_long_as_it_was() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let on = Range { start: 48_000, end: 96_000 };
+        let plan = MidiRecording { start: on.start, punch: Some(on), looped: Some(on), devices: vec!["Keys".into()], inputs: midi_record_inputs(&e) };
+        // A note late in the loop, a jump back, then a key that is still down at the crash.
+        let events = [ev(90_000, 0, 0x90, 60, 100), ev(92_000, 0, 0x80, 60, 0), ev(72_000, 0, 0x90, 64, 100)];
+        place_midi_recording(&mut e, &plan, &events, 84_000, false, false);
+        let held: Vec<_> = sequence(&e, keys, on).notes.iter().filter(|n| n.pitch == 64).map(|n| (n.start, n.length)).collect();
+        assert_eq!(held, [(960, 480)]);
     }
 }

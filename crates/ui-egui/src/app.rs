@@ -16,6 +16,7 @@ mod midi;
 mod playback;
 mod plugins;
 
+pub(crate) use midi::PassPlayhead;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 pub(crate) use plugins::LinkEchoes;
@@ -59,6 +60,7 @@ impl SoundApp {
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
             midi_take_lost: 0,
+            midi_playhead: PassPlayhead::default(),
             midi_take_inputs: Vec::new(),
             play_loop: None,
             lost_shown: 0,

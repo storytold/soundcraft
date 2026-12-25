@@ -18,7 +18,7 @@ fn round_i64(x: f64) -> i64 {
 }
 
 /// Options for [`quantize`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct QuantizeOptions {
     /// Grid spacing in ticks (e.g. 240 = 1/16 note at 960 PPQ). Values <= 0 make quantize a no-op.
     pub grid_ticks: i64,

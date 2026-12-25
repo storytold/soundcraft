@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 craft-midi.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
