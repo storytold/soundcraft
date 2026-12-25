@@ -619,6 +619,12 @@ unsafe extern "C" fn gui_hide(p: *const clap_plugin) -> bool {
     let f = unsafe { fx(p) };
     // At full gain it declines, and stays on screen.
     f.gui_visible = f.gain == 2.0;
+    // A plugin may say that its window went away, whoever hid it.
+    let host = unsafe { &*f.host };
+    let hg = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_GUI.as_ptr()) } as *const clap_host_gui;
+    let hg = unsafe { hg.as_ref() }.expect("host gui extension");
+    assert!(unsafe { (hg.request_hide.unwrap())(f.host) });
+    unsafe { (hg.closed.unwrap())(f.host, false) };
     !f.gui_visible
 }
 

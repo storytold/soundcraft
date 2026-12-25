@@ -84,6 +84,7 @@ fn main() {
     // The fixture asks to be shown from inside its own `show`, and edits the gain each time it is shown.
     block(&mut p);
     assert!(ed.idle().is_empty(), "shown once, not again at every idle");
+    assert!(ed.is_open(), "raising it hides it only for a moment, whatever the plugin says from inside `hide`");
     // At full gain the fixture declines to be hidden, which could mean it is hidden already: the click
     // gets a fresh editor, shown once (the fixture refuses a second `show` on the same one).
     p.set_param("7", 2.0);
