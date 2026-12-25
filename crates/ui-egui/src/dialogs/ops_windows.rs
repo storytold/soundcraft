@@ -369,15 +369,17 @@ fn tempo_ops(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.choose(&mut app.ops.tempo_curve, c.to_string(), crate::localization::text(c));
                     }
                 });
-            {
+            ui.horizontal(|ui| {
                 let label = ui.caption(crate::localization::text("start bpm "));
                 ui.add(crate::controls::Number::new(&mut app.ops.tempo_start).range(5.0..=999.0)).labelled_by(label.id)
-            }
+            })
+            .inner
             .accessible_name(crate::localization::text("Start tempo (BPM)"));
-            {
+            ui.horizontal(|ui| {
                 let label = ui.caption(crate::localization::text("end bpm "));
                 ui.add(crate::controls::Number::new(&mut app.ops.tempo_end).range(5.0..=999.0)).labelled_by(label.id)
-            }
+            })
+            .inner
             .accessible_name(crate::localization::text("End tempo (BPM)"));
             ui.caption(
             egui::RichText::new(crate::localization::text(
