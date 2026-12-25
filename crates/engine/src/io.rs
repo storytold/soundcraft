@@ -3939,6 +3939,9 @@ pub(crate) mod access_for_tests {
         assert!(sid.starts_with("S-1-"), "whoami gave no SID: {line}");
         let icacls =
             |path: &std::path::Path, args: &[&str]| std::process::Command::new("icacls").arg(path).args(args).output().unwrap().status.success();
+        // On some machines a new folder has entries of its own for the administrators and the system, which would let an
+        // administrator change the list all the same. They go first: after the next call nobody may take them out.
+        assert!(icacls(&folder, &["/remove:g", "*S-1-5-32-544", "*S-1-5-18"]), "icacls could not take the administrators out");
         assert!(
             icacls(&folder, &["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)M"), "*S-1-3-4:(OI)(CI)M"]),
             "icacls could not set the access list"
