@@ -66,6 +66,7 @@ use std::sync::mpsc::Receiver;
 
 pub use control::ControlRequest;
 pub use dialogs::ops_windows;
+use dialogs::plugin_crash;
 use dialogs::recent;
 pub use dialogs::recovery;
 pub use dialogs::spot;
@@ -493,6 +494,8 @@ pub enum Gesture {
         hold: Option<soundcraft_time::Range>,
     },
     MoveClips(edit_window::ClipDrag),
+    /// A block on a closed folder's lane, or one of its edges.
+    Block(edit_window::BlockDrag),
     TrimStart {
         clip: soundcraft_model::ClipId,
         track: TrackId,
@@ -701,6 +704,12 @@ pub struct SoundApp {
     autosaved_rev: u64,
     /// Unsaved work that earlier runs left in the autosave folder, offered for recovery.
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
+    /// Plugins an earlier run was inside when it ended unexpectedly, still to be shown.
+    pub plugin_crash_notices: Vec<soundcraft_dsp::plugin_activity::Note>,
+    /// Files given at launch or dropped on the window, opened once those notices were seen: a session among them may load the same
+    /// plugin and crash again. A session being opened or asked about goes first, and drops them if it opens.
+    /// Each with the roots it was given with, as in `Opening::after`.
+    pub open_after_crash_notice: Vec<(std::path::PathBuf, Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>)>,
     /// The document revision last autosaved after a caught panic.
     panic_rev: u64,
     /// Screen readers were told that autosave fails, and no autosave has worked since.

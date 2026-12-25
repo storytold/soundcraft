@@ -30,6 +30,7 @@ pub use strip_silence::{StripRects, strip_silence_rectangles};
 
 pub mod new_tracks;
 pub mod ops_windows;
+pub mod plugin_crash;
 pub(super) mod recent;
 pub mod recovery;
 mod rename_forms;
