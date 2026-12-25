@@ -1,7 +1,7 @@
 use super::automation::{automation_id, dragged_value, lane_range, plugin_range};
 use super::gain_line::SLIDE;
 use super::input::{new_midi_clip, snap};
-use super::layout::{lane_rect, rect, sample_at};
+use super::layout::{lane_rect, rect, sample_at, x_of};
 use super::{
     Arc, AutoParam, Clip, ClipId, Dialog, EditMode, Gesture, HashSet, Pos2, Range, Rect, Samples, Session, SoundApp, Spot, TrackId, json, ops, pos2,
 };
@@ -134,6 +134,13 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let (s, tl) = (app.engine.session_arc(), rect(app.edit_layout.timeline));
+    if let Some(Gesture::Comp { track, main, playlist, clips, .. }) = &app.gesture {
+        let take = s.track(*track).filter(|t| t.active_playlist == *main).and_then(|t| t.playlists.get(*playlist));
+        if take.is_none_or(|p| !p.clips.iter().map(|c| &c.id).eq(clips)) || crate::framework::take_escape(ctx) {
+            app.gesture = None;
+            return;
+        }
+    }
     let p = ctx.pointer_latest_pos();
     // A button may be down again since the release, pressed in the same input.
     let released = released_at(ctx);
@@ -212,6 +219,12 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
                 wanted.extend(edit_group_members(&s, &wanted).into_iter().chain(kept.iter().map(|t| t.0)));
                 *tracks = s.tracks.iter().map(|t| t.id).filter(|t| wanted.contains(&t.0)).collect();
             }
+        }
+        Some(Gesture::Comp { from_x, from, to, .. }) => {
+            let away = |x: f32| (p.x - x).abs() > ctx.options(|o| o.input_options.max_click_dist);
+            *from_x = from_x.filter(|x| !away(*x));
+            // The view may have scrolled or zoomed since the press.
+            *to = (from_x.is_none() && away(x_of(&s, tl, *from))).then(|| snap(&s, at));
         }
         Some(Gesture::MoveClips(drag)) => steer_clips(drag, ctx, &s, app.engine.revision, to_track, at),
         Some(Gesture::Block(_)) => {}
@@ -311,8 +324,13 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
             let _ = app.run("edit.select", json!({"tracks": ids, "start": r.start, "end": r.end, "exact": true}));
         }
     }
-    let out = p - inside;
-    if held && out != egui::Vec2::ZERO && matches!(app.gesture, Some(Gesture::Select { .. } | Gesture::MoveClips(_) | Gesture::Block(_))) {
+    let out = match app.gesture {
+        Some(Gesture::Select { .. } | Gesture::MoveClips(_) | Gesture::Block(_)) => p - inside,
+        // A take's range stays on its lane.
+        Some(Gesture::Comp { from_x: None, .. }) => egui::vec2(p.x - inside.x, 0.0),
+        _ => egui::Vec2::ZERO,
+    };
+    if held && out != egui::Vec2::ZERO {
         let k = 12.0 * ctx.input(|i| i.stable_dt).min(0.1);
         if out.x != 0.0 {
             let _ = app.engine.execute("view.scroll", &json!({"by_px": out.x * k}));
@@ -338,6 +356,11 @@ pub(super) fn edit_group_members(s: &Session, of: &std::collections::HashSet<u64
 fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
     match app.gesture.take() {
         Some(Gesture::MoveClips(drag)) => drop_clips(app, &drag),
+        Some(Gesture::Comp { track, playlist, anchor, to: Some(to), .. }) if to != anchor => {
+            let (start, end) = (anchor.min(to), anchor.max(to));
+            let _ = app.run("edit.select", json!({"tracks": [track.0], "start": start, "end": end, "exact": true}));
+            let _ = app.run("track.playlist_promote", json!({"track": track.0, "playlist": playlist, "start": start, "end": end}));
+        }
         Some(Gesture::Block(drag)) => super::folder_block::release(app, &drag),
         Some(Gesture::Fade { clip, fade_in, to, .. }) => {
             let to = p.map_or(to, |p| sample_at(s, tl, p.x).max(0));

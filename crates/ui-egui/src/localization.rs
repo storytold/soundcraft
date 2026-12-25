@@ -109,7 +109,7 @@ pub fn text(source: &str) -> &str {
 /// error templates and their embedded values are carried over: a wrapped message (`{why}`) is
 /// translated too, a fraction takes the language's decimal separator, and names and paths stay as
 /// written. Text that matches no template is returned unchanged, so low-level library errors stay
-/// in English.
+/// in English. A command refused during a pass reads "Stop recording first" in every language.
 pub fn error_text(message: &str) -> String {
     error_text_in(current_language(), message, 0)
 }
@@ -120,7 +120,16 @@ const MAX_ERROR_DEPTH: usize = 4;
 /// else may be a name that only looks like a number: a clip file called `1.2` must not become `1,2`.
 const FRACTION_FIELDS: [&str; 2] = ["ratio", "secs"];
 
+/// The engine's refusal of a command that waits for the take being recorded. It names the command by its id, for scripts.
+fn waits_for_the_take(message: &str) -> bool {
+    message.starts_with('`') && message.ends_with("` is not available: stop recording first")
+}
+
 fn error_text_in(language: Language, message: &str, depth: usize) -> String {
+    // The person needs to know what to do, not which command id was refused.
+    if waits_for_the_take(message) {
+        return language.text("Stop recording first").to_owned();
+    }
     let templates: &[(&str, &str)] = match language {
         Language::English => &[],
         Language::PortugueseBrazil => pt_br::ERROR_TEMPLATES,
@@ -469,6 +478,19 @@ mod tests {
             let translated = super::pt_br::translate(label).expect("room tone menu translation");
             assert_ne!(translated, label);
         }
+    }
+
+    /// The refusal the engine really gives, so a change of its wording is noticed here.
+    #[test]
+    fn a_command_refused_during_a_pass_says_what_to_do_without_its_id() {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.transport.recording = true;
+        let refused = engine.execute("track.new", &serde_json::json!({})).unwrap_err().to_string();
+        assert!(refused.contains("track.new"), "scripts are told which command it was: {refused}");
+        assert_eq!(error_text(&refused), "Stop recording first");
+        let _scope = enter(Language::French);
+        assert_eq!(error_text(&refused), text("Stop recording first"));
+        assert_ne!(error_text(&refused), "Stop recording first");
     }
 
     #[test]
