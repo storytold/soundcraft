@@ -30,6 +30,7 @@ pub mod framework;
 pub mod icons;
 pub mod import;
 pub mod keymap;
+mod knob;
 pub mod localization;
 pub mod look;
 #[cfg(any(unix, windows))]
@@ -611,8 +612,11 @@ pub struct SoundApp {
     /// drag in the track area) counts as moved: Stop leaves it there too.
     record_selection: Option<Range>,
     recorder_failed: bool,
+    /// What the last Stop found wrong with a take's files, or met writing it (each as the status shows it, and the
+    /// words that say it), for the status of a stop the app makes on its own.
+    stop_note: Vec<(String, String)>,
     /// The refusal of Play or Record on a lost output last shown, and whether a Record was refused
-    /// since the last Stop (a Play then is the same record attempt, as in Pro Tools' Record, Play).
+    /// since the last Stop (a Play then is the same record attempt: Record, then Play).
     lost_refusal: Option<(String, bool)>,
     /// The output stopped asking for audio, and whether Reconnect reopened it since, and when
     /// (see `app::Stall`).

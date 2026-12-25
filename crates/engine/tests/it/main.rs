@@ -2,6 +2,7 @@
 
 mod armed_input_monitoring;
 mod automation_follows_slip;
+mod autosave_kill;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod big_session_memory;
 mod bounce;
@@ -48,8 +49,10 @@ mod session_transport;
 mod split_into_mono;
 mod step_grid;
 mod sysex_import;
+mod take_with_an_old_header;
 mod tap_tempo;
 mod time_key_signatures;
 mod track_name_collisions;
 mod track_palette_color;
 mod trim_to_selection;
+mod undo_midi_settings;
