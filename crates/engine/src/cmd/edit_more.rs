@@ -547,6 +547,46 @@ fn merge_parts(s: &Session, hosts: &[(ClipId, Samples)], range: Range) -> Vec<(O
     parts
 }
 
+/// Take out of `pasted` the notes that last past their part of the paste while a longer unmuted clip already plays
+/// where they start and takes the next part, as where a short clip lies inside a longer one: there they keep their
+/// length. Returns each with the part whose clip it goes to. `starts` are the first ticks of `parts`.
+fn held_past_parts(
+    s: &Session,
+    parts: &[(Option<(ClipId, bool)>, Range)],
+    starts: &[i64],
+    pasted: &mut soundcraft_midi::Sequence,
+    paste_tick: i64,
+) -> Vec<(usize, soundcraft_midi::Note)> {
+    let clips: Vec<_> = parts
+        .iter()
+        .map(|(owner, _)| {
+            let (id, _) = owner.filter(|(_, muted)| !muted)?;
+            let range = s.find_clip(id)?.1.range();
+            Some(s.tempo.samples_to_ticks(range.start, s.sample_rate)..s.tempo.samples_to_ticks(range.end, s.sample_rate))
+        })
+        .collect();
+    let mut held = Vec::new();
+    pasted.notes.retain(|note| {
+        let from = paste_tick.saturating_add(note.start);
+        let end = from.saturating_add(note.length);
+        let first = starts.partition_point(|start| *start <= from).saturating_sub(1);
+        if !matches!(clips.get(first), Some(Some(_))) {
+            return true;
+        }
+        let goes_on =
+            |next: usize| starts.get(next).is_some_and(|start| *start < end) && matches!(clips.get(next), Some(Some(c)) if c.contains(&from));
+        let mut part = first;
+        while goes_on(part + 1) {
+            part += 1;
+        }
+        if part > first {
+            held.push((part, *note));
+        }
+        part == first
+    });
+    held
+}
+
 /// Add to `host`, which starts at `host_tick`, the events of `pasted` that fall in `window` once
 /// `pasted` starts at `paste_tick`. A note that lasts past the end of `window` is cut there, also when
 /// `host` goes on past it.
@@ -605,7 +645,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
             let hosts = merge_hosts(s, *t, Range::new(pos, sample_end), want_end);
             match hosts.first() {
                 Some(&(first, first_start)) => {
-                    let pasted = std::mem::take(sequence);
+                    let mut pasted = std::mem::take(sequence);
                     let parts = merge_parts(s, &hosts, Range::new(pos, want_end));
                     if let Some(&(Some((_, false)), part)) = parts.first()
                         && part.start < first_start
@@ -632,6 +672,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         starts.push(starts.last().map_or(i64::MIN, |before| tick.max(*before)));
                         after_muted = muted;
                     }
+                    let held = held_past_parts(s, &parts, &starts, &mut pasted, paste_tick);
                     let mut beside = Vec::new();
                     for (i, &(owner, part)) in parts.iter().enumerate() {
                         let window = starts.get(i).copied().unwrap_or(i64::MAX)..starts.get(i + 1).copied().unwrap_or(i64::MAX);
@@ -646,6 +687,13 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         let old_end = first_tick_from(&tempo, sr, h.end()).saturating_sub(host_tick);
                         if longer && let ClipContent::Midi { sequence } = &mut h.content {
                             retain_midi_window(sequence, i64::MIN..old_end);
+                        }
+                        if let ClipContent::Midi { sequence } = &mut h.content {
+                            sequence.notes.extend(held.iter().filter(|(to, _)| *to == i).map(|(_, note)| {
+                                let start = paste_tick.saturating_add(note.start);
+                                let length = note.length.min(window.end.saturating_sub(start));
+                                soundcraft_midi::Note { start: start.saturating_sub(host_tick), length, ..*note }
+                            }));
                         }
                         merge_events(h, &pasted, paste_tick, host_tick, window);
                         if longer {
@@ -664,7 +712,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                             continue;
                         }
                         part.id = s.new_clip_id();
-                        // Not `place_clip`: a longer clip under the muted one can play here, and keeps its notes.
+                        // Only locked clips can play here, and the new clip lies over them: there is nothing to clear.
                         if let Some(pl) = s.track_mut(*t).and_then(|tr| tr.playlist_mut()) {
                             pl.clips.push(part);
                         }

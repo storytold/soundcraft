@@ -492,6 +492,50 @@ fn merge_midi_cuts_a_note_where_the_next_clip_starts_when_they_overlap() {
     assert_eq!(lengths, [(2880, 960)], "cut at tick 3840, where the next clip starts");
 }
 
+/// A pasted note that starts in a short clip inside a longer one keeps its length, in the longer clip, and the short
+/// clip doesn't get longer. Where only a muted clip goes on, it is cut at the short clip's end.
+#[test]
+fn merge_midi_keeps_a_held_note_that_outlasts_a_clip_inside_a_longer_one() {
+    let held = 3840;
+    for (there, plays) in [
+        (vec![(0, 288_000, false), (96_000, 192_000, false)], held),
+        (vec![(0, 288_000, false), (48_000, 216_000, false), (96_000, 192_000, false)], held),
+        // At the same start, and on no tick.
+        (vec![(96_001, 288_000, false), (96_001, 192_001, false)], held),
+        (vec![(0, 288_000, true), (96_000, 192_000, false)], 1920),
+    ] {
+        for shared_start in [false, true] {
+            let mut s = Session::default();
+            let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+            let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+            let start = if shared_start { 3840 } else { 5760 };
+            let (length, plays) = if shared_start { (held + 1920, plays + 1920) } else { (held, plays) };
+            let note = soundcraft_midi::Note { start, length, pitch: 60, velocity: 100, release_velocity: 64, channel: 0 };
+            let notes = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+            let id = s.new_clip_id();
+            ops::place_clip(&mut s, from, Clip::midi(id, "copied", 0, 288_000, notes));
+            for &(start, end, muted) in &there {
+                let mut clip = Clip::midi(s.new_clip_id(), "there", start, end - start, Default::default());
+                clip.muted = muted;
+                s.track_mut(onto).unwrap().playlist_mut().unwrap().clips.push(clip);
+            }
+            let mut e = Engine::new(s);
+            e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 288_000})).unwrap();
+            e.execute("edit.paste_merge_midi", &json!({"tracks": [onto.0], "at": 0})).unwrap();
+            let clips = e.session().track(onto).unwrap().clips();
+            assert_eq!(clips.iter().map(|c| c.end()).collect::<Vec<_>>(), there.iter().map(|c| c.1).collect::<Vec<_>>(), "{there:?}");
+            let s = e.session();
+            let mut lengths = Vec::new();
+            for c in clips.iter().filter(|c| !c.muted) {
+                let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { continue };
+                let end = s.tempo.samples_to_ticks(c.end(), s.sample_rate) - s.tempo.samples_to_ticks(c.start, s.sample_rate);
+                lengths.extend(sequence.notes.iter().map(|n| n.length.min(end - n.start)));
+            }
+            assert_eq!(lengths, [plays], "{there:?}, note at {start}");
+        }
+    }
+}
+
 /// A clip that grows to the front goes before a locked one it passes: a track's clips stay in order.
 #[test]
 fn merge_midi_past_a_locked_clip_keeps_the_clips_in_order() {
