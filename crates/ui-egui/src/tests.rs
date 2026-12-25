@@ -3472,10 +3472,15 @@ fn a_write_pass_leaves_the_curve_before_a_landing_point_alone() {
     app.run("transport.play", json!({})).unwrap();
     play_frames(&mut app, 20);
     app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "write"})).unwrap();
-    play_frames(&mut app, 80);
+    play_frames(&mut app, 80); // past the wrap, 1 s into the second round
+    // The lane goes on being written in the second round: a level changed without a fader gesture is recorded.
+    app.run("mix.volume", json!({"track": "Kick", "db": -3.0})).unwrap();
+    play_frames(&mut app, 20);
     stop_pass(&mut app);
     let v = kick_volume(&app, sec * 19 / 10);
     assert!((v - -10.0).abs() < 0.1, "a loop wrap: {v} before the loop instead of -10 dB");
+    let v = kick_volume(&app, sec * 7 / 2);
+    assert!((v - -3.0).abs() < 0.1, "a loop wrap: {v} written in the second round instead of -3 dB");
 }
 
 /// Latch on a fader and a send of one track, then a locate back and Stop: both lanes keep their
