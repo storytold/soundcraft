@@ -41,6 +41,8 @@ soundcraft-engine.workspace = true
 serde_json.workspace = true
 # The test CLAP plugin (crates/clap-host/tests/fixture), for live-instance tests.
 soundcraft-clap-host.workspace = true
+# And the test VST3 plugin (crates/vst3-host/tests/fixture).
+soundcraft-vst3-host.workspace = true
 
 [lints]
 workspace = true

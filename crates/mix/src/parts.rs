@@ -9,13 +9,13 @@
 //!
 //! Parts are only an offer: what doesn't fit, or isn't there, `sync` makes as before.
 
-use super::instances::{INSTRUMENT_SLOT, PreparedInstance, create_instance_for, is_third_party, made_outside};
+use super::instances::{INSTRUMENT_SLOT, PreparedInstance, Setup, create_instance_for, is_third_party, made_outside};
 use super::key_input::{KeyInput, KeySends, bus_writes, key_bus, upstream_busses};
 use super::routing::{processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
 use super::strip::{BusBuf, PluginSlot, SlotRoom, Strip, strip_channels};
 use super::{MAX_CHANNELS, MixEngine, StripMeter, main_channels};
-use soundcraft_model::{Bus, BusId, Insert, Session, TrackId};
+use soundcraft_model::{Bus, BusId, ChannelFormat, Insert, Session, TrackId};
 use std::collections::HashMap;
 
 /// What [`MixEngine::ensure_synced`] tells one session structure from another by.
@@ -223,8 +223,8 @@ pub struct PartsMaker {
     tracks: HashMap<TrackId, usize>,
     slots: HashMap<(TrackId, usize), (String, usize)>,
     busses: HashMap<BusId, usize>,
-    /// The bus of each key input, with its channels and the insert's.
-    keys: HashMap<(TrackId, usize), (BusId, usize, usize)>,
+    /// The bus of each key input, with its format, the insert's channels, and whether its plugin is a hosted one.
+    keys: HashMap<(TrackId, usize), (BusId, ChannelFormat, usize, bool)>,
     /// The strips that lead to a key input, with their channels and which of their sends are in use.
     key_sends: HashMap<TrackId, (usize, Vec<bool>)>,
     room: Room,
@@ -304,16 +304,17 @@ impl PartsMaker {
                 let had_it = had.slots.get(&(t.id, idx)).is_some_and(|(id, c)| *id == ins.plugin && *c == ch);
                 if !had_it
                     && built_in(idx, ins)
-                    && let Some(made) = create_instance_for(&ins.plugin, None, sample_rate, max_block, ch, false)
+                    && let Some(made) = create_instance_for(&ins.plugin, None, sample_rate, max_block, ch, Setup::default())
                 {
                     slots.push((t.id, idx, PluginSlot::new(ins.plugin.clone(), ch, made.plugin)));
                 }
                 now.slots.insert((t.id, idx), (ins.plugin.clone(), ch));
                 if let Some(b) = key_bus(s, t, ins).filter(|_| idx != INSTRUMENT_SLOT) {
-                    let key = (b.id, bus_channels(b), ch);
+                    let third = is_third_party(&ins.plugin);
+                    let key = (b.id, b.format, ch, third);
                     // A plugin the host made may be the first the slot gets.
                     if had.keys.get(&(t.id, idx)) != Some(&key) || hosted.iter().any(|p| (p.track, p.slot) == (t.id, idx)) {
-                        keys.push((t.id, idx, KeyInput::new(b.id, b.format, max_block, ch)));
+                        keys.push((t.id, idx, KeyInput::new(b, max_block, ch, third)));
                     }
                     now.keys.insert((t.id, idx), key);
                 }

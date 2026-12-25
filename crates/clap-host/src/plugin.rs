@@ -47,6 +47,9 @@ pub struct ClapPlugin {
     outputs: PortBuffers,
     in_main: Option<usize>,
     out_main: Option<usize>,
+    /// The key (sidechain) input port, and whether it holds a key from the last block.
+    in_key: Option<usize>,
+    key_fed: bool,
     notes: NoteMode,
     /// The note port takes raw MIDI (controllers, pitch bend, program changes).
     midi_in: bool,
@@ -78,6 +81,8 @@ impl ClapPlugin {
             outputs: PortBuffers::new(&[], 0),
             in_main: None,
             out_main: None,
+            in_key: None,
+            key_fed: false,
             notes: NoteMode::None,
             midi_in: false,
             held: [false; 128],
@@ -235,6 +240,12 @@ fn pick_main(ports: &[crate::ffi::PortInfo]) -> Option<usize> {
     ports.iter().position(|p| p.main && p.channels > 0).or_else(|| ports.iter().position(|p| p.channels > 0))
 }
 
+/// The key (sidechain) input: the first one besides the main input. CLAP has no mark for it.
+pub(crate) fn pick_key(ports: &[crate::ffi::PortInfo]) -> Option<usize> {
+    let main = pick_main(ports)?;
+    ports.iter().enumerate().position(|(i, p)| i != main && p.channels > 0)
+}
+
 fn note_mode(p: Option<NotePort>) -> NoteMode {
     match p {
         Some(p) if p.supported & CLAP_NOTE_DIALECT_CLAP != 0 => NoteMode::Clap,
@@ -259,6 +270,33 @@ fn feed_input(inputs: &mut PortBuffers, port: usize, io: &[Vec<f32>], ch: usize,
         let src = io.get(c.min(ch - 1)).and_then(|s| s.get(start..start + n));
         if let (Some(src), Some(dst)) = (src, inputs.channel_mut(port, c).and_then(|d| d.get_mut(..n))) {
             dst.copy_from_slice(src);
+        }
+    }
+}
+
+/// Copy `n` frames from `start` of the key into the plugin's key input `port`. A mono port takes
+/// the average of the key's channels, so neither side of a stereo key is lost.
+fn feed_key(inputs: &mut PortBuffers, port: usize, key: &[Vec<f32>], (start, n): (usize, usize)) {
+    let channels = inputs.channels(port);
+    let last = key.len().saturating_sub(1);
+    for c in 0..channels {
+        let Some(dst) = inputs.channel_mut(port, c).and_then(|d| d.get_mut(..n)) else { continue };
+        let from = if channels == 1 { key } else { key.get(c.min(last)..=c.min(last)).unwrap_or(&[]) };
+        let gain = 1.0 / from.len().max(1) as f32;
+        dst.fill(0.0);
+        for src in from.iter().filter_map(|s| s.get(start..start + n)) {
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d += gain * s;
+            }
+        }
+    }
+}
+
+/// Silences the key input `port`: the key it was fed is gone.
+fn silence(inputs: &mut PortBuffers, port: usize) {
+    for c in 0..inputs.channels(port) {
+        if let Some(d) = inputs.channel_mut(port, c) {
+            d.fill(0.0);
         }
     }
 }
@@ -303,6 +341,7 @@ impl Plugin for ClapPlugin {
                 self.outputs = PortBuffers::new(&[], 0);
                 self.in_main = None;
                 self.out_main = None;
+                self.in_key = None;
                 self.max_block = 0;
                 self.inst.clear_latency();
                 self.latency = 0;
@@ -311,6 +350,8 @@ impl Plugin for ClapPlugin {
         };
         self.in_main = pick_main(&ins);
         self.out_main = pick_main(&outs);
+        self.in_key = pick_key(&ins);
+        self.key_fed = false;
         self.inputs = PortBuffers::new(&ins.iter().map(|p| p.channels).collect::<Vec<_>>(), mb);
         self.outputs = PortBuffers::new(&outs.iter().map(|p| p.channels).collect::<Vec<_>>(), mb);
         let port = self.inst.note_port();
@@ -391,7 +432,15 @@ impl Plugin for ClapPlugin {
         value.is_finite().then(|| pi.clamp(value))
     }
 
+    fn takes_key(&self) -> bool {
+        self.in_key.is_some()
+    }
+
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.process_keyed(io, &[], frames);
+    }
+
+    fn process_keyed(&mut self, io: &mut [Vec<f32>], key: &[Vec<f32>], frames: usize) {
         if self.max_block == 0 {
             return;
         }
@@ -425,6 +474,12 @@ impl Plugin for ClapPlugin {
                 e.set_time(last);
             }
         }
+        if let Some(p) = self.in_key
+            && std::mem::replace(&mut self.key_fed, !key.is_empty())
+            && key.is_empty()
+        {
+            silence(&mut self.inputs, p);
+        }
         let mut start = 0usize;
         while start < frames {
             let n = (frames - start).min(self.max_block);
@@ -432,6 +487,9 @@ impl Plugin for ClapPlugin {
             // Feed the main input port (mono sources fill every port channel).
             if let Some(p) = self.in_main {
                 feed_input(&mut self.inputs, p, io, ch, (start, n));
+            }
+            if let Some(p) = self.in_key.filter(|_| !key.is_empty()) {
+                feed_key(&mut self.inputs, p, key, (start, n));
             }
             let k = self.queue.iter().position(|e| e.time() >= end).unwrap_or(self.queue.len());
             let offset = u32::try_from(start).unwrap_or(u32::MAX);

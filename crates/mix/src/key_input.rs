@@ -1,5 +1,6 @@
 //! Key inputs (sidechain): an insert whose detector listens to a bus instead of its own track.
 
+use super::pan::itu_stereo_fold;
 use super::send_automation::SignalAge;
 use super::strip::{Block, DelayLine, Strip, apply_params};
 use super::{BusId, ChannelFormat, MAX_CHANNELS, Route, Session, Track, TrackId, TrackKind, reads_bus};
@@ -33,9 +34,17 @@ pub(crate) fn key_reads(t: &Track) -> impl Iterator<Item = BusId> + '_ {
     t.mixer.inserts.iter().flatten().filter(move |_| has_keys).filter_map(key_of)
 }
 
-/// The bus an insert's key input listens to, when its plugin has one.
+/// The bus an insert's key input listens to. Whether a hosted plugin has a key input is not asked
+/// here, on the audio thread: one that has none (or is missing) hears nothing of it, though its bus
+/// is still timed as a key.
 pub(crate) fn key_of(ins: &soundcraft_model::Insert) -> Option<BusId> {
-    ins.key.filter(|_| soundcraft_dsp::takes_key(&ins.plugin))
+    ins.key.filter(|_| super::is_third_party(&ins.plugin) || soundcraft_dsp::takes_key(&ins.plugin))
+}
+
+/// Whether a plugin, built in or hosted, has a key input. Creates a hosted plugin once to find out,
+/// so it is for the main thread.
+pub fn takes_key(id: &str) -> bool {
+    soundcraft_dsp::takes_key(id) || soundcraft_clap_host::takes_key(id) || soundcraft_vst3_host::takes_key(id)
 }
 
 /// The bus an insert of `t` listens to in the mix. A master fader's inserts have none: nothing plays after it to
@@ -79,7 +88,12 @@ fn busses_upstream_of(s: &Session, keyed: impl Fn(&Track) -> bool, up: &mut Vec<
 /// the key and the track's own signal to the plugin at the same time.
 pub(crate) struct KeyInput {
     pub(crate) bus: BusId,
+    format: ChannelFormat,
+    /// Whether the insert's plugin is a hosted one.
+    hosted: bool,
     buf: Vec<Vec<f32>>,
+    /// The left and right gains of the bus's channels, for a surround key folded down to stereo.
+    fold: Vec<(f32, f32)>,
     /// Holds the key back while the track's own signal is the later one.
     key: DelayLine,
     /// Holds the track's own signal back while the key is the later one.
@@ -87,28 +101,47 @@ pub(crate) struct KeyInput {
 }
 
 impl KeyInput {
-    /// A key input listening to `bus`, for an insert with `channels`. Allocates.
-    pub(crate) fn new(bus: BusId, format: ChannelFormat, max_block: usize, channels: usize) -> Self {
-        let n = format.channels().clamp(1, MAX_CHANNELS);
-        let mut k = KeyInput { bus, buf: vec![vec![0.0; max_block]; n], key: DelayLine::default(), own: DelayLine::default() };
+    /// A key input listening to `bus`, for an insert with `channels`. A `hosted` plugin's key port is mono or stereo,
+    /// so it gets a surround bus folded down. Allocates.
+    pub(crate) fn new(bus: &Bus, max_block: usize, channels: usize, hosted: bool) -> Self {
+        let speakers = bus.format.speakers();
+        let fold: Vec<_> = if hosted && speakers.len() > 2 { speakers.iter().map(|&s| itu_stereo_fold(s)).collect() } else { Vec::new() };
+        let n = if fold.is_empty() { bus.format.channels().clamp(1, MAX_CHANNELS) } else { 2 };
+        let mut k = KeyInput {
+            bus: bus.id,
+            format: bus.format,
+            hosted,
+            buf: vec![vec![0.0; max_block]; n],
+            fold,
+            key: DelayLine::default(),
+            own: DelayLine::default(),
+        };
         k.key.reserve(n);
         k.own.reserve(channels);
         k
     }
 
     /// Whether it can listen to `bus` for an insert with `channels`.
-    pub(crate) fn fits(&self, bus: &Bus, max_block: usize, channels: usize) -> bool {
-        self.bus == bus.id
-            && self.buf.len() == bus.format.channels().clamp(1, MAX_CHANNELS)
+    pub(crate) fn fits(&self, bus: &Bus, max_block: usize, channels: usize, hosted: bool) -> bool {
+        (self.bus, self.format, self.hosted) == (bus.id, bus.format, hosted)
             && self.buf.iter().all(|c| c.len() == max_block)
             && self.own.bufs.len() == channels
     }
 
     /// Takes in the block of the key bus and holds back whichever of it and `io` is early.
     pub(crate) fn line_up(&mut self, bus: &[Vec<f32>], io: &mut [Vec<f32>], frames: usize) -> &[Vec<f32>] {
-        for (d, s) in self.buf.iter_mut().zip(bus) {
-            if let (Some(d), Some(s)) = (d.get_mut(..frames), s.get(..frames)) {
-                d.copy_from_slice(s);
+        for (c, d) in self.buf.iter_mut().enumerate() {
+            let Some(d) = d.get_mut(..frames) else { continue };
+            if self.fold.is_empty() {
+                if let Some(s) = bus.get(c).and_then(|s| s.get(..frames)) {
+                    d.copy_from_slice(s);
+                }
+                continue;
+            }
+            d.fill(0.0);
+            for (s, &(left, right)) in bus.iter().zip(&self.fold) {
+                let gain = if c == 0 { left } else { right };
+                d.iter_mut().zip(s).for_each(|(d, s)| *d += gain * s);
             }
         }
         self.key.process(&mut self.buf, frames);

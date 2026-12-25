@@ -51,7 +51,7 @@ User report #152: a saved instrument level does not reach the bounce.
 | Editors: AU | — | 🟡 Cocoa views (AUv2) in a host window, verified with the Apple units that have one | AUv3 view controllers not hosted (AUv3 extensions are not loaded yet) |
 | Multiple editor pages | ✅ | 🟡 | #6 |
 | macOS hardened-runtime entitlement for third-party code | ✅ | ❌ | #153, #149 — signed builds refuse third-party VST3 |
-| Sidechain / key input | ✅ | ❌ | Built-in dynamics have it (`mix.insert_key`); hosted plugins in all three hosts do not yet |
+| Sidechain / key input | ✅ | 🟡 | Built-in dynamics and hosted CLAP and VST3 plugins have it (`mix.insert_key`): the first extra input port (CLAP) or auxiliary input bus (VST3). Audio Units do not yet |
 | ARA 2 (pitch/time editors in the timeline) | ✅ | ❌ | Menu leaves Track/Clip/Window ▸ ARA still missing |
 | Crash isolation | in-process (DSP on HDX) | in-process | Out-of-process hosting would beat Pro Tools |
 | Plugin delay reporting changes on the fly | ✅ | 🟡 | Aux insert latency bug #103 (PR #133). Offline renders follow a latency a hosted plugin finds once it runs (CLAP restart, VST3 asked between blocks, #1287). Realtime playback follows built-ins, VST3 plugins that announce it, and CLAP plugins, which get the restart they ask for while they play (silent for that moment). Not yet: VST3 plugins that announce it late or never, and Audio Units |
@@ -60,6 +60,7 @@ User report #152: a saved instrument level does not reach the bounce.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-23 | minor | Hosting: a bus keys the sidechain input of hosted CLAP and VST3 plugins, from the same menu and command; a VST3 key bus is only active while the insert has a key. Audio Units are still missing it (#502) |
 | 2026-12-23 | trivial | Editors: VST3 (macOS, Windows) and embedded CLAP (Windows) editors no longer close when SoundCraft is deactivated (macOS) or minimized (Windows): a window the system hides no longer counts as closed |
 | 2026-12-23 | minor | Dynamics: key input from a bus for the compressor, gate and de-esser (`mix.insert_key`, External Key), lined up with the track through plugin latency; hosted plugins' sidechain busses are still missing (#502) |
 | 2026-12-23 | trivial | Playback follows a CLAP plugin's latency change, and the other tracks stay lined up through a latency change, without a gap up to 4,095 samples (a jump past that starts with a short silence, and makes a longer line on the audio thread) |

@@ -12,7 +12,7 @@ const SYNTH: &str = "clap:org.soundcraft.test.synth";
 fn scan_lists_both_fixture_plugins() {
     let dir = fixture_dir();
     let found = soundcraft_clap_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 11);
+    assert_eq!(found.len(), 12);
     let g = found.iter().find(|d| d.id == GAIN).unwrap();
     assert_eq!(g.name, "Fixture Gain");
     assert_eq!(g.vendor, "SoundCraft tests");
@@ -394,4 +394,32 @@ impl Drop for PrivateDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn a_second_input_port_takes_the_key() {
+    fixture_dir();
+    const DUCK: &str = "clap:org.soundcraft.test.duck";
+    assert!(soundcraft_clap_host::takes_key(DUCK));
+    assert!(!soundcraft_clap_host::takes_key(GAIN), "one input port");
+    assert!(!soundcraft_clap_host::takes_key(SYNTH), "no input port");
+    assert!(!soundcraft_clap_host::takes_key("clap:not.installed"));
+    let mut p = soundcraft_clap_host::create(DUCK).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    assert!(p.takes_key());
+    let mut play = |key: &[Vec<f32>]| {
+        let mut io = vec![vec![0.5f32; 100]; 2];
+        // Longer than the largest block, so the second part reads on in the key.
+        p.process_keyed(&mut io, key, 100);
+        io
+    };
+    let near = |x: f32, want: f32| (x - want).abs() < 1e-6;
+    let ramp: Vec<f32> = (0..100).map(|i| i as f32 / 100.0).collect();
+    let out = play(&[ramp.clone(), vec![0.0; 100]]);
+    assert!(out[0].iter().zip(&ramp).all(|(y, k)| near(*y, 0.5 * (1.0 - k))), "the left key ducks the left side");
+    assert!(out[1].iter().all(|&y| near(y, 0.5)), "and not the right one");
+    let mono = play(&[vec![0.8; 100]]);
+    assert!(mono.iter().flatten().all(|&y| near(y, 0.1)), "a mono key reaches both sides");
+    let none = play(&[]);
+    assert!(none.iter().flatten().all(|&y| near(y, 0.5)), "without a key the port is silent again");
 }

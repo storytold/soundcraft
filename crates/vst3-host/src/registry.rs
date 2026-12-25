@@ -40,6 +40,8 @@ struct Registry {
     /// main-thread only, so their labels are step numbers. The next lookup on the main thread
     /// builds the info again and replaces it.
     provisional: HashSet<String>,
+    /// Ids in `infos` with a key (sidechain) input.
+    keyable: HashSet<String>,
     /// Ids that failed to instantiate (not retried every UI frame), with the file that failed: another copy is tried.
     failed: HashMap<String, PathBuf>,
     /// Each file the last scan read, with its modified time and the plugins in it, so a scan for new plugins reads
@@ -1092,6 +1094,11 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
                     } else {
                         r.mono_to_stereo.remove(id);
                     }
+                    if inst.key_bus().is_some() {
+                        r.keyable.insert(id.to_string());
+                    } else {
+                        r.keyable.remove(id);
+                    }
                     i
                 }
             };
@@ -1113,6 +1120,10 @@ pub fn instantiate_plugin(id: &str) -> Result<Vst3Plugin, Vst3Error> {
     let mut p = Vst3Plugin::new(inst, info);
     p.prepare(48_000.0, 1024, 2);
     Ok(p)
+}
+
+pub fn takes_key(id: &str) -> bool {
+    plugin_info(id).is_some() && lock().keyable.contains(id)
 }
 
 pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {

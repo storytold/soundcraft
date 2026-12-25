@@ -100,7 +100,7 @@ pub use instances::{
     is_third_party, made_outside, param_text_on_this_thread,
 };
 use key_input::{bus_reads, bus_writes, key_bus, note_latency, reads_busses, upstream_busses};
-pub use key_input::{keep_key_feeders, key_feeds_back, key_loop};
+pub use key_input::{keep_key_feeders, key_feeds_back, key_loop, takes_key};
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{
     AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,
@@ -769,7 +769,12 @@ impl MixEngine {
                 // It stays with the slot when another plugin comes in.
                 let mut key = slot.as_mut().and_then(|p| p.key.take());
                 match ins {
-                    Some(i) if slot.as_ref().is_none_or(|p| p.id != i.plugin || p.ch != ch) || cx.waiting(t.id, idx) => {
+                    Some(i)
+                        if slot
+                            .as_ref()
+                            .is_none_or(|p| p.id != i.plugin || p.ch != ch || (!cx.external && p.keyed != instances::prepared_for_key(i)))
+                            || cx.waiting(t.id, idx) =>
+                    {
                         let old = slot.take();
                         cx.retire(old);
                         *slot = cx.make(t.id, idx, i, ch);
@@ -782,8 +787,8 @@ impl MixEngine {
                 }
                 if let (Some(slot), Some(i)) = (slot.as_mut(), ins) {
                     sync_impulse(slot, i, s, cx.external);
-                    if let Some(b) = key_bus(s, t, i) {
-                        slot.key = Some(cx.fit_key(t.id, idx, b, ch, &mut key));
+                    if let Some(b) = key_bus(s, t, i).filter(|_| slot.plugin.takes_key()) {
+                        slot.key = Some(cx.fit_key((t.id, idx), b, (ch, is_third_party(&i.plugin)), &mut key));
                     }
                 }
                 if let Some(key) = key {

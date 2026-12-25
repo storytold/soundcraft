@@ -174,6 +174,19 @@ impl SoundApp {
         }
     }
 
+    /// A VST3 plugin starts again to switch its key input on or off, whether a command, Undo or a
+    /// deleted bus did it, and its new editor starts closed: those open now open again. Call right
+    /// before the player takes the session.
+    pub(crate) fn reopen_rekeyed_editors(&mut self) {
+        let Some(p) = self.player.as_ref().filter(|p| p.any_editor_open()) else { return };
+        let rekeyed = soundcraft_mix::instance_specs(self.engine.session()).into_iter().filter(|s| {
+            let held = |keyed| p.holds_instance(s.track, s.slot, Some((&s.id, s.ch, keyed, self.engine.state_generation(s.track, s.slot))));
+            p.editor_open(s.track, s.slot) && !held(s.keyed) && held(!s.keyed)
+        });
+        let again: Vec<_> = rekeyed.map(|s| self.deferred((s.track, s.slot), false, false)).collect();
+        self.reopening.extend(again);
+    }
+
     pub(crate) fn reopen_editors(&mut self) {
         for d in std::mem::take(&mut self.reopening) {
             if self.still_holds(&d) {
@@ -211,7 +224,7 @@ impl SoundApp {
         }
         let specs = soundcraft_mix::instance_specs(self.engine.session());
         let spec = specs.iter().find(|s| (s.track, s.slot) == at);
-        let spec = spec.map(|s| (s.id.as_str(), s.ch, self.engine.state_generation(at.0, at.1)));
+        let spec = spec.map(|s| (s.id.as_str(), s.ch, s.keyed, self.engine.state_generation(at.0, at.1)));
         !p.holds_instance(at.0, at.1, spec)
     }
 

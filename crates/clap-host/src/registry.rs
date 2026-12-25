@@ -31,6 +31,8 @@ struct Registry {
     /// Set by a test harness through [`set_system_folders`]: scans read only `CLAP_PATH` and the
     /// added folders.
     no_system_folders: bool,
+    /// Ids in `infos` with a key (sidechain) input.
+    keyable: HashSet<String>,
     /// One leaked `PluginInfo` per plugin type that was actually instantiated (bounded by the
     /// number of distinct installed plugins).
     /// Each is kept with the copy it was learned from, which the id is made from for the rest of the run.
@@ -1016,6 +1018,11 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapErro
                     } else {
                         r.mono_to_stereo.remove(id);
                     }
+                    if inst.audio_ports(true).is_ok_and(|p| crate::plugin::pick_key(&p).is_some()) {
+                        r.keyable.insert(id.to_string());
+                    } else {
+                        r.keyable.remove(id);
+                    }
                     i
                 }
             };
@@ -1033,6 +1040,10 @@ pub fn instantiate(id: &str) -> Result<Box<dyn Plugin>, ClapError> {
     let mut p = ClapPlugin::new(inst, info);
     p.prepare(48_000.0, 1024, 2);
     Ok(Box::new(p))
+}
+
+pub fn takes_key(id: &str) -> bool {
+    plugin_info(id).is_some() && lock().keyable.contains(id)
 }
 
 pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {

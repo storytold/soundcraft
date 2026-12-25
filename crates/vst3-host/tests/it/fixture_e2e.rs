@@ -15,7 +15,7 @@ fn id_of(name: &str) -> String {
 fn scan_lists_both_audio_modules_but_not_the_controller_class() {
     let dir = fixture_dir();
     let found = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 9, "{found:?}");
+    assert_eq!(found.len(), 10, "{found:?}");
     let g = found.iter().find(|d| d.name == "Fixture Gain").unwrap();
     // `uid()` lays out the first 8 bytes differently on Windows (COM GUID order).
     let want = if cfg!(windows) { "vst3:001D0A5C111122223333444455556666" } else { "vst3:5C0A1D00111122223333444455556666" };
@@ -623,4 +623,30 @@ fn reactivate_flushes_internal_state_while_state_survives_without_it() {
     p.reactivate().unwrap();
     assert_eq!(block_of(&mut p, 0.0), 0.0, "reactivate clears the fixture's internal state");
     set_fixture_echo_memory(false);
+}
+
+#[test]
+fn an_auxiliary_input_takes_the_key_and_is_off_without_one() {
+    let duck = id_of("Fixture Duck");
+    assert!(soundcraft_vst3_host::takes_key(&duck));
+    for other in ["Fixture Gain", "Fixture Synth", "Fixture Wide 32 buses"] {
+        assert!(!soundcraft_vst3_host::takes_key(&id_of(other)), "{other} has no auxiliary input");
+    }
+    let mut p = soundcraft_vst3_host::create(&duck).unwrap();
+    let mut play = |keyed: bool, key: &[Vec<f32>]| {
+        p.set_keyed(keyed);
+        p.prepare(48_000.0, 64, 2);
+        let mut io = vec![vec![0.5f32; 100]; 2];
+        p.process_keyed(&mut io, key, 100);
+        io
+    };
+    let near = |x: f32, want: f32| (x - want).abs() < 1e-6;
+    // The fixture halves its output while its key bus is active, silent or not.
+    assert!(play(false, &[]).iter().flatten().all(|&y| near(y, 0.5)), "no key: the bus stays off");
+    let ramp: Vec<f32> = (0..100).map(|i| i as f32 / 100.0).collect();
+    let out = play(true, &[ramp.clone(), vec![0.0; 100]]);
+    assert!(out[0].iter().zip(&ramp).all(|(y, k)| near(*y, 0.25 * (1.0 - k))), "the left key ducks the left side");
+    assert!(out[1].iter().all(|&y| near(y, 0.25)), "and not the right one");
+    assert!(play(true, &[]).iter().flatten().all(|&y| near(y, 0.25)), "a block without its key hears silence");
+    assert!(play(false, &[]).iter().flatten().all(|&y| near(y, 0.5)), "off again");
 }

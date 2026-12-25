@@ -760,6 +760,33 @@ mod tests {
         assert!(!is_open(0), "the closed editor stays closed");
     }
 
+    /// The key input goes on and off by command, by Undo and with its bus, and each makes a VST3
+    /// plugin start again with its editor closed.
+    #[test]
+    fn an_open_editor_opens_again_when_its_plugin_starts_again_for_a_key() {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"name": "Voice"})).unwrap();
+        let track = engine.session().tracks[0].id;
+        for slot in 0..2 {
+            engine.execute("mix.insert", &json!({"track": track.0, "slot": slot, "plugin": "gain"})).unwrap();
+            engine.session_mut().tracks[0].mixer.inserts[slot].as_mut().unwrap().plugin = "vst3:00000000000000000000000000000009".into();
+        }
+        let player = soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &Default::default());
+        for slot in 0..2 {
+            player.set_editor(track, slot, Box::new(Editor(std::sync::Arc::new((slot == 0).into()))));
+        }
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        app.run("track.rename", json!({"track": track.0, "name": "Lead"})).unwrap();
+        app.reopen_rekeyed_editors();
+        assert!(app.reopening.is_empty(), "nothing starts again for a change elsewhere");
+        for insert in app.engine.session_mut().tracks[0].mixer.inserts.iter_mut().flatten() {
+            insert.key = Some(soundcraft_model::BusId(1));
+        }
+        app.reopen_rekeyed_editors();
+        let again: Vec<_> = app.reopening.iter().map(|d| d.key).collect();
+        assert_eq!(again, [(track, 0)], "the open one, and not the one the user closed");
+    }
+
     #[test]
     fn an_editor_waiting_for_the_player_stays_closed_when_its_window_closes_first() {
         let (mut app, t, open) = app_with_editors();

@@ -275,7 +275,7 @@ SDKs are licensed, so we'd write our own ADM and object renderer.
 
 ### G-13. Plugin ecosystem depth
 
-No sidechain (key input) buses for hosted plugins (the built-in dynamics have a key input); no ARA (Melodyne-style editing is a menu in Pro
+No sidechain (key input) buses for Audio Units (the built-in dynamics and hosted CLAP and VST3 plugins have a key input); no ARA (Melodyne-style editing is a menu in Pro
 Tools); plugins run in-process, so a crashing plugin can take the session down. ≈ 30–50 h. AAX
 cannot be hosted (#109): Avid's AAX SDK licence and PACE signing; owner decision, likely never.
 
@@ -357,6 +357,7 @@ missing. Out of scope unless the owner decides otherwise.
 | 2026-12-23 | trivial | G-03 shrunk: embedded AAF import keeps clip gain lines, linear fades and markers; marker colours, other transition curves and everything for AAFs with external media remain; estimates unchanged |
 | 2026-12-23 | trivial | G-01: Window › System Usage also shows the dropouts the audio device reported (xruns), or says the audio system does not report them (WASAPI playback); `ui.audio_load` returns them as `xruns`; estimates unchanged |
 | 2026-12-23 | trivial | G-13: the built-in compressor, gate and de-esser take a key input from a bus (#502); hosted plugins still do not; estimates unchanged |
+| 2026-12-23 | trivial | G-13: so do hosted CLAP and VST3 plugins (#502); Audio Units still do not; estimates unchanged |
 | 2026-12-21 | trivial | G-19: the shared UI layer's state: palette, sixteen theme colours, close buttons, Undo History and four dialog groups are shared; menu bar (#2860), shortcuts, toolbar, the other dialogs and most widgets are still own; ≈ 65–100 h left; G-19 estimate unchanged |
 | 2026-12-18 | minor | G-01: Setup › I/O routes named output paths to hardware channels (verified on Core Audio with an RME UFX); Core Audio opens every output of an interface; output selectors list the output paths in I/O Setup; input selectors follow the device's recording width; sends go to output paths as well as busses and wait for delay compensation as track outputs to them do; I/O Setup's Default restores the default output paths |
 | 2026-12-15 | trivial | G-01: record-enable no longer turns on input monitoring (only I does, or Options > Monitor Input on Record-Enabled Tracks), so the #42 evidence no longer cites forced monitoring; estimates unchanged |

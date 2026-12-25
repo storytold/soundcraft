@@ -48,7 +48,8 @@
 //! sender's side and are delivered on the registered UI thread, so a processor posting every
 //! block never runs controller work on the audio thread.
 //!
-//! Not hosted yet: sidechain (aux buses are kept inactive) and 64-bit processing.
+//! Not hosted yet: 64-bit processing. The first auxiliary input is the key (sidechain) input; it is
+//! active only while an insert has a key. Other auxiliary buses are kept inactive.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -212,6 +213,9 @@ mod api {
     pub fn release_dropped() {
         ffi::release_dropped();
     }
+    pub fn takes_key(id: &str) -> bool {
+        registry::takes_key(id)
+    }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
         ffi::release_dropped();
@@ -294,6 +298,9 @@ mod api {
         false
     }
     pub fn release_dropped() {}
+    pub fn takes_key(_id: &str) -> bool {
+        false
+    }
     pub fn shutdown() {}
     pub fn register_ui_thread() {}
 }
@@ -516,6 +523,12 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
 /// [`plugin_info`]; false for one that can't be loaded.
 pub fn mono_to_stereo(id: &str) -> bool {
     api::mono_to_stereo(id)
+}
+
+/// Whether the plugin has a key (sidechain) input. Creates it once to find out, like
+/// [`plugin_info`]; false when it is missing or fails to start.
+pub fn takes_key(id: &str) -> bool {
+    api::takes_key(id)
 }
 
 /// Whether this thread may ask a VST3 plugin to turn text into a value. The plugin's parser is

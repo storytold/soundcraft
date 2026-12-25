@@ -182,7 +182,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Key Input",
             [],
             None,
-            "{track?, slot, bus: name | null}: the bus the key (sidechain) input of a Compressor/Limiter, Expander/Gate or De-Esser listens to; a bus turns External Key on, null clears both. Refused when the bus carries the track's own signal",
+            "{track?, slot, bus: name | null}: the bus the key (sidechain) input of an insert listens to, for a Compressor/Limiter, Expander/Gate or De-Esser (a bus turns their External Key on, null turns it off) and for a hosted CLAP or VST3 plugin with a sidechain input. Refused when the bus carries the track's own signal",
             has_selection,
             key_input::insert_key
         ),

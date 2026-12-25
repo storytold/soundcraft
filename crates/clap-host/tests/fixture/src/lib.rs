@@ -19,6 +19,9 @@
 //! - `org.soundcraft.test.menu_isolation_a` and `.menu_isolation_b`: instruments with a shared
 //!   menu-search-only name token, so UI tests can match two controlled instruments and no effects.
 //!
+//! - `org.soundcraft.test.duck`: a stereo effect with a second input port, its key: the output is
+//!   the input times one minus the key's level, channel by channel.
+//!
 //! The gain plugin also implements `clap.state` (gain and mode as two little-endian f64s) and a
 //! floating-only `clap.gui` without a real window: showing it "edits" the gain to 0.25 in the GUI,
 //! reported as an output parameter event by the next `process`.
@@ -73,6 +76,8 @@ static WIDE65P_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wi
 static WIDE65_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide65ch", c"Fixture Wide 65 channels");
 
 static MONO_IN_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.mono_in", c"Fixture Mono In");
+
+static DUCK_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.duck", c"Fixture Duck");
 
 static GAIN_DESC: clap_plugin_descriptor = clap_plugin_descriptor {
     clap_version: CLAP_VERSION,
@@ -130,6 +135,7 @@ struct Fx {
     plugin: clap_plugin,
     host: *const clap_host,
     synth: bool,
+    duck: bool,
     /// The input port is mono (the output stays stereo).
     mono_in: bool,
     /// `(ports per direction, channels per port)` for the wide fixtures.
@@ -266,6 +272,17 @@ fn apply(f: &mut Fx, h: &clap_event_header) {
     }
 }
 
+/// The input times one minus the level of the second input port.
+unsafe fn duck(pr: &clap_process, n: usize) {
+    assert_eq!((pr.audio_inputs_count, pr.audio_outputs_count), (2, 1));
+    let (main, key, out) = unsafe { (&*pr.audio_inputs, &*pr.audio_inputs.add(1), &*pr.audio_outputs) };
+    for c in 0..2 {
+        for i in 0..n {
+            unsafe { *(*out.data32.add(c)).add(i) = *(*main.data32.add(c)).add(i) * (1.0 - (*(*key.data32.add(c)).add(i)).abs()) };
+        }
+    }
+}
+
 /// Fill every output channel with `fit` when all ports have the wide layout, else -1.0.
 unsafe fn fill_wide(pr: &clap_process, ports: u32, channels: u32, n: usize, fit: f32) {
     let fits = |bufs: *const clap_audio_buffer, n: u32| n == ports && (0..n as usize).all(|i| unsafe { &*bufs.add(i) }.channel_count == channels);
@@ -334,6 +351,10 @@ unsafe extern "C" fn process(p: *const clap_plugin, pr: *const clap_process) -> 
     let count = unsafe { (ev.size.unwrap())(pr.in_events) };
     if let Some((ports, channels)) = f.wide {
         unsafe { fill_wide(pr, ports, channels, n, if f.offline { 2.0 } else { 1.0 }) };
+        return CLAP_PROCESS_CONTINUE;
+    }
+    if f.duck {
+        unsafe { duck(pr, n) };
         return CLAP_PROCESS_CONTINUE;
     }
     if pr.audio_outputs_count != 1 {
@@ -495,7 +516,12 @@ unsafe extern "C" fn ports_count(p: *const clap_plugin, is_input: bool) -> u32 {
     if let Some((ports, _)) = unsafe { fx(p) }.wide {
         return ports;
     }
-    if is_input && unsafe { fx(p) }.synth { 0 } else { 1 }
+    let f = unsafe { fx(p) };
+    match is_input {
+        true if f.synth => 0,
+        true if f.duck => 2,
+        _ => 1,
+    }
 }
 
 unsafe extern "C" fn ports_get(p: *const clap_plugin, index: u32, is_input: bool, info: *mut clap_audio_port_info) -> bool {
@@ -512,13 +538,13 @@ unsafe extern "C" fn ports_get(p: *const clap_plugin, index: u32, is_input: bool
         info.in_place_pair = clap_sys::id::CLAP_INVALID_ID;
         return true;
     }
-    if index != 0 || (is_input && unsafe { fx(p) }.synth) {
+    if index >= unsafe { ports_count(p, is_input) } {
         return false;
     }
     let info = unsafe { &mut *info };
-    info.id = if is_input { 0 } else { 1 };
-    write_name(&mut info.name, c"main");
-    info.flags = CLAP_AUDIO_PORT_IS_MAIN;
+    info.id = index * 2 + u32::from(!is_input);
+    write_name(&mut info.name, if index == 0 { c"main" } else { c"key" });
+    info.flags = if index == 0 { CLAP_AUDIO_PORT_IS_MAIN } else { 0 };
     let mono = is_input && unsafe { fx(p) }.mono_in;
     info.channel_count = if mono { 1 } else { 2 };
     info.port_type = if mono { CLAP_PORT_MONO.as_ptr() } else { CLAP_PORT_STEREO.as_ptr() };
@@ -715,7 +741,7 @@ unsafe extern "C" fn on_main_thread(p: *const clap_plugin) {
 // ---- factory + entry ----
 
 unsafe extern "C" fn factory_count(_f: *const clap_plugin_factory) -> u32 {
-    11
+    12
 }
 
 unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
@@ -731,6 +757,7 @@ unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *co
         8 => &WIDE49_DESC,
         9 => &REPORTER_DESC,
         10 => &REPORTER_SYNTH_DESC,
+        11 => &DUCK_DESC,
         _ => std::ptr::null(),
     }
 }
@@ -748,6 +775,8 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         (&REPORTER_SYNTH_DESC as *const _, true, None)
     } else if id == c"org.soundcraft.test.menu_isolation_a" {
         (&MENU_ISOLATION_A_DESC as *const _, true, None)
+    } else if id == c"org.soundcraft.test.duck" {
+        (&DUCK_DESC as *const _, false, None)
     } else if id == c"org.soundcraft.test.menu_isolation_b" {
         (&MENU_ISOLATION_B_DESC as *const _, true, None)
     } else if id == c"org.soundcraft.test.wide16" {
@@ -780,6 +809,7 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         },
         host,
         synth,
+        duck: id == c"org.soundcraft.test.duck",
         mono_in: id == c"org.soundcraft.test.mono_in",
         wide,
         gain: 1.0,

@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "../../clap-host/tests/common/mod.rs"]
 mod clap_fixture;
+#[path = "../../vst3-host/tests/common/fixture.rs"]
+mod vst3_fixture;
 
 /// A stream that builds; `starts` says whether the device lets it play (it can refuse after a
 /// reconnect).
@@ -1281,13 +1283,14 @@ fn an_instance_is_held_only_for_the_plugin_channels_and_generation_it_was_made_f
     let mut side = Side::new(48_000.0, channel().1);
     let k = (TrackId(1), 0);
     assert!(side.holds(k, None), "nothing made, nothing needed");
-    assert!(!side.holds(k, Some(("clap:a", 2, 0))), "an instance not made yet isn't held");
+    assert!(!side.holds(k, Some(("clap:a", 2, false, 0))), "an instance not made yet isn't held");
     side.shadow.insert(k, ("clap:a".to_string(), 2, true));
     // Made for generation 0 (a slot never given a state on purpose).
-    assert!(side.holds(k, Some(("clap:a", 2, 0))));
-    assert!(!side.holds(k, Some(("clap:b", 2, 0))), "another plugin replaces it");
-    assert!(!side.holds(k, Some(("clap:a", 1, 0))), "another channel count replaces it");
-    assert!(!side.holds(k, Some(("clap:a", 2, 4))), "another state generation replaces it");
+    assert!(side.holds(k, Some(("clap:a", 2, false, 0))));
+    assert!(!side.holds(k, Some(("clap:b", 2, false, 0))), "another plugin replaces it");
+    assert!(!side.holds(k, Some(("clap:a", 1, false, 0))), "another channel count replaces it");
+    assert!(!side.holds(k, Some(("clap:a", 2, false, 4))), "another state generation replaces it");
+    assert!(!side.holds(k, Some(("clap:a", 2, true, 0))), "a key it has to be prepared for replaces it");
     assert!(!side.holds(k, None), "a slot that needs none drops it");
 }
 
@@ -5519,4 +5522,52 @@ fn plugins_that_could_not_be_handed_back_go_with_the_next_edit() {
     let last = side.last_publication().unwrap();
     let last = last.lock().unwrap();
     assert_eq!((last.left_retired.len(), last.synced_retired.len()), (1, 1));
+}
+
+/// A VST3 plugin has to start again when its insert gets a key. It goes on with the settings the
+/// running instance has, which the session may not have stored yet.
+#[test]
+fn a_key_makes_a_vst3_instance_again_with_its_live_settings() {
+    use soundcraft_model::{BusId, ChannelFormat, Insert, TrackKind};
+    let found = soundcraft_vst3_host::scan_paths(&[vst3_fixture::fixture_dir().to_path_buf()]);
+    let id = found.into_iter().find(|d| d.name == "Fixture Duck").unwrap().id;
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let gens = StateGenerations::from([((t, 0), 1)]);
+    // The live instance ducks half as deep; the session doesn't know.
+    let mut ins = Insert::new(&id);
+    let live = 0.5f64.to_le_bytes();
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins.clone());
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().set_state_bytes(&live);
+    let first = side.prepare(&s, &gens);
+    assert_eq!(first.len(), 1);
+    let read = side.capture_states();
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins.clone());
+    assert!(side.prepare(&s, &gens).is_empty(), "a stored state alone replaces nothing");
+
+    ins.key = Some(BusId(1));
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins.clone());
+    assert!(!side.holds((t, 0), Some((&id, 2, true, 1))));
+    let keyed = side.prepare(&s, &gens);
+    assert_eq!(keyed.len(), 1, "made again for its key");
+    assert_eq!(side.capture_states(), read, "with the live settings");
+    assert!(side.holds((t, 0), Some((&id, 2, true, 1))));
+    assert!(side.prepare(&s, &gens).is_empty(), "once");
+
+    ins.key = None;
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins.clone());
+    assert_eq!(side.prepare(&s, &gens).len(), 1, "and again when the key goes");
+
+    // A plugin that doesn't start again (here it isn't installed) leaves its settings to save.
+    let mut side = Side::new(48_000.0, channel().1);
+    ins.plugin = "vst3:00000000000000000000000000000009".into();
+    ins.key = Some(BusId(1));
+    side.shadow.insert((t, 0), (ins.plugin.clone(), 2, true));
+    side.made_for.insert((t, 0), 1);
+    side.states.insert((t, 0), Box::new(|| Some(vec![7])));
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    assert!(side.prepare(&s, &gens).is_empty());
+    assert_eq!(side.take_failed(), vec![(t, 0)]);
+    assert_eq!(side.capture_states(), vec![(t, 0, vec![7])]);
 }

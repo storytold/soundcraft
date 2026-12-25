@@ -63,6 +63,9 @@ pub struct Vst3Plugin {
     outputs: BusBuffers,
     has_input: bool,
     has_output: bool,
+    /// The key (sidechain) input bus, and whether the host plays one: only then is it switched on.
+    in_key: Option<usize>,
+    keyed: bool,
     event_input: bool,
     held: [bool; 128],
     channels: usize,
@@ -113,6 +116,8 @@ impl Vst3Plugin {
             outputs: BusBuffers::new(&[], 0),
             has_input: false,
             has_output: false,
+            in_key: None,
+            keyed: false,
             event_input: false,
             held: [false; 128],
             channels: 2,
@@ -337,6 +342,24 @@ fn feed_input(inputs: &mut BusBuffers, port: usize, io: &[Vec<f32>], ch: usize, 
     }
 }
 
+/// Copy `n` frames from `start` of the key into the plugin's key input `port`. A mono port takes
+/// the average of the key's channels, so neither side of a stereo key is lost.
+fn feed_key(inputs: &mut BusBuffers, port: usize, key: &[Vec<f32>], (start, n): (usize, usize)) {
+    let channels = inputs.channels(port);
+    let last = key.len().saturating_sub(1);
+    for c in 0..channels {
+        let Some(dst) = inputs.channel_mut(port, c).and_then(|d| d.get_mut(..n)) else { continue };
+        let from = if channels == 1 { key } else { key.get(c.min(last)..=c.min(last)).unwrap_or(&[]) };
+        let gain = 1.0 / from.len().max(1) as f32;
+        dst.fill(0.0);
+        for src in from.iter().filter_map(|s| s.get(start..start + n)) {
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d += gain * s;
+            }
+        }
+    }
+}
+
 /// Copy `n` frames of the plugin's output `port` into the host buffers from `start`; a mono host
 /// buffer takes the average of a stereo port.
 fn read_output(outputs: &BusBuffers, port: usize, io: &mut [Vec<f32>], ch: usize, (start, n): (usize, usize)) {
@@ -378,12 +401,13 @@ impl Plugin for Vst3Plugin {
         let mb = max_block.clamp(1, MAX_BLOCK);
         self.channels = channels.clamp(1, MAX_CHANNELS);
         self.max_block = 0;
-        match self.inst.configure(sr, mb, self.channels == 1) {
+        match self.inst.configure(sr, mb, self.channels == 1, self.keyed) {
             Ok(layout) => {
                 self.inputs = BusBuffers::new(&layout.inputs, mb);
                 self.outputs = BusBuffers::new(&layout.outputs, mb);
                 self.has_input = layout.inputs.first().is_some_and(|&c| c > 0);
                 self.has_output = layout.outputs.first().is_some_and(|&c| c > 0);
+                self.in_key = layout.key;
                 self.event_input = layout.event_input;
                 self.max_block = mb;
                 self.latency = self.inst.latency() as usize;
@@ -393,6 +417,7 @@ impl Plugin for Vst3Plugin {
             Err(e) => {
                 log::warn!("{}: {e}", self.info.id);
                 self.latency = 0;
+                self.in_key = None;
             }
         }
         self.requeue_all_values();
@@ -475,7 +500,20 @@ impl Plugin for Vst3Plugin {
         self.plain_from_normalized(i, normalized).map(|value| self.info.params.get(i).map_or(value, |p| p.clamp(value)))
     }
 
+    fn takes_key(&self) -> bool {
+        self.in_key.is_some()
+    }
+
+    fn set_keyed(&mut self, keyed: bool) {
+        // `activateBus`, by the next `prepare`.
+        self.keyed = keyed;
+    }
+
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.process_keyed(io, &[], frames);
+    }
+
+    fn process_keyed(&mut self, io: &mut [Vec<f32>], key: &[Vec<f32>], frames: usize) {
         if !self.inst.is_active() || self.max_block == 0 {
             return;
         }
@@ -503,6 +541,10 @@ impl Plugin for Vst3Plugin {
             // Feed the main input bus (mono sources fill every bus channel).
             if self.has_input {
                 feed_input(&mut self.inputs, 0, io, ch, (start, n));
+            }
+            // Silence when its bus is on and this block has no key.
+            if let Some(b) = self.in_key.filter(|_| self.keyed) {
+                feed_key(&mut self.inputs, b, key, (start, n));
             }
             let k = self.notes.iter().position(|e| e.time() >= end).unwrap_or(self.notes.len());
             let offset = u32::try_from(start).unwrap_or(u32::MAX);

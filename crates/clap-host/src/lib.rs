@@ -178,6 +178,9 @@ mod api {
     pub fn release_dropped() {
         crate::ffi::release_dropped();
     }
+    pub fn takes_key(id: &str) -> bool {
+        registry::takes_key(id)
+    }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
         crate::ffi::release_dropped();
@@ -256,6 +259,9 @@ mod api {
         false
     }
     pub fn release_dropped() {}
+    pub fn takes_key(_id: &str) -> bool {
+        false
+    }
     pub fn shutdown() {}
 }
 
@@ -442,6 +448,12 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
 /// [`plugin_info`]; false for one that can't be loaded.
 pub fn mono_to_stereo(id: &str) -> bool {
     api::mono_to_stereo(id)
+}
+
+/// Whether the plugin has a key (sidechain) input. Creates it once to find out, like
+/// [`plugin_info`]; false when it is missing or fails to start.
+pub fn takes_key(id: &str) -> bool {
+    api::takes_key(id)
 }
 
 /// For the app's exit: stops the scan helper processes that are running and starts no more, so a

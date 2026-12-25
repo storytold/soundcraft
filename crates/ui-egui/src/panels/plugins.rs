@@ -178,7 +178,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 super::impulse_window::impulse_strip(app, ui, tid, slot, &ins);
                 ui.add_space(4.0);
             }
-            if !instrument && soundcraft_dsp::takes_key(&ins.plugin) {
+            if !instrument && (ins.key.is_some() || soundcraft_mix::takes_key(&ins.plugin)) {
                 key_input_menu(app, ui, tid, slot, &ins, |layer| popups.push((layer, at)));
                 ui.add_space(4.0);
             }

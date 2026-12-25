@@ -1,6 +1,8 @@
 use super::automation::{FaderEnd, Level, apply_gain, fader_ramp, transport_at, trim_level, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
-use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
+use super::instances::{
+    INSTRUMENT_SLOT, PluginFailures, PreparedInstance, Setup, create_instance_for, is_third_party, made_outside, prepared_for_key,
+};
 use super::key_input::{KeyInput, KeySends};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
@@ -55,6 +57,9 @@ pub(crate) struct PluginSlot {
     pub(crate) id: String,
     /// Channel count the plugin was prepared for.
     pub(crate) ch: usize,
+    /// The plugin was prepared for a key input ([`Plugin::set_keyed`]). Only an engine that makes
+    /// its own instances keeps this; `playback` tracks it for those it hands over.
+    pub(crate) keyed: bool,
     pub(crate) plugin: Box<dyn Plugin>,
     /// Last accepted or rejected targets, in the insert's parameter-map order, each with its
     /// parameter's name key ([`name_key`]): a value counts as sent only under the same name, so a
@@ -132,6 +137,7 @@ impl PluginSlot {
         PluginSlot {
             id,
             ch,
+            keyed: false,
             plugin,
             applied,
             deferred_target: 0,
@@ -492,18 +498,20 @@ impl SlotCtx<'_> {
 
     /// The key input for slot `idx` of track `t`, on `bus`: `old`, which the slot had, while it fits,
     /// or else the one the control thread made ahead, or a new one.
-    pub(crate) fn fit_key(&mut self, t: TrackId, idx: usize, bus: &Bus, ch: usize, old: &mut Option<KeyInput>) -> KeyInput {
+    /// `hosted` for a third-party plugin.
+    pub(crate) fn fit_key(&mut self, (t, idx): (TrackId, usize), bus: &Bus, (ch, hosted): (usize, bool), old: &mut Option<KeyInput>) -> KeyInput {
         let mb = self.mb;
-        let fits = |k: &KeyInput| k.fits(bus, mb, ch);
+        let fits = |k: &KeyInput| k.fits(bus, mb, ch, hosted);
         old.take_if(|k| fits(k)).or_else(|| self.offered.key(t, idx, fits)).unwrap_or_else(|| {
             self.offered.made_here();
-            KeyInput::new(bus.id, bus.format, mb, ch)
+            KeyInput::new(bus, mb, ch, hosted)
         })
     }
 
     /// A new instance for `ins` on track `t`, slot `idx`, prepared for `ch` channels.
     pub(crate) fn make(&mut self, t: TrackId, idx: usize, ins: &soundcraft_model::Insert, ch: usize) -> Option<PluginSlot> {
         let third = is_third_party(&ins.plugin);
+        let keyed = idx != INSTRUMENT_SLOT && prepared_for_key(ins);
         // The instrument slot's sample is handed over without work (`sync_sample`).
         let outside = third || (idx != INSTRUMENT_SLOT && made_outside(ins));
         let plugin = if outside && self.external {
@@ -525,7 +533,7 @@ impl SlotCtx<'_> {
         } else {
             self.offered.made_here();
             let state = if third { ins.state_bytes() } else { None };
-            create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin)
+            create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, Setup { offline: self.offline, keyed }).map(|n| n.plugin)
         }?;
         let room = match self.offered.room(t, idx, &ins.plugin) {
             Some(room) => room,
@@ -534,7 +542,9 @@ impl SlotCtx<'_> {
                 SlotRoom::new(ins.plugin.clone(), plugin.as_ref())
             }
         };
-        Some(PluginSlot::with_room(room, ch, plugin))
+        let mut slot = PluginSlot::with_room(room, ch, plugin);
+        slot.keyed = keyed;
+        Some(slot)
     }
 }
 

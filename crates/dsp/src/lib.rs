@@ -307,9 +307,17 @@ pub trait Plugin: Send {
     }
     /// In-place processing of `channels` planar buffers each `frames` long.
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize);
+    /// Whether `process_keyed` listens to its key. A hosted plugin knows once it is prepared.
+    fn takes_key(&self) -> bool {
+        takes_key(self.info().id)
+    }
+    /// Whether the host is going to play the plugin a key. Called before `prepare`: a VST3 plugin's
+    /// key bus can only be switched on while the plugin is set up, and stays off otherwise, as some
+    /// plugins listen to it instead of the track whenever it is on.
+    fn set_keyed(&mut self, _keyed: bool) {}
     /// Like `process`, with a key (sidechain) signal: planar, any channel count, at least
-    /// `frames` long where it matters. Plugins with a key input ([`takes_key`]) detect on it
-    /// while their External Key is on; every other plugin ignores it.
+    /// `frames` long where it matters. Plugins with a key input ([`Plugin::takes_key`]) detect on
+    /// it (the built-in ones while their External Key is on); every other plugin ignores it.
     fn process_keyed(&mut self, io: &mut [Vec<f32>], _key: &[Vec<f32>], frames: usize) {
         self.process(io, frames);
     }
