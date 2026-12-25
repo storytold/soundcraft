@@ -320,6 +320,7 @@ impl SoundApp {
                 {
                     self.queue_restored_send_pre_fader(&before);
                     self.announce_restored_group_suspension(&before);
+                    self.release_stopped_levels_moved_by_history(&before);
                 }
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {
@@ -417,6 +418,30 @@ impl SoundApp {
         };
         let before = self.engine.session().track(track)?.mixer.sends.get(slot)?.as_ref()?.pre_fader;
         (before != requested).then_some(((track, slot), before))
+    }
+
+    /// Undo or Redo of a move made while stopped brings the stored levels back: a fader or send whose stored level it
+    /// changed (or removed) is no longer held at the manual level, and shows and goes on from its curve again. Levels
+    /// set by hand on other tracks stay.
+    fn release_stopped_levels_moved_by_history(&mut self, before: &Session) {
+        let session = self.engine.session();
+        let volume_moved = |id: &TrackId| match (before.track(*id), session.track(*id)) {
+            (Some(was), Some(now)) => was.mixer.volume_db != now.mixer.volume_db,
+            _ => true,
+        };
+        let send_level = |s: &Session, (id, slot): (TrackId, usize)| s.track(id)?.mixer.sends.get(slot)?.as_ref().map(|send| send.level_db);
+        let send_moved = |held: &(TrackId, usize)| {
+            let now = send_level(session, *held);
+            now.is_none() || now != send_level(before, *held)
+        };
+        let volumes: Vec<_> = self.stopped_volume_overrides.iter().copied().filter(volume_moved).collect();
+        let sends: Vec<_> = self.stopped_send_overrides.iter().copied().filter(send_moved).collect();
+        for id in volumes {
+            self.stopped_volume_overrides.remove(&id);
+        }
+        for held in sends {
+            self.stopped_send_overrides.remove(&held);
+        }
     }
 
     fn queue_restored_send_pre_fader(&mut self, before: &Session) {

@@ -4518,6 +4518,52 @@ fn a_linked_send_moved_by_hand_while_stopped_keeps_its_level() {
     assert!((snare_after - snare_before - (kick_after - kick_before)).abs() < 0.01, "{snare_before} went to {snare_after}");
 }
 
+/// Undo of a move made while stopped gives the group members back to their curves: they show them, and the next move
+/// starts from them, not from the level the stopped move held them at.
+#[test]
+fn undo_of_a_stopped_group_move_returns_the_members_to_their_curves() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    app.run("mix.new_bus", json!({"name": "Ride"})).unwrap();
+    app.run("mix.volume", json!({"tracks": ["Snare"], "db": 3.0})).unwrap();
+    for t in [kick, snare] {
+        app.run("mix.send", json!({"track": t.0, "slot": 5, "bus": "Ride", "level_db": 0.0})).unwrap();
+        app.run("mix.automation_mode", json!({"tracks": [t.0], "mode": "touch"})).unwrap();
+        app.run("automation.set_point", json!({"track": t.0, "param": "send_f_level", "at": 0, "value": -30.0})).unwrap();
+    }
+    app.run("automation.clear", json!({"track": "Snare", "param": "volume"})).unwrap();
+    app.run("automation.set_point", json!({"track": "Snare", "param": "volume", "at": 0, "value": -20.0})).unwrap();
+    app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["volume", "send_f_level"]})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    let shown = |app: &SoundApp| {
+        let track = app.engine.session().track(snare).unwrap();
+        crate::mix_window::mixer_display_volume_db(app, track, snare)
+    };
+    let send = |app: &SoundApp| app.engine.session().track(snare).unwrap().mixer.sends[5].as_ref().unwrap().level_db;
+    let volume = |app: &SoundApp| app.engine.session().track(snare).unwrap().mixer.volume_db;
+    let drag = |app: &mut SoundApp| {
+        let_go(app);
+        app.pointer_down = true;
+        crate::mix_window::move_track_fader(app, kick, -10.0, -12.0);
+        crate::mix_window::move_send_fader(app, kick, 5, -5.0);
+        let_go(app);
+    };
+
+    drag(&mut app);
+    let (volume_after_drag, send_after_drag) = (volume(&app), send(&app));
+    assert!((volume_after_drag - -22.0).abs() < 0.01 && (send_after_drag - -35.0).abs() < 0.01, "{volume_after_drag}, {send_after_drag}");
+    // One Undo per control: the send, then the fader.
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!((volume(&app), send(&app)), (3.0, 0.0), "Undo brings the stored levels back");
+    assert!((shown(&app) - -20.0).abs() < 0.01, "the member shows its curve again, not {}", shown(&app));
+    assert!(!app.stopped_send_overrides.contains(&(snare, 5)));
+
+    drag(&mut app);
+    assert!((volume(&app) - volume_after_drag).abs() < 0.01, "the next move starts from the curve: {}", volume(&app));
+    assert!((send(&app) - send_after_drag).abs() < 0.01, "the next move starts from the curve: {}", send(&app));
+}
+
 /// A member that joins while the fader or send is held keeps its curve until the next move, which takes it on from the
 /// level the curve plays, not from its stored one.
 #[test]
