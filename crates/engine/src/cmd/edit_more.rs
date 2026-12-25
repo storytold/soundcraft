@@ -897,6 +897,9 @@ fn coalesce_volume_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clips": n}))
 }
 
+/// How many stretches a crossfade is cut into where a gain line makes the blend between the two clips' levels a curve.
+const CROSSFADE_STEPS: Samples = 16;
+
 fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.automation_coalesce_clip_gain_to_volume", p)?;
     let s = e.session_mut();
@@ -919,6 +922,14 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
             times.extend([c.start - 1, c.end()].into_iter().filter(|&at| audio.iter().any(|o| o.range().contains(at))));
             // Not the points a start trim has hidden: they lie before the clip.
             times.extend(c.gain_env.iter().filter(|x| x.0 >= 0).map(|x| c.start + x.0));
+            // With a gain line in either clip of a crossfade the blend between the two levels is a curve, not a straight
+            // line: sample the overlap in between, so the volume line follows it.
+            for o in audio.iter().filter(|o| o.start > c.start && o.start < c.end() && o.end() > c.end()) {
+                if !c.gain_env.is_empty() || !o.gain_env.is_empty() {
+                    let len = c.end() - o.start;
+                    times.extend((1..CROSSFADE_STEPS).map(|k| o.start + len * k / CROSSFADE_STEPS));
+                }
+            }
         }
         times.sort_unstable();
         times.dedup();
@@ -1292,6 +1303,27 @@ mod tests {
         let tr = e.session().track(t).unwrap();
         let level = |at| volume_at(tr.lane(&AutoParam::Volume), tr.mixer.volume_db, at);
         for (at, want) in [(2999, 0.0), (3000, 0.0), (3274, 1.5), (3548, 3.0), (3822, 4.5), (4096, 6.0), (7095, 6.0)] {
+            assert!((level(at) - want).abs() < 0.02, "at {at}: {} instead of {want}", level(at));
+        }
+    }
+
+    #[test]
+    fn coalesce_clip_gain_follows_the_curve_of_a_crossfade_between_gain_lines() {
+        // The clips overlap from 3000 to 4096. One falls from +6 dB to 0 over it, the other rises from 0 to +6 dB,
+        // so both are at +3 dB halfway and the volume line must not go straight from +6 dB to +6 dB.
+        let (mut e, t, ids) = session_with_clips(&[(0, 4096), (10_000, 4096)]);
+        for c in &mut e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips {
+            if c.id == ids[1] {
+                c.start = 3000;
+                c.gain_env = vec![(0, 0.0), (1096, 6.0)];
+            } else {
+                c.gain_env = vec![(0, 6.0), (3000, 6.0), (4096, 0.0)];
+            }
+        }
+        e.execute("edit.automation_coalesce_clip_gain_to_volume", &json!({})).unwrap();
+        let tr = e.session().track(t).unwrap();
+        let level = |at| volume_at(tr.lane(&AutoParam::Volume), tr.mixer.volume_db, at) - tr.mixer.volume_db;
+        for (at, want) in [(3000, 6.0), (3274, 3.75), (3548, 3.0), (3822, 3.75), (4096, 6.0)] {
             assert!((level(at) - want).abs() < 0.02, "at {at}: {} instead of {want}", level(at));
         }
     }
