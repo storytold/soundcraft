@@ -13,10 +13,13 @@ craft-ui.workspace = true
 craft-behavior.workspace = true
 craft-host.workspace = true
 craft-keymap.workspace = true
+craft-menu.workspace = true
 craft-theme.workspace = true
 craft-window.workspace = true
 soundcraft-time.workspace = true
 craft-audio = { workspace = true, features = ["ui"] }
+# Whether a control request started before its sender gave up on it (`control::Dispatch`), on every target.
+craft-automation = { workspace = true, features = ["ui"] }
 soundcraft-midi.workspace = true
 soundcraft-dsp.workspace = true
 soundcraft-clap-host.workspace = true
@@ -49,8 +52,13 @@ craft-update = { workspace = true }
 craft-automation = { workspace = true, features = ["agents", "ui"] }
 craft-control = { workspace = true, features = ["agents"] }
 
+[[test]]
+name = "plugin_reports"
+harness = false
+
 [dev-dependencies]
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
+tempfile = "3"
 
 [lints]
 workspace = true

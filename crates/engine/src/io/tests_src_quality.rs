@@ -114,7 +114,7 @@ fn an_import_converts_at_the_quality_given() {
 fn a_streamed_import_converts_at_the_quality_given() {
     let dir = fresh_dir("streamed");
     let flac = write(&dir, "long.flac", &bright(88_200));
-    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default() };
+    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default(), named: Default::default() };
     let mut streamed = Vec::new();
     for q in [SrcQuality::Low, SrcQuality::Best] {
         let whole = crate::io::decode_import(&flac, 48_000, q).unwrap();

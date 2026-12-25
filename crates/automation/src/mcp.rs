@@ -22,7 +22,8 @@ const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 const INSTRUCTIONS: &str = "SoundCraft is a digital audio workstation (Pro Tools-class). Everything a user can do is a \
 command: call `list_commands` to discover ids and their params, then `execute` (or `batch`). Positions are samples \
-(integers), `{\"seconds\": x}`, or time strings like \"bars_beats:5|1|000\" / \"0:12.500\". Tracks are referenced by id \
+(integers), `{\"seconds\": x}`, or time strings like \"bars_beats:5|1|000\" / \"0:12.500\". MIDI ticks are 960 per quarter \
+note (3840 per 4/4 bar). Tracks are referenced by id \
 or name. Verify your work with `inspect_session` (tracks, clips, mixer, automation, markers, selection). Programmatic \
 calls never open dialogs. Tools marked APP_ONLY need the open SoundCraft window (plain `soundcraft-cli mcp` while SoundCraft lets agents in: without the suite's AI-MCP flag, Let AI agents use this window and Allow Agent Control on Preferences › AI Agents; with it, the ArtCraft Launcher's Settings › AI agents switch). `agent_folders` says where files may be opened and saved.";
 
@@ -36,6 +37,17 @@ pub struct Server<B: Backend> {
 
 fn tool(name: &str, title: &str, desc: &str, props: Value, required: &[&str], effect: Effect) -> Value {
     craft_mcp_server::tool(name, title, desc, json!({"type": "object", "properties": props, "required": required}), effect)
+}
+
+/// `file.bounce_mix` takes its bit depth as a number (16, 24, 32) or a string ("16", "24", "32",
+/// "32f"). The `enum` sits next to the `anyOf`, as in `new_session`, because
+/// `craft_mcp_server::check_arguments` checks only the types inside an `anyOf` branch.
+fn bit_depth_schema() -> Value {
+    json!({
+        "anyOf": [{"type": "integer"}, {"type": "string"}],
+        "enum": [16, 24, 32, "16", "24", "32", "32f"],
+        "description": "16, 24 (default) or 32 (32-bit float, also \"32f\")",
+    })
 }
 
 pub fn tool_definitions() -> Vec<Value> {
@@ -96,7 +108,14 @@ pub fn tool_definitions() -> Vec<Value> {
             // A saved template is a session file read from disk, as `open_session` reads one.
             Effect::Files,
         ),
-        tool("open_session", "Open Session", "Open a .scraft session file.", json!({"path": {"type": "string"}}), &["path"], Effect::Files),
+        tool(
+            "open_session",
+            "Open Session",
+            "Open a .scraft session file (replace: true to discard unsaved changes in the open session).",
+            json!({"path": {"type": "string"}, "replace": {"type": "boolean"}}),
+            &["path"],
+            Effect::Files,
+        ),
         tool(
             "save_session",
             "Save Session",
@@ -108,14 +127,15 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "import_audio",
             "Import Audio",
-            "Import audio (WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF). Supply either path or paths. Several files require new tracks, one per file. link: true plays the files from where they are instead of copying them.",
+            "Import audio (WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF). Supply either path or paths. Several files require new tracks, one per file. link: true plays the files from where they are instead of copying them; media_folder: the path of a Media Folder to copy them into instead of the session.",
             json!({
-                "path": {"type": "string"},
-                "paths": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                "path": {"type": ["string", "null"]},
+                "paths": {"type": ["array", "null"], "items": {"type": "string"}},
                 "track": {"type": ["string", "integer"]},
                 "at": {},
-                "new_tracks": {"type": "boolean", "description": "Create new tracks by default; false uses the selected audio track unless track is supplied. An existing track accepts one file."},
+                "new_tracks": {"type": ["boolean", "null"], "description": "Create new tracks by default; false uses the selected audio track unless track is supplied. An existing track accepts one file."},
                 "link": {"type": "boolean"},
+                "media_folder": {"type": "string"},
             }),
             &[],
             Effect::Files,
@@ -123,16 +143,20 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "bounce_mix",
             "Bounce Mix",
-            "Render the mix to an audio file. Returns peak dBFS and integrated LUFS.",
+            "Render the mix to an audio file. Returns peak dBFS and integrated LUFS. Optionally normalizes to a peak (normalize) or to a loudness with a true-peak ceiling (target_lufs, true_peak_ceiling_db).",
             json!({
                 "path": {"type": "string"},
                 "format": {"type": "string", "enum": craft_audio::ENCODE_EXTENSIONS},
-                "bit_depth": {"type": "string"},
+                "bit_depth": bit_depth_schema(),
                 "start": {},
                 "end": {},
-                "normalize": {"type": "boolean"},
+                "normalize": {"type": "boolean", "description": "Peak-normalize to -0.1 dBFS. Cannot be combined with target_lufs."},
+                "target_lufs": {"type": "number", "minimum": -70, "maximum": 0, "description": "Normalize the integrated loudness to this many LUFS. The result adds gain_db, and a warning when the true-peak ceiling kept it short of the target or the loudness could not be measured."},
+                "true_peak_ceiling_db": {"type": "number", "minimum": -30, "maximum": 0, "description": "True-peak ceiling in dBTP (default -1). Requires target_lufs. The gain is lowered to hold it; no limiter is used."},
+                "sample_rate": {"type": "integer", "minimum": 8000, "maximum": 768000, "description": "Delivery rate in Hz; defaults to the session rate."},
                 "source": {"type": "string", "description": "Omit for the main mix. The reserved \"main\" alias is case-insensitive and selects the main mix even if a bus has that name. Any other name must match a bus."},
                 "dither": {"type": "boolean", "description": "Apply dither to integer output (default: true)."},
+                "replace": {"type": "boolean", "description": "Explicitly replace an existing mix file (default: false)."},
                 "fold_down": {"type": "string", "description": "Use stereo for a stereo fold-down or none to keep the source layout."},
             }),
             &["path"],
@@ -412,6 +436,24 @@ mod tests {
     }
 
     #[test]
+    fn tools_list_advertises_accepted_import_audio_optional_values() {
+        let text = reply(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        let response: Value = serde_json::from_str(text.trim()).unwrap();
+        let tools = response["result"]["tools"].as_array().unwrap();
+        let import = tools.iter().find(|tool| tool["name"] == "import_audio").unwrap();
+        let schema = &import["inputSchema"];
+        let properties = &schema["properties"];
+
+        assert_eq!(schema["required"], json!([]));
+        assert_eq!(properties["path"]["type"], json!(["string", "null"]));
+        assert_eq!(properties["paths"]["type"], json!(["array", "null"]));
+        assert!(properties["paths"].get("minItems").is_none());
+        assert_eq!(properties["paths"]["items"]["type"], "string");
+        assert_eq!(properties["new_tracks"]["type"], json!(["boolean", "null"]));
+        assert_eq!(properties["track"]["type"], json!(["string", "integer"]));
+    }
+
+    #[test]
     fn tools_list_advertises_optional_bounce_mix_options() {
         let text = reply(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         let response: Value = serde_json::from_str(text.trim()).unwrap();
@@ -427,8 +469,14 @@ mod tests {
         assert!(source_description.contains("reserved \"main\" alias"));
         assert!(source_description.contains("case-insensitive"));
         assert!(source_description.contains("even if a bus has that name"));
+        assert_eq!(properties["sample_rate"]["type"], "integer");
         assert_eq!(properties["dither"]["type"], "boolean");
         assert_eq!(properties["fold_down"]["type"], "string");
+        assert_eq!(properties["target_lufs"]["minimum"], -70);
+        assert_eq!(properties["target_lufs"]["maximum"], 0);
+        assert_eq!(properties["true_peak_ceiling_db"]["minimum"], -30);
+        assert_eq!(properties["true_peak_ceiling_db"]["maximum"], 0);
+        assert!(properties["true_peak_ceiling_db"]["description"].as_str().unwrap().contains("Requires target_lufs"));
     }
 
     #[test]

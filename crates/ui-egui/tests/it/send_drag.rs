@@ -38,6 +38,14 @@ fn send(h: &Harness<'_, SoundApp>, track: &str, slot: usize) -> Option<SendSlot>
     h.state().engine.session().track_by_name(track).and_then(|t| t.mixer.sends[slot].clone())
 }
 
+/// The notice under a slot that says `why`: an alert. The Mix window's status line says it too.
+fn notice_saying<'h>(h: &'h Harness<'_, SoundApp>, why: &'h str) -> Option<egui_kittest::Node<'h>> {
+    let mut alerts = h.query_all_by_label_contains(why).filter(|n| n.accesskit_node().role() == egui::accesskit::Role::Alert);
+    let first = alerts.next();
+    assert!(alerts.next().is_none(), "one notice says {why:?}");
+    first
+}
+
 /// The letter of send `letter` on `track`'s strip: a used send's drag handle.
 fn slot(h: &Harness<'_, SoundApp>, letter: char, track: &str) -> Rect {
     h.get_by_label(&format!("{}, Send {letter} for {track}", letter.to_ascii_lowercase())).rect()
@@ -91,7 +99,7 @@ fn a_drop_that_would_loop_is_refused_and_says_why() {
     assert!(h.state().ui.status.contains("back into itself"), "the status line says why: {}", h.state().ui.status);
     // The Mix window has no status line: a notice under the slot says why, and is announced.
     h.run_steps(2);
-    let notice = h.get_by_label_contains("back into itself");
+    let notice = notice_saying(&h, "back into itself").expect("a notice says why");
     assert_eq!(notice.accesskit_node().role(), egui::accesskit::Role::Alert);
     assert!(notice.rect().top() >= to.bottom(), "the notice is under the slot");
     let empty = slot(&h, 'E', "Gtr");
@@ -99,7 +107,7 @@ fn a_drop_that_would_loop_is_refused_and_says_why() {
     h.step();
     h.drop_at(empty.center());
     h.run_steps(2);
-    assert!(h.query_by_label_contains("back into itself").is_none(), "a click takes it away");
+    assert!(notice_saying(&h, "back into itself").is_none(), "a click takes it away");
 }
 
 /// The send's menu moves and copies it too, so nothing needs a drag.
@@ -124,6 +132,27 @@ fn the_send_menu_moves_and_copies_without_a_drag() {
     assert_eq!(send(&h, "Vox", 0), None, "Move to empties the slot it came from");
 }
 
+/// A master fader has no sends, so the send's menu doesn't offer one.
+#[test]
+fn the_send_menu_offers_no_master() {
+    let mut h = mix();
+    h.state_mut().run("track.new", json!({"name": "Main", "kind": "master"})).unwrap();
+    h.run_steps(3);
+    for item in ["Copy to", "Move to"] {
+        h.get_by_label("Verb, Send A level for Vox").click_secondary();
+        h.run_steps(3);
+        let menu = h.get_by_label(item).rect();
+        h.get_by_label(item).hover();
+        h.run_steps(3);
+        let offered =
+            |name: &str| h.query_all_by_label(name).any(|n| n.rect().left() >= menu.right() - 1.0 && n.rect().top() <= menu.bottom() + 200.0);
+        assert!(offered("Gtr"), "{item} offers Gtr");
+        assert!(!offered("Main"), "{item} offers the master");
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+    }
+}
+
 /// The slot a drag picked a send up from holds something else by the drop (an Undo made
 /// mid-drag): nothing moves, and the drop says why.
 #[test]
@@ -146,7 +175,7 @@ fn a_change_under_a_send_drag_moves_nothing() {
     h.run_steps(2);
     assert_eq!(send(&h, "Gtr", 2), None, "nothing moves");
     assert!(send(&h, "Vox", 0).is_some());
-    assert_eq!(h.get_by_label_contains("changed during the drag").accesskit_node().role(), egui::accesskit::Role::Alert);
+    assert_eq!(notice_saying(&h, "changed during the drag").expect("a notice says why").accesskit_node().role(), egui::accesskit::Role::Alert);
 }
 
 /// A move refused from the menu onto a send the Mix window hides (F to J) still says why, under
@@ -166,7 +195,7 @@ fn a_menu_move_refused_onto_a_hidden_send_says_why() {
     h.query_all_by_label("Send F").find(|n| n.rect().left() >= menu.right() - 1.0).expect("the slot in the menu").click();
     h.run_steps(3);
     assert_eq!(send(&h, "Verb", 5), None, "nothing moves");
-    let notice = h.get_by_label_contains("back into itself");
+    let notice = notice_saying(&h, "back into itself").expect("a notice says why");
     assert_eq!(notice.accesskit_node().role(), egui::accesskit::Role::Alert);
     assert!(notice.rect().top() >= source.bottom(), "the reason shows under the send whose menu it is");
 }
