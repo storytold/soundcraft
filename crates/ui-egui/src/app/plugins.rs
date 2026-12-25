@@ -341,8 +341,10 @@ impl SoundApp {
 
     /// The next new track gets the id of one that Undo took away: nothing that still waits may reach it.
     pub(super) fn drop_picks_of_undone_tracks(&mut self, command: &str, before: &soundcraft_model::Session) {
-        if command == "edit.undo" && before.tracks.iter().any(|t| self.engine.session().track(t.id).is_none()) {
+        let gone = |t: &soundcraft_model::Track| self.engine.session().track(t.id).is_none();
+        if command == "edit.undo" && !self.waiting_picks.is_empty() && before.tracks.iter().any(gone) {
             self.drop_waiting_picks();
+            self.ui.say(taken_back_note().to_string());
         }
     }
 
@@ -1102,7 +1104,9 @@ mod tests {
         let new_track = |app: &mut crate::SoundApp| app.run("track.new", json!({"kind": "audio"})).unwrap()["tracks"][0].clone();
         let first = new_track(&mut app);
         app.run_after("track.commit", json!({"tracks": [first]}), Some("clap:tried".into()));
+        app.ui.status = "Something else since".into();
         app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.ui.status, super::taken_back_note(), "it says that the command won't come");
         assert_eq!(new_track(&mut app), first, "the id is used again");
         assert!(app.waiting_picks.is_empty());
     }
