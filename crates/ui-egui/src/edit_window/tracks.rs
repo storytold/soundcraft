@@ -1,5 +1,7 @@
 use super::automation::draw_automation;
-use super::clips::{ClipCut, ClipLane, GridLines, clip_cuts, clip_rect, draw_clip, draw_live_take, draw_strip_silence, trim_lane_preview};
+use super::clips::{
+    ClipCut, ClipLane, GridLines, clip_cuts, clip_rect, draw_clip, draw_live_midi_take, draw_live_take, draw_strip_silence, trim_lane_preview,
+};
 use super::drag::move_lane_preview;
 use super::header::{header_column, track_header};
 use super::input::lane_interaction;
@@ -208,14 +210,14 @@ fn visible_folder_spans(ranges: &[Range], view: Range) -> &[Range] {
     &remaining[..remaining.partition_point(|r| r.start < view.end)]
 }
 
-struct FolderPreviewRow<'a> {
-    member: &'a Track,
+pub(super) struct FolderPreviewRow<'a> {
+    pub(super) member: &'a Track,
     spans: &'a [Range],
-    band: Rect,
+    pub(super) band: Rect,
 }
 
-struct FolderPreview<'a> {
-    rows: Vec<FolderPreviewRow<'a>>,
+pub(super) struct FolderPreview<'a> {
+    pub(super) rows: Vec<FolderPreviewRow<'a>>,
     omitted: &'a [FolderTrackSpans],
 }
 
@@ -374,6 +376,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
     if let Some((preview, preview_view)) = &folder {
         draw_folder_preview(&painter, &s, preview, tl);
+        super::folder_block::draw_drag(app, &painter, &s, track, preview, tl, lane);
         describe_folder_preview(ui, &s, track, members, preview, *preview_view, bounds);
     }
     // Marker lines go over the lane, a folder's preview included, and under the clips.
@@ -421,6 +424,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         draw_clip(&lane_clips, clip, cut_of(clip), auto_view.is_some());
     }
     draw_live_take(app, &painter, &s, track, tl, lane);
+    draw_live_midi_take(app, &painter, &s, track, tl, lane);
     crate::video_track::draw_lane(app, &painter, &s, &drawn, tl, lane);
     // A clip drag draws the clips it carries where the drop will leave them, waveform included,
     // see-through over everything the lane drew for the clips as they are now, video thumbnails

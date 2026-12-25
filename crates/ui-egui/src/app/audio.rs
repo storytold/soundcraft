@@ -85,6 +85,11 @@ impl SoundApp {
         let Some(p) = &self.player else { return };
         let Some(trouble) = p.trouble() else { return };
         let name = p.device_name.clone();
+        self.output_failed(trouble, &name);
+    }
+
+    /// What [`Self::watch_output`] does once the output, the device `name`, can't go on.
+    pub(super) fn output_failed(&mut self, trouble: OutputTrouble, name: &str) {
         let (cause, then) = match trouble {
             OutputTrouble::Bug => (
                 crate::localization::text("the audio engine hit an internal error (see the log)").to_string(),
@@ -103,19 +108,36 @@ impl SoundApp {
         if recording || playing {
             self.stop_play_unasked();
         }
-        self.ui.status = if recording {
+        // What is said below goes by the take as it is placed, and stays: a punch's tail ends first.
+        self.settle_take_tail();
+        self.ui.status = if recording && self.take_unread {
+            self.stopped_with_take_unread(&cause, Some(then))
+        } else if recording {
             let stopped = crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then);
             self.with_stop_note(stopped)
         } else if playing {
             crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then)
         } else {
-            crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then)
+            self.after_take_notice(crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then))
         };
+        if recording && self.take_unread {
+            self.ui.announce_status();
+        }
     }
 
     /// Stop recording, keeping the take, when the input device, the disk or the take writer fails,
     /// and say as soon as a slow disk loses input.
     pub(super) fn watch_input(&mut self) {
+        // What a recording that ended before this check left to report is reported by it; a fault
+        // after that is no longer the recording's, and says what it is.
+        let just_ended = self.take_just_ended;
+        self.check_input();
+        if just_ended {
+            self.take_just_ended = false;
+        }
+    }
+
+    fn check_input(&mut self) {
         let recording = self.engine.transport.recording;
         let Some(r) = &mut self.recorder else { return };
         let Some(trouble) = r.trouble() else {
@@ -129,29 +151,77 @@ impl SoundApp {
         self.input_failed(trouble);
     }
 
-    /// Ends a take whose input, disk or writer failed, keeping it, and says why.
+    /// What [`Self::watch_input`] does once the input can't go on: ends a take whose input, disk or
+    /// writer failed, keeping it, and says why.
     pub(super) fn input_failed(&mut self, trouble: Trouble) {
         let recording = self.engine.transport.recording;
         if recording {
             self.stop_play_unasked();
+            // What is said below goes by the take as it is placed, and a punch's tail would bring
+            // it nothing more.
+            self.end_take_tail();
         }
+        // How to get the device back: said after what Stop told about the take when quitting and
+        // opening SoundCraft again, which reopens the devices too, isn't what recovers that take.
+        let mut reconnect = None;
         let (what, then) = match trouble {
             Trouble::Device(what) => {
                 // The input is gone: the take keeps what it took in, with no wait for the rest.
                 self.end_take_tail();
                 self.recorder = None;
                 self.recorder_failed = true;
-                (what, crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine."))
+                let then = crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine.");
+                reconnect = Some(then);
+                (what, then)
+            }
+            Trouble::Disk(what) | Trouble::Bug(what) if !recording && self.take_unread && self.take_just_ended => {
+                // Another fault of the recording that just ended with a take it couldn't read back:
+                // its status says what becomes of the take, and "record again" would be refused.
+                log::warn!("audio input: {what}");
+                return;
             }
             Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again.")),
             Trouble::Bug(what) => (what, crate::localization::text("Save the session, then record again.")),
         };
-        self.ui.status = if recording {
+        self.ui.status = if recording && self.take_unread {
+            self.stopped_with_take_unread(&what, reconnect)
+        } else if recording {
             let stopped = crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then);
             self.with_stop_note(stopped)
         } else {
-            crate::localized_format!("Audio input: {what} {then}", what = what, then = then)
+            self.after_take_notice(crate::localized_format!("Audio input: {what} {then}", what = what, then = then))
         };
+        if recording && self.take_unread {
+            self.ui.announce_status();
+        }
+    }
+
+    /// Whether the status still shows what Stop said about the take it couldn't read back.
+    pub(super) fn take_notice_shown(&self) -> bool {
+        self.take_unread && self.ui.status.contains(crate::localization::text("A take couldn't be read from its Media Folder."))
+    }
+
+    /// `said`, after that notice while it still shows. The notice is the one Stop left, not the
+    /// status as it is: that already holds the line of an earlier fault, which `said` replaces.
+    fn after_take_notice(&self, said: String) -> String {
+        match &self.take_notice {
+            Some(notice) if self.take_notice_shown() => format!("{notice} {said}"),
+            _ => said,
+        }
+    }
+
+    /// Why a recording stopped, in front of what Stop said about the take it couldn't read back,
+    /// which becomes the notice later faults follow. When the take isn't waiting in a saved plan (the
+    /// session has no autosave folder, or the autosave couldn't be written), quitting and opening
+    /// SoundCraft again isn't the way back for the device either: `reconnect`, how to get it back,
+    /// follows then.
+    fn stopped_with_take_unread(&mut self, cause: &str, reconnect: Option<&str>) -> String {
+        let notice = format!("{} {}", crate::localized_format!("Recording stopped: {cause}.", cause = cause), self.ui.status);
+        self.take_notice = Some(notice.clone());
+        match reconnect {
+            Some(how) if self.take_plan.is_none() || self.take_unsaved => format!("{notice} {how}"),
+            _ => notice,
+        }
     }
 
     /// `stopped`, the status of a stop the app made on its own, with what that Stop found wrong with a take's files

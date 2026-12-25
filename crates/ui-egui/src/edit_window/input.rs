@@ -509,6 +509,9 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     if app.edit_layout.middle_pan_frame {
         return;
     }
+    if track.is_folder() && !track.folder_open && super::folder_block::interaction(app, ui, &resp, track, lane, tl) {
+        return;
+    }
     let s = app.engine.session_arc();
     let tool = s.edit.tool;
     let auto_view = soundcraft_model::parse_auto_param(&track.view);
@@ -620,7 +623,7 @@ fn select_gesture(s: &Session, track: TrackId, at: Samples, extend: bool) -> Ges
     Gesture::Select { track, anchor: at, tracks: vec![track], kept: Vec::new(), hold: None }
 }
 
-fn place_insertion(app: &mut SoundApp, ui: &Ui, s: &Session, track: TrackId, at: Samples, extend: bool) {
+pub(super) fn place_insertion(app: &mut SoundApp, ui: &Ui, s: &Session, track: TrackId, at: Samples, extend: bool) {
     let at = snap(s, at);
     let sel = s.edit.selection;
     let params = if extend && s.edit.selected_tracks.contains(&track) {
