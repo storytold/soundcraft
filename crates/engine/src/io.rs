@@ -1470,11 +1470,10 @@ mod bounce_publication_tests {
         assert!(group_has_more_than_others(0o640));
         assert!(group_has_more_than_others(0o660));
     }
-    /// A file of another account that is replaced keeps that account as its owner, or the export is
-    /// refused and the old file stays: the new file is never handed to the account that exports.
-    /// Only an account allowed to give a file away (root) can make one to test with.
+    /// A file of another account that is replaced keeps that account as its owner where the exporting
+    /// account may give files away. Only such an account (root) can make one to test with.
     #[test]
-    fn replacing_another_accounts_file_never_makes_the_exporter_its_owner() {
+    fn replacing_another_accounts_file_keeps_its_owner_where_it_can() {
         use std::os::unix::fs::MetadataExt as _;
         let tmp = tempfile::tempdir().unwrap();
         // A folder made here is this account's.
@@ -2988,10 +2987,6 @@ pub(crate) fn check_export_target(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Why [`keep_permissions`] refuses to replace a file of another account.
-#[cfg(unix)]
-const OWNER_NOT_KEPT: &str = "the file belongs to another account, which can't be kept for the new one";
-
 /// Why [`keep_permissions`] refuses to replace a file whose group it can't keep.
 #[cfg(unix)]
 const GROUP_NOT_KEPT: &str = "the file's group can't be kept, and the old group had more access to it than everyone else";
@@ -3301,11 +3296,11 @@ fn swap_in(tmp: &Path, file: &Path, written: std::io::Result<()>, _replacing: bo
 }
 
 /// Gives the file [`write_file_replacing`] writes the owner, group and mode of the file `old` it
-/// replaces, and on Linux its access control list and security label. If the owner can't be
-/// given (a file of another account), or the group can't be given while the old group had more
-/// access than everyone else, the save fails and the old file stays: that access would be lost or
-/// go to another group. A group with no more access than the others keeps the mode, whatever group
-/// the new file has.
+/// replaces, and on Linux its access control list and security label. Where the owner can't be given
+/// (only root can give a file away), the new file is this account's, as after a session save. If the
+/// group can't be given while the old group had more access than everyone else, the save fails and
+/// the old file stays: that access would be lost or go to another group. A group with no more access
+/// than the others keeps the mode, whatever group the new file has.
 /// Set-id and sticky bits are not carried over. On Windows the one flag permissions
 /// carry, read-only, is refused before, and the swap keeps the rest.
 #[cfg(unix)]
@@ -3314,10 +3309,10 @@ fn keep_permissions(file: &std::fs::File, old: &Path, replaced: Option<&Held>) -
     let Some(Held(held, rules)) = replaced else { return Ok(()) };
     let mode = held.mode() & 0o777;
     let ours = file.metadata()?;
-    // The new file belongs to this account. Another account's file is not handed over: unless the
-    // owner can be given back (it can only by a user allowed to), the old file stays.
-    if ours.uid() != held.uid() && std::os::unix::fs::fchown(file, Some(held.uid()), Some(held.gid())).is_err() {
-        return Err(std::io::Error::other(OWNER_NOT_KEPT));
+    // Another account's file gets its owner back where this account may give files away. Where it may not,
+    // the new file is this account's, as after a session save, with the old group and mode.
+    if ours.uid() != held.uid() {
+        let _ = std::os::unix::fs::fchown(file, Some(held.uid()), Some(held.gid()));
     }
     let same_group = file.metadata()?.gid() == held.gid() || std::os::unix::fs::fchown(file, None, Some(held.gid())).is_ok();
     // Whoever the old group let in beyond everyone else would be locked out, or another group let in.
@@ -5097,6 +5092,8 @@ mod export_replacement_tests {
         std::fs::write(&path, "{").unwrap();
         let m = std::fs::metadata(&path).unwrap();
         std::fs::write(saving_backup(&path), encode_saving_copy(m.dev(), m.ino(), &old, b"{ a new group")).unwrap();
+        // Private, as a save keeps it.
+        std::fs::set_permissions(saving_backup(&path), std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
         e.execute("file.import_clip_groups", &serde_json::json!({"path": path})).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), old, "the old group is whole again");
         let _ = std::fs::remove_dir_all(&dir);
