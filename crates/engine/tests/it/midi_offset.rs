@@ -96,3 +96,169 @@ fn export_midi_keeps_the_notes_of_a_clip_trimmed_at_both_ends_in_place() {
     // The note cut by the start trim is gone; the others keep their place and the last stops at the end.
     assert_eq!(notes, vec![(62, 1000, 960), (64, 2000, 880)]);
 }
+
+/// #1702: an import that replaces the session's tempo says so, and `tempo_map: false` keeps it.
+#[test]
+fn import_midi_reports_when_it_replaces_the_session_tempo() {
+    let smf = soundcraft_midi::Smf {
+        format: 1,
+        tracks: vec![soundcraft_midi::SmfTrack {
+            name: "Keys".into(),
+            sequence: soundcraft_midi::Sequence {
+                notes: vec![soundcraft_midi::Note { pitch: 60, velocity: 100, start: 0, length: 960, channel: 0, release_velocity: 64 }],
+                ..Default::default()
+            },
+        }],
+        tempos: vec![(0, 100.0)],
+        ..Default::default()
+    };
+    let dir = std::env::temp_dir().join(format!("soundcraft-import-midi-tempo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("keys.mid");
+    std::fs::write(&path, soundcraft_midi::write_smf(&smf).unwrap()).unwrap();
+    let path = path.to_string_lossy().into_owned();
+
+    for (tempo_map, changes) in [(None, true), (Some(false), false)] {
+        let mut e = Engine::default();
+        e.execute("event.tempo", &json!({"bpm": 60.0})).unwrap();
+        let before = e.session().tempo.clone();
+        let mut params = json!({"path": path});
+        if let Some(v) = tempo_map {
+            params["tempo_map"] = json!(v);
+        }
+        let r = e.execute("file.import_midi", &params).unwrap();
+        assert_eq!(e.session().tempo != before, changes, "tempo_map {tempo_map:?}");
+        assert_eq!(r["tempo_map_changed"], json!(changes), "tempo_map {tempo_map:?}: {r}");
+    }
+    // A file whose tempo the session already has changes nothing, and says so.
+    let mut e = Engine::default();
+    e.execute("event.tempo", &json!({"bpm": 100.0})).unwrap();
+    let r = e.execute("file.import_midi", &json!({"path": path})).unwrap();
+    assert_eq!(r["tempo_map_changed"], json!(false), "{r}");
+
+    // A meter change alone, at the session's own tempo, also counts as a replacement.
+    let meter_only = soundcraft_midi::Smf { tempos: vec![(0, 60.0)], meters: vec![(0, 6, 8)], ..smf };
+    let meter_path = dir.join("six-eight.mid");
+    std::fs::write(&meter_path, soundcraft_midi::write_smf(&meter_only).unwrap()).unwrap();
+    let mut e = Engine::default();
+    e.execute("event.tempo", &json!({"bpm": 60.0})).unwrap();
+    let before = e.session().tempo.clone();
+    let r = e.execute("file.import_midi", &json!({"path": meter_path.to_string_lossy()})).unwrap();
+    assert_eq!(e.session().tempo.tempo_at_tick(0), before.tempo_at_tick(0), "the tempo itself is unchanged");
+    assert_ne!(e.session().tempo, before, "the meter changed");
+    assert_eq!(r["tempo_map_changed"], json!(true), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn midi_bounce_respects_tick_positions_at_different_tempos() {
+    use serde_json::json;
+
+    for bpm in [60, 120] {
+        let mut e = soundcraft_engine::Engine::default();
+        e.session_mut().tempo.set_tempo(0, f64::from(bpm)).unwrap();
+        let sr = e.session().sample_rate.hz() as usize;
+        let ticks_per_second = 960 * bpm / 60;
+        let track = e.execute("track.new", &json!({"kind": "instrument", "instrument": "subtractive_synth"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let clip = e.execute("midi.new_clip", &json!({"track": track, "start": 0, "length": sr * 8})).unwrap()["clip"].as_u64().unwrap();
+        for (pitch, start) in [(60, 0), (67, 6 * ticks_per_second)] {
+            e.execute(
+                "midi.note_add",
+                &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": ticks_per_second / 2, "velocity": 100}),
+            )
+            .unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("soundcraft-midi-timing-{}-{bpm}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Mix.wav");
+        e.execute("file.bounce_mix", &json!({"path": path, "bit_depth": 16, "dither": false, "start": 0, "end": sr * 8})).unwrap();
+        let (_, file) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
+        assert!(file.frames() >= sr * 8, "{bpm}: truncated bounce");
+        let peak = |start: usize, end: usize| file.channels.iter().flat_map(|ch| &ch[start..end]).fold(0.0_f32, |p, x| p.max(x.abs()));
+        assert!(peak(sr / 10, sr * 4 / 10) > 0.001, "{bpm}: early note");
+        assert!(peak(sr * 3, sr * 4) < 0.0001, "{bpm}: quiet gap");
+        assert!(peak(sr * 6 + sr / 10, sr * 6 + sr * 4 / 10) > 0.001, "{bpm}: late note");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// #3432: imported at `at`, a file's tempo and meter changes move with its notes, so they land
+/// where the file has them counted from `at`, not from the start of the session.
+#[test]
+fn import_midi_at_a_position_moves_the_files_tempo_and_meter_with_its_notes() {
+    const BAR: i64 = 4 * 960;
+    let smf = soundcraft_midi::Smf {
+        format: 1,
+        tracks: vec![soundcraft_midi::SmfTrack {
+            name: "Keys".into(),
+            sequence: soundcraft_midi::Sequence {
+                notes: vec![soundcraft_midi::Note { pitch: 60, velocity: 100, start: 0, length: 960, channel: 0, release_velocity: 64 }],
+                ..Default::default()
+            },
+        }],
+        // The file starts at the session's 120 BPM and slows to 60 in its second bar, where it also turns to 3/4.
+        tempos: vec![(0, 120.0), (BAR, 60.0)],
+        meters: vec![(0, 4, 4), (BAR, 3, 4)],
+        ..Default::default()
+    };
+    let dir = std::env::temp_dir().join(format!("soundcraft-import-midi-at-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("slows.mid");
+    std::fs::write(&path, soundcraft_midi::write_smf(&smf).unwrap()).unwrap();
+
+    let mut e = Engine::default();
+    let sr = e.session().sample_rate;
+    assert_eq!(e.session().tempo.tempo_at_tick(0), 120.0, "the session starts at the file's own tempo");
+    // Bar 5 of the session.
+    let at_tick = 4 * BAR;
+    let at = e.session().tempo.tick_to_samples(at_tick, sr);
+    e.execute("file.import_midi", &json!({"path": path.to_string_lossy(), "at": at})).unwrap();
+
+    let tempo = &e.session().tempo;
+    assert_eq!(tempo.samples_to_ticks(at, sr), at_tick, "the session before `at` keeps its tempo");
+    assert_eq!(tempo.tempo_at_tick(BAR), 120.0, "the session doesn't slow down at the file's bar 2");
+    assert_eq!(tempo.meter_at_tick(BAR).numerator, 4, "nor turn to 3/4 there");
+    assert_eq!(tempo.tempo_at_tick(at_tick), 120.0, "the imported part starts at the file's first tempo");
+    assert_eq!(tempo.tempo_at_tick(at_tick + BAR), 60.0, "and slows down in its own second bar");
+    assert_eq!(tempo.meter_at_tick(at_tick + BAR).numerator, 3, "where it turns to 3/4");
+    let clip = &e.session().tracks.last().unwrap().clips()[0];
+    assert_eq!(clip.start, at, "the notes land at `at`");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #3432: with `at` inside a tick and a file at another tempo, the notes and the file's tempo
+/// change still start on one tick, and the clip stays within half a tick of `at`.
+#[test]
+fn import_midi_inside_a_tick_starts_the_notes_on_the_files_first_tempo_change() {
+    let smf = soundcraft_midi::Smf {
+        format: 1,
+        tracks: vec![soundcraft_midi::SmfTrack {
+            name: "Fast".into(),
+            sequence: soundcraft_midi::Sequence {
+                notes: vec![soundcraft_midi::Note { pitch: 60, velocity: 100, start: 0, length: 960, channel: 0, release_velocity: 64 }],
+                ..Default::default()
+            },
+        }],
+        tempos: vec![(0, 1000.0)],
+        ..Default::default()
+    };
+    let dir = std::env::temp_dir().join(format!("soundcraft-import-midi-inside-a-tick-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("fast.mid");
+    std::fs::write(&path, soundcraft_midi::write_smf(&smf).unwrap()).unwrap();
+
+    let mut e = Engine::default();
+    let sr = e.session().sample_rate;
+    let tick = e.session().tempo.tick_to_samples(1, sr);
+    let at = e.session().tempo.tick_to_samples(9_600, sr) + tick / 2 - 1;
+    assert_ne!(e.session().tempo.tick_to_samples(e.session().tempo.samples_to_ticks(at, sr), sr), at, "`at` falls inside a tick");
+    e.execute("file.import_midi", &json!({"path": path.to_string_lossy(), "at": at})).unwrap();
+
+    let s = e.session();
+    let clip = &s.tracks.last().unwrap().clips()[0];
+    let first = s.tempo.samples_to_ticks(clip.start, sr);
+    assert_eq!(s.tempo.tempo_at_tick(first), 1000.0, "the notes start at the file's tempo");
+    assert_ne!(s.tempo.tempo_at_tick(first - 1), 1000.0, "and its tempo change starts on the same tick");
+    assert!(clip.start.abs_diff(at) * 2 <= tick.unsigned_abs(), "the clip stays within half a tick of `at`: {} vs {at}", clip.start);
+    let _ = std::fs::remove_dir_all(&dir);
+}

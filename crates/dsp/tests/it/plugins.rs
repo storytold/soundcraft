@@ -49,20 +49,6 @@ fn is_source(id: &str) -> bool {
 }
 
 #[test]
-fn registry_ids_unique_and_creatable() {
-    let mut ids = HashSet::new();
-    for info in plugins() {
-        assert!(ids.insert(info.id), "duplicate id {}", info.id);
-        assert!(info.short_name.chars().count() <= 8, "{} short name too long", info.id);
-        let p = create(info.id).unwrap_or_else(|| panic!("cannot create {}", info.id));
-        assert_eq!(p.info().id, info.id);
-        assert_eq!(plugin_info(info.id).unwrap().id, info.id);
-    }
-    assert!(create("nope").is_none());
-    assert!(plugins().len() >= 25);
-}
-
-#[test]
 fn params_well_formed() {
     for info in plugins() {
         let mut ids = HashSet::new();
@@ -333,6 +319,31 @@ fn pitch_shifter_moves_pitch() {
 }
 
 #[test]
+fn a_pitch_shifter_back_at_no_shift_plays_the_sound_as_it_was() {
+    let mut rng = 1u32;
+    let noise: Vec<f32> = (0..96_000)
+        .map(|_| {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (rng >> 16) as f32 / 65_536.0 - 0.5
+        })
+        .collect();
+    // Shifted for different times, so that the read heads stop in different places.
+    for shifted in [20, 31, 43] {
+        let mut p = prepared("pitch_shifter");
+        p.reset();
+        p.set_param("semitones", 2.0);
+        let first = shifted * BLOCK;
+        let mut out = run(p.as_mut(), &[noise[..first].to_vec()]).remove(0);
+        p.set_param("semitones", 0.0);
+        out.extend(run(p.as_mut(), &[noise[first..].to_vec()]).remove(0));
+        let late = p.latency();
+        assert!(out[72_000..96_000].iter().all(|s| s.is_finite()), "after {shifted} blocks: not a number in the output");
+        let off = (72_000..96_000).fold(0.0f32, |m, i| m.max((out[i] - noise[i - late]).abs()));
+        assert!(off < 1e-4, "after {shifted} blocks: {off} off");
+    }
+}
+
+#[test]
 fn reverb_has_tail_and_decays() {
     for id in ["room_reverb", "plate_reverb"] {
         let mut p = prepared(id);
@@ -349,6 +360,59 @@ fn reverb_has_tail_and_decays() {
         assert!(p.tail_samples() > 48_000);
         // Stereo decorrelation.
         assert!(out[0][2400..4800] != out[1][2400..4800]);
+    }
+}
+
+/// What `id` plays of a tone while `param` moves from 0 to its top in one go, at a block size.
+fn moved_at_once(id: &str, param: &str, block: usize) -> Vec<f32> {
+    let mut p = create(id).unwrap();
+    p.prepare(SR, block, 1);
+    p.set_param("mix", 100.0);
+    p.set_param(param, 0.0);
+    p.reset();
+    let tone = sine(220.0, 0.5, 48_000);
+    let mut out = Vec::new();
+    for (i, x) in tone.chunks(block).enumerate() {
+        if i * block == 24_576 {
+            p.set_param(param, 100.0);
+        }
+        let mut io = vec![x.to_vec()];
+        p.process(&mut io, x.len());
+        out.extend_from_slice(&io[0]);
+    }
+    out
+}
+
+#[test]
+fn a_reverb_size_that_moves_sounds_the_same_at_every_block_size() {
+    for id in ["room_reverb", "plate_reverb"] {
+        let (short, long) = (moved_at_once(id, "size", 64), moved_at_once(id, "size", 1024));
+        let apart = short.iter().zip(&long).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(apart < 1e-3 * peak(&short), "{id}: {apart} apart");
+    }
+}
+
+/// A bounce glides to the Size, Play starts at it. After the glide both are the same reverb.
+#[test]
+fn a_reverb_reaches_the_size_that_is_set() {
+    for id in ["room_reverb", "plate_reverb"] {
+        for rate in [48_000usize, 96_000, 192_000] {
+            let click = |glide: bool| {
+                let mut p = create(id).unwrap();
+                p.prepare(rate as f32, BLOCK, 2);
+                p.set_param("size", 100.0);
+                if !glide {
+                    p.reset();
+                }
+                // Nothing until the glide is over, then a click.
+                let mut x = vec![0.0; 6 * rate];
+                x[4 * rate] = 1.0;
+                run(p.as_mut(), &[x.clone(), x]).remove(0)
+            };
+            let (bounce, play) = (click(true), click(false));
+            let apart = bounce.iter().zip(&play).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(apart < 1e-3 * peak(&play[4 * rate + 100..]), "{id} at {rate} Hz: {apart} apart");
+        }
     }
 }
 
@@ -410,6 +474,38 @@ fn time_shift_delays() {
     x[10] = 1.0;
     let out = run(p.as_mut(), &[x]);
     assert_eq!(out[0][133], 1.0);
+}
+
+#[test]
+fn a_time_shift_tail_covers_a_delay_still_fading_in() {
+    let mut p = create("time_shift").unwrap();
+    p.prepare(SR, 64, 1);
+    p.set_param("delay_ms", 100.0);
+    let mut io = vec![vec![0.0f32; 64]];
+    p.process(&mut io, 64);
+    // The delay is back at zero before the crossfade to 100 ms has ended.
+    p.set_param("delay_ms", 0.0);
+    assert!(p.tail_samples() >= (100.0 * SR / 1000.0) as usize);
+}
+
+#[test]
+fn a_moving_time_shift_does_not_step() {
+    let mut p = create("time_shift").unwrap();
+    p.prepare(SR, 64, 1);
+    let tone = sine(100.0, 0.5, 48_000);
+    let mut out = Vec::new();
+    for (i, block) in tone.chunks(64).enumerate() {
+        // The delay grows for half a second, a little at every block.
+        p.set_param("delay_ms", 100.0 + i.min(375) as f32 * 0.5);
+        let mut io = vec![block.to_vec()];
+        p.process(&mut io, block.len());
+        out.extend_from_slice(&io[0]);
+    }
+    let steepest = |x: &[f32]| x.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+    assert!(steepest(&out[10_000..]) < 3.0 * steepest(&tone), "a step of {} in a tone that moves by {}", steepest(&out[10_000..]), steepest(&tone));
+    // It ends at the delay that was set last.
+    let delay = ((100.0 + 187.5) * SR / 1000.0) as usize;
+    assert!((40_000..48_000).all(|i| (out[i] - tone[i - delay]).abs() < 1e-6));
 }
 
 #[test]
@@ -475,6 +571,68 @@ fn synth_follows_the_sustain_pedal_and_pitch_bend() {
     p.midi(0, [0xB0, 121, 0]);
     let reset = run(p.as_mut(), &[vec![0.0; 48_000]]);
     assert!((rises(&reset[0][4800..]) / rises(&plain[0][4800..]) - 1.0).abs() < 0.01);
+}
+
+#[test]
+fn synth_noise_waves_are_appended_and_old_indexes_keep_their_waveform() {
+    // #1312: White and Pink Noise come after the four original choices, so a saved index 0..=3
+    // still means the same waveform.
+    let info = plugin_info("subtractive_synth").unwrap();
+    for id in ["osc1_wave", "osc2_wave"] {
+        let p = info.params.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(p.choices, ["Saw", "Square", "Sine", "Triangle", "White Noise", "Pink Noise"], "{id}");
+        assert_eq!((p.min, p.max, p.default), (0.0, 5.0, 0.0), "{id}");
+    }
+    let rises = |x: &[f32]| x.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+    // `osc_mix` 0 plays Osc 1 alone, 100 plays Osc 2 alone.
+    let render_osc = |osc: &str, wave: f32| {
+        let mut p = prepared("subtractive_synth");
+        p.set_param(osc, wave);
+        p.set_param("osc_mix", if osc == "osc2_wave" { 100.0 } else { 0.0 });
+        p.set_param("cutoff", 20_000.0);
+        p.set_param("filter_env_amount", 0.0);
+        p.note_on(0, 69, 100);
+        run(p.as_mut(), &[vec![0.0; 48_000]]).remove(0)
+    };
+    let render = |wave: f32| render_osc("osc1_wave", wave);
+    // The tones keep their pitch: one rising zero crossing per 440 Hz cycle.
+    for wave in 0..=3 {
+        let out = render(wave as f32);
+        let n = rises(&out[4800..]);
+        assert!((390..=400).contains(&n), "wave {wave}: {n} rising crossings in 0.9 s");
+        // Each waveform's harmonic shape is its own: Saw has the only 2nd harmonic, Square and
+        // Triangle are odd-only (1/n and 1/n²), Sine is alone.
+        let (f, h2, h3) = (tone_level(&out[4800..], 440.0), tone_level(&out[4800..], 880.0), tone_level(&out[4800..], 1320.0));
+        match wave {
+            0 => assert!(h2 > f * 0.35 && h3 > f * 0.2, "saw: {f} {h2} {h3}"),
+            1 => assert!(h2 < f * 0.05 && h3 > f * 0.2, "square: {f} {h2} {h3}"),
+            2 => assert!(h2 < f * 0.05 && h3 < f * 0.05, "sine: {f} {h2} {h3}"),
+            _ => assert!(h2 < f * 0.05 && h3 > f * 0.07 && h3 < f * 0.16, "triangle: {f} {h2} {h3}"),
+        }
+    }
+    // The noises sound, stay bounded and finite, and are not a 440 Hz tone, on either oscillator.
+    for (osc, wave) in [("osc1_wave", 4.0), ("osc1_wave", 5.0), ("osc2_wave", 4.0), ("osc2_wave", 5.0)] {
+        let out = render_osc(osc, wave);
+        assert!(out.iter().all(|v| v.is_finite()), "{osc} {wave} not finite");
+        assert!(rms(&out[4800..]) > 0.01, "{osc} {wave} silent");
+        assert!(peak(&out) <= 1.0, "{osc} {wave} peak {}", peak(&out));
+        let n = rises(&out[4800..]);
+        assert!(n > 1500, "{osc} {wave} looks tonal: {n} rising crossings");
+        // White is spectrally flat; pink falls -3 dB/octave. The 50-400 Hz and 4-12 kHz band means
+        // measure the slope at +1.1 and -14.9 dB here.
+        let spec = soundcraft_dsp::spectrum::magnitude_db(&out[4800..], 8192);
+        let per_hz = SR / 8192.0;
+        let mean = |lo: f32, hi: f32| {
+            let v = &spec[(lo / per_hz) as usize..=(hi / per_hz) as usize];
+            v.iter().sum::<f32>() / v.len() as f32
+        };
+        let slope = mean(4000.0, 12000.0) - mean(50.0, 400.0);
+        if wave == 4.0 {
+            assert!(slope > -4.0, "{osc} white noise slope {slope} dB");
+        } else {
+            assert!(slope < -8.0, "{osc} pink noise slope {slope} dB");
+        }
+    }
 }
 
 #[test]
@@ -658,6 +816,20 @@ fn zero_crossings(x: &[f32]) -> usize {
 }
 
 #[test]
+fn registry_ids_unique_and_creatable() {
+    let mut ids = HashSet::new();
+    for info in plugins() {
+        assert!(ids.insert(info.id), "duplicate id {}", info.id);
+        assert!(info.short_name.chars().count() <= 8, "{} short name too long", info.id);
+        let p = create(info.id).unwrap_or_else(|| panic!("cannot create {}", info.id));
+        assert_eq!(p.info().id, info.id);
+        assert_eq!(plugin_info(info.id).unwrap().id, info.id);
+    }
+    assert!(create("nope").is_none());
+    assert!(plugins().len() >= 25);
+}
+
+#[test]
 fn ring_mod_makes_sum_and_difference_tones() {
     let mut p = ring_mod(&[("effect", 0.0), ("frequency", 300.0), ("mod_depth", 0.0), ("mix", 100.0)]);
     let out = run(p.as_mut(), &[sine(1000.0, 0.5, 48_000)]);
@@ -728,6 +900,41 @@ fn ring_mod_modulation_sources_move_the_frequency() {
     steps.sort_unstable();
     steps.dedup_by(|a, b| a.abs_diff(*b) <= 2);
     assert!(steps.len() >= 3, "sample and hold steps: {steps:?}");
+}
+
+#[test]
+fn synth_retriggering_a_sounding_note_at_a_new_velocity_does_not_click() {
+    // A pure sine at full sustain, fully velocity sensitive. The re-strike is
+    // tried at every point of one 440 Hz cycle (about 109 samples), so it also
+    // lands near a peak, where a level jump is largest.
+    let step = |x: &[f32]| x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0_f32, f32::max);
+    let mut worst = 0.0_f32;
+    let mut steady = 0.0_f32;
+    for offset in 0..110 {
+        let mut p = prepared("subtractive_synth");
+        for (id, v) in [
+            ("osc1_wave", 2.0),
+            ("osc_mix", 0.0),
+            ("cutoff", 20_000.0),
+            ("filter_env_amount", 0.0),
+            ("resonance", 0.0),
+            ("amp_sustain", 100.0),
+            ("velocity", 100.0),
+        ] {
+            p.set_param(id, v);
+        }
+        p.note_on(0, 69, 127);
+        let before = run(p.as_mut(), &[vec![0.0; 9600 + offset]]);
+        // Re-strike the ringing string softly, as a strum's next stroke does:
+        // the note-off and the new note-on land on the same sample.
+        p.note_off(0, 69);
+        p.note_on(0, 69, 20);
+        let after = run(p.as_mut(), &[vec![0.0; 960]]);
+        steady = steady.max(step(&before[0][4800..]));
+        let joined = [&before[0][9000..], &after[0][..]].concat();
+        worst = worst.max(step(&joined));
+    }
+    assert!(worst <= steady * 1.2, "velocity step: {worst} vs {steady}");
 }
 
 /// Amplitude of the whole-hertz tone `hz` in the one second of `x` that starts at `from`, sampled
