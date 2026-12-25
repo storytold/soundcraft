@@ -1589,8 +1589,13 @@ impl Engine {
     /// tracks (New, Duplicate, Delete, Create Click Track, Split into Mono, Extract MIDI, Move to
     /// New Folder, Merge into Stereo, Commit, Bounce) wait for Stop. An import onto new tracks still adds tracks; none is taken away.
     /// An undo or redo that would take a track away waits for Stop too: it may be one being
-    /// recorded, or one whose take ended during the pass. Undoing an earlier step that leaves the
-    /// tracks, such as the previous take, goes on.
+    /// recorded, or one whose take ended during the pass. So does one that would change a track's
+    /// active playlist (New Playlist, an earlier loop take), and choosing another playlist, Toggle
+    /// Recent Playlist or Show Target Playlist: the take would land on the playlist shown then,
+    /// over what is there. New Playlist and Duplicate Playlist go on: the take lands on the new
+    /// playlist and the one before keeps what it holds. Any
+    /// track counts, as the engine doesn't know which tracks the pass records. Undoing an earlier
+    /// step that leaves the tracks and the playlist each one shows, such as the previous take, goes on.
     pub fn blocked_while_recording(&self, id: &str) -> bool {
         if !self.transport.recording {
             return false;
@@ -1600,15 +1605,21 @@ impl Engine {
             "track.new" | "track.duplicate" | "track.delete" => true,
             "track.create_click" | "track.split_into_mono" | "track.extract_midi" | "track.move_to_new_folder" => true,
             "track.merge_to_stereo" | "track.commit" | "track.bounce" => true,
-            "edit.undo" => self.undo.last().is_some_and(|h| self.removes_a_track(&h.doc)),
-            "edit.redo" => self.redo.last().is_some_and(|h| self.removes_a_track(&h.doc)),
+            "track.playlist_select" | "track.toggle_recent_playlist" | "track.show_target_playlist" => true,
+            "edit.undo" => self.undo.last().is_some_and(|h| self.changes_a_take_target(&h.doc)),
+            "edit.redo" => self.redo.last().is_some_and(|h| self.changes_a_take_target(&h.doc)),
             _ => false,
         }
     }
 
-    /// Whether going to the document `to` would take away a track.
-    fn removes_a_track(&self, to: &Session) -> bool {
-        self.doc.tracks.iter().any(|t| to.track(t.id).is_none())
+    /// Whether going to the document `to` would take away a track or change its active playlist.
+    /// A playlist keeps no id: one at another index with the same name and the same clips (clip
+    /// ids are unique) is the same playlist, moved by deleting an unused one before it.
+    fn changes_a_take_target(&self, to: &Session) -> bool {
+        self.doc.tracks.iter().any(|t| {
+            to.track(t.id)
+                .is_none_or(|x| x.active_playlist != t.active_playlist && x.playlists.get(x.active_playlist) != t.playlists.get(t.active_playlist))
+        })
     }
 
     /// Run a command by id. Never panics: escaped panics become `EngineError::Internal` and the

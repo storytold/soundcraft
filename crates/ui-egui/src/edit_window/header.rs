@@ -263,18 +263,21 @@ fn playlist_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, hea
     ui.painter().rect_filled(pl_r, 1.5, shade(head_bg, if presp.hovered() { -0.2 } else { -0.35 }));
     arrow(ui.painter(), pos2(pl_r.center().x, pl_r.min.y + 5.75), true, t.text);
     egui::Popup::menu(&presp.on_hover_text(crate::localization::text("Playlists"))).show(|ui| {
-        if ui.button(crate::localization::text("New...")).clicked() {
+        // Greyed out while a pass makes them wait for the take, as in the Track menu.
+        let free = |app: &SoundApp, cmd: &str| !app.engine.blocked_while_recording(cmd);
+        if ui.add_enabled(free(app, "track.playlist_new"), egui::Button::new(crate::localization::text("New..."))).clicked() {
             let _ = app.run("track.playlist_new", json!({"track": id.0}));
         }
-        if ui.button(crate::localization::text("Duplicate...")).clicked() {
+        if ui.add_enabled(free(app, "track.playlist_duplicate"), egui::Button::new(crate::localization::text("Duplicate..."))).clicked() {
             let _ = app.run("track.playlist_duplicate", json!({"track": id.0}));
         }
         if ui.button(crate::localization::text("Delete Unused...")).clicked() && !app.dialogs.open_delete_playlists(&app.engine, &[id]) {
             crate::dialogs::delete_playlists::say_none(app);
         }
         ui.separator();
+        let select = free(app, "track.playlist_select");
         for (i, p) in track.playlists.iter().enumerate() {
-            if ui.selectable_label(i == track.active_playlist, &p.name).clicked() {
+            if ui.add_enabled(select, egui::Button::selectable(i == track.active_playlist, &p.name)).clicked() {
                 let _ = app.run("track.playlist_select", json!({"track": id.0, "index": i}));
             }
         }
