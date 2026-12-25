@@ -588,8 +588,18 @@ impl SoundApp {
     /// idle ASIO recovery): a new stream, measured anew. What was measured about the old input's
     /// signal is no longer news, and leaves the status line if it still shows it.
     fn signal_measured_anew(&mut self) {
-        if self.signal.opened().contains(&Some(self.ui.status.clone())) {
-            self.ui.status.clear();
+        for shown in self.signal.opened().into_iter().flatten() {
+            self.take_back(&shown);
+        }
+    }
+
+    /// Takes `said` out of the status line, if it still shows it. Low Latency Monitoring's own note
+    /// after it stays: that is still so.
+    fn take_back(&mut self, said: &str) {
+        let Some(rest) = self.ui.status.strip_prefix(said) else { return };
+        let note = rest.trim_start();
+        if note.is_empty() || self.low_latency_said.as_ref().is_some_and(|l| l.note() == note) {
+            self.ui.status = note.to_string();
         }
     }
 
@@ -613,10 +623,8 @@ impl SoundApp {
                     log::info!("audio input signal: “{}” delivers a signal at {} Hz", here.device, here.rate);
                     self.signal.heard = Some(here);
                 }
-                if let Some(shown) = self.signal.shown.take()
-                    && shown == self.ui.status
-                {
-                    self.ui.status.clear();
+                if let Some(shown) = self.signal.shown.take() {
+                    self.take_back(&shown);
                 }
             }
             InputSignal::Silent => {
@@ -661,10 +669,8 @@ impl SoundApp {
         }
         self.signal.quiet = now;
         if self.signal.quiet.is_empty() {
-            if let Some(shown) = self.signal.quiet_shown.take()
-                && shown == self.ui.status
-            {
-                self.ui.status.clear();
+            if let Some(shown) = self.signal.quiet_shown.take() {
+                self.take_back(&shown);
             }
             return;
         }
@@ -1342,6 +1348,40 @@ mod signal_tests {
         app.watch_signal();
         assert_eq!(app.ui.status, "");
         assert_eq!(app.signal.heard, Some(OpenInput { system: app.ui.audio.system.clone(), device: DEV.into(), rate: dead }));
+    }
+
+    /// Low Latency Monitoring can add its note after a silence status, as when the output moves to
+    /// another device. The silence status still goes once the signal is back, and the note stays.
+    #[test]
+    fn a_silence_status_goes_from_before_the_low_latency_note() {
+        let note = |direct| Some(super::LowLatency { direct, output: "Speakers".into(), input: DEV.into() });
+        let mut app = app();
+        app.show_low_latency_monitoring(note(false));
+        let alone = app.ui.status.clone();
+        app.recorder = Some(zeros(48_000, 1.0));
+        app.watch_signal();
+        let silent = app.ui.status.clone();
+        assert!(silent.contains("delivers only silence"), "{silent}");
+        app.show_low_latency_monitoring(note(true));
+        app.show_low_latency_monitoring(note(false));
+        assert_eq!(app.ui.status, format!("{silent} {alone}"));
+        noise(app.recorder.as_ref().unwrap());
+        app.watch_signal();
+        assert_eq!(app.ui.status, alone);
+        // The same for one recorded input, and for what was said about the last take once the devices open again.
+        app.ui.status = format!("In 3 is quiet {alone}");
+        (app.signal.quiet, app.signal.quiet_shown) = (vec![2], Some("In 3 is quiet".into()));
+        app.watch_signal();
+        assert_eq!(app.ui.status, alone);
+        app.ui.status = "Recorded 1 clip(s)".into();
+        app.say_silent_take(DEV, 48_000);
+        app.ui.status = format!("{} {alone}", app.ui.status);
+        app.signal_measured_anew();
+        assert_eq!(app.ui.status, alone);
+        // Something else said after it is not ours to wipe.
+        (app.ui.status, app.signal.shown) = (format!("{silent} Saved"), Some(silent.clone()));
+        app.watch_signal();
+        assert_eq!(app.ui.status, format!("{silent} Saved"));
     }
 
     /// A long take plays from its file, so the session holds none of its samples. That says nothing about its signal, also

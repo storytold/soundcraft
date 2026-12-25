@@ -1033,7 +1033,8 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             || (t.mixer.record_arm && (live.monitor_only || live.armed_input == ArmedInput::Input) && crate::monitors_armed_input(s)));
     // The interface's own monitor mix, where it has one, plays the physical input. Suppress only
     // the software copy of a live input, retaining clip playback around a punch and in Auto Input playback.
-    let direct_input = live.direct_monitor_available
+    let direct_input = t.kind == TrackKind::Audio
+        && live.direct_monitor_available
         && s.edit.flag("options.low_latency_monitoring")
         // A hardware input reaches the interface's own monitor mix; a bus input does not, and with none the
         // track may still sound (a signal generator among its inserts).
@@ -1047,15 +1048,16 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     if strip.listening && (direct_input || !listens(s, t, live)) {
         strip.forget_delay();
     }
-    if !direct_monitor && strip.direct_monitor {
-        // The inserts heard nothing while the interface monitored: start them afresh, so a
-        // lookahead delay does not replay input from before the hand-off.
-        for p in strip.plugins.iter_mut().flatten() {
-            p.plugin.reset();
-        }
-    }
     if direct_monitor && !strip.direct_monitor {
         strip.forget_delay();
+        // A fader or send moved until SoundCraft plays the input again starts at its new level.
+        strip.forget_faders();
+        // The inserts hear nothing while the interface monitors. They come back as from a bypass
+        // (see `PluginSlot::plays`): a lookahead does not replay input from before the hand-off, and
+        // a compressor keeps its gain.
+        for p in strip.plugins.iter_mut().flatten() {
+            p.skipped = true;
+        }
     }
     strip.direct_monitor = direct_monitor;
     if direct_monitor {

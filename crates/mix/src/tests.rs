@@ -3008,6 +3008,72 @@ fn software_monitoring_resumes_without_input_from_before_direct_monitoring() {
     assert!(out.iter().all(|c| c.iter().all(|x| x.abs() < 1e-6)), "{:?}", out[0].iter().position(|x| x.abs() >= 1e-6));
 }
 
+/// Back from direct monitoring, a loud input is as compressed as before the hand-off, not loud until the compressor
+/// has found its gain again.
+#[test]
+fn a_compressor_keeps_its_gain_while_the_interface_monitors() {
+    let mut s = Session::default();
+    let live = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let track = s.track_mut(live).unwrap();
+    (track.mixer.input, track.mixer.record_arm) = (Route::Hardware("In 1".into()), true);
+    let mut comp = Insert::new("compressor");
+    comp.params.extend([("threshold".into(), -40.0), ("ratio".into(), 10.0), ("attack".into(), 50.0)]);
+    track.mixer.inserts[0] = Some(comp);
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    (eng.direct_monitor_available, eng.recording, eng.input) = (true, true, vec![vec![0.5; 512]]);
+    let peak = |c: &[f32]| c.iter().fold(0.0f32, |p, x| p.max(x.abs()));
+    let mut out = vec![vec![0.0; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    let open = peak(&out[0]);
+    for b in 1..60 {
+        eng.render(&s, b * 512, 512, &mut out);
+    }
+    let held = peak(&out[0]);
+    assert!(held < open / 4.0, "{held} once compressed, {open} at first");
+    s.edit.set_flag("options.low_latency_monitoring", true);
+    for b in 60..70 {
+        eng.render(&s, b * 512, 512, &mut out);
+        assert_eq!(peak(&out[0]), 0.0, "the interface monitors");
+    }
+    s.edit.set_flag("options.low_latency_monitoring", false);
+    eng.render(&s, 70 * 512, 512, &mut out);
+    let back = peak(&out[0]);
+    assert!(back > 0.0 && back < held * 1.1, "{back} on the way back, {held} before");
+}
+
+/// A fader or send turned down while the interface monitors is down when SoundCraft plays the input again: the
+/// first block does not come from the old level.
+#[test]
+fn a_fader_moved_while_the_interface_monitors_does_not_start_from_its_old_level() {
+    let mut s = Session::default();
+    let bus = s.add_bus("Cue", ChannelFormat::Mono);
+    let live = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let track = s.track_mut(live).unwrap();
+    (track.mixer.input, track.mixer.input_monitor) = (Route::Hardware("In 1".into()), true);
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+    (send.level_db, send.pre_fader) = (0.0, true);
+    track.mixer.sends[0] = Some(send);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    (eng.direct_monitor_available, eng.monitor_only, eng.input) = (true, true, vec![vec![0.5; 512]]);
+    let peak = |c: &[f32]| c.iter().fold(0.0f32, |p, x| p.max(x.abs()));
+    let mut out = vec![vec![0.0; 512]; 2];
+    let mut heard = |s: &Session| {
+        eng.render(s, 0, 512, &mut out);
+        [peak(&out[0]), peak(&eng.busses[&bus].buf[0])]
+    };
+    assert!(heard(&s).iter().all(|x| *x > 0.1), "both are up");
+    s.edit.set_flag("options.low_latency_monitoring", true);
+    assert_eq!(heard(&s), [0.0; 2], "the interface monitors");
+    let mixer = &mut s.track_mut(live).unwrap().mixer;
+    mixer.volume_db = -40.0;
+    mixer.sends[0].as_mut().unwrap().level_db = -40.0;
+    heard(&s);
+    s.edit.set_flag("options.low_latency_monitoring", false);
+    let (first, then) = (heard(&s), heard(&s));
+    assert!(first.iter().zip(&then).all(|(f, t)| *f > 0.0 && *f < t * 1.1), "{first:?} in the first block, {then:?} after it");
+}
+
 #[test]
 fn low_latency_monitoring_blocks_the_live_software_copy_and_sends() {
     let (mut s, backing) = session_with_dc(0.5, 4800);
