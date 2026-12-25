@@ -88,7 +88,21 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     match recover {
         Some(true) => app.recover(&left),
-        Some(false) => soundcraft_engine::autosave::discard(&left),
+        Some(false) => {
+            use soundcraft_engine::autosave::NotDiscarded;
+            match soundcraft_engine::autosave::discard(&left) {
+                Ok(()) => {}
+                Err(NotDiscarded::Kept) => {
+                    app.ui.status = crate::localized_format!(
+                        "“{name}” wasn't discarded: it was already recovered, and its folder is kept for the audio that couldn't be loaded.",
+                        name = left.name
+                    );
+                }
+                Err(NotDiscarded::Held) => {
+                    app.ui.status = crate::localized_format!("“{name}” wasn't discarded: another SoundCraft is recovering it.", name = left.name);
+                }
+            }
+        }
         None => {}
     }
 }

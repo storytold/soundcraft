@@ -622,3 +622,115 @@ fn a_recording_note_that_can_not_be_read_is_kept_and_reported() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The audio in the only autosave folder under `root`.
+fn copied_audio(root: &Path) -> Vec<PathBuf> {
+    let folders = std::fs::read_dir(root).into_iter().flatten().flatten().map(|d| d.path().join("Audio Files"));
+    folders.flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten().map(|f| f.path())).collect()
+}
+
+#[test]
+fn recovering_keeps_audio_it_could_not_load() {
+    let _one = one_at_a_time();
+    for case in ["loaded", "moved", "damaged"] {
+        let dir = folder(&format!("recovery-audio-{case}"));
+        let mut root = dir.join("Autosave");
+        let mut first = launch(&root);
+        first.engine = soundcraft_engine::demo::demo_engine();
+        first.run("track.new", json!({"name": "Vocal"})).unwrap();
+        first.close_autosave();
+        drop(first);
+        let mut audio = copied_audio(&root);
+        assert!(!audio.is_empty());
+        match case {
+            // One file whose header went bad: its samples are all still there.
+            "damaged" => {
+                audio.truncate(1);
+                let mut bytes = std::fs::read(&audio[0]).unwrap();
+                bytes[..4].fill(0);
+                std::fs::write(&audio[0], bytes).unwrap();
+            }
+            // A portable install on a drive that comes back under another letter or mount point.
+            "moved" => {
+                let now = dir.join("Other drive");
+                std::fs::rename(&root, &now).unwrap();
+                root = now;
+                audio = copied_audio(&root);
+            }
+            _ => {}
+        }
+
+        let mut next = launch(&root);
+        let left = next.leftovers[0].clone();
+        next.recover(&left);
+        let s = next.engine.session();
+        assert!(s.track_by_name("Vocal").is_some());
+        let unloaded = s.sources.iter().filter(|src| s.pool.get(src.id).is_none()).count();
+        assert_eq!((unloaded > 0, next.ui.status.contains("missing")), (case != "loaded", case != "loaded"), "{case}: {}", next.ui.status);
+        assert_eq!(audio.iter().all(|f| f.exists()), case != "loaded", "{case}: after recovering");
+
+        // Saved elsewhere and started again, the project still names that audio.
+        next.run("session.save_as", json!({"path": dir.join("Song.scraft")})).unwrap();
+        next.close_autosave();
+        drop(next);
+        assert!(leftovers(&root).is_empty(), "{case}: recovered work is not offered again");
+        assert_eq!(audio.iter().all(|f| f.exists()), case != "loaded", "{case}: at the next launch");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn a_window_still_offering_a_recovery_cannot_discard_audio_another_window_kept() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-two-windows");
+    let root = dir.join("Autosave");
+    let mut first = launch(&root);
+    first.engine = soundcraft_engine::demo::demo_engine();
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.close_autosave();
+    drop(first);
+    let audio = copied_audio(&root).remove(0);
+    std::fs::write(&audio, b"damaged").unwrap();
+
+    let (mut recovering, offering) = (launch(&root), launch(&root));
+    let left = recovering.leftovers[0].clone();
+    recovering.recover(&left);
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            offering,
+        );
+    h.run_steps(3);
+    h.get_by_label("Discard").click();
+    h.run_steps(3);
+    assert!(h.state().leftovers.is_empty(), "the offer is answered");
+    assert!(audio.exists());
+    assert!(h.state().ui.status.contains("wasn't discarded"), "{}", h.state().ui.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_window_still_offering_a_recovery_cannot_recover_it_again() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-twice");
+    let root = dir.join("Autosave");
+    let mut first = launch(&root);
+    first.engine = soundcraft_engine::demo::demo_engine();
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.close_autosave();
+    drop(first);
+    std::fs::write(copied_audio(&root).remove(0), b"damaged").unwrap();
+
+    let (mut recovering, mut offering) = (launch(&root), launch(&root));
+    offering.run("track.new", json!({"name": "Mine"})).unwrap();
+    let left = recovering.leftovers[0].clone();
+    recovering.recover(&left);
+    offering.recover(&left);
+    assert!(offering.ui.status.contains("Couldn't recover"), "{}", offering.ui.status);
+    let s = offering.engine.session();
+    assert!(s.track_by_name("Mine").is_some() && s.track_by_name("Vocal").is_none(), "the open session stays");
+    let _ = std::fs::remove_dir_all(&dir);
+}

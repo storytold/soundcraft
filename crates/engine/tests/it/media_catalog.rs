@@ -496,7 +496,7 @@ fn recover_media_take(publish_first: bool) {
 
     // Only a Media Folder of this computer is written to, whatever the plan says.
     let mut elsewhere = Engine::default();
-    let (missing, keep) = autosave::recover_with_status(&mut elsewhere, &left).unwrap();
+    let (missing, keep) = autosave::recover_with_status(&mut elsewhere, &left, &autosave::claim(&left).unwrap()).unwrap();
     assert_eq!(missing.len(), 1);
     assert_eq!(fs::read(&files[1].1).unwrap(), bytes);
     assert_eq!(keep, Some(PlanKept::CatalogOff), "it can be recovered once the folder is there");
@@ -506,7 +506,7 @@ fn recover_media_take(publish_first: bool) {
     fs::rename(&media, &away).unwrap();
     fs::create_dir(&media).unwrap();
     let mut offline = engine(&dir, &[&media]);
-    let (missing, keep) = autosave::recover_with_status(&mut offline, &left).unwrap();
+    let (missing, keep) = autosave::recover_with_status(&mut offline, &left, &autosave::claim(&left).unwrap()).unwrap();
     assert_eq!(missing.len(), 1);
     assert_eq!(keep, Some(PlanKept::Away));
     fs::remove_dir(&media).unwrap();
@@ -520,7 +520,7 @@ fn recover_media_take(publish_first: bool) {
     let mut previous = None;
     for attempt in 0..2 {
         let mut e = engine(&dir, &[&media]);
-        assert_eq!(autosave::recover_with_status(&mut e, &left).unwrap(), (Vec::<String>::new(), None));
+        assert_eq!(autosave::recover_with_status(&mut e, &left, &autosave::claim(&left).unwrap()).unwrap(), (Vec::<String>::new(), None));
         let heard: Vec<f32> = e.session().sources.iter().flat_map(|s| e.session().pool.get(s.id).unwrap().buffer.channels[0].clone()).collect();
         assert_eq!(heard, ramp(0, 1510));
         let ids = |e: &Engine| e.session().sources.iter().map(|s| s.media_identity.clone().unwrap()).collect::<Vec<_>>();
@@ -557,7 +557,7 @@ fn a_take_deleted_from_a_connected_media_folder_does_not_keep_the_plan() {
     fs::write(media.join("other.wav"), wave(Some([7; 16]), 0.25)).unwrap();
 
     let mut e = engine(&dir, &[&media]);
-    let (missing, keep) = autosave::recover_with_status(&mut e, &left).unwrap();
+    let (missing, keep) = autosave::recover_with_status(&mut e, &left, &autosave::claim(&left).unwrap()).unwrap();
     assert_eq!(missing.len(), 1);
     assert!(keep.is_none(), "{missing:?}");
 }
@@ -574,7 +574,7 @@ fn a_take_in_a_folder_not_in_the_media_folders_list_says_so() {
     let left = autosave::leftovers(&root).remove(0);
 
     let mut e = engine(&dir, &[&other]);
-    let (missing, keep) = autosave::recover_with_status(&mut e, &left).unwrap();
+    let (missing, keep) = autosave::recover_with_status(&mut e, &left, &autosave::claim(&left).unwrap()).unwrap();
     assert_eq!(missing.len(), 1);
     assert_eq!(keep, Some(PlanKept::NotListed));
     assert!(files[0].1.exists(), "the take is left where it is");
@@ -594,7 +594,7 @@ fn a_damaged_take_in_a_connected_media_folder_does_not_keep_the_plan() {
     fs::write(&files[0].1, &bytes).unwrap();
 
     let mut e = engine(&dir, &[&media]);
-    let (missing, keep) = autosave::recover_with_status(&mut e, &left).unwrap();
+    let (missing, keep) = autosave::recover_with_status(&mut e, &left, &autosave::claim(&left).unwrap()).unwrap();
     assert_eq!(missing.len(), 1);
     assert!(keep.is_none(), "{missing:?}");
     assert_eq!(fs::read(&files[0].1).unwrap(), bytes, "the file is left as it is");
@@ -787,13 +787,13 @@ fn a_take_on_a_drive_that_left_a_folder_with_files_keeps_its_plan() {
     fs::write(media.join("desktop.ini"), b"left behind").unwrap();
 
     let mut e = drive_left_folder(&dir, &media);
-    let (missing, keep) = autosave::recover_with_status(&mut e, &left).unwrap();
+    let (missing, keep) = autosave::recover_with_status(&mut e, &left, &autosave::claim(&left).unwrap()).unwrap();
     assert_eq!((missing.len(), keep), (1, Some(PlanKept::Away)));
 
     fs::remove_dir_all(&media).unwrap();
     fs::rename(&drive, &media).unwrap();
     let mut e = engine(&dir, &[&media]);
-    assert_eq!(autosave::recover_with_status(&mut e, &left).unwrap(), (Vec::<String>::new(), None));
+    assert_eq!(autosave::recover_with_status(&mut e, &left, &autosave::claim(&left).unwrap()).unwrap(), (Vec::<String>::new(), None));
 }
 
 /// `/dev` is a mounted file system of its own on the Unix systems SoundCraft runs on.

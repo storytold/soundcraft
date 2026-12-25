@@ -4708,7 +4708,7 @@ fn recover_keeps_the_open_session_when_its_changes_can_not_be_autosaved() {
     let kept = soundcraft_engine::autosave::leftovers(&other);
     let mine = kept.iter().any(|l| {
         let mut next = soundcraft_engine::Engine::default();
-        soundcraft_engine::autosave::recover_with_status(&mut next, l).is_ok() && next.session().track_by_name("Mine").is_some()
+        soundcraft_engine::autosave::recover(&mut next, l).is_ok() && next.session().track_by_name("Mine").is_some()
     });
     assert!(mine, "{kept:?}");
 }
