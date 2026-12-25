@@ -729,7 +729,8 @@ impl Plugin for RingMod {
             }
             _ => 0,
         };
-        // The effect being left still sounds until the fade is over.
-        if self.effect.pending(effect) { tail + self.effect.fade_samples() } else { tail }
+        // The effect being left still sounds until its fade is over, and a second change waits for
+        // the first fade and then fades on its own.
+        tail.saturating_add(self.effect.fade_left(effect))
     }
 }

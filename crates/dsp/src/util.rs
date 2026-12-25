@@ -154,14 +154,16 @@ impl Switch {
         begins
     }
 
-    /// A fade is running, or `wanted` will start one: the sound of the way being left may still come.
-    pub(crate) fn pending(&self, wanted: usize) -> bool {
-        !self.fresh && (self.from != self.to || wanted != self.to)
-    }
-
-    /// How many samples a fade takes.
-    pub(crate) fn fade_samples(&self) -> usize {
-        (1.0 / self.step).ceil() as usize
+    /// How many samples until every way being left has faded out, with `wanted` as the setting:
+    /// what is left of a running fade, and a whole fade more when `wanted` differs from the way
+    /// it fades to, since that change waits for the running fade to end.
+    pub(crate) fn fade_left(&self, wanted: usize) -> usize {
+        if self.fresh {
+            return 0;
+        }
+        let running = if self.from != self.to { ((1.0 - self.level) / self.step).ceil().max(0.0) as usize } else { 0 };
+        let waiting = if wanted != self.to { (1.0 / self.step).ceil() as usize } else { 0 };
+        running.saturating_add(waiting)
     }
 
     #[inline]

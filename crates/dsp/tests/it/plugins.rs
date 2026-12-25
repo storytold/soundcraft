@@ -1172,9 +1172,32 @@ fn ring_mod_tail_covers_a_switch_in_progress() {
     // The switch has not begun, and then it is running: either way the resonator is still to be heard.
     assert!(p.tail_samples() >= 480, "pending: {}", p.tail_samples());
     p.process(&mut [vec![0.0f32; 64]], 64);
-    assert!(p.tail_samples() >= 480, "fading: {}", p.tail_samples());
+    // 64 of the 480 samples of the fade have run.
+    assert!(p.tail_samples() >= 480 - 64, "fading: {}", p.tail_samples());
     for _ in 0..8 {
         p.process(&mut [vec![0.0f32; 64]], 64);
+    }
+    assert_eq!(p.tail_samples(), 0);
+}
+
+/// A second change during a fade waits for the first fade and then fades on its own: the tail covers both.
+#[test]
+fn ring_mod_tail_covers_two_switches_in_a_row() {
+    let mut p = create("ring_mod").unwrap();
+    p.prepare(SR, 64, 1);
+    p.set_param("effect", 2.0);
+    p.reset();
+    p.process(&mut [vec![0.5f32; 64]], 64);
+    p.set_param("effect", 3.0);
+    p.process(&mut [vec![0.0f32; 64]], 64);
+    p.set_param("effect", 0.0);
+    // What is left of the first fade (480 - 64), and the whole second one.
+    let tail = p.tail_samples();
+    assert!(tail >= 480 - 64 + 480, "two switches: {tail}");
+    let mut left = tail;
+    while left > 0 {
+        p.process(&mut [vec![0.0f32; 64]], 64);
+        left = p.tail_samples();
     }
     assert_eq!(p.tail_samples(), 0);
 }
