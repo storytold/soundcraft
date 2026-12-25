@@ -6,6 +6,10 @@ use soundcraft_model::{ChannelFormat, TrackKind};
 
 const MAX_TRACKS: usize = 128;
 const NAME_WIDTH: f32 = 260.0;
+/// The narrowest the Name field gets to keep the row on a small screen.
+const MIN_NAME_WIDTH: f32 = 80.0;
+/// What the dialog window adds around a row, with a little air on both sides.
+const WINDOW_MARGIN: f32 = 40.0;
 const ROW_BUTTON_WIDTH: f32 = 22.0;
 
 /// Track kinds in the order the picker lists them, one slice per separated group: folders,
@@ -252,7 +256,7 @@ impl NewTracks {
                     };
                     let label = ui.label(crate::localization::text("Name:"));
                     let name = crate::widgets::named_text_field(
-                        ui.add(egui::TextEdit::singleline(&mut row.name).id(id.with("name")).desired_width(NAME_WIDTH)).labelled_by(label.id),
+                        ui.add(egui::TextEdit::singleline(&mut row.name).id(id.with("name")).desired_width(widths.name)).labelled_by(label.id),
                         crate::localization::text("Name:"),
                     );
                     if format.iter().chain(timebase.iter()).chain([&kind, &name]).any(|r| r.clicked() || r.has_focus()) {
@@ -305,25 +309,31 @@ struct RowWidths {
     format: f32,
     kind: f32,
     timebase: f32,
+    name: f32,
 }
 
 impl RowWidths {
     /// Measures every possible choice so row columns stay fixed while values change.
+    /// The Name field gives way on a screen too narrow for the whole row.
     fn new(ui: &Ui) -> Self {
-        Self {
+        let mut widths = Self {
             count: (styled_text_width(ui, "128", &ui.style().drag_value_text_style) + 2.0 * ui.spacing().button_padding.x)
                 .ceil()
                 .max(ui.spacing().interact_size.x),
             format: combo_width(ui, ChannelFormat::ALL.iter().map(|f| f.label())),
             kind: combo_width(ui, TrackKind::ALL.iter().map(|k| k.label())),
             timebase: combo_width(ui, ["Samples", "Ticks"].into_iter()),
-        }
+            name: NAME_WIDTH,
+        };
+        let over = widths.total(ui) + WINDOW_MARGIN - ui.ctx().content_rect().width();
+        widths.name = (NAME_WIDTH - over.max(0.0)).max(MIN_NAME_WIDTH);
+        widths
     }
 
     /// Returns the complete width required by one row, including labels and buttons.
     fn total(&self, ui: &Ui) -> f32 {
         let labels: f32 = ["Create", "new", "in", "Name:"].iter().map(|s| text_width(ui, s)).sum();
-        labels + self.count + self.format + self.kind + self.timebase + NAME_WIDTH + 2.0 * ROW_BUTTON_WIDTH + 10.0 * ui.spacing().item_spacing.x + 8.0
+        labels + self.count + self.format + self.kind + self.timebase + self.name + 2.0 * ROW_BUTTON_WIDTH + 10.0 * ui.spacing().item_spacing.x + 8.0
     }
 }
 
