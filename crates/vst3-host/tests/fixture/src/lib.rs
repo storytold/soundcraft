@@ -709,6 +709,8 @@ impl IEditControllerTrait for GainController {
             assert_eq!(unsafe { h.beginEdit(7) }, kResultOk);
             assert_eq!(unsafe { h.performEdit(7, 0.9) }, kResultOk);
             assert_eq!(unsafe { h.endEdit(7) }, kResultOk);
+            let more = h.cast::<IComponentHandler2>().expect("the host hears of other changes");
+            assert_eq!(unsafe { more.setDirty(1) }, kResultOk);
         }
         kResultOk
     }

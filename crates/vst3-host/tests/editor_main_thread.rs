@@ -23,6 +23,8 @@ fn main() {
     let mut ed = soundcraft_dsp::Plugin::editor(&mut p).expect("editor handle");
     assert!(!ed.is_open());
     assert_eq!(ed.idle().len(), 1, "the fixture's setup edit");
+    assert!(ed.state_changed(), "the fixture said its state changed");
+    assert!(!ed.state_changed(), "said once");
     // Session → editor: the controller follows (seen through the component handler round trip
     // below and through the editor's own value).
     ed.set_param("7", 1.5);
