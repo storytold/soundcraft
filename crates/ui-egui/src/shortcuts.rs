@@ -224,9 +224,10 @@ pub(crate) fn shortcuts_held(app: &SoundApp) -> bool {
     app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences || app.ui.show_shortcuts || app.opening.busy()
 }
 
-/// Whether Tab has something to do in the focused session view: the shortcuts run and `edit.tab` has a stop ahead.
-pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
-    !dialog_open(app) && soundcraft_engine::cmd::tab_stop_ahead(app.engine.session())
+/// Whether Tab, or with `shift` Shift+Tab, has something to do in the focused session view: the shortcuts run and
+/// `edit.tab` has a stop ahead.
+pub(crate) fn tab_has_work(app: &SoundApp, shift: bool) -> bool {
+    !dialog_open(app) && soundcraft_engine::cmd::tab_stop_ahead(app.engine.session(), shift)
 }
 
 /// Dispatch global keyboard shortcuts once no text field or dialog wants input, ignoring non-scripted auto-repeats
@@ -629,7 +630,8 @@ fn registered(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool 
 /// Run the registry command a shortcut stands for, or open its dialog.
 fn run_shortcut(app: &mut SoundApp, id: &str) {
     if !edit_open_midi_clip(app, id) && !crate::menus::invoke_shortcut_dialog(app, id) {
-        let _ = app.run(id, json!({}));
+        // A key bound to Revert to Saved reads the session on a worker, like its menu entry.
+        let _ = crate::opening::run(app, id, json!({}));
     }
 }
 

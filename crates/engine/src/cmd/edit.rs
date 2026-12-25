@@ -5,7 +5,7 @@ use super::{
 };
 use soundcraft_time::{Range, Samples};
 
-use super::more_util::{activate_playlist, toggle_flag};
+use super::more_util::{activate_playlist, new_playlist_name, toggle_flag};
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, cmd};
 use serde_json::{Value, json};
@@ -544,8 +544,21 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         cb.give_effects(s, clips, &ids);
         pasted += ids.len();
         let placed: std::collections::HashSet<_> = ids.into_iter().collect();
-        // Outside Shuffle, the curve over the copied range when Cut or Copy took one; every other
-        // automation paste writes the copied breakpoints as before.
+        // Copied automation on its own is what the paste is for: it lands whether or not automation
+        // follows edits, and the curve around it plays as it did.
+        if cb.automation_only {
+            for l in cb.automation.get(i).into_iter().flatten().filter(|l| !l.points.is_empty()) {
+                let Some(tr) = s.track_mut(*t) else { continue };
+                if super::not_automatable(tr, &l.param).is_some() {
+                    skipped_lanes += 1;
+                    continue;
+                }
+                ops::write_curve(tr, &l.param, at, cb.length, &l.points);
+            }
+            continue;
+        }
+        // Outside Shuffle, the curve over the copied range when Cut or Copy took one; a paste in
+        // Shuffle writes the copied breakpoints.
         let curve = !sh && !cb.automation_curves.is_empty();
         let from = if curve { &cb.automation_curves } else { &cb.automation };
         if follow && let Some(lanes) = from.get(i) {
@@ -606,7 +619,12 @@ fn holds(kind: TrackKind, c: &Clip) -> bool {
 /// out, and selected tracks without a copied track get nothing. Checked before anything changes, so a
 /// paste that would put clips on a track that can't hold them is refused whole, with the reason. Only
 /// the clips `placed` accepts count: Paste to Fill leaves out those that start past the end of its range.
-fn check_paste_targets(s: &Session, cb: &Clipboard, tracks: &[TrackId], placed: impl Fn(&Clip) -> bool) -> std::result::Result<(), String> {
+pub(super) fn check_paste_targets(
+    s: &Session,
+    cb: &Clipboard,
+    tracks: &[TrackId],
+    placed: impl Fn(&Clip) -> bool,
+) -> std::result::Result<(), String> {
     for (t, clips) in tracks.iter().zip(&cb.tracks) {
         let Some(tr) = s.track(*t) else { continue };
         if let Some(c) = clips.iter().filter(|c| placed(c)).find(|c| !holds(tr.kind, c)) {
@@ -1122,7 +1140,7 @@ fn copy_to_new_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
             fresh.push(c);
         }
         if let Some(tr) = s.track_mut(*t) {
-            let name = format!("{}.{:02}", tr.name, tr.playlists.len() + 1);
+            let name = new_playlist_name(tr);
             tr.playlists.push(soundcraft_model::Playlist { name, clips: fresh });
             let last = tr.playlists.len() - 1;
             activate_playlist(s, *t, last);
