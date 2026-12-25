@@ -223,7 +223,7 @@ fn settled_worst(render: &[Vec<f32>], expected: [f64; 2]) -> ([f64; 2], [f64; 2]
     for (channel, expected) in expected.iter().enumerate() {
         let mut worst_error = -1.0f64;
         let mut worst_value = 0.0f64;
-        for &sample in render[channel].iter().skip(SETTLE) {
+        for &sample in &render[channel][SETTLE..] {
             let value = f64::from(sample);
             let error = (value - expected).abs();
             if error > worst_error {

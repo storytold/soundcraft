@@ -622,7 +622,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "engine.execute" | "command" => {
             let id = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("");
             let params = p.get("params").cloned().unwrap_or(json!({}));
-            match app.run(id, params) {
+            match app.run(id, params.clone()) {
+                Ok(v) if id == "app.quit" => ok(quit_unasked(app, &params, v)),
                 Ok(v) => ok(v),
                 Err(e) => err(e),
             }
@@ -652,6 +653,12 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "ui.inspect" => {
             let mut v = app.inspect(ctx);
             v["edit_layout"] = json!(app.edit_layout);
+            // Where a drive is mounted can be outside the folders an agent may read.
+            if req.agent.is_some()
+                && let Some(settings) = v.pointer_mut("/ui/media_catalog").and_then(Value::as_object_mut)
+            {
+                settings.remove("mounts");
+            }
             ok(v)
         }
         "ui.menu.list" => ok(json!(
@@ -673,6 +680,12 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 // Refused while a take records: the caller is told, not given the receipt of a dispatch.
                 Some(id) if let Some(why) = crate::menus::refuse_while_recording(app, &id) => err(why),
                 Some(id) => {
+                    if let Some(result) = crate::bounce::publication_command(app, &id) {
+                        return Some(match result {
+                            Ok(v) => ok(v),
+                            Err(e) => err(e),
+                        });
+                    }
                     if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
                         if let Err(message) = crate::menus::invoke_clip_gain_dialog(app) {
                             return Some(err(message));
@@ -769,11 +782,31 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             Err(e) => err(e),
         },
         "app.quit" => {
-            app.quit_requested = true;
-            ok(json!({}))
+            // The caller receives a terminal refusal, not an accepted quit that may never
+            // close the window. It can inspect the publication and retry explicitly.
+            if crate::bounce::refuse_during_publication(app) {
+                err(app.ui.status.clone())
+            } else {
+                app.quit_requested = true;
+                ok(quit_unasked(app, p, json!({})))
+            }
         }
         other => err(format!("unknown method `{other}`")),
     })
+}
+
+/// What a quit sent by a request leaves behind. Nobody was asked to save, so unsaved work stays in its
+/// autosave for the next launch, unless the request says to `discard` it. Adds to `reply` whether there
+/// is any to keep. The quit itself is asked for by the caller, or by the command that ran.
+fn quit_unasked(app: &mut SoundApp, params: &Value, mut reply: Value) -> Value {
+    let discard = params.get("discard").and_then(Value::as_bool) == Some(true);
+    app.quit_keeps_work = !discard;
+    // A take stays whatever the request says (`close_autosave`).
+    let take = app.engine.transport.recording || app.take_plan.is_some();
+    let keep = take || (!discard && app.has_unsaved_changes());
+    // Written now, so `true` is only said of work that is on disk.
+    reply["unsaved_work_kept"] = json!(keep && app.write_autosave());
+    reply
 }
 
 /// Admit a `ui.screenshot` request with a checked byte reservation.
@@ -782,6 +815,11 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
 /// failure. Admission is rejected before a capture is issued when the queue, the per-image bound or
 /// the aggregate bound would be exceeded; a rejected request writes no file.
 fn admit(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Result<(), String> {
+    // A file-backed screenshot is another writer; a memory-only screenshot remains available
+    // during the publication modal for status inspection.
+    if req.params.get("path").and_then(Value::as_str).is_some() && crate::bounce::refuse_during_publication(app) {
+        return Err(app.ui.status.clone());
+    }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     if app.pending_shots.len() >= MAX_PENDING_SHOTS {
         return Err("screenshot queue full".into());
@@ -972,6 +1010,16 @@ pub fn drain_screenshots(app: &mut SoundApp, ctx: &egui::Context) {
         }
         if let Some(ImageProblem::Malformed(why)) = problem {
             shot.fail(why);
+            continue;
+        }
+        // Only a file the publication is writing is held off: the frame is captured and can't be
+        // taken again, so one bound for any other file is written.
+        // The comparison runs outside the client's folders: inside them a path beyond its read
+        // folders counts as the same file, which would hold off its capture whatever the path.
+        let meets_publication =
+            shot.path.as_deref().is_some_and(|p| file_access::unconfined(|| crate::bounce::publishing_to(app, std::path::Path::new(p))));
+        if meets_publication {
+            shot.fail("Wait for the bounce to finish publishing");
             continue;
         }
         let reply = file_access::confine(shot.roots.as_ref(), || encode(&image, shot.path.as_deref(), shot.token));

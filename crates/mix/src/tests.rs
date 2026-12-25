@@ -673,6 +673,29 @@ fn fades_shorter_than_a_gain_step_keep_their_length() {
 }
 
 #[test]
+fn short_fades_and_close_gain_points_play_as_drawn() {
+    use soundcraft_model::{Fade, FadeShape};
+    let fades = FadeShape::ALL.into_iter().flat_map(|shape| {
+        [(0, 0.0), (10, 0.0), (100, 0.0), (100, 0.5), (480, 0.0)].map(|(len, curvature)| (Fade { len, shape, curvature }, Vec::new()))
+    });
+    let dip = |at: i64, width: i64| vec![(at, 0.0), (at + width / 2, -40.0), (at + width, 0.0)];
+    let points = [dip(1003, 8), dip(1003, 32), dip(1003, 300), vec![(1003, -6.0), (1003, -20.0), (4000, -3.0)], vec![(4800, -1.0), (0, 0.0)]];
+    for (fade, points) in fades.chain(points.map(|p| (Fade { len: 20, ..Fade::default() }, p))) {
+        let (mut s, t) = session_with_dc(1.0, 4800);
+        let c = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0];
+        (c.fade_in, c.fade_out, c.gain_env) = (fade, fade, points);
+        let clip = c.clone();
+        for block in [1024, 512, 100, 37] {
+            let out = render_range(&s, Range::new(0, 4800), block);
+            for (k, v) in out[0].iter().enumerate() {
+                let drawn = clip.gain_at(k as i64) * std::f32::consts::FRAC_1_SQRT_2;
+                assert!((v - drawn).abs() < 2e-3, "{fade:?} {:?}, block {block}, sample {k}: {v} instead of {drawn}", clip.gain_env);
+            }
+        }
+    }
+}
+
+#[test]
 fn sends_feed_aux_via_bus() {
     let (mut s, t) = session_with_dc(0.5, 4800);
     let bus = s.add_bus("Verb", ChannelFormat::Stereo);
@@ -1475,10 +1498,74 @@ fn nan_from_an_instrument_or_a_master_insert_is_contained() {
     assert_eq!(eng.meters[&b].plugin_failures, PluginFailures::default());
     let m = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
     s.track_mut(m).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.nan"));
+    let failed = |eng: &MixEngine, s: &Session, bus| eng.failed_plugins(s, bus, Range::new(0, 4096));
     eng.adopt(nan(m, 0, 2));
     assert_eq!(render_block(&mut eng, &s, 512), 0.0);
     assert_eq!(eng.meters[&m].plugin_failures, PluginFailures { count: 1, last: 0 });
     assert_eq!(render_block(&mut eng, &s, 1024), only_b);
+    assert_eq!(failed(&eng, &s, None), [(synth, INSTRUMENT_SLOT), (m, 0)]);
+    // Muted, the synth is heard only by a send before its fader.
+    s.track_mut(synth).unwrap().mixer.mute = true;
+    render_block(&mut eng, &s, 1536);
+    assert_eq!(failed(&eng, &s, None), [(m, 0)]);
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    s.track_mut(synth).unwrap().mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+    let send = |s: &mut Session, change: fn(&mut soundcraft_model::SendSlot)| change(s.track_mut(synth).unwrap().mixer.sends[0].as_mut().unwrap());
+    send(&mut s, |x| x.pre_fader = true);
+    render_block(&mut eng, &s, 2048);
+    assert_eq!(failed(&eng, &s, Some(bus)), [], "a new send is all the way down");
+    send(&mut s, |x| x.level_db = 0.0);
+    assert_eq!(failed(&eng, &s, None), [(m, 0)], "nothing plays the bus");
+    assert_eq!(failed(&eng, &s, Some(bus)), [(synth, INSTRUMENT_SLOT)], "the master fader comes after the busses");
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    render_block(&mut eng, &s, 2560);
+    assert_eq!(failed(&eng, &s, None), [(synth, INSTRUMENT_SLOT), (m, 0)]);
+    s.track_mut(aux).unwrap().mixer.volume_db = -144.0;
+    assert_eq!(failed(&eng, &s, None), [(m, 0)], "a fader all the way down");
+    // Its VCA master and trim automation add to it before silence is decided.
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.vca = Some(vca.0);
+    s.track_mut(vca).unwrap().mixer.volume_db = 12.0;
+    let all = [(synth, INSTRUMENT_SLOT), (m, 0)];
+    assert_eq!(failed(&eng, &s, None), all, "the VCA lifts it");
+    for t in [aux, vca] {
+        s.track_mut(t).unwrap().mixer.volume_db = -80.0;
+    }
+    assert_eq!(failed(&eng, &s, None), [(m, 0)], "-160 dB together");
+    let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
+    s.track_mut(aux).unwrap().lane_mut(&trim).points =
+        [(0, 0.0), (100, 30.0), (200, 0.0)].map(|(at, value)| soundcraft_model::AutomationPoint { at, value }).into();
+    assert_eq!(failed(&eng, &s, None), all, "trim lifts it for a while");
+    for (range, heard) in [((200, 4096), &all[1..]), ((0, 40), &all[1..]), ((60, 90), &all[..]), ((110, 4096), &all[..])] {
+        assert_eq!(eng.failed_plugins(&s, None, Range::new(range.0, range.1)), heard, "{range:?}");
+    }
+    s.track_mut(vca).unwrap().inactive = true;
+    s.track_mut(aux).unwrap().lane_mut(&trim).points.clear();
+    assert_eq!(failed(&eng, &s, None), all, "the mixer leaves an inactive VCA out");
+    // A master turned all the way down lets nothing through, and doesn't touch the busses.
+    s.track_mut(m).unwrap().mixer.volume_db = -144.0;
+    assert_eq!((failed(&eng, &s, None), failed(&eng, &s, Some(bus))), (vec![], vec![(synth, INSTRUMENT_SLOT)]));
+    s.track_mut(m).unwrap().mixer.volume_db = 0.0;
+    s.track_mut(vca).unwrap().mixer.volume_db = 0.0;
+    s.track_mut(aux).unwrap().mixer.volume_db = 0.0;
+    s.track_mut(aux).unwrap().mixer.mute = true;
+    render_block(&mut eng, &s, 3072);
+    assert_eq!(failed(&eng, &s, None), [(m, 0)]);
+    // A muted send counts again once a mute lane is read, and not by a lane the mixer skips.
+    let heard = [(synth, INSTRUMENT_SLOT)];
+    send(&mut s, |x| x.mute = true);
+    assert_eq!(failed(&eng, &s, Some(bus)), []);
+    s.track_mut(synth).unwrap().lane_mut(&AutoParam::SendMute(0)).points.push(soundcraft_model::AutomationPoint { at: 0, value: 0.0 });
+    assert_eq!(failed(&eng, &s, Some(bus)), heard);
+    s.busses.iter_mut().find(|b| b.id == bus).unwrap().format = ChannelFormat::Ambisonics(1);
+    assert_eq!(failed(&eng, &s, Some(bus)), [], "the mixer reads no mute lane into an ambisonic bus");
+    s.busses.iter_mut().find(|b| b.id == bus).unwrap().format = ChannelFormat::Stereo;
+    s.track_mut(synth).unwrap().mixer.automation_mode = soundcraft_model::AutomationMode::Off;
+    assert_eq!(failed(&eng, &s, Some(bus)), []);
+    // The mixer plays no send to the main mix.
+    send(&mut s, |x| (x.mute, x.target) = (false, Route::Main));
+    assert_eq!(failed(&eng, &s, None), [(m, 0)]);
 }
 
 #[test]
@@ -2559,6 +2646,115 @@ fn playback_keeps_its_render_buffers_where_they_are() {
     assert_eq!(most_held, 12, "the notes sounded after the first blocks");
 }
 
+fn knob(s: &mut Session, param: &str, value: f32) {
+    s.tracks[0].mixer.inserts[0].as_mut().unwrap().params.insert(param.into(), value);
+}
+
+/// In realtime use a strip has room for what an edit asks of it during playback: a knob and automation of a plugin
+/// that had none, a first pre-fader send, and delay compensation for a plugin that got later.
+#[test]
+fn first_edits_of_a_track_need_no_new_buffers_in_realtime_use() {
+    let mut s = Session::default();
+    let bus = s.add_bus("fx", ChannelFormat::Stereo);
+    let [a, b] = [(); 2].map(|()| s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None));
+    s.track_mut(a).unwrap().mixer.inserts[0] = Some(Insert::new("compressor"));
+    s.track_mut(b).unwrap().mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let mut out = vec![vec![0.0; 512]; 2];
+    let mut at = 0;
+    let mut render = |eng: &mut MixEngine, s: &Session| {
+        for _ in 0..4 {
+            eng.render(s, at, 512, &mut out);
+            at += 512;
+        }
+        places(eng)
+    };
+    let before = render(&mut eng, &s);
+    let latency = eng.strips[&b].align.len;
+    let edits: [(&str, fn(&mut Session)); 4] = [
+        ("a knob", |s| knob(s, "threshold", -30.0)),
+        ("a lane", |s| s.tracks[0].lane_mut(&AutoParam::Plugin { slot: 0, param: "ratio".into() }).set_point(0, 3.0)),
+        ("a pre-fader send", |s| s.tracks[1].mixer.sends[0].as_mut().unwrap().pre_fader = true),
+        ("lookahead", |s| knob(s, "lookahead", 10.0)),
+    ];
+    for (what, edit) in edits {
+        edit(&mut s);
+        assert_eq!(render(&mut eng, &s), before, "{what}");
+    }
+    assert!(eng.strips[&b].align.len > latency, "the other track waits for the lookahead");
+}
+
+/// Parts made ahead are the ones the engine would make itself: the same edits sound the same with and without them.
+#[test]
+fn parts_made_ahead_sound_like_the_engines_own() {
+    let mut s = Session::default();
+    let bus = s.add_bus("fx", ChannelFormat::Stereo);
+    let noise = (0..96_000_u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 16) as f32 / 65_536.0 - 0.5).collect();
+    s.pool.insert(SourceId(904), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![noise] })));
+    let add = |s: &mut Session| {
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let cid = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "x", SourceId(904), 0, 0, 96_000));
+        t
+    };
+    let first = add(&mut s);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    let mut engines = [(); 2].map(|()| {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng
+    });
+    let mut maker = PartsMaker::default();
+    let mut second = None;
+    for step in 0..60_i64 {
+        match step {
+            10 => s.track_mut(first).unwrap().mixer.inserts[0] = Some(Insert::new("compressor")),
+            15 => second = Some(add(&mut s)),
+            20 => s.track_mut(first).unwrap().mixer.output = Route::Bus(bus),
+            25 => s.track_mut(aux).unwrap().mixer.inserts[2] = Some(Insert::new("room_reverb")),
+            35 => s.track_mut(first).unwrap().mixer.inserts[0] = Some(Insert::new("pitch_shifter")),
+            45 => s.tracks.retain(|t| Some(t.id) != second),
+            _ => {}
+        }
+        if let Some((parts, now)) = maker.parts(&s, 48_000.0, 512, &[], &[]) {
+            assert!(engines[0].offer(parts).is_none());
+            maker = now;
+        }
+        let [with, without] = [0, 1].map(|i| {
+            let mut out = vec![vec![0.0; 512]; 2];
+            engines[i].render(&s, step * 512, 512, &mut out);
+            out
+        });
+        assert!(with.iter().flatten().any(|x| *x != 0.0));
+        assert_eq!(with, without, "block {step}");
+        engines[0].take_offered(&mut offers());
+    }
+    assert_eq!(engines[0].parts_made_here(), 0);
+    assert!(engines[1].parts_made_here() > 0);
+}
+
+/// An engine that was offered more than it keeps gives the parts back and goes on with its own.
+#[test]
+fn an_engine_with_too_many_offers_makes_its_own_parts() {
+    let mut s = Session::default();
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let mut maker = PartsMaker::default();
+    let mut refused = 0;
+    for _ in 0..MAX_OFFERS + 3 {
+        s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let (parts, now) = maker.parts(&s, 48_000.0, 512, &[], &[]).unwrap();
+        refused += usize::from(eng.offer(parts).is_some());
+        maker = now;
+    }
+    assert!(refused > 0);
+    eng.render(&s, 0, 512, &mut [vec![0.0; 512], vec![0.0; 512]]);
+    assert_eq!(eng.strips.len(), s.tracks.len());
+    assert!(eng.parts_made_here() > 0);
+}
+
 /// Every edit is followed by a re-sync on the audio thread: a fader move keeps the processing
 /// order the engine has, and a new routing gets a new one.
 #[test]
@@ -3020,6 +3216,34 @@ fn offline_renders_follow_a_latency_reported_after_the_first_block() {
         let out = render(&s);
         assert!(out.iter().flatten().all(|x| x.abs() < 1e-6), "{kind:?}: the tracks line up");
     }
+}
+
+/// A fader that opens only after the range ends doesn't make its track heard in the range, even when another
+/// track's latency makes the render run on past the range's end.
+#[test]
+fn a_fader_that_opens_in_the_latency_flush_is_not_heard() {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    let n = 4096;
+    s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; n]; 2] })));
+    let mut tracks = Vec::new();
+    for _ in 0..2 {
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let cid = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "tone", SourceId(903), 0, 0, n as i64));
+        tracks.push(t);
+    }
+    let (late, shut) = (tracks[0], tracks[1]);
+    s.track_mut(late).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.late"));
+    let point = |at: i64, value: f32| soundcraft_model::AutomationPoint { at, value };
+    s.track_mut(shut).unwrap().lane_mut(&AutoParam::Volume).points = vec![point(0, -144.0), point(n as i64 - 1, -144.0), point(n as i64, 0.0)];
+    let mut r = RangeRender::new(&s, None, Range::new(0, n as i64), 512);
+    r.engine().set_external_instances(true);
+    r.engine().adopt(vec![PreparedInstance { track: late, slot: 0, id: "clap:test.late".into(), ch: 2, plugin: Box::new(LateLatency::new(240)) }]);
+    while r.next_block(&s).is_some() {}
+    assert!(r.rendered().end > n as i64, "the render runs on past the range");
+    let heard = r.tracks_heard(&s);
+    assert!(heard.contains(&late) && !heard.contains(&shut), "{heard:?}");
 }
 
 /// A delay whose length changes while it plays, as `latency` says: like a look-ahead being turned.
@@ -3600,17 +3824,14 @@ fn render_clips_full_span(s: &Session, track: TrackId, range: Range) -> Vec<Vec<
     let t = s.track(track).unwrap();
     let len = range.len() as usize;
     let mut out = vec![vec![0.0f32; len]; t.channels().max(1)];
-    let mut scratch = Vec::new();
     for c in t.clips().iter().filter(|c| !c.muted && c.range().overlaps(&range)) {
         let params = crate::clips::clip_fx_params(s, c.id.0).unwrap();
-        let mut tmp = vec![vec![0.0f32; len]; out.len()];
-        crate::clips::render_clip(s, c, range.start, len, &mut tmp, &mut scratch);
-        let mut fx = crate::clips::ClipFx::new(48_000.0, tmp.len());
+        let mut fx = crate::clips::ClipFx::new(48_000.0, out.len());
         fx.configure(params);
         for done in (0..len).step_by(4096) {
             let n = (len - done).min(4096);
-            let mut block: Vec<Vec<f32>> = tmp.iter().map(|ch| ch[done..done + n].to_vec()).collect();
-            fx.process(&mut block, n);
+            let mut block = vec![vec![0.0f32; n]; out.len()];
+            fx.render(s, c, range.start + done as i64, n, &mut block);
             for (o, b) in out.iter_mut().zip(&block) {
                 o[done..done + n].iter_mut().zip(b).for_each(|(x, y)| *x += y);
             }
@@ -3638,8 +3859,9 @@ fn consolidate_clip_effects_cover_the_clip_and_its_tail() {
         assert_eq!(got.len(), want.len());
         assert!(want[0].iter().any(|x| x.abs() > 0.05), "the fixture should sound");
         if k == 0 {
-            // The compressor's lookahead output after the clip's end is kept.
-            assert!(got[0][20_000 + 4800 - 5_000 + 10].abs() > 1e-3);
+            // The compressor's lookahead moves nothing: the clip sounds from its first sample to its last.
+            let sounds: Vec<usize> = (0..got[0].len()).filter(|&i| got[0][i].abs() > 1e-3).collect();
+            assert_eq!(sounds, (15_000..19_800).collect::<Vec<_>>());
         }
         for (i, (a, b)) in got[0].iter().zip(&want[0]).enumerate() {
             assert!((a - b).abs() < 1e-5, "set {k}, sample {i}: {a} vs {b}");
@@ -3664,6 +3886,217 @@ fn consolidate_clip_effects_keep_the_reference_chunk_grid() {
         for (i, (a, b)) in got[0].iter().zip(&want[0]).enumerate() {
             assert!((a - b).abs() < 1e-5, "clip at {offset}, sample {i}: {a} vs {b}");
         }
+    }
+}
+
+/// The compressor of a clip reads ahead by its lookahead: the clip plays where it lies, whole, and a
+/// cut leaves no hole, wherever it falls in the block and wherever playback starts.
+#[test]
+fn a_clip_with_lookahead_plays_in_place_and_a_cut_leaves_no_hole() {
+    const LEN: i64 = 24_000;
+    let song = |lookahead: Option<f64>, cut: Option<i64>, loud: bool| {
+        let mut s = Session::default();
+        s.edit.click = false;
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        // Every sample has a value of its own, so one that is late is told apart.
+        let audio = (0..LEN).map(|i| 0.3 + 0.1 * (i as f32 * 0.37).sin()).collect();
+        s.pool.insert(SourceId(900), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![audio] })));
+        let end = 700 + LEN;
+        let pieces = cut.map_or(vec![(700, end)], |cut| vec![(700, cut), (cut, end)]);
+        for (from, to) in pieces {
+            let cid = s.new_clip_id();
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "a", SourceId(900), from - 700, from, to - from));
+            if let Some(ms) = lookahead {
+                s.edit.values.insert(format!("clip_fx.{}.comp.lookahead", cid.0), ms);
+                s.edit.values.insert(format!("clip_fx.{}.comp.threshold", cid.0), if loud { 0.0 } else { -20.0 });
+            }
+        }
+        (s, t)
+    };
+    let play = |s: &Session, start: i64, block: usize| {
+        let mut eng = MixEngine::new(48_000.0, block);
+        let mut heard = Vec::new();
+        while (start + heard.len() as i64) < 700 + LEN + 2_000 {
+            let mut out = vec![vec![0.0f32; block]; 2];
+            eng.render(s, start + heard.len() as i64, block, &mut out);
+            heard.extend_from_slice(&out[0]);
+        }
+        heard
+    };
+    let (plain, _) = song(None, None, true);
+    for ms in [0.02, 1.0, 5.0, 10.0] {
+        for cut in [None, Some(10_000), Some(10_239), Some(10_240), Some(10_241), Some(702)] {
+            let (s, t) = song(Some(ms), cut, true);
+            for (start, block) in [(0, 512), (0, 64), (333, 1024), (5_000, 512), (10_239, 512), (10_100, 48)] {
+                let (got, want) = (play(&s, start, block), play(&plain, start, block));
+                let off = got.iter().zip(&want).position(|(a, b)| (a - b).abs() > 1e-5);
+                assert_eq!(off, None, "{ms} ms, cut {cut:?}, from {start}, blocks of {block}");
+            }
+            let range = Range::new(0, 700 + LEN + 2_000);
+            let off =
+                render_clips(&s, t, range)[0].iter().zip(&render_clips(&plain, plain.tracks[0].id, range)[0]).position(|(a, b)| (a - b).abs() > 1e-5);
+            assert_eq!(off, None, "Consolidate, {ms} ms, cut {cut:?}");
+            // While it compresses, the level changes but nothing goes silent.
+            let (s, _) = song(Some(ms), cut, false);
+            let quiet = play(&s, 0, 512).iter().skip(700).take(LEN as usize).filter(|x| x.abs() < 0.01).count();
+            assert_eq!(quiet, 0, "{ms} ms, cut {cut:?}: silent samples while it compresses");
+        }
+    }
+}
+
+/// Turning Lookahead up or down while the clip plays neither moves nor repeats its audio.
+#[test]
+fn changing_the_lookahead_while_a_clip_plays_keeps_it_in_place() {
+    let (mut s, t) = session_with_dc(0.5, 48_000);
+    s.edit.click = false;
+    let ramp = SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![(0..48_000).map(|i| 0.1 + i as f32 / 100_000.0).collect()] });
+    s.pool.insert(SourceId(903), Arc::new(ramp));
+    if let ClipContent::Audio { source, .. } = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0].content {
+        *source = SourceId(903);
+    }
+    let plain = s.clone();
+    let key = format!("clip_fx.{}.comp.lookahead", s.track(t).unwrap().clips()[0].id.0);
+    let threshold = key.replace("lookahead", "threshold");
+    let (mut eng, mut dry) = (MixEngine::new(48_000.0, 512), MixEngine::new(48_000.0, 512));
+    for (b, ms) in [5.0, 5.0, 10.0, 2.0, 0.0, 0.0, 7.0, 7.0, 1.0, 10.0].into_iter().enumerate() {
+        s.edit.values.insert(key.clone(), ms);
+        s.edit.values.insert(threshold.clone(), 0.0);
+        let (mut got, mut want) = (vec![vec![0.0f32; 512]; 2], vec![vec![0.0f32; 512]; 2]);
+        eng.render(&s, b as i64 * 512, 512, &mut got);
+        dry.render(&plain, b as i64 * 512, 512, &mut want);
+        let off = got[0].iter().zip(&want[0]).position(|(a, b)| (a - b).abs() > 1e-5);
+        assert_eq!(off, None, "block {b}, {ms} ms");
+    }
+}
+
+/// Turning Lookahead down doesn't let the EQ carry the audio it has read ahead into what plays before it.
+#[test]
+fn turning_the_lookahead_down_keeps_later_audio_out_of_the_eq() {
+    let (mut s, t) = session_with_dc(0.5, 48_000);
+    s.edit.click = false;
+    // One click, soon after the first block.
+    let click = (0..48_000).map(|i| if i == 980 { 1.0 } else { 0.0 }).collect();
+    s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![click] })));
+    if let ClipContent::Audio { source, .. } = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0].content {
+        *source = SourceId(903);
+    }
+    let clip = s.track(t).unwrap().clips()[0].id.0;
+    s.edit.values.insert(format!("clip_fx.{clip}.eq.hpf_on"), 1.0);
+    s.edit.values.insert(format!("clip_fx.{clip}.comp.threshold"), 0.0);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut got = vec![vec![0.0f32; 512]; 2];
+    for (b, ms) in [10.0, 0.0].into_iter().enumerate() {
+        s.edit.values.insert(format!("clip_fx.{clip}.comp.lookahead"), ms);
+        eng.render(&s, b as i64 * 512, 512, &mut got);
+    }
+    let first = got[0].iter().position(|x| x.abs() > 1e-6);
+    assert_eq!(first, Some(980 - 512), "nothing before the click");
+}
+
+/// The EQ has settled again after Lookahead goes down, also a steep low cut far down.
+#[test]
+fn turning_the_lookahead_down_leaves_a_low_tone_as_it_is() {
+    let run = |before: f64| {
+        let (mut s, t) = session_with_dc(0.5, 48_000);
+        s.edit.click = false;
+        let sine = (0..48_000).map(|i| 0.5 * (i as f64 * 20.0 * std::f64::consts::TAU / 48_000.0).sin() as f32).collect();
+        s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![sine] })));
+        if let ClipContent::Audio { source, .. } = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0].content {
+            *source = SourceId(903);
+        }
+        let clip = s.track(t).unwrap().clips()[0].id.0;
+        for (key, value) in [("eq.hpf_on", 1.0), ("eq.hpf_freq", 20.0), ("eq.hpf_slope", 3.0), ("comp.threshold", 0.0)] {
+            s.edit.values.insert(format!("clip_fx.{clip}.{key}"), value);
+        }
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let mut heard = Vec::new();
+        for b in 0..80 {
+            s.edit.values.insert(format!("clip_fx.{clip}.comp.lookahead"), if b < 60 { before } else { 0.0 });
+            let mut out = vec![vec![0.0f32; 512]; 2];
+            eng.render(&s, b * 512, 512, &mut out);
+            heard.extend_from_slice(&out[0]);
+        }
+        heard
+    };
+    let (got, want) = (run(10.0), run(0.0));
+    let off = got.iter().zip(&want).skip(60 * 512).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(off < 0.02, "off by {off}");
+}
+
+/// A cut made while the clip plays, in audio its effects have read already: both pieces play once.
+#[test]
+fn a_cut_made_while_a_clip_with_lookahead_plays_leaves_the_sound_alone() {
+    for block in [48usize, 512, 1024] {
+        for at in [1i64, 100, 300, 479, 481, 700] {
+            let (mut s, t) = session_with_dc(0.5, 48_000);
+            s.edit.click = false;
+            let id = s.track(t).unwrap().clips()[0].id;
+            let effects = |s: &mut Session, clip: u64| {
+                s.edit.values.insert(format!("clip_fx.{clip}.comp.lookahead"), 10.0);
+                s.edit.values.insert(format!("clip_fx.{clip}.comp.threshold"), 0.0);
+            };
+            effects(&mut s, id.0);
+            let whole = s.clone();
+            let (mut eng, mut one) = (MixEngine::new(48_000.0, block), MixEngine::new(48_000.0, block));
+            let before = 5_000usize.div_ceil(block);
+            for b in 0..before + 2_000usize.div_ceil(block) {
+                if b == before {
+                    let cut = (before * block) as i64 + at;
+                    let right = s.new_clip_id();
+                    let clips = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips;
+                    let mut piece = clips[0].clone();
+                    piece.id = right;
+                    piece.length -= cut - piece.start;
+                    if let ClipContent::Audio { offset, .. } = &mut piece.content {
+                        *offset += cut - piece.start;
+                    }
+                    piece.start = cut;
+                    clips[0].length = cut - clips[0].start;
+                    clips.push(piece);
+                    effects(&mut s, right.0);
+                }
+                let (mut got, mut want) = (vec![vec![0.0f32; block]; 2], vec![vec![0.0f32; block]; 2]);
+                eng.render(&s, (b * block) as i64, block, &mut got);
+                one.render(&whole, (b * block) as i64, block, &mut want);
+                let off = got[0].iter().zip(&want[0]).position(|(a, b)| (a - b).abs() > 1e-5);
+                assert_eq!(off, None, "blocks of {block}, cut after {at}, block {b}");
+            }
+        }
+    }
+}
+
+/// A clip cut where its effects have read it already: its EQ rings out as at any cut, and Undo leaves no hole.
+#[test]
+fn a_cut_within_the_lookahead_and_its_undo_leave_no_step() {
+    let (mut whole, t) = session_with_dc(0.5, 48_000);
+    whole.edit.click = false;
+    let sine = (0..48_000).map(|i| 0.25 * (i as f32 * 0.008).sin()).collect();
+    whole.pool.insert(SourceId(900), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![sine] })));
+    let id = whole.track(t).unwrap().clips()[0].id;
+    let mut cut = whole.clone();
+    let right = cut.new_clip_id();
+    for s in [&mut whole, &mut cut] {
+        for clip in [id.0, right.0] {
+            for (key, value) in [("eq.hpf_on", 1.0), ("comp.threshold", 0.0), ("comp.lookahead", 10.0)] {
+                s.edit.values.insert(format!("clip_fx.{clip}.{key}"), value);
+            }
+        }
+    }
+    let at = 10 * 1024 + 100;
+    let clips = &mut cut.track_mut(t).unwrap().playlist_mut().unwrap().clips;
+    clips[0].length = at;
+    clips.push(Clip::audio(right, "right", SourceId(900), at, at, 48_000 - at));
+    for undone in [false, true] {
+        let mut eng = MixEngine::new(48_000.0, 1024);
+        let mut heard = Vec::new();
+        for b in 0..20 {
+            let s = if b < 10 || undone && b > 10 { &whole } else { &cut };
+            let mut out = vec![vec![0.0f32; 1024]; 2];
+            eng.render(s, b * 1024, 1024, &mut out);
+            heard.extend_from_slice(&out[0]);
+        }
+        let step = heard[5_000..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(step < 0.01, "undone {undone}: a step of {step} in a tone that moves by 0.002 per sample");
     }
 }
 
@@ -5412,4 +5845,50 @@ fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
     assert!((rear - front).abs() < 0.01, "rear {rear} front {front}");
     assert!((top - front).abs() < 0.01, "top {top} front {front}");
     assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
+}
+
+/// The Master's strip shows how much its dynamics turn the mix down, as a track's does.
+#[test]
+fn the_master_meter_shows_the_gain_reduction_of_its_inserts() {
+    let (mut s, t) = session_with_dc(0.9, 48_000);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    let mut compressor = Insert::new("compressor");
+    compressor.params.insert("threshold".into(), -40.0);
+    compressor.params.insert("ratio".into(), 10.0);
+    let mut shown = |on: TrackId, bypass: bool| {
+        for id in [t, master] {
+            s.track_mut(id).unwrap().mixer.inserts[1] = (id == on).then(|| Insert { bypass, ..compressor.clone() });
+        }
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        for block in 0..20 {
+            eng.render(&s, block * 512, 512, &mut out);
+        }
+        eng.meters[&on].gain_reduction_db
+    };
+    let track = shown(t, false);
+    assert!(track > 10.0, "the compressor works hard: {track}");
+    // The Master hears the track 3 dB lower in each channel.
+    assert!((shown(master, false) - track).abs() < 4.0);
+    assert_eq!(shown(master, true), 0.0, "bypassed");
+}
+
+#[test]
+fn a_master_made_inactive_shows_no_level_and_no_gain_reduction() {
+    let (mut s, _) = session_with_dc(0.9, 48_000);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    let mut compressor = Insert::new("compressor");
+    compressor.params.insert("threshold".into(), -40.0);
+    compressor.params.insert("ratio".into(), 10.0);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(compressor);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let mut shown = |s: &Session| {
+        eng.render(s, 0, 512, &mut out);
+        (eng.meters[&master].peak[0], eng.meters[&master].gain_reduction_db)
+    };
+    let (peak, reduction) = shown(&s);
+    assert!(peak > 0.0 && reduction > 0.0, "{peak} {reduction}");
+    s.track_mut(master).unwrap().inactive = true;
+    assert_eq!(shown(&s), (0.0, 0.0));
 }
