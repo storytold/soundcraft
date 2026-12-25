@@ -597,6 +597,42 @@ pub fn shift_from(s: &mut Session, track: TrackId, from: Samples, by: Samples) {
     }
 }
 
+/// Takes the time `range` out of a lane, as Cut Time does with the clips: what comes after it moves up to its start,
+/// and what is heard on either side keeps its values. The points inside go.
+pub fn cut_time_from_lane(l: &mut AutomationLane, range: Range) {
+    let edges = (!steady_over(l, range)).then(|| (l.value_at(range.start.saturating_sub(1), 0.0), l.value_at(range.end, 0.0)));
+    l.clear_range(range.start, range.end);
+    l.shift_from(range.end, -range.len());
+    if let Some((before, after)) = edges {
+        if range.start > 0 {
+            l.set_point(range.start - 1, before);
+        }
+        l.set_point(range.start, after);
+    }
+}
+
+/// Puts the time `range` into a lane, as Insert Time does with the clips: what was at its start or later moves to its
+/// end, and what is heard on either side keeps its values. The new time has the value there was at its start.
+pub fn insert_time_in_lane(l: &mut AutomationLane, range: Range) {
+    let held = (!steady_over(l, Range::new(range.start, range.start))).then(|| l.value_at(range.start, 0.0));
+    l.shift_from(range.start, range.len());
+    if let Some(held) = held {
+        l.set_point(range.start, held);
+        l.set_point(range.end, held);
+    }
+}
+
+/// Whether a lane has no points in `range` and keeps one value from the point before it to the one after it.
+fn steady_over(l: &AutomationLane, range: Range) -> bool {
+    let before = l.points.iter().rev().find(|p| p.at < range.start);
+    let after = l.points.iter().find(|p| p.at >= range.start);
+    match (before, after) {
+        (_, Some(after)) if after.at < range.end => false,
+        (Some(before), Some(after)) => before.value == after.value,
+        _ => true,
+    }
+}
+
 /// Time- or edit-locked: the clip doesn't move, and Shuffle stops at it.
 pub fn locked(c: &Clip) -> bool {
     c.time_locked || c.edit_locked

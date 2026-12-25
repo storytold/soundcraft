@@ -285,7 +285,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         #[cfg(any(unix, windows))]
         cmd!(query "media.sources", "Source Locations", [], None, "{} — where each audio file of the session is, or why it is offline", always, source_locations),
-        cmd!(noundo "app.quit", "Quit", [], Some("Cmd+Q"), "{}", always, |_, _| Ok(json!({"quit": true}))),
+        cmd!(noundo "app.quit", "Quit", [], Some("Cmd+Q"), "{discard?} — sent by a script, unsaved work is offered at the next launch, or dropped with discard: true", always, |_, _| Ok(json!({"quit": true}))),
     ]
 }
 
