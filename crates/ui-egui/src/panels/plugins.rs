@@ -147,6 +147,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     if presets.inner == Some(true) {
                         presets.response.request_focus();
                     }
+                    load_picked_preset(app, tid, slot);
                 }
                 if soundcraft_mix::is_third_party(&ins.plugin) {
                     let open = app.player().is_some_and(|p| p.editor_open(tid, slot));
@@ -184,6 +185,9 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             if !instrument && ins.plugin == super::impulse_window::REVERB {
                 super::impulse_window::impulse_strip(app, ui, tid, slot, &ins);
                 ui.add_space(4.0);
+            } else {
+                // The reverb this slot had is gone: its Load Impulse Response answer is for no plugin
+                app.services.discard(&super::impulse_window::pick_tag(tid, slot));
             }
             match info.view() {
                 // CleanQ's own editor, alone: its top bar, graph and band cards reach every
@@ -315,6 +319,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         }
         if !open {
             closed.push(at);
+            // A file dialog's answer that arrives after the window closed is for no window
+            app.services.discard(&format!("sample{}", tid.0));
+            app.services.discard(&preset_tag(tid, slot));
+            app.services.discard(&super::impulse_window::pick_tag(tid, slot));
         }
     }
     if !gone.is_empty() {
@@ -761,27 +769,35 @@ fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::Tr
     } else {
         load.on_disabled_hover_text(crate::localization::text("No file chooser here: load a preset with the mix.load_plugin_preset command"))
     };
-    if !load.clicked() {
-        return;
+    if load.clicked() {
+        // Through `ask`, as a sheet on macOS: a blocking picker there crashes on resize. The menu is closed when the
+        // dialog answers, so the plugin window loads the file ([`load_picked_preset`]).
+        app.services.ask(&preset_tag(tid, slot), crate::services::Pick::OpenWith("mix.load_plugin_preset".into(), vec![extension]));
+        ui.close();
     }
-    if let Some(pick) = &app.services.pick_open
-        && let Some(path) = pick("mix.load_plugin_preset", &[extension])
-    {
-        match crate::dialogs::unicode(&path) {
-            Ok(path) => {
-                if let Ok(loaded) = app.run("mix.load_plugin_preset", json!({"track": tid.0, "slot": slot, "path": path})) {
-                    let name = loaded["preset"].as_str().unwrap_or_default();
-                    app.ui.status = match loaded["linked"].as_array().map_or(0, Vec::len) {
-                        0 => crate::localized_format!("Loaded preset {name}", name = name),
-                        n => crate::localized_format!("Loaded preset {name}, also on linked tracks: {n}", name = name, n = n),
-                    };
-                }
+}
+
+/// What tags the Load Preset File dialog of the insert in `slot` of track `tid` ([`crate::Services::ask`]).
+fn preset_tag(tid: soundcraft_model::TrackId, slot: usize) -> String {
+    format!("preset{}.{slot}", tid.0)
+}
+
+/// Loads the preset file picked for the insert in `slot` of track `tid`, once its dialog has answered.
+fn load_picked_preset(app: &mut SoundApp, tid: soundcraft_model::TrackId, slot: usize) {
+    let Some(path) = app.services.take(&preset_tag(tid, slot)) else { return };
+    match crate::dialogs::unicode(&path) {
+        Ok(path) => {
+            if let Ok(loaded) = app.run("mix.load_plugin_preset", json!({"track": tid.0, "slot": slot, "path": path})) {
+                let name = loaded["preset"].as_str().unwrap_or_default();
+                app.ui.status = match loaded["linked"].as_array().map_or(0, Vec::len) {
+                    0 => crate::localized_format!("Loaded preset {name}", name = name),
+                    n => crate::localized_format!("Loaded preset {name}, also on linked tracks: {n}", name = name, n = n),
+                };
             }
-            Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
         }
-        app.ui.announce_status();
+        Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
     }
-    ui.close();
+    app.ui.announce_status();
 }
 
 /// Factory default plus user presets for a plugin insert; user presets need a desktop preset directory.

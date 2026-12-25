@@ -1,6 +1,7 @@
 //! Modal dialogs opened by menu-style invocations.
 
 use crate::SoundApp;
+use crate::services::Pick;
 use crate::theme::{Tokens, bold};
 use craft_audio::EncodeFormat;
 use craft_ui::contract::{Politeness, announce};
@@ -307,6 +308,10 @@ pub struct Dialogs {
     strip_rectangles: StripRectangles,
     /// True while a dialog was drawn on the previous frame.
     shown: bool,
+    /// Counts the dialogs opened. A file dialog asked for by one is tagged with it
+    /// ([`Self::file_tag`]), so its answer reaches only that dialog, never one that replaced it or
+    /// a later one opened for the same command.
+    instance: u64,
     /// Existing Bounce destination announced on the previous frame, if any.
     bounce_replace_announced: Option<std::path::PathBuf>,
     /// The control that opened the dialog, which takes the keyboard focus back when it closes.
@@ -567,6 +572,14 @@ impl Dialogs {
         self.open = Some(d);
         self.shown = false;
         self.duplicate_of = None;
+        self.instance = self.instance.wrapping_add(1);
+    }
+
+    /// The [`crate::services::Services`] tag for a file dialog `what` the open dialog asks for:
+    /// unique to this dialog, so an answer that arrives after it was replaced or closed is taken
+    /// by no one.
+    pub(crate) fn file_tag(&self, what: &str) -> String {
+        format!("{what}#{}", self.instance)
     }
 
     /// Gives the keyboard focus back to `opener` once the open dialog closes, so a keyboard user carries on from the
@@ -937,10 +950,12 @@ fn bounce_file_row(app: &mut SoundApp, ui: &mut egui::Ui, path: &mut String, for
     ui.horizontal(|ui| {
         ui.label(crate::localization::text("File"));
         crate::widgets::named_text_field(ui.add(egui::TextEdit::singleline(path).desired_width(420.0)), crate::localization::text("File"));
-        if let Some(pick) = &app.services.pick_save
-            && ui.button(crate::localization::text("Browse…")).clicked()
-            && let Some(p) = pick("file.bounce_mix", std::path::Path::new(path.as_str()))
-        {
+        if app.services.pick_save.is_some() && ui.button(crate::localization::text("Browse…")).clicked() {
+            let start = std::path::PathBuf::from(path.as_str());
+            let tag = app.dialogs.file_tag("bounce");
+            app.services.ask(&tag, Pick::Save("file.bounce_mix".into(), start));
+        }
+        if let Some(p) = app.services.take(&app.dialogs.file_tag("bounce")) {
             match unicode(&p) {
                 Ok(text) => {
                     *path = text.to_owned();
@@ -1011,27 +1026,6 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
         bit_depth_combo(ui, &mut app.dialogs.clip_bit_depth);
         params["bit_depth"] = json!(app.dialogs.clip_bit_depth);
     }
-    let mut picked = None;
-    // Import Audio picks several files at once; every other open dialog takes one.
-    let multi = cmd == "file.import_audio" && app.services.pick_open_many.is_some();
-    if multi
-        && let Some(pick) = &app.services.pick_open_many
-        && ui.button(crate::localization::text("Browse…")).clicked()
-    {
-        let mut files = pick(cmd);
-        if files.len() > 1 {
-            let texts: Result<Vec<&str>, _> = files.iter().map(|f| unicode(f)).collect();
-            match texts {
-                Ok(texts) => {
-                    params["paths"] = json!(texts);
-                    return Some((cmd.to_string(), params));
-                }
-                Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
-            }
-        } else {
-            picked = files.pop();
-        }
-    }
     // These write the file, which need not exist yet, so their Browse asks where to save.
     let saves = matches!(
         cmd,
@@ -1045,29 +1039,36 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
             | "file.export_clip_groups"
             | "track.save_preset"
     );
-    if let Some(pick) = &app.services.pick_open
-        && !multi
-        && !saves
-        && key != "dir"
-        && ui.button(crate::localization::text("Browse…")).clicked()
-        && let Some(p) = pick(cmd, &[])
-    {
-        picked = Some(p);
+    let start = std::path::PathBuf::from(path.as_str());
+    // Import Audio picks several files at once; every other open dialog takes one.
+    let multi = cmd == "file.import_audio" && app.services.pick_open_many.is_some();
+    let tag = app.dialogs.file_tag("prompt");
+    if multi && ui.button(crate::localization::text("Browse…")).clicked() {
+        app.services.ask(&tag, Pick::OpenMany(cmd.to_string()));
     }
-    if let Some(pick) = &app.services.pick_folder
-        && key == "dir"
-        && ui.button(crate::localization::text("Browse…")).clicked()
-        && let Some(p) = pick(std::path::Path::new(path.as_str()))
-    {
-        picked = Some(p);
+    if app.services.pick_open.is_some() && !multi && !saves && key != "dir" && ui.button(crate::localization::text("Browse…")).clicked() {
+        app.services.ask(&tag, Pick::Open(cmd.to_string()));
     }
-    if let Some(pick) = &app.services.pick_save
-        && saves
-        && ui.button(crate::localization::text("Browse…")).clicked()
-        && let Some(p) = pick(cmd, std::path::Path::new(path.as_str()))
-    {
-        picked = Some(p);
+    if app.services.pick_folder.is_some() && key == "dir" && ui.button(crate::localization::text("Browse…")).clicked() {
+        app.services.ask(&tag, Pick::Folder(start.clone()));
     }
+    if app.services.pick_save.is_some() && saves && ui.button(crate::localization::text("Browse…")).clicked() {
+        app.services.ask(&tag, Pick::Save(cmd.to_string(), start));
+    }
+    let mut files = app.services.take_many(&tag);
+    let picked = if files.len() > 1 {
+        let texts: Result<Vec<&str>, _> = files.iter().map(|f| unicode(f)).collect();
+        match texts {
+            Ok(texts) => {
+                params["paths"] = json!(texts);
+                return Some((cmd.to_string(), params));
+            }
+            Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+        }
+        None
+    } else {
+        files.pop()
+    };
     match picked.as_deref().map(unicode) {
         Some(Ok(text)) => *path = text.to_owned(),
         Some(Err(e)) => app.ui.status = crate::localization::error_text(&e.to_string()),
@@ -2479,6 +2480,149 @@ mod tests {
         let Some(Dialog::NewTracks(tracks)) = &app.dialogs.open else { panic!("missing New Tracks dialog") };
         assert_eq!(tracks.rows.len(), 1);
         assert!(app.engine.session().tracks.is_empty());
+    }
+
+    /// A path prompt replaced while its file dialog is open does not take that dialog's answer.
+    #[test]
+    fn a_replaced_path_prompt_drops_the_answer_of_the_one_before() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rx = std::rc::Rc::new(std::cell::Cell::new(Some(rx)));
+        let services = crate::Services { start_pick: Some(Box::new(move |_| rx.take())), ..Default::default() };
+        let mut app = SoundApp::new(Engine::default(), None, services);
+        assert!(app.dialogs.open_for_command(&app.engine, "session.save_as"));
+        dialog_frame(&ctx, &mut app, vec![]);
+        app.services.ask(&app.dialogs.file_tag("prompt"), Pick::Save("session.save_as".into(), "/tmp/a.scraft".into()));
+        // A menu item opens another path prompt while the sheet is still up.
+        assert!(app.dialogs.open_for_command(&app.engine, "session.open"));
+        let before = match &app.dialogs.open {
+            Some(Dialog::PathPrompt { path, .. }) => path.clone(),
+            other => panic!("{other:?}"),
+        };
+        dialog_frame(&ctx, &mut app, vec![]);
+        tx.send(vec!["/tmp/saved.scraft".into()]).unwrap();
+        for _ in 0..2 {
+            app.services.poll();
+            dialog_frame(&ctx, &mut app, vec![]);
+        }
+        match &app.dialogs.open {
+            Some(Dialog::PathPrompt { cmd, path, .. }) => assert_eq!((cmd.as_str(), path), ("session.open", &before)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An app whose file dialogs answer through the returned sender, as a sheet does.
+    fn sheet_app(engine: Engine) -> (SoundApp, std::sync::mpsc::Sender<Vec<std::path::PathBuf>>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rx = std::rc::Rc::new(std::cell::Cell::new(Some(rx)));
+        let services = crate::Services { start_pick: Some(Box::new(move |_| rx.take())), ..Default::default() };
+        (SoundApp::new(engine, None, services), tx)
+    }
+
+    /// Delivers a sheet's answer and draws the frames that would take it.
+    fn answer_sheet(ctx: &egui::Context, app: &mut SoundApp, tx: &std::sync::mpsc::Sender<Vec<std::path::PathBuf>>, path: &str) {
+        tx.send(vec![path.into()]).unwrap();
+        for _ in 0..2 {
+            app.services.poll();
+            dialog_frame(ctx, app, vec![]);
+        }
+    }
+
+    /// The open Bounce dialog's path.
+    fn bounce_form_path(app: &SoundApp) -> String {
+        match &app.dialogs.open {
+            Some(Dialog::Bounce { path, .. }) => path.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The open path prompt's command and path.
+    fn prompt_form(app: &SoundApp) -> (String, String) {
+        match &app.dialogs.open {
+            Some(Dialog::PathPrompt { cmd, path, .. }) => (cmd.clone(), path.clone()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A path prompt fills in the answer of the file dialog it asked for itself.
+    #[test]
+    fn a_path_prompt_takes_the_answer_of_its_own_file_dialog() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let (mut app, tx) = sheet_app(Engine::default());
+        assert!(app.dialogs.open_for_command(&app.engine, "session.save_as"));
+        dialog_frame(&ctx, &mut app, vec![]);
+        app.services.ask(&app.dialogs.file_tag("prompt"), Pick::Save("session.save_as".into(), "/tmp/a.scraft".into()));
+        answer_sheet(&ctx, &mut app, &tx, "/tmp/mine.scraft");
+        assert_eq!(prompt_form(&app), ("session.save_as".into(), "/tmp/mine.scraft".into()));
+    }
+
+    /// A path prompt reopened for the same command while the first one's file dialog is open does
+    /// not take that dialog's answer.
+    #[test]
+    fn a_reopened_path_prompt_drops_the_answer_of_the_one_before() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let (mut app, tx) = sheet_app(Engine::default());
+        assert!(app.dialogs.open_for_command(&app.engine, "session.save_as"));
+        dialog_frame(&ctx, &mut app, vec![]);
+        app.services.ask(&app.dialogs.file_tag("prompt"), Pick::Save("session.save_as".into(), "/tmp/a.scraft".into()));
+        assert!(app.dialogs.open_for_command(&app.engine, "session.save_as"));
+        let before = prompt_form(&app);
+        dialog_frame(&ctx, &mut app, vec![]);
+        answer_sheet(&ctx, &mut app, &tx, "/tmp/stale.scraft");
+        assert_eq!(prompt_form(&app), before);
+    }
+
+    /// A file dialog that answers after its path prompt was closed fills no later prompt.
+    #[test]
+    fn a_late_answer_to_a_closed_path_prompt_fills_no_later_one() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let (mut app, tx) = sheet_app(Engine::default());
+        assert!(app.dialogs.open_for_command(&app.engine, "session.open"));
+        dialog_frame(&ctx, &mut app, vec![]);
+        app.services.ask(&app.dialogs.file_tag("prompt"), Pick::Open("session.open".into()));
+        app.dialogs.open = None;
+        answer_sheet(&ctx, &mut app, &tx, "/tmp/stale.scraft");
+        assert!(app.dialogs.open.is_none());
+        assert!(app.dialogs.open_for_command(&app.engine, "session.open"));
+        let before = prompt_form(&app);
+        for _ in 0..2 {
+            app.services.poll();
+            dialog_frame(&ctx, &mut app, vec![]);
+        }
+        assert_eq!(prompt_form(&app), before);
+    }
+
+    /// A Bounce dialog reopened while the first one's save dialog is open keeps its own path.
+    #[test]
+    fn a_reopened_bounce_dialog_drops_the_answer_of_the_one_before() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let (mut app, tx) = sheet_app(soundcraft_engine::demo::demo_engine());
+        assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+        dialog_frame(&ctx, &mut app, vec![]);
+        app.services.ask(&app.dialogs.file_tag("bounce"), Pick::Save("file.bounce_mix".into(), "/tmp/a.wav".into()));
+        assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+        let before = bounce_form_path(&app);
+        dialog_frame(&ctx, &mut app, vec![]);
+        answer_sheet(&ctx, &mut app, &tx, "/tmp/stale.aiff");
+        assert_eq!(bounce_form_path(&app), before);
+    }
+
+    /// A Bounce dialog fills in the answer of the save dialog it asked for itself.
+    #[test]
+    fn a_bounce_dialog_takes_the_answer_of_its_own_save_dialog() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let (mut app, tx) = sheet_app(soundcraft_engine::demo::demo_engine());
+        assert!(app.dialogs.open_for_command(&app.engine, "file.bounce_mix"));
+        dialog_frame(&ctx, &mut app, vec![]);
+        app.services.ask(&app.dialogs.file_tag("bounce"), Pick::Save("file.bounce_mix".into(), "/tmp/a.wav".into()));
+        answer_sheet(&ctx, &mut app, &tx, "/tmp/mine.wav");
+        assert_eq!(bounce_form_path(&app), "/tmp/mine.wav");
     }
 
     /// Escape prevents a simultaneous Enter from starting a background bounce.

@@ -229,6 +229,7 @@ pub struct PluginManager {
     read_warned: bool,
     /// The control that had the keyboard last frame, to scroll a newly focused one into view.
     last_focus: Option<egui::Id>,
+    folder_request: u64,
     /// The read roots the last read ran under (`None` with no roots in force), which decide whether the settings file
     /// was in reach: the first frame under other roots (leaving them, entering them, or another set) reads again, so
     /// the window shows what the caller in force may see and doesn't keep what another was shown.
@@ -251,6 +252,7 @@ impl PluginManager {
     /// The window was put back by docking: read everything afresh, as an opening does (the new markers start again
     /// and the new plugins are marked seen), but leave the keyboard where it is.
     pub fn reopened(&mut self) {
+        self.folder_request = self.folder_request.wrapping_add(1);
         self.stale = true;
         self.opening = true;
         self.new_here.clear();
@@ -440,6 +442,9 @@ fn refresh(app: &mut SoundApp) {
 
 /// The window's contents.
 pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
+    for format in ["clap", "vst3"] {
+        picked_folder(app, format);
+    }
     // Narrower than its toolbar and columns (docked at the side), the window scrolls sideways rather than clip them.
     egui::ScrollArea::horizontal().id_salt("soundcraft-plugin-manager-across").auto_shrink([false, false]).show(ui, |ui| {
         ui.set_min_width(MIN_WIDTH);
@@ -784,6 +789,16 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
         });
 }
 
+fn picked_folder(app: &mut SoundApp, format: &str) {
+    let tag = format!("plugin-{format}-{}", app.plugin_manager.folder_request);
+    if let Some(path) = app.services.take(&tag) {
+        match crate::dialogs::unicode(&path) {
+            Ok(path) => act(app, Ask::AddFolder(format.to_string(), path.to_owned())),
+            Err(e) => app.plugin_manager.note = e.to_string(),
+        }
+    }
+}
+
 fn act(app: &mut SoundApp, ask: Ask) {
     let m = &mut app.plugin_manager;
     if !matches!(ask, Ask::Sort(_) | Ask::PickFolder(_)) {
@@ -800,12 +815,9 @@ fn act(app: &mut SoundApp, ask: Ask) {
         }
         Ask::PickFolder(format) => {
             let start = dirs_start(app);
-            let picked = app.services.pick_folder.as_ref().and_then(|pick| pick(&start));
-            match picked.map(|p| crate::dialogs::unicode(&p).map(str::to_string)) {
-                Some(Ok(path)) => return act(app, Ask::AddFolder(format, path)),
-                Some(Err(e)) => app.plugin_manager.note = e.to_string(),
-                None => {}
-            }
+            let tag = format!("plugin-{format}-{}", app.plugin_manager.folder_request);
+            app.services.ask(&tag, crate::Pick::Folder(start));
+            picked_folder(app, &format);
             return;
         }
         Ask::Format(format, on) => run_noted(app, "plugins.set_format", json!({"format": format, "on": on})).map(|v| {

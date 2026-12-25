@@ -65,9 +65,16 @@ pub(crate) fn command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde
     Ok(json!({"value": app.extra.show_ui_customization, "section": shown}))
 }
 
+/// What tags the window's Import and Export file dialogs ([`crate::Services::ask`]).
+const IMPORT_TAG: &str = "look_import";
+const EXPORT_TAG: &str = "look_export";
+
 pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.extra.show_ui_customization;
     if !open {
+        // A file dialog's answer that arrives after the window closed is for no window
+        app.services.discard(IMPORT_TAG);
+        app.services.discard(EXPORT_TAG);
         return;
     }
     let shown = egui::Window::new(RichText::new(text("Appearance")).font(bold(13.0)))
@@ -130,21 +137,20 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
     ui.horizontal(|ui| {
         let import =
             file_button(ui, "Import…", app.services.pick_open.is_some(), "No file chooser here: import a look with the ui.theme.import command");
-        if import.clicked()
-            && commit_drafts(app, ui.ctx())
-            && let Some(pick) = &app.services.pick_open
-            && let Some(path) = pick("ui.theme.import", &["json"])
-        {
+        // Through `ask`, as a sheet on macOS: a blocking picker there crashes on resize
+        if import.clicked() && commit_drafts(app, ui.ctx()) {
+            app.services.ask(IMPORT_TAG, crate::services::Pick::OpenWith("ui.theme.import".into(), vec!["json"]));
+        }
+        if let Some(path) = app.services.take(IMPORT_TAG) {
             let result = app.run("ui.theme.import", json!({"path": path.display().to_string()}));
             report(app, ui.ctx(), result, "Look imported");
         }
         let export =
             file_button(ui, "Export…", app.services.pick_save.is_some(), "No file chooser here: export the look with the ui.theme.export command");
-        if export.clicked()
-            && commit_drafts(app, ui.ctx())
-            && let Some(pick) = &app.services.pick_save
-            && let Some(path) = pick("ui.theme.export", std::path::Path::new("SoundCraft look.json"))
-        {
+        if export.clicked() && commit_drafts(app, ui.ctx()) {
+            app.services.ask(EXPORT_TAG, crate::services::Pick::Save("ui.theme.export".into(), "SoundCraft look.json".into()));
+        }
+        if let Some(path) = app.services.take(EXPORT_TAG) {
             let result = app.run("ui.theme.export", json!({"path": path.display().to_string()}));
             report(app, ui.ctx(), result, "Look exported");
         }

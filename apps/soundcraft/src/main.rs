@@ -31,6 +31,8 @@ mod native_menu;
 mod native_menu_tests;
 mod nightly_session;
 mod process_identity;
+#[cfg(target_os = "macos")]
+mod sheet;
 mod switch;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod x11_errors;
@@ -247,6 +249,8 @@ fn services() -> Services {
             d.save_file()
         })),
         pick_folder: Some(Box::new(|start: &std::path::Path| rfd::FileDialog::new().set_directory(start).pick_folder())),
+        // macOS shows dialogs as sheets (`sheet::start_pick`), set once the window exists.
+        start_pick: None,
         ..Services::default()
     }
 }
@@ -570,6 +574,14 @@ fn main() -> eframe::Result {
             Some(soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &prefs.audio))
         };
         let mut app = SoundApp::new(engine, player, services());
+        // File dialogs are sheets on macOS: a modal loop inside the event handler crashes the app
+        // when the dialog is resized.
+        #[cfg(target_os = "macos")]
+        if let Some(window) = cc.winit_window().cloned() {
+            app.services.start_pick = Some(sheet::start_pick(window, cc.egui_ctx.clone()));
+        } else {
+            log::warn!("no window for file dialog sheets; using blocking file dialogs, which can crash when resized");
+        }
         app.plugin_crash_notices = plugin_crash_notices;
         // Nightly is updated by ArtCraft Launcher only, never from inside the app.
         app.set_startup_update_check(!no_update_check && !launch_profile::current().is_nightly());

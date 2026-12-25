@@ -3,7 +3,7 @@
 //! An audio file dropped on the window loads the same way.
 
 use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
-use egui::{DroppedFile, Event, vec2};
+use egui::{DroppedFile, Event, Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use serde_json::json;
@@ -157,4 +157,50 @@ fn the_picture_dims_what_length_leaves_out() {
     assert!((soundcraft_ui_egui::panels::impulse_window::heard_share(&ins) - 1.0).abs() < 1e-6, "all of it by default");
     ins.params.insert("length".into(), 25.0);
     assert!((soundcraft_ui_egui::panels::impulse_window::heard_share(&ins) - 0.25).abs() < 1e-6);
+}
+
+/// With a file dialog that answers later (a sheet on macOS): a cancelled one loads nothing, an answer that comes after
+/// the window closed is for no window, also when the window is open again by then, and one for the open window loads.
+#[test]
+fn a_dialog_that_answers_later_loads_into_the_window_that_asked_only() {
+    let dir = std::env::temp_dir().join(format!("sc-impulse-window-late-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("stone hall.wav");
+    response(&path);
+    let (mut h, kick) = harness(Some(path.clone()));
+    // Each dialog shown leaves the sender of its answer here.
+    let shown = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let dialogs = std::rc::Rc::clone(&shown);
+    h.state_mut().services.start_pick = Some(Box::new(move |_| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        dialogs.borrow_mut().push(tx);
+        Some(rx)
+    }));
+    let ask = |h: &mut Harness<'_, SoundApp>| {
+        h.get_by_label("Load Impulse Response…").click();
+        h.run_steps(3);
+        shown.borrow_mut().pop().expect("the dialog is shown")
+    };
+
+    ask(&mut h).send(Vec::new()).unwrap();
+    h.run_steps(3);
+    assert_eq!(loaded(&h, kick), None, "a cancelled dialog");
+
+    let late = ask(&mut h);
+    h.get_by_label("Load Impulse Response…").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::NONE, Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("Load Impulse Response…").is_none(), "Escape closes the window");
+    h.state_mut().ui.plugin_windows.push((kick, 0));
+    h.run_steps(3);
+    late.send(vec![path.clone()]).unwrap();
+    h.run_steps(3);
+    assert_eq!(loaded(&h, kick), None, "an answer for the window that closed");
+
+    ask(&mut h).send(vec![path]).unwrap();
+    h.run_steps(3);
+    assert_eq!(loaded(&h, kick).as_deref(), Some("stone hall"));
+    let _ = std::fs::remove_dir_all(dir);
 }

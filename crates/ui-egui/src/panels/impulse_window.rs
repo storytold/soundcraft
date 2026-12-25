@@ -34,6 +34,11 @@ pub fn response_line(app: &SoundApp, ins: &Insert) -> String {
     }
 }
 
+/// What tags the Load Impulse Response dialog of the reverb in `slot` of track `tid` ([`crate::Services::ask`]).
+pub fn pick_tag(tid: TrackId, slot: usize) -> String {
+    format!("impulse{}.{slot}", tid.0)
+}
+
 /// The response line and its buttons, shown above the reverb's parameters.
 pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &Insert) {
     ui.horizontal(|ui| {
@@ -44,10 +49,12 @@ pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
         } else {
             load.on_disabled_hover_text(crate::localization::text("No file chooser here: load a response with the mix.impulse_load command"))
         };
-        if load.clicked()
-            && let Some(pick) = &app.services.pick_open
-            && let Some(path) = pick("mix.impulse_load", craft_audio::DECODE_EXTENSIONS)
-        {
+        let tag = pick_tag(tid, slot);
+        if load.clicked() {
+            // Through `ask`, as a sheet on macOS: a blocking picker there crashes on resize
+            app.services.ask(&tag, crate::services::Pick::OpenWith("mix.impulse_load".into(), craft_audio::DECODE_EXTENSIONS.to_vec()));
+        }
+        if let Some(path) = app.services.take(&tag) {
             match crate::dialogs::unicode(&path) {
                 Ok(path) => {
                     let _ = app.run("mix.impulse_load", json!({"track": tid.0, "slot": slot, "path": path}));

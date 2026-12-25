@@ -956,7 +956,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
 pub(crate) fn discard_drafts(app: &mut SoundApp) {
     app.preferences.discard_draft();
     #[cfg(any(unix, windows))]
-    app.media.discard_draft();
+    {
+        app.media.discard_draft();
+        app.services.discard("media");
+    }
 }
 
 /// Caps the normal fixed window height so its frame and footer remain inside short screens.
