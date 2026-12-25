@@ -137,13 +137,57 @@ try {
       if ((Get-SessionProperty $session 'INSTALLFOLDER') -ne $expected) { throw 'Custom or remembered folder was not preserved.' }
     }
   }
+  # A silent or basic-UI run never reaches the scope page, so the package adopts the scope of the
+  # only existing copy instead of failing the duplicate guards. Interactive runs (UILevel 5),
+  # maintenance and removal keep the requested or installed context.
+  $autoScope = @{}
+  foreach ($row in @(Read-Rows $database 'SELECT `Action`, `Condition` FROM `InstallUISequence`' 2)) {
+    if ($row[0] -like 'CraftAuto*') { $autoScope[$row[0]] = $row[1] }
+  }
+  foreach ($name in @('CraftAutoMachineAllUsers','CraftAutoMachinePerUser','CraftAutoUserAllUsers','CraftAutoUserPerUser')) {
+    if (-not $autoScope.ContainsKey($name)) { throw "Missing non-interactive scope action $name." }
+    if (@(Read-Rows $database ('SELECT `Action` FROM `InstallExecuteSequence` WHERE `Action` = ''{0}''' -f $name) 1).Count) {
+      throw "$name must stay out of the execute sequence: scope is settled before it starts."
+    }
+  }
+  $autoNames = @('CraftAutoMachineAllUsers','CraftAutoMachinePerUser','CraftAutoUserAllUsers','CraftAutoUserPerUser')
+  $silentScopeCases = @(
+    @{ case='machine copy, per-user request'; users='2'; peruser='1'; user=''; machine='E:\Existing machine app'; installed=''; remove=''; ui='3'; wantUsers='1'; wantPerUser='' },
+    @{ case='machine copy, empty scope'; users=''; peruser=''; user=''; machine='E:\Existing machine app'; installed=''; remove=''; ui='3'; wantUsers='1'; wantPerUser='' },
+    @{ case='user copy, machine request'; users='1'; peruser=''; user='D:\Existing user app'; machine=''; installed=''; remove=''; ui='3'; wantUsers='2'; wantPerUser='1' },
+    @{ case='interactive run keeps request'; users='2'; peruser='1'; user=''; machine='E:\Existing machine app'; installed=''; remove=''; ui='5'; wantUsers='2'; wantPerUser='1' },
+    @{ case='maintenance keeps context'; users='2'; peruser='1'; user=''; machine='E:\Existing machine app'; installed='1'; remove=''; ui='3'; wantUsers='2'; wantPerUser='1' },
+    @{ case='removal keeps context'; users='2'; peruser='1'; user=''; machine='E:\Existing machine app'; installed=''; remove='ALL'; ui='3'; wantUsers='2'; wantPerUser='1' },
+    @{ case='both copies stay ambiguous'; users='2'; peruser='1'; user='D:\Existing user app'; machine='E:\Existing machine app'; installed=''; remove=''; ui='3'; wantUsers='2'; wantPerUser='1' },
+    @{ case='fresh install keeps request'; users='2'; peruser='1'; user=''; machine=''; installed=''; remove=''; ui='3'; wantUsers='2'; wantPerUser='1' }
+  )
+  foreach ($silent in $silentScopeCases) {
+    Set-SessionProperty $session 'ALLUSERS' $silent.users
+    Set-SessionProperty $session 'MSIINSTALLPERUSER' $silent.peruser
+    Set-SessionProperty $session 'CRAFT_USER_DIR' $silent.user
+    Set-SessionProperty $session 'CRAFT_MACHINE_DIR' $silent.machine
+    Set-SessionProperty $session 'Installed' $silent.installed
+    Set-SessionProperty $session 'REMOVE' $silent.remove
+    Set-SessionProperty $session 'UILevel' $silent.ui
+    foreach ($name in $autoNames) {
+      if ($session.EvaluateCondition($autoScope[$name]) -eq 1 -and $session.DoAction($name) -ne 1) {
+        throw "Non-interactive scope action $name failed."
+      }
+    }
+    $gotUsers = [string](Get-SessionProperty $session 'ALLUSERS')
+    $gotPerUser = [string](Get-SessionProperty $session 'MSIINSTALLPERUSER')
+    if ($gotUsers -ne $silent.wantUsers -or $gotPerUser -ne $silent.wantPerUser) {
+      throw "Non-interactive scope case '$($silent.case)': ALLUSERS='$($silent.users)' became '$gotUsers', MSIINSTALLPERUSER='$($silent.peruser)' became '$gotPerUser'."
+    }
+  }
   $ui = @{}
   foreach ($row in (Read-Rows $database 'SELECT `Action`, `Sequence` FROM `InstallUISequence`' 2)) { $ui[$row[0]] = [int]$row[1] }
   if (-not ($ui['AppSearch'] -lt $ui['CraftPreferMachineScope'] -and
       $ui['CraftPreferMachineScope'] -lt $ui['CraftScopeDlg'] -and
       $ui['CraftScopeDlg'] -lt $ui['FindRelatedProducts'] -and
       $ui['FindRelatedProducts'] -lt $ui['LaunchConditions'] -and
-      $ui['CraftScopeDlg'] -lt $ui['CraftRestoreUserFolder'] -and $ui['CraftRestoreUserFolder'] -lt $ui['CostInitialize'])) {
+      $ui['CraftScopeDlg'] -lt $ui['CraftRestoreUserFolder'] -and $ui['CraftRestoreUserFolder'] -lt $ui['CostInitialize'] -and
+      ($autoNames | Where-Object { -not ($ui['CraftPreferMachineScope'] -lt $ui[$_] -and $ui[$_] -lt $ui['FindRelatedProducts']) }).Count -eq 0)) {
     throw 'Scope must be chosen after AppSearch and before FindRelatedProducts, launch checks and costing.'
   }
   # Windows Installer resolves Program Files for the context it started in, before the wizard's scope choice.

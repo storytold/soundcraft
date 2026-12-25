@@ -27,6 +27,14 @@
   <SetProperty Id="CRAFT_MACHINE_DIR" Action="CraftMFromLegacyExe" Value="[CRAFT_M_EXEFOLDER]" After="CraftMFromPATH" Sequence="both" Condition="NOT CRAFT_MACHINE_DIR AND CRAFT_M_EXEFOLDER AND CRAFT_M_EXE" />
   <Property Id="CRAFT_MACHINE_DIR" Secure="yes" />
   <SetProperty Id="CRAFT_SCOPE" Action="CraftPreferMachineScope" Value="machine" After="CraftMFromLegacyExe" Sequence="ui" Condition="ALLUSERS = 1 OR (CRAFT_MACHINE_DIR AND NOT CRAFT_USER_DIR)" />
+  <!-- A silent or basic-UI run never reaches the scope page, so adopt the scope of the only
+       existing copy instead of failing the duplicate guards below. Interactive runs (UILevel 5)
+       keep the explicit choice; maintenance and removal keep the installed context. The
+       conditions deliberately avoid the property each pair changes, so action order is free. -->
+  <SetProperty Id="ALLUSERS" Value="1" Action="CraftAutoMachineAllUsers" After="CraftPreferMachineScope" Sequence="ui" Condition="NOT Installed AND NOT REMOVE AND UILevel &lt; 5 AND ALLUSERS &lt;&gt; 1 AND CRAFT_MACHINE_DIR AND NOT CRAFT_USER_DIR" />
+  <SetProperty Id="MSIINSTALLPERUSER" Value="" Action="CraftAutoMachinePerUser" After="CraftPreferMachineScope" Sequence="ui" Condition="NOT Installed AND NOT REMOVE AND UILevel &lt; 5 AND CRAFT_MACHINE_DIR AND NOT CRAFT_USER_DIR" />
+  <SetProperty Id="ALLUSERS" Value="2" Action="CraftAutoUserAllUsers" After="CraftPreferMachineScope" Sequence="ui" Condition="NOT Installed AND NOT REMOVE AND UILevel &lt; 5 AND ALLUSERS = 1 AND CRAFT_USER_DIR AND NOT CRAFT_MACHINE_DIR" />
+  <SetProperty Id="MSIINSTALLPERUSER" Value="1" Action="CraftAutoUserPerUser" After="CraftPreferMachineScope" Sequence="ui" Condition="NOT Installed AND NOT REMOVE AND UILevel &lt; 5 AND CRAFT_USER_DIR AND NOT CRAFT_MACHINE_DIR" />
   <SetProperty Id="INSTALLFOLDER" Action="CraftRestoreUserFolder" Value="[CRAFT_USER_DIR]" Before="CostInitialize" Sequence="both" Condition="NOT INSTALLFOLDER AND ALLUSERS &lt;&gt; 1 AND CRAFT_USER_DIR" />
   <!-- The wizard can change the context after Windows Installer has already resolved Program Files for the first one.
        Give the new-install folder explicitly so Everyone never lands in the profile and Only for me never lands in Program Files. -->
