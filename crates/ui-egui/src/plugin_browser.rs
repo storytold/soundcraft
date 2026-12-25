@@ -1106,6 +1106,12 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     app.plugin_browser.shown = shown;
 }
 
+/// The picture's height in the right pane, the least it shrinks to, and the pane height beyond which it keeps its
+/// height (the window's old minimum, less the pane's padding).
+const TILE_HEIGHT: f32 = 110.0;
+const TILE_MIN: f32 = 28.0;
+const TILE_SPARE: f32 = 230.0;
+
 /// The right pane: the selected plugin's tile, details, Insert and favorite buttons, and its presets.
 fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
@@ -1115,7 +1121,9 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         return;
     };
     // The picture: a placeholder coloured by category, with the category named on it.
-    let (tile, _) = ui.allocate_exact_size(vec2(ui.available_width(), 110.0), Sense::hover());
+    // A pane too short for what follows (a window made low) gives the tile less room, not the presets.
+    let tile_height = (ui.available_height() - TILE_SPARE).clamp(TILE_MIN, TILE_HEIGHT);
+    let (tile, _) = ui.allocate_exact_size(vec2(ui.available_width(), tile_height), Sense::hover());
     let fill = tint(t, &p.category);
     ui.painter().rect_filled(tile, 6.0, fill);
     let label = crate::localization::text(category_label(&p.category));
