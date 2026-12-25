@@ -17,6 +17,7 @@ pub mod aaf_import;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
 pub mod appearance;
+mod batch_rename;
 pub mod bounce;
 pub mod channel_titles;
 pub mod control;
@@ -29,6 +30,7 @@ pub mod fonts;
 pub mod framework;
 pub mod icons;
 pub mod import;
+pub mod input_quantize;
 pub mod keymap;
 mod knob;
 pub mod localization;
@@ -144,7 +146,7 @@ pub struct UiState {
     pub show_midi_editor: bool,
     pub show_universe: bool,
     pub narrow_mix: bool,
-    /// Mix window sections: inserts_ae, inserts_fj, sends_ae, sends_fj, io, comments, eq_curve, color.
+    /// Mix window sections: those of `INSERT_SECTIONS` (inserts_ae, inserts_fj…), sends_ae, sends_fj, io, comments, eq_curve, color.
     pub mix_views: Vec<String>,
     /// Edit window track-header columns: io, inserts_ae, sends_ae, comments, color.
     pub edit_views: Vec<String>,
@@ -175,6 +177,10 @@ pub struct UiState {
     /// as the last one is heard again.
     #[serde(skip)]
     pub announcements: u64,
+    /// Announcements that stay a live region for a while even when the status line moves on
+    /// ([`UiState::say_for_sure`]).
+    #[serde(skip)]
+    pub kept_announcements: Vec<KeptAnnouncement>,
     pub show_automation: bool,
     pub show_color_palette: bool,
     /// Color Palette's Hold: the swatch marked as chosen stays on `color_palette_held` while the selection changes.
@@ -234,6 +240,7 @@ pub struct UiState {
     pub show_tempo_ops: bool,
     pub show_time_ops: bool,
     pub show_midi_ops: bool,
+    pub show_input_quantize: bool,
     pub show_rtp: bool,
     pub show_midi_offsets: bool,
     pub show_score: bool,
@@ -272,6 +279,16 @@ pub struct UiState {
     pub midi_inputs_off: Vec<String>,
 }
 
+/// An announcement of [`UiState::say_for_sure`].
+#[derive(Clone, Debug)]
+pub struct KeptAnnouncement {
+    /// Its count in `UiState::announcements`.
+    pub number: u64,
+    pub message: String,
+    /// When it goes (egui's time), known once it was published.
+    pub until: Option<f64>,
+}
+
 impl UiState {
     /// Has screen readers hear the status line's current message (see `app::status_live_region`),
     /// again even when it is the same as the last one.
@@ -285,6 +302,13 @@ impl UiState {
     pub fn say(&mut self, message: String) {
         self.status = message;
         self.announce_status();
+    }
+
+    /// [`Self::say`] for a message said only once: screen readers hear it even when another message
+    /// takes its place on the status line, or the line is cleared, before the pass is over.
+    pub(crate) fn say_for_sure(&mut self, message: String) {
+        self.say(message.clone());
+        self.kept_announcements.push(KeptAnnouncement { number: self.announcements, message, until: None });
     }
 }
 
@@ -325,6 +349,7 @@ impl Default for UiState {
             status: String::new(),
             announcement: String::new(),
             announcements: 0,
+            kept_announcements: Vec::new(),
             show_automation: false,
             show_color_palette: false,
             color_palette_hold: false,
@@ -361,6 +386,7 @@ impl Default for UiState {
             show_tempo_ops: false,
             show_time_ops: false,
             show_midi_ops: false,
+            show_input_quantize: false,
             show_rtp: false,
             show_midi_offsets: false,
             show_score: false,
@@ -483,6 +509,20 @@ pub enum Gesture {
         kept: Vec<TrackId>,
         /// A range a Shift-press inside the selection keeps: the drag only grows it.
         hold: Option<soundcraft_time::Range>,
+    },
+    /// A range dragged out on an alternate playlist's lane, which the main playlist takes on release.
+    Comp {
+        track: TrackId,
+        /// The main playlist's index, and the take's index and clips, as the drag began: a command may change them.
+        main: usize,
+        playlist: usize,
+        clips: Vec<soundcraft_model::ClipId>,
+        /// Where the press was on the screen, until the pointer has gone too far to the side of it for a click.
+        from_x: Option<f32>,
+        /// Where the press was in the song. That near to it there is no range.
+        from: Samples,
+        anchor: Samples,
+        to: Option<Samples>,
     },
     MoveClips(edit_window::ClipDrag),
     /// A block on a closed folder's lane, or one of its edges.
@@ -644,11 +684,18 @@ pub struct SoundApp {
     stop_note: Vec<(String, String)>,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
+    /// What the status line was told when the audio output or input device stopped or did not
+    /// open, and whether it says that a recording stopped, until the user acts on it: the devices
+    /// are opened again (Apply, Reconnect), Play, or a record pass starts. MIDI news leaves the line
+    /// alone while it still says this.
+    audio_problem: Option<(String, bool)>,
     /// Key presses of this pass that wait for the panels (`shortcuts::run_after_panels`).
     presses_after_panels: Vec<shortcuts::Press>,
     /// No frame has looked for the output device's answer yet: the status line may hold notices
     /// from before the first frame.
     before_first_frame: bool,
+    /// What SoundCraft measured about the input's signal (see `SoundApp::watch_signal`).
+    signal: app::SignalWatch,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
@@ -708,6 +755,8 @@ pub struct SoundApp {
     pub open_after_crash_notice: Vec<(std::path::PathBuf, Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>)>,
     /// The document revision last autosaved after a caught panic.
     panic_rev: u64,
+    /// Screen readers were told that autosave fails, and no autosave has worked since.
+    autosave_failure_heard: bool,
     /// Folder for user plugin presets (native apps set it).
     pub preset_dir: Option<std::path::PathBuf>,
     last_autosave: Option<std::time::Instant>,
@@ -722,7 +771,17 @@ pub struct SoundApp {
     pub gesture: Option<Gesture>,
     /// Tracks whose static fader value should remain visible while stopped. Playback clears
     /// these so Read automation takes control again.
-    pub(crate) stopped_volume_overrides: HashSet<TrackId>,
+    pub(crate) stopped_volume_overrides: mix_window::StoppedLevels<TrackId>,
+    /// Sends moved while stopped, by hand or along with a linked one: the next move of a linked send takes them on from
+    /// the level they were left at, not from their curve. Cleared with `stopped_volume_overrides`.
+    /// Keyed by track, slot and the slot's `Engine::send_generation`: a send that takes the slot is another send, and
+    /// does not inherit the choice made for the one before it.
+    pub(crate) stopped_send_overrides: mix_window::StoppedLevels<(TrackId, usize, u64)>,
+    /// The group members the held fader's or send's moves carry along, each with the `Engine::send_generation` of the
+    /// send moved (0 for a fader). Only these are held with it: a member that joins or comes back during the gesture, or
+    /// a send that replaces one, waits for the next move, which takes it on from the level it plays. For a send, the held
+    /// send itself is listed as well: with it removed or replaced, nobody is carried until the next move.
+    pub(crate) carried: std::collections::HashMap<TrackId, u64>,
     pub edit_layout: edit_window::EditLayout,
     pub midi: midi_editor::MidiEditorState,
     pub ops: ops_windows::OpsState,
@@ -905,6 +964,9 @@ pub struct SoundApp {
     /// Plugins whose edit left their editor but whose state the session doesn't hold: the plugin gave
     /// none, or the session couldn't store it. Opening another session asks about them (see `opening`).
     editor_states_unread: Vec<(TrackId, usize)>,
+    /// The states width changes stored in each plugin slot, oldest first, each with the one it replaced (see
+    /// `update_player_session`).
+    replaced_states: std::collections::BTreeMap<(TrackId, usize), Vec<(Vec<u8>, Option<Vec<u8>>)>>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
     /// Source controls updated by the panel since the last editor poll.

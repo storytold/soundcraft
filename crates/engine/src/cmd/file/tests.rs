@@ -158,6 +158,30 @@ fn exports_need_replace_to_overwrite() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Windows: exporting over a file this user may write works where they may not change who else may,
+/// as in a shared folder with "Change" rights. Only the new file is left.
+#[cfg(windows)]
+#[test]
+fn exports_replace_a_file_whose_access_list_cannot_be_changed() {
+    let dir = std::env::temp_dir().join(format!("sc-export-no-access-change-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let folder = crate::io::access_for_tests::folder_without_change_of_access(&dir, "shared");
+    let mut e = crate::demo::demo_engine();
+    let clip = e.session().track_by_name("Kick").unwrap().clips()[0].id;
+    e.execute("edit.select", &json!({"tracks": ["Kick"], "clips": [clip.0]})).unwrap();
+    for (id, name) in [("file.export_clip_groups", "Take.scgrp"), ("file.export_midi", "Take.mid"), ("file.export_session_text", "Take.txt")] {
+        let (file, plain) = (folder.join(name), dir.join(name));
+        e.execute(id, &json!({"path": plain})).unwrap();
+        std::fs::write(&file, "keep me").unwrap();
+        e.execute(id, &json!({"path": file, "replace": true})).unwrap_or_else(|err| panic!("{id}: {err}"));
+        assert_eq!(std::fs::read(&file).unwrap().len(), std::fs::read(&plain).unwrap().len(), "{id}");
+        let left = std::fs::read_dir(&folder).unwrap().filter(|f| f.as_ref().unwrap().path().extension().is_some_and(|x| x == "part")).count();
+        assert_eq!(left, 0, "{id} left a copy");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A clip group's audio goes to a folder that another group can share, where the same source has the same file
 /// name. What is there stays, and audio that is there already isn't written again.
 #[test]
@@ -456,6 +480,28 @@ fn session_open_refuses_to_discard_unsaved_changes() {
     // A clean session opens whatever `replace` holds: the flag only matters when there is something to discard.
     e.execute("session.open", &json!({"path": path, "replace": "true"})).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// New and Close put another session in place of the open one, as Open does (#3446).
+#[test]
+fn new_and_close_refuse_to_discard_unsaved_changes() {
+    for (id, params) in [("session.new", json!({"name": "Next"})), ("session.close", json!({}))] {
+        let mut e = Engine::default();
+        e.execute(id, &params).unwrap_or_else(|err| panic!("{id} on a session without changes: {err}"));
+        e.execute("track.new", &json!({"name": "Keys"})).unwrap();
+
+        let err = e.execute(id, &params).unwrap_err().to_string();
+        assert!(err.contains("unsaved changes"), "{id}: {err}");
+        assert!(e.session().track_by_name("Keys").is_some() && e.can_undo(), "{id} kept the session and its history");
+
+        let mut discard = params.clone();
+        discard["replace"] = json!("true");
+        let err = e.execute(id, &discard).unwrap_err().to_string();
+        assert!(err.contains("`replace` must be true or false"), "{id}: {err}");
+        discard["replace"] = json!(true);
+        e.execute(id, &discard).unwrap();
+        assert!(e.session().tracks.is_empty() && !e.is_dirty(), "{id}");
+    }
 }
 
 #[test]
@@ -804,7 +850,11 @@ fn new_sessions_show_clip_gain_info_and_opened_ones_keep_their_choice() {
     let info = |e: &Engine| e.session().edit.flag("view.clip.gain_info");
     let mut e = Engine::default();
     assert!(info(&e));
-    for (id, p) in [("session.new", json!({})), ("session.new", json!({"template": "demo"})), ("session.close", json!({}))] {
+    for (id, p) in [
+        ("session.new", json!({"replace": true})),
+        ("session.new", json!({"template": "demo", "replace": true})),
+        ("session.close", json!({"replace": true})),
+    ] {
         e.execute("view.clip_gain_info", &json!({"value": false})).unwrap();
         e.execute(id, &p).unwrap();
         assert!(info(&e), "{id} {p}");

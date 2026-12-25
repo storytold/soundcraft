@@ -548,7 +548,7 @@ fn configurations(app: &mut SoundApp, ctx: &egui::Context) {
                 if ui.button(format!("{}  {name}", i + 1)).clicked()
                     && let Err(error) = recall_configuration(app, v)
                 {
-                    app.ui.status = crate::localized_format!("Window configuration could not be restored: {error}", error = error);
+                    app.ui.say(crate::localized_format!("Window configuration could not be restored: {error}", error = error));
                 }
                 if crate::widgets::close_button(ui, "Remove configuration").clicked() {
                     app.ui.configurations.remove(i);
@@ -827,7 +827,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         Some((from, draft)) => {
             if draft != from && draft != app.ui.audio {
                 let note = crate::localization::text(REPLACED_EDITS);
-                app.ui.status = note.to_string();
+                app.ui.say_for_sure(note.to_string());
                 ctx.data_mut(|d| d.insert_temp(replaced_id, true));
             }
             app.ui.audio.clone()
@@ -975,7 +975,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         audio_systems(ctx, true, waiting);
     }
     if apply && let Err(e) = app.apply_audio_config(draft.clone()) {
-        app.ui.status = e;
+        app.ui.say(e);
     }
     if open {
         ctx.data_mut(|d| d.insert_temp(draft_id, (app.ui.audio.clone(), draft)));
@@ -1223,7 +1223,10 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
                     let _ = io_run(app, ui.ctx(), "setup.io", json!({"action": "rename_bus", "name": name, "new_name": edit}));
                 }
                 ui.label(fmt);
-                if ui.small_button(crate::localization::text("Delete")).clicked() {
+                let delete = ui.small_button(crate::localization::text("Delete"));
+                let delete_name = crate::localized_format!("Delete bus {name}", name = name);
+                delete.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &delete_name));
+                if delete.clicked() {
                     let _ = io_run(app, ui.ctx(), "setup.io", json!({"action": "delete_bus", "name": name}));
                 }
                 ui.end_row();
@@ -1350,8 +1353,13 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                     if channels > 0 && first - 1 + format.channels() > channels && (index != 0 || first > 1) {
                         ui.label(crate::localization::text(if index == 0 { "Playing from channel 1" } else { "Unavailable" }));
                     }
-                    if index != 0 && ui.small_button(crate::localization::text("Delete")).clicked() {
-                        let _ = io_run(app, ui.ctx(), "setup.io", json!({"action": "delete_output", "name": row_name}));
+                    if index != 0 {
+                        let delete = ui.small_button(crate::localization::text("Delete"));
+                        let delete_name = crate::localized_format!("Delete output {name}", name = row_name);
+                        delete.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &delete_name));
+                        if delete.clicked() {
+                            let _ = io_run(app, ui.ctx(), "setup.io", json!({"action": "delete_output", "name": row_name}));
+                        }
                     }
                 });
                 ui.end_row();
@@ -1466,12 +1474,13 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
                         let mut v = get(app, &key, p.default);
                         let before = v;
                         let mut wide = f64::from(v);
-                        crate::widgets::FineSlider::new(&mut wide, f64::from(p.min)..=f64::from(p.max))
+                        let slider = crate::widgets::FineSlider::new(&mut wide, f64::from(p.min)..=f64::from(p.max))
                             .text(p.name)
                             .logarithmic(p.taper == soundcraft_dsp::Taper::Log && p.min > 0.0)
                             .default_value(f64::from(p.default))
                             .show(col);
                         v = wide as f32;
+                        crate::widgets::say_value(&slider, || p.format(v));
                         if (v - before).abs() > f32::EPSILON {
                             let gesture = format!("cfx:{}:{key}", cid.0);
                             // An Alt-click that resets the value is its own undo step, even
@@ -1491,11 +1500,12 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
             let mut g = get(app, "gain", 0.0);
             let before = g;
             let mut wide = f64::from(g);
-            crate::widgets::FineSlider::new(&mut wide, -36.0..=24.0)
+            let slider = crate::widgets::FineSlider::new(&mut wide, -36.0..=24.0)
                 .text(crate::localization::text("Clip effects gain (dB)"))
                 .default_value(0.0)
                 .show(ui);
             g = wide as f32;
+            crate::widgets::say_value(&slider, || format!("{g:.1} dB"));
             if (g - before).abs() > f32::EPSILON {
                 let gesture = format!("cfx:{}:gain", cid.0);
                 // An Alt-click that resets the gain is its own undo step, as on the parameters above.

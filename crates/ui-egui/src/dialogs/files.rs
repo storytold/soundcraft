@@ -66,8 +66,11 @@ pub fn unicode(path: &std::path::Path) -> Result<&str, NotUnicode> {
 }
 
 /// Opens a dropped, picked or command-line file by its extension: a session opens (asking to save
-/// first), an AAF or OMF opens the Session Data window, MIDI imports, and anything else imports as audio, decoded in the background so a long
-/// file doesn't freeze the window (#597). While a session is being opened, the file waits for it. A name that is not valid Unicode goes on the status line.
+/// first), an AAF or OMF opens the Session Data window, MIDI imports, a movie imports as File ›
+/// Import › Video does (its picture on the Video track and its audio, #2237), and anything else
+/// imports as audio. Movies and audio are read in the background so a long file doesn't freeze the
+/// window (#597, #2252). While a session is being opened, the file waits for it. A name that is not
+/// valid Unicode goes on the status line.
 /// While a notice about a plugin that crashed is up, the file waits until it is closed, and then for a session being opened.
 pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
     // First: a session that opens drops the files that wait for the notice.
@@ -82,7 +85,7 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         Ok(p) => p,
         Err(e) => {
             log::warn!("{e}");
-            app.ui.status = crate::localization::error_text(&e.to_string());
+            app.ui.say(crate::localization::error_text(&e.to_string()));
             return;
         }
     };
@@ -93,6 +96,10 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         app.run("window.import_aaf", json!({"path": p}))
     } else if lower.ends_with(".mid") || lower.ends_with(".midi") || lower.ends_with(".smf") {
         app.run("file.import_midi", json!({"path": p}))
+    } else if crate::edit_window::file_drop::is_movie(path) {
+        let at = app.engine.session().edit.selection.start;
+        crate::import::open_movie(app, json!({"path": p, "at": at}));
+        Ok(Value::Null)
     } else {
         let at = app.engine.session().edit.selection.start;
         crate::import::start(app, json!({"path": p, "at": at}));
@@ -144,7 +151,7 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
         Err(e) => {
             // The open session stays, and so does the take waiting to be placed in it.
             app.take_plan = waiting_take;
-            app.ui.status = crate::localization::error_text(&e.to_string());
+            app.ui.say(crate::localization::error_text(&e.to_string()));
         }
     }
 }

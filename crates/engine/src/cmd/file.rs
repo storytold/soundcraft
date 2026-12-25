@@ -14,18 +14,17 @@ use std::collections::BTreeSet;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(noundo "session.new", "New...", ["File"], Some("Cmd+N"), "{name?: 'Untitled', sample_rate?: 48000, bit_depth?: 24, template?: blank|demo|<path of a saved template> (a template keeps its tracks, routing and settings, but no clips, at its own sample rate: a different `sample_rate` is refused; it keeps its own bit depth unless `bit_depth` is given)}", always, new_session),
+        cmd!(noundo "session.new", "New...", ["File"], Some("Cmd+N"), "{name?: 'Untitled', sample_rate?: 48000, bit_depth?: 24, template?: blank|demo|<path of a saved template> (a template keeps its tracks, routing and settings, but no clips, at its own sample rate: a different `sample_rate` is refused; it keeps its own bit depth unless `bit_depth` is given), replace?: false}", always, new_session),
         cmd!(noundo "session.open", "Open Session...", ["File"], Some("Cmd+O"), "{path, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.open", "`path` required"))?.to_string();
             // Root confinement first, so a path outside the read root is refused as such (craft-contrib automation roots).
             crate::file_access::check_read(&path).map_err(|err| bad("session.open", err))?;
-            if e.is_dirty() && !cmd::flag_param(p, "session.open", "replace")? {
-                return Err(bad("session.open", "the open session has unsaved changes: pass `replace: true` to discard them"));
-            }
+            refuse_discarding(e, "session.open", p)?;
             let missing = crate::io::open_session(e, &path)?;
             Ok(json!({"name": e.session().name, "tracks": e.session().tracks.len(), "missing": missing}))
         }),
-        cmd!(noundo "session.close", "Close Session", ["File"], Some("Cmd+Shift+W"), "{}", always, |e, _| {
+        cmd!(noundo "session.close", "Close Session", ["File"], Some("Cmd+Shift+W"), "{replace?: false}", always, |e, p| {
+            refuse_discarding(e, "session.close", p)?;
             let mut s = Session::default();
             crate::new_session_view(&mut s);
             e.replace_session(s);
@@ -462,6 +461,15 @@ fn read_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
     }))
 }
 
+/// Refuses `id`, which puts another session in place of the open one, while the open one has
+/// unsaved changes, unless `replace: true` says to discard them.
+fn refuse_discarding(e: &Engine, id: &str, p: &Value) -> Result<()> {
+    if e.is_dirty() && !cmd::flag_param(p, id, "replace")? {
+        return Err(bad(id, "the open session has unsaved changes: save it first, or pass `replace: true` to discard them"));
+    }
+    Ok(())
+}
+
 fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
     let name = str_param(p, "name").unwrap_or("Untitled").to_string();
     let sr =
@@ -490,6 +498,7 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(bit_depth) = bit_depth {
         s.bit_depth = bit_depth;
     }
+    refuse_discarding(e, "session.new", p)?;
     e.replace_session(s);
     e.path = None;
     Ok(json!({"name": e.session().name, "sample_rate": e.session().sample_rate.hz()}))
@@ -541,7 +550,7 @@ fn keep_used_media(s: &mut Session) {
     let schemes: BTreeSet<_> = s.all_clips().filter_map(|c| c.auto_name).collect();
     let movies: BTreeSet<_> = s.all_clips().filter_map(|c| c.video_source()).collect();
     // A warped clip plays a rendered file and goes back to the one it was rendered from.
-    let unwarped = s.all_clips().filter_map(|c| super::clip::warp_original(s, c.id)).map(|(src, ..)| src);
+    let unwarped = s.all_clips().filter_map(|c| super::clip::warp_original(s, c.id)).map(|orig| orig.source);
     let played = s.all_clips().filter_map(|c| c.source()).chain(s.tracks.iter().flat_map(crate::plugin_sources));
     let audio: BTreeSet<_> = played.chain(unwarped).collect();
     for src in s.sources.iter().filter(|src| !audio.contains(&src.id)) {

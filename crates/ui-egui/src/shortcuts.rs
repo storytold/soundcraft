@@ -703,7 +703,7 @@ fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
             return false;
         }
         // Nothing is open here, and what is selected in the tracks isn't what the pointer is on.
-        app.ui.status = crate::localization::text("Select a MIDI clip.").into();
+        app.ui.say(crate::localization::text("Select a MIDI clip.").into());
         return true;
     };
     if id == "edit.select_all" {
@@ -1947,6 +1947,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn batch_rename_shortcut_maps_on_mac_and_pc() {
+        let mods = Modifiers { alt: true, shift: true, ..Modifiers::NONE };
+        assert_eq!(command_for(Key::R, mods, true), Some("track.batch_rename"));
+        assert_eq!(command_for(Key::R, mods, false), Some("track.batch_rename"));
     }
 
     #[test]
