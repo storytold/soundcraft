@@ -1156,6 +1156,74 @@ fn a_timed_out_track_drag_cancels_without_dropping_and_the_next_drag_works() {
     assert!(!ctx.input(|i| i.pointer.any_down()));
 }
 
+/// Windows and macOS report which mouse buttons are really down, and none is during a scripted drag.
+#[test]
+fn a_scripted_drag_lasts_until_its_release_where_the_system_reports_no_button_down() {
+    use craft_window::system::{FakeSystem, HeldButtons};
+    let (mut a, ctx) = (app(), egui::Context::default());
+    let system = Arc::new(FakeSystem::new());
+    system.set_buttons_held(Some(HeldButtons::NONE));
+    crate::framework::install_with(&ctx, craft_host::target::ShellInfo::default(), system).unwrap();
+    a.advance_test_clock(Duration::ZERO);
+    warm(&mut a, &ctx);
+    // A frame as the desktop app runs it: the runtime reads the system's buttons in `before_input`.
+    let app_frame = |a: &mut SoundApp, ctx: &egui::Context, mut raw: RawInput| {
+        a.raw_input_hook(ctx, &mut raw);
+        a.before_input(ctx, &raw);
+        let mut out = ctx.run_ui(raw, |ui| {
+            a.logic(ui.ctx());
+            a.ui(ui);
+        });
+        out.textures_delta.clear();
+    };
+    let order = |a: &SoundApp| a.engine.session().tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+    let before = order(&a);
+    let (first, third) = (a.edit_layout.rows[0].1, a.edit_layout.rows[2].1);
+    let params = json!({"x": first[0] + 40.0, "y": first[1] + 12.0, "to_x": first[0] + 40.0, "to_y": third[1], "steps": 6});
+
+    let (req, reply) = ControlRequest::new("ui.drag", params.clone());
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    for _ in 0..4 {
+        app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    assert!(ctx.input(|i| i.pointer.primary_down()), "the press holds while the pointer moves");
+    a.advance_test_clock(Duration::from_secs(16));
+    for _ in 0..3 {
+        app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    assert_eq!(reply.try_recv().unwrap()["ok"], false);
+    assert!(!ctx.input(|i| i.pointer.any_down()), "a timed-out drag leaves no button held");
+    assert_eq!(order(&a), before, "and drops nothing");
+
+    let (req, reply) = ControlRequest::new("ui.drag", params);
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    // Bounded like `deliver_gestures`: the frozen clock never expires a gesture that stays pending.
+    for _ in 0..MAX_SYNTHETIC_EVENTS + 16 {
+        if !gesture_pending(&a) {
+            break;
+        }
+        app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    let mut moved = before;
+    moved.swap(0, 1);
+    assert_eq!(order(&a), moved, "the track lands where the drag let go");
+
+    // Once the script is done, a press whose release the window missed ends as before.
+    let press =
+        egui::Event::PointerButton { pos: pos2(300.0, 300.0), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    let mut raw = raw_input(800.0, 600.0, 8192);
+    raw.events.push(press);
+    // The scripted gesture's grace, in which real pointer events are ignored, runs out first.
+    for _ in 0..8 {
+        app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    app_frame(&mut a, &ctx, raw);
+    assert!(ctx.input(|i| i.pointer.primary_down()));
+    app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    assert!(!ctx.input(|i| i.pointer.primary_down()));
+}
+
 /// Wheel scrolls use line units and report `wheel`; point scrolls use trackpad phases and report `trackpad`, both
 /// only after delivery.
 #[test]
