@@ -1,3 +1,4 @@
+use clap_sys::ext::gui::clap_window_handle;
 use std::ffi::c_void;
 
 pub const SUPPORTED: bool = false;
@@ -11,11 +12,18 @@ impl HostWindow {
     pub fn raw(&self) -> *mut c_void {
         std::ptr::null_mut()
     }
-    pub fn parent(&self) -> *mut c_void {
-        std::ptr::null_mut()
+    pub fn handle(&self) -> clap_window_handle {
+        clap_window_handle { ptr: std::ptr::null_mut() }
     }
+    pub fn set_sizer(&mut self, _sizer: &std::sync::Arc<super::sizer::GuiSizer>) {}
+    pub fn set_resizable(&self, _resizable: bool) {}
     pub fn raise(&self) {}
-    pub fn is_visible(&self) -> bool {
+    /// Per-frame service (#1447): only Windows starves editor timers/paints while repaints run.
+    pub fn service(&self) {}
+
+    pub fn set_aside(&self, _aside: bool) {}
+
+    pub fn is_open(&self) -> bool {
         false
     }
     pub fn close(self) {}

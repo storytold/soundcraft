@@ -1,0 +1,584 @@
+//! The step grid commands edit ordinary MIDI notes; what counts is when the step sounds (#2394).
+use serde_json::{Value, json};
+use soundcraft_engine::Engine;
+use soundcraft_time::{Range, TICKS_PER_QUARTER};
+
+const CLIP_LEN: i64 = 96_000;
+const SIXTEENTH: i64 = TICKS_PER_QUARTER / 4;
+
+fn fixture_at(start: i64, length: i64) -> (Engine, u64) {
+    let mut e = Engine::default();
+    let r = e.execute("track.new", &json!({"kind": "instrument", "name": "Steps", "instrument": "subtractive_synth"})).unwrap();
+    let track = r["tracks"][0].as_u64().unwrap();
+    let clip = e.execute("midi.new_clip", &json!({"track": track, "start": start, "length": length})).unwrap()["clip"].as_u64().unwrap();
+    (e, clip)
+}
+
+fn fixture() -> (Engine, u64) {
+    fixture_at(0, CLIP_LEN)
+}
+
+fn first_sound(e: &Engine, end: i64) -> Option<usize> {
+    let mix = soundcraft_mix::render_range(e.session(), Range::new(0, end), 512);
+    mix.iter().filter_map(|ch| ch.iter().position(|x| x.abs() > 1e-4)).min()
+}
+
+/// Sample range of the sixteenth-note step `step` of a clip that starts at sample `start`.
+fn window(e: &Engine, start: i64, step: i64) -> (usize, usize) {
+    let (s, sr) = (e.session(), e.session().sample_rate);
+    let base = s.tempo.samples_to_ticks(start, sr);
+    let at = |n: i64| s.tempo.tick_to_samples(base + n * SIXTEENTH, sr) as usize;
+    (at(step), at(step + 1))
+}
+
+fn set(e: &mut Engine, clip: u64, pitch: u8, step: i64, on: bool) -> Value {
+    e.execute("midi.step_set", &json!({"clip": clip, "pitch": pitch, "step": step, "on": on})).unwrap()
+}
+
+fn notes(e: &mut Engine, clip: u64) -> Vec<Value> {
+    e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().unwrap().clone()
+}
+
+fn starts(e: &mut Engine, clip: u64, pitch: u64) -> Vec<i64> {
+    notes(e, clip).iter().filter(|n| n["pitch"] == pitch).map(|n| n["start"].as_i64().unwrap()).collect()
+}
+
+#[test]
+fn a_set_step_sounds_inside_its_window() {
+    assert_eq!(first_sound(&fixture().0, CLIP_LEN), None, "an empty clip is silent");
+    for step in [0, 4, 5, 15] {
+        let (mut e, clip) = fixture();
+        set(&mut e, clip, 60, step, true);
+        let (from, to) = window(&e, 0, step);
+        let at = first_sound(&e, CLIP_LEN).expect("the step must sound");
+        assert!((from..to).contains(&at), "step {step} sounded at {at}, window {from}..{to}");
+    }
+}
+
+#[test]
+fn steps_count_from_a_clip_that_starts_on_the_beat_and_the_grid_scales_them() {
+    let start = 12_000;
+    for n in [1, 3, 6] {
+        let (mut fine, c1) = fixture_at(start, CLIP_LEN);
+        fine.execute("midi.step_set", &json!({"clip": c1, "pitch": 60, "step": 2 * n, "on": true})).unwrap();
+        let (mut coarse, c2) = fixture_at(start, CLIP_LEN);
+        coarse.execute("midi.step_set", &json!({"clip": c2, "pitch": 60, "step": n, "on": true, "grid": "1/8"})).unwrap();
+        let end = start + CLIP_LEN;
+        let (from, to) = window(&fine, start, 2 * n);
+        for (name, e) in [("1/16", &fine), ("1/8", &coarse)] {
+            let at = first_sound(e, end).unwrap_or(0);
+            assert!((from..to).contains(&at) && (start as usize..end as usize).contains(&at), "{name} step {n}: sound at {at}, window {from}..{to}");
+        }
+    }
+}
+
+#[test]
+fn setting_a_step_twice_does_not_stack_notes() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 60, 4, true);
+    let once = soundcraft_mix::render_range(e.session(), Range::new(0, CLIP_LEN), 512);
+    set(&mut e, clip, 60, 4, true);
+    assert_eq!(notes(&mut e, clip).len(), 1);
+    assert!(soundcraft_mix::render_range(e.session(), Range::new(0, CLIP_LEN), 512) == once, "a repeated set must not change the sound");
+    let grid = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+    assert_eq!(grid["rows"][0]["steps"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_velocity_change_on_a_step_with_extra_notes_of_one_pitch_changes_only_the_first() {
+    let (mut e, clip) = fixture();
+    e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 50})).unwrap();
+    for ticks in [2 * SIXTEENTH + 20, 2 * SIXTEENTH + 10] {
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": ticks, "velocity": 70})).unwrap();
+    }
+    let r = e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 90})).unwrap();
+    assert_eq!((&r["added"], &r["removed"], &r["updated"]), (&json!(0), &json!(0), &json!(1)));
+    let n = notes(&mut e, clip);
+    let velocities: Vec<_> = n.iter().map(|n| (n["start"].clone(), n["velocity"].clone())).collect();
+    assert_eq!(
+        velocities,
+        [(json!(2 * SIXTEENTH), json!(90)), (json!(2 * SIXTEENTH + 10), json!(70)), (json!(2 * SIXTEENTH + 20), json!(70))],
+        "the earliest note gets the new velocity, the hand-placed notes stay as they were"
+    );
+}
+
+#[test]
+fn velocity_changes_stay_on_one_of_two_notes_that_start_together() {
+    // Each sweep passes the other note's velocity, 100.
+    for sweep in [[101, 99, 90, 90], [98, 110, 95, 101], [120, 120, 90, 96]] {
+        let (mut e, clip) = fixture();
+        e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 100})).unwrap();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 2 * SIXTEENTH, "length_ticks": SIXTEENTH, "velocity": 105}))
+            .unwrap();
+        for v in sweep {
+            e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": v})).unwrap();
+            // Setting another step in between must not swap the two either.
+            set(&mut e, clip, 60, 5, v % 4 == 0);
+            let mut held: Vec<_> =
+                notes(&mut e, clip).iter().filter(|n| n["start"] == 2 * SIXTEENTH).map(|n| n["velocity"].as_i64().unwrap()).collect();
+            held.sort_unstable();
+            let mut want = vec![v, 100];
+            want.sort_unstable();
+            assert_eq!(held, want, "setting {v} in {sweep:?} must leave the other note at 100");
+            let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+            assert_eq!(g["rows"][0]["steps"][0], json!({"step": 2, "velocity": v}), "the grid shows the note the command changes");
+        }
+    }
+}
+
+#[test]
+fn a_note_edit_elsewhere_keeps_the_velocity_of_a_step() {
+    let edits = [
+        ("midi.note_add", json!({"pitch": 72, "start_ticks": 7 * SIXTEENTH})),
+        ("midi.note_edit", json!({"index": 2, "velocity": 30})),
+        ("midi.notes_move", json!({"indices": [2], "semitones": 2})),
+        ("event.midi_note", json!({"pitch": 72})),
+    ];
+    for (command, mut params) in edits {
+        let (mut e, clip) = fixture();
+        for (velocity, step) in [(76, 2), (100, 2), (90, 5)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": step * SIXTEENTH, "velocity": velocity})).unwrap();
+        }
+        e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 40})).unwrap();
+        params["clip"] = json!(clip);
+        e.execute(command, &params).unwrap();
+        let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+        let shown = g["rows"].as_array().unwrap().iter().flat_map(|r| r["steps"].as_array().unwrap()).find(|s| s["step"] == 2).unwrap().clone();
+        assert_eq!(shown["velocity"], 40, "{command} on another note must leave the step as it was set");
+    }
+}
+
+/// Merge Paste into the clip and Consolidate put its notes in order again too.
+#[test]
+fn merging_a_paste_and_consolidating_keep_the_velocity_of_a_step() {
+    for command in ["edit.paste_merge_midi", "edit.consolidate"] {
+        let (mut e, clip) = fixture();
+        for (velocity, step) in [(76, 2), (100, 2), (90, 5)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": step * SIXTEENTH, "velocity": velocity})).unwrap();
+        }
+        e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 40})).unwrap();
+        let (track, range) = e.session().find_clip(soundcraft_model::ClipId(clip)).map(|(t, c)| (t.0, c.range())).unwrap();
+        if command == "edit.paste_merge_midi" {
+            let half = range.start + (range.end - range.start) / 2;
+            // The two notes of the step land on two others that start there on the same pitch.
+            for velocity in [110, 120] {
+                e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 10 * SIXTEENTH, "velocity": velocity})).unwrap();
+            }
+            e.execute("edit.copy", &json!({"tracks": [track], "start": range.start, "end": half})).unwrap();
+            e.execute(command, &json!({"tracks": [track], "at": half})).unwrap();
+            let together: Vec<_> = notes(&mut e, clip).iter().filter(|n| n["start"] == 10 * SIXTEENTH).map(|n| n["velocity"].clone()).collect();
+            assert_eq!(together, [110, 120, 76, 40], "the pasted notes come last, in their own order");
+            let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+            let steps = g["rows"][0]["steps"].as_array().unwrap();
+            assert!(steps.contains(&json!({"step": 10, "velocity": 40})), "the pasted step has the velocity it was copied with: {steps:?}");
+        } else {
+            e.execute(command, &json!({"tracks": [track], "start": range.start, "end": range.end})).unwrap();
+        }
+        let now = e.session().tracks.iter().flat_map(|t| t.clips()).next().unwrap().id.0;
+        let g = e.execute("midi.step_grid", &json!({"clip": now})).unwrap();
+        let shown = g["rows"].as_array().unwrap().iter().flat_map(|r| r["steps"].as_array().unwrap()).find(|s| s["step"] == 2).unwrap().clone();
+        assert_eq!(shown["velocity"], 40, "{command} must leave the step as it was set");
+    }
+}
+
+#[test]
+fn of_two_notes_that_start_together_the_step_changes_the_one_that_is_heard() {
+    let (mut e, clip) = fixture();
+    for velocity in [100, 105] {
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": SIXTEENTH, "velocity": velocity})).unwrap();
+    }
+    let mut level = |v: i64| {
+        e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 0, "on": true, "velocity": v})).unwrap();
+        soundcraft_mix::render_range(e.session(), Range::new(0, CLIP_LEN), 512).iter().flatten().map(|x| x * x).sum::<f32>()
+    };
+    let (quiet, middle, loud) = (level(20), level(60), level(120));
+    // Clearly louder: a change to the note underneath also moves the level, but only a little.
+    assert!(quiet * 2.0 < middle && middle * 2.0 < loud, "a higher velocity must sound louder: {quiet}, {middle}, {loud}");
+}
+
+#[test]
+fn the_grid_read_shows_the_earliest_note_of_a_step_even_if_the_notes_are_unsorted() {
+    let (mut e, clip) = fixture();
+    let make = |start: i64, velocity: u8| soundcraft_midi::Note { pitch: 60, velocity, release_velocity: 64, channel: 0, start, length: 10 };
+    let id = soundcraft_model::ClipId(clip);
+    if let Some(soundcraft_model::ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
+        // Later note first, as a loader or a plugin may leave them.
+        sequence.notes = vec![make(SIXTEENTH + 30, 40), make(SIXTEENTH + 5, 80)];
+    }
+    let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+    assert_eq!(g["rows"][0]["steps"], json!([{"step": 1, "velocity": 80}]));
+}
+
+#[test]
+fn an_existing_step_keeps_its_note_unless_a_velocity_is_given() {
+    let (mut e, clip) = fixture();
+    e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 50})).unwrap();
+    e.execute("midi.note_edit", &json!({"clip": clip, "index": 0, "length_ticks": 77})).unwrap();
+    set(&mut e, clip, 60, 2, true);
+    let n = notes(&mut e, clip);
+    assert_eq!((n.len(), &n[0]["velocity"], &n[0]["length"]), (1, &json!(50), &json!(77)), "a plain repeat leaves the note alone");
+    e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 90})).unwrap();
+    let n = notes(&mut e, clip);
+    assert_eq!((n.len(), &n[0]["velocity"], &n[0]["length"]), (1, &json!(90), &json!(77)), "a velocity changes only the velocity");
+}
+
+#[test]
+fn off_removes_only_that_pitch_in_that_step() {
+    let (mut e, clip) = fixture();
+    for (pitch, step) in [(36, 0), (36, 4), (38, 4), (36, 5), (36, 8)] {
+        set(&mut e, clip, pitch, step, true);
+    }
+    // A hand-placed note inside step 4 counts as that step's note; the one on the next boundary is step 5's.
+    e.execute("midi.note_add", &json!({"clip": clip, "pitch": 36, "start_ticks": 4 * SIXTEENTH + 10})).unwrap();
+    let r = set(&mut e, clip, 36, 4, false);
+    assert_eq!(r["removed"], 2);
+    assert_eq!(starts(&mut e, clip, 36), [0, 5 * SIXTEENTH, 8 * SIXTEENTH]);
+    assert_eq!(starts(&mut e, clip, 38), [4 * SIXTEENTH]);
+}
+
+#[test]
+fn a_set_that_changes_nothing_leaves_no_undo_step_and_keeps_redo() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 60, 1, true);
+    set(&mut e, clip, 60, 2, true);
+    e.execute("edit.undo", &json!({})).unwrap();
+    let history = e.undo_history().len();
+    assert!(e.can_redo());
+    e.mark_clean();
+    // Same note again, a velocity it already has, and off on an empty step.
+    set(&mut e, clip, 60, 1, true);
+    e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 1, "on": true, "velocity": 100})).unwrap();
+    set(&mut e, clip, 61, 3, false);
+    assert_eq!(e.undo_history().len(), history, "no-ops add no undo step");
+    assert!(e.can_redo(), "no-ops keep redo");
+    assert!(!e.is_dirty(), "no-ops do not mark the session changed");
+}
+
+#[test]
+fn a_slower_tempo_leaves_fewer_steps_in_the_same_clip() {
+    let (mut fast, c1) = fixture();
+    let (mut slow, c2) = fixture();
+    slow.session_mut().tempo.set_tempo(0, 60.0).unwrap();
+    let steps = |e: &mut Engine, c| e.execute("midi.step_grid", &json!({"clip": c})).unwrap()["steps"].as_i64().unwrap();
+    let (f, s) = (steps(&mut fast, c1), steps(&mut slow, c2));
+    assert!(s < f, "slow {s} < fast {f}");
+    let last_slow = json!({"clip": c2, "pitch": 60, "step": s, "on": true});
+    assert!(slow.execute("midi.step_set", &last_slow).is_err(), "the step after the last one is outside the clip");
+    assert!(fast.execute("midi.step_set", &json!({"clip": c1, "pitch": 60, "step": s, "on": true})).is_ok());
+    assert!(slow.execute("midi.step_set", &json!({"clip": c2, "pitch": 60, "step": s - 1, "on": true})).is_ok());
+}
+
+#[test]
+fn the_grid_read_stays_small_for_a_very_long_clip() {
+    let (mut e, clip) = fixture_at(0, 1 << 40);
+    let far = 1_i64 << 29;
+    for step in [3, far] {
+        e.execute("midi.step_set", &json!({"clip": clip, "pitch": 36, "step": step, "on": true, "grid": "1/64"})).unwrap();
+    }
+    let g = e.execute("midi.step_grid", &json!({"clip": clip, "grid": "1/64"})).unwrap();
+    assert!(g["steps"].as_i64().unwrap() > far);
+    assert_eq!(g["rows"][0]["steps"].as_array().unwrap().len(), 2, "output follows the note count, not the clip length");
+    assert_eq!(g["rows"][0]["steps"][1]["step"], far);
+}
+
+#[test]
+fn bad_parameters_are_refused_with_an_error() {
+    let (mut e, clip) = fixture();
+    let ok = json!({"clip": clip, "pitch": 60, "step": 1, "on": true});
+    assert!(e.execute("midi.step_set", &ok).is_ok());
+    let cases = [
+        ("clip", json!(99_999)),
+        ("pitch", json!(128)),
+        ("pitch", json!(-1)),
+        ("step", json!(16)),
+        ("step", json!(-1)),
+        ("step", json!(i64::MAX)),
+        ("grid", json!("1/3")),
+        ("grid", json!(16)),
+        ("velocity", json!(0)),
+        ("on", json!("yes")),
+    ];
+    for (key, bad) in cases {
+        let mut p = ok.clone();
+        p[key] = bad.clone();
+        assert!(e.execute("midi.step_set", &p).is_err(), "{key}={bad} must be refused");
+    }
+    assert_eq!(notes(&mut e, clip).len(), 1, "refused calls leave the clip alone");
+    assert!(e.execute("midi.step_grid", &json!({"clip": 99_999})).is_err());
+
+    let s = e.session_mut();
+    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Audio"));
+    let audio = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.1; 48_000]] };
+    let source = soundcraft_engine::io::add_source(s, "tone", audio, None, soundcraft_model::FileFormat::Wav);
+    let audio_clip = soundcraft_model::Clip::audio(s.new_clip_id(), "tone", source, 0, 0, 48_000);
+    let id = audio_clip.id.0;
+    soundcraft_engine::edit::place_clip(s, track, audio_clip);
+    assert!(e.execute("midi.step_grid", &json!({"clip": id})).is_err(), "an audio clip is not a step grid");
+    assert!(e.execute("midi.step_set", &json!({"clip": id, "pitch": 60, "step": 0, "on": true})).is_err());
+}
+
+/// A step edit says where every note of the clip went, as the other note commands do, so a client
+/// holding note indices (the MIDI Editor's selection) can follow them (#2836).
+#[test]
+fn a_step_edit_maps_each_note_to_its_new_index() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 4, true);
+    set(&mut e, clip, 38, 8, true);
+    // Adding a note before both shifts them up by one.
+    let r = set(&mut e, clip, 36, 0, true);
+    assert_eq!(r["note_map"], json!([{"clip": clip, "new_of": [1, 2]}]));
+    // Clearing the first one shifts them back, and the cleared note maps to nothing.
+    let r = set(&mut e, clip, 36, 0, false);
+    assert_eq!(r["note_map"], json!([{"clip": clip, "new_of": [null, 0, 1]}]));
+    // A step edit that changes nothing has no map.
+    let r = set(&mut e, clip, 36, 0, false);
+    assert_eq!(r["note_map"], json!([]));
+}
+
+/// The song ticks where notes of `pitch` start, with the clip's own start.
+fn heard_ticks(e: &mut Engine, clip: u64, pitch: u64) -> (i64, Vec<i64>) {
+    let s = e.session();
+    let (_, c) = s.find_clip(soundcraft_model::ClipId(clip)).unwrap();
+    let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+    (base, starts(e, clip, pitch).into_iter().map(|t| base + t).collect())
+}
+
+#[test]
+fn steps_land_on_the_songs_beats_in_a_clip_that_starts_off_them() {
+    // In 7/8 the second bar starts on an odd eighth.
+    for (meter, early, late) in [((4, 4), 700, 7000), ((7, 8), 3400, 8000), ((3, 4), 1, 6000)] {
+        for start in [early, early + 60, early + 100, early + 130, early + 200, late] {
+            let mut e = Engine::default();
+            e.session_mut().tempo.set_meter(0, meter.0, meter.1).unwrap();
+            let at = |e: &Engine, t| e.session().tempo.tick_to_samples(t, e.session().sample_rate);
+            let track = e.execute("track.new", &json!({"kind": "instrument", "name": "Steps"})).unwrap()["tracks"][0].clone();
+            let (from, to) = (at(&e, start), at(&e, start + 3840));
+            let clip = e.execute("midi.new_clip", &json!({"track": track, "start": from, "length": to - from})).unwrap()["clip"].as_u64().unwrap();
+            let steps = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap()["steps"].as_i64().unwrap();
+            for step in 0..steps {
+                set(&mut e, clip, 60, step, true);
+            }
+            let (base, heard) = heard_ticks(&mut e, clip, 60);
+            assert_eq!(heard.len() as i64, steps, "every step holds its own note");
+            let end = base + 3840;
+            // Only the first note may be off the grid: then the step began before the clip, and the note begins with it.
+            assert!(heard[0] == base || heard[0] % SIXTEENTH == 0, "{meter:?} from {start}: first note at {}", heard[0]);
+            assert!(heard[1..].iter().all(|t| t % SIXTEENTH == 0), "{meter:?} from {start}: {heard:?}");
+            assert!(heard.windows(2).all(|w| w[1] - w[0] >= SIXTEENTH / 2) && heard.iter().all(|t| (base..end).contains(t)));
+            // The grid reads back what was set, and clears it all.
+            let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+            assert_eq!(g["rows"][0]["steps"].as_array().unwrap().len() as i64, steps);
+            for step in 0..steps {
+                assert_eq!(set(&mut e, clip, 60, step, false)["removed"], 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_first_step_cut_by_the_clip_start_gets_a_note_that_ends_with_the_step() {
+    let s = Engine::default();
+    let start = s.session().tempo.tick_to_samples(SIXTEENTH / 3, s.session().sample_rate);
+    let (mut e, clip) = fixture_at(start, CLIP_LEN);
+    set(&mut e, clip, 60, 0, true);
+    set(&mut e, clip, 60, 1, true);
+    let n = notes(&mut e, clip);
+    let at = |i: usize, key: &str| n[i][key].as_i64().unwrap();
+    assert_eq!(at(0, "start"), 0);
+    assert!(at(0, "length") < SIXTEENTH, "the note is shorter by the part before the clip");
+    assert_eq!(at(0, "length"), at(1, "start"), "it ends where the next step starts");
+    assert_eq!(at(1, "length"), SIXTEENTH);
+}
+
+#[test]
+fn a_coarse_grid_starts_at_the_nearest_line_in_a_bar_shorter_than_it() {
+    // Meter, grid, clip start and where the first step starts, in ticks.
+    let cases = [((3, 8), "1/1", 0, 0), ((3, 4), "1/2", 1950, 1920), ((7, 8), "1/4", 2900, 2880), ((7, 8), "1/4", 3300, 3360)];
+    for (meter, grid, start, first) in cases {
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_meter(0, meter.0, meter.1).unwrap();
+        let from = e.session().tempo.tick_to_samples(start, e.session().sample_rate);
+        let track = e.execute("track.new", &json!({"kind": "instrument", "name": "Steps"})).unwrap()["tracks"][0].clone();
+        let clip = e.execute("midi.new_clip", &json!({"track": track, "start": from, "length": 4 * CLIP_LEN})).unwrap()["clip"].as_u64().unwrap();
+        let g = e.execute("midi.step_grid", &json!({"clip": clip, "grid": grid})).unwrap();
+        assert_eq!(start + g["origin_ticks"].as_i64().unwrap(), first, "{meter:?}, {grid} from {start}");
+    }
+}
+
+#[test]
+fn a_note_hidden_past_the_clips_end_is_no_step() {
+    let (mut e, clip) = fixture();
+    e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 15 * SIXTEENTH + 200})).unwrap();
+    // The clip now ends in the last step, ahead of that note.
+    let end = e.session().tempo.tick_to_samples(15 * SIXTEENTH + 150, e.session().sample_rate);
+    e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().length = end;
+    assert_eq!(e.execute("midi.step_grid", &json!({"clip": clip})).unwrap()["rows"], json!([]));
+    assert_eq!(set(&mut e, clip, 60, 15, true)["added"], 1, "the step gets a note that sounds");
+    // As far out as a note can be.
+    e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": i64::MAX, "length_ticks": 1})).unwrap();
+    assert_eq!(set(&mut e, clip, 60, 0, true)["added"], json!(1));
+    let rows = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap()["rows"].clone();
+    assert_eq!(rows[0]["steps"].as_array().map(Vec::len), Some(2), "only the two steps set here: {rows}");
+}
+
+/// A clip that starts off the beat ends in less than half a step, which is no step of its own. A note there still sounds.
+#[test]
+fn a_note_after_the_last_step_belongs_to_it() {
+    let s = Engine::default();
+    let (mut e, clip) = fixture_at(s.session().tempo.tick_to_samples(SIXTEENTH / 3, s.session().sample_rate), CLIP_LEN);
+    e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 16 * SIXTEENTH - 40, "length_ticks": 40, "velocity": 90})).unwrap();
+    let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+    let last = g["steps"].as_i64().unwrap() - 1;
+    assert_eq!(g["rows"], json!([{"pitch": 60, "steps": [{"step": last, "velocity": 90}]}]));
+    assert_eq!(set(&mut e, clip, 60, last, true)["added"], 0, "the step is on already");
+    assert_eq!(set(&mut e, clip, 60, last, false)["removed"], 1);
+}
+
+#[test]
+fn a_first_step_on_the_next_bar_line_is_that_bars_first() {
+    // A quarter of a sixteenth before the second bar.
+    for meter in [(7, 8), (4, 4)] {
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_meter(0, meter.0, meter.1).unwrap();
+        let bar = e.session().tempo.bar_start_tick(2);
+        let from = e.session().tempo.tick_to_samples(bar - SIXTEENTH / 4, e.session().sample_rate);
+        let track = e.execute("track.new", &json!({"kind": "instrument", "name": "Steps"})).unwrap()["tracks"][0].clone();
+        let clip = e.execute("midi.new_clip", &json!({"track": track, "start": from, "length": CLIP_LEN})).unwrap()["clip"].as_u64().unwrap();
+        let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+        assert_eq!((g["origin_ticks"].as_i64(), g["bar_step"].as_i64()), (Some(SIXTEENTH / 4), Some(0)), "{meter:?}");
+    }
+}
+
+/// A sixteenth-note hi-hat made before, a hit on each of the 16 steps, in a clip that starts off the beat.
+#[test]
+fn a_pattern_from_before_keeps_one_step_per_hit() {
+    let mut seen = Vec::new();
+    for ticks in [0, 40, 100, 120, 130, 200, 239] {
+        let s = Engine::default();
+        let (mut e, clip) = fixture_at(s.session().tempo.tick_to_samples(ticks, s.session().sample_rate), CLIP_LEN);
+        for k in 0..16 {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 42, "start_ticks": k * SIXTEENTH, "length_ticks": SIXTEENTH})).unwrap();
+        }
+        let shown = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap()["rows"][0]["steps"].as_array().unwrap().len();
+        let removed = set(&mut e, clip, 42, 0, false)["removed"].as_i64().unwrap();
+        seen.push((ticks, shown, removed));
+    }
+    assert!(seen.iter().all(|(_, shown, removed)| (*shown, *removed) == (16, 1)), "(clip start, steps shown, hits removed by step 1): {seen:?}");
+}
+
+#[test]
+fn a_clip_with_less_than_half_a_step_has_none() {
+    let s = Engine::default();
+    let at = |ticks: i64| s.session().tempo.tick_to_samples(ticks, s.session().sample_rate);
+    // From a third of a step in: the first step starts before the clip and ends after it.
+    let (from, short, enough) = (at(SIXTEENTH / 3), at(SIXTEENTH / 5), at(SIXTEENTH * 3 / 5));
+    let (mut e, clip) = fixture_at(from, short);
+    assert!(e.execute("midi.step_grid", &json!({"clip": clip})).is_err());
+    let (mut e, clip) = fixture_at(from, enough);
+    assert_eq!(e.execute("midi.step_grid", &json!({"clip": clip})).unwrap()["steps"], 1);
+}
+
+#[test]
+fn steps_do_not_depend_on_the_number_the_first_bar_has() {
+    let grid = |first_bar: i64| {
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_first_bar(first_bar);
+        let from = e.session().tempo.tick_to_samples(e.session().tempo.meter_at_tick(0).ticks_per_bar() * 2 + 30, e.session().sample_rate);
+        let track = e.execute("track.new", &json!({"kind": "instrument", "name": "Steps"})).unwrap()["tracks"][0].clone();
+        let clip = e.execute("midi.new_clip", &json!({"track": track, "start": from, "length": CLIP_LEN})).unwrap()["clip"].clone();
+        e.execute("midi.step_grid", &json!({"clip": clip})).unwrap()
+    };
+    assert_eq!(grid(i64::MAX), grid(1));
+    assert_eq!(grid(-7), grid(1));
+}
+
+/// A file keeps one of the notes that start together on one pitch: at the velocity the step shows and plays here,
+/// quieter or louder than the other note's.
+#[test]
+fn an_exported_file_has_the_velocity_of_a_step() {
+    for velocity in [40, 110] {
+        let (mut e, clip) = fixture();
+        for other in [76, 100] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 2 * SIXTEENTH, "velocity": other})).unwrap();
+        }
+        e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": velocity})).unwrap();
+        let file = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(&e, None).unwrap()).unwrap();
+        let notes: Vec<u8> = file.tracks.iter().flat_map(|t| &t.sequence.notes).map(|n| n.velocity).collect();
+        assert_eq!(notes, [velocity]);
+    }
+}
+
+/// A pad that triggers twice: a hard hit, and a soft one 20 ticks after it.
+#[test]
+fn quantizing_a_double_hit_keeps_the_velocity_of_the_step() {
+    let (mut e, clip) = fixture();
+    for (start, velocity) in [(2 * SIXTEENTH, 110), (2 * SIXTEENTH + 20, 25)] {
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": 15, "velocity": velocity})).unwrap();
+    }
+    let shown = |e: &mut Engine| e.execute("midi.step_grid", &json!({"clip": clip})).unwrap()["rows"][0]["steps"][0]["velocity"].clone();
+    assert_eq!(shown(&mut e), 110);
+    e.execute("event.quantize", &json!({"clips": [clip], "grid": "1/16"})).unwrap();
+    assert_eq!(shown(&mut e), 110, "the hard hit is still the one the step shows and plays");
+}
+
+/// Only Quantize puts the louder note last: notes that Transpose piles up on the top pitch keep their places, so the
+/// later one is the one the step shows.
+#[test]
+fn transposing_notes_onto_the_top_pitch_keeps_their_order() {
+    let (mut e, clip) = fixture();
+    for (pitch, velocity) in [(126, 110), (127, 25)] {
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": 2 * SIXTEENTH, "length_ticks": 15, "velocity": velocity}))
+            .unwrap();
+    }
+    e.execute("event.transpose", &json!({"clips": [clip], "semitones": 1})).unwrap();
+    let grid = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+    assert_eq!(grid["rows"][0]["pitch"], 127);
+    assert_eq!(grid["rows"][0]["steps"][0]["velocity"], 25, "the later note is the one the step shows");
+}
+
+/// The MIDI Editor's own note commands, used elsewhere in the clip, keep a step as it was set too.
+#[test]
+fn the_midi_editors_commands_elsewhere_keep_the_velocity_of_a_step() {
+    let range = json!({"start_ticks": 1000, "end_ticks": 1500});
+    let edits = [
+        ("midi.notes_paste", json!({"at_ticks": 3000})),
+        ("midi.notes_duplicate", json!({"indices": [2]})),
+        ("midi.notes_split", json!({"indices": [2], "grid_ticks": 60})),
+        ("midi.notes_join", json!({"indices": [3, 4]})),
+        ("midi.notes_set", json!({"indices": [2], "velocity": 30})),
+        ("midi.range_insert", json!({"at_ticks": 1000, "length_ticks": 240})),
+        ("midi.range_delete", range.clone()),
+        ("midi.range_cut", range),
+    ];
+    let mut shown = Vec::new();
+    for (command, mut params) in edits {
+        let (mut e, clip) = fixture();
+        for (velocity, start) in [(76, 480), (100, 480), (90, 1200), (90, 2160), (90, 2300)] {
+            let p = json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": 200, "velocity": velocity});
+            e.execute("midi.note_add", &p).unwrap();
+        }
+        e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 40})).unwrap();
+        e.execute("midi.notes_copy", &json!({"clip": clip, "indices": [2]})).unwrap();
+        params["clip"] = json!(clip);
+        e.execute(command, &params).unwrap();
+        let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+        shown.push((command, g["rows"][0]["steps"][0]["velocity"].clone()));
+    }
+    assert!(shown.iter().all(|(_, velocity)| *velocity == 40), "the step was set to 40: {shown:?}");
+}
+
+/// A step set to 40 over a note of 100, and a soft second hit after it: Quantize must not bring back the 100 nobody heard.
+#[test]
+fn quantizing_a_double_hit_leaves_a_hidden_note_hidden() {
+    let (mut e, clip) = fixture();
+    for (start, velocity) in [(2 * SIXTEENTH + 5, 100), (2 * SIXTEENTH + 5, 90), (2 * SIXTEENTH + 25, 25)] {
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": 15, "velocity": velocity})).unwrap();
+    }
+    e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 40})).unwrap();
+    e.execute("event.quantize", &json!({"clips": [clip], "grid": "1/16"})).unwrap();
+    let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+    assert_eq!(g["rows"][0]["steps"], json!([{"step": 2, "velocity": 40}]));
+    let file = soundcraft_midi::read_smf(&soundcraft_engine::io::export_midi(&e, None).unwrap()).unwrap();
+    let written: Vec<u8> = file.tracks.iter().flat_map(|t| &t.sequence.notes).map(|n| n.velocity).collect();
+    assert_eq!(written, [40]);
+}

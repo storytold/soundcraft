@@ -1,11 +1,12 @@
 # Architecture
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-11-11 · **Change:** minor (audio file formats come from craft-audio; previously trivial: delay compensation includes the master faders' inserts (#351)) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-11-11 · **Change:** trivial (recordings are written to disk as they record (#84, #888); previously minor: audio file formats come from craft-audio; previously trivial: delay compensation includes the master faders' inserts (#351)) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 SoundCraft is a Cargo workspace of small crates with enforced layering (`cargo xtask layers`).
 Nothing below the UI knows about egui, so the interface can be replaced.
 
-The UI package pins `craft-ui` for common icon-button and track record-enable interactions.
+The UI package pins `craft-ui` for common icon-button and track record-enable interactions, and draws the
+Undo History window's steps with its List.
 SoundCraft supplies each state's colors, border, radius and icon painter; selection and command
 dispatch remain in the toolbar and track controls. The single-shape frame option preserves the
 existing fill/border blending when controls are disabled. Specialized transport Play/Stop/Record styling,
@@ -51,7 +52,8 @@ report.
 `soundcraft_mix::MixEngine::render(session, pos, frames, out)` renders one block: clips (gain,
 fades, clip effects) → trim → inserts → pre-fader sends → fader/mute (automation, VCA, trim
 automation) → post-fader sends → pan → busses → aux inputs → master faders. Independent strips
-process in parallel; plugin delay compensation aligns every path, the master faders' inserts included. The same engine renders
+process in parallel (in a bounce, a strip whose hosted plugin gets knob changes stays on the calling thread, as some plugins take them only there); plugin delay compensation aligns every path, the master faders' inserts included, except a monitored input,
+which is heard without waiting for the slowest track (as Pro Tools suspends compensation on it). The same engine renders
 bounces offline (`RangeRender`, streamed to the file block by block) and realtime playback
 (`soundcraft_playback::Player`, which owns it on the audio thread and receives new session
 snapshots through a channel).
@@ -60,7 +62,18 @@ Device I/O today is the system's *default* output and *default* input device, op
 separate cpal streams; the mix renders 512-sample blocks and resamples to the device rate when
 they differ. There is no device or buffer-size selection, no ASIO, and no MIDI device layer yet
 (see [`hardware-parity.md`](hardware-parity.md)). Sources are decoded whole into the `SourcePool`
-and recordings are captured in memory until stop.
+while recordings are written to disk as they record, a long take going on in a new file.
+
+Files played from disk (`crates/mix/src/stream.rs`) share one memory limit for the whole app:
+about an eighth of the computer's memory (2 GB with 16 GB) unless `setup.disk_cache` or
+*Setup › Playback Engine* says otherwise. That starting size is one the menu offers, from 256 MB
+to 32 GB, goes by what a Linux cgroup (a container, a systemd scope or slice) lets the app use,
+and is 1 GB when the system doesn't say how much memory there is. When the limit is full, blocks
+nothing plays go first, then the read-ahead furthest from playing. The block a clip plays and the
+next one are always read, even over the limit, for up to eight clips of one file playing at once
+(a ninth at another place in the file is not followed, so its block may not be there). A bounce
+reads the block it renders from in the same way, so the memory in use can pass the limit by the
+blocks being played or bounced at that moment. The waveform overviews are not counted.
 
 `soundcraft-video` holds our own H.264, ProRes and Motion JPEG decoders and the ISO-BMFF demuxer
 for the video track. Hosted plugins (`clap-host`, `vst3-host`, `au-host`) are scanned, created and
@@ -83,6 +96,7 @@ app as an MCP server. See `control-protocol.md` and `mcp.md`.
 | Date | Change | Summary |
 |---|---|---|
 | 2026-11-11 | minor | `audio-io` left the layer diagram: audio file formats come from `craft-audio` in craft-libs |
+| 2026-10-30 | trivial | Device I/O: recordings are written to disk as they record (#84), long takes in several files (#888) |
 | 2026-10-13 | trivial | delay compensation includes the master faders' inserts (#351) |
 | 2026-10-10 | minor | Added video, vst3-host and au-host to the layer diagram; documented device I/O limits and in-memory media |
 | 2026-10-05 | major | First architecture overview |
