@@ -1,7 +1,7 @@
 //! Mixer, insert, send and automation commands.
 use super::{
-    CommandSpec, always, bad, bool_or, f32_or, has_range, has_selection, has_tracks, i64_or, param_id, position_param, range_param, str_param,
-    track_param, tracks_required, validate_automation_target,
+    CommandSpec, always, bad, bool_or, f32_or, has_range, has_selection, has_tracks, i64_or, param_id, position_param, position_param_raw,
+    range_param, str_param, track_param, tracks_required, validate_automation_target,
 };
 
 use crate::{Engine, EngineError, Result, cmd, record_safe as safe};
@@ -234,6 +234,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             set_point
         ),
+        cmd!("automation.remove_point", "Remove Automation Breakpoint", [], None, "{track?, param, at}", has_selection, remove_point),
         cmd!(
             "automation.write_range",
             "Write Automation",
@@ -2348,6 +2349,39 @@ fn clear_lane(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"removed": n}))
+}
+
+fn remove_point(e: &mut Engine, p: &Value) -> Result<Value> {
+    let tracks = tracks_required(e, "automation.remove_point", p)?;
+    let cmd = "automation.remove_point";
+    let parsed = parsed_lane(p, cmd)?;
+    let at = position_param_raw(e, cmd, p, "at")?.ok_or_else(|| bad(cmd, "`at` required"))?;
+    let mut matching_lanes = Vec::new();
+    for id in tracks {
+        let tr = e.session().track(id).ok_or_else(|| bad(cmd, "no track"))?;
+        let param = match resolve_automation_lane(tr, &parsed, cmd) {
+            Err(_) if tr.lane(&parsed).is_some() => parsed.clone(),
+            resolved => resolved?,
+        };
+        if tr.lane(&param).is_some_and(|lane| lane.points.iter().any(|point| point.at == at)) {
+            matching_lanes.push((id, param));
+        }
+    }
+    if matching_lanes.is_empty() {
+        return Ok(json!({"removed": 0, "at": at}));
+    }
+    let mut removed = 0;
+    let s = e.session_mut();
+    for (id, param) in matching_lanes {
+        if let Some(track) = s.track_mut(id)
+            && let Some(lane) = track.automation.iter_mut().find(|lane| lane.param == param)
+        {
+            let before = lane.points.len();
+            lane.points.retain(|point| point.at != at);
+            removed += before - lane.points.len();
+        }
+    }
+    Ok(json!({"removed": removed, "at": at}))
 }
 
 fn thin(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
