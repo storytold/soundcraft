@@ -2665,7 +2665,7 @@ fn an_aux_or_folder_plays_its_hardware_input() {
 #[test]
 fn an_aux_or_folder_on_a_name_that_is_no_audio_input_plays_nothing() {
     for kind in [TrackKind::Aux, TrackKind::Folder] {
-        for name in ["MIDI:1:*", "Mic"] {
+        for name in ["MIDI:1:*", "Mic", "3 mic", "In 3 mic", "In 3-x"] {
             let mut s = Session::default();
             s.edit.click = false;
             let t = s.add_track(kind, ChannelFormat::Stereo, None);

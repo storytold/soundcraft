@@ -17,10 +17,19 @@ pub(crate) fn input_channel(name: &str) -> Option<usize> {
     name.trim_start_matches("In ").split(['-', ' ']).next()?.parse::<usize>().ok().map(|n| n.saturating_sub(1))
 }
 
+/// Whether `name` is the name of an audio input of the device and nothing else: "In 3" or "In 3-4" (the "In " may be
+/// left out). A number with other text after it, such as "3 mic", is no audio input.
+fn is_audio_input_name(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let numbers = name.strip_prefix("In ").unwrap_or(name);
+    let (first, last) = numbers.split_once('-').map_or((numbers, None), |(first, last)| (first, Some(last)));
+    digits(first) && last.is_none_or(digits)
+}
+
 /// Whether a track plays a hardware input of the audio device at all times, without a monitor or record button: an
 /// aux or folder track that has one as its input. A name that isn't one of the device's inputs plays nothing.
 pub fn plays_live_input(t: &Track) -> bool {
-    reads_bus(t) && !t.inactive && matches!(&t.mixer.input, Route::Hardware(name) if input_channel(name).is_some())
+    reads_bus(t) && !t.inactive && matches!(&t.mixer.input, Route::Hardware(name) if is_audio_input_name(name) && input_channel(name).is_some())
 }
 
 /// Whether a track is heard with its audio input while the transport is stopped. Record-enable alone does not do that
