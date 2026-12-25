@@ -282,8 +282,9 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
     let (mods, p, at, eff, fade_corner) = (*mods, *p, *at, *eff, *fade_corner);
     if resp.drag_started()
         && let Some((param, at)) = &point_hit
+        && let Some(point) = track.lane(param).and_then(|l| l.points.iter().find(|pt| pt.at == *at))
     {
-        app.gesture = Some(Gesture::Breakpoint { track: track.id, param: param.clone(), at: *at });
+        app.gesture = Some(Gesture::Breakpoint { track: track.id, param: param.clone(), at: *at, start: point.value, anchor: origin, slid: false });
     } else if let Some(c) = gain_drag {
         // `clip.gain` refuses to run with nothing selected.
         if s.edit.selected_tracks.is_empty() && s.edit.selected_clips.is_empty() {
@@ -508,6 +509,9 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     if app.edit_layout.middle_pan_frame {
         return;
     }
+    if track.is_folder() && !track.folder_open && super::folder_block::interaction(app, ui, &resp, track, lane, tl) {
+        return;
+    }
     let s = app.engine.session_arc();
     let tool = s.edit.tool;
     let auto_view = soundcraft_model::parse_auto_param(&track.view);
@@ -619,7 +623,7 @@ fn select_gesture(s: &Session, track: TrackId, at: Samples, extend: bool) -> Ges
     Gesture::Select { track, anchor: at, tracks: vec![track], kept: Vec::new(), hold: None }
 }
 
-fn place_insertion(app: &mut SoundApp, ui: &Ui, s: &Session, track: TrackId, at: Samples, extend: bool) {
+pub(super) fn place_insertion(app: &mut SoundApp, ui: &Ui, s: &Session, track: TrackId, at: Samples, extend: bool) {
     let at = snap(s, at);
     let sel = s.edit.selection;
     let params = if extend && s.edit.selected_tracks.contains(&track) {
