@@ -69,7 +69,7 @@ fn a_replaced_session_leaves_nothing_and_the_new_one_is_autosaved() {
     let dir = folder("replaced");
     let mut e = session(&dir);
     run(&mut e, "track.new", json!({"name": "Old"}));
-    run(&mut e, "session.new", json!({"name": "Second"}));
+    run(&mut e, "session.new", json!({"name": "Second", "replace": true}));
     run(&mut e, "track.new", json!({"name": "New"}));
     drop(e);
     let left = leftovers(&dir);
@@ -88,14 +88,14 @@ fn recovered_work_can_be_recovered_again_until_it_is_saved() {
     let left = found(&mut e)[0]["dir"].clone();
     run(&mut e, "session.recovery.open", json!({"dir": left}));
     run(&mut e, "track.new", json!({"name": "Drums"}));
-    run(&mut e, "session.new", json!({}));
+    run(&mut e, "session.new", json!({"replace": true}));
     let left = found(&mut e);
     assert_eq!(left.len(), 1);
     run(&mut e, "session.recovery.open", json!({"dir": left[0]["dir"]}));
     assert!(["Vocal", "Drums"].iter().all(|name| e.session().track_by_name(name).is_some()));
     run(&mut e, "session.save", json!({"path": dir.join("Song.scraft")}));
     run(&mut e, "track.new", json!({"name": "Bass"}));
-    run(&mut e, "session.new", json!({}));
+    run(&mut e, "session.new", json!({"replace": true}));
     assert!(found(&mut e).is_empty(), "the work is in its session file now");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -230,7 +230,7 @@ fn edits_waiting_after_a_failed_autosave_stay_when_the_session_is_replaced() {
     assert!(run(&mut e, "session.recovery.list", json!({}))["autosave_error"].is_string());
     run(&mut e, "track.new", json!({"name": "Drums"}));
     std::fs::remove_dir(&file).unwrap();
-    run(&mut e, "session.new", json!({}));
+    run(&mut e, "session.new", json!({"replace": true}));
 
     let left = found(&mut e).remove(0);
     run(&mut e, "session.recovery.open", json!({"dir": left["dir"]}));

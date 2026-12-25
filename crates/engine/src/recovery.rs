@@ -329,6 +329,7 @@ pub fn opened(e: &Engine, left: &Leftover, missing: &[String], kept: Option<Plan
         PlanKept::Away => "a take is in a Media Folder that isn't connected: connect it, then recover this again",
         PlanKept::NotListed => "a take is in a folder that isn't one of the Media Folders: add it, then recover this again",
         PlanKept::CatalogOff => "a take is in a Media Folder and the Media Catalog is off: turn it on, then recover this again",
+        PlanKept::Unreadable => "the note about a take that was being recorded can't be read: its audio stays where it was recorded",
     });
     json!({"name": e.session().name, "path": e.path, "tracks": e.session().tracks.len(), "missing": missing,
         "recording_not_placed": recording, "dir": left.dir.to_string_lossy(), "removed": removed})
