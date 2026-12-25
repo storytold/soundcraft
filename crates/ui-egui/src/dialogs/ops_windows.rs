@@ -714,7 +714,7 @@ fn midi_offset_row(
                 let speed = if own_drag { rate.samples(0.001) as f64 / 4.0 } else { 1.0 };
                 // An offset from a session file can lie outside the range: only one entered here is held to it.
                 let field = egui::DragValue::new(&mut value).range(-limit..=limit).clamp_existing_to_range(false);
-                ui.add(field.speed(speed).update_while_editing(false))
+                ui.add(crate::widgets::value_box(field).speed(speed).update_while_editing(false))
             })
             .inner
         })
