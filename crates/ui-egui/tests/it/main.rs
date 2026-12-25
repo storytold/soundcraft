@@ -105,6 +105,7 @@ mod rebind_shortcuts;
 mod record_hint;
 mod refusals_heard;
 mod rename_dialog;
+mod route_modifiers;
 mod rtp_window;
 mod sampler_window;
 mod save_as_replace;
