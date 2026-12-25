@@ -169,7 +169,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Coalesce Trim Automation",
             ["Track"],
             None,
-            "{tracks?} — adds trim automation into the volume automation, or into the fader where that is what plays, and removes the trim; a VCA Master or Master keeps its trim, which the mixer does not play; refused when only those have trim, when a fader would have to follow a trim that moves, or the volume would go over 12 dB",
+            "{tracks?} — adds trim automation into the volume automation, or into the fader where that is what plays, and removes the trim; a trim that never moves goes into the fader of a track playing volume automation too, for when that is off; a VCA Master or Master keeps its trim, which the mixer does not play; refused when only those have trim, when a fader would have to follow a trim that moves, or the volume would go over 12 dB",
             has_selection,
             coalesce_trim
         ),
@@ -178,7 +178,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Coalesce VCA Controller Automation",
             ["Track"],
             None,
-            "{tracks?} — for selected VCA masters: folds what plays on the VCA, its volume automation or its fader, into every member's volume, then resets the VCA fader; automation that is off stays on the VCA; refused when a member in Off or Write would have to follow automation that moves, or a volume would go over 12 dB",
+            "{tracks?} — for selected VCA masters: folds what plays on the VCA, its volume automation or its fader, into every member's volume, then resets the VCA fader; a member playing volume automation also gets the VCA fader's level on its own fader, for when the automation is off; automation that is off stays on the VCA; refused when a member in Off or Write would have to follow automation that moves, or a volume would go over 12 dB",
             has_tracks,
             coalesce_vca
         ),
@@ -813,7 +813,25 @@ fn reads_volume(t: &Track) -> bool {
 /// Whether `offset` can be added to the track's volume with nothing changing in what is heard: a fader that plays can't
 /// follow one that moves.
 fn can_take(tr: &Track, offset: &AutomationLane) -> bool {
-    reads_volume(tr) || offset.points.windows(2).all(|p| p[0].value == p[1].value)
+    reads_volume(tr) || is_flat(offset)
+}
+
+/// Whether the lane stays at one level.
+fn is_flat(lane: &AutomationLane) -> bool {
+    lane.points.windows(2).all(|p| p[0].value == p[1].value)
+}
+
+/// The part of the trim a fader that isn't playing takes: all of a trim that never moves, none of one that does.
+fn flat_trim(trim: &AutomationLane) -> f32 {
+    trim.points.first().filter(|_| is_flat(trim)).map_or(0.0, |p| p.value)
+}
+
+/// What [`add_to_volume`] adds to the fader. A fader that plays takes what is heard now. One that volume automation
+/// overrides takes `standing`, for when the automation is off: a VCA's fader level, or a trim that never moves.
+fn fader_gain(tr: &Track, offset: &AutomationLane, standing: f32) -> f32 {
+    let automated = !offset.points.is_empty() || tr.lane(&AutoParam::Volume).is_some_and(|l| !l.points.is_empty());
+    let heard = offset.points.first().map_or(standing, |p| p.value);
+    if reads_volume(tr) && automated { standing } else { heard }
 }
 
 /// The most a fader or a point of volume automation holds, in dB. The mixer adds the fader, the trim and the VCA before it
@@ -822,16 +840,14 @@ fn volume_top() -> f32 {
     AutoParam::Volume.range().1
 }
 
-/// Whether the track's volume with `offset` added stays within what its fader and automation can hold, also the
-/// automation that doesn't play now. `lowered`: something else turns the track down, so a fader over the top is heard.
-fn has_room(tr: &Track, offset: &AutomationLane, offset_default: f32, lowered: bool) -> bool {
+/// Whether the track's volume with `offset` added stays within what its fader and automation can hold, also the ones
+/// that don't play now. `lowered`: something else turns the track down, so a fader over the top is heard.
+fn has_room(tr: &Track, offset: &AutomationLane, standing: f32, lowered: bool) -> bool {
     let fader = tr.mixer.volume_db;
     let vol = tr.lane(&AutoParam::Volume).filter(|l| !l.points.is_empty());
-    let start = offset.points.first().map_or(offset_default, |p| p.value);
-    let fader_plays = !reads_volume(tr) || (vol.is_none() && offset.points.is_empty());
     let points = offset.points.iter().chain(vol.iter().flat_map(|l| &l.points));
-    !(fader_plays && lowered && fader + start > volume_top())
-        && points.map(|p| vol.map_or(fader, |l| l.value_at(p.at, fader)) + offset.value_at(p.at, offset_default)).all(|level| level <= volume_top())
+    !(lowered && fader + fader_gain(tr, offset, standing) > volume_top())
+        && points.map(|p| vol.map_or(fader, |l| l.value_at(p.at, fader)) + offset.value_at(p.at, standing)).all(|level| level <= volume_top())
 }
 
 /// Whether the lane turns anything down.
@@ -877,26 +893,23 @@ fn volume_points(curve: &[(Samples, f32)]) -> Vec<AutomationPoint> {
     out
 }
 
-/// Add an offset curve (dB) to a track's volume automation (creating it from the fader level). See [`can_take`].
-fn add_to_volume(tr: &mut Track, offset: &AutomationLane, offset_default: f32) {
+/// Add an offset curve (dB) to a track's volume automation (creating it from the fader level) and to its fader, see
+/// [`fader_gain`]. `standing` is also the offset where the curve has no points. See [`can_take`].
+fn add_to_volume(tr: &mut Track, offset: &AutomationLane, standing: f32) {
     let fader = tr.mixer.volume_db;
     let vol = tr.lane(&AutoParam::Volume).filter(|l| !l.points.is_empty()).cloned();
     let mut times: Vec<Samples> = offset.points.iter().map(|p| p.at).collect();
     if let Some(v) = &vol {
         times.extend(v.points.iter().map(|p| p.at));
     }
-    if times.is_empty() || !reads_volume(tr) {
-        // The fader is what plays.
-        let start = offset.points.first().map_or(offset_default, |p| p.value);
-        tr.mixer.volume_db = (fader + start).clamp(-144.0, 12.0);
-    }
+    tr.mixer.volume_db = (fader + fader_gain(tr, offset, standing)).clamp(-144.0, 12.0);
     if times.is_empty() {
         return;
     }
     times.sort_unstable();
     times.dedup();
     let base = |at: Samples| vol.as_ref().map_or(fader, |l| l.value_at(at, fader));
-    let pts: Vec<(Samples, f32)> = times.iter().map(|&at| (at, base(at) + offset.value_at(at, offset_default))).collect();
+    let pts: Vec<(Samples, f32)> = times.iter().map(|&at| (at, base(at) + offset.value_at(at, standing))).collect();
     tr.lane_mut(&AutoParam::Volume).points = volume_points(&pts);
 }
 
@@ -924,7 +937,7 @@ fn coalesce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
     for t in &heard {
         let vca = s.tracks.iter().find(|v| t.mixer.vca == Some(v.id.0) && v.kind == TrackKind::Vca && !v.inactive);
         let lowered = vca.is_some_and(|v| v.mixer.volume_db < 0.0 || v.lane(&AutoParam::Volume).is_some_and(lowers));
-        if t.lane(&trim_param()).is_some_and(|trim| !has_room(t, trim, 0.0, lowered)) {
+        if t.lane(&trim_param()).is_some_and(|trim| !has_room(t, trim, flat_trim(trim), lowered)) {
             return Err(bad(id, no_room(t, "the trim")));
         }
     }
@@ -934,7 +947,7 @@ fn coalesce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
         let Some(tr) = s.track_mut(*t).filter(|t| plays_trim(t)) else { continue };
         let Some(trim) = tr.lane(&trim_param()).cloned() else { continue };
         if !trim.points.is_empty() {
-            add_to_volume(tr, &trim, 0.0);
+            add_to_volume(tr, &trim, flat_trim(&trim));
             n += 1;
         }
         tr.automation.retain(|l| l.param != trim_param());

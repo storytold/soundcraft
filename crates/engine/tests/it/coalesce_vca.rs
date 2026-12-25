@@ -116,6 +116,11 @@ fn a_level_over_the_top_refuses_and_changes_nothing() {
         e.session_mut().track_mut(track).unwrap().lane_mut(&AutoParam::Volume).set_point(1_000, 10.0);
         refuses(&mut e, "track.coalesce_vca", vca, "Audio");
     }
+    // The automation overrides the fader, but the kept ride on the VCA turns the track down once the fader plays.
+    let (mut e, track, vca) = session(AutomationMode::Read, AutomationMode::Off);
+    e.session_mut().track_mut(vca).unwrap().mixer.volume_db = 6.0;
+    e.session_mut().track_mut(track).unwrap().mixer.volume_db = 10.0;
+    refuses(&mut e, "track.coalesce_vca", vca, "Audio");
     // The trim turns the track down again, so its fader over the top would be heard.
     {
         let (mut e, track, vca) = session(AutomationMode::Off, AutomationMode::Off);
@@ -173,4 +178,28 @@ fn a_fade_to_silence_keeps_its_level() {
     lane.set_point(3_000, 0.0);
     let change = coalesce(&mut e, vca);
     assert!(change < 1e-4, "track's automation: the level changes by {change}");
+}
+
+/// A fader that automation overrides takes the VCA's fader level too, and a trim that never moves, for when it is off.
+#[test]
+fn an_overridden_fader_keeps_the_level_when_off() {
+    let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
+    // The modes set afterwards: the track's is Off, the VCA's is one that both sides can be compared in.
+    for (master, later) in
+        [(AutomationMode::Read, AutomationMode::Off), (AutomationMode::Off, AutomationMode::Off), (AutomationMode::Off, AutomationMode::Read)]
+    {
+        for id in ["track.coalesce_vca", "track.coalesce_trim"] {
+            let (mut e, track, vca) = session(AutomationMode::Read, master);
+            e.session_mut().track_mut(track).unwrap().lane_mut(&trim).set_point(0, -4.0);
+            let mut before = Engine::new(e.session().clone());
+            let picked = if id == "track.coalesce_vca" { vca } else { track };
+            e.execute(id, &json!({"tracks": [picked.0]})).unwrap();
+            for e in [&mut before, &mut e] {
+                e.session_mut().track_mut(track).unwrap().mixer.automation_mode = AutomationMode::Off;
+                e.session_mut().track_mut(vca).unwrap().mixer.automation_mode = later;
+            }
+            let change = mix(&before).iter().zip(&mix(&e)).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(change < 1e-4, "{id}, VCA {master:?} then {later:?}: the level changes by {change}");
+        }
+    }
 }
