@@ -549,6 +549,11 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
             place.fit(s, *t, c, at);
             c.start = c.start.saturating_sub(at);
         }
+        if !sh {
+            // On a track that counts in samples a clip that got longer stops at the next one, as it did before.
+            let was: Vec<soundcraft_time::Range> = copied.iter().map(Clip::range).collect();
+            ops::keep_clips_apart(s, &mut clips.iter_mut().map(|c| (*t, c)).collect::<Vec<_>>(), &was);
+        }
         let end = |clips: &[Clip]| clips.iter().map(Clip::end).max();
         if let (Some(was), Some(now)) = (end(copied), end(&clips)) {
             let fitted = !sh && copied.iter().any(|c| cb.midi_places.contains_key(&c.id));
@@ -1420,7 +1425,10 @@ fn nudge_range(e: &mut Engine, range: soundcraft_time::Range, step: Samples) -> 
         *e.session_mut() = s;
     }
     let s = e.session_mut();
-    s.edit.selection = nudged_selection(s, range, step, &ids, span);
+    // `span` is from the session with the clips separated, which the real one only is once they moved. Where nothing moved
+    // there is no length to follow, and the selection only shifts.
+    let followed: &[ClipId] = if n > 0 { &ids } else { &[] };
+    s.edit.selection = nudged_selection(s, range, step, followed, span);
     if s.edit.selection.start < 0 {
         // The selection moves by the material's step and stops at 0, so its end stays on the
         // material. With no material it moves whole, as a selection does.

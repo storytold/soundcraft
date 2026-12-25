@@ -124,6 +124,7 @@ fn midi_clips_that_touch_still_touch_after_they_move_together_to_another_tempo()
         e.execute("edit.mode", &json!({"mode": mode})).unwrap();
         e.execute("edit.move_clips", &json!({"clips": ids, "to": SLOW + SECOND})).unwrap();
         let moved: Vec<Clip> = clips(&e, 0).into_iter().filter(|c| ids.contains(&c.id)).collect();
+        assert_eq!(moved.len(), ids.len(), "{mode}: no clip is lost");
         assert!(moved.windows(2).all(|pair| pair[0].end() == pair[1].start), "{mode}: {:?}", moved.iter().map(Clip::range).collect::<Vec<_>>());
     }
 }
@@ -153,11 +154,37 @@ fn a_midi_clip_nudged_over_a_tempo_change_and_back_stays_whole() {
 /// A nudge that has nowhere to go leaves the selection alone, also when it covers only part of a clip.
 #[test]
 fn a_nudge_at_the_start_of_the_song_keeps_the_selection() {
-    let (mut e, _) = two_bars(true);
-    e.execute("edit.select", &json!({"tracks": ["Keys"], "start": 0, "end": SECOND})).unwrap();
-    let before = clips(&e, 0);
-    e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
-    assert_eq!((e.session().edit.selection, clips(&e, 0)), (soundcraft_time::Range::new(0, SECOND), before));
+    for ticks in [false, true] {
+        let (mut e, _) = two_bars(ticks);
+        e.execute("edit.select", &json!({"tracks": ["Keys"], "start": 0, "end": SECOND})).unwrap();
+        let before = clips(&e, 0);
+        e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
+        assert_eq!((e.session().edit.selection, clips(&e, 0)), (soundcraft_time::Range::new(0, SECOND), before), "ticks: {ticks}");
+    }
+}
+
+/// On a track that counts in samples the clips keep their places in time, and a MIDI clip that gets longer at a slower tempo
+/// stops where the next one of the group starts, as it did before: they stay one after the other, without a crossfade.
+#[test]
+fn midi_clips_moved_or_pasted_together_to_a_slower_tempo_do_not_overlap_on_a_samples_track() {
+    for how in ["move", "copy", "paste"] {
+        let (mut e, ids) = two_bars(false);
+        match how {
+            "paste" => {
+                e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": 0, "end": 4 * SECOND})).unwrap();
+                e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": SLOW})).unwrap();
+            }
+            _ => {
+                e.execute("edit.move_clips", &json!({"clips": ids, "to": SLOW, "copy": how == "copy"})).unwrap();
+            }
+        }
+        let there = clips(&e, SLOW);
+        assert_eq!(there.len(), 2, "{how}");
+        assert_eq!((there[0].start, there[1].start), (SLOW, SLOW + 2 * SECOND), "{how}: the clips keep their distance in time");
+        assert_eq!(there[0].end(), there[1].start, "{how}: {:?}", there.iter().map(Clip::range).collect::<Vec<_>>());
+        // The second one has room, so it gets the length that keeps all of its notes.
+        assert!(there[1].length > 2 * SECOND, "{how}");
+    }
 }
 
 /// Two clips on a track that counts in bars and beats: the one the move goes by lands exactly there, the other keeps its
