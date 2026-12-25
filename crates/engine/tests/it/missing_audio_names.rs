@@ -151,6 +151,29 @@ fn a_path_naming_a_folder_does_not_free_the_name_of_a_missing_file() {
     }
 }
 
+/// A file name that looking up the stored path refuses (`Aux.wav`, `...`) says nothing about the other
+/// files of its folder: they keep their names, in whatever order the paths are looked at.
+#[test]
+fn a_refused_file_name_does_not_free_the_name_of_a_missing_file_in_its_folder() {
+    let dir = Folder::new("missing-name-refused");
+    let mut e = with_a_missing_file(&dir.0.join("Song.scraft"), "Vox");
+    add_refused_names(&mut e, "Audio Files/");
+    for _ in 0..4 {
+        assert!(io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav"));
+    }
+}
+
+/// Sources beside the first, missing, one, whose paths are `folder` and a file name that looking up a
+/// stored path refuses.
+fn add_refused_names(e: &mut Engine, folder: &str) {
+    let missing = e.session().sources[0].clone();
+    for refused in ["Aux.wav", "Con.wav", "Nul.wav", "Prn.wav", "COM1.wav", "LPT1.wav", "...", "a\u{1}.wav"] {
+        let mut src = missing.clone();
+        src.path = format!("{folder}{refused}");
+        e.session_mut().sources.push(src);
+    }
+}
+
 /// Files that go away while the session is open are written again by Save. Undo then goes back to the
 /// names they had, which must still hold their own audio.
 #[test]
@@ -282,6 +305,14 @@ fn a_missing_file_keeps_its_name_in_a_folder_reached_through_a_link() {
     // Not opened from a file, so that no saved version names the file by another path.
     let mut e = Engine::default();
     *e.session_mut() = with_a_missing_file(&real.join("Song.scraft"), "Vox").session().clone();
+    // A file name that looking up the path refuses says nothing about the others of that folder.
+    e.session_mut().sources[0].path = link.join("Audio Files/Vox.wav").to_string_lossy().into_owned();
+    e.path = Some(real.join("Song.scraft").to_string_lossy().into_owned());
+    add_refused_names(&mut e, &format!("{}/", link.join("Audio Files").display()));
+    for _ in 0..4 {
+        assert!(io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav"));
+    }
+    e.session_mut().sources.truncate(1);
     let mut keeps = |file: String, session: &Path| {
         e.session_mut().sources[0].path = file;
         e.path = Some(session.join("Song.scraft").to_string_lossy().into_owned());

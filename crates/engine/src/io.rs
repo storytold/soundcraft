@@ -3283,17 +3283,21 @@ fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
         let folder = std::path::absolute(Path::new(".").join(folder)).unwrap_or_else(|_| folder.to_path_buf());
         paths.extend(files.into_iter().map(|file| std::borrow::Cow::Owned(folder.join(file).to_string_lossy().into_owned())));
     }
-    // Hundreds of files share a folder, and looking one up goes to the disk. The answer is shared
-    // only by paths that end in a file name: one ending in `.`, `..` or a separator names a folder,
-    // not a file in it, and is not in `Audio Files` when its folder spelling is, so it must not
-    // answer for (or be answered by) the files of that folder.
+    // Hundreds of files share a folder, and looking one up goes to the disk. A path ending in `.`,
+    // `..` or a separator names a folder, not a file in it, and keeps no name. For the others the
+    // answer is that of the folder alone: it is asked of the folder with an ordinary file name, as
+    // looking up the stored path itself refuses some names (`Aux.wav`, `...`) that an ordinary file
+    // of the same folder is not refused for, and those must not decide for the folder.
     let mut folders = std::collections::HashMap::new();
     let mut here = |path: &str| {
         let (folder, name) = path.rsplit_once(['/', '\\']).unwrap_or(("", path));
         if matches!(name, "" | "." | "..") {
             return false;
         }
-        *folders.entry(folder.to_owned()).or_insert_with(|| in_audio_files(dir, path))
+        *folders.entry(folder.to_owned()).or_insert_with(|| {
+            let beside = format!("{}probe.wav", &path[..path.len() - name.len()]);
+            in_audio_files(dir, &beside)
+        })
     };
     paths.into_iter().filter(|path| here(path)).filter_map(|path| file_name(&path)).collect()
 }
