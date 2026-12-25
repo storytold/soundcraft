@@ -71,16 +71,30 @@ impl Autosaver {
     /// Wait until everything handed over so far is done. A failure returned here isn't reported
     /// again by `failure`.
     pub fn flush(&self) -> Result<()> {
+        self.wait_for_flush(None)
+    }
+
+    /// Like [`Self::flush`], but gives up after `limit` when the writer hasn't answered, a disk
+    /// that stalls instead of failing: the write goes on in the background, and its failure, if
+    /// any, is reported by `failure` as for any write nobody waited for.
+    pub fn flush_within(&self, limit: Duration) -> Result<()> {
+        self.wait_for_flush(Some(limit))
+    }
+
+    fn wait_for_flush(&self, limit: Option<Duration>) -> Result<()> {
         let (tx, rx) = channel();
         self.send(Job::Flush(tx));
-        let done = rx.recv().unwrap_or_else(|_| Err(STOPPED.into()));
+        let done = match answer_within(&rx, limit) {
+            Ok(done) => done,
+            Err(timed_out) => return Err(EngineError::Io(timed_out)),
+        };
         if done.is_err() {
             self.failure();
         }
         done.map_err(EngineError::Io)
     }
 
-    /// The newest failure since the last call.
+    /// The newest failure since the last call, unless a later write made it good.
     pub fn failure(&self) -> Option<String> {
         self.failure.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
@@ -89,6 +103,21 @@ impl Autosaver {
         if self.jobs.as_ref().is_none_or(|tx| tx.send(job).is_err()) {
             report(&self.failure, STOPPED.into());
         }
+    }
+}
+
+/// The writer's answer to a flush, waiting at most `limit` for it (for ever without one). A
+/// writer that is gone answers with a failure; one that is too slow gives the text for the status
+/// as the `Err`.
+fn answer_within(
+    rx: &Receiver<std::result::Result<(), String>>,
+    limit: Option<Duration>,
+) -> std::result::Result<std::result::Result<(), String>, String> {
+    let Some(limit) = limit else { return Ok(rx.recv().unwrap_or_else(|_| Err(STOPPED.into()))) };
+    match rx.recv_timeout(limit) {
+        Ok(done) => Ok(done),
+        Err(RecvTimeoutError::Timeout) => Err(format!("the autosave didn't finish within {} s", limit.as_secs().max(1))),
+        Err(RecvTimeoutError::Disconnected) => Ok(Err(STOPPED.into())),
     }
 }
 
@@ -164,6 +193,8 @@ impl Writer {
     fn write_pending(&mut self) {
         let Some((session, origin, recording)) = self.pending.take() else { return };
         self.last = Some(Instant::now());
+        // This write goes over the last one: how that went no longer matters.
+        self.failure.lock().unwrap_or_else(PoisonError::into_inner).take();
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             if self.folder.is_none() {
                 self.folder = Some(Autosave::create(&self.root, &session.name)?);
@@ -815,13 +846,10 @@ fn drive_away(e: &Engine, file: &Path) -> bool {
 
 /// `err`, from repairing the take recorded at `path` (at `file` then), is that it isn't there while
 /// its folder is connected and holds other files: the file was deleted, and no later recovery will
-/// find it. An empty folder may be the mount point of a drive that is away, which a later recovery
-/// can still find it on. A folder that came back after the first look holds the take again, so the
-/// take must still be missing under both its names once the folder is seen.
+/// find it ([`crate::io::deleted_from_connected_folder`], which Stop asks too, so it doesn't keep
+/// a plan for a take that recovery would give up).
 fn deleted_from_connected_folder(path: &Path, file: &Path, err: &std::io::Error) -> bool {
-    err.kind() == std::io::ErrorKind::NotFound
-        && file.parent().and_then(|d| std::fs::read_dir(d).ok()).is_some_and(|mut entries| entries.next().is_some())
-        && crate::io::take_names(path).iter().map(PathBuf::as_path).chain([file]).all(|f| matches!(f.try_exists(), Ok(false)))
+    err.kind() == std::io::ErrorKind::NotFound && crate::io::deleted_from_connected_folder(path, file)
 }
 
 #[cfg(test)]
@@ -1828,6 +1856,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn a_flush_gives_up_on_a_writer_that_never_answers() {
+        let (tx, rx) = channel();
+        let started = Instant::now();
+        let gave_up = answer_within(&rx, Some(Duration::from_millis(50))).unwrap_err();
+        assert!(gave_up.contains("didn't finish"), "{gave_up}");
+        assert!(started.elapsed() < Duration::from_secs(30), "it did not wait for ever");
+        tx.send(Ok(())).unwrap();
+        assert_eq!(answer_within(&rx, Some(Duration::from_secs(30))), Ok(Ok(())), "an answer in time is the answer");
+        drop(tx);
+        assert_eq!(answer_within(&rx, Some(Duration::from_secs(30))), Ok(Err(STOPPED.into())), "a writer that is gone is a failure");
+    }
+
+    #[test]
+    fn a_flush_within_a_limit_returns_the_write_that_finished() {
+        let root = folder("autosave-flush-within");
+        let w = Autosaver::new(root.clone());
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        w.write(e.session_arc(), None, None);
+        w.flush_within(Duration::from_secs(60)).unwrap();
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_flush_that_succeeds_drops_the_failure_of_an_older_write() {
+        let dir = folder("autosave-superseded");
+        let root = dir.join("Autosave");
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        // A file where the folder goes: the first write fails.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&root, b"a file where the folder goes").unwrap();
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, None);
+        assert!(w.flush().is_err(), "the write fails");
+        assert_eq!(w.failure(), None, "a failure flush returned isn't reported again");
+        // The older write fails in the background; the next one, flushed, succeeds.
+        w.write(e.session_arc(), None, None);
+        let (tx, rx) = channel();
+        w.send(Job::Flush(tx));
+        assert!(rx.recv().unwrap().is_err());
+        std::fs::remove_file(&root).unwrap();
+        w.write(e.session_arc(), None, None);
+        w.flush().unwrap();
+        assert_eq!(w.failure(), None, "the write that succeeded made the older failure good");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Autosaves are unsaved work: on Unix the folders the autosaver makes are owner-only, and an
     /// autosave root that already exists keeps its mode.
     #[cfg(unix)]
@@ -2388,11 +2466,14 @@ mod tests {
         };
         let clips = |e: &Engine, t| e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
 
-        let (part, aside) = (take_part(&vox_take, 2), dir.join("aside.wav"));
-        std::fs::rename(&part, &aside).unwrap();
+        // The second part can't be read at Stop, though it is there: its folder is connected and
+        // holds other files, so a missing file would be one deleted, which recovery gives up.
+        let part = take_part(&vox_take, 2);
         let takes = vec![(vox, vox_take.clone()), (vox, part.clone()), (gtr, gtr_take.clone())];
+        // (with the hyphen: the first part's own name is `Vox_01-`, then an id that can start with a 2)
+        crate::io::FAIL_TAKE_READ_OF.set(Some("Vox_01-2-"));
         let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, takes);
-        std::fs::rename(&aside, &part).unwrap();
+        crate::io::FAIL_TAKE_READ_OF.set(None);
         assert_eq!(placed.clips.len(), 2);
         assert_eq!((clips(&e, vox), clips(&e, gtr)), (vec![(120, 1_200)], vec![(120, 500)]));
         assert_eq!(kept, Some(Recording { takes: vec![plan.takes[0].clone()], ..plan.clone() }), "only the take Stop couldn't finish");
@@ -2413,6 +2494,42 @@ mod tests {
         let files: Vec<String> = std::fs::read_dir(&media).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).collect();
         let waves: Vec<&String> = files.iter().filter(|f| f.ends_with(".wav")).collect();
         assert!(waves.len() == 3 && waves.iter().all(|f| !f.starts_with('.')), "each part published once: {files:?}");
+    }
+
+    /// A take whose file is gone from a Media Folder that is connected and holds other files was
+    /// deleted: recovery gives it up, so Stop keeps no plan for it and doesn't promise one. In an
+    /// empty folder, which may be the mount point of a drive that is away, the plan is kept.
+    #[test]
+    fn a_media_folder_take_deleted_from_a_connected_folder_keeps_no_plan() {
+        use crate::io::Take;
+        for other in [true, false] {
+            let dir = folder(&format!("autosave-managed-stop-deleted-{other}"));
+            let _gone = Gone(dir.clone());
+            let media = dir.join("Stage");
+            std::fs::create_dir_all(&media).unwrap();
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            let mut track = |name: &str| {
+                soundcraft_model::TrackId(e.execute("track.new", &json!({"name": name, "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap())
+            };
+            let (vox, gtr) = (track("Vox"), track("Gtr"));
+            let audio: Vec<f32> = (0..500).map(|i| i as f32 / 500.0).collect();
+            // The first take's file isn't there; the second's is, when there is one.
+            let missing = crate::io::take_into(&media, Path::new("Vox_01.wav"));
+            let mut takes = vec![(vox, missing.clone())];
+            let mut plan_takes = vec![Take { track: vox, path: missing, channels: 1 }];
+            if other {
+                let present = managed_take(&media, "Gtr_01.wav", &audio, &[500]);
+                takes.push((gtr, present.clone()));
+                plan_takes.push(Take { track: gtr, path: present, channels: 1 });
+            }
+            let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes: plan_takes };
+            let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, takes);
+            assert_eq!(placed.clips.len(), usize::from(other), "other file: {other}");
+            assert_eq!(placed.load_errors.len(), 1, "the missing file is reported: {:?}", placed.load_errors);
+            let kept_plan = Some(Recording { takes: vec![plan.takes[0].clone()], ..plan.clone() });
+            assert_eq!(kept, if other { None } else { kept_plan }, "other file: {other}");
+        }
     }
 
     /// A take in a Media Folder a punch keeps nothing of isn't one Stop couldn't read: its plan

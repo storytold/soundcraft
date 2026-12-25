@@ -143,6 +143,9 @@ fn insert_state(e: &mut Engine, p: &Value) -> Result<Value> {
         return Ok(json!({"bytes": n, "stored": false}));
     }
     let writes = param_writes(e, t, slot, p)?;
+    if echo.is_some() {
+        e.store_state_in_undone_steps(key, state.as_deref());
+    }
     // Plugins report changes that leave their state as it was: don't modify the session for those.
     // A held parameter that actually moved is part of the same edit, so it does not publish a
     // second revision on its own.
@@ -219,6 +222,45 @@ mod tests {
             assert!(e.undo() && e.undo());
             assert_eq!(state(&e).as_deref(), usable, "Undo");
         }
+    }
+
+    /// Undo of a width change then makes the plugin from the state the document had, not from the live one.
+    #[test]
+    fn a_hosted_plugin_gets_a_state_generation_of_its_own_at_each_width() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Vox", "format": "stereo"})).unwrap();
+        e.execute("track.new", &json!({"name": "Other", "format": "stereo"})).unwrap();
+        let [vox, other] = [0, 1].map(|i| e.session().tracks[i].id);
+        for t in [vox, other] {
+            e.session_mut().track_mut(t).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:test"));
+        }
+        let width = |format: &str| json!({"tracks": [vox.0], "format": format});
+        assert_eq!(e.plugin_slots_taken("track.change_width", &width("mono")), [(vox, 0)], "its live state is stored first");
+        let was = e.state_generation(vox, 0);
+        e.execute("track.change_width", &width("stereo")).unwrap();
+        assert_eq!(e.state_generation(vox, 0), was, "the same width");
+        e.execute("track.change_width", &width("mono")).unwrap();
+        let mono = e.state_generation(vox, 0);
+        assert_ne!(mono, was);
+        assert_eq!(e.state_generation(other, 0), 0, "a track that keeps its width");
+        assert!(e.undo());
+        assert_eq!(e.state_generation(vox, 0), was);
+        assert!(e.redo());
+        assert_eq!(e.state_generation(vox, 0), mono);
+    }
+
+    /// An instrument has a stereo output on a mono track too, so it plays on.
+    #[test]
+    fn a_hosted_instrument_that_keeps_its_own_width_keeps_its_state_generation() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Keys", "kind": "midi", "format": "mono"})).unwrap();
+        let keys = e.session().tracks[0].id;
+        e.session_mut().track_mut(keys).unwrap().instrument = Some(soundcraft_model::Insert::new("clap:test"));
+        let mut gen_at = |format: &str| {
+            e.execute("track.change_width", &json!({"tracks": [keys.0], "format": format})).unwrap();
+            e.state_generation(keys, soundcraft_mix::INSTRUMENT_SLOT)
+        };
+        assert_eq!(gen_at("mono"), gen_at("stereo"));
     }
 
     #[test]

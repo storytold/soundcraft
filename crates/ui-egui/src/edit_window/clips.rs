@@ -335,6 +335,37 @@ pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Sessio
     }
 }
 
+/// The MIDI a record pass has recorded on `track` so far, while it records: the record clip it
+/// will make, from where the pass started recording in its range (the record start or the
+/// punch-in, also one made while a loop plays; an output latency earlier for a punch-in while
+/// playing, as its take) to the playhead (the whole loop once the loop went
+/// round), with the notes played into it; a key still down reaches the playhead. Drawn for every
+/// track that records MIDI in the pass, also before anything arrived. The notes are drawn in every
+/// track view but Blocks, automation views included, as for other clips. Nothing is in the session
+/// until the pass stops.
+pub(super) fn draw_live_midi_take(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
+    let live = &app.midi_preview;
+    let Some(take) = live.tracks.iter().find(|t| t.track == track.id) else { return };
+    if live.shown.is_empty() {
+        return;
+    }
+    let r = Rect::from_min_max(pos2(x_of(s, tl, live.shown.start), lane.min.y + 1.0), pos2(x_of(s, tl, live.shown.end), lane.max.y - 1.0));
+    // Scrolled out of view: nothing to draw, and the notes are not gone through.
+    if !r.intersects(painter.clip_rect()) {
+        return;
+    }
+    let t = Tokens::current();
+    let (body, _, wave) = clip_colors([t.rec.r(), t.rec.g(), t.rec.b()], false);
+    painter.rect(r, CornerRadius::same(2), body, Stroke::new(1.0, Color32::from_rgb(10, 10, 10)), StrokeKind::Inside);
+    if track.view != "blocks" {
+        let canvas = crate::waveform::Canvas { painter: &painter.with_clip_rect(r.intersect(lane)), s, tl };
+        // The notes that ended, and the keys still down up to where the pass would stop now.
+        let notes: [&[soundcraft_midi::Note]; 2] = [&take.take.sequence().notes, &take.held];
+        let pitches = midi_pitch_span(notes.iter().copied().flatten());
+        draw_midi_notes(canvas, r, Range::new(live.start, live.shown.end), &notes, pitches, wave, false);
+    }
+}
+
 /// The translucent white or black that turns `bg` into `line`, so grid lines also show over clips.
 fn grid_veil(line: Color32, bg: Color32) -> Color32 {
     let level = |c: Color32| (f32::from(c.r()) + f32::from(c.g()) + f32::from(c.b())) / 3.0;
@@ -443,11 +474,10 @@ fn mark_line(painter: &egui::Painter, pts: Vec<Pos2>, width: f32, selected: bool
 /// How opaque the clip gain line and its breakpoints are on an unselected body.
 pub(super) const GAIN_LINE_ALPHA: u8 = 170;
 
-/// The lowest and highest pitch a MIDI clip's lane shows, worked out once per clip and frame: its
-/// notes with a little room, or two octaves around middle C when it has none.
-fn midi_pitch_span(clip: &Clip) -> (u8, u8) {
-    let ClipContent::Midi { sequence } = &clip.content else { return (48, 72) };
-    let (lo, hi) = sequence.notes.iter().fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
+/// The lowest and highest pitch the lane shows for `notes`, worked out once per clip and frame: theirs
+/// with a little room, or two octaves around middle C when there are none.
+fn midi_pitch_span<'a>(notes: impl Iterator<Item = &'a soundcraft_midi::Note>) -> (u8, u8) {
+    let (lo, hi) = notes.fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
     if lo > hi { (48, 72) } else { (lo.saturating_sub(2), hi.saturating_add(2)) }
 }
 
@@ -482,7 +512,10 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
     // The waveform and fade curve share the same temporary envelope every frame.
     let (fade_in, fade_out) = clip_preview_fades(clip, app.gesture.as_ref().filter(|_| !dim));
     let prev = crossfade_partner(cl.clips, clip);
-    let pitches = midi_pitch_span(clip);
+    let pitches = midi_pitch_span(match &clip.content {
+        ClipContent::Midi { sequence } => sequence.notes.iter(),
+        _ => [].iter(),
+    });
     let (body, wave) = paint(selected);
     let mut g =
         ClipGeom { r, body_r, vis, x0, x1, body, wave, selected, dim, fade_in, fade_out, prev, cut, pitches, covered: None, covered_body: body };
@@ -591,41 +624,56 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         }
         ClipContent::Video { .. } => {} // thumbnails: video_track::draw_lane
         ClipContent::Midi { sequence } => {
-            let (lo, hi) = g.pitches;
-            let span = f32::from(hi.saturating_sub(lo).max(1));
-            let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
-            // Only the notes that can show under `vis` (one part of a partly selected clip) are
-            // converted. A note is drawn at least 2 points wide, so one ending up to 2 points
-            // before `vis` may still reach into it. A note's ends round to the nearest sample, so the
-            // window reaches one sample further each way, then the drawn x decides.
-            let ticks_at = |x: f32, pad: Samples| s.tempo.samples_to_ticks((sample_at(s, tl, x) + pad).max(0), s.sample_rate) - base;
-            let shown = ticks_at(vis.min.x - 2.0, -1)..=ticks_at(vis.max.x, 1);
-            let p = painter.with_clip_rect(vis);
-            for n in &sequence.notes {
-                if n.start > *shown.end() || n.start + n.length < *shown.start() {
-                    continue;
-                }
-                let a = s.tempo.tick_to_samples(base + n.start, s.sample_rate);
-                let b = s.tempo.tick_to_samples(base + n.start + n.length, s.sample_rate).min(clip.end());
-                let nx0 = x_of(s, tl, a);
-                let nx1 = x_of(s, tl, b).max(nx0 + 2.0);
-                if nx1 < vis.min.x || nx0 > vis.max.x {
-                    continue;
-                }
-                let y = body_r.max.y - 3.0 - (f32::from(n.pitch.saturating_sub(lo)) / span) * (body_r.height() - 6.0);
-                let nh = ((body_r.height() - 6.0) / span).clamp(1.5, 6.0);
-                let vcol = if crate::theme::is_light() {
-                    Color32::from_rgb(20, 20 + n.velocity, 40)
-                } else {
-                    wave.gamma_multiply(0.5 + f32::from(n.velocity) / 254.0)
-                };
-                p.rect_filled(
-                    Rect::from_min_max(pos2(nx0, y - nh * 0.5), pos2(nx1, y + nh * 0.5)),
-                    1.0,
-                    if selected { Color32::from_rgb(16, 16, 16) } else { vcol },
-                );
-            }
+            let canvas = crate::waveform::Canvas { painter: &painter.with_clip_rect(vis), s, tl };
+            draw_midi_notes(canvas, body_r, clip.range(), &[&sequence.notes], g.pitches, wave, selected);
         }
+    }
+}
+
+/// The notes in `notes` (in any order), placed from `span.start` and cut off at its end, across
+/// `body_r` from the lowest of `pitches` to the highest. Only those in the painter's clip rectangle
+/// (one part of a partly selected clip) are converted and drawn.
+fn draw_midi_notes(
+    canvas: crate::waveform::Canvas<'_>,
+    body_r: Rect,
+    span: Range,
+    notes: &[&[soundcraft_midi::Note]],
+    (lo, hi): (u8, u8),
+    wave: Color32,
+    selected: bool,
+) {
+    let crate::waveform::Canvas { painter: p, s, tl } = canvas;
+    let vis = p.clip_rect();
+    let range = f32::from(hi.saturating_sub(lo).max(1));
+    let base = s.tempo.samples_to_ticks(span.start, s.sample_rate);
+    // A note is drawn at least 2 points wide, so one ending up to 2 points before `vis` may still reach
+    // into it. A note's ends round to the nearest sample, so the window reaches one sample further each
+    // way, then the drawn x decides.
+    let ticks_at = |x: f32, pad: Samples| s.tempo.samples_to_ticks((sample_at(s, tl, x) + pad).max(0), s.sample_rate) - base;
+    let shown = ticks_at(vis.min.x - 2.0, -1)..=ticks_at(vis.max.x, 1);
+    for n in notes.iter().flat_map(|n| n.iter()) {
+        if n.start > *shown.end() || n.start + n.length < *shown.start() {
+            continue;
+        }
+        let a = s.tempo.tick_to_samples(base + n.start, s.sample_rate);
+        let b = s.tempo.tick_to_samples(base + n.start + n.length, s.sample_rate).min(span.end);
+        let nx0 = x_of(s, tl, a);
+        let nx1 = x_of(s, tl, b).max(nx0 + 2.0);
+        if nx1 < vis.min.x || nx0 > vis.max.x {
+            continue;
+        }
+        let y = body_r.max.y - 3.0 - (f32::from(n.pitch.saturating_sub(lo)) / range) * (body_r.height() - 6.0);
+        let nh = ((body_r.height() - 6.0) / range).clamp(1.5, 6.0);
+        let vcol = if crate::theme::is_light() {
+            Color32::from_rgb(20, 20 + n.velocity, 40)
+        } else {
+            wave.gamma_multiply(0.5 + f32::from(n.velocity) / 254.0)
+        };
+        p.rect_filled(
+            Rect::from_min_max(pos2(nx0, y - nh * 0.5), pos2(nx1, y + nh * 0.5)),
+            1.0,
+            if selected { Color32::from_rgb(16, 16, 16) } else { vcol },
+        );
     }
 }
 
