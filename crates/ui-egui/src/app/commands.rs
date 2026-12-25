@@ -39,8 +39,9 @@ impl SoundApp {
     }
 
     /// Shows the section of the slot a plugin went into (`inserted` is the reply of `mix.insert`), so a plugin put in
-    /// the first free slot doesn't land out of sight. A window that shows no inserts at all stays that way.
-    fn show_insert_section(&mut self, inserted: &Value) {
+    /// the first free slot doesn't land out of sight. A window that shows no inserts at all stays that way. A section
+    /// that opened is named on the status line and in the reply (`shown_section`), for the Plugin Browser's own note.
+    fn show_insert_section(&mut self, inserted: &mut Value) {
         if inserted["inserted"].as_array().is_some_and(Vec::is_empty) {
             return;
         }
@@ -48,14 +49,20 @@ impl SoundApp {
         let Some(section) = INSERT_SECTIONS.iter().rfind(|s| s.first <= slot) else { return };
         let hidden = |shown: &[&str]| INSERT_SECTIONS.iter().any(|s| shown.contains(&s.id)) && !shown.contains(&section.id);
         let mix: Vec<&str> = self.ui.mix_views.iter().map(String::as_str).collect();
-        if hidden(&mix) {
+        let mut opened = hidden(&mix);
+        if opened {
             self.ui.mix_views.push(section.id.to_string());
         }
         let edit: Vec<&str> = crate::edit_window::edit_columns(self.engine.session()).iter().map(|c| c.0).collect();
-        if hidden(&edit)
-            && let Err(e) = self.engine.execute(&format!("view.edit_{}", section.id), &serde_json::json!({"value": true}))
-        {
-            log::warn!("showing {}: {e}", section.label);
+        if hidden(&edit) {
+            match self.engine.execute(&format!("view.edit_{}", section.id), &serde_json::json!({"value": true})) {
+                Ok(_) => opened = true,
+                Err(e) => log::warn!("showing {}: {e}", section.label),
+            }
+        }
+        if opened {
+            inserted["shown_section"] = section.id.into();
+            self.ui.say(crate::localized_format!("{section} now shown", section = crate::localization::text(section.label)));
         }
     }
 
@@ -458,7 +465,7 @@ impl SoundApp {
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" | "edit.move_block" => self.announce_clip_move(&v),
                     "edit.trim_block" => self.announce_block_trim(&v),
-                    "mix.insert" => self.show_insert_section(&v),
+                    "mix.insert" => self.show_insert_section(&mut v),
                     "edit.paste" => self.announce_paste(&v),
                     "file.send_to_sibelius" => self.report_sent_score(&v),
                     "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),

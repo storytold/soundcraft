@@ -123,9 +123,11 @@ fn a_plugin_in_a_hidden_section_shows_that_section() {
             assert_eq!(shown(&h).len(), 5, "{window}: only A-E before slot {slot}");
             let reply = h.state_mut().run("mix.insert", json!({"track": vox, "plugin": "gain"})).unwrap();
             assert_eq!(reply["slot"], slot);
+            assert_eq!(reply["shown_section"].is_string(), slot == 5, "{window}: only the sixth plugin opens a section");
             h.run_steps(4);
         }
         assert_eq!(shown(&h), (0..10).collect::<Vec<_>>(), "{window}: the sixth plugin shows F-J too");
+        assert!(h.query_all_by_label("Inserts F-J now shown").count() > 0, "{window}: a screen reader hears that it opened");
         h.state_mut().run("edit.undo", json!({})).unwrap();
         let inserts = &h.state().engine.session().tracks[0].mixer.inserts;
         assert_eq!(inserts.iter().flatten().count(), 5, "{window}: one Undo takes back the plugin");
