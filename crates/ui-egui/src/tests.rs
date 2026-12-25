@@ -252,6 +252,8 @@ fn loop_playback_plays_the_pre_roll_once_then_loops_the_selection() {
     assert!(app.is_playing());
     let first = app.engine.transport.position;
     assert_eq!(first, start - 48_000, "playback starts at the pre-roll point");
+    // Each step plays 0.1 s.
+    let step = i64::from(app.engine.session().sample_rate.hz()) / 10;
     let mut wrapped = false;
     let mut last = first;
     for _ in 0..40 {
@@ -260,6 +262,7 @@ fn loop_playback_plays_the_pre_roll_once_then_loops_the_selection() {
         assert!(pos < end, "no post-roll: the loop goes round at the selection end ({pos})");
         if pos < last {
             wrapped = true;
+            assert!(last + step >= end, "each round plays up to the selection end before it goes round ({last})");
             assert!(pos >= start, "each round starts at the selection, not at the pre-roll point ({pos})");
         }
         if wrapped {
