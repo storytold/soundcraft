@@ -22,7 +22,9 @@ const QUICK: Duration = Duration::from_millis(5);
 pub(crate) struct Watched {
     /// The instance compared: another one starts over.
     generation: Option<u64>,
-    /// The state it had last (hashed), `None` until its window has been open for a moment.
+    /// The state it had last (hashed), `None` until its window has been open for a moment: some
+    /// plugins change their own state when it opens, which is no edit. A preset picked before that
+    /// can't be told from it, and reaches the session with the next read of all plugins.
     known: Option<u64>,
     /// A state that differed when it was last read.
     differs: Option<u64>,
@@ -107,18 +109,20 @@ impl SoundApp {
         if w.rested == Some(self.engine.revision) || now < w.next || (self.engine.transport.recording && w.cost > QUICK) {
             return true;
         }
-        w.rested = Some(self.engine.revision);
         w.next = now + EVERY.max(w.cost * SHARE);
         let held = held(self.engine.session(), key);
         // A plugin set to other values by the session has another state for that reason.
         if held == w.picked || given(self.engine.session(), key) != w.given || driven(self.engine.session(), key) {
+            w.rested = Some(self.engine.revision);
             return true;
         }
         let started = Instant::now();
         let read = p.capture_states_of(&[key]).pop();
         w.cost = started.elapsed();
         w.next = now + EVERY.max(w.cost * SHARE);
+        // (a plugin can refuse for a moment: the same revision is looked at again)
         let Some((_, _, state)) = read else { return true };
+        w.rested = Some(self.engine.revision);
         let read = Some(hashed(&state));
         if read == w.picked {
             changed.push((key.0, key.1, state));
@@ -149,7 +153,8 @@ impl SoundApp {
         let read = p.capture_states_of(&[key]).pop();
         w.cost = started.elapsed();
         w.next = now + EVERY.max(w.cost * SHARE);
-        let Some((_, _, state)) = read else { return !closed };
+        // A plugin can refuse for a moment: the look after its window closed is made later then.
+        let Some((_, _, state)) = read else { return true };
         let read = hashed(&state);
         let (given, driven) = (given(self.engine.session(), key), driven(self.engine.session(), key));
         let Some(known) = w.known else {

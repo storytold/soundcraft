@@ -243,7 +243,50 @@ fn undo_after_the_window_closed_keeps_what_was_picked() {
     assert!(song.brings_back(NEW), "and after Redo");
 }
 
+/// A plugin can refuse to give its settings for a moment, just when they are needed: it is asked again.
+#[test]
+fn a_plugin_that_refused_after_its_window_closed_is_asked_again() {
+    let mut song = Song::new("refused-closing");
+    let refuses = song.can_refuse();
+    song.run(3);
+    song.pick(NEW);
+    refuses.store(true, Ordering::Relaxed);
+    song.window.store(false, Ordering::Relaxed);
+    song.run(15);
+    assert!(!song.modified(), "nothing to store so far");
+    refuses.store(false, Ordering::Relaxed);
+    song.run(15);
+    assert!(song.brings_back(NEW));
+}
+
+#[test]
+fn a_plugin_that_refused_after_an_undo_is_asked_again() {
+    let mut song = Song::new("refused-undo");
+    let refuses = song.can_refuse();
+    song.app.run("track.rename", json!({"track": "Vox", "name": "Lead"})).unwrap();
+    song.run(3);
+    song.pick(NEW);
+    song.run(15);
+    song.window.store(false, Ordering::Relaxed);
+    song.run(15);
+    refuses.store(true, Ordering::Relaxed);
+    assert!(song.app.engine.undo());
+    song.run(15);
+    assert_eq!(song.stored(), Some(state(OLD)), "nothing to store so far");
+    refuses.store(false, Ordering::Relaxed);
+    song.run(15);
+    assert!(song.brings_back(NEW));
+}
+
 impl Song {
+    /// While the switch is on, the plugin gives no settings.
+    fn can_refuse(&self) -> Arc<AtomicBool> {
+        let refuses = Arc::new(AtomicBool::new(false));
+        let (refuse, holds) = (Arc::clone(&refuses), Arc::clone(&self.holds));
+        self.read_with(move || (!refuse.load(Ordering::Relaxed)).then(|| holds.lock().unwrap().clone()));
+        refuses
+    }
+
     fn stored(&self) -> Option<Vec<u8>> {
         self.app.engine.session().track(self.vox)?.mixer.inserts[0].as_ref()?.state_bytes()
     }
