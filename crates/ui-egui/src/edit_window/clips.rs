@@ -579,13 +579,10 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
                     }
                 }
             } else {
-                text_pill(
+                missing_pill(
                     &painter.with_clip_rect(painter.clip_rect().intersect(body_r)),
-                    body_r.center(),
-                    Align2::CENTER_CENTER,
+                    body_r,
                     crate::localization::text("media offline").to_owned(),
-                    regular(10.0),
-                    Color32::WHITE,
                 );
             }
         }
@@ -870,12 +867,22 @@ pub(super) const PILL_BG: Color32 = Color32::from_black_alpha(150);
 /// The FX mark's pale yellow, light enough for 4.5:1 on the pill.
 pub(super) const FX_MARK: Color32 = Color32::from_rgb(255, 240, 150);
 
+/// Says in the middle of `body` that a clip's file is missing, on the theme's red so it stands out from the clip.
+pub(crate) fn missing_pill(painter: &egui::Painter, body: Rect, text: String) {
+    let t = Tokens::current();
+    pill(painter, body.center(), Align2::CENTER_CENTER, text, regular(10.0), t.missing_text, t.missing);
+}
+
 /// `text` in `ink` on a dark pill like the name's, placed by `align` at `at`, so it reads on any
 /// clip body.
-fn text_pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, font: egui::FontId, ink: Color32) {
+pub(crate) fn text_pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, font: egui::FontId, ink: Color32) {
+    pill(painter, at, align, text, font, ink, PILL_BG);
+}
+
+fn pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, font: egui::FontId, ink: Color32, ground: Color32) {
     let galley = painter.layout_no_wrap(text, font, ink);
     let rect = align.anchor_size(at, galley.size() + vec2(2.0 * PILL_PAD, 2.0));
-    painter.rect_filled(rect, CornerRadius::same(3), PILL_BG);
+    painter.rect_filled(rect, CornerRadius::same(3), ground);
     painter.galley(rect.center() - galley.size() * 0.5, galley, ink);
 }
 

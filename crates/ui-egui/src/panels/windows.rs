@@ -300,7 +300,9 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.label(egui::RichText::new(n.start.to_string()).font(mono(11.0)));
                     ui.label(soundcraft_midi::note_name(n.pitch));
                     let mut v = i64::from(n.velocity);
-                    let velocity = ui.add(egui::DragValue::new(&mut v).range(1..=127)).accessible_name(crate::localization::text("Note velocity"));
+                    let velocity = ui
+                        .add(crate::widgets::value_box(egui::DragValue::new(&mut v)).range(1..=127))
+                        .accessible_name(crate::localization::text("Note velocity"));
                     let step = || format!("event_velocity:{}:{i}", cid.0);
                     if velocity.changed() {
                         let params = json!({"clip": cid.0, "index": i, "velocity": v});
@@ -654,7 +656,7 @@ fn chosen_device<'a>(devices: &'a [DeviceInfo], name: Option<&str>) -> Option<&'
 fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<String>, devices: &[DeviceInfo]) {
     let default = devices.iter().find(|d| d.is_default).map_or_else(|| crate::localization::text("none").to_string(), |d| d.name.clone());
     let shown = value.clone().unwrap_or_else(|| crate::localized_format!("Default ({default})", default = default));
-    let combo = egui::ComboBox::from_id_salt(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
+    let combo = crate::widgets::value_box(egui::ComboBox::from_id_salt(id)).width(300.0).selected_text(shown).show_ui(ui, |ui| {
         ui.selectable_value(value, None, crate::localized_format!("Default ({default})", default = default));
         for d in devices {
             ui.selectable_value(value, Some(d.name.clone()), format!("{} ({} ch)", d.name, d.max_channels));
@@ -669,7 +671,7 @@ fn number_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<u32>
         || crate::localization::text("Device default").to_string(),
         |v| crate::localized_format!("{v} {unit}", v = v, unit = crate::localization::text(unit)),
     );
-    let combo = egui::ComboBox::from_id_salt(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
+    let combo = crate::widgets::value_box(egui::ComboBox::from_id_salt(id)).width(300.0).selected_text(shown).show_ui(ui, |ui| {
         ui.selectable_value(value, None, crate::localization::text("Device default"));
         for v in options {
             ui.selectable_value(value, Some(*v), crate::localized_format!("{v} {unit}", v = v, unit = crate::localization::text(unit)));
@@ -690,7 +692,7 @@ fn disk_cache_row(app: &mut SoundApp, ui: &mut egui::Ui) {
     let name = crate::localization::text("Memory for files played from disk");
     ui.horizontal(|ui| {
         ui.label(name);
-        let combo = egui::ComboBox::from_id_salt("disk_cache").width(90.0).selected_text(size(now)).show_ui(ui, |ui| {
+        let combo = crate::widgets::value_box(egui::ComboBox::from_id_salt("disk_cache")).width(90.0).selected_text(size(now)).show_ui(ui, |ui| {
             for mb in [256, 512, 1024, 2048, 4096, 8192, 16384, 32768] {
                 ui.selectable_value(&mut limit, mb, size(mb));
             }
@@ -850,7 +852,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             let system_label = ui.label(crate::localization::text("Audio system"));
             let def = systems.iter().find(|s| s.is_default).map_or("none".to_string(), |s| s.name.clone());
             let shown = draft.system.clone().unwrap_or_else(|| crate::localized_format!("Default ({default})", default = def));
-            let system = egui::ComboBox::from_id_salt("pe-system").width(300.0).selected_text(shown).show_ui(ui, |ui| {
+            let system = crate::widgets::value_box(egui::ComboBox::from_id_salt("pe-system")).width(300.0).selected_text(shown).show_ui(ui, |ui| {
                 let before = draft.system.clone();
                 ui.selectable_value(&mut draft.system, None, crate::localized_format!("Default ({default})", default = def));
                 for s in systems.iter() {
@@ -1245,8 +1247,9 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
         let main = app.engine.session().main_format();
         ui.horizontal(|ui| {
             let main_label = ui.label(crate::localization::text("Main output"));
-            let format =
-                egui::ComboBox::from_id_salt("main_output_format").selected_text(crate::localization::text(main.label())).show_ui(ui, |ui| {
+            let format = crate::widgets::value_box(egui::ComboBox::from_id_salt("main_output_format"))
+                .selected_text(crate::localization::text(main.label()))
+                .show_ui(ui, |ui| {
                     for f in soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=16).contains(&f.channels())) {
                         if ui.selectable_label(f == main, crate::localization::text(f.label())).clicked() && f != main {
                             let _ = io_run(app, ui.ctx(), "setup.main_format", json!({"format": f.label()}));
@@ -1409,7 +1412,7 @@ fn lfe_lowpass_row(app: &mut SoundApp, ui: &mut egui::Ui, main: soundcraft_model
     let name = |hz: f32| if hz == 0.0 { crate::localization::text("Off").to_string() } else { lfe_corner_label(hz) };
     ui.horizontal(|ui| {
         let label = ui.label(crate::localization::text("LFE low-pass"));
-        let choice = egui::ComboBox::from_id_salt("lfe_lowpass").selected_text(name(now)).show_ui(ui, |ui| {
+        let choice = crate::widgets::value_box(egui::ComboBox::from_id_salt("lfe_lowpass")).selected_text(name(now)).show_ui(ui, |ui| {
             // The usual corners, and the session's own if a command set another.
             let mut corners = vec![0.0, 80.0, 120.0];
             if !corners.contains(&now) {

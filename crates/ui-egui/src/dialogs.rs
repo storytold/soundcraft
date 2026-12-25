@@ -915,7 +915,7 @@ fn import_folder(app: &mut SoundApp, ui: &mut egui::Ui) -> Option<std::path::Pat
         return None;
     }
     let shown = chosen.as_ref().map_or_else(|| text("The session's folder").to_owned(), |f| f.display().to_string());
-    egui::ComboBox::from_label(text("Copy to")).selected_text(shown).width(300.0).truncate().show_ui(ui, |ui| {
+    crate::widgets::value_box(egui::ComboBox::from_label(text("Copy to"))).selected_text(shown).width(300.0).truncate().show_ui(ui, |ui| {
         ui.selectable_value(chosen, None, text("The session's folder"));
         for folder in folders {
             ui.selectable_value(chosen, Some(folder.clone()), folder.display().to_string());
@@ -931,7 +931,7 @@ fn import_folder(_: &mut SoundApp, _: &mut egui::Ui) -> Option<std::path::PathBu
 
 fn bit_depth_combo(ui: &mut egui::Ui, bit_depth: &mut String) {
     let selected = crate::localized_format!("{b}-bit", b = bit_depth);
-    egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(selected).show_ui(ui, |ui| {
+    crate::widgets::value_box(egui::ComboBox::from_label(crate::localization::text("Bit Depth"))).selected_text(selected).show_ui(ui, |ui| {
         for b in ["16", "24", "32f"] {
             ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
         }
@@ -1355,7 +1355,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 Dialog::Bounce { path, format, bit_depth, sample_rate, normalize, dither } => {
                     bounce_file_row(app, ui, path, format);
                     ui.horizontal(|ui| {
-                        egui::ComboBox::from_label(crate::localization::text("Format")).selected_text(format.container().name()).show_ui(ui, |ui| {
+                        crate::widgets::value_box(egui::ComboBox::from_label(crate::localization::text("Format"))).selected_text(format.container().name()).show_ui(ui, |ui| {
                             for &f in EncodeFormat::ALL {
                                 ui.selectable_value(format, f, f.container().name());
                             }
@@ -1364,14 +1364,14 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     });
                     ui.horizontal(|ui| {
                         let label = ui.label(crate::localization::text("Sample Rate"));
-                        let presets = egui::ComboBox::from_id_salt("bounce_sample_rate").selected_text(format!("{sample_rate} Hz")).show_ui(ui, |ui| {
+                        let presets = crate::widgets::value_box(egui::ComboBox::from_id_salt("bounce_sample_rate")).selected_text(format!("{sample_rate} Hz")).show_ui(ui, |ui| {
                             for rate in soundcraft_time::SampleRate::COMMON {
                                 ui.selectable_value(sample_rate, rate, format!("{rate} Hz"));
                             }
                         });
                         presets.response.labelled_by(label.id);
                         let custom = ui.label(crate::localization::text("Custom"));
-                        ui.add(egui::DragValue::new(sample_rate).range(8_000..=768_000).suffix(" Hz")).labelled_by(custom.id);
+                        ui.add(crate::widgets::value_box(egui::DragValue::new(sample_rate)).range(8_000..=768_000).suffix(" Hz")).labelled_by(custom.id);
                     });
                     crate::widgets::checkbox(ui, normalize, crate::localization::text("Normalize to -0.1 dBFS"));
                     // 32-bit float keeps every sample as it is: there is nothing to dither. Disabled in place, not in a
@@ -1580,15 +1580,15 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 Dialog::Loop { by, count, length, format, start, filled } => {
                     let s = app.engine.session();
                     ui.horizontal(|ui| {
-                        let count_label = ui.radio_value(by, LoopBy::Count, crate::localization::text("Number of Loops"));
-                        ui.add_enabled(*by == LoopBy::Count, egui::DragValue::new(count).range(1..=1000)).labelled_by(count_label.id);
+                        let count_label = crate::widgets::radio_value(ui, by, LoopBy::Count, crate::localization::text("Number of Loops"));
+                        ui.add_enabled(*by == LoopBy::Count, crate::widgets::value_box(egui::DragValue::new(count)).range(1..=1000)).labelled_by(count_label.id);
                     });
                     ui.horizontal(|ui| {
-                        let length_label = ui.radio_value(by, LoopBy::Length, crate::localization::text("Loop Length"));
+                        let length_label = crate::widgets::radio_value(ui, by, LoopBy::Length, crate::localization::text("Loop Length"));
                         ui.add_enabled(*by == LoopBy::Length, egui::TextEdit::singleline(length).desired_width(140.0)).labelled_by(length_label.id);
                         ui.label(crate::localization::text(format.label()));
                     });
-                    ui.radio_value(by, LoopBy::Fill, crate::localization::text("Loop Until End of Session or Next Clip"));
+                    crate::widgets::radio_value(ui, by, LoopBy::Fill, crate::localization::text("Loop Until End of Session or Next Clip"));
                     let params = loop_params(s, *by, *count, length, *format, *start, filled);
                     if buttons_enabled(ui, "OK", enter, params.is_some()) {
                         action = params.map(|p| ("clip.loop".into(), p));
@@ -1904,7 +1904,7 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
         ui.ctx().memory(|m| m.data.get_temp::<(String, Vec<bool>)>(shown_key)).filter(|(_, was)| was.as_slice() == &*flags).map(|(n, _)| n);
     let mut chosen = None;
     // The folder is read when the list opens and kept while it stays open, not every frame.
-    let open = egui::ComboBox::from_label(crate::localization::text("Attribute preset"))
+    let open = crate::widgets::value_box(egui::ComboBox::from_label(crate::localization::text("Attribute preset")))
         .selected_text(shown.clone().unwrap_or_else(|| crate::localization::text("None").to_owned()))
         .show_ui(ui, |ui| {
             let names: Vec<String> = ui.ctx().memory(|m| m.data.get_temp(list_key)).unwrap_or_else(|| attribute_preset_names(&dir));
@@ -2075,7 +2075,7 @@ fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: 
             canceled = true;
             ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::unique("dlg_cancel"), true));
         }
-        let b = egui::Button::new(egui::RichText::new(crate::localization::text(ok)).strong()).fill(Tokens::current().accent);
+        let b = crate::widgets::primary_button(crate::localization::text(ok));
         let r = ui.add_enabled(ready, b);
         if focus {
             r.request_focus();

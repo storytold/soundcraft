@@ -191,7 +191,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     let current=state.compositions.iter().find(|(_,id)|*id==state.composition).map_or("Choose one…".to_string(),|(n,_)|n.clone());
                     // Locked while analyzing, so a finished analysis always matches the selection.
                     ui.add_enabled_ui(state.busy.is_none(),|ui|{
-                        egui::ComboBox::from_id_salt("aaf_composition").selected_text(current).show_ui(ui,|ui|{
+                        crate::widgets::value_box(egui::ComboBox::from_id_salt("aaf_composition")).selected_text(current).show_ui(ui,|ui|{
                             for (name,id) in &state.compositions {
                                 if ui.selectable_label(state.composition==*id,format!("{name}  ({id})")).clicked() { state.composition=id.clone(); state.preview=None; }
                             }
@@ -237,8 +237,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.add_space(8.0);
                     ui.group(|ui| {
                         ui.label(RichText::new("Timecode Mapping").strong());
-                        ui.radio_value(&mut state.absolute,true,"Maintain absolute timecode");
-                        ui.radio_value(&mut state.absolute,false,"Relative to session start");
+                        crate::widgets::radio_value(ui, &mut state.absolute,true,"Maintain absolute timecode");
+                        crate::widgets::radio_value(ui, &mut state.absolute,false,"Relative to session start");
                         ui.horizontal(|ui|{let label=ui.label("Offset (samples)");ui.add(egui::TextEdit::singleline(&mut state.offset).desired_width(110.0)).labelled_by(label.id);});
                         ui.small(format!("Destination: {} Hz • {} fps",app.engine.session().sample_rate.hz(),app.engine.session().frame_rate.label()));
                         ui.small("An empty destination adopts the source rate and timecode. No sample-rate conversion.");

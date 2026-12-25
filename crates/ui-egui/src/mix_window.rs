@@ -121,7 +121,7 @@ pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
 }
 
 /// How much lighter a strip's body is at its top than at its foot: it is a gradient between the two.
-const BODY_SHADE: f32 = 0.06;
+pub(crate) const BODY_SHADE: f32 = 0.06;
 /// The least height of a strip's body before its controls are measured.
 const MIN_STRIP_H: f32 = 560.0;
 /// How far in from the strips' edges the outermost frame's line runs, and how much further in each nested frame's
