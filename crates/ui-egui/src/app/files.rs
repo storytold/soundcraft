@@ -231,6 +231,9 @@ impl SoundApp {
                         n = n
                     ),
                 };
+                if let Some(u) = &left.unanswered {
+                    status = format!("{status} {}", super::unanswered_note(u));
+                }
                 if let Some(why) = keep_plan {
                     use soundcraft_engine::autosave::PlanKept;
                     let kept = match why {

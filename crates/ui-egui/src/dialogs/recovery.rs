@@ -19,6 +19,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let age = left.saved.elapsed().map_or_else(|_| crate::localization::text("recently").to_owned(), |d| ago(d.as_secs()));
             let what = crate::localization::text(if left.recording { "unsaved changes and an unfinished recording" } else { "unsaved changes" });
             ui.label(crate::localized_format!("“{name}” has {what} from an earlier run, autosaved {age}.", name = left.name, what = what, age = age));
+            if let Some(u) = &left.unanswered {
+                ui.label(crate::app::unanswered_note(u));
+            }
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button(crate::localization::text("Discard")).clicked() {

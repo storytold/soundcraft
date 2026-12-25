@@ -4,7 +4,7 @@
 use crate::io::{Recording, followed_from, name_part, open_session_linked, sanitize_name, take_file, take_header, take_part};
 use crate::{Engine, EngineError, Result};
 use craft_audio::{BitDepth, EncodeOptions};
-use soundcraft_model::{Session, SourceAudio, SourceId};
+use soundcraft_model::{Session, SourceAudio, SourceId, TrackId};
 use soundcraft_time::MAX_POSITION;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -20,6 +20,8 @@ const ORIGIN_LEN: &str = "origin-length";
 /// The [`Anchor`]s of the snapshot in the folder and the one written before it.
 const LINKS: &str = "links";
 const LOCK: &str = "lock";
+/// The [`Unanswered`] plugin a recovery copy was written for.
+const UNANSWERED: &str = "unanswered-plugin.json";
 /// The plan of a recording still running when the folder was written.
 const RECORDING: &str = "recording.json";
 /// The folders that recording's session has recorded into since it started: saving the session
@@ -28,6 +30,8 @@ const TAKE_FOLDERS: &str = "take-folders.json";
 /// While changes keep coming, the newest is written at most this often.
 const INTERVAL: Duration = Duration::from_secs(1);
 const STOPPED: &str = "the autosave thread stopped";
+/// How long a plugin may take to give its settings before the session is copied for recovery.
+const ANSWER_TIME: Duration = Duration::from_secs(10);
 
 /// Writes autosaves on a thread of its own, so the UI never waits on the disk.
 pub struct Autosaver {
@@ -36,8 +40,120 @@ pub struct Autosaver {
     failure: Arc<Mutex<Option<String>>>,
 }
 
+/// A plugin that didn't give its settings when a recovery copy was written.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Unanswered {
+    /// Its name.
+    pub plugin: String,
+    /// The name of its track.
+    pub track: String,
+    /// Other plugins hadn't given theirs by then either: changes made in their windows may be missing as well.
+    #[serde(default)]
+    pub others: bool,
+}
+
+/// The slot of a plugin: its track and insert slot (`soundcraft_mix::INSTRUMENT_SLOT` for the instrument).
+type Slot = (TrackId, usize);
+
+/// The plugins' settings being read on the main thread, which a plugin can hold up for good: then the [`Autosaver`]
+/// writes what is known so far as a recovery copy. The one who reads says before each plugin that it asks it, and after
+/// it what came.
+pub struct SettingsRead(Arc<Mutex<Reading>>);
+
+#[derive(Default)]
+struct Reading {
+    /// The session to copy, until the read is over.
+    session: Option<Arc<Session>>,
+    origin: Option<String>,
+    recording: Option<Recording>,
+    /// Values of instruments' parameters the session doesn't hold yet.
+    params: Vec<(TrackId, String, f32)>,
+    /// The plugin being asked (its slot and name), and since when.
+    asking: Option<(Slot, String, Instant)>,
+    /// What came so far.
+    read: Vec<(Slot, Vec<u8>)>,
+    /// A recovery copy was made.
+    copied: bool,
+}
+
+impl SettingsRead {
+    /// The plugin called `name` in `slot` is asked for its settings now.
+    pub fn asking(&self, slot: (TrackId, usize), name: &str) {
+        self.lock().asking = Some((slot, name.to_owned(), Instant::now()));
+    }
+
+    /// The plugin asked last came back, with its settings unless it has none to give.
+    pub fn answered(&self, settings: Option<Vec<u8>>) {
+        let mut r = self.lock();
+        if let (Some((slot, ..)), Some(settings)) = (r.asking.take(), settings) {
+            r.read.push((slot, settings));
+        }
+    }
+
+    /// Every plugin came back: what they gave, and whether a recovery copy was made meanwhile. No copy is made from here
+    /// on, and the session isn't held any longer.
+    pub fn finish(self) -> (Vec<(TrackId, usize, Vec<u8>)>, bool) {
+        let done = std::mem::take(&mut *self.lock());
+        (done.read.into_iter().map(|((track, slot), settings)| (track, slot, settings)).collect(), done.copied)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Reading> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for SettingsRead {
+    /// A read that ended early (a panic) isn't watched any longer, or its older session would be written later.
+    fn drop(&mut self) {
+        *self.lock() = Reading::default();
+    }
+}
+
+impl Reading {
+    /// The session with the settings read so far. The others keep the last ones it holds.
+    fn copy(&self) -> Option<Session> {
+        let mut s = Session::clone(self.session.as_ref()?);
+        for (track, param, value) in &self.params {
+            if let Some(i) = s.track_mut(*track).and_then(|t| t.instrument.as_mut()) {
+                i.params.insert(param.clone(), *value);
+            }
+        }
+        for ((track, slot), settings) in &self.read {
+            if settings.len() <= soundcraft_model::b64::MAX_DECODED_BYTES
+                && let Some(i) = crate::cmd::insert_mut(&mut s, *track, (*slot != soundcraft_mix::INSTRUMENT_SLOT).then_some(*slot))
+            {
+                i.set_state_bytes(settings);
+            }
+        }
+        Some(s)
+    }
+
+    /// Whether hosted plugins of `s` besides the one in `asked` gave no settings so far.
+    fn unread(&self, s: &Session, asked: Slot) -> bool {
+        s.tracks.iter().any(|t| {
+            let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(slot, i)| Some((slot, i.as_ref()?)));
+            let instrument = t.instrument.as_ref().map(|i| (soundcraft_mix::INSTRUMENT_SLOT, i));
+            inserts.chain(instrument).any(|(slot, i)| {
+                let slot = (t.id, slot);
+                soundcraft_mix::is_third_party(&i.plugin) && slot != asked && !self.read.iter().any(|(read, _)| *read == slot)
+            })
+        })
+    }
+}
+
+/// What the writer has to write: the session, the file it was opened from, the recording running in it, and the plugin
+/// this copy is made for, if any.
+struct Snapshot {
+    session: Arc<Session>,
+    origin: Option<String>,
+    recording: Option<Recording>,
+    unanswered: Option<Unanswered>,
+}
+
 enum Job {
     Write(Arc<Session>, Option<String>, Option<Recording>),
+    /// Plugins are being asked for their settings.
+    Watch(Arc<Mutex<Reading>>),
     /// Done with the session's folder: keep it for the next launch, or delete it.
     Close(bool),
     Flush(Sender<std::result::Result<(), String>>),
@@ -46,10 +162,24 @@ enum Job {
 impl Autosaver {
     /// A writer for autosave folders under `root`.
     pub fn new(root: PathBuf) -> Autosaver {
+        Autosaver::with_answer_time(root, ANSWER_TIME)
+    }
+
+    /// As [`Autosaver::new`], giving a plugin `answer_time` to give its settings (see [`Autosaver::watch`]).
+    pub fn with_answer_time(root: PathBuf, answer_time: Duration) -> Autosaver {
         let (tx, rx) = channel();
         let failure = Arc::new(Mutex::new(None));
-        let writer =
-            Writer { root, failure: Arc::clone(&failure), folder: None, pending: None, take_folders: Vec::new(), last: None, written: Ok(()) };
+        let writer = Writer {
+            root,
+            failure: Arc::clone(&failure),
+            folder: None,
+            pending: None,
+            take_folders: Vec::new(),
+            last: None,
+            written: Ok(()),
+            answer_time,
+            reading: None,
+        };
         let thread = std::thread::Builder::new().name("soundcraft-autosave".into()).spawn(move || writer.run(&rx));
         if let Err(e) = &thread {
             report(&failure, format!("{STOPPED}: {e}"));
@@ -61,6 +191,21 @@ impl Autosaver {
     /// recording running in it.
     pub fn write(&self, session: Arc<Session>, origin: Option<String>, recording: Option<Recording>) {
         self.send(Job::Write(session, origin, recording));
+    }
+
+    /// The plugins of `session` are asked for their settings from now on. When one takes too long, the session is written
+    /// to its autosave folder as [`Autosaver::write`] would, with the settings read so far and `params`, values of
+    /// instruments' parameters it doesn't hold yet; [`Leftover::unanswered`] names the plugin.
+    pub fn watch(
+        &self,
+        session: Arc<Session>,
+        origin: Option<String>,
+        recording: Option<Recording>,
+        params: Vec<(TrackId, String, f32)>,
+    ) -> SettingsRead {
+        let reading = Arc::new(Mutex::new(Reading { session: Some(session), origin, recording, params, ..Default::default() }));
+        self.send(Job::Watch(Arc::clone(&reading)));
+        SettingsRead(reading)
     }
 
     /// Done with the open session's folder: keep it for the next launch, or delete it.
@@ -109,12 +254,15 @@ struct Writer {
     /// The open session's folder.
     folder: Option<Autosave>,
     /// The newest session not written yet.
-    pending: Option<(Arc<Session>, Option<String>, Option<Recording>)>,
+    pending: Option<Snapshot>,
     /// Where the takes of the recording still running can be (see [`TAKE_FOLDERS`]).
     take_folders: Vec<PathBuf>,
     last: Option<Instant>,
     /// How the newest write into the open folder went, for `Flush`.
     written: std::result::Result<(), String>,
+    answer_time: Duration,
+    /// The settings being read, and the plugin the last recovery copy was made for.
+    reading: Option<(Arc<Mutex<Reading>>, Option<Slot>)>,
 }
 
 impl Writer {
@@ -124,17 +272,16 @@ impl Writer {
                 (None, _) => Duration::MAX,
                 (Some(_), last) => last.map_or(Duration::ZERO, |t| INTERVAL.saturating_sub(t.elapsed())),
             };
+            let wait = wait.min(self.copy_unanswered());
             match jobs.recv_timeout(wait) {
                 Ok(Job::Write(session, origin, recording)) => {
                     // Noted for every change handed over, as only the newest of them is written.
                     if recording.is_some() {
-                        let folder = take_folder(&self.root, &session.name, origin.as_deref());
-                        if !self.take_folders.contains(&folder) {
-                            self.take_folders.push(folder);
-                        }
+                        self.note_take_folder(&session.name, origin.as_deref());
                     }
-                    self.pending = Some((session, origin, recording));
+                    self.pending = Some(Snapshot { session, origin, recording, unanswered: None });
                 }
+                Ok(Job::Watch(reading)) => self.reading = Some((reading, None)),
                 Ok(Job::Flush(reply)) => {
                     self.write_pending();
                     let _ = reply.send(self.written.clone());
@@ -152,7 +299,8 @@ impl Writer {
                         a.discard();
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => self.write_pending(),
+                Err(RecvTimeoutError::Timeout) if self.last.is_none_or(|t| t.elapsed() >= INTERVAL) => self.write_pending(),
+                Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     self.write_pending();
                     return;
@@ -161,8 +309,54 @@ impl Writer {
         }
     }
 
+    fn note_take_folder(&mut self, name: &str, origin: Option<&str>) {
+        let folder = take_folder(&self.root, name, origin);
+        if !self.take_folders.contains(&folder) {
+            self.take_folders.push(folder);
+        }
+    }
+
+    /// Writes a recovery copy when a plugin asked for its settings has taken too long, once for each such plugin.
+    /// Returns when to look again.
+    fn copy_unanswered(&mut self) -> Duration {
+        let Some((reading, copied_for)) = &mut self.reading else { return Duration::MAX };
+        let mut r = reading.lock().unwrap_or_else(PoisonError::into_inner);
+        if r.session.is_none() {
+            drop(r);
+            self.reading = None;
+            return Duration::MAX;
+        }
+        let Some((slot, plugin, since)) = &r.asking else { return self.answer_time };
+        let left = self.answer_time.saturating_sub(since.elapsed());
+        if *copied_for == Some(*slot) || !left.is_zero() {
+            return if left.is_zero() { self.answer_time } else { left };
+        }
+        *copied_for = Some(*slot);
+        let (slot, plugin) = (*slot, plugin.clone());
+        let Some(session) = r.copy() else { return self.answer_time };
+        let others = r.unread(&session, slot);
+        let (origin, recording) = (r.origin.clone(), r.recording.clone());
+        // From here on the main thread sees that there is a copy to replace, once it goes on.
+        r.copied = true;
+        drop(r);
+        let track = session.track(slot.0).map(|t| t.name.clone()).unwrap_or_default();
+        log::warn!("the plugin {plugin} on {track} hasn't given its settings: writing a recovery copy of “{}”", session.name);
+        if recording.is_some() {
+            self.note_take_folder(&session.name, origin.as_deref());
+        }
+        self.pending = Some(Snapshot { session: Arc::new(session), origin, recording, unanswered: Some(Unanswered { plugin, track, others }) });
+        self.write_pending();
+        if self.written.is_err()
+            && let Some((_, copied_for)) = &mut self.reading
+        {
+            // Tried again after the same time: the plugin may never answer, and the disk may be back by then.
+            *copied_for = None;
+        }
+        self.answer_time
+    }
+
     fn write_pending(&mut self) {
-        let Some((session, origin, recording)) = self.pending.take() else { return };
+        let Some(Snapshot { session, origin, recording, unanswered }) = self.pending.take() else { return };
         self.last = Some(Instant::now());
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             if self.folder.is_none() {
@@ -186,7 +380,18 @@ impl Writer {
                     report(&self.failure, err.to_string());
                 }
             }
-            a.write(&session, origin.as_deref(), recording.as_ref())?;
+            // The name of the plugin is there before the copy it belongs to, and goes after it is replaced.
+            if let Some(u) = &unanswered {
+                let u = serde_json::to_string(u).map_err(|err| EngineError::Io(err.to_string()))?;
+                if let Err(err) = write_atomically(&a.dir.join(UNANSWERED), u.as_bytes()) {
+                    log::warn!("{err}");
+                }
+            }
+            let wrote = a.write(&session, origin.as_deref(), recording.as_ref());
+            if unanswered.is_none() || wrote.is_err() {
+                let _ = std::fs::remove_file(a.dir.join(UNANSWERED));
+            }
+            wrote?;
             // Only now, and only when no plan is left on disk: until then it still needs them.
             if recording.is_none() && !a.recording {
                 self.take_folders.clear();
@@ -511,6 +716,8 @@ pub struct Leftover {
     pub saved: SystemTime,
     /// A recording was still running in it.
     pub recording: bool,
+    /// The plugin that didn't give its settings, when this was written because of it: they may be out of date.
+    pub unanswered: Option<Unanswered>,
 }
 
 /// Leftover autosaves under `root`, newest first: folders no open session holds, written after the
@@ -535,7 +742,8 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
         match saved {
             Ok(saved) if recording || origin_saved.is_none_or(|o| saved > o) => {
                 let name = saved_name(&dir.join(SESSION)).unwrap_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
-                out.push(Leftover { dir, name, origin, saved, recording });
+                let unanswered = std::fs::read(dir.join(UNANSWERED)).ok().and_then(|u| serde_json::from_slice(&u).ok());
+                out.push(Leftover { dir, name, origin, saved, recording, unanswered });
             }
             // Without its path: it names the session and the user's account.
             Err(err) if err.kind() != std::io::ErrorKind::NotFound || !holds_no_work(&dir) => {
@@ -556,8 +764,8 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
 }
 
 /// The autosave folder `dir`, which has no session file, is certain to hold no work: only the files
-/// that say which session it was for and where its takes were going, and no audio. Anything else
-/// counts as work, such as the `session.tmp` a crash leaves just before it becomes the session
+/// that say which session it was for, where its takes were going and which plugin stopped
+/// answering, and no audio. Anything else counts as work, such as the `session.tmp` a crash leaves just before it becomes the session
 /// file, and so does a folder that can't be listed.
 fn holds_no_work(dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else { return false };
@@ -565,9 +773,19 @@ fn holds_no_work(dir: &Path) -> bool {
         let Ok(entry) = entry else { return false };
         let name = entry.file_name();
         let empty = match name.to_str() {
-            Some(LOCK | ORIGIN | ORIGIN_LEN | LINKS | TAKE_FOLDERS | "origin.tmp" | "origin-length.tmp" | "links.tmp" | "take-folders.tmp") => {
-                entry.file_type().is_ok_and(|t| t.is_file())
-            }
+            Some(
+                LOCK
+                | ORIGIN
+                | ORIGIN_LEN
+                | LINKS
+                | TAKE_FOLDERS
+                | UNANSWERED
+                | "origin.tmp"
+                | "origin-length.tmp"
+                | "links.tmp"
+                | "take-folders.tmp"
+                | "unanswered-plugin.tmp",
+            ) => entry.file_type().is_ok_and(|t| t.is_file()),
             Some("Audio Files") => std::fs::read_dir(entry.path()).is_ok_and(|mut files| files.next().is_none()),
             _ => false,
         };
@@ -618,6 +836,9 @@ pub enum PlanKept {
 /// the original plan, and why. Its mount point can exist even while its drive is away, and the
 /// drive can go between repairing a take and reading it to place it.
 pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<String>, Option<PlanKept>)> {
+    if let Some(u) = &left.unanswered {
+        log::warn!("recovering “{}”: the plugin {} on {} didn't give its settings, so they may be out of date", left.name, u.plugin, u.track);
+    }
     let mut r = Engine::default();
     #[cfg(any(unix, windows))]
     {
@@ -1553,6 +1774,7 @@ mod tests {
             origin: origin.to_str().map(str::to_owned),
             saved: SystemTime::now(),
             recording: false,
+            unanswered: None,
         };
         assert!(recover(&mut recovered, &left).unwrap().is_empty());
         assert_eq!(recovered.session().sources[0].path, "Audio Files/Take.wav");
@@ -2516,7 +2738,7 @@ mod tests {
             }
             // The writer thread reports it as it reports any failed autosave.
             let failure = Arc::new(Mutex::new(None));
-            let pending = Some((e.session_arc(), None, None));
+            let pending = Some(Snapshot { session: e.session_arc(), origin: None, recording: None, unanswered: None });
             let mut w = Writer {
                 root: dir.0.join("Writer"),
                 failure: Arc::clone(&failure),
@@ -2525,6 +2747,8 @@ mod tests {
                 take_folders: Vec::new(),
                 last: None,
                 written: Ok(()),
+                answer_time: ANSWER_TIME,
+                reading: None,
             };
             w.write_pending();
             let reported = failure.lock().unwrap().take().unwrap_or_default();
@@ -2782,10 +3006,165 @@ mod tests {
         for file in std::fs::read_dir(cut_off.join("Audio Files")).unwrap() {
             std::fs::remove_file(file.unwrap().path()).unwrap();
         }
-        for file in ["origin.tmp", "links.tmp", TAKE_FOLDERS, "take-folders.tmp"] {
+        for file in ["origin.tmp", "links.tmp", TAKE_FOLDERS, "take-folders.tmp", UNANSWERED, "unanswered-plugin.tmp"] {
             std::fs::write(cut_off.join(file), "").unwrap();
         }
         assert!(leftovers(&root.0).is_empty());
         assert!(!started.exists() && !cut_off.exists());
+    }
+
+    /// Two plugins, `a` with settings the song hasn't got yet, and `b`.
+    fn asked(dir: &Path) -> (Engine, PathBuf, [(TrackId, usize); 2]) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+        for slot in 0..2 {
+            e.execute("mix.insert", &json!({"track": t.0, "slot": slot, "plugin": "gain"})).unwrap();
+            e.execute("mix.insert_state", &json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(b"last known")})).unwrap();
+        }
+        let song = dir.join("Song.scraft");
+        e.execute("session.save_as", &json!({"path": song})).unwrap();
+        (e, song, [(t, 0), (t, 1)])
+    }
+
+    fn settings(e: &Engine, (track, slot): (TrackId, usize)) -> Vec<u8> {
+        e.session().track(track).unwrap().mixer.inserts[slot].as_ref().unwrap().state_bytes().unwrap()
+    }
+
+    fn wait_for(what: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !what() {
+            assert!(start.elapsed() < Duration::from_secs(20), "it never came");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Files of that name in the folders under `root`.
+    fn named(root: &Path, name: &str) -> usize {
+        std::fs::read_dir(root).into_iter().flatten().flatten().filter(|d| d.path().join(name).is_file()).count()
+    }
+
+    #[test]
+    fn a_plugin_that_never_answers_leaves_a_recovery_copy_and_the_song_alone() {
+        let dir = folder("never-answers");
+        let (root, (e, song, [a, b])) = (dir.join("Autosave"), asked(&dir));
+        let before = std::fs::read(&song).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
+        // An autosave of the older session is still waiting its turn: the copy is the newer one.
+        saver.write(e.session_arc(), e.path.clone(), None);
+        saver.write(e.session_arc(), e.path.clone(), None);
+        let reading = saver.watch(e.session_arc(), e.path.clone(), None, Vec::new());
+        reading.asking(a, "A");
+        reading.answered(Some(b"new".to_vec()));
+        reading.asking(b, "B");
+        wait_for(|| named(&root, UNANSWERED) == 1);
+        // (killed here; ending the writer lets its folder go as that would)
+        drop(saver);
+        let left = leftovers(&root);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].unanswered, Some(Unanswered { plugin: "B".into(), track: "Vox".into(), others: false }));
+        let mut r = Engine::default();
+        recover(&mut r, &left[0]).unwrap();
+        assert_eq!((settings(&r, a), settings(&r, b)), (b"new".to_vec(), b"last known".to_vec()));
+        assert_eq!(std::fs::read(&song).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whether the plugin that hangs is asked first or last, a knob turned since on the other one is in the copy, and the
+    /// copy says whether what only that plugin knows can be missing.
+    #[test]
+    fn a_recovery_copy_tells_of_the_plugins_that_were_not_asked_yet() {
+        for hangs_first in [true, false] {
+            let dir = folder(if hangs_first { "hangs-first" } else { "hangs-last" });
+            let (root, (mut e, _, [a, b])) = (dir.join("Autosave"), asked(&dir));
+            for i in e.session_mut().track_mut(a.0).unwrap().mixer.inserts.iter_mut().flatten() {
+                i.plugin = "clap:org.soundcraft.test.none".into();
+            }
+            e.session_mut().track_mut(b.0).unwrap().mixer.inserts[b.1].as_mut().unwrap().params.insert("gain".into(), -7.5);
+            std::thread::sleep(Duration::from_millis(20));
+            let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
+            let reading = saver.watch(e.session_arc(), e.path.clone(), None, Vec::new());
+            if !hangs_first {
+                reading.asking(b, "B");
+                reading.answered(Some(b"new".to_vec()));
+            }
+            reading.asking(a, "A");
+            wait_for(|| named(&root, SESSION) == 1);
+            drop(saver);
+            let left = leftovers(&root);
+            assert_eq!(left[0].unanswered.as_ref().unwrap().others, hangs_first);
+            let mut r = Engine::default();
+            recover(&mut r, &left[0]).unwrap();
+            let other = r.session().track(b.0).unwrap().mixer.inserts[b.1].as_ref().unwrap();
+            assert_eq!(other.params.get("gain"), Some(&-7.5));
+            assert_eq!(settings(&r, b), if hangs_first { b"last known".to_vec() } else { b"new".to_vec() });
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_recovery_copy_that_could_not_be_written_is_tried_again() {
+        let dir = folder("copy-again");
+        let (root, (e, _, [a, _])) = (dir.join("Autosave"), asked(&dir));
+        std::thread::sleep(Duration::from_millis(20));
+        // A file where the folder has to go.
+        std::fs::write(&root, "").unwrap();
+        let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
+        let reading = saver.watch(e.session_arc(), e.path.clone(), None, Vec::new());
+        reading.asking(a, "A");
+        wait_for(|| saver.failure().is_some());
+        std::fs::remove_file(&root).unwrap();
+        wait_for(|| named(&root, SESSION) == 1);
+        drop(saver);
+        assert!(leftovers(&root)[0].unanswered.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_autosave_after_a_late_answer_replaces_the_recovery_copy() {
+        let dir = folder("late-answer");
+        let (root, (mut e, _, [a, b])) = (dir.join("Autosave"), asked(&dir));
+        std::thread::sleep(Duration::from_millis(20));
+        let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
+        let reading = saver.watch(e.session_arc(), e.path.clone(), None, Vec::new());
+        // Two are late, one after the other: the copy goes with the times.
+        for (slot, name) in [(a, "A"), (b, "B")] {
+            reading.asking(slot, name);
+            wait_for(|| {
+                std::fs::read_dir(&root).into_iter().flatten().flatten().any(|d| {
+                    std::fs::read(d.path().join(UNANSWERED))
+                        .ok()
+                        .and_then(|u| serde_json::from_slice::<Unanswered>(&u).ok())
+                        .is_some_and(|u| u.plugin == name)
+                })
+            });
+            reading.answered(Some(name.as_bytes().to_vec()));
+        }
+        let (states, copied) = reading.finish();
+        assert!(copied);
+        assert_eq!(states, [(a.0, a.1, b"A".to_vec()), (b.0, b.1, b"B".to_vec())]);
+        e.session_mut().name = "Later".into();
+        saver.write(e.session_arc(), e.path.clone(), None);
+        saver.flush().unwrap();
+        assert_eq!((named(&root, SESSION), named(&root, UNANSWERED)), (1, 0));
+        drop(saver);
+        assert_eq!(leftovers(&root)[0].name, "Later");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugins_that_answer_in_time_leave_nothing_behind() {
+        let dir = folder("answers-in-time");
+        let (root, (e, _, [a, _])) = (dir.join("Autosave"), asked(&dir));
+        let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(40));
+        let reading = saver.watch(e.session_arc(), None, None, Vec::new());
+        reading.asking(a, "A");
+        reading.answered(None);
+        assert_eq!(reading.finish(), (Vec::new(), false));
+        std::thread::sleep(Duration::from_millis(120));
+        saver.flush().unwrap();
+        assert!(!root.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

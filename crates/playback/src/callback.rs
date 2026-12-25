@@ -1719,31 +1719,23 @@ pub(crate) fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapsho
 
 impl Side {
     pub(crate) fn capture_states(&mut self) -> PluginStates {
-        self.capture_states_checked().0
+        self.state_slots().into_iter().filter_map(|(t, slot)| Some((t, slot, self.capture_state((t, slot))?))).collect()
     }
 
-    /// Every live instance's state, and the slots whose instance failed to give one.
-    pub(crate) fn capture_states_checked(&mut self) -> (PluginStates, Vec<(TrackId, usize)>) {
-        let (mut read, mut failed) = (Vec::new(), Vec::new());
-        for (&(t, slot), r) in self.states.iter_mut().filter(|(k, _)| !self.refused.contains(*k)) {
-            match r.save_state() {
-                Some(data) => read.push((t, slot, data)),
-                None => failed.push((t, slot)),
-            }
+    /// The slots whose instance can be asked for its state.
+    pub(crate) fn state_slots(&self) -> Vec<(TrackId, usize)> {
+        self.states.keys().filter(|k| !self.refused.contains(*k)).copied().collect()
+    }
+
+    pub(crate) fn capture_state(&mut self, slot: (TrackId, usize)) -> Option<Vec<u8>> {
+        if self.refused.contains(&slot) {
+            return None;
         }
-        (read, failed)
+        self.states.get_mut(&slot)?.save_state()
     }
 
     pub(crate) fn changed_states(&mut self) -> Vec<(TrackId, usize)> {
         self.editors.iter_mut().filter_map(|(k, e)| e.state_changed().then_some(*k)).collect()
-    }
-
-    pub(crate) fn capture_states_of(&mut self, slots: &[(TrackId, usize)]) -> PluginStates {
-        self.states
-            .iter_mut()
-            .filter(|(k, _)| !self.refused.contains(*k) && slots.contains(k))
-            .filter_map(|(&(t, slot), r)| Some((t, slot, r.save_state()?)))
-            .collect()
     }
 
     /// A plugin that marks its state changed while it loads or restores it hasn't changed.
