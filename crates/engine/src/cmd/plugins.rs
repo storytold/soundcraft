@@ -117,10 +117,10 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// What plugins were active at an earlier run's crash. That run may have been on a session outside a caller's roots, so
-/// only a caller with no roots in force (the person at the keyboard) is told; the list is the whole profile's, not the
-/// open session's.
+/// only a caller held to no folders (the person at the keyboard, or on their own `--control` channel) is told; the list
+/// is the whole profile's, not the open session's.
 fn last_crash(e: &mut Engine, _p: &Value) -> Result<Value> {
-    if crate::file_access::current().is_some() {
+    if crate::file_access::current().is_some_and(|roots| !roots.is_local()) {
         return Err(bad(
             "plugins.last_crash",
             "not available under automation roots: it tells what an earlier run was doing, which may have been on a session outside them",
@@ -1727,9 +1727,14 @@ mod tests {
             Engine { plugin_crashes: vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::Load }], ..Default::default() };
         let told = e.execute("plugins.last_crash", &json!({})).unwrap();
         assert_eq!(told["plugins"], json!([{"plugin": "Bad Reverb", "format": "VST3", "action": "load"}]));
-        let refused = confine(Some(&roots), || e.execute("plugins.last_crash", &json!({})));
-        let why = refused.expect_err("an agent held to roots isn't told").to_string();
-        assert!(why.contains("automation roots") && !why.contains("Bad Reverb"), "{why}");
+        let own_channel = confine(Some(&AutomationRoots::local()), || e.execute("plugins.last_crash", &json!({})));
+        assert_eq!(own_channel.unwrap(), told, "the person's own control channel is told too");
+        // Also an agent nobody has given a folder yet.
+        for held in [roots, AutomationRoots::none()] {
+            let refused = confine(Some(&held), || e.execute("plugins.last_crash", &json!({})));
+            let why = refused.expect_err("an agent held to roots isn't told").to_string();
+            assert!(why.contains("automation roots") && !why.contains("Bad Reverb"), "{why}");
+        }
         let _ = std::fs::remove_dir_all(&agent);
     }
 
