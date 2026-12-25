@@ -1637,7 +1637,7 @@ impl Engine {
     }
 
     /// Whether a take runs that a request already waiting for the host ends, such as a Stop. Until the host has run
-    /// it, the take is not placed and [`Self::blocked_while_recording`] still refuses commands.
+    /// it, [`Self::blocked_while_recording`] still refuses commands.
     pub fn take_is_ending(&self) -> bool {
         self.transport.recording && !self.records_on()
     }

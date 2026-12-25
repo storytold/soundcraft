@@ -493,7 +493,7 @@ pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
             break;
         }
         // A Stop, or whatever else ends the take, runs after the drain. What follows it waits for the next frame, so a
-        // command that waits for the take finds it placed instead of being refused.
+        // command that waits for the take to end is not refused.
         if app.engine.take_is_ending() {
             ctx.request_repaint();
             break;

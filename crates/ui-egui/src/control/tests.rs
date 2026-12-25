@@ -588,9 +588,9 @@ fn a_request_its_sender_gave_up_on_is_skipped() {
 }
 
 /// Whatever ends a take (Stop, Record again, a locate) and a command that waits for the take, sent together: the
-/// command runs once the take is placed, instead of being refused because the take had not ended yet.
+/// command runs once the take has ended, instead of being refused.
 #[test]
-fn a_command_sent_right_after_stop_runs_once_the_take_is_placed() {
+fn a_command_sent_right_after_stop_runs_once_the_take_has_ended() {
     use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
     for (ends, params) in
         [("transport.stop", json!({})), ("transport.toggle", json!({})), ("transport.record", json!({})), ("transport.locate", json!({"at": 0}))]
