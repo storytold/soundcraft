@@ -1127,6 +1127,15 @@ fn worker() {
     }
 }
 
+/// Whether the file `dec` reads can be played from disk in a session at `rate`: PCM WAV or AIFF at
+/// that rate, of a known length and at least `min_samples` samples (frames × channels).
+pub fn can_stream(dec: &Decoder<'_>, rate: u32, min_samples: u64) -> bool {
+    let info = dec.info();
+    let pcm = matches!(info.container, Container::Wav | Container::Aiff) && info.codec == CodecId::Pcm;
+    let big = info.frames.saturating_mul(u64::from(info.channels)) >= min_samples;
+    pcm && big && dec.length_known() && info.sample_rate == rate && (1..=MAX_STREAM_CHANNELS).contains(&info.channels)
+}
+
 /// Opens the PCM WAV or AIFF file at `path` to be played from disk, when it holds at least
 /// `min_samples` samples (frames × channels) at `rate`. `Ok(None)` for any other file: decode
 /// it whole instead. The returned audio holds no samples; its waveform overview is built here,
@@ -1162,33 +1171,20 @@ fn open_streamed_file(
     let dec = Decoder::open(Arc::clone(&file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())?;
     let source: Arc<dyn craft_audio::ByteSource + Send + Sync> = Arc::clone(&file) as _;
     let keep = store.map(|store| Keep { audio: &file, store });
-    open_streamed_audio_until(path, rate, min_samples, source, ext, dec, Scan { stop, keep })
-}
-
-/// Continue from the decoder used to check a recording's metadata, retaining the same bytes for later reads.
-/// With `keep`, its overview is kept as [`open_streamed_kept`] does.
-pub fn open_streamed_audio(
-    path: &Path,
-    rate: u32,
-    min_samples: u64,
-    file: Arc<dyn craft_audio::ByteSource + Send + Sync>,
-    ext: Option<String>,
-    dec: Decoder<'static>,
-    keep: Option<Keep<'_>>,
-) -> Result<Option<Arc<SourceAudio>>, String> {
-    open_streamed_audio_until(path, rate, min_samples, file, ext, dec, Scan { stop: &|| false, keep })
+    open_streamed_audio(path, rate, min_samples, source, ext, dec, Scan { stop, keep })
 }
 
 /// How a take's overview is made.
 #[derive(Clone, Copy)]
-struct Scan<'a> {
-    /// Asked between blocks whether to give up.
-    stop: &'a dyn Fn() -> bool,
-    keep: Option<Keep<'a>>,
+pub struct Scan<'a> {
+    /// Asked between blocks whether to give up, as [`open_streamed_until`] does.
+    pub stop: &'a dyn Fn() -> bool,
+    /// Where the overview is kept, as [`open_streamed_kept`] does.
+    pub keep: Option<Keep<'a>>,
 }
 
-/// [`open_streamed_audio`], giving up as [`open_streamed_until`] does.
-fn open_streamed_audio_until(
+/// Continue from the decoder used to check a recording's metadata, retaining the same bytes for later reads.
+pub fn open_streamed_audio(
     path: &Path,
     rate: u32,
     min_samples: u64,
@@ -1198,9 +1194,7 @@ fn open_streamed_audio_until(
     scan: Scan<'_>,
 ) -> Result<Option<Arc<SourceAudio>>, String> {
     let info = dec.info().clone();
-    let pcm = matches!(info.container, Container::Wav | Container::Aiff) && info.codec == CodecId::Pcm;
-    let big = info.frames.saturating_mul(u64::from(info.channels)) >= min_samples;
-    if !pcm || !big || !dec.length_known() || info.sample_rate != rate || info.channels == 0 || info.channels > MAX_STREAM_CHANNELS {
+    if !can_stream(&dec, rate, min_samples) {
         return Ok(None);
     }
     register(path, rate, usize::from(info.channels), Backing::Audio { file, ext }, Some(dec), info.frames, scan)

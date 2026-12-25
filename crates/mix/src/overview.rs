@@ -149,7 +149,7 @@ fn read(file: File, source: &SourceIdentity) -> Result<Overview, PeakFileError> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{STREAM_BLOCK, StreamedAudio, open_streamed, open_streamed_audio, open_streamed_kept, streamed};
+    use crate::{STREAM_BLOCK, Scan, StreamedAudio, open_streamed, open_streamed_audio, open_streamed_kept, streamed};
     use craft_audio::{AudioBuffer, BitDepth, ByteSource, DecodeOptions, Decoder, EncodeFormat, EncodeOptions};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -263,7 +263,7 @@ mod tests {
             let source: Arc<dyn ByteSource + Send + Sync> = Arc::new(Counted(Arc::clone(&file), Arc::clone(&count)));
             let dec = Decoder::open(Arc::clone(&source), Some("wav"), &DecodeOptions::default()).unwrap();
             let keep = Keep { audio: &file, store: &saved };
-            open_streamed_audio(&path, 48_000, 0, source, Some("wav".into()), dec, Some(keep)).unwrap().unwrap();
+            open_streamed_audio(&path, 48_000, 0, source, Some("wav".into()), dec, Scan { stop: &|| false, keep: Some(keep) }).unwrap().unwrap();
             count.load(Ordering::Relaxed)
         };
         let audio = (FRAMES * 2 * 3) as u64;

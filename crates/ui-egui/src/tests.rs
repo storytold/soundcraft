@@ -2901,6 +2901,42 @@ fn a_hovering_file_is_measured_and_its_drop_lands_without_a_second_read() {
     assert_eq!(app.file_drops.hover_frames(), None);
 }
 
+/// Files dropped together are heard once, with the last one, also when the first was read while it hovered and is
+/// placed before the others are in the queue.
+#[test]
+fn files_dropped_together_are_heard_once_when_the_first_was_ready() {
+    use crate::edit_window::file_drop::landing;
+    let (ctx, mut app, _) = drop_app();
+    let (first, second) = (drop_tone("heard-first.wav"), drop_tone("heard-second.wav"));
+    let p = (0..1400)
+        .step_by(20)
+        .flat_map(|x| (0..900).step_by(8).map(move |y| egui::pos2(x as f32, y as f32)))
+        .find(|p| landing(&app, *p, false).is_some_and(|l| l.track.is_some()))
+        .unwrap();
+    for (dropped, last) in
+        [(vec![first.as_path(), second.as_path()], "Imported heard-second.wav"), (vec![first.as_path()], "Imported heard-first.wav")]
+    {
+        for _ in 0..2_000 {
+            drop_frame(&mut app, &ctx, Some(p), &[&first], &[]);
+            if app.file_drops.hover_frames().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.file_drops.hover_frames().is_some(), "the first file is ready");
+        let before = app.ui.announcements;
+        drop_frame(&mut app, &ctx, Some(p), &[], &dropped);
+        for _ in 0..2_000 {
+            if !app.imports.busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop_frame(&mut app, &ctx, Some(p), &[], &[]);
+        }
+        assert_eq!((app.ui.announcement.as_str(), app.ui.announcements - before), (last, 1));
+    }
+}
+
 /// A file written to while it hovered is not placed from what the hover decoded: the drop reads it again, and the
 /// clip is what is on disk at the release.
 #[test]
