@@ -521,6 +521,21 @@ fn quantizing_a_double_hit_keeps_the_velocity_of_the_step() {
     assert_eq!(shown(&mut e), 110, "the hard hit is still the one the step shows and plays");
 }
 
+/// Only Quantize puts the louder note last: notes that Transpose piles up on the top pitch keep their places, so the
+/// later one is the one the step shows.
+#[test]
+fn transposing_notes_onto_the_top_pitch_keeps_their_order() {
+    let (mut e, clip) = fixture();
+    for (pitch, velocity) in [(126, 110), (127, 25)] {
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": 2 * SIXTEENTH, "length_ticks": 15, "velocity": velocity}))
+            .unwrap();
+    }
+    e.execute("event.transpose", &json!({"clips": [clip], "semitones": 1})).unwrap();
+    let grid = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+    assert_eq!(grid["rows"][0]["pitch"], 127);
+    assert_eq!(grid["rows"][0]["steps"][0]["velocity"], 25, "the later note is the one the step shows");
+}
+
 /// The MIDI Editor's own note commands, used elsewhere in the clip, keep a step as it was set too.
 #[test]
 fn the_midi_editors_commands_elsewhere_keep_the_velocity_of_a_step() {
