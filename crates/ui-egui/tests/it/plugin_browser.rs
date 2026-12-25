@@ -343,6 +343,46 @@ fn the_focused_line_keeps_the_keyboard_when_the_list_changes_above_it() {
     }
 }
 
+/// Down goes on to a line that isn't drawn yet from wherever the list was scrolled to, also with lines cut off at both
+/// edges.
+#[test]
+fn down_reaches_a_line_past_the_edge_wherever_the_list_was_scrolled() {
+    let _hosts = crate::plugin_manager::stable_hosts();
+    let mut h = open(harness_sized(app(true), vec2(1600.0, 360.0)));
+    let v = h.state_mut().engine.execute("plugins.list", &json!({})).unwrap();
+    let ids: Vec<&str> = v["plugins"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap_or_default()).collect();
+    // The lines drawn now, from the top down.
+    let drawn = |h: &Harness<'_, SoundApp>| {
+        let mut lines: Vec<_> = ids.iter().filter_map(|id| h.ctx.read_response(plugin_browser::line_id(id, None))).collect();
+        lines.sort_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y));
+        lines
+    };
+    // The list stops at every place within a line of 30 points.
+    for down in [0.0, 5.0, 10.0, 15.0, 20.0, 25.0] {
+        for by in [10_000.0, -down] {
+            let over = drawn(&h)[2].rect.center();
+            h.event(Event::PointerMoved(over));
+            h.event(Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, by),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Wheel,
+            });
+            h.run_steps(30);
+        }
+        let last = drawn(&h).pop().unwrap();
+        h.ctx.memory_mut(|m| m.request_focus(last.id));
+        h.run_steps(1);
+        press(&mut h, Key::ArrowDown);
+        h.run_steps(30);
+        let lines = drawn(&h);
+        let at = lines.iter().position(|l| Some(l.id) == focused(&h)).expect("a line drawn has the keyboard");
+        assert_eq!(lines[at - 1].id, last.id, "scrolled by {down}: the one after the last line drawn before");
+        assert!(lines[at].interact_rect.height() > lines[at].rect.height() - 1.0, "scrolled by {down}, it is in view: {:?}", lines[at]);
+    }
+}
+
 /// A change made elsewhere that alters what the search matches is announced with the new count.
 #[test]
 fn a_change_from_elsewhere_recounts_the_search_in_the_live_region() {

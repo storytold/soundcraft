@@ -1184,8 +1184,9 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         && !last.contains(&i)
     {
         // It is scrolled away, where `show_rows` wouldn't draw it to take or keep the focus: it comes in at the edge it
-        // was past.
-        let top = if i < last.start { i } else { (i + 1).saturating_sub(last.len().max(1)) };
+        // was past. The room counts, not the lines drawn last: those include the ones cut off at an edge.
+        let room = (ui.available_height() / ROW) as usize;
+        let top = if i < last.start { i } else { (i + 1).saturating_sub(room.max(1)) };
         area = area.vertical_scroll_offset(top as f32 * ROW);
     }
     let mut shown = 0..0;
