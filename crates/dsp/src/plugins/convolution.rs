@@ -343,7 +343,8 @@ impl ConvolutionReverb {
     /// The response at `rate`, at most [`MAX_IMPULSE_SECONDS`] long, as loud as its file has it.
     fn at_rate(&self, rate: f32) -> Vec<Vec<f32>> {
         let (from, to) = (self.impulse_sr.round() as u32, rate.round() as u32);
-        let mut taps = if from == to || self.impulse.is_empty() { self.impulse.clone() } else { crate::offline::resample(&self.impulse, from, to) };
+        let mut taps =
+            if from == to || self.impulse.is_empty() { self.impulse.clone() } else { crate::offline::resample_response(&self.impulse, from, to) };
         taps.iter_mut().for_each(|c| c.truncate((MAX_IMPULSE_SECONDS * rate) as usize));
         taps
     }
@@ -708,6 +709,35 @@ mod tests {
                     let got = level(impulse, rate, channels, session);
                     let same = got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 0.5);
                     assert!(same, "a {rate} Hz response on {channels} channels: {got:?} dB at {session} Hz, {want:?} at 48 kHz");
+                }
+            }
+        }
+    }
+
+    /// Half of a sample's wave at another rate comes before it. A response that opens with its direct sound, as a trimmed
+    /// one does, keeps that half: its direct sound and its echo stay as loud against each other.
+    #[test]
+    fn a_response_that_opens_with_its_direct_sound_is_as_loud_at_every_rate() {
+        // An echo 10 ms after the direct sound: against each other at 1 kHz with this sign, and together with the other.
+        for echo in [-0.3, 0.3] {
+            for rate in [44_100.0, 48_000.0, 96_000.0] {
+                let mut impulse = vec![0.0; (0.1 * rate) as usize];
+                impulse[0] = 1.0;
+                impulse[(0.01 * rate) as usize] = echo;
+                let level = |session: f32, hz: f32| {
+                    let mut r = reverb(vec![impulse.clone()], rate, 1);
+                    r.prepare(session, 512, 1);
+                    let tone: Vec<f32> = (0..(0.2 * session) as usize).map(|i| (std::f32::consts::TAU * hz * i as f32 / session).sin()).collect();
+                    let y = run(&mut r, &[tone], 512).remove(0);
+                    let steady = &y[(0.1 * session) as usize..];
+                    crate::gain_to_db((2.0 * steady.iter().map(|v| v * v).sum::<f32>() / steady.len() as f32).sqrt())
+                };
+                for hz in [100.0, 1000.0, 5000.0] {
+                    let want = crate::gain_to_db((1.0 + echo) / (1.0 + echo * echo).sqrt());
+                    for session in [44_100.0, 48_000.0, 88_200.0, 96_000.0, 192_000.0] {
+                        let got = level(session, hz);
+                        assert!((got - want).abs() < 0.5, "echo {echo} at {rate} Hz in a session at {session} Hz: {got} dB at {hz} Hz, not {want}");
+                    }
                 }
             }
         }
