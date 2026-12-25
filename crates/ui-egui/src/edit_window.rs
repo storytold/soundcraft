@@ -177,17 +177,22 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     });
 }
 
-/// On macOS a press-and-drag on `rect` moves the window, as the title bar does. Call it before the
-/// bar's controls so they keep their clicks. The status bar only paints text, so all of it drags.
-fn window_drag_area(ui: &mut Ui, rect: Rect) {
+/// On macOS a press-and-drag on `rect` moves the window, as the title bar does. The status bar only paints text, so all
+/// of it drags. It is no widget and takes no press, so a finger that lands on it holds nothing: a primary drag that
+/// began on it, with nothing shown over it, is handed to the system.
+fn window_drag_area(ui: &Ui, rect: Rect) {
     if !cfg!(target_os = "macos") {
         return;
     }
-    let drag = ui.interact(rect, ui.scope_id().with("window_drag"), Sense::DRAG);
-    // Not a button and not focusable (plain DRAG, no FOCUSABLE): it is part of the window.
-    drag.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Window, true, crate::localization::text("Status bar")));
-    if drag.drag_started_by(egui::PointerButton::Primary) {
-        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    let ctx = ui.ctx();
+    let origin = ctx.input(|i| {
+        (i.pointer.button_down(egui::PointerButton::Primary) && i.pointer.is_decidedly_dragging()).then(|| i.pointer.press_origin()).flatten()
+    });
+    let dragging = origin.is_some_and(|at| rect.contains(at) && ctx.layer_id_at(at) == Some(ui.layer_id())) && !ctx.egui_is_using_pointer();
+    // Once for each drag: the system moves the window from there.
+    let was = ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(ui.scope_id().with("window_drag")), dragging));
+    if dragging && !was {
+        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
 }
 
