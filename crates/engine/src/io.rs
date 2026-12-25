@@ -2647,7 +2647,7 @@ fn back_up(file: &Path) {
     });
     match written {
         Ok(prune) => {
-            for old in prune.into_iter().map(|name| backups.join(name)).filter(|old| !names_itself(old)) {
+            for old in prune.into_iter().map(|name| backups.join(name)).filter(|old| !may_be_own(old)) {
                 let _ = std::fs::remove_file(old);
             }
         }
@@ -2655,11 +2655,15 @@ fn back_up(file: &Path) {
     }
 }
 
-/// Whether the session file at `path` has its own file name in it, as one saved there by the user
-/// has. A backup has the name of the session it is a copy of.
-fn names_itself(path: &Path) -> bool {
-    let name = read_session_text(path).ok().and_then(|text| Session::from_json(&text).ok()).map(|s| s.name);
-    name.is_some_and(|name| is_named(path, &name))
+/// Whether the file at `path`, named like a backup, may be a session the user saved there: it has
+/// its own file name in it, where a backup has the name of the session it is a copy of. One that
+/// can't be read, or that a newer version saved, may be one too. A damaged one no longer opens.
+fn may_be_own(path: &Path) -> bool {
+    let Ok(text) = read_session_text(path) else { return true };
+    match Session::from_json(&text) {
+        Ok(s) => is_named(path, &s.name),
+        Err(err) => matches!(err, soundcraft_model::SessionError::Version(_)),
+    }
 }
 
 /// Whether the file at `path` has the name `name`, without its extension. The disk is asked too: a

@@ -1985,6 +1985,30 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What can't be read may be the user's own session: it stays when old backups are cleared.
+    #[test]
+    fn files_in_backups_that_cannot_be_read_are_kept() {
+        let dir = Scratch::new("backups-unread");
+        let backups = dir.0.join("Backups");
+        let (large, newer) = (backups.join("Song backup 1.scraft"), backups.join("Song backup 2.scraft"));
+        let mut own = Engine::default();
+        for n in 0..60 {
+            own.execute("track.new", &json!({"name": format!("Mine {n}")})).unwrap();
+        }
+        save_session(&mut own, &large.to_string_lossy()).unwrap();
+        std::fs::write(&newer, json!({"format_version": u32::MAX, "name": "Song backup 2"}).to_string()).unwrap();
+        let _limit = crate::io::SessionLimit::set(std::fs::metadata(&large).unwrap().len() - 1);
+
+        let mut e = Engine::default();
+        for n in 0..14 {
+            e.execute("track.new", &json!({"name": format!("Edit {n}")})).unwrap();
+            save_session(&mut e, &dir.0.join("Song.scraft").to_string_lossy()).unwrap();
+        }
+        assert!(!backups.join("Song backup 3.scraft").exists(), "the session's own old backups still go");
+        assert!(large.is_file(), "too large to read");
+        assert!(newer.is_file(), "saved by a newer version");
+    }
+
     /// The name in a session file can be anything: with a path in it, it is never looked up on the disk.
     #[test]
     fn a_session_name_with_a_path_in_it_is_no_file_name() {
