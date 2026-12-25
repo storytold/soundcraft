@@ -6880,11 +6880,13 @@ dependencies = [
 name = "soundcraft-ui-egui"
 version = "0.21.0"
 dependencies = [
+ "chrono",
  "craft-audio",
  "craft-automation",
  "craft-behavior",
  "craft-control",
  "craft-host",
+ "craft-i18n",
  "craft-keymap",
  "craft-menu",
  "craft-mime",

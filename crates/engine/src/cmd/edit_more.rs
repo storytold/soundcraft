@@ -537,7 +537,7 @@ fn merge_events(host: &mut Clip, pasted: &soundcraft_midi::Sequence, paste_tick:
     }));
     sequence.ctrls.extend(pasted.ctrls.iter().filter_map(|c| Some(soundcraft_midi::CtrlEvent { tick: here(c.tick)?, ..*c })));
     sequence.sysex.extend(pasted.sysex.iter().filter_map(|e| Some(soundcraft_midi::SysExEvent { tick: here(e.tick)?, ..e.clone() })));
-    sequence.sort();
+    super::midi::sort_tracked(sequence);
 }
 
 /// The first tick that plays at or after `at`. The nearest tick can play just before it.
@@ -1040,7 +1040,10 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let mut n = 0;
     for t in &tracks {
+        let Some(stage) = s.track(*t).map(|tr| super::mix::FaderStage::new(s, tr)) else { continue };
         let Some(tr) = s.track_mut(*t) else { continue };
+        let mut all: Vec<&mut Clip> = tr.playlist_mut().map(|pl| pl.clips.iter_mut().collect()).unwrap_or_default();
+        let kept = super::mix::share_gain_in_overlaps(&mut all, Range::new(Samples::MIN, Samples::MAX), &stage);
         // Every audio clip anchors the lane at its own level, so unity clips outside the
         // boosted ones don't inherit the value the lane holds before/after its end points.
         let audio: Vec<Clip> = tr.clips().iter().filter(|c| c.is_audio()).cloned().collect();
@@ -1090,6 +1093,7 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
                 n += 1;
             }
         }
+        super::mix::keep_gain_in_overlaps(tr, kept);
     }
     Ok(json!({"clips": n}))
 }
@@ -1447,7 +1451,7 @@ mod tests {
     #[test]
     fn coalesce_clip_gain_follows_the_curve_of_a_crossfade_between_gain_lines() {
         // The clips overlap from 3000 to 4096. One falls from +6 dB to 0 over it, the other rises from 0 to +6 dB,
-        // so both are at +3 dB halfway and the volume line must not go straight from +6 dB to +6 dB.
+        // so both are at +3 dB halfway. Each keeps its own level at every point.
         let (mut e, t, ids) = session_with_clips(&[(0, 4096), (10_000, 4096)]);
         for c in &mut e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips {
             if c.id == ids[1] {
@@ -1459,9 +1463,12 @@ mod tests {
         }
         e.execute("edit.automation_coalesce_clip_gain_to_volume", &json!({})).unwrap();
         let tr = e.session().track(t).unwrap();
-        let level = |at| volume_at(tr.lane(&AutoParam::Volume), tr.mixer.volume_db, at) - tr.mixer.volume_db;
-        for (at, want) in [(3000, 6.0), (3274, 3.75), (3548, 3.0), (3822, 3.75), (4096, 6.0)] {
-            assert!((level(at) - want).abs() < 0.02, "at {at}: {} instead of {want}", level(at));
+        // The volume line and what each clip keeps as its own gain make its level.
+        let level = |c: &Clip, at| volume_at(tr.lane(&AutoParam::Volume), tr.mixer.volume_db, at) - tr.mixer.volume_db + clip_db(c, at - c.start);
+        for (at, first, second) in [(3000, 6.0, 0.0), (3274, 4.5, 1.5), (3548, 3.0, 3.0), (3822, 1.5, 4.5), (4095, 0.0, 6.0)] {
+            for (c, want) in tr.clips().iter().zip([first, second]) {
+                assert!((level(c, at) - want).abs() < 0.02, "at {at}: {} instead of {want}", level(c, at));
+            }
         }
     }
 

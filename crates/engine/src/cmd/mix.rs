@@ -2628,11 +2628,167 @@ fn vol_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
+/// What playback adds up on a track's fader and stops at [`soundcraft_mix::FADER_MAX_DB`]: the volume line (else the
+/// fader), the trim line and the VCA master's volume.
+pub(super) struct FaderStage {
+    /// Each one's line, and its level without one.
+    terms: Vec<(Option<soundcraft_model::AutomationLane>, f32)>,
+}
+
+impl FaderStage {
+    pub(super) fn new(s: &Session, t: &soundcraft_model::Track) -> Self {
+        let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
+        let mut terms = vec![(t.lane(&AutoParam::Volume).cloned(), t.mixer.volume_db), (t.lane(&trim).cloned(), 0.0)];
+        let vca = t.mixer.vca.and_then(|id| s.tracks.iter().find(|x| x.id.0 == id && x.kind == soundcraft_model::TrackKind::Vca && !x.inactive));
+        if let Some(v) = vca {
+            let mode = v.mixer.automation_mode;
+            let lane = v.lane(&AutoParam::Volume).filter(|_| mode.reads() && mode != AutomationMode::Write);
+            terms.push((lane.cloned(), v.mixer.volume_db));
+        }
+        FaderStage { terms }
+    }
+
+    /// Where its lines have points from `from` to `to`.
+    fn points(&self, from: i64, to: i64) -> impl Iterator<Item = i64> {
+        self.terms
+            .iter()
+            .filter_map(|(l, _)| l.as_ref())
+            .flat_map(move |l| l.points.iter().skip(l.points.partition_point(|p| p.at < from)).map(|p| p.at).take_while(move |&at| at <= to))
+    }
+
+    /// As much of `db` of clip gain as the volume line can take over at `at` and still play: none where the stage is
+    /// already past its stop.
+    fn hold(&self, db: f32, at: i64) -> f32 {
+        let room = soundcraft_mix::FADER_MAX_DB - self.terms.iter().map(|(l, d)| l.as_ref().map_or(*d, |l| l.value_at(at, *d))).sum::<f32>();
+        if room < 0.0 { 0.0 } else { db.min(room) }
+    }
+}
+
+/// Gives audio clips that overlap one level in dB where they do, for their gain to go to the volume line, which has one
+/// value at a time. Returns what each clip must keep as its own gain line for the overlap to sound as before, such as
+/// the two sides of a crossfade; none for clips that agree. Only the clips in `range` change: where one of them overlaps
+/// a clip that keeps its gain, the shared level is 0 dB. Nor is it more than `fader` has room for, so that the volume
+/// line plays all of it. Muted clips don't count.
+pub(super) fn share_gain_in_overlaps(
+    clips: &mut [&mut soundcraft_model::Clip],
+    range: soundcraft_time::Range,
+    fader: &FaderStage,
+) -> Vec<(soundcraft_model::ClipId, Vec<(i64, f32)>)> {
+    /// The shared level stays this near the loudest clip where the fader has room, so that it never follows one into
+    /// silence.
+    const BELOW_LOUDEST: f32 = 24.0;
+    let mut order: Vec<usize> = (0..clips.len()).filter(|&i| clips.get(i).is_some_and(|c| c.is_audio() && !c.muted)).collect();
+    order.sort_by_key(|&i| clips.get(i).map(|c| c.start));
+    let mut edges: Vec<i64> = order.iter().filter_map(|&i| clips.get(i)).flat_map(|c| [c.start, c.end()]).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    // The points of the shared level in each overlap, from its first to its last sample.
+    let mut overlaps: Vec<(i64, i64, Vec<(i64, f32)>)> = Vec::new();
+    {
+        let lines: Vec<(&soundcraft_model::Clip, EnvLookup)> =
+            order.iter().filter_map(|&i| clips.get(i)).map(|c| (&**c, EnvLookup::new(&c.gain_env))).collect();
+        let (mut playing, mut next): (Vec<&(&soundcraft_model::Clip, EnvLookup)>, _) = (Vec::new(), lines.iter().peekable());
+        for w in edges.windows(2) {
+            let &[from, end] = w else { continue };
+            let to = end - 1;
+            playing.retain(|(c, _)| c.end() > from);
+            while let Some(line) = next.next_if(|(c, _)| c.start <= from) {
+                playing.push(line);
+            }
+            let db = |(c, env): &(&soundcraft_model::Clip, EnvLookup), at: i64| c.gain_db + env.db(at - c.start);
+            let differs = |at: i64| playing.windows(2).any(|w| matches!(w, [a, b] if (db(a, at) - db(b, at)).abs() > 1e-3));
+            let stays = playing.iter().any(|(c, _)| !c.range().overlaps(&range));
+            if stays && playing.iter().any(|(c, _)| c.range().overlaps(&range)) {
+                overlaps.push((from, to, vec![(from, 0.0), (to, 0.0)]));
+                continue;
+            }
+            let inside = || playing.iter().flat_map(|(c, _)| c.gain_env.iter().map(|p| c.start + p.0)).filter(|at| (from..=to).contains(at));
+            if playing.len() < 2 || !([from, to].into_iter().chain(inside()).any(differs)) {
+                continue;
+            }
+            // From the level of the clip that was there first to that of the one that goes on.
+            let level = |of: Option<i64>, key: &dyn Fn(&soundcraft_model::Clip) -> i64, at: i64| {
+                playing.iter().filter(|(c, _)| Some(key(c)) == of).map(|l| db(l, at)).fold(f32::NEG_INFINITY, f32::max)
+            };
+            let first = level(playing.iter().map(|(c, _)| c.start).min(), &|c| c.start, from);
+            let last = level(playing.iter().map(|(c, _)| c.end()).max(), &|c| c.end(), to);
+            let line = |at: i64| if to > from { first + (last - first) * ((at - from) as f32 / (to - from) as f32) } else { first };
+            // A clip that comes up between the two lifts the line there, or it would keep all of that as its own gain.
+            let lifted = |at: i64| playing.iter().map(|l| db(l, at) - BELOW_LOUDEST).fold(line(at), f32::max);
+            let ats: Vec<i64> = [from, to].into_iter().chain(inside()).chain(fader.points(from, to)).collect();
+            // Where the fader holds the level down, every point counts, or the line between two could pass over it.
+            let held = ats.iter().any(|&at| (fader.hold(lifted(at), at) - lifted(at)).abs() > 1e-3);
+            let mut points: Vec<(i64, f32)> = ats
+                .into_iter()
+                .map(|at| (at, fader.hold(lifted(at), at)))
+                .filter(|&(at, db)| at == from || at == to || held || db > line(at))
+                .collect();
+            points.sort_by_key(|p| p.0);
+            points.dedup_by_key(|p| p.0);
+            overlaps.push((from, to, points));
+        }
+    }
+    let mut kept = Vec::new();
+    for i in order {
+        let Some(c) = clips.get_mut(i).filter(|c| c.range().overlaps(&range)) else { continue };
+        let own = std::mem::take(&mut c.gain_env);
+        let env = EnvLookup::new(&own);
+        let (mut line, mut rest) = (Vec::new(), Vec::new());
+        let first = overlaps.partition_point(|&(from, ..)| from < c.start);
+        let mut done = i64::MIN;
+        for (from, to, shared) in overlaps.iter().skip(first).take_while(|(from, ..)| *from < c.end()) {
+            let (from, to) = (from - c.start, to - c.start);
+            let shared: Vec<(i64, f32)> = shared.iter().map(|&(at, db)| (at - c.start, db)).collect();
+            let level = EnvLookup::new(&shared);
+            // The clip's own line up to the overlap, the shared one in it, and its own again from the sample after.
+            line.extend(own.iter().copied().filter(|p| p.0 >= done && p.0 < from));
+            if from > 0 && from > done {
+                line.push((from - 1, env.db(from - 1)));
+                rest.push((from - 1, 0.0));
+            }
+            line.extend(shared.iter().map(|&(at, db)| (at, db - c.gain_db)));
+            let points = own.iter().filter(|p| p.0 > from && p.0 < to).chain(&shared);
+            rest.extend(points.map(|&(at, _)| (at, c.gain_db + env.db(at) - level.db(at))));
+            done = to + 1;
+            if done < c.length {
+                line.push((done, env.db(done)));
+                rest.push((done, 0.0));
+            }
+        }
+        if rest.is_empty() {
+            c.gain_env = own;
+            continue;
+        }
+        line.extend(own.iter().copied().filter(|p| p.0 > done));
+        for points in [&mut line, &mut rest] {
+            // The sorting is stable: where two overlaps meet, the later one's point counts.
+            points.sort_by_key(|p| p.0);
+            points.reverse();
+            points.dedup_by_key(|p| p.0);
+            points.reverse();
+        }
+        c.gain_env = line;
+        kept.push((c.id, rest));
+    }
+    kept
+}
+
+/// Puts back what [`share_gain_in_overlaps`] kept for the clips themselves.
+pub(super) fn keep_gain_in_overlaps(tr: &mut soundcraft_model::Track, kept: Vec<(soundcraft_model::ClipId, Vec<(i64, f32)>)>) {
+    let mut kept: std::collections::HashMap<_, _> = kept.into_iter().collect();
+    for c in tr.playlist_mut().map(|pl| pl.clips.iter_mut()).into_iter().flatten() {
+        if let Some(line) = kept.remove(&c.id) {
+            c.gain_env = line;
+        }
+    }
+}
+
 fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.clip_gain_to_volume", p)?;
     let r = range_param(e, "automation.clip_gain_to_volume", p)?;
     let s = e.session_mut();
     for t in &tracks {
+        let Some(fader) = s.track(*t).map(|tr| FaderStage::new(s, tr)) else { continue };
         let Some(tr) = s.track_mut(*t) else { continue };
         let base = tr.mixer.volume_db;
         // An existing lane overrides the fader, so the clip gain rides on top of the lane value.
@@ -2640,13 +2796,28 @@ fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
         let level = |at: i64| old.as_ref().map_or(base, |l| l.value_at(at, base));
         let mut pins = Vec::new();
         let mut pts = Vec::new();
+        let mut kept = Vec::new();
         if let Some(pl) = tr.playlist_mut() {
+            kept = share_gain_in_overlaps(&mut pl.clips.iter_mut().collect::<Vec<_>>(), r, &fader);
+            // Where the clips that play lie: the start of each, and the furthest end up to that one.
+            let mut spans: Vec<(i64, i64)> =
+                pl.clips.iter().filter(|c| c.is_audio() && !c.muted && c.range().overlaps(&r)).map(|c| (c.start, c.end())).collect();
+            spans.sort_unstable();
+            let mut reach = i64::MIN;
+            for span in &mut spans {
+                reach = reach.max(span.1);
+                span.1 = reach;
+            }
+            let plays = |at: i64| spans.partition_point(|s| s.0 <= at).checked_sub(1).and_then(|i| spans.get(i)).is_some_and(|s| s.1 > at);
             for c in pl.clips.iter_mut().filter(|c| c.range().overlaps(&r)) {
-                // Pin the unchanged level just outside the clip so the neighbouring segments keep their shape.
-                if c.start > 0 {
+                // Pin the unchanged level just outside the clip so the neighbouring segments keep their shape, but not
+                // inside another one that plays there, whose gain goes on the line too.
+                if c.start > 0 && (c.muted || !plays(c.start - 1)) {
                     pins.push((c.start - 1, level(c.start - 1)));
                 }
-                pins.push((c.end(), level(c.end())));
+                if c.muted || !plays(c.end()) {
+                    pins.push((c.end(), level(c.end())));
+                }
                 // The clip edges always get a point, so the envelope's first and last values hold out to them.
                 let mut ats = vec![c.start, c.end() - 1];
                 ats.extend(c.gain_env.iter().map(|&(o, _)| c.start + o).filter(|&at| at > c.start && at < c.end() - 1));
@@ -2667,6 +2838,7 @@ fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
         for (at, v) in pins.into_iter().chain(pts) {
             lane.set_point(at, v);
         }
+        keep_gain_in_overlaps(tr, kept);
     }
     Ok(json!({}))
 }

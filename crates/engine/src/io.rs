@@ -490,6 +490,209 @@ pub(crate) fn mount_of(_: &Path) -> Option<PathBuf> {
 /// A file [`open_read`] or [`create_new_file`] opened.
 pub(crate) type OpenFile = std::fs::File;
 
+/// Whether a file's content is kept online (OneDrive, iCloud), so reading it would download it.
+#[cfg(windows)]
+pub fn kept_online(m: &std::fs::Metadata) -> bool {
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    std::os::windows::fs::MetadataExt::file_attributes(m) & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
+}
+
+/// Whether a file's content is kept online (OneDrive, iCloud), so reading it would download it.
+#[cfg(target_os = "macos")]
+pub fn kept_online(m: &std::fs::Metadata) -> bool {
+    const SF_DATALESS: u32 = 0x4000_0000;
+    std::os::macos::fs::MetadataExt::st_flags(m) & SF_DATALESS != 0
+}
+
+/// Whether a file's content is kept online, so reading it would download it: not known here.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn kept_online(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// An audio file to be listened to without importing it (`file.preview_audio`). Nothing of it is
+/// read before [`PreviewSource::decoder`], which can take long: some formats are read from end to
+/// end to tell their length.
+#[derive(Debug)]
+pub struct PreviewSource {
+    /// `None` until the decoder opens it.
+    file: Option<std::fs::File>,
+    path: PathBuf,
+    /// The largest file of a format that is read whole, in bytes.
+    most: u64,
+    /// Whether one kept online may be downloaded.
+    download: bool,
+}
+
+/// Why a preview that may not download leaves a file alone.
+#[cfg(not(target_arch = "wasm32"))]
+const LEFT_ONLINE: &str = "this file is kept online";
+#[cfg(not(target_arch = "wasm32"))]
+const TOO_LARGE: &str = "too large to look into";
+#[cfg(not(target_arch = "wasm32"))]
+const NO_SOUND: &str = "no sound in this movie";
+/// What craft-audio says of a WAV or AIFF header that is wrong in itself, however much of the file it
+/// is shown. A chunk it says is missing may only be further in than was looked.
+#[cfg(not(target_arch = "wasm32"))]
+const WRONG_HEADER: [&str; 7] =
+    ["WAV declares", "bits per sample", "fmt chunk too short", "WAVE_FORMAT_EXTENSIBLE", "AIFF declares zero", "AIFF sample", "invalid sample rate"];
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PreviewSource {
+    /// Opens the file at `path`, once the read roots allow it.
+    pub fn open(path: &Path) -> Result<PreviewSource> {
+        Ok(PreviewSource { file: Some(open_read(path)?), path: path.to_owned(), most: u64::MAX, download: true })
+    }
+
+    /// The file at `path`, not looked at before the decoder opens it on whatever thread asks for
+    /// that: a sleeping drive takes seconds to answer. The read roots in force there apply, so this
+    /// is not for a path automation named.
+    pub fn later(path: &Path) -> PreviewSource {
+        PreviewSource { file: None, path: path.to_owned(), most: u64::MAX, download: true }
+    }
+
+    /// Refuses the file if it is larger than `bytes` and not of a format read a block at a time
+    /// (WAV, AIFF), for what is only looked into and not worth the memory.
+    #[must_use]
+    pub fn at_most(self, bytes: u64) -> PreviewSource {
+        PreviewSource { most: bytes, ..self }
+    }
+
+    /// Refuses the file if it is kept online and `download` is false.
+    #[must_use]
+    pub fn downloading(self, download: bool) -> PreviewSource {
+        PreviewSource { download, ..self }
+    }
+
+    /// Whether `error`, from [`PreviewSource::decoder`], only says that the file was left online.
+    pub fn left_online(error: &str) -> bool {
+        error.ends_with(LEFT_ONLINE)
+    }
+
+    /// Whether `error`, from [`PreviewSource::decoder`], only says that the file is larger than
+    /// [`PreviewSource::at_most`] allows, or a movie without sound: nothing is wrong with it.
+    pub fn sound_file(error: &str) -> bool {
+        error.ends_with(TOO_LARGE) || error.ends_with(NO_SOUND)
+    }
+
+    pub fn downloads(&self) -> bool {
+        self.download
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Reads the file's headers. Returns its audio, from the start, and the speakers its channels
+    /// are for: those of the track an import would make. Reading fails once `wanted` says no.
+    pub fn decoder(
+        self,
+        wanted: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> std::result::Result<(craft_audio::Decoder<'static>, soundcraft_model::ChannelFormat), String> {
+        let ext = self.path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
+        let left_online = || format!("{}: {LEFT_ONLINE}", self.path.display());
+        let file = match self.file {
+            Some(file) => file,
+            None => {
+                // Not even opened where its name says it is online, which is asked only where it may be read.
+                let may_look = || crate::file_access::check_read(&self.path).is_ok();
+                if !self.download && may_look() && std::fs::metadata(&self.path).is_ok_and(|m| kept_online(&m)) {
+                    return Err(left_online());
+                }
+                open_read(&self.path).map_err(|e| e.to_string())?
+            }
+        };
+        // What is read is what was opened: a sync client may have put another file under the name since.
+        if !self.download && file.metadata().is_ok_and(|m| kept_online(&m)) {
+            return Err(left_online());
+        }
+        // The others may have to be held in memory whole only to be opened.
+        let in_blocks = matches!(ext.as_deref(), Some("wav" | "wave" | "bwf" | "rf64" | "aif" | "aiff" | "aifc"));
+        let large = craft_audio::ByteSource::len(&file) > self.most;
+        let too_large = || format!("{}: {TOO_LARGE}", self.path.display());
+        if large && !in_blocks {
+            return Err(too_large());
+        }
+        let source = std::sync::Arc::new(WhileWanted { file, wanted });
+        let mut form = [0; 12];
+        // (a file too short for it is not large; where it can't be read, opening the file says why)
+        let _ = craft_audio::ByteSource::read_at(&*source, 0, &mut form);
+        let aiff = form.starts_with(b"FORM");
+        if large && !(aiff && form.ends_with(b"AIFF")) {
+            // Compressed samples (ADPCM, A-law) are read whole in these formats too, plain AIFF aside: the header tells.
+            let start = FileStart(std::sync::Arc::clone(&source));
+            let plays = craft_audio::Decoder::open(start, ext.as_deref(), &craft_audio::DecodeOptions::default());
+            match plays.map(|dec| dec.info().codec == craft_audio::CodecId::Pcm) {
+                Ok(true) => {}
+                Ok(false) => return Err(too_large()),
+                // An AIFF-C may have its header at the end, and a WAV long chunks before the one that tells.
+                Err(e) if (aiff || form.ends_with(b"WAVE")) && !WRONG_HEADER.iter().any(|w| e.to_string().contains(w)) => {
+                    return Err(too_large());
+                }
+                Err(e) => return Err(format!("{}: {e}", self.path.display())),
+            }
+        }
+        // A movie says in its header that it has no sound; the decoder would read all of it to find out.
+        let movie = matches!(ext.as_deref(), Some("mov" | "mp4" | "mkv" | "webm"));
+        if movie {
+            // A damaged one was read whole to learn that, so once is enough.
+            let tracks = craft_audio::tracks_of(std::sync::Arc::clone(&source), ext.as_deref());
+            if tracks.map_err(|e| format!("{}: {e}", self.path.display()))?.is_empty() {
+                return Err(format!("{}: {NO_SOUND}", self.path.display()));
+            }
+        }
+        let dec = craft_audio::Decoder::open(source, ext.as_deref(), &craft_audio::DecodeOptions::default())
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let format = import::new_track_format(usize::from(dec.info().channels));
+        Ok((dec, format))
+    }
+}
+
+/// A file that can be read only while `wanted` says yes, so reading a long one can be given up.
+#[cfg(not(target_arch = "wasm32"))]
+struct WhileWanted<F> {
+    file: std::fs::File,
+    wanted: F,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<F: Fn() -> bool> craft_audio::ByteSource for WhileWanted<F> {
+    fn len(&self) -> u64 {
+        craft_audio::ByteSource::len(&self.file)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        // Some formats are read whole in one call.
+        const PIECE: usize = 1 << 20;
+        let mut at = offset;
+        for piece in buf.chunks_mut(PIECE) {
+            if !(self.wanted)() {
+                return Err(std::io::Error::other("no longer wanted"));
+            }
+            self.file.read_at(at, piece)?;
+            at += piece.len() as u64;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The first part of a file, as if there were no more: enough for its header.
+struct FileStart<S>(std::sync::Arc<S>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S: craft_audio::ByteSource> craft_audio::ByteSource for FileStart<S> {
+    fn len(&self) -> u64 {
+        self.0.len().min(16 << 20)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.0.read_at(offset, buf)
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// Opens the file at `path` for reading, once the read roots allow it: for reading it a block at a
 /// time. Only a regular file qualifies, as for [`read_file`]: the type is checked before the open
@@ -1713,6 +1916,51 @@ fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<Ch
 
 /// Command ID for bulk file export, shared by non-UI dispatchers.
 pub const BOUNCE_STEMS_ID: &str = "file.bounce_stems";
+/// Whether the mix may still play a send of the muted track `t` from `start` on: one before the fader that is on at
+/// some point and turned up at some point, there or by automation, into a bus an aux or folder listens to. Only a
+/// first look, before [`plays_sound`]: the two may never be so at the same time, or only after what is bounced.
+fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples) -> bool {
+    use soundcraft_model::{AutoParam, Route};
+    let lane = |param| t.lane(&param).filter(|l| t.mixer.automation_mode.reads() && !l.points.is_empty());
+    t.mixer.sends.iter().zip(0u8..).any(|(send, slot)| {
+        let Some(send) = send.as_ref().filter(|send| send.pre_fader) else { return false };
+        let Route::Bus(bus) = send.target else { return false };
+        // The mixer doesn't follow a send's mute automation from or to an ambisonic format.
+        let ambisonic = t.format.is_ambisonic() || s.bus(bus).is_some_and(|b| b.format.is_ambisonic());
+        let mute = lane(AutoParam::SendMute(slot)).filter(|_| !ambisonic);
+        let level = lane(AutoParam::SendLevel(slot));
+        // Between two points a mute stays as it is and a level only rises or falls: the start and the points after it
+        // show all there is.
+        let ever = |l: &soundcraft_model::AutomationLane, base: f32, is: fn(f32) -> bool| {
+            is(l.value_at(start, base)) || l.points.iter().any(|p| p.at >= start && is(p.value))
+        };
+        let up: fn(f32) -> bool = |db| soundcraft_dsp::db_to_gain(db) > 0.0;
+        let heard = |o: &soundcraft_model::Track| matches!(o.kind, TrackKind::Aux | TrackKind::Folder) && !o.inactive && o.mixer.input == send.target;
+        mute.map_or(!send.mute, |l| ever(l, 0.0, |v| v < 0.5))
+            && level.map_or_else(|| up(send.level_db), |l| ever(l, send.level_db, up))
+            && s.tracks.iter().any(heard)
+    })
+}
+
+/// Whether the main mix of `s` plays anything at all over `r`. Renders it up to the first sound. A part that can't be
+/// read plays as silence, so silence with a failed read is an error, which names `stem`. Silence for want of a missing
+/// file or of a plugin that dropped out is noted in `out`, as there is no stem to name them with.
+fn plays_sound(s: &Session, r: Range, stem: &str, out: &mut Stems) -> Result<bool> {
+    let before = soundcraft_mix::read_failures_by_source(s);
+    let mut render = soundcraft_mix::RangeRender::new(s, None, r, 1024);
+    while let Some((block, n)) = render.next_block(s) {
+        if block.iter().any(|c| c.iter().take(n).any(|v| *v != 0.0)) {
+            return Ok(true);
+        }
+    }
+    if soundcraft_mix::read_failures_since(s, render.rendered(), &before) > 0 {
+        return Err(EngineError::Io(format!("{stem}: a streamed source could not be read")));
+    }
+    note_failed_plugins(&mut out.failed_plugins, s, &render.failed_plugins(s));
+    out.missing_audio.extend(missing_audio(s, &render.tracks_heard(s), r));
+    Ok(false)
+}
+
 /// How the system identifies the file at `path`: the same whichever of the file's names is asked for, and `None` when
 /// there is no such file. Compare two right away: some disks give a file a new number after a while.
 #[cfg(unix)]
@@ -1727,7 +1975,8 @@ fn file_id(path: &Path) -> Option<PathBuf> {
 }
 
 /// Bounce one file per audio/instrument track (each soloed, so its sends and auxes are included)
-/// into `dir`. Returns the written paths.
+/// into `dir`. A muted track gets one only when the mix still plays its pre-fader sends, holding
+/// just those. Returns the written paths.
 pub fn bounce_stems(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions) -> Result<Vec<String>> {
     bounce_stems_with(e, dir, r, opts, false).map(|stems| stems.files)
 }
@@ -1752,18 +2001,24 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
     let ext = opts.format.extension();
     let mut out = Stems::default();
     let mut written: Vec<PathBuf> = Vec::new();
-    let stems: Vec<(TrackId, String)> = s
+    let stems: Vec<(TrackId, String, bool)> = s
         .tracks
         .iter()
-        .filter(|t| matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !t.inactive && !t.mixer.mute)
-        .map(|t| (t.id, t.name.clone()))
+        .filter(|t| matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !t.inactive)
+        .filter(|t| !t.mixer.mute || may_send_while_muted(s, t, r.start))
+        .map(|t| (t.id, t.name.clone(), t.mixer.mute))
         .collect();
-    for (id, name) in stems {
+    for (id, name, muted) in stems {
         let mut solo = s.clone();
         for t in &mut solo.tracks {
             t.mixer.solo = t.id == id;
             // Solo Safe keeps a return in the stem of what feeds it. Another track that is Solo Safe has a stem of its own.
             t.mixer.solo_safe &= matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
+            // Nor does a bus as their input keep them: only an aux or folder plays it, but the solo would let the
+            // track's own clips through.
+            if matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) {
+                t.mixer.input = soundcraft_model::Route::None;
+            }
         }
         // A pre-fader send keeps sending when its track is soloed out, so another track's
         // send would put its signal into this stem through a shared return. Clearing the
@@ -1784,6 +2039,9 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             .collect();
         for t in solo.tracks.iter_mut().filter(|t| cleared.contains(&t.id)) {
             t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
+        }
+        if muted && !plays_sound(&solo, r, &name, &mut out)? {
+            continue;
         }
         let name = render::stem_name(&s.name, &name);
         let mut path = Path::new(dir).join(format!("{name}.{ext}"));
