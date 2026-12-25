@@ -58,7 +58,7 @@ pub struct ClapPlugin {
     latency: usize,
     /// What the last `prepare` was asked for, to restart the plugin the same way.
     prepared: Option<(f32, usize, usize)>,
-    /// How many times `idle` restarted it.
+    /// How many times `idle` restarted it and it is running again.
     restarts: usize,
     steady: i64,
     transport: Option<Transport>,
@@ -478,7 +478,11 @@ impl Plugin for ClapPlugin {
         if self.inst.state().restart.swap(false, Ordering::Relaxed) {
             if let Some((sr, mb, ch)) = self.prepared {
                 self.prepare(sr, mb, ch);
-                self.restarts = self.restarts.saturating_add(1);
+                // Only a restart that left the plugin running counts: a rejected layout or a failed
+                // activation leaves it inactive, with nothing to warm up again.
+                if self.inst.is_active() {
+                    self.restarts = self.restarts.saturating_add(1);
+                }
             }
         } else if self.inst.is_active() && self.inst.state().latency_changed.swap(false, Ordering::Relaxed) {
             self.inst.refresh_latency();
