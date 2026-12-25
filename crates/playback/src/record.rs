@@ -288,6 +288,8 @@ pub struct Recorder {
     pub fell_back: bool,
     pub sample_rate: u32,
     pub channels: usize,
+    /// How fast the timeline runs while the next take records (1.0 is normal speed).
+    speed: f32,
     /// The buffer it was opened with (`None`: the device default), the range its driver reports
     /// and the size the stream reports it runs at ([`Recorder::buffer_note`]).
     buffer: Option<u32>,
@@ -495,6 +497,7 @@ impl Recorder {
             fell_back,
             sample_rate: config.sample_rate,
             channels,
+            speed: 1.0,
             writer: None,
             seen,
             silent_in_take: Vec::new(),
@@ -520,16 +523,27 @@ impl Recorder {
         self.shared.input_latency.recent()
     }
 
+    /// How fast the timeline runs while the takes armed next record: 0.5 at half speed.
+    pub fn set_speed(&mut self, speed: f32) {
+        self.speed = if speed.is_finite() && speed > 0.0 { speed } else { 1.0 };
+    }
+
+    /// The sample rate the take files are written at: the input's at normal speed. With the
+    /// timeline at half speed it is twice that, so a take lasts as long on the timeline as what
+    /// was played to it. Played back at normal speed it is twice as fast and an octave up, as with
+    /// tape.
+    pub fn take_rate(&self) -> u32 {
+        (f64::from(self.sample_rate) / f64::from(self.speed)).round() as u32
+    }
+
     /// Create each take's file and start recording into them: a track's take records the given
     /// input channels into a new file, and into further files as `files` says.
     pub fn arm(&mut self, takes: Vec<(TrackId, Vec<usize>, PathBuf)>, files: TakeFiles) -> Result<(), String> {
         if self.writer.is_some() {
             return Err("already recording".into());
         }
-        let takes = takes
-            .into_iter()
-            .map(|(id, inputs, path)| TakeWriter::create(id, inputs, path, self.sample_rate, files))
-            .collect::<Result<Vec<_>, _>>()?;
+        let rate = self.take_rate();
+        let takes = takes.into_iter().map(|(id, inputs, path)| TakeWriter::create(id, inputs, path, rate, files)).collect::<Result<Vec<_>, _>>()?;
         let live = takes.iter().map(|t| (t.id, Arc::clone(&t.made), Arc::clone(&t.live))).collect();
         self.take_inputs = takes.iter().map(|t| (t.id, t.inputs.clone())).collect();
         let recorded: Vec<usize> = takes.iter().flat_map(|t| t.inputs.iter().copied()).collect();
@@ -1042,6 +1056,7 @@ mod tests {
             fell_back: false,
             sample_rate: 48_000,
             channels: 1,
+            speed: 1.0,
             buffer: None,
             buffer_range: None,
             buffer_running: None,
@@ -1240,6 +1255,28 @@ mod tests {
         assert_eq!(r.trouble(), None, "reported once");
         shared.armed.store(false, Ordering::Release);
         assert!(writer.join().unwrap().0.1.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Recorded while the timeline runs at half speed, a take lasts as long as the timeline moved.
+    #[test]
+    fn a_take_recorded_at_half_speed_is_as_long_as_what_was_played() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-half-speed-take-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let seconds = |speed: f32, name: &str| {
+            let shared = Arc::new(Shared::new(CaptureRing::new(1 << 16)));
+            let mut r = recorder(&shared);
+            r.set_speed(speed);
+            r.arm(vec![(TrackId(1), vec![0], dir.join(name))], ONE_FILE).unwrap();
+            shared.capture(&vec![0.5; 9_600 * r.channels], &mut 0);
+            let (done, problem) = r.finish();
+            assert_eq!(problem, None);
+            let take = craft_audio::decode(&std::fs::read(&done[0].1).unwrap(), None).unwrap().1;
+            (take.channels[0].len() as f64 / f64::from(take.sample_rate), take.channels[0].len())
+        };
+        let (full, half) = (seconds(1.0, "Full.wav"), seconds(0.5, "Half.wav"));
+        assert_eq!(full.1, half.1, "every sample of the input is kept");
+        assert!((half.0 * 2.0 - full.0).abs() < 1e-9, "{full:?} {half:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
