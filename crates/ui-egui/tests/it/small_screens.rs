@@ -342,8 +342,30 @@ fn a_swipes_first_points_on_one_band_do_not_turn_the_next() {
     h.hover_at(b);
     h.run_steps(1);
     wheel(&h, egui::MouseWheelUnit::Point, vec2(0.0, -49.0));
-    h.run_steps(1);
+    h.run_steps(20);
     assert_eq!(q_of(&h, "b02_q"), 1.0, "short of a notch on its own");
+    assert!(band(&h, "Band 2").y < b.y, "the first band's points scroll the view, though the next one takes the wheel");
+}
+
+/// A swipe's first points on a band reach the view when it goes on off the band.
+#[test]
+fn a_swipes_first_points_scroll_cleanq_when_it_goes_on_beside_the_band() {
+    let scrolled = |on_the_band: bool| {
+        let mut h = cleanq_with_a_band(0.0);
+        let at = node(&h);
+        h.hover_at(at);
+        h.run_steps(1);
+        if on_the_band {
+            wheel(&h, egui::MouseWheelUnit::Point, vec2(0.0, -4.0));
+            h.run_steps(1);
+        }
+        h.hover_at(pos2(at.x + 60.0, 250.0));
+        h.run_steps(1);
+        wheel(&h, egui::MouseWheelUnit::Point, vec2(0.0, -4.0));
+        h.run_steps(20);
+        at.y - node(&h).y
+    };
+    assert!(scrolled(true) > scrolled(false));
 }
 
 /// A run that turned a Q and goes on over the ground scrolls: the next band it crosses keeps its Q.

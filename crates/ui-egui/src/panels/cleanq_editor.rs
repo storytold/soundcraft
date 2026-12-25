@@ -204,7 +204,8 @@ struct Begun {
     slot: usize,
     /// Its movement so far, in notches.
     way: Vec2,
-    /// The scrolling held back from the view meanwhile: given back when the run turns out to scroll, dropped when it turns the Q.
+    /// The scrolling held back from the view meanwhile: given back when the run turns out to scroll or the wheel goes on
+    /// elsewhere, dropped when it turns this band's Q.
     held: Vec2,
     /// When it last moved.
     at: f64,

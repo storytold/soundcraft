@@ -214,6 +214,12 @@ pub(super) fn interact(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor
     // So does one that goes on beside the node whose Q it turned.
     if st.wheel.is_none_or(|(_, at)| at < now) && !unclear && wheel_moved(ui) != Vec2::ZERO {
         st.scrolled = Some(now);
+        // A run still unclear on a band has gone on as a scroll: what it held back goes to the view.
+        if let Some(b) = st.begun.take().filter(|b| now - b.at <= WHEEL_PAUSE)
+            && ui.rect_contains_pointer(ui.clip_rect())
+        {
+            ui.ctx().input_mut(|i| i.smooth_scroll_delta += b.held);
+        }
     }
     // Alt held on a node solos its band until the button comes up: whenever no button is down,
     // so a release the window missed does not leave it held.
@@ -312,23 +318,18 @@ fn node_text(b: &BandV) -> String {
 }
 
 /// A run of the wheel begins on the node in `slot` with `wheel`: it adds to the movement already made there, not on
-/// another band. Returns the movement so far and the scrolling held back before this frame's.
-fn begin_run(ui: &Ui, st: &mut Editor, slot: usize, now: f64, wheel: Vec2) -> (Vec2, Vec2) {
+/// another band. Returns the movement so far, the scrolling held back before this frame's, and what another band's run
+/// held back, which goes to the view whatever this one comes to.
+fn begin_run(ui: &Ui, st: &mut Editor, slot: usize, now: f64, wheel: Vec2) -> (Vec2, Vec2, Vec2) {
     let before = st.begun.take().filter(|b| now - b.at <= WHEEL_PAUSE);
-    let (way, held) = match before {
-        Some(b) if b.slot == slot => (b.way, b.held),
-        other => {
-            // What another band held back goes to the view.
-            if let Some(b) = other {
-                ui.ctx().input_mut(|i| i.smooth_scroll_delta += b.held);
-            }
-            (Vec2::ZERO, Vec2::ZERO)
-        }
+    let (way, held, released) = match before {
+        Some(b) if b.slot == slot => (b.way, b.held, Vec2::ZERO),
+        other => (Vec2::ZERO, Vec2::ZERO, other.map_or(Vec2::ZERO, |b| b.held)),
     };
     let wheel = wheel + way;
     let smooth = ui.input(|i| i.smooth_scroll_delta);
     st.begun = Some(Begun { slot, way: wheel, held: held + smooth, at: now });
-    (wheel, held)
+    (wheel, held, released)
 }
 
 /// What a run that began this frame comes to: the Q takes it, or the view does (with the scrolling held back), or its
@@ -435,11 +436,12 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
     let mut wheel = wheel_moved(ui);
     let turned = wheel != Vec2::ZERO;
     let scrolls = st.scrolled.is_some_and(|at| now - at <= WHEEL_PAUSE && st.wheel.is_none_or(|(_, turned_at)| at > turned_at));
+    let mut released = Vec2::ZERO;
     if resp.hovered() && !scrolls {
         let begins = st.wheel.is_none() && turned;
         let mut held = Vec2::ZERO;
         if begins {
-            (wheel, held) = begin_run(ui, st, slot, now, wheel);
+            (wheel, held, released) = begin_run(ui, st, slot, now, wheel);
         }
         let turns = st.wheel.is_some() || wheel.length() >= CLEAR_WAY && wheel.y.abs() >= wheel.x.abs();
         if begins {
@@ -452,9 +454,9 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
                 st.wheel_rest = 0.0;
             }
             st.wheel_rest += moved;
-        } else if turned {
-            // A frame of a turning run that only moves sideways doesn't end it.
-            st.wheel = st.wheel.map(|(s, _)| (s, now));
+        } else if turned && st.wheel.is_some_and(|(s, _)| s == slot) {
+            // A frame of this node's turning run that only moves sideways doesn't end it.
+            st.wheel = Some((slot, now));
         }
         let notches = st.wheel_rest.trunc();
         st.wheel_rest -= notches;
@@ -474,6 +476,8 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
     if st.wheel.is_some_and(|(s, at)| s == slot && (resp.hovered() || !turned && !beside(at))) {
         ui.ctx().input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
     }
+    // Added after the node has had its say: another band's scrolling is not this node's.
+    ui.ctx().input_mut(|i| i.smooth_scroll_delta += released);
     if resp.has_focus() {
         node_keys(app, ui, cx, st, &b, &resp);
     }
