@@ -67,7 +67,10 @@ pub(crate) fn missing_audio(s: &Session, heard: &HashSet<TrackId>, range: Range)
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for t in s.tracks.iter().filter(|t| heard.contains(&t.id)) {
-        let plays = |c: &&Clip| !c.muted && c.range().overlaps(&range);
+        // The track's notes sound its MIDI Track Offset later, so its MIDI clips are heard where that shifts them to.
+        let offset = soundcraft_mix::midi_offset(s, t);
+        let shifted = Range::new(range.start.saturating_sub(offset), range.end.saturating_sub(offset));
+        let plays = |c: &&Clip| !c.muted && c.range().overlaps(if matches!(c.content, ClipContent::Midi { .. }) { &shifted } else { &range });
         // A plugin's sample is heard only while its track plays something; a track without a playlist is fed by others.
         let sounding = !t.kind.has_playlist() || t.clips().iter().any(|c| plays(&c));
         let samples = crate::track_plugins(t).filter(|plugin| sounding && plugin.active && !plugin.bypass).filter_map(|plugin| plugin.sample);

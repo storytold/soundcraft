@@ -1266,6 +1266,37 @@ fn a_bounce_names_the_audio_it_was_rendered_without() {
     assert_eq!(e.execute("file.bounce_mix", &mix).unwrap()["missing_audio"], json!([named("Bass")]));
 }
 
+/// A MIDI track plays its notes later or earlier by its MIDI Track Offset: its plugin's sample is heard there.
+#[test]
+fn a_plugin_sample_is_heard_where_the_midi_track_offset_puts_the_notes() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = with_missing_audio(dir.path(), &["Vox"]);
+    let vox = e.session().tracks[0].id;
+    e.session_mut().track_mut(vox).unwrap().mixer.mute = true;
+    let source = e.session().sources[0].id;
+    let keys = e.session_mut().add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, Some("Keys"));
+    let clip = soundcraft_model::Clip::midi(e.session_mut().new_clip_id(), "Keys", 96_000, 48_000, Default::default());
+    soundcraft_engine::edit::place_clip(e.session_mut(), keys, clip);
+    let mut sampler = soundcraft_model::Insert::new("ir_reverb");
+    sampler.sample = Some(source);
+    e.session_mut().track_mut(keys).unwrap().instrument = Some(sampler);
+    let path = dir.path().join("Mix.wav");
+    let bounce = |e: &mut soundcraft_engine::Engine, start: i64| {
+        e.execute("file.bounce_mix", &json!({"path": path, "replace": true, "start": start, "end": start + 48_000})).unwrap()
+    };
+    let named = json!([{"audio": "Vox take", "track": "Keys"}]);
+
+    assert_eq!(bounce(&mut e, 96_000)["missing_audio"], named, "no offset: the notes play where the clip is");
+    assert!(bounce(&mut e, 336_000).get("missing_audio").is_none());
+    e.execute("event.midi_track_offsets", &json!({"track": keys.0, "offset": 240_000})).unwrap();
+    assert!(bounce(&mut e, 96_000).get("missing_audio").is_none(), "later: nothing plays where the clip is");
+    assert_eq!(bounce(&mut e, 336_000)["missing_audio"], named, "later: the notes play 5 s after the clip");
+    e.execute("event.midi_track_offsets", &json!({"track": keys.0, "offset": -96_000})).unwrap();
+    assert!(bounce(&mut e, 96_000).get("missing_audio").is_none(), "earlier: nothing plays where the clip is");
+    assert_eq!(bounce(&mut e, 0)["missing_audio"], named, "earlier: the notes play before the clip");
+}
+
 /// A session copied without its audio can miss hundreds of files: the sentence stays short, the list doesn't.
 #[test]
 fn a_bounce_without_many_files_lists_them_all_in_a_short_warning() {
