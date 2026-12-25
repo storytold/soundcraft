@@ -461,17 +461,24 @@ pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) ->
 }
 
 /// Whether the file at `path` is long enough to play from disk in a session at `rate`, and can.
-#[cfg(any(unix, windows))]
 fn plays_from_disk(path: &Path, rate: u32) -> bool {
-    let Ok(file) = super::open_read(path) else { return false };
+    frames_on_disk(path, rate).is_some()
+}
+
+/// The length of the file at `path`, from its header alone, when a session at `rate` would play it from disk: an
+/// import into a saved session copies such a file a block at a time ([`decode_import_into`]).
+#[cfg(any(unix, windows))]
+pub fn frames_on_disk(path: &Path, rate: u32) -> Option<usize> {
+    let file = super::open_read(path).ok()?;
     let ext = path.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
-    craft_audio::Decoder::open(Arc::new(file), ext.as_deref(), &craft_audio::DecodeOptions::default())
-        .is_ok_and(|dec| soundcraft_mix::can_stream(&dec, rate, super::session::stream_min_samples()))
+    let dec = craft_audio::Decoder::open(Arc::new(file), ext.as_deref(), &craft_audio::DecodeOptions::default()).ok()?;
+    let streams = soundcraft_mix::can_stream(&dec, rate, super::session::stream_min_samples());
+    usize::try_from(dec.info().frames).ok().filter(|_| streams)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn plays_from_disk(_: &Path, _: u32) -> bool {
-    false
+pub fn frames_on_disk(_: &Path, _: u32) -> Option<usize> {
+    None
 }
 
 /// An import that plays the file at `path` from where it is until a save copies it into the

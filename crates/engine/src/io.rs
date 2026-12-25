@@ -33,8 +33,8 @@ mod strip;
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
 pub use import::{
-    DecodedImport, ImportTo, LargeImport, PreparedMovie, add_source, decode_import, decode_import_into, import_audio_bytes, load_sampler_bytes,
-    prepare_movie, relink_videos,
+    DecodedImport, ImportTo, LargeImport, PreparedMovie, add_source, decode_import, decode_import_into, frames_on_disk, import_audio_bytes,
+    load_sampler_bytes, prepare_movie, relink_videos,
 };
 #[cfg(test)]
 pub(crate) use import::{ImportLimit, WHOLE_READS};
