@@ -5,6 +5,7 @@ use super::{
     Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, db_text, fader, json, pan_knob, pan_text, pos2, regular,
     text_toggle, vec2,
 };
+use crate::widgets::show_focus;
 use craft_ui::contract::{Politeness, announce};
 
 fn pre_fader_focus_key(ctx: &egui::Context) -> egui::Id {
@@ -102,6 +103,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 let mark_r = if compact { r } else { icon_r };
                 ui.painter().rect_stroke(mark_r.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
             }
+            show_focus(ui.painter(), level_r, &level_resp);
             let level_mute = mute_click(&level_resp);
             if level_mute {
                 let _ = app.run("track.mute_send", json!({"track": id.0, "slot": slot}));
@@ -143,6 +145,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
         }
         None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),
     }
+    show_focus(ui.painter(), route_resp.rect, &route_resp);
     super::send_drag::drag_and_drop(app, ui, &route_resp, r, crate::SendDrag { track: id, slot }, snd.is_some() && !compact);
     let route_resp = if snd.is_some() && !compact {
         let alt = if ui.ctx().os().is_mac() { "⌥" } else { "Alt+" };

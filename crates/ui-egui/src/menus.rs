@@ -4,6 +4,7 @@
 //! ([`catalog::PLACEHOLDERS`]): they are never interactive and say so on hover, as the Preferences
 //! placeholders do.
 
+use crate::widgets::show_focus;
 use crate::{MainWindow, SoundApp};
 use serde_json::{Value, json};
 use soundcraft_engine::catalog;
@@ -367,7 +368,7 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
         ui,
         |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button(crate::localization::text("SoundCraft"), |ui| {
+                let app_menu = ui.menu_button(crate::localization::text("SoundCraft"), |ui| {
                     ui.add_enabled_ui(menu_entries_enabled, |ui| {
                         if ui.button(crate::localization::text("About SoundCraft")).clicked() {
                             app.ui.show_about = true;
@@ -391,9 +392,10 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                         }
                     });
                 });
+                show_focus(ui.painter(), app_menu.response.rect, &app_menu.response);
                 let extra = ui_aliases();
                 for root in tree() {
-                    ui.menu_button(crate::localization::text(&root.label), |ui| {
+                    let menu = ui.menu_button(crate::localization::text(&root.label), |ui| {
                         scrolling(ui, |ui| {
                             ui.add_enabled_ui(menu_entries_enabled, |ui| {
                                 for c in &root.children {
@@ -438,6 +440,7 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                             })
                         });
                     });
+                    show_focus(ui.painter(), menu.response.rect, &menu.response);
                 }
                 let title = format!(
                     "{}{}  —  {}",
