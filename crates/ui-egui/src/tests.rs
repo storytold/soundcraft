@@ -234,6 +234,45 @@ fn play_from_while_looping_drops_the_selection_loop() {
     assert_eq!(app.engine.transport.position, 480_000 + 24_000);
 }
 
+/// Loop Playback with Pre/Post-Roll on starts at the pre-roll point, plays it once, and then
+/// goes round the selection alone: no post-roll after the end and no pre-roll on each round.
+#[test]
+fn loop_playback_plays_the_pre_roll_once_then_loops_the_selection() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let (start, end) = (144_000, 240_000);
+    // Set directly: these lengths have no UI path yet, and naming their commands here would hide that
+    // from `command_reachability`.
+    let edit = &mut app.engine.session_mut().edit;
+    (edit.pre_roll, edit.post_roll) = (48_000, 48_000);
+    app.run("options.pre_post_roll", json!({"value": true})).unwrap();
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": start, "end": end})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.is_playing());
+    let first = app.engine.transport.position;
+    assert_eq!(first, start - 48_000, "playback starts at the pre-roll point");
+    // Each step plays 0.1 s.
+    let step = i64::from(app.engine.session().sample_rate.hz()) / 10;
+    let mut wrapped = false;
+    let mut last = first;
+    for _ in 0..40 {
+        app.handle_transport(0.1);
+        let pos = app.engine.transport.position;
+        assert!(pos < end, "no post-roll: the loop goes round at the selection end ({pos})");
+        if pos < last {
+            wrapped = true;
+            assert!(last + step >= end, "each round plays up to the selection end before it goes round ({last})");
+            assert!(pos >= start, "each round starts at the selection, not at the pre-roll point ({pos})");
+        }
+        if wrapped {
+            assert!(pos >= start, "after the first round playback stays inside the selection ({pos})");
+        }
+        last = pos;
+    }
+    assert!(wrapped, "the selection loops");
+}
+
 #[test]
 fn record_with_nothing_armed_says_what_to_do() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
@@ -3734,6 +3773,44 @@ fn a_locate_back_while_touch_is_held_or_in_write_keeps_the_ride() {
     assert_eq!(app.engine.session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
 }
 
+/// Writing on from another place, after a locate or a loop wrap, leaves what plays before that place
+/// as it was: nobody heard it, and nothing was written over it.
+#[test]
+fn a_write_pass_leaves_the_curve_before_a_landing_point_alone() {
+    for jump_to in [1, 12] {
+        let (mut app, _, sec) = kick_ride("write");
+        app.run("transport.locate", json!({"at": 3 * sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 5 s
+        let skipped = [sec / 2, sec * 9 / 10, 10 * sec, sec * 119 / 10];
+        let before = skipped.map(|at| kick_volume(&app, at));
+        app.run("transport.locate", json!({"at": jump_to * sec})).unwrap();
+        play_frames(&mut app, 20);
+        stop_pass(&mut app);
+        for (at, was) in skipped.into_iter().zip(before).filter(|(at, _)| *at < jump_to * sec) {
+            let v = kick_volume(&app, at);
+            assert!((v - was).abs() < 0.1, "a locate to {jump_to} s: {v} at {at} instead of {was}");
+        }
+    }
+
+    // Switched to Write in the middle of a round: the next one starts before anything it wrote.
+    let (mut app, _, sec) = kick_ride("read");
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": 2 * sec, "end": 6 * sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20);
+    app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "write"})).unwrap();
+    play_frames(&mut app, 80); // past the wrap, 1 s into the second round
+    // The lane goes on being written in the second round: a level changed without a fader gesture is recorded.
+    app.run("mix.volume", json!({"track": "Kick", "db": -3.0})).unwrap();
+    play_frames(&mut app, 20);
+    stop_pass(&mut app);
+    let v = kick_volume(&app, sec * 19 / 10);
+    assert!((v - -10.0).abs() < 0.1, "a loop wrap: {v} before the loop instead of -10 dB");
+    let v = kick_volume(&app, sec * 7 / 2);
+    assert!((v - -3.0).abs() < 0.1, "a loop wrap: {v} written in the second round instead of -3 dB");
+}
+
 /// Latch on a fader and a send of one track, then a locate back and Stop: both lanes keep their
 /// ride flat around the stop point.
 #[test]
@@ -4432,6 +4509,16 @@ fn exporting_tracks_as_a_session_stores_the_plugins_settings_first() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Send To picks the folder itself, so the status line says where the score went.
+#[test]
+fn sending_the_score_says_where_the_file_is() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let path = std::env::temp_dir().join(format!("soundcraft-ui-send-score-{}.musicxml", std::process::id()));
+    app.run("file.send_to_sibelius", json!({"path": path, "replace": true})).unwrap();
+    assert!(app.ui.status.contains(path.to_str().unwrap()), "{}", app.ui.status);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// Recover replaces the open session only once its unsaved changes are in an autosave.
 #[test]
 fn recover_keeps_the_open_session_when_its_changes_can_not_be_autosaved() {
@@ -4522,6 +4609,26 @@ fn leaving_a_session_asks_about_a_change_that_could_not_be_read() {
     assert!(crate::dialogs::ask_to_save(&mut app, "app.quit", &json!({})));
 }
 
+/// A script's quit asks nobody: a plugin's change that can be read by now is kept, and the reply says so.
+#[test]
+fn a_quit_sent_by_a_script_keeps_a_plugin_change_that_could_not_be_read_before() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-script-quit-plugin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut app, readable) = app_with_an_unread_change();
+    app.autosave_dir = Some(dir.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    app = app.with_control(rx);
+    readable.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (request, reply) = crate::ControlRequest::new("app.quit", json!({}));
+    tx.send(request).unwrap();
+    crate::control::drain(&mut app, &egui::Context::default());
+    app.close_autosave();
+    drop(app);
+    assert_eq!(reply.recv().unwrap()["result"]["unsaved_work_kept"], true);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the next launch offers it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Leaving asks about the plugins that changed: one that can't be read but reported nothing isn't unsaved work.
 #[test]
 fn leaving_a_session_does_not_ask_about_an_unchanged_plugin_that_cannot_be_read() {
@@ -4543,14 +4650,16 @@ fn leaving_a_session_does_not_ask_about_an_unchanged_plugin_that_cannot_be_read(
 /// be read by then. Otherwise the session has no change to keep.
 #[test]
 fn settings_that_can_be_read_again_reach_the_autosave() {
-    for again in [true, false] {
-        let dir = std::env::temp_dir().join(format!("soundcraft-unread-autosave-{again}-{}", std::process::id()));
+    // Also when a script quits: nobody is asked then.
+    for (again, script) in [(true, false), (true, true), (false, false)] {
+        let dir = std::env::temp_dir().join(format!("soundcraft-unread-autosave-{again}-{script}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (mut app, readable) = app_with_an_unread_change();
         app.autosave_dir = Some(dir.clone());
         readable.store(again, std::sync::atomic::Ordering::Relaxed);
+        (app.quit_requested, app.quit_keeps_work) = (script, script);
         app.close_autosave();
-        assert_eq!(app.latest_autosave().is_some(), again);
+        assert_eq!(app.latest_autosave().is_some(), again, "a script quits: {script}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
