@@ -3443,7 +3443,7 @@ fn write_in_place_unread(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs:
 /// writes the file. It exists only while a save runs, or after one stopped partway.
 #[cfg(unix)]
 fn saving_backup(file: &Path) -> PathBuf {
-    name_beside(file, ".old-while-saving")
+    name_beside(LONGEST_NAME, file, ".old-while-saving")
 }
 
 /// `path`, or the file it links to: a save writes through a link at the name it is given.
@@ -3601,10 +3601,16 @@ fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> 
 }
 
 /// The names [`write_file_replacing`] tries, in order, for the file it writes beside `file`.
+/// They leave two bytes free: on a disk with no place for a file's attributes, macOS keeps them in
+/// a second file named "._" and the first one's name.
 pub(crate) fn temp_names(file: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     let (file, pid) = (file.to_path_buf(), std::process::id());
-    (0..8).map(move |n| name_beside(&file, &format!(".{pid}-{n}.part")))
+    (0..8).map(move |n| name_beside(LONGEST_NAME - "._".len(), &file, &format!(".{pid}-{n}.part")))
 }
+
+/// The longest name most file systems take: bytes on Linux and macOS, and on Windows UTF-16
+/// units, which a name never has more of than bytes.
+const LONGEST_NAME: usize = 255;
 
 /// `file`'s name with `ending` added, for a file kept beside it. A name too long to take the
 /// ending is cut short and told apart by a number made from the whole name, so a file whose name
@@ -3616,12 +3622,10 @@ pub(crate) fn temp_names(file: &Path) -> impl Iterator<Item = PathBuf> + use<> {
 /// doesn't, the name before the number still tells the files apart. That holds only for a name
 /// of valid UTF-8 that stays whole in front of the number. Any other name (one cut short, or with
 /// bytes that are no text) gets its number from its exact bytes, as a long name does, since
-/// what is left of it in front of the number can't tell it from another.
-fn name_beside(file: &Path, ending: &str) -> PathBuf {
-    // The longest name most file systems take: bytes on Linux and macOS, and on Windows UTF-16
-    // units, which a name never has more of than bytes.
-    const LONGEST_NAME: usize = 255;
-    let room = LONGEST_NAME.saturating_sub(ending.len());
+/// what is left of it in front of the number can't tell it from another. The name is `longest`
+/// bytes at most.
+fn name_beside(longest: usize, file: &Path, ending: &str) -> PathBuf {
+    let room = longest.saturating_sub(ending.len());
     // Capital digits count too: some disks take both spellings for one name.
     let ends_as_shortened = |name: &OsStr| {
         let end = name.as_encoded_bytes().last_chunk::<17>();
@@ -4929,6 +4933,16 @@ mod export_replacement_tests {
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
+    /// A file with a long name can carry attributes on a disk where macOS keeps them in a second file, "._" and the
+    /// name: the file that is to take them on has a name that leaves as much room.
+    #[test]
+    fn the_temporary_name_of_a_long_one_leaves_room_for_the_attributes_file() {
+        for name in ["a".repeat(241), "a".repeat(253), "音".repeat(84)] {
+            for temp in temp_names(Path::new(&name)) {
+                assert!("._".len() + temp.as_os_str().len() <= 255, "{temp:?}");
+            }
+        }
+    }
     /// A file whose name is what another's is cut short to is told apart from it: saving it leaves
     /// the copy an interrupted save of the other one kept, so that one can still be put back.
     #[cfg(unix)]
@@ -4961,7 +4975,7 @@ mod export_replacement_tests {
     /// the two names stay apart.
     #[test]
     fn the_copy_of_a_name_like_a_shortened_one_is_found_by_its_other_spelling() {
-        let beside = |name: &str| name_beside(Path::new(name), ".old-while-saving").to_str().unwrap().to_string();
+        let beside = |name: &str| name_beside(LONGEST_NAME, Path::new(name), ".old-while-saving").to_str().unwrap().to_string();
         let (small, capitals) = (beside("vöx~0123456789abcdef"), beside("VÖX~0123456789ABCDEF"));
         assert_eq!(small.to_lowercase(), capitals.to_lowercase());
         assert_ne!(small, capitals);
@@ -4971,7 +4985,7 @@ mod export_replacement_tests {
     /// are no text) get numbers from their exact bytes, so two files never share a copy's name.
     #[test]
     fn names_the_cut_or_the_text_cannot_tell_apart_get_their_own_copy_names() {
-        let beside = |name: &OsStr| name_beside(Path::new(name), ".old-while-saving");
+        let beside = |name: &OsStr| name_beside(LONGEST_NAME, Path::new(name), ".old-while-saving");
         let cut = |tail: &str| beside(OsStr::new(&format!("{}~{tail}", "a".repeat(220))));
         assert_ne!(cut("0123456789abcdef"), cut("0123456789ABCDEF"));
         #[cfg(unix)]
