@@ -140,6 +140,26 @@ mod tests {
         assert_eq!(shown(&other, t, 400_000), copied);
     }
 
+    /// A pasted movie that the session would refuse to open again (a network share it isn't on) is
+    /// offline at once, as reopening would make it; one it can open stays as copied.
+    #[test]
+    fn a_pasted_movie_the_session_would_not_open_again_is_offline() {
+        let (mut from, t) = video_engine();
+        from.session_mut().videos[0].path = r"\\server\share\m.mov".into();
+        let clip = from.session().track(t).unwrap().clips()[0].clone();
+        from.execute("edit.copy", &json!({"tracks": [t], "start": clip.start, "end": clip.end()})).unwrap();
+        let (mut other, to) = video_engine();
+        other.session_mut().videos.clear();
+        other.clipboard = from.clipboard.clone();
+        other.execute("edit.paste", &json!({"tracks": [to], "at": 200_000})).unwrap();
+        let offline = |e: &Engine| e.session().videos.iter().map(|v| v.offline.is_some()).collect::<Vec<_>>();
+        assert_eq!(offline(&other), [true]);
+        // The clipboard keeps the movie as copied, for a session that can open it.
+        assert_eq!(other.clipboard.videos[0].offline, None);
+        other.execute("edit.paste", &json!({"tracks": [to], "at": 400_000})).unwrap();
+        assert_eq!(offline(&other), [true], "the second paste finds the entry");
+    }
+
     #[test]
     fn offset_moves_the_picture_and_undoes() {
         let (mut e, t) = video_engine();

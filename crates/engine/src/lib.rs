@@ -443,8 +443,10 @@ impl Clipboard {
 
     /// Before a paste onto `dest` tracks into `s`: point the copied video clips at movies that `s`
     /// holds, as [`Clipboard::adopt_sources`] does for audio. A movie that `s` doesn't hold goes into
-    /// it under a new number when the paste places a clip that shows it.
-    pub fn adopt_videos(&mut self, s: &mut Session, dest: usize, until: Samples) {
+    /// it under a new number when the paste places a clip that shows it, marked offline when `s`, the
+    /// session of the file `file`, would refuse to open its path again ([`crate::io::stored_path`], as
+    /// reopening does), so the paste doesn't make it playable until then.
+    pub fn adopt_videos(&mut self, s: &mut Session, file: Option<&str>, dest: usize, until: Samples) {
         let placed: std::collections::BTreeSet<_> = self
             .placed_tracks(dest)
             .into_iter()
@@ -456,7 +458,11 @@ impl Clipboard {
             copied.id = video_held_in(copied, s).unwrap_or_else(|| {
                 let id = soundcraft_model::SourceId(s.alloc());
                 if placed.contains(&old) {
-                    s.videos.push(soundcraft_model::VideoSource { id, ..copied.clone() });
+                    let mut video = soundcraft_model::VideoSource { id, ..copied.clone() };
+                    if video.offline.is_none() {
+                        video.offline = crate::io::stored_path(&video.path, std::path::Path::new(file.unwrap_or_default())).err();
+                    }
+                    s.videos.push(video);
                 }
                 id
             });

@@ -389,7 +389,8 @@ fn cut_track(s: &mut Session, t: TrackId, r: soundcraft_time::Range, sh: bool, f
 /// start less than `until` after the paste point: only the audio and movies it places are added to
 /// the session, and only that audio can make the paste refused ([`Clipboard::paste_refusal`]: another
 /// sample rate, or a linked file the session couldn't open again, that the Media Folders don't hold
-/// either when it has an identity).
+/// either when it has an identity). A movie the session couldn't open again is not refused: it goes
+/// in marked offline.
 pub(super) fn clipboard_for_paste(e: &mut Engine, id: &str, dest: usize, until: Samples) -> Result<Clipboard> {
     let mut cb = e.clipboard.clone();
     if let Some(why) = cb.paste_refusal(e.session(), e.path.as_deref(), dest, until, &|src| crate::io::media_folders_hold(e, src)) {
@@ -403,7 +404,8 @@ pub(super) fn clipboard_for_paste(e: &mut Engine, id: &str, dest: usize, until: 
         cb.adopt_sources(e.session_mut(), dest, until);
     }
     if cb.tracks.iter().flatten().any(Clip::is_video) {
-        cb.adopt_videos(e.session_mut(), dest, until);
+        let file = e.path.clone();
+        cb.adopt_videos(e.session_mut(), file.as_deref(), dest, until);
     }
     Ok(cb)
 }
