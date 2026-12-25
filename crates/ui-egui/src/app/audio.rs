@@ -25,6 +25,17 @@ impl SoundApp {
             || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
     }
 
+    /// Puts on record whether audio runs through installed plugins, for the next launch in case one of them ends this
+    /// run. Called before what starts the audio reaches the player: `starting` when that is a Play.
+    pub(crate) fn note_playback(&mut self, starting: bool) {
+        let live = self.player.is_some() && (starting || self.meters_live());
+        let now = (live, self.engine.revision, soundcraft_dsp::plugin_activity::releases());
+        if std::mem::replace(&mut self.playback_noted, now) != now {
+            let through = live && self.engine.plays_installed_plugins();
+            soundcraft_dsp::plugin_activity::set_playing(through.then(|| self.engine.session().name.as_str()));
+        }
+    }
+
     /// Reopens the audio devices with `cfg` (Setup › Playback Engine › Apply), keeping the
     /// transport position, and keeps it as `ui.audio`. Plugin instances and their editors are
     /// recreated with the new player. Refused while recording, which would lose the take; `ui.audio`

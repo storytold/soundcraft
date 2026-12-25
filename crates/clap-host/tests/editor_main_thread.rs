@@ -309,7 +309,7 @@ fn a_crash_in_a_callback_is_named_by_the_next_launch() {
         let ended_well = child.wait().unwrap().success();
         // The process that crashes can't remove the fixture it installed.
         let _ = std::fs::remove_dir_all(tmp.join(format!("clap-fixture-install-{}", child.id())));
-        let notes = plugin_activity::take_previous(&dir);
+        let notes = plugin_activity::take_previous(&dir).notes;
         let _ = std::fs::remove_dir_all(&dir);
         (ended_well, notes)
     };

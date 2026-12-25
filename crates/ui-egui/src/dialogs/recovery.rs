@@ -7,7 +7,7 @@ use egui::{Align2, vec2};
 /// Offer the newest leftover autosave, one at a time.
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     // Recovering loads the session's plugins again: first say which one was running at the crash.
-    if !app.plugin_crash_notices.is_empty() {
+    if super::plugin_crash::asking(app) {
         return;
     }
     let Some(left) = app.leftovers.first().cloned() else { return };

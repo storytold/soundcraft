@@ -916,7 +916,9 @@ fn commit_without_message(e: &Engine, tracks: &[TrackId]) -> Option<String> {
     }
     let quoted = |names: Vec<&str>| names.iter().map(|n| format!("“{n}”")).collect::<Vec<_>>().join(", ");
     let plugins = quoted(names.iter().map(String::as_str).collect());
-    let mut text = if names.len() == 1 {
+    let mut text = if soundcraft_dsp::plugin_activity::all_held() {
+        crate::localized_format!("Installed plugins are off because SoundCraft closed unexpectedly during playback: {plugins}.", plugins = plugins)
+    } else if names.len() == 1 {
         crate::localized_format!("{plugin} is switched off because SoundCraft closed unexpectedly while using it.", plugin = plugins)
     } else {
         crate::localized_format!("{plugins} are switched off because SoundCraft closed unexpectedly while using them.", plugins = plugins)

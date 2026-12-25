@@ -427,6 +427,125 @@ fn a_session_opens_with_the_crashed_plugin_switched_off_and_its_settings_kept() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// After a crash during playback nothing is known about which plugin it was: the session waits for the answer, opens with
+/// all of them off and their settings kept, and they come back alone or together.
+#[test]
+fn after_a_crash_during_playback_the_session_can_open_with_every_installed_plugin_off() {
+    use soundcraft_dsp::plugin_activity::{all_held, finish, hold_all, start, take_previous};
+    const GAIN: &str = "clap:org.soundcraft.test.gain";
+    const SYNTH: &str = "clap:org.soundcraft.test.synth";
+    let _one = one_at_a_time();
+    clap_fixture::fixture_dir();
+    let dir = folder("recovery-playing");
+    let song = dir.join("Night Drive.scraft");
+    let notes = dir.join("notes");
+    let state: Vec<u8> = [0.25_f64, 0.0].into_iter().flat_map(f64::to_le_bytes).collect();
+    let mut first = launch(&dir.join("Autosave"));
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.run("track.new", json!({"kind": "instrument", "name": "Keys"})).unwrap();
+    let mut insert = soundcraft_model::Insert::new(GAIN);
+    insert.set_state_bytes(&state);
+    first.engine.session_mut().tracks[0].mixer.inserts[0] = Some(insert);
+    first.engine.session_mut().tracks[1].instrument = Some(soundcraft_model::Insert::new(SYNTH));
+    first.run("session.save_as", json!({"path": song})).unwrap();
+    drop(first);
+    let window = |app: SoundApp| {
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        )
+    };
+    let crashed = || {
+        hold_all();
+        let player = soundcraft_playback::Player::new(soundcraft_engine::Engine::default().session_arc());
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), Some(player), Services::default());
+        app.playback_crash = Some("Night Drive".to_owned());
+        soundcraft_ui_egui::dialogs::open_path(&mut app, &song);
+        app.run("window.mix", json!({})).unwrap();
+        let mut h = window(app);
+        h.run_steps(3);
+        h
+    };
+    let loaded = |h: &Harness<'_, SoundApp>| h.state().player().unwrap().capture_states().len();
+    let slot = |h: &Harness<'_, SoundApp>| h.get_by_label("Insert A for Vocal").value().unwrap_or_default();
+    let synth_off = |h: &Harness<'_, SoundApp>| h.state().engine.switched_off_plugins().contains(&"Fixture Synth".to_owned());
+
+    let mut h = crashed();
+    assert!(h.query_by_label_contains("while “Night Drive” was playing").is_some());
+    assert_eq!(h.state().engine.path, None, "the session waits for the answer");
+    assert!(h.query_by_label("Turn Plugins On").is_none(), "not next to the question");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    assert!(h.state().engine.path.is_some() && h.state().playback_crash.is_none());
+    assert!(loaded(&h) == 0 && synth_off(&h));
+    assert!(slot(&h).contains("Fixture Gain") && slot(&h).contains("switched off"), "{}", slot(&h));
+
+    // Only what runs through an installed plugin is put on record.
+    start(&notes).unwrap();
+    h.state_mut().run("transport.play", json!({})).unwrap();
+    h.run_steps(2);
+    let on_record = || std::fs::read_dir(&notes).unwrap().flatten().map(|f| f.metadata().unwrap().len()).sum::<u64>();
+    assert!(h.state().is_playing());
+    assert_eq!(on_record(), 0, "SoundCraft's own plugins can't be the cause");
+    h.state_mut().run("transport.stop", json!({})).unwrap();
+    h.run_steps(2);
+
+    h.state_mut().run("session.save", json!({})).unwrap();
+    let mut again = launch(&dir.join("Autosave"));
+    again.run("session.open", json!({"path": song})).unwrap();
+    let kept = again.engine.session().tracks[0].mixer.inserts[0].as_ref().and_then(soundcraft_model::Insert::state_bytes);
+    assert_eq!(kept, Some(state.clone()), "saved while they are off, with their settings");
+
+    h.get_by_label("Insert A for Vocal").click_secondary();
+    h.run_steps(3);
+    h.get_by_label("Turn On This Plugin").click();
+    h.run_steps(4);
+    let back = h.state().player().unwrap().capture_states();
+    assert_eq!(back.iter().map(|(_, _, s)| s.clone()).collect::<Vec<_>>(), [state], "that one, with its settings");
+    assert!(all_held() && synth_off(&h) && h.query_by_label("Turn Plugins On").is_some());
+
+    h.state_mut().run("transport.play", json!({})).unwrap();
+    h.run_steps(2);
+    assert!(h.state().is_playing() && on_record() > 0, "now one of them could be");
+    h.state_mut().run("transport.stop", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(on_record(), 0);
+    finish();
+    assert_eq!(take_previous(&notes), soundcraft_dsp::plugin_activity::Previous::default());
+
+    h.get_by_label("Turn Plugins On").click();
+    h.run_steps(4);
+    assert!(loaded(&h) == 1 && !synth_off(&h));
+    assert!(!all_held() && h.query_by_label("Turn Plugins On").is_none());
+    drop(h);
+
+    // One at a time: the last one of the session ends it, also when it is bypassed.
+    let mut h = crashed();
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    h.state_mut().engine.session_mut().tracks[0].mixer.inserts[0].as_mut().unwrap().bypass = true;
+    let one = h.state_mut().run("plugins.load_again", json!({"plugin": "Fixture Synth", "format": "CLAP"})).unwrap();
+    h.run_steps(3);
+    assert!(one.get("all").is_none() && all_held() && h.query_by_label("Turn Plugins On").is_some(), "{one}");
+    h.get_by_label("Insert A for Vocal").click_secondary();
+    h.run_steps(3);
+    h.get_by_label("Turn On This Plugin").click();
+    h.run_steps(4);
+    assert!(!all_held() && h.query_by_label("Turn Plugins On").is_none(), "nothing is off anymore");
+    drop(h);
+
+    let mut h = crashed();
+    h.get_by_label("Open as Usual").click();
+    h.run_steps(4);
+    assert!(h.state().engine.path.is_some() && !all_held());
+    assert!(loaded(&h) == 1 && !synth_off(&h));
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// With an instrument switched off after a crash, Commit asks first, since the new track is silent, and Write to
 /// All Enabled leaves the instrument's automation alone: the value it stands at isn't known.
 #[test]

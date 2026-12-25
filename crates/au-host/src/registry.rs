@@ -197,7 +197,7 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo, u32), AuE
         ensure_scanned(&mut r).iter().find(|d| d.id == id).cloned().ok_or_else(|| AuError::NotFound(id.to_string()))?
     };
     if plugin_activity::is_held(crate::FORMAT, &desc.name) {
-        return Err(AuError::Instantiate(id.to_string(), plugin_activity::HELD_REASON.into()));
+        return Err(AuError::Instantiate(id.to_string(), plugin_activity::held_reason().into()));
     }
     let has_input = ty == TYPE_EFFECT || ty == TYPE_MUSIC_EFFECT;
     let activity = note(crate::FORMAT, &desc.name, Action::Load);
@@ -241,6 +241,10 @@ pub fn instantiate_plugin(id: &str) -> Result<AuPlugin, AuError> {
 
 pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     parse_id(id)?;
+    // Before what is remembered of it: a plugin that is kept switched off doesn't play, known or not.
+    if held_name(id).is_some() {
+        return None;
+    }
     {
         let r = registry().lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(i) = r.infos.get(id) {
@@ -249,9 +253,6 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         if r.failed.contains(id) {
             return None;
         }
-    }
-    if held_name(id).is_some() {
-        return None;
     }
     // Instantiate once to learn the parameters.
     crate::metadata_or_warn(id, instantiate_raw(id)).map(|(_, info, _)| info)

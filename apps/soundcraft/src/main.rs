@@ -555,7 +555,9 @@ fn main() -> eframe::Result {
         x11_errors::ignore_other_connections(cc);
         // Before anything loads a plugin, and only once there is a window to say it in.
         if let Some(dir) = &plugin_activity_dir {
-            engine.plugin_crashes = plugin_activity::take_previous(dir);
+            let previous = plugin_activity::take_previous(dir);
+            engine.plugin_crashes = previous.notes;
+            engine.crashed_playing = previous.playing;
             if let Err(e) = plugin_activity::start(dir) {
                 log::warn!("a plugin that crashes SoundCraft won't be named at the next launch: {e}");
             }
@@ -563,6 +565,13 @@ fn main() -> eframe::Result {
         plugin_activity::hold(&engine.plugin_crashes);
         for n in &engine.plugin_crashes {
             log::warn!("the last run ended inside plugin {} ({}): {:?}", n.plugin, n.format, n.action);
+        }
+        // Which plugin it was isn't known: all of them stay off until the person has chosen. When one can be named, only
+        // that one is held.
+        let playback_crash = engine.crashed_playing.clone().filter(|_| engine.plugin_crashes.is_empty());
+        if let Some(session) = &playback_crash {
+            log::warn!("the last run ended while \"{session}\" played through installed plugins");
+            plugin_activity::hold_all();
         }
         let plugin_crash_notices = engine.plugin_crashes.clone();
         let player = if no_audio {
@@ -572,6 +581,7 @@ fn main() -> eframe::Result {
         };
         let mut app = SoundApp::new(engine, player, services());
         app.plugin_crash_notices = plugin_crash_notices;
+        app.playback_crash = playback_crash;
         // Nightly is updated by ArtCraft Launcher only, never from inside the app.
         app.set_startup_update_check(!no_update_check && !launch_profile::current().is_nightly());
         app.set_system_fonts(env.system_fonts());
@@ -594,7 +604,10 @@ fn main() -> eframe::Result {
             app = app.with_agents(agents(&cc.egui_ctx, env.config_dir.clone(), control_port));
         }
         if previous_nightly_unclean || session_health_warning {
-            app.ui.status = if previous_nightly_unclean {
+            app.ui.status = if previous_nightly_unclean && app.playback_crash.is_some() {
+                // The question already says so.
+                String::new()
+            } else if previous_nightly_unclean {
                 "The previous SoundCraft Nightly session did not finish normally. You can report a problem from About. No diagnostics have been sent."
                     .to_owned()
             } else {

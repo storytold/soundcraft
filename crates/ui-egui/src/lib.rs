@@ -744,6 +744,12 @@ pub struct SoundApp {
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
     /// Plugins an earlier run was inside when it ended unexpectedly, still to be shown.
     pub plugin_crash_notices: Vec<soundcraft_dsp::plugin_activity::Note>,
+    /// The session that was playing through installed plugins when an earlier run ended unexpectedly, until the person
+    /// has chosen how to go on. Every installed plugin is kept switched off meanwhile.
+    pub playback_crash: Option<String>,
+    /// What was last put on record about playback: whether audio was live, the document revision and the count of
+    /// plugins let go again (see `note_playback`).
+    playback_noted: (bool, u64, u64),
     /// Files given at launch or dropped on the window, opened once those notices were seen: a session among them may load the same
     /// plugin and crash again. A session being opened or asked about goes first, and drops them if it opens.
     /// Each with the roots it was given with, as in `Opening::after`.

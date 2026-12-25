@@ -153,6 +153,9 @@ fn failed_now(r: &Registry, id: &str) -> bool {
 
 /// The name of `id` while it is kept switched off after a crash ([`plugin_activity::hold`]).
 fn held_now(r: &Registry, id: &str) -> Option<String> {
+    if !plugin_activity::any_held(crate::FORMAT) {
+        return None;
+    }
     copy_for(r, id).map(|d| d.name).filter(|name| plugin_activity::is_held(crate::FORMAT, name))
 }
 
@@ -1003,7 +1006,7 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapErro
             return Err(ClapError::Instantiate(plugin_id.to_string(), "failed before".into()));
         }
         if held_now(&r, id).is_some() {
-            return Err(ClapError::Instantiate(plugin_id.to_string(), plugin_activity::HELD_REASON.into()));
+            return Err(ClapError::Instantiate(plugin_id.to_string(), plugin_activity::held_reason().into()));
         }
         (desc, r.infos.contains_key(id))
     };
@@ -1064,10 +1067,14 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     parse_id(id)?;
     {
         let r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+        // Before what is remembered of it: a plugin that is kept switched off doesn't play, known or not.
+        if held_now(&r, id).is_some() {
+            return None;
+        }
         if let Some(i) = info_for(&r, id) {
             return Some(i);
         }
-        if failed_now(&r, id) || held_now(&r, id).is_some() {
+        if failed_now(&r, id) {
             return None;
         }
     }

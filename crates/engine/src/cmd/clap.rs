@@ -48,7 +48,7 @@ pub(super) fn unknown_plugin(cmd: &str, id: &str) -> crate::EngineError {
 
 pub(super) fn held_error(cmd: &str, id: &str) -> Option<crate::EngineError> {
     let name = held_name(id)?;
-    let why = soundcraft_dsp::plugin_activity::HELD_REASON;
+    let why = soundcraft_dsp::plugin_activity::held_reason();
     Some(super::bad(cmd, format!("`{name}` isn't loaded: {why} (plugins.load_again loads it)")))
 }
 
@@ -56,6 +56,11 @@ pub(super) fn held_error(cmd: &str, id: &str) -> Option<crate::EngineError> {
 pub(crate) fn held_in(s: &soundcraft_model::Session) -> Vec<String> {
     let names: std::collections::BTreeSet<String> = s.tracks.iter().flat_map(held_heard).map(|(name, _)| name).collect();
     names.into_iter().collect()
+}
+
+/// Whether any plugin of `s` is kept switched off, heard or not.
+pub(super) fn holds_any(s: &soundcraft_model::Session) -> bool {
+    s.tracks.iter().any(|t| t.instrument.iter().chain(t.mixer.inserts.iter().flatten()).any(|i| held_name(&i.plugin).is_some()))
 }
 
 /// The switched-off plugins `t` would be heard through, and whether each is its instrument. Not those of an inactive
