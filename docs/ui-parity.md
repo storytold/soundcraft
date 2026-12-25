@@ -66,7 +66,7 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 | Meter types and ballistics (peak, RMS, VU, K-scales, gain reduction) | 🟡 | Peak/RMS; meter type choice and GR meters partial |
 | Clip indicators, track colours, waveform views (peak/power/rectified/outlines) | ✅ | |
 | Fader resolution, fine adjust, numeric entry | 🟡 | Ctrl/Cmd-drag moves the faders, the Strip Silence sliders and their value boxes, plugin parameter sliders, the Clip Effects sliders and the AudioSuite sliders a tenth as far |
-| macOS system menu bar | ✅ | #10 |
+| macOS system menu bar | ✅ | #10; items show their Command and Control shortcuts (#706) |
 
 ## Revision history
 
@@ -80,6 +80,7 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 | 2026-12-09 | minor | Import Video reads the movie and decodes its soundtrack in the background, in the same queue as Import Audio. Readiness estimate unchanged |
 | 2026-12-09 | minor | Audio files dragged in from outside land on the track and at the time they are released, and a ghost clip shows where while they hover (#2234). Readiness estimate unchanged |
 | 2026-12-09 | minor | Video window: Video in Separate Window, with full screen; its place is remembered. Readiness estimate unchanged |
+| 2026-10-30 | minor | macOS menu bar: items show their keyboard shortcuts (Command and Control chords). Readiness estimate unchanged |
 | 2026-10-27 | minor | Clip Effects gain supports Alt/Option-click reset to 0 dB and Ctrl/Cmd fine adjustment. Readiness estimate unchanged |
 | 2026-10-25 | minor | Zoom Toggle row: Alt+Shift+E and Alt-click cancel Zoom Toggle and keep the view. Readiness estimate unchanged |
 | 2026-10-25 | minor | Edit and Mix windows: Tracks and Groups and Clips in full-height dock columns. Readiness estimate unchanged |
