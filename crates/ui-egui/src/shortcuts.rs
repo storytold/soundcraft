@@ -305,7 +305,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // A Space chord that runs a command here is taken out of the input (with its auto-repeats), so the focused
         // button doesn't also take it as a press. Any other Space chord, such as Alt+Space or one given to a command
         // that doesn't run from here, stays the control's.
-        let given = |mods| transport_key(Key::Space, mods, mac, text) || note_grid && history_key(Key::Space, mods, mac);
+        let given = |mods| transport_key(Key::Space, mods, mac, text) || note_grid && history_key(Key::Space, mods, mac).is_some();
         let taken = |mods| given(mods) && space_runs_a_command(mods, mac);
         ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, pressed: true, modifiers, .. } if taken(*modifiers))));
     }
@@ -356,10 +356,13 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             continue;
         }
         let named = rebound_key(key, physical, mods, mac);
-        let history = (note_grid || panner) && history_key(named, mods, mac);
+        let undoes = history_key(named, mods, mac).is_some();
+        let history = (note_grid || panner) && undoes;
         let chord = passes_focus(key, mods);
+        // A focused marker runs Undo and Redo itself: in turn with its nudges, and keeping itself in view.
+        let own = undoes && crate::edit_window::marker_has_keyboard(ctx);
         let starts_edit = !chord && !(note_grid && note_grid_key(key));
-        let passes = chord && chords && !covered(app, ctx) || transport && transport_key(named, mods, mac, text) || history;
+        let passes = chord && chords && !own && !covered(app, ctx) || transport && transport_key(named, mods, mac, text) || history;
         // Space aside, a key given to play, stop or record counts here even without Cmd, Ctrl or Alt: it could be text.
         let fields = (mods.command || mods.ctrl || mods.alt || wants_keys) && key != Key::Space || clipboard_chord(key, mods, windows).is_some();
         if wants_keys && !passes || focused && may_edit && fields && !history {
@@ -740,9 +743,14 @@ fn transport_key(key: Key, mods: Modifiers, mac: bool, text: bool) -> bool {
     }
 }
 
-/// Whether a press undoes or redoes, by the keys the two have now.
-fn history_key(key: Key, mods: Modifiers, mac: bool) -> bool {
-    matches!(rebound_for(key, mods, mac).or_else(|| command_for(key, mods, mac)), Some("edit.undo" | "edit.redo"))
+/// Undo or Redo, when a press runs it, by the keys the two have now.
+fn history_key(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
+    rebound_for(key, mods, mac).or_else(|| command_for(key, mods, mac)).filter(|id| matches!(*id, "edit.undo" | "edit.redo"))
+}
+
+/// [`history_key`] for a control that runs Undo and Redo itself, from the press as egui reports it.
+pub(crate) fn history_command(key: Key, physical: Option<Key>, mods: Modifiers, mac: bool) -> Option<&'static str> {
+    history_key(rebound_key(key, physical, mods, mac), mods, mac)
 }
 
 /// Run the command a shortcut the person set names for this press. Returns true when there is one.

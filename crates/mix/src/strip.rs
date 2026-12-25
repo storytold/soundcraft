@@ -78,6 +78,9 @@ pub(crate) struct PluginSlot {
     /// rest of the session, so a plugin that always fails stops oscillating the track's latency
     /// (and the compensation reallocations that go with it) on every stop or seek (#919).
     pub(crate) retried: bool,
+    /// The last block went past the plugin (bypassed, inactive or failed), so what it still holds is
+    /// old sound. See [`PluginSlot::plays`].
+    skipped: bool,
     /// The pool audio last handed to the plugin with `load_impulse` (effects that play an impulse
     /// response).
     pub(crate) impulse: Option<Arc<SourceAudio>>,
@@ -134,8 +137,24 @@ impl PluginSlot {
             solo_sent: None,
             failed: false,
             retried: false,
+            skipped: false,
             impulse,
         }
+    }
+
+    /// Whether `ins` processes this block. The first block after some that went past the plugin
+    /// starts it from silence: a delay or reverb would otherwise play on with the sound it held
+    /// when it was bypassed. A compressor or gate keeps its gain. A hosted one can only be reset as a
+    /// whole, which would let it come back wide open, and many aren't filed under Dynamics. So of the
+    /// hosted ones only those that say they hold sound are reset.
+    pub(crate) fn plays(&mut self, ins: &soundcraft_model::Insert) -> bool {
+        use soundcraft_dsp::Category::{Delay, Modulation, Reverb};
+        let plays = ins.active && !ins.bypass && !self.failed;
+        let back = std::mem::replace(&mut self.skipped, !plays) && plays;
+        if back && (!is_third_party(&self.id) || matches!(self.plugin.info().category, Delay | Reverb | Modulation)) {
+            self.plugin.resume();
+        }
+        plays
     }
 
     /// The plugin, and what the slot kept next to it. Frees nothing.
@@ -195,6 +214,8 @@ pub(crate) struct Strip {
     pub(crate) align: DelayLine,
     pub(crate) align_pre: DelayLine,
     pub(crate) out_extra: DelayLine,
+    /// The extra delay of each send slot to the main mix or an output path (see `route_wait`).
+    pub(crate) send_extra: Vec<DelayLine>,
     /// The last block ended on this track's live input, so its delay lines hold that input: when
     /// the track stops hearing it ([`listens`]), the lines are emptied ([`Strip::forget_delay`]). A
     /// block that ended on its clips leaves this false, so the clip audio in the lines plays out.
@@ -332,6 +353,7 @@ impl Strip {
         self.align.clear();
         self.align_pre.clear();
         self.out_extra.clear();
+        self.send_extra.iter_mut().for_each(DelayLine::clear);
     }
 
     /// Every buffer a block of `mb` frames in `ch` channels needs, also those a pre-fader send or delay compensation
@@ -374,6 +396,7 @@ impl Strip {
             align: DelayLine::default(),
             align_pre: DelayLine::default(),
             out_extra: DelayLine::default(),
+            send_extra: Vec::new(),
             listening: false,
             outbuf: Vec::new(),
             lfe: super::lfe::LfeFeeds::new(),
@@ -795,7 +818,7 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
     let mut send_age = input_age.delayed(inst_latency);
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
-        if !ins.active || ins.bypass || slot.failed {
+        if !slot.plays(ins) {
             continue;
         }
         apply_params(slot, ins, t, i, blk.clock(send_age).at(0));

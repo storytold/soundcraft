@@ -2048,7 +2048,7 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool, given: &mut 
         // A file that went away while the session is open is written again below. Undo can go back to
         // the path it had, so only its own source gets that name.
         let (src, kept) = if to_write.contains(&i) { (before, same_dir && !before.unsaved) } else { (src, true) };
-        if let Some(name) = file_name(&src.path).filter(|_| kept && in_audio_files(&dir, &src.path, false)) {
+        if let Some(name) = file_name(&src.path).filter(|_| kept && in_audio_files(&dir, &src.path)) {
             names.entry(name).or_default().push(i);
         }
     }
@@ -3723,13 +3723,10 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
 /// back play from the `Audio Files` folder of `dir` (the session's folder), as [`fold_case`] gives
 /// them. One that isn't on disk is missing, not free: a new file of that name there would play in its
 /// place. A source whose file is in another folder (a missing one still looked for in the folder the
-/// session was saved from) keeps no name here. Where automation roots are in force, a folder only a
-/// saved or an older version names is looked up beyond its text only when the roots let it be read.
+/// session was saved from) keeps no name here.
 fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
     // The versions share most of their files and folders, so each path is put together once.
-    // Each path with whether only the versions Undo, Redo and the last save bring back name it, not the
-    // open session: its folder isn't one the caller asked about, so reading it must be allowed.
-    let mut paths = std::collections::HashMap::new();
+    let mut paths = std::collections::HashSet::new();
     let mut others: std::collections::HashMap<&Path, std::collections::HashSet<&str>> = std::collections::HashMap::new();
     for s in std::iter::once(e.session()).chain(e.kept_docs()) {
         // An older version can be from before Save As, with its files beside the session it was then,
@@ -3739,7 +3736,7 @@ fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
         let mut other = s.folder.as_deref().filter(|_| !own).map(|folder| others.entry(folder).or_default());
         for src in s.sources.iter().filter(|src| !linked(src)) {
             if own || Path::new(&src.path).is_absolute() {
-                paths.entry(std::borrow::Cow::Borrowed(src.path.as_str())).and_modify(|kept| *kept &= !open).or_insert(!open);
+                paths.insert(std::borrow::Cow::Borrowed(src.path.as_str()));
             } else if let Some(other) = &mut other {
                 other.insert(src.path.as_str());
             }
@@ -3748,10 +3745,7 @@ fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
     for (folder, files) in others {
         // A relative folder is taken from the one this program runs in, not from `dir`.
         let folder = std::path::absolute(Path::new(".").join(folder)).unwrap_or_else(|_| folder.to_path_buf());
-        for file in files {
-            // A path the open session names too stays unchecked.
-            paths.entry(std::borrow::Cow::Owned(folder.join(file).to_string_lossy().into_owned())).or_insert(true);
-        }
+        paths.extend(files.into_iter().map(|file| std::borrow::Cow::Owned(folder.join(file).to_string_lossy().into_owned())));
     }
     // Hundreds of files share a folder, and looking one up goes to the disk. A path ending in `.`,
     // `..` or a separator names a folder, not a file in it, and keeps no name. For the others the
@@ -3759,9 +3753,9 @@ fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
     // looking up the stored path itself refuses some names (`Aux.wav`, `...`) that an ordinary file
     // of the same folder is not refused for, and those must not decide for the folder. The folder is
     // told by the text before the file name, separator included (`/` is the root, not the folder
-    // `dir` holds), and whether reading it is checked.
+    // `dir` holds).
     let mut folders = std::collections::HashMap::new();
-    let mut here = |path: &str, kept: bool| {
+    let mut here = |path: &str| {
         let (folder, name) = path.rsplit_once(['/', '\\']).map_or(("", path), |(folder, name)| (&path[..folder.len() + 1], name));
         // A name with a drive in front (`C:take.wav`) is in that drive's folder, not in `dir`'s.
         let (folder, name) = match name.as_bytes() {
@@ -3771,18 +3765,17 @@ fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
         if matches!(name, "" | "." | "..") {
             return false;
         }
-        *folders.entry((folder.to_owned(), kept)).or_insert_with(|| in_audio_files(dir, &format!("{folder}probe.wav"), kept))
+        *folders.entry(folder.to_owned()).or_insert_with(|| in_audio_files(dir, &format!("{folder}probe.wav")))
     };
-    paths.into_iter().filter(|(path, kept)| here(path, *kept)).filter_map(|(path, _)| file_name(&path)).collect()
+    paths.into_iter().filter(|path| here(path)).filter_map(|path| file_name(&path)).collect()
 }
 
 /// Whether `file`, a path a session stores (a relative one is taken from `dir`, the session's
 /// folder), is directly in the `Audio Files` folder of `dir`. The text of the paths is compared
 /// first, as [`fold_case`] gives it, after resolving `.` and `..`, with `\` separating folders on
 /// every system as when the file is opened: the folder may be gone. A path that names the folder
-/// another way ([`leads_to_audio_files`]) counts too, looked up only where the automation roots let
-/// its folders be read when `read_checked`.
-fn in_audio_files(dir: &Path, file: &str, read_checked: bool) -> bool {
+/// another way ([`leads_to_audio_files`]) counts too.
+fn in_audio_files(dir: &Path, file: &str) -> bool {
     let normal = |path: &Path| {
         let full = std::path::absolute(Path::new(".").join(path)).unwrap_or_else(|_| path.to_path_buf());
         let mut out = PathBuf::new();
@@ -3799,28 +3792,35 @@ fn in_audio_files(dir: &Path, file: &str, read_checked: bool) -> bool {
     };
     let text = normal(&dir.join(file.replace('\\', std::path::MAIN_SEPARATOR_STR)));
     let audio_dir = normal(&dir.join("Audio Files"));
-    Path::new(&text).parent() == Some(Path::new(&audio_dir)) || leads_to_audio_files(dir, file, read_checked)
+    Path::new(&text).parent() == Some(Path::new(&audio_dir)) || leads_to_audio_files(dir, file)
 }
 
 /// Whether the stored path `file` reaches the `Audio Files` folder of `dir` under another name, such
 /// as through a link. Only a path that opening the session would follow is looked up
-/// ([`stored_path`]), and only when none of its links leads to another computer. With `read_checked`,
-/// a folder is looked up only when the automation roots in force allow reading it, as the folder of a
-/// path an older version holds and the person didn't name now.
+/// ([`stored_path`]), and only when none of its links leads to another computer. Where
+/// automation roots are in force and don't cover the folder, its files keep their names.
 #[cfg(not(target_arch = "wasm32"))]
-fn leads_to_audio_files(dir: &Path, file: &str, read_checked: bool) -> bool {
+fn leads_to_audio_files(dir: &Path, file: &str) -> bool {
     let dir = std::path::absolute(Path::new(".").join(dir)).unwrap_or_else(|_| dir.to_path_buf());
     let Ok(path) = stored_path(file, &dir.join("session.scraft")) else { return false };
-    let readable = |folder: &Path| !read_checked || crate::file_access::check_read(folder).is_ok();
-    let Some(folder) = path.parent().filter(|folder| may_look_up_in(folder, &[&dir]) && readable(folder)) else { return false };
+    let Some(folder) = path.parent() else { return false };
+    // Without the folder it can't be told whether it is `Audio Files`, and a name kept for nothing
+    // only skips a free one.
+    let covered = |folder: &Path| crate::file_access::check_read(folder).is_ok();
+    if !covered(folder) {
+        return true;
+    }
+    if !may_look_up_in(folder, &[&dir]) {
+        return false;
+    }
     let audio_files = folder.file_name().and_then(OsStr::to_str).is_some_and(|name| fold_case(name) == "audio files");
     // `Audio Files` itself can be gone, or be a link to a folder of another name.
-    same_path(folder, &dir.join("Audio Files")) || audio_files && folder.parent().is_some_and(|parent| readable(parent) && same_path(parent, &dir))
+    same_path(folder, &dir.join("Audio Files")) || audio_files && folder.parent().is_some_and(|parent| !covered(parent) || same_path(parent, &dir))
 }
 
 /// The browser has no folders.
 #[cfg(target_arch = "wasm32")]
-fn leads_to_audio_files(_: &Path, _: &str, _: bool) -> bool {
+fn leads_to_audio_files(_: &Path, _: &str) -> bool {
     false
 }
 

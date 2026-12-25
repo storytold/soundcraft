@@ -3,6 +3,7 @@
 
 use craft_audio::AudioBuffer;
 use serde_json::json;
+#[cfg(unix)]
 use soundcraft_engine::file_access::{AutomationRoots, confine};
 use soundcraft_engine::{Engine, io};
 use soundcraft_model::{ChannelFormat, FileFormat, TrackKind};
@@ -352,22 +353,21 @@ fn a_missing_file_keeps_its_name_in_a_folder_reached_through_a_link() {
     for _ in 0..4 {
         assert!(io::LargeImport::for_session(&r, None).unwrap().named.contains("vox.wav"));
     }
-    // The folder a version Undo brings back names, and the person didn't, is looked up beyond its text
-    // only where the automation roots allow reading it.
+    // Where automation roots don't cover the folder a file is in, the file keeps its name: in the
+    // open session, and in a version Undo brings back.
     let elsewhere = dir.0.join("Elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
     let mut e = Engine::default();
     *e.session_mut() = with_a_missing_file(&real.join("Song.scraft"), "Vox").session().clone();
     e.path = Some(real.join("Song.scraft").to_string_lossy().into_owned());
-    // Only the version Undo brings back names the file, by the link.
     e.session_mut().sources[0].path = link.join("Audio Files/Vox.wav").to_string_lossy().into_owned();
+    let named = |e: &Engine, root: &Path| {
+        let roots = AutomationRoots::new(&[root], &[]).unwrap();
+        confine(roots.as_ref(), || io::LargeImport::for_session(e, None).unwrap().named.contains("vox.wav"))
+    };
+    assert!(named(&e, &dir.0) && named(&e, &elsewhere), "the open session");
     let before = e.session_arc();
     e.session_mut().sources.clear();
     e.push_undo("Clear", before);
-    let named = |root: &Path| {
-        let roots = AutomationRoots::new(&[root], &[]).unwrap();
-        confine(roots.as_ref(), || io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav"))
-    };
-    assert!(named(&dir.0), "inside the read root");
-    assert!(!named(&elsewhere), "outside the read root");
+    assert!(named(&e, &dir.0) && named(&e, &elsewhere), "a version Undo brings back");
 }

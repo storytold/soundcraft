@@ -73,6 +73,7 @@ pub use preset::{PRESET_HEAD, preset_dirs, preset_is_for, preset_state};
 
 use soundcraft_dsp::{Category, Plugin, PluginInfo};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 
 /// Prefix of every hosted-VST3 plugin id.
 pub const ID_PREFIX: &str = "vst3:";
@@ -131,7 +132,7 @@ pub enum Vst3Error {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod api {
-    use super::{Path, PathBuf, Plugin, PluginInfo, ScanRead, ScanState, Vst3Descriptor, Vst3Error, ffi, registry};
+    use super::{Path, PathBuf, Plugin, PluginInfo, Receiver, ScanRead, ScanState, Vst3Descriptor, Vst3Error, ffi, registry};
 
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         registry::cached()
@@ -171,6 +172,9 @@ mod api {
     }
     pub fn scan_in_background() -> ScanState {
         registry::scan_in_background()
+    }
+    pub fn scan_new_in_background() -> Option<Receiver<ScanRead>> {
+        registry::scan_new_in_background()
     }
     pub fn scan_running() -> bool {
         registry::scan_running()
@@ -220,7 +224,7 @@ mod api {
 
 #[cfg(target_arch = "wasm32")]
 mod api {
-    use super::{Path, PathBuf, Plugin, PluginInfo, ScanRead, ScanState, Vst3Descriptor, Vst3Error};
+    use super::{Path, PathBuf, Plugin, PluginInfo, Receiver, ScanRead, ScanState, Vst3Descriptor, Vst3Error};
 
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         Some(Vec::new())
@@ -254,6 +258,9 @@ mod api {
     }
     pub fn scan_in_background() -> ScanState {
         ScanState::Ready(Vec::new())
+    }
+    pub fn scan_new_in_background() -> Option<Receiver<ScanRead>> {
+        None
     }
     pub fn scan_running() -> bool {
         false
@@ -376,6 +383,14 @@ pub enum ScanState {
 /// background thread; without them it scans here, like [`scan`].
 pub fn scan_in_background() -> ScanState {
     api::scan_in_background()
+}
+
+/// Starts [`scan_new`] on the background thread [`scan_in_background`] uses, so a list that exists already takes in the
+/// new and changed files without the caller waiting. The receiver gets what the scan read once its list is published,
+/// or hangs up if the scan ended without one; [`scan_progress`] says how far it got. `None`, with nothing started,
+/// where [`scans_in_process`].
+pub fn scan_new_in_background() -> Option<Receiver<ScanRead>> {
+    api::scan_new_in_background()
 }
 
 /// A scan is running, or started on the background thread and not finished. False again once
