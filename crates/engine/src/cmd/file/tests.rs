@@ -1885,6 +1885,30 @@ fn a_long_import_into_a_session_never_saved_is_copied_by_the_first_save() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file too long for memory is copied at once also into a session never saved: the original can go away
+/// before the first save.
+#[test]
+fn an_import_too_long_for_memory_into_a_session_never_saved_does_not_need_its_original() {
+    let dir = fresh_dir("import-stream-unsaved-too-long");
+    let (wav, buf, _threshold) = long_wav(&dir);
+    let mut e = Engine::default();
+    let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
+    assert!(!crate::io::decode_import(&wav, 48_000).unwrap().lacks_copy(false), "one that fits in memory plays the original");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    assert!(crate::io::decode_import(&wav, 48_000).unwrap().lacks_copy(false), "read without the folder, as while it hovers");
+    e.offer_import(crate::io::decode_import_into(&wav, 48_000, Some(&large)).unwrap());
+    assert!(e.execute("file.import_audio", &json!({"path": wav})).unwrap()["warning"].is_null());
+    assert!(only_stream(&e).path().starts_with(dir.join("unsaved")), "plays {}", only_stream(&e).path().display());
+    std::fs::remove_file(&wav).unwrap();
+    let session = dir.join("Song").join("Song.scraft").to_string_lossy().into_owned();
+    assert!(e.execute("session.save", &json!({"path": session})).unwrap()["warning"].is_null());
+    let mut back = Engine::default();
+    assert!(crate::io::open_session(&mut back, &session).unwrap().is_empty());
+    assert!(same_samples(&only_stream(&back).decode_whole().unwrap(), &buf));
+    drop((_limit, _threshold, e, back));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A long import still being read while its session is saved for the first time was started without
 /// a folder to copy into: it plays the original, and says so. The next save copies it.
 #[test]

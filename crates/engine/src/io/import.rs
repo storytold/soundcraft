@@ -345,6 +345,12 @@ impl DecodedImport {
         soundcraft_mix::streamed(&self.audio).is_none() && !super::in_memory::is_short(&self.audio)
     }
 
+    /// Whether it plays the original although a session, `saved` or not, would have its own copy of a file read in
+    /// its turn ([`decode_import_into`]): a saved one of every long file, one never saved of a file too long for memory.
+    pub fn lacks_copy(&self, saved: bool) -> bool {
+        self.plays_original() && (saved || self.frames().saturating_mul(self.audio.buffer.channels.len()) > import_limit())
+    }
+
     /// Frames at the session rate it was decoded for.
     pub fn frames(&self) -> usize {
         soundcraft_mix::source_frames(&self.audio)
@@ -399,9 +405,9 @@ pub fn decode_import(path: &str, rate: u32) -> Result<DecodedImport> {
 ///
 /// A long file that can be played from disk is never held in memory, whatever the limit. A saved
 /// session gets its copy in `large`'s folder now, so it no longer needs the original (which may be
-/// on a card about to be ejected). A session never saved has no folder of its own yet: it plays
-/// the original until the first save copies it ([`decode_in_place`]), as it does when the folder
-/// can't be written.
+/// on a card about to be ejected). A session never saved gets a copy there only of a file too long
+/// for memory. It plays any other from the original until the first save copies it
+/// ([`decode_in_place`]), as a session does when the folder can't be written.
 pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) -> Result<DecodedImport> {
     let name = Path::new(path).file_name().and_then(OsStr::to_str).unwrap_or("Audio");
     let key = file_key(Path::new(path));
@@ -422,7 +428,7 @@ pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) ->
     };
     if plays_from_disk(Path::new(path), rate) {
         let mut warning = None;
-        if let Some(large) = large.filter(|l| !l.owner_only) {
+        if let Some(large) = large.filter(|l| !l.owner_only || matches!(length_at(Path::new(path), rate), Length::TooLong)) {
             match streamed(0, large) {
                 Err(e) if !large.cancel.load(std::sync::atomic::Ordering::Relaxed) => {
                     warning = Some(format!(
