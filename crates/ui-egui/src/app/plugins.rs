@@ -297,7 +297,14 @@ impl SoundApp {
     /// Whether `plugin` is being tried in a helper process, started now when it is due. A pick still waiting for `slot`
     /// gives way to this one.
     fn begin_try(&mut self, plugin: &str, slot: Option<(TrackId, usize)>) -> bool {
-        self.waiting_picks.retain(|p| slot.is_none() || p.slot != slot);
+        self.waiting_picks.retain(|p| {
+            let stays = slot.is_none() || p.slot != slot;
+            if !stays {
+                // What was asked for after it was meant to have it.
+                let _ = p.lost.set(slot_changed_note().to_string());
+            }
+            stays
+        });
         self.settle_try_notes("");
         due_a_try(plugin)
     }
@@ -330,6 +337,13 @@ impl SoundApp {
     pub(crate) fn drop_waiting_picks(&mut self) {
         self.waiting_picks.clear();
         self.settle_try_notes(taken_back_note());
+    }
+
+    /// The next new track gets the id of one that Undo took away: nothing that still waits may reach it.
+    pub(super) fn drop_picks_of_undone_tracks(&mut self, command: &str, before: &soundcraft_model::Session) {
+        if command == "edit.undo" && before.tracks.iter().any(|t| self.engine.session().track(t.id).is_none()) {
+            self.drop_waiting_picks();
+        }
     }
 
     /// Once no pick (or no render) waits any more, a status line or plugin panel that still says one does says `outcome`
@@ -551,7 +565,7 @@ impl SoundApp {
                     || (pick.held.is_some() && self.engine.state_generation(t, s) != pick.generation)
             };
             if pick.slot.is_some_and(changed) {
-                outcome = crate::localization::text("The slot changed while the plugin was tried: choose the plugin again");
+                outcome = slot_changed_note();
                 self.ui.say(outcome.to_string());
                 let _ = pick.lost.set(outcome.to_string());
                 continue;
@@ -853,6 +867,10 @@ fn not_rendered(why: &str) -> String {
     crate::localized_format!("Not rendered, because a plugin picked before it didn't go in: {why}", why = why)
 }
 
+fn slot_changed_note() -> &'static str {
+    crate::localization::text("The slot changed while the plugin was tried: choose the plugin again")
+}
+
 /// What they say once such a pick was taken back.
 fn taken_back_note() -> &'static str {
     crate::localization::text("Taken back before it was done: the plugin is still being tried")
@@ -1066,6 +1084,25 @@ mod tests {
         app.run_tried_picks(|_| false);
         assert!(app.bounce.is_none() && app.waiting_picks.is_empty());
         assert!(app.ui.status.contains("it crashed"), "{}", app.ui.status);
+
+        app.queue_pick("clap:tried", Some((t, 4)), Box::new(|_| {}));
+        crate::bounce::start(&mut app, &json!({"path": std::env::temp_dir().join("Replaced.wav"), "start": 0, "end": 64}));
+        app.pick_tried("gain", Some((t, 4)), move |app| drop(app.run("mix.insert", json!({"track": t.0, "slot": 4, "plugin": "gain"}))));
+        app.run_tried_picks(|_| false);
+        assert!(app.bounce.is_none(), "another plugin was picked for the slot since");
+        assert!(app.engine.session().track(t).unwrap().mixer.inserts[4].is_some());
+    }
+
+    /// Undo from a script can take a track away while a command waits for it, and the next new track gets its id.
+    #[test]
+    fn a_waiting_render_never_gets_a_later_track() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let new_track = |app: &mut crate::SoundApp| app.run("track.new", json!({"kind": "audio"})).unwrap()["tracks"][0].clone();
+        let first = new_track(&mut app);
+        app.run_after("track.commit", json!({"tracks": [first]}), Some("clap:tried".into()));
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(new_track(&mut app), first, "the id is used again");
+        assert!(app.waiting_picks.is_empty());
     }
 
     /// A pick is carried out with the folders of whoever made it, whoever has the turn when its plugin is ready.

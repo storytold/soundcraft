@@ -325,6 +325,7 @@ impl SoundApp {
                 {
                     self.queue_restored_send_pre_fader(&before);
                     self.announce_restored_group_suspension(&before);
+                    self.drop_picks_of_undone_tracks(id, &before);
                 }
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {
