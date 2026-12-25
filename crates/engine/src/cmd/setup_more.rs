@@ -655,7 +655,7 @@ fn midi_inputs(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Brings the groups of `other` that still link two or more of the tracks that came along (`here`: the new track of each
 /// donor id, every copy of it when a script picked a track more than once). A name or letter a group here already has
-/// gives way, as for a duplicate.
+/// gives way, as for a duplicate, and so does a letter that isn't a to z.
 fn import_groups(s: &mut Session, other: &Session, came: impl Iterator<Item = (u64, TrackId)>) {
     use super::track::{free_group_letter, groups_suspended, suspended_flag};
     let mut here: std::collections::BTreeMap<u64, Vec<TrackId>> = Default::default();
@@ -673,7 +673,9 @@ fn import_groups(s: &mut Session, other: &Session, came: impl Iterator<Item = (u
         if members.len() < 2 {
             continue;
         }
-        let free = if s.groups.iter().any(|g| g.letter == group.letter) { free_group_letter(s) } else { Some(group.letter) };
+        // A damaged file can hold any character: kept, such letters would never run out.
+        let taken = !group.letter.is_ascii_lowercase() || s.groups.iter().any(|g| g.letter == group.letter);
+        let free = if taken { free_group_letter(s) } else { Some(group.letter) };
         // Out of letters, a group shares the last one, as a new group does, and names may repeat too: looking for a free
         // one among any number of groups in a file could take minutes.
         let name = if free.is_some() && s.groups.iter().any(|g| g.name == group.name) {
@@ -1244,6 +1246,21 @@ mod tests {
         assert!(!e.session().groups[1].active);
         e.execute("track.group_suspend_all", &json!({})).unwrap();
         assert!(e.session().groups.iter().all(|g| g.active));
+    }
+
+    /// A damaged file can hold any character as a group's letter: only a to z come in.
+    #[test]
+    fn import_session_data_replaces_a_group_letter_outside_a_to_z() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = crate::demo::demo_engine();
+        donor.session_mut().groups.clear();
+        donor.execute("track.group", &json!({"name": "Rhythm", "tracks": ["Kick", "Snare"]})).unwrap();
+        donor.session_mut().groups[0].letter = '?';
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let mut e = Engine::default();
+        e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Kick", "Snare"]})).unwrap();
+        assert!(e.session().groups[0].letter.is_ascii_lowercase());
     }
 
     /// A track a script picks twice comes twice, and both copies are in the group.
