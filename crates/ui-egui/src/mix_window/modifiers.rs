@@ -40,6 +40,10 @@ impl Mods {
 pub(crate) const SELECTED_TRACKS: Mods = Mods::new(false, true, true);
 pub(crate) const ALL_TRACKS: Mods = Mods::new(false, true, false);
 
+/// Added to [`SELECTED_TRACKS`] or [`ALL_TRACKS`] on a hardware input, this counts the inputs up
+/// from the clicked track instead of giving every track the same one (#570).
+pub(crate) const COUNT_UP: Mods = Mods::new(true, false, false);
+
 /// Reserved: Shift-click on a used insert slot opens its plugin in a kept extra window (#2242),
 /// where a plain click opens or replaces the reusable one. No bypass gesture may take it.
 pub(crate) const OPEN_EXTRA_WINDOW: Mods = Mods::new(false, false, true);
