@@ -5558,6 +5558,36 @@ mod tests {
         assert_eq!(app.engine.session().edit.selection, Range::new(48_000, 96_000));
     }
 
+    /// A crash right after Cancel returns brings no take back on the next launch: recovery from what
+    /// is on disk then, with nothing written since, places nothing.
+    #[test]
+    fn a_crash_right_after_cancel_brings_no_take_back() {
+        let root = tempfile::tempdir().unwrap();
+        // Where an unsaved session records, so recovery would place the take if its file were there.
+        let name = soundcraft_engine::Engine::default().session().name.clone();
+        let take = root.path().join(soundcraft_engine::io::sanitize_name(&name)).join("Audio Files/take.wav");
+        std::fs::create_dir_all(take.parent().unwrap()).unwrap();
+        // A file as the recorder writes it: its header, then mono float samples.
+        let audio: Vec<u8> = (0..4_800).flat_map(|i| (i as f32 / 10_000.0).to_le_bytes()).collect();
+        std::fs::write(&take, [soundcraft_engine::io::take_header(&take, 48_000, 1, 4_800).unwrap(), audio].concat()).unwrap();
+        let (mut app, _) = recording_into(&take, None);
+        app.autosave_dir = Some(root.path().to_path_buf());
+        app.queue_autosave(root.path().to_path_buf());
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
+        assert!(!take.exists(), "{}", app.ui.status);
+        // The crash: the autosave thread stops with nothing more handed to it.
+        drop(app.autosaver.take());
+        let left = soundcraft_engine::autosave::leftovers(root.path());
+        assert!(!left.is_empty(), "the autosave is still there to recover from");
+        for l in &left {
+            let mut r = soundcraft_engine::Engine::default();
+            let _ = soundcraft_engine::autosave::recover(&mut r, l);
+            assert!(r.session().tracks.iter().all(|t| t.clips().is_empty()), "no take comes back");
+        }
+        assert!(!take.exists(), "recovery doesn't make the file again");
+    }
+
     /// A cancelled take whose file couldn't be deleted is gone from the autosave by the time Cancel
     /// returns: a crash right after must not bring the take back on the next launch.
     #[cfg(unix)]
