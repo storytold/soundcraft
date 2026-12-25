@@ -1821,6 +1821,18 @@ pub fn trim_clip(s: &mut Session, id: ClipId, start: Option<Samples>, end: Optio
 /// The clip [`trim_clip`] would leave, without changing the session, so a trim drag can draw it
 /// before release. None for a missing or edit-locked clip.
 pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option<Samples>, shuffle: bool) -> Option<Clip> {
+    trimmed_with(s, id, start, end, shuffle, &[])
+}
+
+/// [`trimmed_clip`] for one of the clips `together`, which are trimmed to the same place: they don't stop one another.
+pub(crate) fn trimmed_with(
+    s: &Session,
+    id: ClipId,
+    start: Option<Samples>,
+    end: Option<Samples>,
+    shuffle: bool,
+    together: &[ClipId],
+) -> Option<Clip> {
     let (track, old) = s.find_clip(id).filter(|(_, c)| !c.edit_locked)?;
     let (mut lo, mut hi) = (Samples::MIN, Samples::MAX);
     if shuffle {
@@ -1828,7 +1840,7 @@ pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option
         lo = old.start.saturating_sub(room);
         hi = old.end().saturating_add(room);
     } else {
-        let others = s.track(track).map(|t| t.clips()).unwrap_or_default().iter().filter(|c| c.id != id);
+        let others = s.track(track).map(|t| t.clips()).unwrap_or_default().iter().filter(|c| c.id != id && !together.contains(&c.id));
         if let Some(prev) = others.clone().filter(|c| c.start < old.start).map(Clip::end).max() {
             lo = lo.max(prev.min(old.start));
         }
