@@ -521,8 +521,8 @@ impl ArmedInput {
 #[derive(Clone, Copy)]
 pub(crate) struct Block {
     pub(crate) pos: Samples,
-    /// Where the transport was last moved to. While it is stopped, `pos`.
-    pub(crate) start: Samples,
+    /// Where the transport was last moved to. `None` while it is stopped.
+    pub(crate) start: Option<Samples>,
     pub(crate) frames: usize,
     pub(crate) soloed_out: bool,
 }
@@ -530,7 +530,8 @@ pub(crate) struct Block {
 impl Block {
     /// Reads automation at the time of a sound that plugins and buses have made `age` late.
     pub(crate) fn clock(self, age: SignalAge) -> Clock {
-        age.clock(self.pos).not_before(self.start)
+        let clock = age.clock(self.pos);
+        self.start.map_or(clock.stopped(), |start| clock.not_before(start))
     }
 }
 
