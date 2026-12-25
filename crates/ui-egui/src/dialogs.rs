@@ -3333,7 +3333,7 @@ mod tests {
             assert!(app.run(id, json!({"tracks": [keys.0]})).is_err(), "{id}");
         }
         assert!(app.run("edit.undo", json!({})).is_err(), "undoing the track's creation waits for Stop");
-        assert!(app.ui.status.contains("stop recording first"), "{}", app.ui.status);
+        assert_eq!(app.ui.status, "Stop recording first");
         assert_eq!(app.engine.session().tracks.len(), 1);
         app.run("transport.stop", json!({})).unwrap();
         app.handle_transport(0.0);
@@ -3399,7 +3399,7 @@ mod tests {
             crate::menus::invoke_menu(&mut app, id, path);
             assert!(app.engine.transport.recording, "{id}: the take goes on");
             assert!(app.dialogs.open.is_none(), "{id}: no dialog or save question");
-            assert!(app.ui.status.contains("stop recording first"), "{id}: {}", app.ui.status);
+            assert_eq!(app.ui.status, "Stop recording first", "{id}");
         }
         assert_eq!(app.engine.session().tracks.len(), 1);
         app.run("transport.stop", json!({})).unwrap();
@@ -3417,7 +3417,7 @@ mod tests {
         app.ui.status.clear();
         assert!(!open_or_refuse(&mut app, "track.new"));
         assert!(app.dialogs.open.is_none());
-        assert!(app.ui.status.contains("stop recording first"), "{}", app.ui.status);
+        assert_eq!(app.ui.status, "Stop recording first");
         assert!(app.engine.session().tracks.is_empty(), "no track was added");
         app.engine.transport.recording = false;
         assert!(open_or_refuse(&mut app, "track.new"));
@@ -3463,7 +3463,7 @@ mod tests {
                 }
                 assert!(app.engine.transport.recording, "{way}: the take goes on");
                 assert!(app.dialogs.open.is_none() && !app.quit_requested && !app.opening.pending(), "{way}");
-                assert!(app.ui.status.contains("stop recording first"), "{way}: {}", app.ui.status);
+                assert_eq!(app.ui.status, "Stop recording first", "{way}");
             }
             app.run("transport.stop", json!({})).unwrap();
             app.handle_transport(0.0);
@@ -3499,7 +3499,7 @@ mod tests {
             dialog_frame(&ctx, &mut app, vec![key(k, mods), release]);
             assert!(app.engine.transport.recording, "{id}: the take goes on");
             assert!(app.dialogs.open.is_none(), "{id}: no dialog or save question");
-            assert!(app.ui.status.contains("stop recording first"), "{id}: {}", app.ui.status);
+            assert_eq!(app.ui.status, "Stop recording first", "{id}");
         }
         assert_eq!(app.engine.session().tracks.len(), 1);
         assert!(app.engine.session().track(keys).is_some_and(|t| t.clips().is_empty()), "the take is not placed yet");
