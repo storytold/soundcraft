@@ -193,6 +193,15 @@ pub fn specs() -> Vec<CommandSpec> {
             send
         ),
         cmd!(
+            "mix.headphone_mix",
+            "Headphone Mix",
+            [],
+            None,
+            "{tracks?, output: output path, reset?: false}: a mix of its own on that output, for a performer's headphones. Each track gets a pre-fader send there at the level, pan and mute it has in the main mix at the playhead, so the main faders don't change it afterwards. A send that is already there keeps its level unless `reset` → {output, sends: [{track, slot, kept}], left_out: [{track, name, why}]}",
+            has_selection,
+            headphone_mix::headphone_mix
+        ),
+        cmd!(
             "track.route_to_track",
             "Route to Track",
             [],
@@ -2673,6 +2682,7 @@ fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
+mod headphone_mix;
 mod send_transfer;
 
 mod route_to_track;
