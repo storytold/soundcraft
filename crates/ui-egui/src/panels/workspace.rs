@@ -91,10 +91,66 @@ pub(crate) fn gain(db: f64) -> f32 {
     if db <= SILENT { 0.0 } else { 10f64.powf(db.min(6.0) / 20.0) as f32 }
 }
 
+/// The window's egui id, by which its layer is told too.
+pub(super) fn window_id() -> egui::Id {
+    egui::Id::unique("Workspace")
+}
+
+/// Notes what whoever acts now may read. What was read for another is dropped, which puts the list
+/// out of its order for a moment, unless the newcomer may read all that the other could.
+fn adopt(w: &mut WorkspacePanel) {
+    let roots = file_access::current();
+    let local = |r: &Roots| r.as_ref().is_some_and(|r| r.is_local());
+    // A script of the person's own (`--control`) reads for the person.
+    if same(&w.roots, &roots) || (local(&roots) && (w.roots.is_none() || local(&w.roots))) {
+        return;
+    }
+    let before = std::mem::replace(&mut w.roots, roots);
+    let could_read = |path: &Path| before.as_ref().is_none_or(|r| r.check(path, file_access::Access::Read).is_ok());
+    let wider = w.roots.is_none() || local(&w.roots);
+    let dir = if w.dir.is_empty() { crate::dialogs::default_dir() } else { w.dir.clone() };
+    if wider && could_read(Path::new(&dir)) {
+        w.details.hand_over(&w.roots);
+        w.thumbs.hand_over(&w.roots);
+        // (a link may lead out of the folder)
+        if w.selected.as_deref().is_none_or(could_read) {
+            return;
+        }
+    }
+    w.overview.leave();
+}
+
+/// Input on the window says who uses it, before it starts any reading: a scroll, a title or a key
+/// does as much as a choice. An agent's pointer passing over it is enough; the person takes it back
+/// by pressing, scrolling or typing there.
+pub(super) fn follow_input(app: &mut SoundApp, ctx: &egui::Context) {
+    use egui::Event as E;
+    let layer = egui::LayerId::new(egui::Order::Middle, window_id());
+    let agent = file_access::current().is_some();
+    let (pointer, pointed, keyed) = ctx.input(|i| {
+        let pointed = i
+            .events
+            .iter()
+            .any(|e| matches!(e, E::PointerButton { pressed: true, .. } | E::MouseWheel { .. }) || agent && matches!(e, E::PointerMoved(_)));
+        let keyed = i.events.iter().any(|e| matches!(e, E::Key { pressed: true, .. } | E::Text(_) | E::AccessKitActionRequest(_)));
+        (i.pointer.latest_pos(), pointed, keyed)
+    });
+    let here = pointed && pointer.and_then(|p| ctx.layer_id_at(p)) == Some(layer);
+    let typed = keyed && ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| r.layer_id == layer);
+    if here || typed {
+        adopt(&mut app.workspace);
+    }
+}
+
 /// Notes whether the window is open. Closing it ends a preview.
 pub(super) fn follow(app: &mut SoundApp) {
     let open = app.ui.show_workspace;
-    if std::mem::replace(&mut app.workspace.open, open) && !open {
+    let was = std::mem::replace(&mut app.workspace.open, open);
+    // Opened by an agent, it reads only as far as the agent may, also in a folder the person turned to.
+    if open && !was {
+        adopt(&mut app.workspace);
+    }
+    if was && !open {
         stop(app);
         // What is still being read of the folder and the file is given up.
         let w = &mut app.workspace;
@@ -120,6 +176,7 @@ pub(crate) fn follow_folder(app: &mut SoundApp) {
 /// Follows a command that may have closed the window or turned to another folder, before the next command runs:
 /// a preview asked for earlier ends or never begins, one asked for later plays.
 pub(crate) fn after_command(app: &mut SoundApp) {
+    let opened = !app.workspace.open && app.ui.show_workspace;
     let closed = app.workspace.open && !app.ui.show_workspace;
     if closed || app.workspace.dir != app.ui.workspace_dir {
         app.engine.transport_requests.retain(|r| !matches!(r, TransportRequest::Preview { .. }));
@@ -127,6 +184,11 @@ pub(crate) fn after_command(app: &mut SoundApp) {
         drop(app.engine.take_preview());
         app.stop_preview();
         follow(app);
+    }
+    // An agent's command may change what is read (the order, a recalled configuration): it reads
+    // for the agent from here on. Whoever opens the window reads for themselves.
+    if app.ui.show_workspace && (opened || file_access::current().is_some()) {
+        adopt(&mut app.workspace);
     }
     // (the next command may close the window before it was ever drawn)
     app.workspace.open = app.ui.show_workspace;
@@ -163,10 +225,8 @@ pub(super) fn up_button(app: &mut SoundApp, up: &egui::Response) {
 
 /// Chooses `path` for whoever clicked it, also when another had chosen it before.
 fn click(app: &mut SoundApp, path: &Path, is_dir: bool) {
-    let (w, roots) = (&mut app.workspace, file_access::current());
-    if w.selected.as_deref() == Some(path) && !same(&w.roots, &roots) {
-        w.roots = roots;
-        w.overview.leave();
+    if app.workspace.selected.as_deref() == Some(path) {
+        adopt(&mut app.workspace);
     }
     choose(app, path, is_dir);
 }
@@ -178,7 +238,8 @@ fn choose(app: &mut SoundApp, path: &Path, is_dir: bool) {
     }
     stop(app);
     let w = &mut app.workspace;
-    (w.selected, w.folder, w.roots) = (Some(path.to_owned()), is_dir, file_access::current());
+    (w.selected, w.folder) = (Some(path.to_owned()), is_dir);
+    adopt(w);
     // Going through a folder downloads nothing: a file kept online is played by hand. The list may not know of
     // it yet, so the preview looks too.
     let online = app.workspace.details.get(path).is_some_and(|d| d.online());
@@ -329,7 +390,8 @@ fn waveform(app: &mut SoundApp, ui: &mut Ui, audio: Option<&Path>) {
     // A file kept online is downloaded by reading it: that waits until it is played.
     let fetch = app.workspace.previewing.as_deref() == Some(path) && app.workspace.downloading;
     let (w, stamp) = (&mut app.workspace, known.as_ref().and_then(|d| d.stamp));
-    w.overview.show(path, stamp, fetch, &w.roots, ui.ctx());
+    let troubled = known.as_ref().is_some_and(|d| d.trouble.is_some());
+    w.overview.show(path, stamp, troubled, fetch, &w.roots, ui.ctx());
     let online = known.as_ref().is_some_and(Details::online);
     let length = app.workspace.overview.with(overview::Peaks::length).or(known.and_then(|d| d.length)).filter(|n| *n > 0.0);
     let at = position(app, path);
@@ -518,10 +580,27 @@ fn preview_with(app: &mut SoundApp, path: &Path, at: f64, download: bool) {
 const WHOLE: u64 = 256 << 20;
 
 /// Opens the audio file at `path` on a thread that looks into it, giving up once `wanted` says no.
-/// One larger than `most` bytes is left alone if its format is read whole.
+/// One larger than `most` bytes is left alone if its format is read whole, and one kept online
+/// without `download`.
 #[cfg(not(target_arch = "wasm32"))]
-fn decoder(path: &Path, most: u64, wanted: impl Fn() -> bool + Send + Sync + 'static) -> Result<craft_audio::Decoder<'static>, String> {
-    Ok(soundcraft_engine::io::PreviewSource::later(path).at_most(most).decoder(wanted)?.0)
+fn decoder(
+    path: &Path,
+    most: u64,
+    download: bool,
+    wanted: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<craft_audio::Decoder<'static>, String> {
+    Ok(soundcraft_engine::io::PreviewSource::later(path).at_most(most).downloading(download).decoder(wanted)?.0)
+}
+
+/// Whether `error`, from [`decoder`], only says that the file was left online.
+#[cfg(not(target_arch = "wasm32"))]
+fn left_online(error: &str) -> bool {
+    soundcraft_engine::io::PreviewSource::left_online(error)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn left_online(_: &str) -> bool {
+    false
 }
 
 /// Whether `error`, from [`decoder`], leaves the file without a fault.
@@ -537,7 +616,7 @@ fn sound_file(_: &str) -> bool {
 
 /// (the browser opens no files in place)
 #[cfg(target_arch = "wasm32")]
-fn decoder(_: &Path, _: u64, _: impl Fn() -> bool + Send + Sync + 'static) -> Result<craft_audio::Decoder<'static>, String> {
+fn decoder(_: &Path, _: u64, _: bool, _: impl Fn() -> bool + Send + Sync + 'static) -> Result<craft_audio::Decoder<'static>, String> {
     Err("the browser has no files to read".into())
 }
 

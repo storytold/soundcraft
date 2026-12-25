@@ -5,7 +5,7 @@
 
 use crate::biquad::{Biquad, Coeffs, FilterType};
 use crate::params::{Params, lin, log, param_plumbing, toggle};
-use crate::util::{DelayLine, Smoother, frames_in, ms_to_samples, sane_channels, sane_sr, time_coef};
+use crate::util::{DelayLine, Smoother, Switch, frames_in, ms_to_samples, sane_channels, sane_sr, time_coef};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain, gain_to_db};
 
 /// Static soft-knee gain computer: returns the gain reduction amount in dB (≥ 0).
@@ -349,6 +349,9 @@ pub static DEESS_INFO: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
+/// Samples between two looks at the de-esser's level.
+const DEESS_CHUNK: usize = 16;
+
 /// Dynamic-EQ de-esser: a high-pass sidechain detects sibilance and a high shelf at `freq`
 /// dips by up to `range` dB while it exceeds the threshold. At rest the shelf is flat, so the
 /// signal passes untouched.
@@ -362,6 +365,10 @@ pub struct DeEsser {
     rel: f32,
     shelf_gr: f32,
     gr_meter: f32,
+    /// Whether Listen is on, faded.
+    listen: Switch,
+    /// What Listen plays, one chunk per channel.
+    heard: Vec<[f32; DEESS_CHUNK]>,
 }
 
 impl Default for DeEsser {
@@ -382,6 +389,8 @@ impl DeEsser {
             rel: 0.0,
             shelf_gr: 0.0,
             gr_meter: 0.0,
+            listen: Switch::new(),
+            heard: Vec::new(),
         };
         d.update();
         d
@@ -415,6 +424,8 @@ impl Plugin for DeEsser {
         let ch = sane_channels(channels);
         self.hp = vec![Biquad::default(); ch];
         self.shelf = vec![Biquad::default(); ch];
+        self.heard = vec![[0.0; DEESS_CHUNK]; ch];
+        self.listen.prepare(self.sr);
         self.update();
         self.reset();
     }
@@ -424,28 +435,26 @@ impl Plugin for DeEsser {
         self.shelf.iter_mut().for_each(Biquad::reset);
         self.env = 0.0;
         self.gr_meter = 0.0;
+        self.listen.reset();
         self.set_shelf(0.0);
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        const CHUNK: usize = 16;
         let ch = self.hp.len().min(io.len());
         let frames = frames_in(io, frames, ch);
-        let (thr, range, listen) = (self.p.v(2), self.p.v(1), self.p.on(3));
+        let (thr, range, listen) = (self.p.v(2), self.p.v(1), usize::from(self.p.on(3)));
         let mut max_gr = 0.0f32;
         let mut n = 0;
         while n < frames {
-            let len = CHUNK.min(frames - n);
-            for i in n..n + len {
+            let len = DEESS_CHUNK.min(frames - n);
+            for i in 0..len {
                 let mut level = 0.0f32;
                 for c in 0..ch {
-                    let (Some(b), Some(f)) = (io.get_mut(c), self.hp.get_mut(c)) else { continue };
-                    let Some(x) = b.get_mut(i) else { continue };
+                    let (Some(b), Some(f), Some(heard)) = (io.get(c), self.hp.get_mut(c), self.heard.get_mut(c)) else { continue };
+                    let (Some(x), Some(heard)) = (b.get(n + i), heard.get_mut(i)) else { continue };
                     let h = f.process_sample(*x);
                     level = level.max(h.abs());
-                    if listen {
-                        *x = h;
-                    }
+                    *heard = h;
                 }
                 self.env = ballistic(self.env, level, self.att, self.rel);
                 if !self.env.is_finite() {
@@ -457,11 +466,19 @@ impl Plugin for DeEsser {
             if (gr - self.shelf_gr).abs() > 0.05 || (gr == 0.0 && self.shelf_gr != 0.0) {
                 self.set_shelf(gr);
             }
-            if !listen {
-                for (b, f) in io.iter_mut().zip(self.shelf.iter_mut()).take(ch) {
-                    if let Some(seg) = b.get_mut(n..n + len) {
-                        f.process_block(seg);
-                    }
+            // While Listen is on, the shelf runs unheard, so it is ready when Listen goes off.
+            for (b, f) in io.iter_mut().zip(self.shelf.iter_mut()).take(ch) {
+                if let Some(seg) = b.get_mut(n..n + len) {
+                    f.process_block(seg);
+                }
+            }
+            for i in 0..len {
+                self.listen.follow(listen);
+                let switch = self.listen;
+                for (b, heard) in io.iter_mut().zip(&self.heard).take(ch) {
+                    let (Some(x), Some(h)) = (b.get_mut(n + i), heard.get(i)) else { continue };
+                    let pick = |on: usize| if on == 1 { *h } else { *x };
+                    *x = if switch.fading() { switch.mix(pick(switch.from), pick(switch.to)) } else { pick(switch.to) };
                 }
             }
             n += len;
