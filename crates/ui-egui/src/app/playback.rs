@@ -43,6 +43,16 @@ fn send_until_full(reqs: &mut Vec<TransportRequest>, mut push: impl FnMut(TrackI
     all
 }
 
+/// The speed the record start was heard at: that of the stamp latched as the pass began
+/// (`latched`), which times the take, else that of the latest stamp the start is projected from
+/// (`projected`). 1 with neither, when nothing times the take.
+fn take_start_speed(
+    latched: Option<(soundcraft_playback::latency::Moment, f64)>,
+    projected: Option<(soundcraft_playback::latency::Moment, f64)>,
+) -> f64 {
+    latched.or(projected).map_or(1.0, |(_, speed)| speed)
+}
+
 /// A take's placement offset from the device timing, `offset` input samples, when its pass played
 /// at `speed`. One that began before its start was heard (positive) counts the input it took in
 /// before then, in the take's own samples. One that began after (negative) starts where the
@@ -634,7 +644,7 @@ impl SoundApp {
                     }
                     compensation
                 } else {
-                    let speed = player.and_then(|p| p.heard_at(start, rate)).map_or(1.0, |(_, speed)| speed);
+                    let speed = player.map_or(1.0, |p| take_start_speed(p.record_start_heard(start, rate), p.heard_at(start, rate)));
                     offset_at_speed(offset, speed)
                 }
             }
@@ -5408,6 +5418,17 @@ mod tests {
         let frames = app.punch_frames();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(frames, Some(3 * 4_800 + 1_000 + 2_400));
+    }
+
+    /// The speed a take's placement is scaled by is that of the record start's latched stamp, the
+    /// one its placement is timed from, not that of a later callback.
+    #[test]
+    fn a_half_speed_offset_uses_the_speed_of_the_latched_record_stamp() {
+        let t0 = std::time::Instant::now();
+        let at = |speed| Some((soundcraft_playback::latency::Moment { at: t0, clock: None }, speed));
+        assert_eq!(take_start_speed(at(0.5), at(1.0)), 0.5, "the latched stamp");
+        assert_eq!(take_start_speed(None, at(0.5)), 0.5, "projected: the stamp it is projected from");
+        assert_eq!(take_start_speed(None, None), 1.0);
     }
 
     /// A pass that plays to its end stops by itself: no punch-out was heard, and the take keeps
