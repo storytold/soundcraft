@@ -57,7 +57,7 @@ impl SoundApp {
         match soundcraft_playback::record::Recorder::open_with(&self.ui.audio) {
             Ok(r) => {
                 if let Some(p) = &self.player {
-                    p.set_input(std::sync::Arc::clone(&r.monitor));
+                    p.set_input(&r);
                 }
                 self.recorder = Some(r);
             }
@@ -65,6 +65,51 @@ impl SoundApp {
                 self.recorder_failed = true;
                 self.ui.status = crate::localized_format!("No audio input: {e}", e = e);
             }
+        }
+    }
+
+    /// Whether Low Latency Monitoring leaves the monitored inputs to the interface now. `None` while
+    /// the option is off or no input is open.
+    pub(super) fn low_latency_monitoring(&self) -> Option<bool> {
+        let (player, recorder) = (self.player.as_ref()?, self.recorder.as_ref()?);
+        self.engine.session().edit.flag(LOW_LATENCY_MONITORING).then(|| player.shares_interface(recorder))
+    }
+
+    /// Adds to the option's own answer whether the interface plays the monitored inputs now: not with two devices or
+    /// without an input. The answer in the status line is then the option's alone, not one after what stood there.
+    pub(super) fn answer_direct_monitoring(&mut self, id: &str, answer: &mut serde_json::Value) {
+        if id == LOW_LATENCY_MONITORING {
+            let direct = self.low_latency_monitoring();
+            answer["direct_monitoring"] = direct.unwrap_or(false).into();
+            if direct.is_some() && self.low_latency_said.is_none() {
+                self.ui.status.clear();
+            }
+        }
+    }
+
+    /// Says who plays the monitored inputs when Low Latency Monitoring comes on, by the option, by undo,
+    /// with a session or as the input opens, and takes that back once it no longer holds.
+    pub(super) fn say_low_latency_monitoring(&mut self) {
+        let now = self.low_latency_monitoring().zip(self.player.as_ref()).zip(self.recorder.as_ref());
+        let now = now.map(|((direct, player), recorder)| (direct, player.device_name.as_str(), recorder.device_name.as_str()));
+        if now == self.low_latency_said.as_ref().map(LowLatency::parts) {
+            return;
+        }
+        self.show_low_latency_monitoring(now.map(|(direct, output, input)| LowLatency { direct, output: output.into(), input: input.into() }));
+    }
+
+    /// After what the status line says already: an input also opens as a take starts, a session is opened or a device
+    /// answers, and what is said then (another microphone, lost settings, why a take ended) has to stay readable.
+    fn show_low_latency_monitoring(&mut self, now: Option<LowLatency>) {
+        let before = std::mem::replace(&mut self.low_latency_said, now).map(|b| b.note());
+        let said = before.and_then(|b| self.ui.status.strip_suffix(&b).map(|rest| rest.trim_end().to_string()));
+        match (&self.low_latency_said, said) {
+            (Some(now), said) => {
+                let first = said.unwrap_or_else(|| self.ui.status.clone());
+                self.ui.say(if first.is_empty() { now.note() } else { format!("{first} {}", now.note()) });
+            }
+            (None, Some(first)) => self.ui.status = first,
+            (None, None) => {}
         }
     }
 
@@ -575,6 +620,41 @@ mod tests {
     }
 }
 
+/// The session flag behind Options > Low Latency Monitoring.
+const LOW_LATENCY_MONITORING: &str = "options.low_latency_monitoring";
+
+/// What Low Latency Monitoring does with the open devices.
+#[derive(Debug)]
+pub(crate) struct LowLatency {
+    /// The interface plays the monitored inputs, and SoundCraft doesn't.
+    direct: bool,
+    output: String,
+    input: String,
+}
+
+impl LowLatency {
+    fn parts(&self) -> (bool, &str, &str) {
+        (self.direct, &self.output, &self.input)
+    }
+
+    /// The status line for it. An interface without a monitor mix of its own plays the inputs nowhere,
+    /// and with two devices the option can do nothing: both have to be said.
+    fn note(&self) -> String {
+        if self.direct {
+            crate::localized_format!(
+                "Low Latency Monitoring: SoundCraft no longer plays monitored inputs on “{device}”; only the interface's own monitor mix does. An interface without one plays them nowhere.",
+                device = self.input
+            )
+        } else {
+            crate::localized_format!(
+                "Low Latency Monitoring has no effect: “{input}” and “{output}” are not known to be one interface, so SoundCraft plays monitored inputs itself.",
+                input = self.input,
+                output = self.output
+            )
+        }
+    }
+}
+
 /// Whether a track needs the audio input opened: an audio track (or an aux) that is
 /// record-enabled or input-monitored. A MIDI or instrument track listens to MIDI devices, so
 /// arming one does not open an audio device or complain that there is none.
@@ -681,8 +761,35 @@ mod unread_settings_tests {
 
 #[cfg(test)]
 mod audio_input_tests {
-    use super::wants_audio_input;
+    use super::{LowLatency, wants_audio_input};
     use soundcraft_model::{ChannelFormat, Session, TrackKind};
+
+    /// Low Latency Monitoring can leave a monitored track silent, or do nothing at all: the status line says which, and
+    /// stops saying it once the option is off, without wiping anything said since.
+    #[test]
+    fn low_latency_monitoring_says_who_plays_the_monitored_inputs() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let with = |direct| Some(LowLatency { direct, output: "Speakers".into(), input: "Mic".into() });
+        app.show_low_latency_monitoring(with(true));
+        let direct = app.ui.status.clone();
+        assert!(direct.contains("“Mic”"), "{direct}");
+        app.show_low_latency_monitoring(with(false));
+        assert!(app.ui.status != direct && app.ui.status.contains("“Mic”") && app.ui.status.contains("“Speakers”"), "{}", app.ui.status);
+        app.show_low_latency_monitoring(None);
+        assert_eq!(app.ui.status, "");
+        app.show_low_latency_monitoring(with(true));
+        app.ui.status = "Recording stopped".into();
+        app.show_low_latency_monitoring(None);
+        assert_eq!(app.ui.status, "Recording stopped");
+        // The input opens with something to read already there: both can be read, and only ours goes again.
+        app.show_low_latency_monitoring(with(false));
+        app.show_low_latency_monitoring(with(true));
+        assert_eq!(app.ui.status, format!("Recording stopped {direct}"));
+        app.show_low_latency_monitoring(None);
+        assert_eq!(app.ui.status, "Recording stopped");
+        let on = app.run("options.low_latency_monitoring", serde_json::json!({"value": true})).unwrap();
+        assert_eq!((&on["value"], &on["direct_monitoring"]), (&true.into(), &false.into()), "no input is open: {on}");
+    }
 
     #[test]
     fn only_audio_tracks_ask_for_the_audio_input() {

@@ -2933,6 +2933,52 @@ fn direct_monitor_does_not_remove_the_tracks_latency_from_compensation() {
     assert_eq!(mix.track_latency, latency);
 }
 
+/// A take is placed by when its singer heard the session. Handing the input to the interface and back while playing,
+/// with plugins that delay the sound on the armed track, on a return and on the master, never moves the session.
+#[test]
+fn switching_low_latency_monitoring_does_not_move_what_is_played() {
+    let mut s = Session::default();
+    let (samples, clip) = ((0..8192u16).map(|i| f32::from(i % 97) / 200.0).collect::<Vec<_>>(), s.new_clip_id());
+    s.pool.insert(SourceId(900), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![samples] })));
+    let backing = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(backing).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "ramp", SourceId(900), 0, 0, 8192));
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    s.track_mut(backing).unwrap().mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    let vox = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let track = s.track_mut(vox).unwrap();
+    (track.mixer.input, track.mixer.record_arm) = (Route::Hardware("In 1".into()), true);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    for (track, lookahead) in [(vox, 5.0), (aux, 3.0), (master, 2.0)] {
+        let mut comp = Insert::new("compressor");
+        comp.params.extend([("lookahead".into(), lookahead), ("ratio".into(), 1.0)]);
+        s.track_mut(track).unwrap().mixer.inserts[0] = Some(comp);
+    }
+    s.edit.set_flag("options.delay_compensation", true);
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    // The singer is silent, so all that is heard is the session.
+    let play = |punch: Option<Range>, on: fn(i64) -> bool| {
+        let mut s = s.clone();
+        let mut eng = MixEngine::new(48_000.0, 512);
+        (eng.direct_monitor_available, eng.recording, eng.punch, eng.input) = (true, true, punch, vec![vec![0.0; 512]]);
+        let mut heard = Vec::new();
+        for b in 0..16 {
+            s.edit.set_flag("options.low_latency_monitoring", on(b));
+            let mut out = vec![vec![0.0; 512]; 2];
+            eng.render(&s, b * 512, 512, &mut out);
+            heard.extend_from_slice(&out[0]);
+        }
+        heard
+    };
+    for punch in [None, Some(Range::new(1000, 5000))] {
+        let off = play(punch, |_| false);
+        assert!(off.iter().any(|x| x.abs() > 0.1), "the session is heard");
+        assert_eq!(play(punch, |_| true), off, "on, punch {punch:?}");
+        assert_eq!(play(punch, |b| b % 5 > 2), off, "switched back and forth, punch {punch:?}");
+    }
+}
+
 /// Back from direct monitoring, a lookahead insert does not replay input from before the hand-off.
 #[test]
 fn software_monitoring_resumes_without_input_from_before_direct_monitoring() {

@@ -982,12 +982,18 @@ impl Player {
         self.asked.ask(&self.tx, Some(true), Some(from), Cmd::Play { from, end, looped });
     }
 
-    /// Feed live input into the mix for software input monitoring, which Low Latency Monitoring
-    /// never hands to the interface.
-    pub fn set_input(&self, ring: Arc<record::InputRing>) {
+    /// Feed a recorder's live input into the mix for input monitoring. Low Latency Monitoring leaves it
+    /// to the interface when [`Player::shares_interface`] says so.
+    pub fn set_input(&self, recorder: &record::Recorder) {
         let mut side = self.side();
         side.seal_publication();
-        let _ = self.tx.send(Cmd::Input(ring, false));
+        let _ = self.tx.send(Cmd::Input(Arc::clone(&recorder.monitor), self.shares_interface(recorder)));
+    }
+
+    /// Whether the interface `recorder` captures from is known to be the one that plays, so that its
+    /// own monitor mix, where it has one, can be heard beside the session.
+    pub fn shares_interface(&self, recorder: &record::Recorder) -> bool {
+        !self.silent && devices::one_clock((&self.device_name, &self.device_id), (&recorder.device_name, &recorder.device_id))
     }
 
     /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.

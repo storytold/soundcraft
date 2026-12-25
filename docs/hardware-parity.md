@@ -22,7 +22,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 | Duplex stream on one clock | ✅ | ❌ separate input/output streams | ❌ | ❌ | ❌ | ❌ |
 | Hardware I/O mapping (I/O Setup to physical channels) | ✅ | 🟡 named output paths; Core Audio opens every output (a path on outputs 3–4, ADAT outputs 17–22 and a live channel change verified on an RME UFX; Unavailable on a 2-channel device) | 🟡 named outputs limited to the opened main-mix width (WASAPI checked on a TASCAM Model 12) | 🟡 named outputs limited to the opened main-mix width; unverified | 🟡 named outputs limited to the opened main-mix width; unverified | ❌ |
 | Audio load and dropout meter (System Usage) | ✅ | 🟡 (not yet verified) | 🟡 (not yet verified) | 🟡 (not yet verified) | 🟡 (not yet verified) | ❌ not measured |
-| Low-latency monitoring | ✅ | ❌ (`options.low_latency_monitoring` is a stored flag) | ❌ | ❌ | ❌ | ❌ |
+| Low-latency monitoring | ✅ | 🟡 with input and output on one interface, SoundCraft's late software copy of a monitored input is muted, so the interface's own monitor mix is heard; one without a monitor mix plays that input nowhere, and with two devices the option does nothing: the status line and `options.low_latency_monitoring` (`direct_monitoring`) say so (not yet verified on an interface) | 🟡 as on macOS, by the interface's name (not yet verified) | 🟡 as on macOS, for an ALSA card chosen by name for both; not through the default device or a sound server | ❌ not checked | ❌ |
 | Latency reporting and record offset compensation | ✅ | 🟡 Playback Engine and `ui.audio_device` show the Core Audio input and output latency (an RME UFX through a cable: 623 samples reported, 622 measured at 256 frames); no record offset | 🟡 latency shown: ASIO reports the driver's figures (an RME UFX round trip matched them to the sample); WASAPI shared under-reports (an RME UFX reported 49 ms against a measured 79 ms round trip); its output figure counts the stream latency twice and reads "not reported"; its input figure varies per callback, so the typical full-period report of the last second is shown; no record offset | 🟡 ALSA latency shown (through PipeWire at 48 kHz and 256 frames: 767 samples out, 257 in reported; not compared with a measured round trip); no record offset | 🟡 output latency shown (not yet verified) | ❌ |
 | Sample rate follows the session; resample when it can't | ✅ (switches device) | 🟡 resamples (input pitch bug fixed, #28) | 🟡 | 🟡 | 🟡 | 🟡 |
 | Avid HDX / HD Native DSP, Hybrid Engine DSP mode | ✅ | ❌ (out of reach: Avid hardware) | ❌ | ❌ | ❌ | ❌ |
@@ -73,6 +73,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-25 | minor | Low Latency Monitoring mutes the software copy of a monitored input when one interface both records and plays |
 | 2026-12-23 | minor | `cargo xtask bench` measures track count and memory (#3107); disk streaming of long recordings updated to what is there |
 | 2026-12-23 | minor | Windows (WASAPI): the audio threads ask for real-time priority, so a busy computer causes fewer dropouts (#3144) |
 | 2026-12-18 | minor | Named output paths route to hardware channels; Core Audio opens every output of an interface (verified on an RME UFX) |

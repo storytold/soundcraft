@@ -2090,6 +2090,71 @@ fn monitor_session(
     (st, tx, ring, s, t)
 }
 
+/// Loop Record with the input left to the interface: every round, also across the callback in which the loop goes round,
+/// plays the session exactly as with a silent singer, and neither the input nor the take that is being replaced.
+#[test]
+fn loop_record_leaves_the_input_to_the_interface_in_every_round() {
+    use soundcraft_model::{Clip, SourceAudio, SourceId, TrackKind};
+    let play = |direct: bool, sung: f32| {
+        let (mut st, tx, ring, mut s, armed) = monitor_session(48_000, 48_000);
+        tx.send(Cmd::Input(Arc::clone(&ring), direct)).unwrap();
+        for (source, level) in [(SourceId(5), 0.1), (SourceId(6), 0.9)] {
+            let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 48_000]] };
+            s.pool.insert(source, Arc::new(SourceAudio::new(audio)));
+        }
+        let backing = s.add_track(TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        for (track, source) in [(backing, SourceId(5)), (armed, SourceId(6))] {
+            let clip = Clip::audio(s.new_clip_id(), "clip", source, 0, 0, 48_000);
+            s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+        }
+        s.edit.click = false;
+        s.track_mut(armed).unwrap().mixer.record_arm = true;
+        s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, true);
+        s.edit.set_flag("options.low_latency_monitoring", true);
+        tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        // The loop is a little under three callbacks long, so it goes round inside one.
+        tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 1400)) }).unwrap();
+        let mut heard = Vec::new();
+        for _ in 0..12 {
+            ring.push(&[sung; 512]);
+            let mut out = vec![0.0f32; 512 * 2];
+            st.fill(&mut out, 2);
+            heard.extend(out);
+        }
+        assert!(st.shared.position.load(Ordering::Relaxed) < 1400, "the loop went round");
+        heard
+    };
+    let session = play(false, 0.0);
+    assert!(session.iter().any(|x| *x > 0.01) && session.iter().all(|x| *x < 0.2), "the backing is heard, the old take isn't");
+    assert_ne!(play(false, 0.5), session, "an input from another device is played here");
+    assert_eq!(play(true, 0.5), session);
+}
+
+/// With Low Latency Monitoring on, an input the interface plays itself isn't heard from here as well, also after the
+/// session changes its rate, and still shows on the meter. An input from another device is played as before.
+#[test]
+fn low_latency_monitoring_leaves_only_the_interfaces_own_input_to_it() {
+    for direct in [false, true] {
+        let (mut st, tx, ring, mut s, t) = monitor_session(48_000, 48_000);
+        tx.send(Cmd::Input(Arc::clone(&ring), direct)).unwrap();
+        s.track_mut(t).unwrap().mixer.input_monitor = true;
+        s.edit.set_flag("options.low_latency_monitoring", true);
+        for rate in [48_000, 96_000] {
+            s.sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+            tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), None)).unwrap();
+            let mut out = vec![0.0f32; 512 * 2];
+            for _ in 0..4 {
+                ring.push(&[0.5; 512]);
+                st.fill(&mut out, 2);
+            }
+            assert_eq!(out.iter().all(|x| *x == 0.0), direct, "by the interface: {direct}, session at {rate}");
+            let peak = st.shared.meters.lock().unwrap().tracks.get(&t).map(|m| m.peak[0]);
+            assert!(peak.is_some_and(|p| p > 0.4), "the meter shows the input: {peak:?}");
+        }
+    }
+}
+
 /// In a session at twice the device rate, monitoring that starts again keeps a whole callback of
 /// the newest input: the callback's device frames are counted in session frames before trimming,
 /// so the input lasts to the end of the callback instead of running out halfway.
