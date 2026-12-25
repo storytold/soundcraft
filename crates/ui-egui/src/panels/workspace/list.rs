@@ -19,7 +19,8 @@ use web_time::Instant;
 pub enum Column {
     #[default]
     Name,
-    /// (a picture: nothing to sort by)
+    /// (a picture: nothing to sort by, so no state holds it)
+    #[serde(skip)]
     Waveform,
     Length,
     Format,
@@ -382,10 +383,9 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, listing: &WorkspaceListing, 
         }
     });
     let file = |i: usize| entry(i).filter(|e| !e.2).map(|e| e.0.as_path());
-    // Where there is no room for them, the small waveforms are no work for the drive either.
-    if columns.iter().any(|(c, ..)| *c == Column::Waveform) {
-        app.workspace.thumbs.want(seen.clone().filter_map(file), ui.ctx());
-    }
+    // Where there is no room for them, the small waveforms are no work for the drive either, also those asked for before.
+    let pictures = columns.iter().any(|(c, ..)| *c == Column::Waveform);
+    app.workspace.thumbs.want(seen.clone().filter_map(file).filter(|_| pictures), ui.ctx());
     app.workspace.details.want(seen.filter_map(file), ui.ctx());
     if let Some((path, is_dir)) = chosen {
         super::click(app, path, is_dir);
@@ -504,6 +504,15 @@ mod tests {
         assert_eq!(names("", Column::Length, false), "Drums Loops Bass.wav c.wav a.wav d.mid");
         assert_eq!(names("", Column::Length, true), "Drums Loops a.wav c.wav Bass.wav d.mid");
         assert_eq!(names(" BASS", Column::Length, false), "Bass.wav");
+    }
+
+    /// A script can set the order too, and it is saved with the window.
+    #[test]
+    fn the_list_is_never_sorted_by_the_small_waveforms() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("ui.set", serde_json::json!({"workspace_sort": "length"})).unwrap();
+        let _ = app.run("ui.set", serde_json::json!({"workspace_sort": "waveform"}));
+        assert_eq!(app.ui.workspace_sort, Column::Length);
     }
 
     #[test]
