@@ -4346,6 +4346,35 @@ fn a_moved_plugin_takes_the_edit_its_editor_had_not_yet_handed_over() {
     assert_eq!(threshold, Some(-12.0));
 }
 
+/// Undo right after a knob was turned in a plugin's own editor, before the (throttled) poll took it, takes back that
+/// turn and not the step before it, and Redo turns the knob again.
+#[test]
+fn undo_takes_back_the_edit_a_plugin_editor_had_not_yet_handed_over() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("track.new", &json!({"count": 1, "name": "Vox"})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "compressor", "params": {"threshold": -30.0}})).unwrap();
+    e.execute("mix.volume", &json!({"track": "Vox", "db": -3.0})).unwrap();
+    let mut app = SoundApp::new(e, None, Services::default());
+    let vox = app.engine.session().track_by_name("Vox").unwrap().id;
+    let held = |app: &SoundApp| {
+        let mixer = &app.engine.session().track(vox).unwrap().mixer;
+        (mixer.inserts[0].as_ref().and_then(|i| i.params.get("threshold").copied()), mixer.volume_db)
+    };
+    let before = held(&app);
+    let reports = Rc::new(RefCell::new(vec![(vox, 0, "threshold".to_string(), -12.0)]));
+    let (latest, polls, captures) = (Rc::new(Cell::new(1u8)), Rc::new(Cell::new(0)), Rc::new(RefCell::new(Vec::new())));
+    app.editor_poll_fixture = Some(poll_fixture(&reports, &latest, &polls, &captures));
+    app.editor_poll_due = false;
+    app.run("edit.undo", json!({})).unwrap();
+    app.editor_poll_due = true;
+    app.apply_editor_edits();
+    assert_eq!(held(&app), before, "only the knob went back");
+    app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(held(&app), (Some(-12.0), before.1), "Redo is still there");
+}
+
 /// A window queued to open on a slot once the player has its new plugin opens only for that
 /// plugin: an Undo, or another plugin given the slot, before it opens drops it.
 #[test]
@@ -4519,6 +4548,7 @@ fn recover_keeps_the_open_session_when_its_changes_can_not_be_autosaved() {
     app.recover(&left[0]);
     assert!(has(&app, "Mine") && !has(&app, "Earlier"), "{}", app.ui.status);
     assert!(app.ui.status.contains("nothing was recovered"), "{}", app.ui.status);
+    assert_eq!(app.ui.announcement, app.ui.status, "heard as well as seen");
     assert_eq!(soundcraft_engine::autosave::leftovers(&root).len(), 1, "the work to recover is still there");
     assert_eq!(app.leftovers, left, "and it is offered again");
     // The autosave isn't tried again by itself: another failure would take the place of what to do now.
