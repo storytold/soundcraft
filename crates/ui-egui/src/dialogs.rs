@@ -1676,10 +1676,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 Dialog::SaveChanges { then } => {
                     let name = &app.engine.session().name;
                     let revert = then.0 == "session.revert";
-                    // Discarding here is the whole point: carry `replace: true` so `session.open` doesn't refuse it (#2027).
+                    // Discarding here is the whole point: carry `replace: true` so the command doesn't refuse it (#2027, #3446).
                     let discard = || {
                         let mut params = then.1.clone();
-                        if let (true, Value::Object(map)) = (then.0 == "session.open", &mut params) {
+                        if let (true, Value::Object(map)) = (matches!(then.0.as_str(), "session.new" | "session.open" | "session.close"), &mut params) {
                             map.insert("replace".into(), json!(true));
                         }
                         (then.0.clone(), params)

@@ -1766,7 +1766,7 @@ mod tests {
             rate: 48_000,
             takes: vec![Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 }],
         });
-        app.run("session.new", json!({})).unwrap();
+        app.run("session.new", json!({"replace": true})).unwrap();
         assert!(app.take_plan.is_none());
     }
 

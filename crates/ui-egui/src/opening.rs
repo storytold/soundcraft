@@ -644,7 +644,7 @@ mod tests {
         let mut app = asked(&saved);
         crate::dialogs::open_path(&mut app, &wav);
         app.dialogs.open = None;
-        app.run("session.new", json!({})).unwrap();
+        app.run("session.new", json!({"replace": true})).unwrap();
         settle(&mut app);
         assert!(app.engine.session().sources.is_empty(), "it followed a cancelled open");
         // It did open, and is replaced while the file still waits to be imported.
