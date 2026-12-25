@@ -1169,7 +1169,10 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
                     let _ = app.run("setup.io", json!({"action": "rename_bus", "name": name, "new_name": edit}));
                 }
                 ui.label(fmt);
-                if ui.small_button(crate::localization::text("Delete")).clicked() {
+                let delete = ui.small_button(crate::localization::text("Delete"));
+                let delete_name = crate::localized_format!("Delete bus {name}", name = name);
+                delete.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &delete_name));
+                if delete.clicked() {
                     let _ = app.run("setup.io", json!({"action": "delete_bus", "name": name}));
                 }
                 ui.end_row();
@@ -1283,12 +1286,13 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
                         let mut v = get(app, &key, p.default);
                         let before = v;
                         let mut wide = f64::from(v);
-                        crate::widgets::FineSlider::new(&mut wide, f64::from(p.min)..=f64::from(p.max))
+                        let slider = crate::widgets::FineSlider::new(&mut wide, f64::from(p.min)..=f64::from(p.max))
                             .text(p.name)
                             .logarithmic(p.taper == soundcraft_dsp::Taper::Log && p.min > 0.0)
                             .default_value(f64::from(p.default))
                             .show(col);
                         v = wide as f32;
+                        crate::widgets::say_value(&slider, || p.format(v));
                         if (v - before).abs() > f32::EPSILON {
                             let gesture = format!("cfx:{}:{key}", cid.0);
                             // An Alt-click that resets the value is its own undo step, even

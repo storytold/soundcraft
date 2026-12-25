@@ -121,13 +121,20 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 if !instrument {
                     ui.label(egui::RichText::new(&ins.preset).color(Tokens::current().text_dim));
                     let label = crate::localization::text(if ins.bypass { "BYPASSED" } else { "Bypass" });
-                    if ui.button(label).clicked() {
+                    let bypass = ui.button(label);
+                    bypass.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), ins.bypass, label));
+                    if bypass.clicked() {
                         let _ = app.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
                     }
                     let presets = ui.menu_button(crate::localization::text("Presets v"), |ui| {
                         popups.push((ui.layer_id(), at));
                         preset_menu(app, ui, tid, slot, info, &ins);
                         ui.will_parent_close()
+                    });
+                    let menu_open = presets.inner.is_some();
+                    ui.ctx().accesskit_node_builder(presets.response.id, |node| {
+                        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+                        node.set_expanded(menu_open);
                     });
                     // An item that closed the menu had the focus: it goes back to the menu's button.
                     if presets.inner == Some(true) {
@@ -361,7 +368,6 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                 });
                             }
                         }
-                        let _ = resp;
                         if fence {
                             app.engine.end_merge();
                         }
@@ -372,12 +378,17 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                 app.engine.end_merge();
                             }
                         }
-                        if !typed {
+                        if typed {
+                            crate::widgets::say_value(&resp, || p.format(x));
+                        } else {
                             let shown = if instrument {
                                 crate::sampler_window::format_param(&ins.plugin, p, x)
                             } else {
                                 app.player().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
                             };
+                            if p.choices.is_empty() {
+                                crate::widgets::say_value(&resp, || shown.clone());
+                            }
                             ui.label(egui::RichText::new(shown).font(mono(11.0)));
                         }
                         ui.end_row();
