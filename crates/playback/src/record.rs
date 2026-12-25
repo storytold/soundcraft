@@ -90,6 +90,8 @@ pub enum Trouble {
     Device(String),
     /// Writing a take failed (a full disk, say).
     Disk(String),
+    /// Writing a take hit a bug.
+    Bug(String),
 }
 
 /// Single-producer single-consumer FIFO of samples (input callback → writer thread). The slots
@@ -151,7 +153,7 @@ struct Shared {
     /// Set from the input stream when it can't go on: `GONE` or `BROKEN`.
     fault: AtomicU8,
     /// The first failure writing a take, until it's reported.
-    failed: Mutex<Option<String>>,
+    failed: Mutex<Option<Trouble>>,
     /// What the input stream's callbacks report (see [`Recorder::input_latency`]).
     input_latency: crate::latency::ReportedLatency,
     /// Whether any sample that is not exactly zero arrived since the stream opened, and the
@@ -291,8 +293,8 @@ pub struct Recorder {
     buffer: Option<u32>,
     buffer_range: Option<(u32, u32)>,
     buffer_running: Option<u32>,
-    /// The take writer, and what each track's take holds so far.
-    writer: Option<(std::thread::JoinHandle<(Takes, Vec<usize>)>, Vec<(TrackId, Arc<Mutex<LiveTake>>)>)>,
+    /// The take writer, and each track's take: the files made for it and what it holds so far.
+    writer: Option<(std::thread::JoinHandle<(Takes, Vec<usize>)>, Vec<(TrackId, MadeFiles, Arc<Mutex<LiveTake>>)>)>,
     /// The callback count last seen, and since when.
     seen: (u64, Instant),
     /// The device channels the last take recorded only exact zeros from (see
@@ -536,7 +538,7 @@ impl Recorder {
             .into_iter()
             .map(|(id, inputs, path)| TakeWriter::create(id, inputs, path, self.sample_rate, files))
             .collect::<Result<Vec<_>, _>>()?;
-        let live = takes.iter().map(|t| (t.id, Arc::clone(&t.live))).collect();
+        let live = takes.iter().map(|t| (t.id, Arc::clone(&t.made), Arc::clone(&t.live))).collect();
         self.take_inputs = takes.iter().map(|t| (t.id, t.inputs.clone())).collect();
         let recorded: Vec<usize> = takes.iter().flat_map(|t| t.inputs.iter().copied()).collect();
         self.shared.watch(&recorded);
@@ -559,15 +561,15 @@ impl Recorder {
 
     /// What the take recording onto `track` holds so far.
     pub fn live_take(&self, track: TrackId) -> Option<MutexGuard<'_, LiveTake>> {
-        let (_, take) = self.writer.as_ref()?.1.iter().find(|(id, _)| *id == track)?;
+        let (_, _, take) = self.writer.as_ref()?.1.iter().find(|(id, ..)| *id == track)?;
         Some(take.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Why the input can't go on, if it can't: the device went away or, while recording, stopped
-    /// sending audio; its callback hit a bug; or writing a take failed (reported once).
+    /// sending audio; its callback hit a bug; or writing a take failed or hit one (reported once).
     pub fn trouble(&mut self) -> Option<Trouble> {
-        if let Some(e) = self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            return Some(Trouble::Disk(e));
+        if let Some(trouble) = self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            return Some(trouble);
         }
         let name = &self.device_name;
         match self.shared.fault.load(Ordering::Relaxed) {
@@ -681,7 +683,21 @@ impl Recorder {
     pub fn finish(&mut self) -> Takes {
         self.stop_capture();
         self.shared.watch(&[]);
-        let ((takes, problem), silent) = self.writer.take().and_then(|(w, _)| w.join().ok()).unwrap_or_default();
+        let ((takes, problem), silent) = self.writer.take().map_or_else(Default::default, |(writer, takes)| {
+            // Without the writer's answer, hand over every file it made for each take: their headers
+            // are a second old at most. A take handed over in part would be placed, and its unused
+            // file removed, as if it were whole; a file somebody else put there is no part of it.
+            writer.join().unwrap_or_else(|_| {
+                let mut files = Vec::new();
+                for (id, made, _) in takes {
+                    files.extend(std::mem::take(&mut *made.lock().unwrap_or_else(PoisonError::into_inner)).into_iter().map(|path| (id, path)));
+                }
+                // It can't tell which inputs were silent either: none is called so.
+                ((files, Some("the take writer hit an internal error (see the log)".into())), Vec::new())
+            })
+        });
+        // `problem` says it: a failure in the last moment isn't reported a second time.
+        *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.silent_in_take = silent.into_iter().filter(|&channel| channel < self.channels).collect();
         let lost = self.shared.dropped.swap(0, Ordering::Relaxed) / self.channels.max(1);
         let slow =
@@ -706,10 +722,10 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         // keep the remainder for the next pop, so channels never shift.
         shared.ring.pop_all(&mut block);
         let whole = block.len() - block.len() % channels.max(1);
-        takes.iter_mut().for_each(|t| t.write(&block[..whole], channels));
+        takes.iter_mut().for_each(|t| t.guarded(|t| t.write(&block[..whole], channels)));
         block.drain(..whole);
-        if !reported && let Some(e) = takes.iter().find_map(|t| t.error.clone()) {
-            *shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
+        if !reported && let Some(trouble) = takes.iter().find_map(TakeWriter::trouble) {
+            *shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(trouble);
             reported = true;
         }
         if stopping {
@@ -717,14 +733,14 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         }
         if header_written.elapsed() >= Duration::from_secs(1) {
             header_written = Instant::now();
-            takes.iter_mut().for_each(TakeWriter::write_header);
+            takes.iter_mut().for_each(|t| t.guarded(TakeWriter::write_header));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     let (mut done, mut problem, mut silent) = (Vec::new(), None, Vec::new());
     for mut t in takes {
-        t.write_header();
-        if t.frames + t.before > 0 {
+        t.guarded(TakeWriter::write_header);
+        if t.frames > 0 || t.before > 0 {
             silent.extend(t.inputs.iter().zip(&t.heard).filter(|(_, heard)| !**heard).map(|(&channel, _)| channel));
         }
         done.extend(t.full.drain(..).map(|path| (t.id, path)));
@@ -740,6 +756,9 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
     ((done, problem), silent)
 }
 
+/// The files a take writer made for a take, in order, for [`Recorder::finish`] should the writer be gone.
+type MadeFiles = Arc<Mutex<Vec<PathBuf>>>;
+
 /// One take's files. After an error it stops writing; the header of its file keeps covering what
 /// was written.
 struct TakeWriter {
@@ -750,6 +769,8 @@ struct TakeWriter {
     file: File,
     /// The take's files before `path`, full, in order.
     full: Vec<PathBuf>,
+    /// The files in `full` and `path`, for the recorder.
+    made: MadeFiles,
     rate: u32,
     /// Frames in `path`.
     frames: u64,
@@ -759,6 +780,8 @@ struct TakeWriter {
     limit: u64,
     files: TakeFiles,
     error: Option<String>,
+    /// `error` is a bug, not a failed write.
+    bug: bool,
     live: Arc<Mutex<LiveTake>>,
     /// Per input: whether it delivered a sample that is not exactly zero into this take.
     heard: Vec<bool>,
@@ -775,11 +798,42 @@ impl TakeWriter {
     fn create(id: TrackId, inputs: Vec<usize>, path: PathBuf, rate: u32, files: TakeFiles) -> Result<TakeWriter, String> {
         let file = create_take_file(&path, &files)?;
         let live = Arc::new(Mutex::new(vec![Vec::new(); inputs.len()]));
+        let made = Arc::new(Mutex::new(vec![path.clone()]));
         let limit = (files.samples / inputs.len().max(1) as u64).max(1);
         let heard = vec![false; inputs.len()];
-        let mut take = TakeWriter { id, inputs, path, file, full: Vec::new(), rate, frames: 0, before: 0, limit, files, error: None, live, heard };
+        let mut take = TakeWriter {
+            id,
+            inputs,
+            path,
+            file,
+            full: Vec::new(),
+            made,
+            rate,
+            frames: 0,
+            before: 0,
+            limit,
+            files,
+            error: None,
+            bug: false,
+            live,
+            heard,
+        };
         take.write_header();
         take.error.take().map_or(Ok(take), Err)
+    }
+
+    /// Run one step of the writing. A panic in it ends the take there, as any other error does,
+    /// and leaves the other takes alone.
+    fn guarded(&mut self, step: impl FnOnce(&mut TakeWriter)) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(self))).is_err() && self.error.is_none() {
+            self.bug = true;
+            self.fail("internal error (see the log)");
+        }
+    }
+
+    /// Why the take ended early, if it did.
+    fn trouble(&self) -> Option<Trouble> {
+        self.error.clone().map(if self.bug { Trouble::Bug } else { Trouble::Disk })
     }
 
     /// Append this take's channels of `block` (interleaved, `channels` wide), going on in a new
@@ -799,11 +853,13 @@ impl TakeWriter {
                 .collect();
             match self.file.write_all(&bytes) {
                 Ok(()) => {
-                    self.summarize(now, channels);
+                    // Counted before anything else can go wrong: a file of no frames is removed.
+                    let from = self.frames;
+                    self.frames += (now.len() / channels) as u64;
                     for (heard, &i) in self.heard.iter_mut().zip(&self.inputs) {
                         *heard = *heard || now.chunks_exact(channels).any(|f| f.get(i).is_some_and(|x| not_zero(*x)));
                     }
-                    self.frames += (now.len() / channels) as u64;
+                    self.summarize(now, channels, from);
                 }
                 Err(e) => self.fail(e),
             }
@@ -821,6 +877,7 @@ impl TakeWriter {
         let next = (self.files.part)(first, self.full.len() + 2);
         match create_take_file(&next, &self.files) {
             Ok(file) => {
+                self.made.lock().unwrap_or_else(PoisonError::into_inner).push(next.clone());
                 self.file = file;
                 self.full.push(std::mem::replace(&mut self.path, next));
                 self.before += std::mem::take(&mut self.frames);
@@ -832,10 +889,13 @@ impl TakeWriter {
         }
     }
 
-    /// Add this take's channels of `block` to its live take.
-    fn summarize(&self, block: &[f32], channels: usize) {
+    /// Add this take's channels of `block`, which starts at frame `from` of its file, to its live take.
+    fn summarize(&self, block: &[f32], channels: usize, from: u64) {
+        // Tests: a bug here, which panics in a release build too.
+        #[cfg(test)]
+        assert!(self.before < u64::MAX, "a bug in the take writer");
         let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        for (f, n) in block.chunks_exact(channels).zip(self.before + self.frames..) {
+        for (f, n) in block.chunks_exact(channels).zip(self.before + from..) {
             let at = (n / LIVE_BLOCK as u64) as usize;
             for (blocks, &i) in live.iter_mut().zip(&self.inputs) {
                 let v = f.get(i).copied().unwrap_or(0.0);
@@ -1282,7 +1342,7 @@ mod tests {
         // the full first file is placed, the problem names the file that couldn't be made
         assert_eq!(done, [(TrackId(1), dir.join("Vox_01.wav"))]);
         assert!(problem.as_deref().is_some_and(|e| e.contains("Vox_01-2.wav")), "{problem:?}");
-        assert!(shared.failed.lock().unwrap().as_deref().is_some_and(|e| e.contains("Vox_01-2.wav")), "reported while recording");
+        assert!(matches!(&*shared.failed.lock().unwrap(), Some(Trouble::Disk(e)) if e.contains("Vox_01-2.wav")), "reported while recording");
         assert_eq!(decode(&dir.join("Vox_01.wav")), [vec![0.25; 100]]);
         assert_eq!(std::fs::read(dir.join("Vox_01-2.wav")).unwrap(), b"someone else's");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1336,6 +1396,107 @@ mod tests {
         take.write(&input[3 * 100..], 3);
         let live = take.live.lock().unwrap().clone();
         assert_eq!(live, [[(-127.0, 0.0), (-255.0, -128.0), (-299.0, -256.0)], [(0.0, 127.0), (128.0, 255.0), (256.0, 299.0)]]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// [`part`] and [`header`] with a bug that only the take in `Gtr_01.wav` meets: when it goes on
+    /// in its next file, and when its header is written again.
+    fn part_with_a_bug(first: &Path, n: usize) -> PathBuf {
+        assert!(!first.ends_with("Gtr_01.wav"), "a bug in the take writer");
+        part(first, n)
+    }
+
+    fn header_with_a_bug(path: &Path, rate: u32, channels: u16, frames: u64) -> std::io::Result<Vec<u8>> {
+        assert!(frames == 0 || !path.ends_with("Gtr_01.wav"), "a bug in the take writer");
+        header(path, rate, channels, frames)
+    }
+
+    /// A panic while one take is written ends that take there and keeps it, the take beside it
+    /// records on, and both the running recording and Stop say what happened.
+    #[test]
+    fn a_panic_in_the_take_writer_keeps_the_takes_and_says_so() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1));
+        let mut r = recorder(&shared);
+        let (gtr, vox) = (dir.join("Gtr_01.wav"), dir.join("Vox_01.wav"));
+        let files = TakeFiles { samples: 100, part: part_with_a_bug, ..ONE_FILE };
+        r.arm(vec![(TrackId(1), vec![0], gtr.clone()), (TrackId(2), vec![0], vox.clone())], files).unwrap();
+        shared.capture(&[0.25; 150], &mut 0);
+        let trouble = (0..300).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            r.trouble()
+        });
+        assert!(matches!(&trouble, Some(Trouble::Bug(e)) if e.contains("Gtr_01.wav")), "{trouble:?}");
+        shared.capture(&[0.5; 50], &mut 0);
+        let (done, problem) = r.finish();
+        assert_eq!(done, [(TrackId(1), gtr.clone()), (TrackId(2), vox.clone()), (TrackId(2), part(&vox, 2))]);
+        assert!(problem.as_deref().is_some_and(|e| e.contains("Gtr_01.wav")), "{problem:?}");
+        assert_eq!(decode(&gtr), [vec![0.25; 100]], "kept up to the panic");
+        assert_eq!(decode(&part(&vox, 2)), [[vec![0.25; 50], vec![0.5; 50]].concat()], "recorded on after it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A panic in a take's last header, at Stop, loses neither that take nor the ones after it.
+    #[test]
+    fn a_panic_at_stop_keeps_every_take() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-stop-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1));
+        let mut r = recorder(&shared);
+        let takes = [(TrackId(1), dir.join("Gtr_01.wav")), (TrackId(2), dir.join("Vox_01.wav"))];
+        let files = TakeFiles { header: header_with_a_bug, ..ONE_FILE };
+        r.arm(takes.iter().map(|(id, path)| (*id, vec![0], path.clone())).collect(), files).unwrap();
+        shared.capture(&[0.25; 480], &mut 0);
+        let (done, problem) = r.finish();
+        assert_eq!(done, takes);
+        assert!(problem.as_deref().is_some_and(|e| e.contains("Gtr_01.wav")), "{problem:?}");
+        assert!(r.trouble().is_none(), "Stop has said it");
+        done.iter().for_each(|(_, path)| assert_eq!(decode(path), [vec![0.25; 480]], "{}", path.display()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A panic just after a block reached the file, while the live take is brought up to date, loses nothing of it: the
+    /// file is kept, and its header covers the block.
+    #[test]
+    fn a_panic_after_a_block_is_written_keeps_the_block() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-block-panic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Gtr_01.wav");
+        let mut take = TakeWriter::create(TrackId(1), vec![0], path.clone(), 48_000, ONE_FILE).unwrap();
+        // What `summarize` panics at in tests.
+        take.before = u64::MAX;
+        let shared = Shared::new(CaptureRing::new(1 << 12), 1);
+        shared.armed.store(true, Ordering::Release);
+        shared.capture(&[0.25; 480], &mut 0);
+        shared.armed.store(false, Ordering::Release);
+        let ((done, problem), _) = write_takes(&shared, vec![take], 1);
+        assert!(problem.as_deref().is_some_and(|e| e.contains("internal error")), "{problem:?}");
+        assert_eq!(done, [(TrackId(1), path.clone())]);
+        assert!(std::fs::read(&path).unwrap().starts_with(&header(&path, 48_000, 1, 480).unwrap()));
+        assert_eq!(decode(&path), [vec![0.25; 480]]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Should the writer thread itself be gone, Stop still hands over every file it made for each
+    /// take and says so. A file in the place of the next one that it didn't make is left out.
+    #[test]
+    fn a_writer_that_is_gone_is_reported_with_its_files() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-writer-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (vox, gtr) = (dir.join("Vox_01.wav"), dir.join("Gtr_01.wav"));
+        let mut long = TakeWriter::create(TrackId(1), vec![0], vox.clone(), 48_000, TakeFiles { samples: 100, ..ONE_FILE }).unwrap();
+        let short = TakeWriter::create(TrackId(2), vec![0], gtr.clone(), 48_000, ONE_FILE).unwrap();
+        long.write(&[0.25; 250], 1);
+        for (first, n) in [(&vox, 4), (&gtr, 2)] {
+            std::fs::write(part(first, n), b"somebody else's").unwrap();
+        }
+        let mut r = recorder(&Arc::new(Shared::new(CaptureRing::new(64), 1)));
+        let takes = [&long, &short].map(|t| (t.id, Arc::clone(&t.made), Arc::clone(&t.live))).to_vec();
+        r.writer = Some((std::thread::spawn(|| std::panic::panic_any("a bug in the take writer")), takes));
+        let (done, problem) = r.finish();
+        assert_eq!(done, [(TrackId(1), vox.clone()), (TrackId(1), part(&vox, 2)), (TrackId(1), part(&vox, 3)), (TrackId(2), gtr)]);
+        assert!(problem.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
