@@ -129,7 +129,8 @@ struct LaneCtx<'a> {
 /// The lane's response, with its clip context menu and the drops it accepts.
 fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) -> egui::Response {
     let id = ui.scope_id().with(("lane", track.id.0));
-    let resp = ui.interact(lane, id, Sense::click_and_drag());
+    // The pointer only: every gesture starts at a place on the lane, so there is nothing for Tab to stop at.
+    let resp = ui.interact(lane, id, Sense::CLICK | Sense::DRAG);
     // Audio files dragged in from outside land on the lane under the pointer.
     app.file_drops.lane(track, lane);
     // The clip menu is attached before the early return below: once the menu is open the pointer
