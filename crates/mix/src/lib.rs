@@ -99,8 +99,8 @@ pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_specs,
     is_third_party, made_outside, param_text_on_this_thread,
 };
-use key_input::reads_busses;
-pub use key_input::{key_feeds_back, key_loop};
+use key_input::{bus_reads, bus_writes, key_bus, note_latency, reads_busses, upstream_busses};
+pub use key_input::{keep_key_feeders, key_feeds_back, key_loop};
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{
     AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,
@@ -129,10 +129,7 @@ pub use stream::{
     open_streamed_until, read_failures, read_failures_by_source, read_failures_in, read_failures_since, registry_misses, set_stream_cache_limit,
     source_frames, source_span, stream_cache_default, stream_cache_limit, stream_cache_used, streamed, track_read_failures, whole,
 };
-use strip::{
-    ArmedInput, Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
-    strip_format,
-};
+use strip::{ArmedInput, Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, process_strip, strip_channels, strip_format};
 #[cfg(test)]
 use strip::{DelayLine, MAX_LATENCY};
 use threads::run_strips;
@@ -242,6 +239,8 @@ pub struct MixEngine {
     /// Busses an aux returns onto, and the latency of the slowest aux return: audio written onto
     /// such a bus waits for it, so a bounce of the bus drops it as well.
     aux_fed: Vec<BusId>,
+    /// The busses that lead to key inputs.
+    to_keys: Vec<BusId>,
     /// Named output paths (indices into `Session::outputs`) that share a physical channel with
     /// the main mix's path or with a path an aux returns onto, directly or through other such
     /// paths: tracks routed to one wait for the aux returns as the main mix does.
@@ -255,6 +254,8 @@ pub struct MixEngine {
     /// Latency of the master faders' inserts.
     master_latency: usize,
     aux_latency: usize,
+    /// Some insert listens to a key input: the busses that lead there are timed by what feeds them.
+    keyed: bool,
     /// Live input for the next block (planar), set by the audio host for input monitoring.
     pub input: Vec<Vec<f32>>,
     /// Live MIDI input for the next block, set by the audio host: record-enabled and
@@ -376,11 +377,13 @@ impl MixEngine {
             latency: 0,
             track_latency: 0,
             aux_fed: Vec::new(),
+            to_keys: Vec::new(),
             aux_fed_outputs: Vec::new(),
             main_outputs: Vec::new(),
             overlaps: Overlaps::default(),
             master_latency: 0,
             aux_latency: 0,
+            keyed: false,
             input: Vec::new(),
             midi: Vec::new(),
             midi_ports: None,
@@ -544,10 +547,7 @@ impl MixEngine {
             s.chase = true;
             s.fader_db = None;
             s.live.clear();
-            s.align.clear();
-            s.align_pre.clear();
-            s.out_extra.clear();
-            s.send_extra.iter_mut().for_each(strip::DelayLine::clear);
+            s.forget_delay();
             s.lfe.reset();
             for fx in s.clip_fx.values_mut() {
                 fx.reset();
@@ -720,6 +720,9 @@ impl MixEngine {
             cx.offered.hand_back_strip(st);
         }
         let lfe_hz = lfe_lowpass_hz(s);
+        upstream_busses(s, &mut self.to_keys);
+        let to_keys = &self.to_keys;
+        self.keyed = !to_keys.is_empty();
         for t in s.tracks.iter().filter(|t| has_strip(t)) {
             let ch = strip_channels(t, main_ch);
             let strip = self.strips.entry(t.id).or_insert_with(|| {
@@ -754,34 +757,17 @@ impl MixEngine {
             } else if lfe_hz > 0.0 {
                 strip.lfe.prepare(t.mixer.sends.len(), mb);
             }
-            // Room for the delays that line this strip up with the others, before a plugin asks for
-            // any: the session's latency can then change in a playing block without allocating, and
-            // so can delay compensation and a send's pre-fader switch. A track that is left out of
-            // the blocks forgets what it played before.
-            if !is_live(t) {
-                strip.forget_delay();
-            } else {
-                strip.align.reserve(ch);
-                strip.pre.resize_with(ch, || Vec::with_capacity(mb));
-                for (line, send) in strip.send_extra.iter_mut().zip(&t.mixer.sends) {
-                    if send.as_ref().is_some_and(|x| matches!(x.target, Route::Main | Route::Hardware(_))) {
-                        line.reserve(ch);
-                    }
-                }
-                // Made with the track, needed yet or not: the first aux, or a send added to every
-                // track at once, would otherwise make them for the whole session in one block.
-                if !is_aux(t) {
-                    strip.align_pre.reserve(ch);
-                    strip.out_extra.reserve(ch);
-                    strip.outbuf.resize_with(ch, || Vec::with_capacity(mb));
-                }
-            }
+            strip.feeds_key = bus_writes(t).any(|b| to_keys.contains(&b));
+            cx.fit_key_sends(t, ch, strip);
+            make_delay_room(t, strip, ch, mb, to_keys);
             while strip.plugins.len() > t.mixer.inserts.len() {
                 let p = strip.plugins.pop().flatten();
                 cx.retire(p);
             }
             strip.plugins.resize_with(t.mixer.inserts.len(), || None);
             for (idx, (slot, ins)) in strip.plugins.iter_mut().zip(t.mixer.inserts.iter()).enumerate() {
+                // It stays with the slot when another plugin comes in.
+                let mut key = slot.as_mut().and_then(|p| p.key.take());
                 match ins {
                     Some(i) if slot.as_ref().is_none_or(|p| p.id != i.plugin || p.ch != ch) || cx.waiting(t.id, idx) => {
                         let old = slot.take();
@@ -796,6 +782,12 @@ impl MixEngine {
                 }
                 if let (Some(slot), Some(i)) = (slot.as_mut(), ins) {
                     sync_impulse(slot, i, s, cx.external);
+                    if let Some(b) = key_bus(s, t, i) {
+                        slot.key = Some(cx.fit_key(t.id, idx, b, ch, &mut key));
+                    }
+                }
+                if let Some(key) = key {
+                    cx.offered.hand_back_key(key);
                 }
             }
             let want = t.instrument.as_ref();
@@ -835,6 +827,7 @@ impl MixEngine {
             }
             if let Some(bus) = self.busses.get_mut(&b.id) {
                 bus.fmt = b.format;
+                bus.feeds_key = to_keys.contains(&b.id);
             }
         }
         for (_, bus) in self.busses.extract_if(|id, _| s.bus(*id).is_none()) {
@@ -959,7 +952,7 @@ impl MixEngine {
         // Delay compensation: align every strip to the slowest. Direct-to-main outputs also wait
         // for the slowest aux return. Aux latency has to be read before those outputs are routed,
         // or the first block (and a one-block bounce probe) still sees zero.
-        self.compensate_delay(s, &mut work, blk);
+        self.compensate_delay(s, &mut work, &order, blk);
         self.work = work;
         self.render_auxes(s, &order, blk);
         self.order = order;
@@ -1055,33 +1048,43 @@ impl MixEngine {
     }
 
     /// Delay compensation for the independent strips (`work`), then route them back into the engine.
-    fn compensate_delay(&mut self, s: &Session, work: &mut Vec<(usize, Strip)>, blk: Block) {
+    fn compensate_delay(&mut self, s: &Session, work: &mut Vec<(usize, Strip)>, order: &[usize], blk: Block) {
         let frames = blk.frames;
         let pdc = s.edit.delay_compensation;
+        if self.keyed {
+            self.time_keys(s, work, order, blk);
+        }
+        // Keyed tracks play in the second phase, but the rest wait for them like for any track.
+        let tracks = work.iter().map(|(_, st)| st.latency).max().unwrap_or(0);
+        let keyed_tracks = s.tracks.iter().filter(|t| self.keyed && is_live(t) && !is_aux(t) && reads_busses(t));
+        let lmax_t = if pdc { keyed_tracks.filter_map(|t| self.strips.get(&t.id)).map(|st| st.latency).fold(tracks, usize::max) } else { 0 };
+        self.track_latency = lmax_t;
+        let mut lmax_a = 0usize;
         if pdc {
-            for t in s.tracks.iter().filter(|t| is_aux(t) && !t.inactive) {
-                if let Some(st) = self.strips.get_mut(&t.id) {
+            for t in s.tracks.iter().filter(|t| is_aux(t)) {
+                let Some(st) = self.strips.get_mut(&t.id) else { continue };
+                // An aux on a bus that leads to a key plays on that bus's clock (`time_keys`).
+                let fed = input_arrival(t, &self.busses);
+                if !t.inactive && fed.is_none() {
+                    let busses = &self.busses;
                     // The buses of this block are not mixed yet: they are as late as in the last one.
                     let age = st.input_age;
-                    note_insert_latency(t, st, blk, age);
+                    note_latency(t, st, blk, age, lmax_t, Some(&|b| arrival(busses, b)));
                 }
+                lmax_a = lmax_a.max(fed.unwrap_or(lmax_t).saturating_add(st.latency).saturating_sub(lmax_t));
             }
         }
-        let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
-        let lmax_a =
-            if pdc { self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(is_aux)).map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
         // The master faders' inserts delay the whole main mix, so their latency is part of the
         // mix's too (the faders run one after the other: it adds up).
         let mut lmax_m = 0usize;
         if pdc {
             for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
                 if let Some(st) = self.strips.get_mut(&t.id) {
-                    note_insert_latency(t, st, blk, send_automation::SignalAge::Known(0).delayed(lmax_t + lmax_a + lmax_m));
+                    note_latency(t, st, blk, send_automation::SignalAge::Known(0).delayed(lmax_t + lmax_a + lmax_m), 0, None);
                     lmax_m = lmax_m.saturating_add(st.latency);
                 }
             }
         }
-        self.track_latency = lmax_t;
         self.latency = lmax_t + lmax_a + lmax_m;
         // An aux that returns onto a bus delays it by the slowest aux return, so the tracks routed
         // to that bus wait as well (as the ones routed to the main mix do) and the bus lines up.
@@ -1117,20 +1120,9 @@ impl MixEngine {
             close_overlaps(s, main_first, self.device_channels, &mut self.aux_fed_outputs, &mut self.overlaps);
         }
         for (i, st) in work.iter_mut() {
-            let Some(t) = s.tracks.get(*i) else { continue };
-            let ch = st.buf.len();
-            st.align.set(lmax_t.saturating_sub(st.latency), ch);
-            st.align.process(&mut st.buf, frames);
-            st.send_post_age = st.send_post_age.delayed(st.align.len);
-            if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
-                st.align_pre.set(lmax_t.saturating_sub(st.latency), ch);
-                st.align_pre.process(&mut st.pre, frames);
-                st.send_pre_age = st.send_pre_age.delayed(st.align_pre.len);
-            } else {
-                // Nothing goes in: what it holds is no longer the audio just before.
-                st.align_pre.clear();
+            if let Some(t) = s.tracks.get(*i) {
+                self.align_track(s, t, st, frames);
             }
-            st.out_extra.set(self.route_wait(s, t, &t.mixer.output), ch);
         }
         for (i, st) in work.iter_mut() {
             if let Some(t) = s.tracks.get(*i) {
@@ -1144,7 +1136,96 @@ impl MixEngine {
         }
     }
 
-    /// Phase 2: auxes in dependency order (they read busses).
+    /// Times the busses that lead to key inputs, and what the strips on the way to them (and the
+    /// keyed tracks) wait for. Those busses run as early as their own feeders allow: held back to
+    /// the slowest track like the others, a key would wait for the very track that waits for it.
+    /// `order` puts every feeder before the strips that read its busses, so one pass is enough.
+    fn time_keys(&mut self, s: &Session, work: &[(usize, Strip)], order: &[usize], blk: Block) {
+        let pdc = s.edit.delay_compensation;
+        self.busses.values_mut().for_each(|b| b.arrival = 0);
+        let raise = |busses: &mut HashMap<BusId, BusBuf>, t: &Track, at: usize| {
+            for b in bus_writes(t) {
+                if let Some(bus) = busses.get_mut(&b).filter(|bus| pdc && bus.feeds_key) {
+                    bus.arrival = bus.arrival.max(at);
+                }
+            }
+        };
+        for (i, st) in work {
+            if let Some(t) = s.tracks.get(*i) {
+                raise(&mut self.busses, t, st.latency);
+            }
+        }
+        for t in order.iter().filter_map(|&i| s.tracks.get(i)).filter(|t| is_live(t) && reads_busses(t)) {
+            let Some(st) = self.strips.get_mut(&t.id) else { continue };
+            if !pdc {
+                note_latency(t, st, blk, st.input_age, 0, None);
+                continue;
+            }
+            // An aux on any other bus starts from the slowest track, which isn't known yet. It
+            // leads to no key, or its bus would too.
+            let start = match input_arrival(t, &self.busses) {
+                Some(at) => at,
+                None if is_aux(t) => continue,
+                None => 0,
+            };
+            let busses = &self.busses;
+            note_latency(t, st, blk, st.input_age, start, Some(&|b| arrival(busses, b)));
+            let at = start.saturating_add(st.latency);
+            raise(&mut self.busses, t, at);
+        }
+    }
+
+    /// Delay compensation of an audio, instrument or MIDI track: its sends line up with the slowest
+    /// track, and its output also with the slowest aux return where one arrives.
+    fn align_track(&self, s: &Session, t: &Track, st: &mut Strip, frames: usize) {
+        let ch = st.buf.len();
+        if st.feeds_key {
+            self.align_key_feeder(s, t, st, st.latency, self.track_latency, frames);
+            return;
+        }
+        let wait = self.track_latency.saturating_sub(st.latency);
+        st.align.set(wait, ch);
+        st.align.process(&mut st.buf, frames);
+        st.send_post_age = st.send_post_age.delayed(st.align.len);
+        st.align_pre_fader(t, wait, frames);
+        st.out_extra.set(self.route_wait(s, t, &t.mixer.output), ch);
+    }
+
+    /// Delay compensation of a strip that feeds a key input: each of its busses gets the audio when
+    /// that bus is due. The strip has it at `at`; `sends_due` is when a send to a bus that leads to
+    /// no key is.
+    fn align_key_feeder(&self, s: &Session, t: &Track, st: &mut Strip, at: usize, sends_due: usize, frames: usize) {
+        let ch = st.buf.len();
+        // A key's bus has a clock of its own; everything else is due when it would be on any strip.
+        let key_due = |route: &Route| match route {
+            Route::Bus(b) => self.busses.get(b).filter(|bus| bus.feeds_key).map(|bus| bus.arrival),
+            _ => None,
+        };
+        let out_due = match &t.mixer.output {
+            out @ (Route::Main | Route::Bus(_) | Route::Hardware(_)) => {
+                Some(key_due(out).unwrap_or_else(|| sends_due.saturating_add(self.route_wait(s, t, out))))
+            }
+            _ => None,
+        };
+        let send_due = |snd: &Option<soundcraft_model::SendSlot>| match snd.as_ref().map(|x| &x.target) {
+            Some(to @ Route::Bus(_)) => Some(key_due(to).unwrap_or(sends_due)),
+            Some(to @ (Route::Main | Route::Hardware(_))) => Some(sends_due.saturating_add(self.route_wait(s, t, to))),
+            _ => None,
+        };
+        let first = t.mixer.sends.iter().filter_map(send_due).chain(out_due).min().unwrap_or(at).max(at);
+        st.align.set(first.saturating_sub(at), ch);
+        st.align.process(&mut st.buf, frames);
+        st.send_post_age = st.send_post_age.delayed(st.align.len);
+        st.align_pre_fader(t, first.saturating_sub(at), frames);
+        for (line, snd) in st.key_sends.lines.iter_mut().zip(&t.mixer.sends) {
+            if let Some(due) = send_due(snd) {
+                line.set(due.saturating_sub(first), ch);
+            }
+        }
+        st.out_extra.set(out_due.map_or(0, |due| due.saturating_sub(first)), ch);
+    }
+
+    /// Phase 2: auxes and keyed tracks in dependency order (they read busses).
     fn render_auxes(&mut self, s: &Session, order: &[usize], blk: Block) {
         let Block { pos, frames, .. } = blk;
         let pdc = s.edit.delay_compensation;
@@ -1159,13 +1240,37 @@ impl MixEngine {
             if self.lfe_lowpass_hz > 0.0 {
                 st.lfe.prepare(t.mixer.sends.len(), self.max_block);
             }
+            // When the aux's input arrives, now that every latency is known.
+            let start = match (input_arrival(t, &self.busses), &t.mixer.input) {
+                (Some(at), _) => at,
+                (None, Route::Bus(b)) => self.bus_latency(*b),
+                _ => self.track_latency,
+            };
+            if self.keyed && pdc && is_aux(t) {
+                let age = st.input_age;
+                note_latency(t, &mut st, blk, age, start, Some(&|b| arrival(&self.busses, b)));
+            }
             let live_in = self.live_input(armed_input);
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
-            let ch = st.buf.len();
-            st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
-            st.align.process(&mut st.buf, frames);
-            st.send_post_age = st.send_post_age.delayed(st.align.len);
-            st.out_extra.set(self.route_wait(s, t, &t.mixer.output), ch);
+            if !is_aux(t) {
+                self.align_track(s, t, &mut st, frames);
+            } else if !st.feeds_key {
+                // An aux on a bus that leads to a key has its audio on that bus's clock.
+                let arrival = input_arrival(t, &self.busses).unwrap_or(self.track_latency);
+                let late = arrival.saturating_add(st.latency);
+                let ch = st.buf.len();
+                // Its pre-fader sends go out when they would on any other bus.
+                if self.keyed {
+                    st.align_pre_fader(t, if pdc { self.track_latency.saturating_sub(arrival) } else { 0 }, frames);
+                }
+                st.align.set(if pdc { self.track_latency.saturating_add(lmax_a).saturating_sub(late) } else { 0 }, ch);
+                st.align.process(&mut st.buf, frames);
+                st.send_post_age = st.send_post_age.delayed(st.align.len);
+                st.out_extra.set(self.route_wait(s, t, &t.mixer.output), ch);
+            } else {
+                let at = if pdc { start.saturating_add(st.latency) } else { 0 };
+                self.align_key_feeder(s, t, &mut st, at, self.track_latency.saturating_add(lmax_a), frames);
+            }
             self.route_strip(s, t, &mut st, blk);
             self.strips.insert(t.id, st);
         }
@@ -1258,8 +1363,12 @@ impl MixEngine {
     }
 
     /// The delay-compensation latency written onto `bus`: the slowest track insert, plus the
-    /// slowest aux return when an aux returns onto this bus.
+    /// slowest aux return when an aux returns onto this bus. A bus that leads to a key input has
+    /// its own.
     fn bus_latency(&self, bus: BusId) -> usize {
+        if let Some(b) = self.busses.get(&bus).filter(|b| b.feeds_key) {
+            return b.arrival;
+        }
         self.track_latency + if self.aux_fed.contains(&bus) { self.aux_latency } else { 0 }
     }
 
@@ -1344,30 +1453,31 @@ impl MixEngine {
             // A send to the main mix or an output path waits as a track output there does, so it
             // stays in step with the aux returns and master inserts that reach those channels. Its
             // line is fed while the send is silent too, so it never plays out older audio. The
-            // copy goes through `outbuf`, which the track output below refills.
-            let wait = match &snd.target {
-                Route::Main | Route::Hardware(_) => self.route_wait(s, t, &snd.target),
-                _ => 0,
-            };
-            let delayed = match strip.send_extra.get_mut(i) {
-                Some(line) if wait > 0 => {
-                    line.set(wait, tap.len());
-                    fill_from(&mut strip.outbuf, tap, frames);
-                    line.process(&mut strip.outbuf, frames);
-                    age = age.delayed(line.len);
-                    true
-                }
+            // copy goes through `outbuf`, which the track output below refills. On a strip that
+            // feeds a key every send has such a line, which holds that wait as well: a send may be
+            // due later than the strip's first one (see `align_key_feeder`).
+            let (line, wait) = match strip.key_sends.lines.get_mut(i) {
                 Some(line) => {
-                    line.set(0, tap.len());
-                    line.pass(tap, frames);
-                    false
+                    let wait = line.len;
+                    // The strip may stop feeding the key: what this one held is old by then.
+                    if let Some(unused) = strip.send_extra.get_mut(i) {
+                        unused.clear();
+                    }
+                    (Some(line), wait)
                 }
-                None => false,
+                None => match &snd.target {
+                    Route::Main | Route::Hardware(_) => (strip.send_extra.get_mut(i), self.route_wait(s, t, &snd.target)),
+                    _ => (strip.send_extra.get_mut(i), 0),
+                },
             };
+            let delayed = line.and_then(|line| delay_send(line, wait, tap, frames, &mut strip.outbuf));
+            if let Some(len) = delayed {
+                age = age.delayed(len);
+            }
             if strip.muted && !snd.pre_fader {
                 continue;
             }
-            let tap = if delayed { &strip.outbuf } else { tap };
+            let tap = if delayed.is_some() { &strip.outbuf } else { tap };
             let clock = blk.clock(age);
             // A send goes to a bus or to an output path, in that path's width.
             let Some((dst, dst_fmt, dst_age)) = destination(s, &snd.target, &mut self.main, self.main_fmt, &mut self.busses, &mut self.physical)
@@ -1520,6 +1630,24 @@ fn is_live(t: &Track) -> bool {
     !t.inactive && has_pan_and_sends(t.kind)
 }
 
+/// When the audio on a bus that leads to a key input arrives.
+fn arrival(busses: &HashMap<BusId, BusBuf>, bus: BusId) -> usize {
+    busses.get(&bus).map_or(0, |b| b.arrival)
+}
+
+/// When an aux's input arrives, for one that leads to a key input: with its bus, or at once
+/// without one (a tone generator on an aux).
+fn input_arrival(t: &Track, busses: &HashMap<BusId, BusBuf>) -> Option<usize> {
+    if !is_aux(t) {
+        return None;
+    }
+    let keys = |b: &BusId| busses.get(b).filter(|bus| bus.feeds_key);
+    match &t.mixer.input {
+        Route::Bus(b) => keys(b).map(|bus| bus.arrival),
+        _ => bus_writes(t).any(|b| keys(&b).is_some()).then_some(0),
+    }
+}
+
 /// The buffers a track output or send to `route` mixes into, their format, and for a bus its
 /// signal age (which bus send automation reads by): the main mix (also for the main path by name),
 /// a bus, or a named output path's hardware channels. `None` when there is nowhere to play it: no
@@ -1557,6 +1685,48 @@ fn route_number(route: &Route) -> u64 {
         Route::Hardware(name) => lfe::bus_number(name),
         _ => 2,
     }
+}
+
+/// Make room for the delays that line `strip`, the strip of `t`, up with the others, before a plugin
+/// asks for any: the session's latency can then change in a playing block without allocating, and so
+/// can delay compensation and a send's pre-fader switch. A track that is left out of the blocks
+/// forgets what it played before.
+fn make_delay_room(t: &Track, strip: &mut Strip, ch: usize, mb: usize, to_keys: &[BusId]) {
+    if !is_live(t) {
+        strip.forget_delay();
+        return;
+    }
+    strip.align.reserve(ch);
+    strip.pre.resize_with(ch, || Vec::with_capacity(mb));
+    // An aux on a bus that leads to a key plays early and waits for the tracks.
+    let early = strip.feeds_key || bus_reads(t).any(|b| to_keys.contains(&b));
+    for (line, send) in strip.send_extra.iter_mut().zip(&t.mixer.sends) {
+        if send.as_ref().is_some_and(|x| matches!(x.target, Route::Main | Route::Hardware(_))) {
+            line.reserve(ch);
+        }
+    }
+    // Made with the track, needed yet or not: the first aux, or a send added to every track at once,
+    // would otherwise make them for the whole session in one block.
+    if !is_aux(t) || early {
+        strip.align_pre.reserve(ch);
+    }
+    if !is_aux(t) || strip.feeds_key {
+        strip.out_extra.reserve(ch);
+        strip.outbuf.resize_with(ch, || Vec::with_capacity(mb));
+    }
+}
+
+/// Hold a send's signal `tap` back by `wait` samples in `line`, into `out`, and return the delay.
+/// `None` when it goes on as it is; the line takes it in then too, so it never plays out older audio.
+fn delay_send(line: &mut strip::DelayLine, wait: usize, tap: &[Vec<f32>], frames: usize, out: &mut Vec<Vec<f32>>) -> Option<usize> {
+    line.set(wait, tap.len());
+    if wait == 0 {
+        line.pass(tap, frames);
+        return None;
+    }
+    fill_from(out, tap, frames);
+    line.process(out, frames);
+    Some(line.len)
 }
 
 /// Copy the first `frames` samples of every channel of `src` into `dst`, which takes `src`'s

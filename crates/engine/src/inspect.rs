@@ -39,7 +39,13 @@ fn track_json(e: &Engine, t: &Track, full: bool) -> Value {
         .iter()
         .enumerate()
         .filter_map(|(i, x)| {
-            x.as_ref().map(|x| json!({"slot": i, "plugin": x.plugin, "bypass": x.bypass, "params": if full { json!(x.params) } else { Value::Null }}))
+            x.as_ref().map(|x| {
+                let mut v = json!({"slot": i, "plugin": x.plugin, "bypass": x.bypass, "params": if full { json!(x.params) } else { Value::Null }});
+                if let Some(bus) = x.key.and_then(|b| e.session().bus(b)) {
+                    v["key"] = json!(bus.name);
+                }
+                v
+            })
         })
         .collect();
     let sends: Vec<Value> = t

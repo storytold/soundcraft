@@ -15,7 +15,7 @@ are tried by hand: [plugin-matrix.md](plugin-matrix.md).
 | Category | Pro Tools bundles (approx., by category) | SoundCraft (ids) | Gap |
 |---|---|---|---|
 | EQ | 1-band and 7-band EQ, channel strip, vintage EQ models | `eq_1band`, `eq_7band`, `channel_strip`, `cleanq` (24 bands: bell, shelves, cuts at 6 to 96 dB/oct, notch, band pass; stereo, left, right, mid or side; dynamic bells and shelves; solo, auto gain; zero latency; its own window with a graph of draggable bands and a band card) | Vintage models, linear phase; parametric UI (#139); CleanQ's presets (#2341) |
-| Dynamics | compressor/limiter, expander/gate, de-esser, maximizer, vintage compressors, multiband | `compressor`, `expander_gate`, `de_esser`, `maximizer` | Vintage/opto models, multiband, sidechain input (no key input anywhere) |
+| Dynamics | compressor/limiter, expander/gate, de-esser, maximizer, vintage compressors, multiband | `compressor`, `expander_gate`, `de_esser`, `maximizer` | Vintage/opto models, multiband. The compressor, gate and de-esser take a key input from a bus (`mix.insert_key`) |
 | Reverb | algorithmic room/plate/hall; convolution (paid tier) | `room_reverb`, `plate_reverb`, `ir_reverb` (plays an impulse response loaded from an audio file with `mix.impulse_load` or the window's Load Impulse Response…; mono and stereo responses, their first 30 s; no latency) | Hall/chamber, early-reflection editor; convolution: true-stereo and surround responses, a response library, an AudioSuite process |
 | Delay | modulated delay, tape/analog delays | `mod_delay` | Tape, ping-pong, multi-tap, tempo-sync depth |
 | Modulation | chorus, flanger, phaser, tremolo, ring/frequency shift | `auto_pan`, `chorus`, `flanger`, `phaser`, `ring_mod` (ring, frequency modulation, positive and negative resonators; LFO, envelope or sample-and-hold modulation), `freq_shifter` (single-sideband shift by 0.01 Hz to 5 kHz: up, down, both ways, or down on the left and up on the right of a stereo insert; feedback and mix). Auto Pan moves the balance of a stereo track at constant power, keeping each channel on its own side and the track unchanged at the center, with an LFO (free, single, beat clock, envelope or manual trigger; rate in BPM or linked to the session tempo) or an envelope follower. | Tremolo; Auto Pan on a mono track (inserts on a mono track have one channel), LCR, quad and 5.0 outputs with Angle, Place and Spread, circular surround paths, output meters, side-chain input |
@@ -51,7 +51,7 @@ User report #152: a saved instrument level does not reach the bounce.
 | Editors: AU | — | 🟡 Cocoa views (AUv2) in a host window, verified with the Apple units that have one | AUv3 view controllers not hosted (AUv3 extensions are not loaded yet) |
 | Multiple editor pages | ✅ | 🟡 | #6 |
 | macOS hardened-runtime entitlement for third-party code | ✅ | ❌ | #153, #149 — signed builds refuse third-party VST3 |
-| Sidechain / key input | ✅ | ❌ | All three hosts |
+| Sidechain / key input | ✅ | ❌ | Built-in dynamics have it (`mix.insert_key`); hosted plugins in all three hosts do not yet |
 | ARA 2 (pitch/time editors in the timeline) | ✅ | ❌ | Menu leaves Track/Clip/Window ▸ ARA still missing |
 | Crash isolation | in-process (DSP on HDX) | in-process | Out-of-process hosting would beat Pro Tools |
 | Plugin delay reporting changes on the fly | ✅ | 🟡 | Aux insert latency bug #103 (PR #133). Offline renders follow a latency a hosted plugin finds once it runs (CLAP restart, VST3 asked between blocks, #1287). Realtime playback follows built-ins, VST3 plugins that announce it, and CLAP plugins, which get the restart they ask for while they play (silent for that moment). Not yet: VST3 plugins that announce it late or never, and Audio Units |
@@ -61,6 +61,7 @@ User report #152: a saved instrument level does not reach the bounce.
 | Date | Change | Summary |
 |---|---|---|
 | 2026-12-23 | trivial | Editors: VST3 (macOS, Windows) and embedded CLAP (Windows) editors no longer close when SoundCraft is deactivated (macOS) or minimized (Windows): a window the system hides no longer counts as closed |
+| 2026-12-23 | minor | Dynamics: key input from a bus for the compressor, gate and de-esser (`mix.insert_key`, External Key), lined up with the track through plugin latency; hosted plugins' sidechain busses are still missing (#502) |
 | 2026-12-23 | trivial | Playback follows a CLAP plugin's latency change, and the other tracks stay lined up through a latency change, without a gap up to 4,095 samples (a jump past that starts with a short silence, and makes a longer line on the audio thread) |
 | 2026-12-23 | minor | Preset files of hosted VST3 and Audio Unit plugins are listed and loaded by command, or loaded from an insert's plugin window (#2688, part 1) |
 | 2026-12-22 | minor | Offline renders run hosted instruments on silence for a quarter of a second first, then wait as long in real time, so a note at the very start keeps its attack and is not cut off (#2958) |

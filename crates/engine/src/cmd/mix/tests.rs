@@ -3508,6 +3508,11 @@ fn insert_key_sets_the_key_bus_and_refuses_a_feedback_loop() {
     assert_eq!(insert(&e, "Bass").key, Some(key));
     assert_eq!(insert(&e, "Bass").params["ext_key"], 1.0);
 
+    // A loaded session can hold busses that differ only in case: the exact name wins.
+    let other = e.session_mut().add_bus("KICK KEY", soundcraft_model::ChannelFormat::Mono);
+    e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0, "bus": "KICK KEY"})).unwrap();
+    assert_eq!(insert(&e, "Bass").key, Some(other));
+
     // The kick feeds the key bus: keying the kick from it would feed back.
     let err = e.execute("mix.insert_key", &json!({"track": "Kick", "slot": 0, "bus": "Kick Key"})).unwrap_err();
     assert!(err.to_string().contains("feedback loop"), "{err}");
@@ -3520,6 +3525,12 @@ fn insert_key_sets_the_key_bus_and_refuses_a_feedback_loop() {
     e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0, "bus": null})).unwrap();
     assert_eq!(insert(&e, "Bass").key, None);
     assert_eq!(insert(&e, "Bass").params["ext_key"], 0.0);
+
+    // A master fader's inserts have no key input, so one moved there leaves its key behind.
+    e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0, "bus": "Kick Key"})).unwrap();
+    e.execute("track.new", &json!({"count": 1, "name": "Mst", "kind": "master"})).unwrap();
+    e.execute("mix.insert_transfer", &json!({"track": "Bass", "slot": 0, "to_track": "Mst", "to_slot": 0})).unwrap();
+    assert_eq!(insert(&e, "Mst").key, None);
 }
 
 #[test]
@@ -3547,4 +3558,80 @@ fn routing_a_keyed_track_into_its_key_bus_is_refused() {
     e.execute("mix.send", &json!({"track": "Sub", "slot": 0, "bus": "Kick Key"})).unwrap();
     let bass = |s: &Session| s.track_by_name("Bass").unwrap().mixer.sends.clone();
     assert_eq!(bass(e.session()), bass(&before));
+}
+
+/// Every way to route a keyed track into its own key is refused, not only sends and outputs; a
+/// session that already has such a loop still opens.
+#[test]
+fn a_key_loop_is_refused_however_it_is_made() {
+    let mut e = Engine::default();
+    for name in ["Kick", "Bass"] {
+        e.execute("track.new", &json!({"count": 1, "name": name, "format": "mono"})).unwrap();
+    }
+    e.execute("setup.io", &json!({"action": "create_bus", "name": "Kick Key"})).unwrap();
+    e.execute("mix.send", &json!({"track": "Kick", "slot": 0, "bus": "Kick Key"})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Bass", "slot": 0, "plugin": "compressor"})).unwrap();
+    e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0, "bus": "Kick Key"})).unwrap();
+    let before = e.session().clone();
+    // The keyed insert copied onto the track that feeds the key, and the feeding send copied onto
+    // the keyed track.
+    for (id, p) in [
+        ("mix.insert_transfer", json!({"track": "Bass", "slot": 0, "to_track": "Kick", "to_slot": 0, "copy": true})),
+        ("mix.send_transfer", json!({"track": "Kick", "slot": 0, "to_track": "Bass", "to_slot": 0, "copy": true})),
+    ] {
+        let err = e.execute(id, &p).unwrap_err();
+        assert!(err.to_string().contains("feedback loop"), "{id}: {err}");
+        assert_eq!(e.session().tracks, before.tracks, "{id} leaves the session as it was");
+    }
+
+    let bus = before.bus_by_name("Kick Key").unwrap().id;
+    let mut looped = before;
+    let bass = looped.track_by_name("Bass").unwrap().id;
+    looped.track_mut(bass).unwrap().mixer.output = soundcraft_model::Route::Bus(bus);
+    let dir = std::env::temp_dir().join(format!("sc-key-loop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("loop.scraft");
+    std::fs::write(&path, looped.to_json().unwrap()).unwrap();
+    let opened = e.execute("session.open", &json!({"path": path.to_string_lossy(), "replace": true}));
+    let imported = Engine::default().execute("file.import_session_data", &json!({"path": path.to_string_lossy(), "tracks": ["Bass"]}));
+    let _ = std::fs::remove_dir_all(&dir);
+    opened.unwrap();
+    assert!(imported.is_err(), "an import that brings a loop along is refused");
+    // It can be taken apart.
+    e.execute("track.output", &json!({"tracks": ["Bass"], "output": "Main"})).unwrap();
+    assert_eq!(soundcraft_mix::key_loop(e.session()), None);
+}
+
+/// Tracks brought in from another session keep listening to the bus of that name.
+#[test]
+fn an_imported_keyed_track_keeps_its_key() {
+    let mut e = crate::demo::demo_engine();
+    e.execute("setup.io", &json!({"action": "create_bus", "name": "Kick Key"})).unwrap();
+    e.execute("mix.send", &json!({"track": "Kick", "slot": 1, "bus": "Kick Key"})).unwrap();
+    e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0, "bus": "Kick Key"})).unwrap();
+    let dir = std::env::temp_dir().join(format!("sc-key-import-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+    std::fs::write(&path, e.session().to_json().unwrap()).unwrap();
+    let mut into = Engine::default();
+    into.execute("setup.io", &json!({"action": "create_bus", "name": "Other"})).unwrap();
+    let r = into.execute("file.import_session_data", &json!({"path": path, "tracks": ["Kick", "Bass"]}));
+    let _ = std::fs::remove_dir_all(&dir);
+    r.unwrap();
+    let s = into.session();
+    let key = s.track_by_name("Bass").unwrap().mixer.inserts[0].as_ref().unwrap().key;
+    assert_eq!(key.and_then(|b| s.bus(b)).map(|b| b.name.as_str()), Some("Kick Key"));
+}
+
+/// A preset recalls a sound; what the insert listens to stays as it was set.
+#[test]
+fn a_preset_leaves_the_key_input_as_it_is() {
+    let mut e = crate::demo::demo_engine();
+    e.execute("setup.io", &json!({"action": "create_bus", "name": "Kick Key"})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Bass", "slot": 0, "plugin": "compressor"})).unwrap();
+    e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0, "bus": "Kick Key"})).unwrap();
+    e.execute("mix.insert_params", &json!({"track": "Bass", "slot": 0, "params": {"ext_key": 0.0, "ratio": 7.0}, "preset": "Punch"})).unwrap();
+    let ins = e.session().track_by_name("Bass").unwrap().mixer.inserts[0].clone().unwrap();
+    assert_eq!((ins.params.get("ext_key"), ins.params.get("ratio")), (Some(&1.0), Some(&7.0)));
+    assert!(ins.key.is_some());
 }

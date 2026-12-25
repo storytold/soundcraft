@@ -1511,3 +1511,23 @@ fn ring_mod_tail_covers_a_fade_at_a_high_sample_rate() {
     }
     assert_eq!(p.tail_samples(), 0, "the fade outlasts the tail of {tail}");
 }
+
+/// A sibilant key makes the de-esser dip the highs of a signal with none of its own, and Listen
+/// plays the key it reacts to, on every channel.
+#[test]
+fn de_esser_external_key_detects_on_the_key() {
+    let mut p = prepared("de_esser");
+    p.set_param("ext_key", 1.0);
+    let own = vec![sine(9_000.0, db_to_gain(-45.0), 48_000); 2];
+    let ess = [sine(9_000.0, db_to_gain(-6.0), 48_000)];
+    let level = |c: &[f32]| gain_to_db(peak(&c[24_000..]));
+    let quiet = run_keyed(p.as_mut(), &own, &[vec![0.0; 48_000]]);
+    assert!((level(&quiet[0]) - level(&own[0])).abs() < 0.5, "a silent key leaves the signal alone");
+    p.reset();
+    let dipped = run_keyed(p.as_mut(), &own, &ess);
+    assert!(level(&dipped[1]) < level(&own[1]) - 3.0, "a sibilant key dips the highs: {}", level(&dipped[1]));
+    p.set_param("listen", 1.0);
+    p.reset();
+    let heard = run_keyed(p.as_mut(), &own, &ess);
+    assert!(heard.iter().all(|c| level(c) > -12.0), "Listen plays the key on both channels");
+}

@@ -1767,7 +1767,10 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             })
             .map(|t| t.id)
             .collect();
-        for t in solo.tracks.iter_mut().filter(|t| cleared.contains(&t.id)) {
+        // What the stem's own inserts listen to keeps playing, into their key inputs only.
+        let heard: Vec<TrackId> = solo.tracks.iter().map(|t| t.id).filter(|t| !cleared.contains(t)).collect();
+        let feeders = soundcraft_mix::keep_key_feeders(&mut solo, &heard);
+        for t in solo.tracks.iter_mut().filter(|t| cleared.contains(&t.id) && !feeders.contains(&t.id)) {
             t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
         }
         let name = render::stem_name(&s.name, &name);
@@ -4681,6 +4684,36 @@ mod stem_tests {
         let n = r["files"].as_array().map_or(0, Vec::len);
         assert_eq!(n, 7, "{r}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stem of a keyed track is ducked as in the mix, by a kick the stem itself doesn't hold.
+    #[test]
+    fn a_keyed_tracks_stem_still_hears_its_key() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-stem-key-{}", std::process::id()));
+        let energy = |pre_fader: Option<bool>| {
+            let mut e = crate::demo::demo_engine();
+            e.execute("mix.insert", &serde_json::json!({"track": "Bass", "slot": 0, "plugin": "compressor"})).unwrap();
+            for (k, v) in [("threshold", -50.0), ("ratio", 20.0), ("release", 300.0)] {
+                e.execute("mix.insert_param", &serde_json::json!({"track": "Bass", "slot": 0, "param": k, "value": v})).unwrap();
+            }
+            e.execute("setup.io", &serde_json::json!({"action": "create_bus", "name": "Key"})).unwrap();
+            if let Some(pre) = pre_fader {
+                e.execute("mix.send", &serde_json::json!({"track": "Kick", "slot": 1, "bus": "Key", "pre_fader": pre, "level_db": 0.0})).unwrap();
+            }
+            e.execute("mix.insert_key", &serde_json::json!({"track": "Bass", "slot": 0, "bus": "Key"})).unwrap();
+            let span = serde_json::json!({"dir": dir.to_string_lossy(), "format": "wav", "bit_depth": "32f", "start": {"seconds": 10.0}, "end": {"seconds": 12.0}});
+            e.execute("file.bounce_stems", &span).unwrap();
+            let bass = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).find(|p| p.to_string_lossy().ends_with("Bass.wav")).unwrap();
+            let (_, audio) = craft_audio::decode(&std::fs::read(bass).unwrap(), None).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            audio.channels[0].iter().map(|x| f64::from(*x).powi(2)).sum::<f64>()
+        };
+        let silent_key = energy(None);
+        assert!(silent_key > 0.0);
+        for pre in [false, true] {
+            let ducked = energy(Some(pre));
+            assert!(ducked < 0.7 * silent_key, "pre-fader {pre}: {ducked} vs {silent_key}");
+        }
     }
 
     /// The largest gap between the 16-bit stem in `dir16` and the 32-bit float one in `dir32`, in LSBs.

@@ -914,7 +914,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
             slot.target = import_output_route(s, &other, &track, target, &mut missing);
         }
         for ins in tr.mixer.inserts.iter_mut().flatten() {
-            ins.key = ins.key.and_then(|b| match remap(s, &Route::Bus(b)) {
+            ins.key = ins.key.and_then(|b| match remap(s, &Route::Bus(b), &mut missing) {
                 Route::Bus(b) => Some(b),
                 _ => None,
             });

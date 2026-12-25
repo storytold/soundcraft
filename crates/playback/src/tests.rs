@@ -5250,7 +5250,7 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
     for _ in 0..2 {
         s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     }
-    let edits: [Edit; 10] = [
+    let edits: [Edit; 15] = [
         ("open", |_| {}),
         ("a plugin", |s| s.tracks[0].mixer.inserts[1] = Some(Insert::new("compressor"))),
         ("another plugin in its place", |s| s.tracks[0].mixer.inserts[1] = Some(Insert::new("eq_7band"))),
@@ -5263,6 +5263,18 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
             s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
         }),
         ("a wider bus", |s| s.busses[0].format = ChannelFormat::Surround51),
+        ("a key input on a bus another track sends to", |s| {
+            let mut comp = Insert::new("compressor");
+            comp.key = Some(s.busses[0].id);
+            s.tracks[1].mixer.inserts[2] = Some(comp);
+        }),
+        ("a wider key bus", |s| s.busses[0].format = ChannelFormat::Surround71),
+        ("another plugin with the same key", |s| s.tracks[1].mixer.inserts[2].as_mut().unwrap().plugin = "expander_gate".into()),
+        ("a second send of the track that feeds the key", |s| {
+            let bus = s.busses[0].id;
+            s.tracks[0].mixer.sends[1] = Some(SendSlot::new(Route::Bus(bus)));
+        }),
+        ("no key", |s| s.tracks[1].mixer.inserts[2].as_mut().unwrap().key = None),
         ("an instrument", |s| {
             let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
             s.track_mut(t).unwrap().instrument = Some(Insert::new("subtractive_synth"));

@@ -1,5 +1,5 @@
 use super::clips::{ClipFx, clip_fx_params, render_clip};
-use super::key_input::key_feeders;
+use super::key_input::keep_key_feeders;
 use super::pan::itu_stereo_fold;
 use super::send_automation::SignalAge;
 use super::strip::strip_channels;
@@ -359,10 +359,8 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreF
 
 /// The session in which only `track` plays, and only up to its fader.
 fn pre_fader_session(s: &Session, track: TrackId) -> Session {
-    // The tracks that feed its key inputs keep playing, heard only through the busses that lead
-    // there, or a keyed gate would commit silence.
-    let (key_busses, feeders) = key_feeders(s, track);
     let mut solo = s.clone();
+    let feeders = keep_key_feeders(&mut solo, &[track]);
     // Multichannel tracks render into a main mix of their own format (straight through).
     let fmt = s.track(track).map_or(ChannelFormat::Stereo, |t| if t.channels() > 2 { t.format } else { ChannelFormat::Stereo });
     solo.outputs = vec![soundcraft_model::OutputPath { name: "Out".into(), first_channel: 0, format: fmt }];
@@ -381,16 +379,7 @@ fn pre_fader_session(s: &Session, track: TrackId) -> Session {
             t.mixer.sends.iter_mut().for_each(|x| *x = None);
             t.mixer.surround = None;
             t.mixer.vca = None;
-        } else if feeders.contains(&t.id) {
-            let feeds = |r: &Route| matches!(r, Route::Bus(b) if key_busses.contains(b));
-            t.mixer.solo = false;
-            if !feeds(&t.mixer.output) {
-                t.mixer.output = Route::None;
-            }
-            for snd in t.mixer.sends.iter_mut().filter(|x| x.as_ref().is_some_and(|x| !feeds(&x.target))) {
-                *snd = None;
-            }
-        } else {
+        } else if !feeders.contains(&t.id) {
             t.inactive = true;
         }
     }

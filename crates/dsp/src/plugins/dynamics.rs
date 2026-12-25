@@ -399,11 +399,12 @@ impl ExpanderGate {
 
 // ---------------------------------------------------------------------------------------------
 
-static DEESS_PARAMS: [ParamInfo; 4] = [
+static DEESS_PARAMS: [ParamInfo; 5] = [
     log("freq", "Freq", 2000.0, 16000.0, 6000.0, Unit::Hz),
     lin("range", "Range", 0.0, 40.0, 10.0, Unit::Db),
     lin("threshold", "Threshold", -60.0, 0.0, -30.0, Unit::Db),
     toggle("listen", "Listen", false),
+    toggle("ext_key", "External Key", false),
 ];
 
 pub static DEESS_INFO: PluginInfo = PluginInfo {
@@ -421,11 +422,14 @@ const DEESS_CHUNK: usize = 16;
 
 /// Dynamic-EQ de-esser: a high-pass sidechain detects sibilance and a high shelf at `freq`
 /// dips by up to `range` dB while it exceeds the threshold. At rest the shelf is flat, so the
-/// signal passes untouched.
+/// signal passes untouched. With External Key on, a key input drives the detector (and is what
+/// Listen plays).
 pub struct DeEsser {
     p: Params,
     sr: f32,
     hp: Vec<Biquad>,
+    /// The detector's high-pass for the key input's channels.
+    key_hp: Vec<Biquad>,
     shelf: Vec<Biquad>,
     env: f32,
     att: f32,
@@ -450,6 +454,7 @@ impl DeEsser {
             p: Params::new(&DEESS_PARAMS),
             sr: 48_000.0,
             hp: Vec::new(),
+            key_hp: Vec::new(),
             shelf: Vec::new(),
             env: 0.0,
             att: 0.0,
@@ -468,7 +473,7 @@ impl DeEsser {
         self.rel = time_coef(60.0, self.sr);
         let f = self.p.v(0);
         let sr = self.sr;
-        for b in &mut self.hp {
+        for b in self.hp.iter_mut().chain(self.key_hp.iter_mut()) {
             b.set(FilterType::HighPass, f, std::f32::consts::FRAC_1_SQRT_2, 0.0, sr);
         }
         self.set_shelf(self.shelf_gr);
@@ -490,6 +495,7 @@ impl Plugin for DeEsser {
         self.sr = sane_sr(sample_rate);
         let ch = sane_channels(channels);
         self.hp = vec![Biquad::default(); ch];
+        self.key_hp = vec![Biquad::default(); KEY_CHANNELS];
         self.shelf = vec![Biquad::default(); ch];
         self.heard = vec![[0.0; DEESS_CHUNK]; ch];
         self.listen.prepare(self.sr);
@@ -498,7 +504,7 @@ impl Plugin for DeEsser {
     }
 
     fn reset(&mut self) {
-        self.hp.iter_mut().for_each(Biquad::reset);
+        self.hp.iter_mut().chain(self.key_hp.iter_mut()).for_each(Biquad::reset);
         self.shelf.iter_mut().for_each(Biquad::reset);
         self.env = 0.0;
         self.gr_meter = 0.0;
@@ -507,6 +513,22 @@ impl Plugin for DeEsser {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.run(io, None, frames);
+    }
+
+    fn process_keyed(&mut self, io: &mut [Vec<f32>], key: &[Vec<f32>], frames: usize) {
+        let key = self.p.on(4).then_some(key);
+        self.run(io, key, frames);
+    }
+
+    fn gain_reduction_db(&self) -> f32 {
+        self.gr_meter
+    }
+}
+
+impl DeEsser {
+    /// De-esses `io`, detecting on `key` when given and on `io` otherwise.
+    fn run(&mut self, io: &mut [Vec<f32>], key: Option<&[Vec<f32>]>, frames: usize) {
         let ch = self.hp.len().min(io.len());
         let frames = frames_in(io, frames, ch);
         let (thr, range, listen) = (self.p.v(2), self.p.v(1), usize::from(self.p.on(3)));
@@ -516,7 +538,20 @@ impl Plugin for DeEsser {
             let len = DEESS_CHUNK.min(frames - n);
             for i in 0..len {
                 let mut level = 0.0f32;
-                for c in 0..ch {
+                if let Some(key) = key {
+                    let mut last = 0.0f32;
+                    for c in 0..ch.max(key.len()) {
+                        if let (Some(b), Some(f)) = (key.get(c), self.key_hp.get_mut(c)) {
+                            last = f.process_sample(b.get(n + i).copied().filter(|x| x.is_finite()).unwrap_or(0.0));
+                            level = level.max(last.abs());
+                        }
+                        // A key with fewer channels than the insert is heard on the rest too.
+                        if let Some(heard) = self.heard.get_mut(c).and_then(|h| h.get_mut(i)) {
+                            *heard = last;
+                        }
+                    }
+                }
+                for c in 0..if key.is_some() { 0 } else { ch } {
                     let (Some(b), Some(f), Some(heard)) = (io.get(c), self.hp.get_mut(c), self.heard.get_mut(c)) else { continue };
                     let (Some(x), Some(heard)) = (b.get(n + i), heard.get_mut(i)) else { continue };
                     let h = f.process_sample(*x);
@@ -551,10 +586,6 @@ impl Plugin for DeEsser {
             n += len;
         }
         self.gr_meter = max_gr;
-    }
-
-    fn gain_reduction_db(&self) -> f32 {
-        self.gr_meter
     }
 }
 

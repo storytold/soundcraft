@@ -533,7 +533,7 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
 
 /// Whether a built-in plugin has a key (sidechain) input, see [`Plugin::process_keyed`].
 pub fn takes_key(id: &str) -> bool {
-    matches!(id, "compressor" | "expander_gate")
+    matches!(id, "compressor" | "expander_gate" | "de_esser")
 }
 
 /// Whether a plugin makes sound instead of processing its input (it ignores the input).

@@ -10,6 +10,7 @@
 //! Parts are only an offer: what doesn't fit, or isn't there, `sync` makes as before.
 
 use super::instances::{INSTRUMENT_SLOT, PreparedInstance, create_instance_for, is_third_party, made_outside};
+use super::key_input::{KeyInput, KeySends, bus_writes, key_bus, upstream_busses};
 use super::routing::{processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
 use super::strip::{BusBuf, PluginSlot, SlotRoom, Strip, strip_channels};
@@ -43,12 +44,18 @@ pub struct Parts {
     slots: Vec<(TrackId, usize, PluginSlot)>,
     /// Room for the slots of the plugins the host makes ([`PreparedInstance`]).
     rooms: Vec<(TrackId, usize, SlotRoom)>,
+    /// The key inputs of inserts that listen to a bus from now on.
+    keys: Vec<(TrackId, usize, KeyInput)>,
+    /// What the strips that lead to a key input from now on keep for their sends.
+    key_sends: Vec<(TrackId, KeySends)>,
     larger: Option<Larger>,
     old_strips: Vec<Strip>,
     old_meters: Vec<StripMeter>,
     old_busses: Vec<BusBuf>,
     old_rooms: Vec<SlotRoom>,
     old_names: Vec<String>,
+    old_keys: Vec<KeyInput>,
+    old_key_sends: Vec<KeySends>,
 }
 
 /// Larger versions of the engine's own tables, empty. After the swap: the ones they replaced.
@@ -60,6 +67,7 @@ struct Larger {
     work: Vec<(usize, Strip)>,
     solo_muted: Vec<bool>,
     aux_fed: Vec<BusId>,
+    to_keys: Vec<BusId>,
 }
 
 /// Moves `map` into `larger` and swaps the two. Frees nothing, and allocates nothing when `larger` has the room.
@@ -142,6 +150,22 @@ impl Offered {
         keep(&mut self.offers, name, |p| &mut p.old_names);
     }
 
+    pub(crate) fn key(&mut self, t: TrackId, idx: usize, fits: impl Fn(&KeyInput) -> bool) -> Option<KeyInput> {
+        self.take(|p| &mut p.keys, |(track, i, key)| (*track, *i) == (t, idx) && fits(key)).map(|(_, _, key)| key)
+    }
+
+    pub(crate) fn key_sends(&mut self, t: TrackId, fits: impl Fn(&KeySends) -> bool) -> Option<KeySends> {
+        self.take(|p| &mut p.key_sends, |(track, sends)| *track == t && fits(sends)).map(|(_, sends)| sends)
+    }
+
+    pub(crate) fn hand_back_key(&mut self, key: KeyInput) {
+        keep(&mut self.offers, key, |p| &mut p.old_keys);
+    }
+
+    pub(crate) fn hand_back_key_sends(&mut self, sends: KeySends) {
+        keep(&mut self.offers, sends, |p| &mut p.old_key_sends);
+    }
+
     pub(crate) fn hand_back_strip(&mut self, strip: Strip) {
         keep(&mut self.offers, strip, |p| &mut p.old_strips);
     }
@@ -170,6 +194,7 @@ impl MixEngine {
             swap_larger_vec(&mut self.work, &mut l.work);
             swap_larger_vec(&mut self.solo_muted, &mut l.solo_muted);
             swap_larger_vec(&mut self.aux_fed, &mut l.aux_fed);
+            swap_larger_vec(&mut self.to_keys, &mut l.to_keys);
         }
         self.offered.offers.push(parts);
         None
@@ -198,6 +223,10 @@ pub struct PartsMaker {
     tracks: HashMap<TrackId, usize>,
     slots: HashMap<(TrackId, usize), (String, usize)>,
     busses: HashMap<BusId, usize>,
+    /// The bus of each key input, with its channels and the insert's.
+    keys: HashMap<(TrackId, usize), (BusId, usize, usize)>,
+    /// The strips that lead to a key input, with their channels and which of their sends are in use.
+    key_sends: HashMap<TrackId, (usize, Vec<bool>)>,
     room: Room,
 }
 
@@ -255,6 +284,9 @@ impl PartsMaker {
         let (mut strips, mut slots) = (Vec::new(), Vec::new());
         let main_ch = main_channels(s);
         let lfe = super::lfe_lowpass_hz(s) > 0.0;
+        let (mut keys, mut key_sends) = (Vec::new(), Vec::new());
+        let mut to_keys = Vec::new();
+        upstream_busses(s, &mut to_keys);
         for t in &s.tracks {
             let ch = strip_channels(t, main_ch);
             now.tracks.insert(t.id, ch);
@@ -277,6 +309,21 @@ impl PartsMaker {
                     slots.push((t.id, idx, PluginSlot::new(ins.plugin.clone(), ch, made.plugin)));
                 }
                 now.slots.insert((t.id, idx), (ins.plugin.clone(), ch));
+                if let Some(b) = key_bus(s, t, ins).filter(|_| idx != INSTRUMENT_SLOT) {
+                    let key = (b.id, bus_channels(b), ch);
+                    // A plugin the host made may be the first the slot gets.
+                    if had.keys.get(&(t.id, idx)) != Some(&key) || hosted.iter().any(|p| (p.track, p.slot) == (t.id, idx)) {
+                        keys.push((t.id, idx, KeyInput::new(b.id, b.format, max_block, ch)));
+                    }
+                    now.keys.insert((t.id, idx), key);
+                }
+            }
+            if bus_writes(t).any(|b| to_keys.contains(&b)) {
+                let sends = (ch, t.mixer.sends.iter().map(Option::is_some).collect());
+                if had.key_sends.get(&t.id) != Some(&sends) {
+                    key_sends.push((t.id, KeySends::new(&t.mixer.sends, ch)));
+                }
+                now.key_sends.insert(t.id, sends);
             }
         }
         for b in &s.busses {
@@ -298,6 +345,10 @@ impl PartsMaker {
             busses,
             slots,
             rooms: hosted.iter().map(|p| (p.track, p.slot, SlotRoom::new(p.id.clone(), p.plugin.as_ref()))).collect(),
+            old_keys: Vec::with_capacity(had.keys.len().saturating_add(keys.len())),
+            old_key_sends: Vec::with_capacity(had.key_sends.len().saturating_add(key_sends.len())),
+            keys,
+            key_sends,
             larger,
             old_strips: Vec::with_capacity(had.tracks.len()),
             old_meters: Vec::with_capacity(had.tracks.len()),
@@ -320,7 +371,7 @@ pub(crate) fn bus_channels(b: &Bus) -> usize {
 }
 
 pub(crate) fn new_bus(b: &Bus, max_block: usize) -> BusBuf {
-    BusBuf { fmt: b.format, buf: vec![vec![0.0; max_block]; bus_channels(b)], age: SignalAge::Empty }
+    BusBuf { fmt: b.format, buf: vec![vec![0.0; max_block]; bus_channels(b)], feeds_key: false, arrival: 0, age: SignalAge::Empty }
 }
 
 impl Larger {
@@ -336,6 +387,7 @@ impl Larger {
             work: Vec::with_capacity(tracks),
             solo_muted: Vec::with_capacity(tracks),
             aux_fed: Vec::with_capacity(busses),
+            to_keys: Vec::with_capacity(busses),
         })
     }
 }

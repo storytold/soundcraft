@@ -4,7 +4,7 @@ use super::{Engine, INSERT_SLOTS, Result, Value, bad, json, track_slot};
 use soundcraft_model::{BusId, Session, Track};
 
 /// The parameter that switches a built-in processor's detector to its key input.
-const EXT_KEY: &str = "ext_key";
+pub(super) const EXT_KEY: &str = "ext_key";
 
 /// Key input (sidechain) of a dynamics insert: the bus its detector listens to. A bus that
 /// already carries the track's own signal is refused, as it would be a feedback loop.
@@ -25,7 +25,9 @@ pub(super) fn insert_key(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(Value::Null) => None,
         Some(v) => {
             let name = v.as_str().ok_or_else(|| bad(CMD, "`bus` must be a bus name or null"))?;
-            let b = s.bus_by_name(name).ok_or_else(|| bad(CMD, format!("no bus `{name}`")))?;
+            // An exact name first: a loaded session can hold busses that differ only in case.
+            let exact = s.busses.iter().find(|b| b.name == name);
+            let b = exact.or_else(|| s.bus_by_name(name)).ok_or_else(|| bad(CMD, format!("no bus `{name}`")))?;
             if soundcraft_mix::key_feeds_back(s, t, b.id) {
                 return Err(bad(CMD, format!("`{}` carries this track's own signal: keying from it would be a feedback loop", b.name)));
             }

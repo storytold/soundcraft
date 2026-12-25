@@ -1723,7 +1723,8 @@ impl Engine {
             }
         };
         let result = result.and_then(|v| {
-            if !Arc::ptr_eq(&before, &self.doc) {
+            // Opening a session (which has no undo step) takes the file as it is.
+            if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
                 cmd::mix::key_input::refuse_key_loop(&before, &self.doc, id)?;
             }
             Ok(v)

@@ -1532,6 +1532,26 @@ fn a_repeatedly_failing_insert_gets_only_one_reset_retry() {
     assert_eq!(eng.meters[&a].plugin_failures.count, 2);
 }
 
+/// A plugin that drops out of a kick shapes the bass that kick keys, also when the kick itself isn't heard.
+#[test]
+fn a_failed_plugin_on_a_track_that_only_feeds_a_heard_key_is_named() {
+    let (mut s, bass) = session_with_dc(0.5, 48_000);
+    let kick = add_dc_track(&mut s, 0.5, 48_000);
+    let key = s.add_bus("Key", ChannelFormat::Mono);
+    s.track_mut(kick).unwrap().mixer.output = Route::Bus(key);
+    s.track_mut(kick).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.nan"));
+    s.track_mut(bass).unwrap().mixer.inserts[0] = Some(Insert { key: Some(key), ..Insert::new("compressor") });
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    render_block(&mut eng, &s, 0);
+    eng.adopt(nan(kick, 0, 1));
+    render_block(&mut eng, &s, 512);
+    let named = |s: &Session| eng.failed_plugins(s, None, Range::new(0, 1024));
+    assert_eq!(named(&s), [(kick, 0)]);
+    s.track_mut(bass).unwrap().mixer.inserts[0].as_mut().unwrap().bypass = true;
+    assert_eq!(named(&s), [], "nothing listens to the key");
+}
+
 #[test]
 fn nan_from_an_instrument_or_a_master_insert_is_contained() {
     let mut s = synth_session(-6.0);
@@ -3092,6 +3112,15 @@ fn parts_made_ahead_sound_like_the_engines_own() {
             20 => s.track_mut(first).unwrap().mixer.output = Route::Bus(bus),
             25 => s.track_mut(aux).unwrap().mixer.inserts[2] = Some(Insert::new("room_reverb")),
             35 => s.track_mut(first).unwrap().mixer.inserts[0] = Some(Insert::new("pitch_shifter")),
+            // The second track listens to the bus the first one plays on, then to nothing.
+            38 => {
+                let mut keyed = Insert::new("compressor");
+                keyed.params.insert("ext_key".into(), 1.0);
+                keyed.params.insert("threshold".into(), -40.0);
+                keyed.key = Some(bus);
+                s.track_mut(second.unwrap()).unwrap().mixer.inserts[1] = Some(keyed);
+            }
+            42 => s.track_mut(second.unwrap()).unwrap().mixer.inserts[1].as_mut().unwrap().key = None,
             45 => s.tracks.retain(|t| Some(t.id) != second),
             _ => {}
         }

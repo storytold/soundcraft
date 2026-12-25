@@ -1,4 +1,4 @@
-use super::key_input::{bus_reads, bus_writes, keyed, reads_busses};
+use super::key_input::{bus_reads, bus_writes, key_of, keyed, reads_busses};
 use super::{AutoParam, BusId, Range, Route, Session, Track, TrackId, TrackKind, send_automation};
 use crate::automation::{Level, ever_opens, trim_level, volume_level};
 use soundcraft_model::SendSlot;
@@ -30,8 +30,9 @@ pub(crate) fn structure_fingerprint(s: &Session) -> usize {
             response.hash(&mut h);
             response.and_then(|id| s.pool.get(id)).map(|a| Arc::as_ptr(a) as usize).hash(&mut h);
         }
-        for snd in t.mixer.sends.iter().flatten() {
-            snd.target.hash(&mut h);
+        // By slot: each send has its own delay line.
+        for snd in &t.mixer.sends {
+            snd.as_ref().map(|x| &x.target).hash(&mut h);
         }
         t.instrument.as_ref().map(|x| x.plugin.as_str()).hash(&mut h);
         let sample = t.instrument.as_ref().and_then(|x| x.sample);
@@ -54,10 +55,15 @@ pub(crate) fn processing_order(s: &Session) -> Vec<usize> {
     if let Some(depths) = acyclic_reader_depths(s, &readers) {
         // Stable sorting preserves session order among readers at the same longest-path depth.
         readers.sort_by_key(|&i| depths.get(i).copied().unwrap_or(0));
+    } else if s.tracks.iter().any(keyed) {
+        // Whatever a feedback delay feeds plays after it, and a key is heard in the block it is
+        // for; only the strips inside the loop keep the session's order.
+        let ranks = loop_ranks(s, &readers);
+        readers.sort_by_key(|&i| ranks.get(i).copied().unwrap_or(0));
     } else {
         // A cycle keeps the existing bounded ordering for the entire graph, including any
         // independent acyclic branches. Feedback does not have a finite longest-path depth.
-        let depths = bounded_reader_depths(s, readers.len());
+        let depths = bounded_reader_depths(s);
         readers.sort_by_key(|&i| depths.get(i).copied().unwrap_or(0));
     }
     order.extend(readers);
@@ -131,23 +137,82 @@ fn acyclic_reader_depths(s: &Session, readers: &[usize]) -> Option<Vec<usize>> {
     (processed == readers.len()).then_some(depths)
 }
 
-/// Hop cap for the bounded depth used when the graph has a cycle and no track is keyed.
+/// Hop cap for the bounded depth used when the graph has a cycle.
 const MAX_BOUNDED_DEPTH: usize = 8;
+
+/// Ranks the tracks that read busses so that a producer never ranks above its consumer: strips on
+/// one feedback loop share a rank, everything else follows the routing (the strongly connected
+/// components in topological order, by two depth-first passes). Linear in the routing.
+fn loop_ranks(s: &Session, readers: &[usize]) -> Vec<usize> {
+    // The nodes are the tracks, then the busses.
+    let mut nodes = HashMap::<BusId, usize>::new();
+    let mut links: Vec<(usize, usize)> = Vec::new();
+    for (i, t) in readers.iter().filter_map(|&i| Some((i, s.tracks.get(i)?))) {
+        let mut node = |b: BusId| {
+            let next = s.tracks.len().saturating_add(nodes.len());
+            *nodes.entry(b).or_insert(next)
+        };
+        links.extend(bus_writes(t).map(|b| (i, node(b))));
+        links.extend(bus_reads(t).map(|b| (node(b), i)));
+    }
+    let count = s.tracks.len().saturating_add(nodes.len());
+    let mut feeds = vec![Vec::new(); count];
+    let mut fed_by = vec![Vec::new(); count];
+    for (from, to) in links {
+        if let (Some(f), Some(b)) = (feeds.get_mut(from), fed_by.get_mut(to)) {
+            f.push(to);
+            b.push(from);
+        }
+    }
+    // The first visit of a node.
+    let enter = |seen: &mut Vec<bool>, n: usize| seen.get_mut(n).is_some_and(|x| !std::mem::replace(x, true));
+    let mut seen = vec![false; count];
+    let mut finished = Vec::with_capacity(count);
+    for &root in readers {
+        if !enter(&mut seen, root) {
+            continue;
+        }
+        let mut path = vec![(root, 0usize)];
+        while let Some((n, edge)) = path.last_mut() {
+            match feeds.get(*n).and_then(|f| f.get(*edge)) {
+                Some(&to) => {
+                    *edge = edge.saturating_add(1);
+                    if enter(&mut seen, to) {
+                        path.push((to, 0));
+                    }
+                }
+                None => {
+                    finished.push(*n);
+                    path.pop();
+                }
+            }
+        }
+    }
+    let mut ranks = vec![0usize; count];
+    let mut seen = vec![false; count];
+    for (rank, &root) in finished.iter().rev().enumerate() {
+        let mut todo = if enter(&mut seen, root) { vec![root] } else { continue };
+        while let Some(n) = todo.pop() {
+            if let Some(r) = ranks.get_mut(n) {
+                *r = rank;
+            }
+            todo.extend(fed_by.get(n).into_iter().flatten().copied().filter(|&m| enter(&mut seen, m)));
+        }
+    }
+    ranks
+}
 
 /// For each track, the bounded depth used for a cyclic graph: the length of the longest chain of
 /// bus-reading feeders into it (through a bus it reads and the feeder's output or a send
-/// writes), capped at [`MAX_BOUNDED_DEPTH`] hops, or at `readers` (their number) when a track is
-/// keyed: a feedback delay elsewhere in the session must not put a long chain of keyed tracks out
-/// of order. One pass per hop over the tracks and their bus
+/// writes), capped at [`MAX_BOUNDED_DEPTH`] hops. One pass per hop over the tracks and their bus
 /// writes, so the cost is linear in the routing, not a fresh feeder search per track per
 /// sort comparison.
-fn bounded_reader_depths(s: &Session, readers: usize) -> Vec<usize> {
-    let cap = if s.tracks.iter().any(keyed) { readers.max(MAX_BOUNDED_DEPTH) } else { MAX_BOUNDED_DEPTH };
+fn bounded_reader_depths(s: &Session) -> Vec<usize> {
     // Tracks with a feeder chain of the current length ending at them (length 0: every reader).
     let mut reached: Vec<bool> = s.tracks.iter().map(reads_busses).collect();
     let mut depths = vec![0usize; s.tracks.len()];
     let mut fed = std::collections::HashSet::<BusId>::new();
-    for hop in 1..=cap {
+    for hop in 1..=MAX_BOUNDED_DEPTH {
         fed.clear();
         for (t, _) in s.tracks.iter().zip(&reached).filter(|(t, r)| **r && reads_busses(t)) {
             fed.extend(bus_writes(t));
@@ -168,7 +233,7 @@ fn bounded_reader_depths(s: &Session, readers: usize) -> Vec<usize> {
 }
 
 /// The tracks whose sound reaches `to` (the main mix or a bus) over `range` by their output or a send,
-/// straight or through auxes and folders. `muted` tells which tracks are silent after their fader. A
+/// straight, through auxes and folders, or as the key of a track that does. `muted` tells which tracks are silent after their fader. A
 /// fader or send that automation mutes or turns down only for a part of the range counts as heard.
 pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl Fn(&Track) -> bool) -> HashSet<TrackId> {
     let mut heard: HashSet<TrackId> = HashSet::new();
@@ -196,6 +261,9 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
                 if reads_bus(t) && matches!(t.mixer.input, Route::Bus(_)) {
                     routes.push(t.mixer.input.clone());
                 }
+                // What an insert's key input listens to shapes the sound of the track.
+                let inserts = t.mixer.inserts.iter().flatten().filter(|i| i.active && !i.bypass);
+                routes.extend(inserts.filter_map(key_of).map(Route::Bus));
             }
         }
         if heard.len() == before {
@@ -409,7 +477,7 @@ mod processing_order_tests {
                 t.mixer.sends[0] = Some(SendSlot::new(send));
             }
         }
-        let depths = bounded_reader_depths(&s, s.tracks.len());
+        let depths = bounded_reader_depths(&s);
         for (i, (t, depth)) in s.tracks.iter().zip(&depths).enumerate() {
             if matches!(t.kind, TrackKind::Aux | TrackKind::Folder) {
                 assert_eq!(*depth, reference_depth(&s, i), "track {i}");
