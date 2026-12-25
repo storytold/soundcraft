@@ -264,7 +264,8 @@ fn landing_at(app: &SoundApp, p: Pos2, time: Option<Samples>, flip: bool) -> Opt
 /// taken for its soundtrack (the audio decoder reads these too).
 const MOVIE_CONTAINERS: [&str; 5] = ["mp4", "mov", "m4v", "mkv", "webm"];
 
-fn is_movie(path: &Path) -> bool {
+/// Whether `path` is named as a movie, in any case.
+pub(crate) fn is_movie(path: &Path) -> bool {
     path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| MOVIE_CONTAINERS.iter().any(|m| e.eq_ignore_ascii_case(m)))
 }
 

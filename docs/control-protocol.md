@@ -149,6 +149,8 @@ A track preset (`track.save_preset`) holds no audio. For the sampler's sample (`
 
 The `setup.click_countoff` command accepts a `note_value` denominator of 1, 2, 4, 8, 16, 32 or 64, including whole-number JSON values such as `4.0`. The command rejects unsupported denominators and non-boolean `dotted` values before changing any setting. For example, `{"note_value":4,"dotted":true}` selects a dotted-quarter click, giving two clicks per 6/8 bar. Omit `note_value` to keep the stored denominator or pass `null` to restore the meter-denominator click. The separate `dotted` flag remains stored and is used when an explicit note value is selected again. When a session contains an unsupported stored denominator, readback reports `null` to match the meter-based playback fallback.
 
+The `setup.current_timecode` command refuses a `timecode` the session's timecode rate doesn't have, and leaves the session start as it was: minutes or seconds past 59, a frame number past the rate's last, such as `01:00:00:30` at 30 fps, or a label drop-frame skips, such as `01:01:00;00` at 29.97 Drop. The fields are separated by `:`, `;` or `.`; bare digits, such as `100`, are refused too.
+
 ## Positions and references
 
 - Tracks: id (number) or name (`"Kick"`).

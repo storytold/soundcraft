@@ -3300,6 +3300,31 @@ mod tests {
         assert!(status.contains("Vox_01.wav"), "{status}");
     }
 
+    /// An audio input that goes away, still open from an earlier take, doesn't end a pass that
+    /// records only MIDI. One that records audio ends there, as before.
+    #[test]
+    fn a_lost_audio_input_ends_only_a_pass_that_records_audio() {
+        let lost = |audio: bool| {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            let take = soundcraft_engine::io::Take { track, path: "missing.wav".into(), channels: 1 };
+            app.take_plan = Some(soundcraft_engine::io::Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                rate: 48_000,
+                takes: if audio { vec![take] } else { Vec::new() },
+            });
+            app.engine.transport.recording = true;
+            app.input_failed(crate::app::Trouble::Device("“USB mic” is unavailable".into()));
+            assert!(app.ui.status.contains("“USB mic” is unavailable"), "{}", app.ui.status);
+            (app.engine.transport.recording, app.ui.status.contains("Recording stopped"))
+        };
+        assert_eq!(lost(false), (true, false), "a MIDI pass goes on, and the status doesn't say it stopped");
+        assert_eq!(lost(true), (false, true));
+    }
+
     /// A stop the app makes on its own (the output device failed) says what Stop found wrong, once: also a failure the
     /// writer met that wasn't reported yet.
     #[test]
