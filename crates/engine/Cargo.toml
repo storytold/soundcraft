@@ -29,6 +29,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
 craft-docpath.workspace = true
+# Plugin thumbnails: read, scale and write the PNGs kept in the settings folder.
+image.workspace = true
 
 # Media Folders (`io::managed`) need a file system.
 [target.'cfg(any(unix, windows))'.dependencies]

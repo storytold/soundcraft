@@ -138,8 +138,19 @@ pub(super) struct EditorInner {
     /// on the main thread so a sender never runs its peer's `notify` on its own thread — #1358).
     pub(super) conn: Option<(ComWrapper<ConnProxy>, ComWrapper<ConnProxy>)>,
     /// The editor was closed while the view was inside a call negotiating a user resize: it is
-    /// torn down once that call returns (by the next `idle`).
+    /// torn down once that call returns (by the next `idle`), or while a capture drew the
+    /// window: then once the capture is done.
     pub(super) closing: bool,
+    /// Captures of `window` in progress (on the main thread, without the lock, possibly nested).
+    /// Meanwhile a close is deferred and a window let go of is kept in `retired`, so the handle
+    /// the capture draws stays a live window of ours.
+    pub(super) capturing: u32,
+    /// Host windows torn down while a capture ran: closed once the last capture is done.
+    pub(super) retired: Vec<window::HostWindow>,
+    /// The instance, when it was dropped on the main thread from inside a capture (a view's
+    /// nested event loop while it draws): dropped, removing the view and terminating the plugin,
+    /// once the last capture is done, so the view's drawing never returns into a dead plugin.
+    pub(super) dropped: Vec<Box<dyn Send>>,
     /// The plugin's name, for the note that its view is being taken away.
     pub(super) title: String,
 }
@@ -153,6 +164,9 @@ pub(super) struct EditorInner {
 #[derive(Default)]
 pub(crate) struct EditorLink {
     pub(super) inner: Mutex<EditorInner>,
+    /// Signalled when the last capture is done (`capturing` back to 0): an off-thread `kill`
+    /// waits for it, so a plugin is never terminated while its view draws for a capture.
+    pub(super) captured: std::sync::Condvar,
 }
 
 impl EditorLink {
@@ -290,11 +304,14 @@ impl EditorLink {
 
     /// Closes the editor: tears the view down, or, when this thread is inside a call into the
     /// view negotiating a user resize (a plugin pumping a nested event loop in
-    /// `checkSizeConstraint`), takes the view away from resizes now and leaves `removed` to
-    /// `idle`, once that call returned.
+    /// `checkSizeConstraint`) or a capture is drawing the window (which runs the view's drawing,
+    /// which may call back in), takes the view away from resizes now and leaves `removed` to
+    /// `idle` or the capture, once that call returned.
     fn close_view(g: &mut EditorInner) {
-        if let Some(f) = g.frame.as_ref().filter(|f| f.sizer.negotiating_here()) {
-            f.sizer.set_view(None, false);
+        if g.capturing > 0 || g.frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()) {
+            if let Some(f) = &g.frame {
+                f.sizer.set_view(None, false);
+            }
             g.closing = true;
             return;
         }
@@ -322,8 +339,14 @@ impl EditorLink {
             f.run_loop.clear();
         }
         g.frame = None;
+        // Unless a capture is still drawing the window (the instance was dropped from inside the
+        // capture): then it goes once the capture is done.
         if let Some(w) = g.window.take() {
-            w.close();
+            if g.capturing > 0 {
+                g.retired.push(w);
+            } else {
+                w.close();
+            }
         }
     }
 
@@ -379,6 +402,69 @@ impl EditorLink {
             Some(_) => true,
             None => false,
         }
+    }
+
+    /// The open editor window's pixels (RGBA, top row first). Main thread only.
+    pub fn capture(&self) -> Result<(u32, u32, Vec<u8>), String> {
+        self.capture_with(window::capture)
+    }
+
+    /// [`EditorLink::capture`], drawing the window's handle with `draw`.
+    fn capture_with(&self, draw: impl FnOnce(*mut c_void) -> Result<(u32, u32, Vec<u8>), String>) -> Result<(u32, u32, Vec<u8>), String> {
+        if !window::on_main_thread() {
+            return Err("plugin windows are captured on the main thread".into());
+        }
+        let raw = {
+            let mut g = self.lock();
+            let Some(raw) = g.window.as_ref().filter(|w| !g.closing && w.is_open()).map(window::HostWindow::raw) else {
+                return Err("the plugin's window is not open".into());
+            };
+            g.capturing += 1;
+            raw
+        };
+        // Not under the link's lock: drawing the window runs its window procedure and the view's
+        // drawing synchronously, and a nested call into the link from there (`close`, `idle`)
+        // would wait for ours. Meanwhile a close is deferred and the host window kept
+        // (`capturing`), so `raw` stays our live window, and an off-thread `kill` waits.
+        let shot = draw(raw);
+        let mut g = self.lock();
+        g.capturing -= 1;
+        // Open as `is_open` sees it (a close from the title bar meanwhile only hid the window),
+        // with the view attached and the instance still kept.
+        let open = !g.closing && g.view.is_some() && g.window.as_ref().is_some_and(window::HostWindow::is_open) && g.dropped.is_empty();
+        let mut dropped = Vec::new();
+        if g.capturing == 0 {
+            for w in std::mem::take(&mut g.retired) {
+                w.close();
+            }
+            if g.closing {
+                EditorLink::close_view(&mut g);
+            }
+            dropped = std::mem::take(&mut g.dropped);
+            self.captured.notify_all();
+        }
+        drop(g);
+        // Not under the lock: dropping the instance kills this link.
+        drop(dropped);
+        if !open {
+            return Err("the plugin's window was closed while it was captured".into());
+        }
+        shot
+    }
+
+    /// Takes `owned` (the instance of this link's plugin, being dropped) when the main thread is
+    /// inside a capture of the editor's window, to drop it once the capture is done; gives it
+    /// back otherwise, to drop now.
+    pub(super) fn keep_while_capturing<T: Send + 'static>(&self, owned: T) -> Option<T> {
+        if !window::on_main_thread() {
+            return Some(owned);
+        }
+        let mut g = self.lock();
+        if g.capturing == 0 {
+            return Some(owned);
+        }
+        g.dropped.push(Box::new(owned));
+        None
     }
 
     /// Hides the editor's window while SoundCraft asks something, or shows it again. Main thread only.
@@ -543,11 +629,13 @@ impl EditorLink {
 
     /// Whether a call into the plugin is still going, so it can't be terminated yet: this thread negotiates
     /// a resize with its view, or its editor is in use (the plugin can run a nested event loop while its
-    /// view is removed, and that can get here: waiting for the lock would never end).
+    /// view is removed, and that can get here: waiting for the lock would never end). So it is while a
+    /// capture draws its window.
     pub(super) fn busy(&self) -> bool {
+        let in_use = |g: &EditorInner| g.capturing > 0 || g.frame.as_ref().is_some_and(|f| f.sizer.negotiating_here());
         match self.inner.try_lock() {
-            Ok(g) => g.frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()),
-            Err(std::sync::TryLockError::Poisoned(g)) => g.into_inner().frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()),
+            Ok(g) => in_use(&g),
+            Err(std::sync::TryLockError::Poisoned(g)) => in_use(&g.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => true,
         }
     }
@@ -556,6 +644,14 @@ impl EditorLink {
     /// Returns whether plugin objects had to be leaked.
     pub(super) fn kill(&self) -> bool {
         let mut g = self.lock();
+        // A capture draws the window (and so runs the view's drawing) on the main thread without
+        // the lock: the plugin is not terminated under it. (On the main thread a kill can only
+        // come from inside the capture, which `teardown` allows for.)
+        if !window::on_main_thread() {
+            while g.capturing > 0 {
+                g = self.captured.wait(g).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
         let mut leaked = false;
         let mut cut_off = None;
         if g.view.is_some() || g.window.is_some() {
@@ -727,5 +823,252 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+/// The capture's lock handling (Windows: the host window here is a real one, whose visibility
+/// the capture checks).
+#[cfg(all(test, windows))]
+mod capture_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+
+    /// A plugin view that counts its `removed` calls.
+    #[derive(Default)]
+    struct CountingView {
+        removed: AtomicUsize,
+    }
+
+    impl Class for CountingView {
+        type Interfaces = (sb::IPlugView,);
+    }
+
+    impl IPlugViewTrait for CountingView {
+        unsafe fn isPlatformTypeSupported(&self, _t: sb::FIDString) -> sb::tresult {
+            sb::kResultTrue
+        }
+        unsafe fn attached(&self, _p: *mut c_void, _t: sb::FIDString) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn removed(&self) -> sb::tresult {
+            self.removed.fetch_add(1, Ordering::Relaxed);
+            sb::kResultOk
+        }
+        unsafe fn onWheel(&self, _d: f32) -> sb::tresult {
+            sb::kResultFalse
+        }
+        unsafe fn onKeyDown(&self, _k: sb::char16, _c: i16, _m: i16) -> sb::tresult {
+            sb::kResultFalse
+        }
+        unsafe fn onKeyUp(&self, _k: sb::char16, _c: i16, _m: i16) -> sb::tresult {
+            sb::kResultFalse
+        }
+        unsafe fn getSize(&self, _s: *mut sb::ViewRect) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn onSize(&self, _s: *mut sb::ViewRect) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn onFocus(&self, _s: sb::TBool) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn setFrame(&self, _f: *mut sb::IPlugFrame) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn canResize(&self) -> sb::tresult {
+            sb::kResultFalse
+        }
+        unsafe fn checkSizeConstraint(&self, _r: *mut sb::ViewRect) -> sb::tresult {
+            sb::kResultOk
+        }
+    }
+
+    /// A link with an open editor: `view` attached in a shown host window. (The first
+    /// `ShowWindow` of a process may follow how its launcher started it, hidden: shown twice.)
+    /// Main thread only.
+    fn open_link(view: &ComWrapper<CountingView>) -> Result<Arc<EditorLink>, String> {
+        let window = window::HostWindow::new("capture test", 160.0, 100.0)?;
+        window.raise();
+        window.raise();
+        let link = Arc::new(EditorLink::default());
+        {
+            let mut g = link.lock();
+            g.view = Some(view.to_com_ptr::<sb::IPlugView>().ok_or("no view interface")?);
+            g.window = Some(window);
+        }
+        if !link.is_open() {
+            return Err("the editor isn't open to start with".into());
+        }
+        Ok(link)
+    }
+
+    /// Runs `f` on a thread named "main" (editor calls are main-thread only, and the link
+    /// checks): `Err` if it doesn't finish in time, rather than hanging the run; a panic in it
+    /// (a failed assertion) carries on as this thread's.
+    fn on_main_within(f: impl FnOnce() + Send + 'static) -> Result<(), &'static str> {
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let t = std::thread::Builder::new().name("main".into()).spawn(move || {
+            let _ui = crate::ffi::claim_test_ui_thread();
+            f();
+            let _ = done_tx.send(());
+        });
+        let Ok(t) = t else { return Err("no test thread") };
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = done.recv_timeout(std::time::Duration::from_secs(10)) {
+            return Err("the capture deadlocked with a nested call into the editor link");
+        }
+        if let Err(panic) = t.join() {
+            std::panic::resume_unwind(panic);
+        }
+        Ok(())
+    }
+
+    fn picture(_raw: *mut c_void) -> Result<(u32, u32, Vec<u8>), String> {
+        Ok((1, 1, vec![0; 4]))
+    }
+
+    /// A capture draws the window without the link's lock: the view's drawing may run a nested
+    /// event loop in which the editor is closed and the link served. Neither waits for the
+    /// capture, the view and window outlive the drawing and go once the capture is done, and the
+    /// capture says the editor closed rather than handing back its picture.
+    #[test]
+    fn a_close_from_inside_a_capture_is_finished_after_it() {
+        on_main_within(|| {
+            let view = ComWrapper::new(CountingView::default());
+            let link = open_link(&view).unwrap();
+            let host = link.lock().window.as_ref().map(window::HostWindow::raw).unwrap();
+            assert!(link.capture_with(picture).is_ok(), "an open editor's picture was refused");
+            let shot = link.capture_with(|raw| {
+                assert!(link.busy(), "a plugin let go of on another thread would be destroyed while its window is drawn");
+                link.close();
+                link.idle();
+                assert!(!link.is_open(), "a closed editor still reads as open");
+                assert_eq!(view.removed.load(Ordering::Relaxed), 0, "the view was removed while it was drawn");
+                // SAFETY: `IsWindow` accepts any value.
+                assert_ne!(unsafe { IsWindow(raw) }, 0, "the window was destroyed while it was drawn");
+                picture(raw)
+            });
+            assert!(shot.is_err(), "a capture of an editor closed meanwhile returned a picture");
+            assert_eq!(view.removed.load(Ordering::Relaxed), 1, "the deferred close never removed the view");
+            assert!(link.lock().window.is_none(), "the deferred close never tore the editor down");
+            // SAFETY: as above.
+            assert_eq!(unsafe { IsWindow(host) }, 0, "the host window outlived the close");
+        })
+        .unwrap();
+    }
+
+    /// Stands in for the plugin's instance: dropping it kills the link, as `Instance::drop` does
+    /// before it terminates the plugin.
+    struct Dropped(Arc<EditorLink>, Arc<AtomicUsize>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.kill();
+        }
+    }
+
+    /// The instance dropped from inside a capture (the view's nested event loop while it draws)
+    /// is kept, with its view and plugin, until the capture is done: the drawing never returns
+    /// into a dead plugin. Outside a capture it is dropped at once.
+    #[test]
+    fn an_instance_dropped_inside_a_capture_goes_after_it() {
+        on_main_within(|| {
+            let view = ComWrapper::new(CountingView::default());
+            let link = open_link(&view).unwrap();
+            let drops = Arc::new(AtomicUsize::new(0));
+            let shot = link.capture_with(|raw| {
+                assert!(link.keep_while_capturing(Dropped(link.clone(), drops.clone())).is_none(), "the instance was dropped inside the capture");
+                assert_eq!(drops.load(Ordering::Relaxed), 0, "the instance was dropped inside the capture");
+                assert_eq!(view.removed.load(Ordering::Relaxed), 0, "the view was removed inside the capture");
+                picture(raw)
+            });
+            assert!(shot.is_err(), "a capture of a dropped plugin returned a picture");
+            assert_eq!(drops.load(Ordering::Relaxed), 1, "the kept instance was never dropped");
+            assert_eq!(view.removed.load(Ordering::Relaxed), 1, "the kept instance's view was never removed");
+            assert!(link.keep_while_capturing(()).is_some(), "an instance dropped outside a capture was kept");
+        })
+        .unwrap();
+    }
+
+    /// The instance dropped off the main thread while a capture draws the editor (closed from
+    /// inside the drawing) waits for the capture: the plugin is cut off only after the drawing
+    /// returned, and the view and window are torn down once, on the main thread, by the capture's
+    /// deferred close, with nothing left for the drop to leak.
+    #[test]
+    fn an_off_thread_drop_during_a_capture_waits_for_it() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        on_main_within(|| {
+            let view = ComWrapper::new(CountingView::default());
+            let link = open_link(&view).unwrap();
+            let host = link.lock().window.as_ref().map(window::HostWindow::raw).unwrap();
+            let order = Arc::new(Mutex::new(Vec::new()));
+            let (entering_tx, entering) = channel();
+            let (killed_tx, killed) = channel();
+            let mut worker = None;
+            // Nothing in the drawing panics: a capture left running would leave a waiting kill
+            // blocked for ever. What it saw is checked once the capture is done.
+            let mut entered = false;
+            let mut killed_early = false;
+            let mut attached_while_drawn = false;
+            let shot = link.capture_with(|raw| {
+                link.close();
+                let (dying, log) = (link.clone(), order.clone());
+                worker = Some(std::thread::spawn(move || {
+                    let _ = entering_tx.send(());
+                    let leaked = dying.kill();
+                    log.lock().unwrap_or_else(PoisonError::into_inner).push("killed");
+                    let _ = killed_tx.send(leaked);
+                }));
+                // The drop is under way while the window is still drawn...
+                entered = entering.recv_timeout(Duration::from_secs(4)).is_ok();
+                // ...and given time to finish, which a kill that doesn't wait would.
+                killed_early = killed.recv_timeout(Duration::from_millis(250)).is_ok();
+                attached_while_drawn = link.lock().view.is_some();
+                order.lock().unwrap_or_else(PoisonError::into_inner).push("released");
+                picture(raw)
+            });
+            assert!(entered, "the drop never started while the window was drawn");
+            assert!(!killed_early && attached_while_drawn, "the view was taken while it was drawn");
+            assert!(shot.is_err(), "a capture of an editor closed meanwhile returned a picture");
+            // A kill still waiting once the capture is done (never woken) fails here, not hangs.
+            let leaked = killed.recv_timeout(Duration::from_secs(4));
+            assert!(leaked.is_ok(), "the drop was never woken after the capture");
+            if let Some(w) = worker {
+                w.join().expect("drop thread");
+            }
+            assert_eq!(
+                *order.lock().unwrap_or_else(PoisonError::into_inner),
+                ["released", "killed"],
+                "the off-thread drop didn't wait for the capture"
+            );
+            assert_eq!(leaked, Ok(false), "the drop leaked an editor the capture had torn down");
+            assert_eq!(view.removed.load(Ordering::Relaxed), 1, "the view wasn't removed exactly once");
+            // SAFETY: `IsWindow` accepts any value.
+            assert_eq!(unsafe { IsWindow(host) }, 0, "the host window outlived the close");
+        })
+        .unwrap();
+    }
+
+    /// A close from the title bar handled inside a capture (a nested event loop), with no `idle`
+    /// after it, hides the window: the capture reports the closed editor, as `is_open` does,
+    /// rather than its picture.
+    #[test]
+    fn a_title_bar_close_inside_a_capture_is_reported() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_CLOSE};
+        on_main_within(|| {
+            let view = ComWrapper::new(CountingView::default());
+            let link = open_link(&view).unwrap();
+            let shot = link.capture_with(|raw| {
+                // SAFETY: WM_CLOSE to our own live window, on its thread.
+                unsafe { SendMessageW(raw, WM_CLOSE, 0, 0) };
+                picture(raw)
+            });
+            assert!(!link.is_open(), "the title-bar close didn't close the editor");
+            assert!(shot.is_err(), "a capture of an editor closed meanwhile returned a picture");
+            link.close();
+        })
+        .unwrap();
     }
 }

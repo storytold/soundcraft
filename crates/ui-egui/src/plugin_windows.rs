@@ -374,7 +374,7 @@ pub(crate) fn slot_value(slot: usize) -> Value {
     if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) }
 }
 
-/// The params doc of `window.plugin`, `window.plugin_close` and `window.plugin_keep`.
+/// The params doc of `window.plugin`, `window.plugin_close`, `window.plugin_keep` and `ui.plugin_thumbnail`.
 pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
     Some(match id {
         "window.plugin" => concat!(
@@ -388,6 +388,10 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
         "window.plugin_keep" => concat!(
             "{track: id|name, slot, kept: bool} — make an open plugin window kept, or the reusable one (the old reusable window ",
             "becomes kept). Needs the open window. Reply: {track, slot, window, windows}"
+        ),
+        "ui.plugin_thumbnail" => concat!(
+            "{track?: id|name, slot: 0..|\"instrument\"} — keep a picture of the slot's open plugin editor as that plugin's tile ",
+            "(Windows only so far; track defaults to the selected one). Needs the open window. Reply: {plugin, thumbnail: path}"
         ),
         _ => return None,
     })

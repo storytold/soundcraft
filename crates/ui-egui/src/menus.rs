@@ -31,6 +31,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.plugins", "Plugin Manager", "Window > Plugin Manager", None),
     ("window.plugin_browser", "Plugin Browser", "Window > Plugin Browser", None),
     ("ui.plugin_slot", "Insert Plugin", "", None),
+    ("ui.plugin_thumbnail", "Capture Thumbnail", "", None),
     ("window.clip_list", "Clip List", "Window > Clip List", None),
     ("window.track_list", "Track List", "View > Other Displays > Track List", None),
     ("window.clip_list_view", "Clip List", "View > Other Displays > Clip List", None),
@@ -1047,9 +1048,12 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"value": true, "track": track.0, "slot": slot}))
 }
 
-/// The commands that are kept beside the window they act on: a plugin's window, the Video window, and Keyboard
+/// The commands that are kept beside the window they act on: a plugin's window and thumbnail, the Video window, and Keyboard
 /// Shortcuts with `ui.shortcut`. `None` for any other id.
 fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id == "ui.plugin_thumbnail" {
+        return Some(crate::plugin_thumbnails::command(app, p));
+    }
     crate::plugin_windows::command(app, id, p)
         .or_else(|| crate::video_window::command(app, id, p))
         .or_else(|| crate::panels::keyboard_shortcuts::command(app, id, p))

@@ -56,6 +56,8 @@ pub(crate) struct Plugin {
     pub(crate) hidden: bool,
     /// Lower-cased name, maker and category, for the search.
     pub(crate) haystack: String,
+    /// The picture kept for it (`plugins.set_thumbnail`), drawn on its tile.
+    pub(crate) thumbnail: Option<std::path::PathBuf>,
 }
 
 impl Plugin {
@@ -80,6 +82,7 @@ impl Plugin {
             favorite: v["favorite"] == true,
             hidden: v["hidden"] == true,
             haystack,
+            thumbnail: v["thumbnail"].as_str().map(std::path::PathBuf::from),
         })
     }
 
@@ -181,6 +184,8 @@ pub struct PluginBrowser {
     /// The name typed for a preset being saved or renamed (and the preset being renamed).
     preset_name: String,
     renaming: Option<String>,
+    /// The plugins' kept pictures, read again with the list.
+    pub(crate) thumbs: crate::plugin_thumbnails::Thumbs,
     /// The read roots the last read ran under (`None` with no roots in force), which decide which preset folders were in
     /// reach: the first read under other roots (leaving them, entering them, or another set) reads again, so the list
     /// shows what the caller in force may see.
@@ -476,7 +481,8 @@ pub(crate) fn refresh(app: &mut SoundApp) {
     // for the read itself) nor at an opening or the first read: recounted below.
     let moved = app.engine.plugin_changes() != app.plugin_browser.changes_read;
     let from_elsewhere = moved && app.plugin_browser.reads > 0 && !app.plugin_browser.stale;
-    // Never read yet (a Browser restored open with the layout matches the engine's count too), or changed since.
+    // Never read yet (a Browser restored open with the layout matches the engine's count too), or changed since:
+    // a command from elsewhere (an agent, a capture, the Manager) changed the catalog or its pictures.
     if app.plugin_browser.reads == 0 || app.engine.plugin_changes() != app.plugin_browser.changes_read {
         app.plugin_browser.stale = true;
     }
@@ -531,14 +537,16 @@ pub(crate) fn refresh(app: &mut SoundApp) {
             presets.insert(p.id.clone(), names);
         }
     }
+    let changes = app.engine.plugin_changes();
     let warnings = app.engine.messages_since(messages_before).to_vec();
     let b = &mut app.plugin_browser;
     if from_elsewhere {
         b.recount = Some(warnings);
     }
     // Counted after this read, so the read itself doesn't start another.
-    b.changes_read = app.engine.plugin_changes();
+    b.changes_read = changes;
     b.scan_blocked = app.engine.plugin_scan_blocked();
+    b.thumbs.clear();
     b.plugins = Arc::new(plugins);
     b.recent = Arc::new(recent);
     b.presets = Arc::new(presets);
@@ -1296,14 +1304,20 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         ui.label(egui::RichText::new(crate::localization::text("Select a plugin to see its details and presets.")).color(t.text_dim));
         return;
     };
-    // The picture: a placeholder coloured by category, with the category named on it.
     // A pane too short for what follows (a window made low) gives the tile less room, not the presets.
     let tile_height = (ui.available_height() - TILE_SPARE).clamp(TILE_MIN, TILE_HEIGHT);
     let (tile, _) = ui.allocate_exact_size(vec2(ui.available_width(), tile_height), Sense::hover());
     let fill = tint(t, &p.category);
-    ui.painter().rect_filled(tile, 6.0, fill);
-    let label = crate::localization::text(category_label(&p.category));
-    ui.painter().text(tile.center(), egui::Align2::CENTER_CENTER, label, bold(18.0), t.text_on(fill));
+    // The plugin's own window, when a thumbnail was captured; else the category's colour and name.
+    let picture = p.thumbnail.as_deref().and_then(|path| app.plugin_browser.thumbs.get(ui.ctx(), path));
+    match picture {
+        Some(tex) => crate::plugin_thumbnails::paint(ui.painter(), tile, &tex, 6.0),
+        None => {
+            ui.painter().rect_filled(tile, 6.0, fill);
+            let label = crate::localization::text(category_label(&p.category));
+            ui.painter().text(tile.center(), egui::Align2::CENTER_CENTER, label, bold(18.0), t.text_on(fill));
+        }
+    }
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(egui::RichText::new(&p.name).font(bold(15.0)).color(t.text));

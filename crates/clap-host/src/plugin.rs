@@ -650,6 +650,11 @@ impl PluginEditor for ClapEditor {
         self.window && self.link.host().dirty.swap(false, Ordering::Relaxed)
     }
 
+    fn capture(&mut self) -> Result<soundcraft_dsp::EditorImage, String> {
+        let (width, height, rgba) = self.link.capture()?;
+        Ok(soundcraft_dsp::EditorImage { width, height, rgba })
+    }
+
     fn value_text(&mut self, id: &str, value: f32) -> Option<String> {
         let i = self.info.params.iter().position(|p| p.id == id)?;
         let (&cid, pi) = (self.ids.get(i)?, self.info.params.get(i)?);

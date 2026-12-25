@@ -2,7 +2,7 @@ use super::events::ostream_write;
 use super::host::HostState;
 use super::sizer::{GuiSizer, SizeTarget};
 use super::{
-    Arc, CStr, CString, Mutex, Ordering, PoisonError, c_char, c_void, clap_ostream, clap_plugin, clap_plugin_audio_ports, clap_plugin_gui,
+    Arc, CStr, CString, Condvar, Mutex, Ordering, PoisonError, c_char, c_void, clap_ostream, clap_plugin, clap_plugin_audio_ports, clap_plugin_gui,
     clap_plugin_latency, clap_plugin_params, clap_plugin_state, clap_window, hostwin, read_name,
 };
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -60,8 +60,19 @@ pub(super) struct GuiInner {
     /// Negotiates user resizes of `window` (`None` for floating editors).
     pub(super) sizer: Option<Arc<GuiSizer>>,
     /// The editor was closed while the plugin was inside a call negotiating a user resize: its
-    /// GUI is destroyed once that call returns (by the next `idle`).
+    /// GUI is destroyed once that call returns (by the next `idle`), or while a capture drew the
+    /// window: then once the capture is done.
     pub(super) closing: bool,
+    /// Captures of `window` in progress (on the main thread, without the lock, possibly nested).
+    /// Meanwhile a close is deferred and a window let go of is kept in `retired`, so the handle
+    /// the capture draws stays a live window of ours.
+    pub(super) capturing: u32,
+    /// Host windows destroyed while a capture ran: closed once the last capture is done.
+    pub(super) retired: Vec<hostwin::HostWindow>,
+    /// The instance, when it was dropped on the main thread from inside a capture (a plugin's
+    /// nested event loop while it draws): dropped, destroying its GUI and the plugin, once the
+    /// last capture is done, so the plugin's drawing never returns into a destroyed plugin.
+    pub(super) dropped: Vec<Box<dyn Send>>,
     /// The plugin's name, for the note that its editor is being freed.
     pub(super) title: String,
     /// The plugin's `clap.timer-support` and `clap.posix-fd-support` (null without them).
@@ -80,6 +91,9 @@ pub(super) struct GuiInner {
 pub(crate) struct GuiLink {
     pub(super) inner: Mutex<GuiInner>,
     pub(super) host: Arc<HostState>,
+    /// Signalled when the last capture is done (`capturing` back to 0): an off-thread `kill`
+    /// waits for it, so a plugin is never destroyed while its window draws for a capture.
+    pub(super) captured: Condvar,
 }
 
 impl Default for GuiLink {
@@ -98,6 +112,9 @@ impl Default for GuiLink {
                 window: None,
                 sizer: None,
                 closing: false,
+                capturing: 0,
+                retired: Vec::new(),
+                dropped: Vec::new(),
                 title: String::new(),
                 #[cfg(all(unix, not(target_os = "macos")))]
                 timer: std::ptr::null(),
@@ -105,6 +122,7 @@ impl Default for GuiLink {
                 fd: std::ptr::null(),
             }),
             host: Arc::new(HostState::default()),
+            captured: Condvar::new(),
         }
     }
 }
@@ -319,11 +337,15 @@ impl GuiLink {
     }
 
     /// Closes the editor: destroys its GUI, or, when this thread is inside a call into the plugin
-    /// negotiating a user resize (a plugin pumping a nested event loop in `adjust_size`), cuts
-    /// the plugin off from resizes now and leaves the destroy to `idle`, once that call returned.
+    /// negotiating a user resize (a plugin pumping a nested event loop in `adjust_size`) or a
+    /// capture is drawing the window (which runs the plugin's drawing, which may call back in),
+    /// cuts the plugin off from resizes now and leaves the destroy to `idle` or the capture, once
+    /// that call returned.
     fn close_gui(g: &mut GuiInner) {
-        if let Some(s) = g.sizer.as_ref().filter(|s| s.negotiating_here()) {
-            s.set_target(None, false);
+        if g.capturing > 0 || g.sizer.as_ref().is_some_and(|s| s.negotiating_here()) {
+            if let Some(s) = &g.sizer {
+                s.set_target(None, false);
+            }
             g.closing = true;
             g.visible = false;
             return;
@@ -348,9 +370,14 @@ impl GuiLink {
         }
         g.created = false;
         g.visible = false;
-        // The plugin's child window is gone; now its host window can go too.
+        // The plugin's child window is gone; now its host window can go too, unless a capture is
+        // still drawing it (the instance was dropped from inside the capture): then once it's done.
         if let Some(w) = g.window.take() {
-            w.close();
+            if g.capturing > 0 {
+                g.retired.push(w);
+            } else {
+                w.close();
+            }
         }
     }
 
@@ -378,9 +405,79 @@ impl GuiLink {
         GuiLink::close_gui(&mut self.lock());
     }
 
+    /// The open editor's pixels (RGBA, top row first). Main thread only. A floating editor
+    /// (a window the plugin made itself) isn't captured: SoundCraft has no handle to it.
+    pub fn capture(&self) -> Result<(u32, u32, Vec<u8>), String> {
+        self.capture_with(hostwin::capture)
+    }
+
+    /// [`GuiLink::capture`], drawing the window's handle with `draw`.
+    fn capture_with(&self, draw: impl FnOnce(*mut c_void) -> Result<(u32, u32, Vec<u8>), String>) -> Result<(u32, u32, Vec<u8>), String> {
+        if !on_main_thread() {
+            return Err("plugin windows are captured on the main thread".into());
+        }
+        let raw = {
+            let mut g = self.lock();
+            if !(g.alive && g.created && g.visible && !g.closing) {
+                return Err("the plugin's window is not open".into());
+            }
+            let Some(raw) = g.window.as_ref().map(hostwin::HostWindow::raw) else {
+                return Err("this plugin draws its own floating window, which SoundCraft can't capture".into());
+            };
+            g.capturing += 1;
+            raw
+        };
+        // Not under the link's lock: drawing the window runs its window procedure and the plugin's
+        // drawing synchronously, and a nested call into the link from there (`close`, `idle`) would
+        // wait for ours. Meanwhile a close is deferred and the host window kept (`capturing`), so
+        // `raw` stays our live window, and an off-thread `kill` waits.
+        let shot = draw(raw);
+        let mut g = self.lock();
+        g.capturing -= 1;
+        // Open as `is_open` sees it (a close from the title bar meanwhile only hid the window),
+        // and the instance still kept.
+        let open = GuiLink::shows(&g) && g.dropped.is_empty();
+        let mut dropped = Vec::new();
+        if g.capturing == 0 {
+            for w in std::mem::take(&mut g.retired) {
+                w.close();
+            }
+            if g.closing {
+                GuiLink::close_gui(&mut g);
+            }
+            dropped = std::mem::take(&mut g.dropped);
+            self.captured.notify_all();
+        }
+        drop(g);
+        // Not under the lock: dropping the instance kills this link.
+        drop(dropped);
+        if !open {
+            return Err("the plugin's window was closed while it was captured".into());
+        }
+        shot
+    }
+
     pub fn is_open(&self) -> bool {
-        let g = self.lock();
+        GuiLink::shows(&self.lock())
+    }
+
+    fn shows(g: &GuiInner) -> bool {
         g.alive && g.created && g.visible && !g.closing && g.window.as_ref().is_none_or(hostwin::HostWindow::is_open)
+    }
+
+    /// Takes `owned` (the instance of this link's plugin, being dropped) when the main thread is
+    /// inside a capture of the editor's window, to drop it once the capture is done; gives it
+    /// back otherwise, to drop now.
+    pub(super) fn keep_while_capturing<T: Send + 'static>(&self, owned: T) -> Option<T> {
+        if !on_main_thread() {
+            return Some(owned);
+        }
+        let mut g = self.lock();
+        if g.capturing == 0 {
+            return Some(owned);
+        }
+        g.dropped.push(Box::new(owned));
+        None
     }
 
     /// Hides the host window of an embedded editor while SoundCraft asks something, or shows it
@@ -546,11 +643,13 @@ impl GuiLink {
 
     /// Whether a call into the plugin is still going, so it can't be destroyed yet: this thread negotiates
     /// a user resize with it, or its editor is in use (the plugin can run a nested event loop while its
-    /// GUI is destroyed, and that can get here: waiting for the lock would never end).
+    /// GUI is destroyed, and that can get here: waiting for the lock would never end). So it is while a
+    /// capture draws its window.
     pub(super) fn busy(&self) -> bool {
+        let in_use = |g: &GuiInner| g.capturing > 0 || g.sizer.as_ref().is_some_and(|s| s.negotiating_here());
         match self.inner.try_lock() {
-            Ok(g) => g.sizer.as_ref().is_some_and(|s| s.negotiating_here()),
-            Err(std::sync::TryLockError::Poisoned(g)) => g.into_inner().sizer.as_ref().is_some_and(|s| s.negotiating_here()),
+            Ok(g) => in_use(&g),
+            Err(std::sync::TryLockError::Poisoned(g)) => in_use(&g.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => true,
         }
     }
@@ -558,6 +657,14 @@ impl GuiLink {
     /// Called by the instance before it destroys the plugin.
     pub(super) fn kill(&self) {
         let mut g = self.lock();
+        // A capture draws the window (and so runs the plugin's drawing) on the main thread without
+        // the lock: the plugin is not destroyed under it. (On the main thread a kill can only come
+        // from inside the capture, which `destroy` allows for.)
+        if !on_main_thread() {
+            while g.capturing > 0 {
+                g = self.captured.wait(g).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
         let mut cut_off = None;
         if g.created {
             if on_main_thread() {
@@ -724,6 +831,324 @@ mod tests {
         let mut finished: Vec<&str> = (0..2).filter_map(|_| done.recv_timeout(Duration::from_secs(10)).ok()).collect();
         finished.sort_unstable();
         assert_eq!(finished, vec!["drop", "resize"], "the drop and the resize deadlocked, or the drop never waited for the sizer");
+    }
+
+    /// A fake plugin GUI whose `destroy` only counts.
+    const fn counting_gui(destroy: unsafe extern "C" fn(*const clap_plugin)) -> clap_plugin_gui {
+        clap_plugin_gui {
+            is_api_supported: None,
+            get_preferred_api: None,
+            create: None,
+            destroy: Some(destroy),
+            set_scale: None,
+            get_size: None,
+            can_resize: None,
+            get_resize_hints: None,
+            adjust_size: None,
+            set_size: None,
+            set_parent: None,
+            set_transient: None,
+            suggest_title: None,
+            show: None,
+            hide: None,
+        }
+    }
+
+    /// A link to a live fake plugin with an open embedded editor in `window`.
+    fn open_link(gui: &'static clap_plugin_gui, window: hostwin::HostWindow) -> Arc<GuiLink> {
+        let link = Arc::new(GuiLink::default());
+        {
+            let mut g = link.lock();
+            g.plugin = std::ptr::NonNull::<clap_plugin>::dangling().as_ptr().cast_const();
+            g.gui = gui;
+            g.alive = true;
+            g.created = true;
+            g.visible = true;
+            g.window = Some(window);
+        }
+        link
+    }
+
+    /// Runs `f` on a thread named "main" (`clap.gui` calls are main-thread only, and the link
+    /// checks): `Err` if it doesn't finish in time, rather than hanging the run; a panic in it
+    /// (a failed assertion) carries on as this thread's.
+    fn on_main_within(f: impl FnOnce() + Send + 'static) -> Result<(), &'static str> {
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let t = std::thread::Builder::new().name("main".into()).spawn(move || {
+            f();
+            let _ = done_tx.send(());
+        });
+        let Ok(t) = t else { return Err("no test thread") };
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = done.recv_timeout(std::time::Duration::from_secs(10)) {
+            return Err("the capture deadlocked with a nested call into the editor link");
+        }
+        if let Err(panic) = t.join() {
+            std::panic::resume_unwind(panic);
+        }
+        Ok(())
+    }
+
+    static PORTABLE_DESTROYS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn count_portable_destroy(_p: *const clap_plugin) {
+        PORTABLE_DESTROYS.fetch_add(1, Ordering::Relaxed);
+    }
+    static PORTABLE_GUI: clap_plugin_gui = counting_gui(count_portable_destroy);
+
+    /// A capture draws the window without the link's lock: the plugin's drawing may run a nested
+    /// event loop in which the editor is closed and the link served. Neither waits for the
+    /// capture, the GUI is destroyed only once the capture is done, and the capture says the
+    /// window closed rather than handing back its picture.
+    #[test]
+    fn a_close_from_inside_a_capture_is_finished_after_it() {
+        on_main_within(|| {
+            let link = open_link(&PORTABLE_GUI, hostwin::HostWindow::stand_in());
+            let shot = link.capture_with(|_| {
+                assert!(link.busy(), "a plugin let go of on another thread would be destroyed while its window is drawn");
+                link.close();
+                let _ = link.idle();
+                assert!(!link.is_open(), "a closed editor still reads as open");
+                assert_eq!(PORTABLE_DESTROYS.load(Ordering::Relaxed), 0, "the GUI was destroyed while its window was drawn");
+                Ok((1, 1, vec![0; 4]))
+            });
+            assert!(shot.is_err(), "a capture of a window closed meanwhile returned a picture");
+            assert_eq!(PORTABLE_DESTROYS.load(Ordering::Relaxed), 1, "the deferred close never destroyed the GUI");
+            assert!(link.lock().window.is_none(), "the host window outlived the close");
+            let _ = link.idle();
+            assert_eq!(PORTABLE_DESTROYS.load(Ordering::Relaxed), 1, "the GUI was destroyed twice");
+        })
+        .unwrap();
+    }
+
+    static KEPT_DESTROYS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn count_kept_destroy(_p: *const clap_plugin) {
+        KEPT_DESTROYS.fetch_add(1, Ordering::Relaxed);
+    }
+    static KEPT_GUI: clap_plugin_gui = counting_gui(count_kept_destroy);
+    static KEPT_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Stands in for the plugin's instance: dropping it kills the link, as `Instance::drop` does
+    /// before it destroys the plugin.
+    struct Dropped(Arc<GuiLink>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            KEPT_DROPS.fetch_add(1, Ordering::Relaxed);
+            self.0.kill();
+        }
+    }
+
+    /// The instance dropped from inside a capture (the plugin's nested event loop while it draws)
+    /// is kept, with its GUI and plugin, until the capture is done: the drawing never returns
+    /// into a destroyed plugin. Outside a capture it is dropped at once.
+    #[test]
+    fn an_instance_dropped_inside_a_capture_goes_after_it() {
+        on_main_within(|| {
+            let link = open_link(&KEPT_GUI, hostwin::HostWindow::stand_in());
+            let shot = link.capture_with(|_| {
+                assert!(link.keep_while_capturing(Dropped(link.clone())).is_none(), "the instance was dropped inside the capture");
+                assert_eq!(KEPT_DROPS.load(Ordering::Relaxed), 0, "the instance was dropped inside the capture");
+                assert_eq!(KEPT_DESTROYS.load(Ordering::Relaxed), 0, "the GUI was destroyed inside the capture");
+                Ok((1, 1, vec![0; 4]))
+            });
+            assert!(shot.is_err(), "a capture of a dropped plugin returned a picture");
+            assert_eq!(KEPT_DROPS.load(Ordering::Relaxed), 1, "the kept instance was never dropped");
+            assert_eq!(KEPT_DESTROYS.load(Ordering::Relaxed), 1, "the kept instance's GUI was never destroyed");
+            assert!(!link.lock().alive, "the kept instance never killed its link");
+            assert!(link.keep_while_capturing(()).is_some(), "an instance dropped outside a capture was kept");
+        })
+        .unwrap();
+    }
+
+    static AWAITED_DESTROYS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn count_awaited_destroy(_p: *const clap_plugin) {
+        AWAITED_DESTROYS.fetch_add(1, Ordering::Relaxed);
+    }
+    static AWAITED_GUI: clap_plugin_gui = counting_gui(count_awaited_destroy);
+
+    /// The instance dropped off the main thread while a capture draws the editor (closed from
+    /// inside the drawing) waits for the capture: the plugin is killed only after the drawing
+    /// returned, and the GUI is destroyed once, on the main thread, by the capture's deferred close.
+    #[test]
+    fn an_off_thread_drop_during_a_capture_waits_for_it() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        on_main_within(|| {
+            let link = open_link(&AWAITED_GUI, hostwin::HostWindow::stand_in());
+            let order = Arc::new(Mutex::new(Vec::new()));
+            let (entering_tx, entering) = channel();
+            let (killed_tx, killed) = channel();
+            let mut worker = None;
+            // Nothing in the drawing panics: a capture left running would leave a waiting kill
+            // blocked for ever. What it saw is checked once the capture is done.
+            let mut entered = false;
+            let mut killed_early = false;
+            let mut alive_while_drawn = false;
+            let shot = link.capture_with(|_| {
+                link.close();
+                let (dying, log) = (link.clone(), order.clone());
+                worker = Some(std::thread::spawn(move || {
+                    let _ = entering_tx.send(());
+                    dying.kill();
+                    log.lock().unwrap_or_else(PoisonError::into_inner).push("killed");
+                    let _ = killed_tx.send(());
+                }));
+                // The drop is under way while the window is still drawn...
+                entered = entering.recv_timeout(Duration::from_secs(4)).is_ok();
+                // ...and given time to finish, which a kill that doesn't wait would.
+                killed_early = killed.recv_timeout(Duration::from_millis(250)).is_ok();
+                alive_while_drawn = link.lock().alive;
+                order.lock().unwrap_or_else(PoisonError::into_inner).push("released");
+                Ok((1, 1, vec![0; 4]))
+            });
+            assert!(entered, "the drop never started while the window was drawn");
+            assert!(!killed_early && alive_while_drawn, "the plugin was killed while its window was drawn");
+            assert!(shot.is_err(), "a capture of an editor closed meanwhile returned a picture");
+            // A kill still waiting once the capture is done (never woken) fails here, not hangs.
+            assert!(killed.recv_timeout(Duration::from_secs(4)).is_ok(), "the drop was never woken after the capture");
+            if let Some(w) = worker {
+                w.join().expect("drop thread");
+            }
+            assert_eq!(
+                *order.lock().unwrap_or_else(PoisonError::into_inner),
+                ["released", "killed"],
+                "the off-thread drop didn't wait for the capture"
+            );
+            assert!(!link.lock().alive, "the drop never killed the link");
+            assert!(link.lock().window.is_none(), "the host window outlived the close");
+            let _ = link.idle();
+            assert_eq!(AWAITED_DESTROYS.load(Ordering::Relaxed), 1, "the GUI wasn't destroyed exactly once");
+        })
+        .unwrap();
+    }
+
+    /// A shown host window, on the main thread. (The first `ShowWindow` of a process may follow
+    /// how its launcher started it, hidden, instead: shown twice.)
+    #[cfg(windows)]
+    fn shown_window(title: &str) -> Result<hostwin::HostWindow, String> {
+        let window = hostwin::HostWindow::new(title, 160.0, 100.0)?;
+        window.raise();
+        window.raise();
+        Ok(window)
+    }
+
+    #[cfg(windows)]
+    unsafe extern "C" fn no_destroy_count(_p: *const clap_plugin) {}
+    #[cfg(windows)]
+    static UNCOUNTED_GUI: clap_plugin_gui = counting_gui(no_destroy_count);
+
+    /// A close from the title bar handled inside a capture (a nested event loop), with no `idle`
+    /// after it, hides the window: the capture reports the closed editor, as `is_open` does,
+    /// rather than its picture.
+    #[cfg(windows)]
+    #[test]
+    fn a_title_bar_close_inside_a_capture_is_reported() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_CLOSE};
+        on_main_within(|| {
+            let link = open_link(&UNCOUNTED_GUI, shown_window("capture title bar test").unwrap());
+            assert!(link.is_open(), "the editor isn't open to start with");
+            assert!(link.capture_with(|_| Ok((1, 1, vec![0; 4]))).is_ok(), "an open editor's picture was refused");
+            let shot = link.capture_with(|raw| {
+                // SAFETY: WM_CLOSE to our own live window, on its thread.
+                unsafe { SendMessageW(raw, WM_CLOSE, 0, 0) };
+                Ok((1, 1, vec![0; 4]))
+            });
+            assert!(!link.is_open(), "the title-bar close didn't close the editor");
+            assert!(shot.is_err(), "a capture of an editor closed meanwhile returned a picture");
+            link.close();
+        })
+        .unwrap();
+    }
+
+    /// The editor link the native capture test's child window calls into while it is drawn.
+    #[cfg(windows)]
+    static DRAWN_LINK: Mutex<Option<Arc<GuiLink>>> = Mutex::new(None);
+    #[cfg(windows)]
+    static DRAWS: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(windows)]
+    static NATIVE_DESTROYS: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(windows)]
+    unsafe extern "C" fn count_native_destroy(_p: *const clap_plugin) {
+        NATIVE_DESTROYS.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(windows)]
+    static NATIVE_GUI: clap_plugin_gui = counting_gui(count_native_destroy);
+
+    /// A plugin's child window that, asked to draw itself, closes the editor and serves the link
+    /// (as a plugin pumping a nested event loop while it draws lets the app do).
+    #[cfg(windows)]
+    unsafe extern "system" fn closing_child(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_ERASEBKGND, WM_PAINT, WM_PRINT, WM_PRINTCLIENT};
+        if matches!(msg, WM_PAINT | WM_PRINT | WM_PRINTCLIENT | WM_ERASEBKGND)
+            && let Some(link) = DRAWN_LINK.lock().unwrap_or_else(PoisonError::into_inner).take()
+        {
+            DRAWS.fetch_add(1, Ordering::Relaxed);
+            link.close();
+            let _ = link.idle();
+        }
+        // SAFETY: default handling of a message for the window it was sent to.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    /// The real capture (`PrintWindow`) of a real host window whose plugin child closes the
+    /// editor while it draws: no deadlock, the GUI and then the host window go once the capture
+    /// is done, and the capture reports the close.
+    #[cfg(windows)]
+    #[test]
+    fn a_native_capture_survives_a_close_while_the_plugin_draws() {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, IsWindow, RegisterClassExW, WNDCLASSEXW, WS_CHILD, WS_VISIBLE};
+        on_main_within(|| {
+            // Not shown: a window with no picture on screen (never shown, or hidden by the user's
+            // close until the next `idle`) is drawn by `PrintWindow` sending its windows WM_PAINT
+            // there and then, as plugins' own drawing. (A shown one is read from the compositor.)
+            let window = hostwin::HostWindow::new("capture close test", 160.0, 100.0).expect("host window");
+            let host = window.raw();
+            let class: Vec<u16> = "SoundCraftClapCaptureCloseTest".encode_utf16().chain(Some(0)).collect();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: 0,
+                lpfnWndProc: Some(closing_child),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                // SAFETY: null asks for this process's module handle.
+                hInstance: unsafe { GetModuleHandleW(std::ptr::null()) },
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class.as_ptr(),
+                hIconSm: std::ptr::null_mut(),
+            };
+            // SAFETY: a filled-in class whose strings outlive the call.
+            unsafe { RegisterClassExW(&wc) };
+            // SAFETY: the registered class, a child of our live host window.
+            let child = unsafe {
+                CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    WS_CHILD | WS_VISIBLE,
+                    0,
+                    0,
+                    160,
+                    100,
+                    window.parent(),
+                    std::ptr::null_mut(),
+                    GetModuleHandleW(std::ptr::null()),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!child.is_null(), "child window");
+            let link = open_link(&NATIVE_GUI, window);
+            *DRAWN_LINK.lock().unwrap_or_else(PoisonError::into_inner) = Some(link.clone());
+            let shot = link.capture();
+            assert_eq!(DRAWS.load(Ordering::Relaxed), 1, "the capture never had the plugin's window draw itself");
+            assert!(shot.is_err(), "a capture of a window closed meanwhile returned a picture");
+            assert_eq!(NATIVE_DESTROYS.load(Ordering::Relaxed), 1, "the deferred close never destroyed the GUI");
+            // SAFETY: `IsWindow` accepts any value.
+            assert_eq!(unsafe { IsWindow(host) }, 0, "the host window outlived the close");
+        })
+        .unwrap();
     }
 
     /// `gui.destroy` runs under the link's lock, and a nested event loop in it can ask whether the plugin may go.

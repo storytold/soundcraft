@@ -35,3 +35,9 @@ impl HostWindow {
 }
 
 pub fn resize(_window: *mut c_void, _w: f64, _h: f64) {}
+
+/// Capturing a host window (`window` from [`HostWindow::raw`]) isn't built on this system yet
+/// (see `PluginEditor::capture`).
+pub fn capture(_window: *mut c_void) -> Result<(u32, u32, Vec<u8>), String> {
+    Err(soundcraft_dsp::CAPTURE_UNSUPPORTED.into())
+}

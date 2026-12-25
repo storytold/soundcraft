@@ -159,6 +159,13 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             app.ui.status = format!("{}: {}", info.name, crate::localization::error_text(&e.to_string()));
                         }
                     }
+                    if open
+                        && crate::plugin_thumbnails::CAN_CAPTURE
+                        && ui.button(crate::localization::text("Capture Thumbnail")).clicked()
+                        && let Err(e) = app.run("ui.plugin_thumbnail", json!({"track": tid.0, "slot": slot_value(slot)}))
+                    {
+                        app.ui.say(crate::localization::error_text(&e));
+                    }
                 }
             });
             if instrument && soundcraft_mix::is_third_party(&ins.plugin) {

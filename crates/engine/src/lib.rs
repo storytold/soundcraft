@@ -29,6 +29,7 @@ pub use io::managed;
 pub mod no_input;
 pub mod plugin_catalog;
 pub mod plugin_scan;
+pub mod plugin_thumbnails;
 pub mod record_safe;
 pub mod score;
 mod selection_repeat;
@@ -985,6 +986,11 @@ impl Engine {
         self.plugin_marks.sync_saved_folders();
         disk_cache::load(dir);
         self.settings_dir = Some(dir.to_path_buf());
+    }
+
+    /// The settings folder given to [`Engine::set_settings_dir`], when there is one.
+    pub fn settings_dir(&self) -> Option<&std::path::Path> {
+        self.plugin_marks.dir()
     }
 
     /// Changes `plugins.*` commands (and inserts, which note recent plugins) have made through this engine, and the

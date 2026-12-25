@@ -628,10 +628,14 @@ impl Drop for Hosted {
     fn drop(&mut self) {
         // SAFETY: taken once, here, and `self.inst` is not used again.
         let inst = unsafe { ManuallyDrop::take(&mut self.inst) };
-        // (else it goes here and now)
-        if !super::window::on_main_thread() && inst.editor.leave_for_main(self.made_on_ui) {
+        if super::window::on_main_thread() {
+            // (after the capture of its editor's window, when dropped from inside one)
+            let link = Arc::clone(&inst.editor);
+            drop(link.keep_while_capturing(inst));
+        } else if inst.editor.leave_for_main(self.made_on_ui) {
             dropped().push(inst);
         }
+        // (else it goes here and now)
     }
 }
 
