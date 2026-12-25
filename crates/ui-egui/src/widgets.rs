@@ -986,7 +986,7 @@ pub fn surround_panner(
     if div > 0.01 {
         painter.circle(pp, 5.0 + div * half, colours.spread, Stroke::new(1.0, colours.spread_edge));
     }
-    painter.circle(pp, 5.0, t.counter_text, Stroke::new(1.0, Color32::BLACK));
+    painter.circle(pp, 5.0, colours.puck, Stroke::new(1.0, Color32::BLACK));
     if resp.has_focus() || depth.has_focus() {
         focus_ring(ui.painter(), r);
     }
@@ -1013,7 +1013,7 @@ pub fn surround_panner(
         ui.painter().rect_filled(
             Rect::from_min_max(track.min, pos2(track.min.x + track.width() * v.clamp(0.0, 1.0), track.max.y)),
             1.0,
-            t.counter_text,
+            colours.puck,
         );
         let mut pointer = None;
         if sresp.double_clicked() {

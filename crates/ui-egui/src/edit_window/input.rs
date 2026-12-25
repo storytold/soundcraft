@@ -89,7 +89,7 @@ fn clip_gain_popup(ctx: &egui::Context, fader_bottom: Pos2, pos: f32) {
     let cap = Rect::from_center_size(pos2(track.center().x, track.max.y - CLIP_FADER_TRAVEL * pos), vec2(22.0, 9.0));
     p.rect(cap, 2.0, c.fader_cap, Stroke::new(1.0, c.fader_cap_edge), StrokeKind::Inside);
     let db = crate::widgets::clip_gain_from_pos(pos);
-    p.text(pos2(panel.center().x, panel.min.y + 12.0), Align2::CENTER_CENTER, format!("{db:+.1}"), regular(10.5), t.counter_text);
+    p.text(pos2(panel.center().x, panel.min.y + 12.0), Align2::CENTER_CENTER, format!("{db:+.1}"), regular(10.5), c.text);
 }
 
 /// What a lane interaction knows before it hit-tests: the lane, the session and the press point.

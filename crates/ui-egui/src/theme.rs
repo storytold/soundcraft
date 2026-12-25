@@ -183,6 +183,8 @@ pub struct Tokens {
     pub playback: Color32,
     pub solo: Color32,
     pub mute: Color32,
+    /// The name of a muted send, on its slot.
+    pub muted_send: Color32,
     pub rec: Color32,
     pub input: Color32,
     pub auto_read: Color32,
@@ -324,14 +326,15 @@ impl ReadoutColours {
 /// The colours of the surround panner and of the Renderer window's room, which are dark in both modes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurroundColours {
-    /// The panner: its ground, edge and grid, the mark for the front, ear-level and height speakers, the spread round
-    /// the puck and its edge, and the rails of the sliders below.
+    /// The panner: its ground, edge and grid, the mark for the front, ear-level and height speakers, the puck, the
+    /// spread round it and its edge, and the rails of the sliders below.
     pub panner: Color32,
     pub panner_edge: Color32,
     pub panner_grid: Color32,
     pub front: Color32,
     pub speaker_mark: Color32,
     pub height_mark: Color32,
+    pub puck: Color32,
     pub spread: Color32,
     pub spread_edge: Color32,
     pub rail: Color32,
@@ -358,6 +361,7 @@ impl SurroundColours {
         front: Color32::from_rgb(90, 110, 130),
         speaker_mark: Color32::from_rgb(170, 170, 176),
         height_mark: Color32::from_rgb(150, 150, 170),
+        puck: Color32::from_rgb(104, 220, 120),
         spread: Color32::from_rgba_unmultiplied_const(80, 160, 230, 28),
         spread_edge: Color32::from_rgb(70, 130, 190),
         rail: Color32::from_rgb(24, 26, 30),
@@ -373,8 +377,8 @@ impl SurroundColours {
         object_text: Color32::from_rgb(240, 200, 120),
     };
 
-    /// The same as Dark: they are dark in both modes.
-    pub const LIGHT: SurroundColours = Self::DARK;
+    /// The same as Dark, but for the puck: they are dark in both modes.
+    pub const LIGHT: SurroundColours = SurroundColours { puck: Color32::from_rgb(18, 108, 40), ..Self::DARK };
 
     /// A speaker's colour at `level`, 0 to 1.
     pub fn speaker_at(&self, level: f32) -> Color32 {
@@ -677,6 +681,7 @@ impl Tokens {
         playback: Color32::from_rgb(140, 140, 142),
         solo: Color32::from_rgb(222, 196, 52),
         mute: Color32::from_rgb(232, 148, 40),
+        muted_send: Color32::from_rgb(232, 148, 40),
         rec: Color32::from_rgb(214, 52, 46),
         input: Color32::from_rgb(70, 170, 90),
         auto_read: Color32::from_rgb(136, 226, 150),
@@ -802,6 +807,7 @@ impl Tokens {
         playback: Color32::from_rgb(110, 113, 119),
         solo: Color32::from_rgb(178, 145, 20),
         mute: Color32::from_rgb(194, 106, 22),
+        muted_send: Color32::from_rgb(194, 106, 22),
         rec: Color32::from_rgb(190, 42, 38),
         input: Color32::from_rgb(45, 126, 64),
         auto_read: Color32::from_rgb(16, 92, 34),
@@ -1067,10 +1073,28 @@ fn steps_for(text: Color32, surface: Color32) -> Tokens {
     if is_light_under(text, surface) { Tokens::LIGHT } else { Tokens::DARK }
 }
 
+/// A button's face beside the picked Panel colour of `t`: dim text reads on it, and it stands out from the panels and
+/// the windows, as far as SoundCraft's own (`base`) does or 1.1 to 1. Where there is no room for that away from the
+/// text, as on a white panel, it moves toward it.
+fn button_beside(t: &Tokens, base: &Tokens) -> Color32 {
+    let (ink, face) = (t.text_dim, beside(t.panel_bg, base.panel_bg, base.button));
+    let goal = contrast_ratio(ink, t.panel_bg).min(4.5);
+    let grounds = [(t.panel_bg, base.panel_bg), (t.panel_bg2, base.panel_bg2)];
+    let reads = |c: Color32| [c, crate::widgets::shade(c, KEY_TOP)].iter().all(|bg| contrast_ratio(ink, *bg) >= goal);
+    let shows = |c: Color32| grounds.iter().all(|(on, own)| contrast_ratio(c, *on) >= contrast_ratio(base.button, *own).min(1.1));
+    let (away, toward) = if contrast_ratio(ink, Color32::BLACK) > contrast_ratio(ink, Color32::WHITE) {
+        (Color32::BLACK, Color32::WHITE)
+    } else {
+        (Color32::WHITE, Color32::BLACK)
+    };
+    let moved = |end: Color32| (0..=60u8).map(move |i| face.lerp_to_gamma(end, f32::from(i) / 100.0));
+    moved(away).chain(moved(toward)).find(|c| reads(*c) && shows(*c)).unwrap_or_else(|| readable([face], ink, t.panel_bg, KEY_TOP)[0])
+}
+
 /// `theme` with buttons and text fields in a shade of a picked Panel colour. They are craft-theme tokens the
 /// customization window doesn't offer, so they are pinned here, where craft-ui's widgets get them too. A mode whose
 /// Panel colour is SoundCraft's own stays exactly as it is.
-fn controls_follow_panel(mut theme: ThemeDef) -> ThemeDef {
+pub(crate) fn controls_follow_panel(mut theme: ThemeDef) -> ThemeDef {
     for (mode, table) in [(Mode::Dark, Tokens::DARK), (Mode::Light, Tokens::LIGHT)] {
         let (t, _) = resolve_palette(&theme, mode);
         if t.panel_bg == table.panel_bg {
@@ -1078,7 +1102,8 @@ fn controls_follow_panel(mut theme: ThemeDef) -> ThemeDef {
         }
         let base = steps_for(t.text, t.panel_bg);
         let step = |ours| beside(t.panel_bg, base.panel_bg, ours);
-        let [button, hover] = readable([base.button, base.button_hi].map(step), t.text_dim, t.panel_bg, KEY_TOP);
+        let button = button_beside(&t, &base);
+        let [hover] = readable([step(base.button_hi)], t.text, t.panel_bg, KEY_TOP);
         let [field] = readable([step(base.slot_bg)], t.text_dim, t.panel_bg, 0.0);
         for (token, color) in [
             (ColorToken::SurfaceControl, button),
@@ -1106,6 +1131,7 @@ fn surfaces_follow_panel(t: &mut Tokens) {
     [t.slot_face[0], t.slot_face[1], t.slot_empty, t.slot_well] = readable([top, bottom, base.slot_empty, base.slot_well].map(step), dim, panel, 0.0);
     t.slot_bypassed = readable(base.slot_bypassed, text, panel, 0.0);
     t.slot_mark = legible(base.slot_mark, &[t.slot_face[0], t.slot_face[1], t.slot_empty], 3.0);
+    t.muted_send = legible(base.mute, &t.slot_face, 4.5);
     // The automation mode is written on the button that picks it.
     let picker = [t.slot_face[0], t.slot_face[1], t.button];
     [t.auto_read, t.auto_write, t.auto_touch, t.auto_latch] =
@@ -1125,6 +1151,7 @@ fn surfaces_follow_panel(t: &mut Tokens) {
     [t.counter_off, t.mode_off] = [base.counter_off, base.mode_off].map(step);
     t.counter_text = legible(base.counter_text, &[t.counter_bg, t.big_counter_bg], 4.5);
     t.counter_label = legible(base.counter_label, &[t.counter_bg], 4.5);
+    t.eq_bands = base.eq_bands.map(|c| legible(c, &[t.slot_bg, t.panel_bg], 3.0));
     t.mode_off_text = legible(base.mode_off_text, &[t.counter_off, t.mode_off].map(|c| crate::widgets::shade(c, KEY_TOP)), 4.5);
 }
 
@@ -1586,6 +1613,8 @@ mod tests {
             ("hint in a text field", t.text_dim, t.slot_bg),
             ("insert", t.text, t.slot_face[0]),
             ("insert's lower half", t.text, t.slot_face[1]),
+            ("muted send", t.muted_send, t.slot_face[0]),
+            ("muted send's lower half", t.muted_send, t.slot_face[1]),
             ("bypassed insert", t.text, t.slot_bypassed[0]),
             ("empty slot's letter", t.text_dim, t.slot_empty),
             ("ruler number", t.ruler_text, t.ruler_bg),
@@ -2355,6 +2384,20 @@ mod tests {
             let t = Tokens { panel_bg: panel, panel_bg2: panel, slot_bg: panel, text, ..Tokens::DARK };
             let edge = control_edge(&visuals(&t, false));
             assert!(contrast_ratio(edge, panel) >= 3.0, "{edge:?} on {panel:?} with {text:?} text");
+        }
+    }
+
+    #[test]
+    fn a_button_stands_out_from_a_picked_panel_and_in_a_window() {
+        for (mode, panel) in [(Mode::Dark, "#262626"), (Mode::Dark, "#2d2d2e"), (Mode::Dark, "#322846"), (Mode::Light, "#ffffff")] {
+            let color = crate::look::parse_color(panel).unwrap();
+            for picks in [&[(ColorToken::SurfacePanel, color)][..], &[(ColorToken::SurfacePanel, color), (ColorToken::SurfaceRaised, color)]] {
+                let (t, _) = picked(mode, picks);
+                for (what, on) in [("panel", t.panel_bg), ("window", t.panel_bg2)] {
+                    let ratio = contrast_ratio(t.button, on);
+                    assert!(ratio >= 1.09, "{panel} in {mode:?}: a button in a {what} is {ratio:.2}");
+                }
+            }
         }
     }
 }

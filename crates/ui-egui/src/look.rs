@@ -402,7 +402,7 @@ fn set_color(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     }
     let look = &app.ui.custom_look;
     // Not refused: a pair below its minimum is the user's call. Said, so an agent can tell the user too.
-    let theme = theme_with(crate::theme::builtin_theme(), look);
+    let theme = crate::theme::controls_follow_panel(theme_with(crate::theme::builtin_theme(), look));
     let warnings = new_warnings(mode, failing_pairs(&resolve(&theme, mode)));
     let warnings: Vec<Value> = warnings_for(token, &warnings)
         .map(|(other, w)| json!({"with": other.path(), "ratio": (w.ratio * 100.0).round() / 100.0, "minimum": w.minimum}))
