@@ -125,6 +125,34 @@ fn run_and_script_reuse_unchanged_plugin_scans_across_processes() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// A plugin that crashes when it is added fails that one command, which says so, not the program.
+#[test]
+fn adding_a_plugin_that_crashes_is_an_error_that_names_it() {
+    let dir = sandbox("crashing-plugin");
+    let add = |plugin: &str| {
+        let out = Command::new(crate::common::soundcraft_cli_binary())
+            .current_dir(&dir)
+            .env("SOUNDCRAFT_CONFIG_DIR", &dir)
+            .env("SOUNDCRAFT_NO_PREFS", "0")
+            // Windows: not this machine's own plugins as well.
+            .env("COMMONPROGRAMFILES", &dir)
+            .env("LOCALAPPDATA", &dir)
+            .env("CLAP_PATH", crate::clap_fixture::fixture_dir())
+            .env("PLUGIN_FIXTURE_CRASH", "1")
+            .args(["run", "--cmd", &format!(r#"track.new={{"kind":"instrument","instrument":"{plugin}"}}"#)])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (code, said) = add("clap:org.soundcraft.test.synth");
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("org.soundcraft.test.synth") && said.contains("crashed") && !said.contains("unknown plugin"), "{said}");
+    let (_, said) = add("clap:org.soundcraft.test.gain");
+    assert!(said.contains("is not an instrument"), "one that works is described: {said}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The sample rate of the WAV `name` in `dir`.
 fn rate_of(dir: &Path, name: &str) -> u32 {
     craft_audio::probe(&std::fs::read(dir.join(name)).unwrap(), None).unwrap().sample_rate

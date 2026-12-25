@@ -8,7 +8,7 @@ use serde_json::Value;
 /// Starts the bounce `file.bounce_mix` runs for `params`; [`step`] renders it. False when something
 /// else has to finish first, so the Bounce dialog can stay open with its settings.
 pub fn start(app: &mut SoundApp, params: &Value) -> bool {
-    if app.bounce.is_some() {
+    if under_way(app) {
         app.ui.say(crate::localization::text("A bounce is already running").into());
         return false;
     }
@@ -28,12 +28,24 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
         app.ui.say(crate::localization::text("An import is using that file: wait for it to finish, or cancel it").to_owned());
         return false;
     }
+    let later = params.clone();
+    let file = params.get("path").and_then(Value::as_str).unwrap_or_default().into();
+    if app.bounce_after_picks(file, move |app| {
+        start(app, &later);
+    }) {
+        return true;
+    }
     app.take_editor_edits_for_export();
     match soundcraft_engine::cmd::bounce_job(&app.export_engine(), params) {
         Ok(job) => app.bounce = Some(job.with_background_publication()),
         Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
     }
     true
+}
+
+/// Whether a bounce renders, or waits for a plugin picked before it that is still being tried.
+pub(crate) fn under_way(app: &SoundApp) -> bool {
+    app.bounce.is_some() || app.waiting_bounce().is_some()
 }
 
 /// Renders the running bounce for a moment. Called from `logic`, which eframe keeps calling while
@@ -64,6 +76,11 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
         app.ui.say(crate::localization::text("Finish or cancel the bounce before recording").to_owned());
         return;
     }
+    // The window goes on while a helper process tries a plugin of the session, and then the bounce has it.
+    if waiting_for(job).is_some() {
+        ctx.request_repaint_after_secs(0.1);
+        return;
+    }
     let mut succeeded = false;
     let status = match job.step_for_live_session(slice(), &app.engine) {
         Ok(None) => {
@@ -82,10 +99,12 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
                 done.peak_db,
                 done.lufs
             );
-            let missing: Vec<(&str, &str)> = done.missing_audio.iter().map(|m| (m.audio.as_str(), m.track.as_str())).collect();
+            let audio: Vec<(&str, &str)> = done.missing_audio.iter().map(|m| (m.audio.as_str(), m.track.as_str())).collect();
+            let missing: Vec<(&str, &str)> = done.missing_plugins.iter().map(|m| (m.plugin.as_str(), m.track.as_str())).collect();
             let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();
             // First, so a narrow window doesn't cut it off.
-            [missing_audio(&missing), failed_plugins(&failed), Some(bounced)].into_iter().flatten().collect::<Vec<_>>().join(" ")
+            let said = [missing_audio(&audio), missing_plugins(&missing), failed_plugins(&failed), Some(bounced)];
+            said.into_iter().flatten().collect::<Vec<_>>().join(" ")
         }
         Err(e) => crate::localization::error_text(&e.to_string()),
     };
@@ -145,11 +164,35 @@ pub(crate) fn publication_command(app: &mut SoundApp, id: &str) -> Option<Result
     }
     // Refuse a new recording request while rendering, before it can enter the transport queue.
     // A request already in the queue is still protected by the check in `step`.
-    if id == "transport.record" && app.bounce.is_some() {
+    if id == "transport.record" && under_way(app) {
         app.ui.say(crate::localization::text("Finish or cancel the bounce before recording").to_owned());
         return Some(Err(app.ui.status.clone()));
     }
     None
+}
+
+/// The name of the plugin a bounce that hasn't begun to render waits for.
+fn waiting_for(job: &soundcraft_engine::io::Bounce) -> Option<String> {
+    if job.progress() > 0.0 { None } else { crate::app::trying_in(job.session()) }
+}
+
+/// Says that a render went out without the plugins (name, track) that could not be loaded.
+fn missing_plugins(missing: &[(&str, &str)]) -> Option<String> {
+    match missing {
+        [] => None,
+        [(name, track)] => {
+            Some(crate::localized_format!("{name} on {track} could not be loaded, so the result is without it.", name = name, track = track))
+        }
+        many => {
+            let names: Vec<String> =
+                many.iter().map(|(name, track)| crate::localized_format!("{name} on {track}", name = name, track = track)).collect();
+            Some(crate::localized_format!(
+                "{count} plugins could not be loaded, so the result is without them: {names}.",
+                count = many.len(),
+                names = names.join(", ")
+            ))
+        }
+    }
 }
 
 /// The status line about plugins (each with its track) that dropped out of a bounce or a Commit.
@@ -205,9 +248,10 @@ pub(crate) fn explain_what_is_missing(app: &mut SoundApp, reply: &Value) {
         let all = reply[list].as_array().into_iter().flatten();
         all.filter_map(|x| Some((x[name].as_str()?, x["track"].as_str()?))).collect()
     };
-    let missing = missing_audio(&listed("missing_audio", "audio"));
+    let audio = missing_audio(&listed("missing_audio", "audio"));
+    let missing = missing_plugins(&listed("missing_plugins", "plugin"));
     let failed = failed_plugins(&listed("failed_plugins", "plugin"));
-    let status: Vec<String> = [missing, failed].into_iter().flatten().collect();
+    let status: Vec<String> = [audio, missing, failed].into_iter().flatten().collect();
     if !status.is_empty() {
         app.ui.say(status.join(" "));
     }
@@ -218,13 +262,14 @@ pub(crate) fn explain_what_is_missing(app: &mut SoundApp, reply: &Value) {
 /// that is read waits for an answer. True when refused; the status line says why.
 pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
     let opening = app.opening.busy() || (app.remote_request && app.opening.pending());
-    if let Some(job) = &app.bounce {
-        let message = if job.is_publishing() { "Wait for the bounce to finish publishing" } else { "Finish or cancel the bounce first" };
+    let bouncing = under_way(app);
+    if bouncing {
+        let message = if publishing(app) { "Wait for the bounce to finish publishing" } else { "Finish or cancel the bounce first" };
         app.ui.say(crate::localization::text(message).into());
     } else if opening {
         app.ui.say(crate::opening::wait_for_it().into());
     }
-    app.bounce.is_some() || opening
+    bouncing || opening
 }
 
 /// Whether to render another block in this call: for 30 ms.
@@ -244,15 +289,22 @@ fn slice() -> impl FnMut() -> bool {
     }
 }
 
-/// Shows how far the running bounce got, with Cancel (or Esc).
+/// Shows how far the bounce under way got, with Cancel (or Esc).
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
-    let Some(job) = &app.bounce else { return };
-    let publishing = job.is_publishing();
+    let trying = |id: &str| crate::localized_format!("Trying {name} before its first use", name = soundcraft_engine::cmd::hosted_plugin_name(id));
+    let (publishing, progress, name, state) = if let Some(job) = &app.bounce {
+        let name = job.path().file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let state = waiting_for(job).map_or_else(|| format!("{:.0}%", job.progress() * 100.0), |id| trying(&id));
+        (job.is_publishing(), job.progress(), name, state)
+    } else if let Some((plugin, file)) = app.waiting_bounce() {
+        (false, 0.0, file.file_name().unwrap_or_default().to_string_lossy().into_owned(), trying(plugin))
+    } else {
+        return;
+    };
     let mut cancel = !publishing && crate::framework::escape_pressed(ctx);
     egui::Modal::new(egui::Id::unique("bounce_progress")).show(ctx, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
         ui.set_width(320.0);
-        let name = job.path().file_name().unwrap_or_default().to_string_lossy();
         let heading = if publishing {
             crate::localized_format!("Publishing {name}", name = name)
         } else {
@@ -263,15 +315,16 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             ui.spinner();
             ui.label(crate::localization::text("Writing the finished file"));
         } else {
-            ui.add(egui::ProgressBar::new(job.progress()));
+            ui.add(egui::ProgressBar::new(progress));
             ui.horizontal(|ui| {
                 cancel |= ui.button(crate::localization::text("Cancel")).clicked();
-                ui.label(egui::RichText::new(format!("{:.0}%", job.progress() * 100.0)).color(Tokens::current().text_dim));
+                ui.label(egui::RichText::new(state).color(Tokens::current().text_dim));
             });
         }
     });
     if cancel {
         app.bounce = None;
+        app.cancel_waiting_bounce();
         app.ui.status = crate::localization::text("Bounce cancelled").into();
     }
 }

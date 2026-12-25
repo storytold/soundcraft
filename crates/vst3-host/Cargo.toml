@@ -49,6 +49,10 @@ name = "editor_main_thread"
 harness = false
 
 [[test]]
+name = "first_use"
+harness = false
+
+[[test]]
 name = "module_exit"
 harness = false
 

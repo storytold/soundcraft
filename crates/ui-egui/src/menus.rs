@@ -630,6 +630,7 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
     } else {
         match id {
             Some("setup.preferences") => preferences_menu_enabled(app),
+            Some("edit.undo") if app.undo_takes_back_pick() => true,
             Some(CLIP_GAIN_DIALOG_COMMAND) => crate::dialogs::selected_audio_clip(&app.engine).is_some(),
             Some(i)
                 if i.starts_with("window.")
@@ -829,6 +830,7 @@ pub(crate) fn track_activation_label(session: &Session, targets: impl IntoIterat
 pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
     let e = &app.engine;
     match id? {
+        "edit.undo" if app.undo_takes_back_pick() => Some(crate::localization::text("Stop Waiting for the Plugin").into()),
         "edit.undo" => Some(e.undo_label().map_or_else(
             || crate::localization::text("Can't Undo").into(),
             |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)),
@@ -870,6 +872,8 @@ pub fn refuse_while_recording(app: &mut SoundApp, id: &str) -> Option<String> {
 /// Menu-style invocation: may open a dialog. A command that waits for the take being recorded is refused
 /// ([`refuse_while_recording`]); a caller that reports to someone checks that first.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
+    // The macOS menu bar comes here outside an update: the window never stands still for a plugin's try.
+    let _no_wait = soundcraft_mix::TryWaiting::set(false);
     // The native application menu is still accessible during publication. Treat its
     // Quit like a window close, deferring the ordinary save decision until success.
     if id == "app.quit" && crate::bounce::defer_close(app) {
@@ -916,7 +920,9 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         return;
     }
     let params = params_for(path, id);
-    let _ = crate::dialogs::run_or_ask(app, id, params);
+    if !crate::dialogs::ask_to_save(app, id, &params) {
+        app.run_chosen(id, params);
+    }
 }
 
 /// The Time Operations window on `op`: nothing changes until Apply is pressed.

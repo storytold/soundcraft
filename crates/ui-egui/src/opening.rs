@@ -937,4 +937,27 @@ mod tests {
         assert!(s.track_by_name("Kick").is_some());
         assert!(s.sources.iter().any(|x| x.name.contains("extra")), "the file did not follow the session");
     }
+
+    /// Revert to Saved reads the session away from the window, from the menu and by a key it was given.
+    #[test]
+    fn revert_is_read_away_from_the_window() {
+        let saved = Saved::new("revert");
+        for by_key in [false, true] {
+            let mut app = app();
+            app.run("session.open", json!({"path": saved.song()})).unwrap();
+            app.ui.shortcuts.set("session.revert", Some("Cmd+Alt+F9")).unwrap();
+            // A cancelled read that hasn't ended: the next one waits for it.
+            let (_tx, rx) = std::sync::mpsc::channel();
+            app.opening.stopping.push(rx);
+            let mut h = harness(app);
+            h.run_steps(2);
+            if by_key {
+                h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::F9);
+            } else {
+                crate::menus::invoke_menu(h.state_mut(), "session.revert", "File > Revert to Saved...");
+            }
+            h.run_steps(2);
+            assert!(h.state().opening.busy(), "by a key: {by_key}");
+        }
+    }
 }

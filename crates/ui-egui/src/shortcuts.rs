@@ -631,7 +631,7 @@ fn registered(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool 
 fn run_shortcut(app: &mut SoundApp, id: &str) {
     if !edit_open_midi_clip(app, id) && !crate::menus::invoke_shortcut_dialog(app, id) {
         // A key bound to Revert to Saved reads the session on a worker, like its menu entry.
-        let _ = crate::opening::run(app, id, json!({}));
+        app.run_chosen(id, json!({}));
     }
 }
 
@@ -1128,7 +1128,7 @@ fn cycle_edit_mode(app: &mut SoundApp) {
 }
 
 /// Single-key commands. Returns true when `key` was handled.
-fn commands_focus(app: &mut SoundApp, key: Key, shift: bool) -> bool {
+pub(crate) fn commands_focus(app: &mut SoundApp, key: Key, shift: bool) -> bool {
     let id = match key {
         Key::Z if shift => "edit.redo",
         Key::P if shift => "edit.extend_selection_up",
@@ -1177,7 +1177,7 @@ fn commands_focus(app: &mut SoundApp, key: Key, shift: bool) -> bool {
         _ => return false,
     };
     if !edit_open_midi_clip(app, id) {
-        let _ = app.run(id, json!({}));
+        app.run_chosen(id, json!({}));
     }
     true
 }

@@ -43,6 +43,7 @@ use clap_sys::process::*;
 use clap_sys::stream::*;
 use clap_sys::version::CLAP_VERSION;
 use std::ffi::{CStr, c_char, c_void};
+use std::io::Write;
 
 struct Features<const N: usize>([*const c_char; N]);
 unsafe impl<const N: usize> Sync for Features<N> {}
@@ -735,6 +736,37 @@ unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *co
     }
 }
 
+/// While the variable `named` names a file, takes a minute, and that file grows as long as the process lives.
+fn hang(named: &str) {
+    if let Some(path) = std::env::var_os(named) {
+        let mut beat = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture beat");
+        for _ in 0..1200 {
+            beat.write_all(b".").expect("fixture beat");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+/// For the tests of plugins tried in a helper process: a process that makes a plugin adds its process id to the
+/// file `PLUGIN_FIXTURE_LOG` names, and the synth crashes the process making it while `PLUGIN_FIXTURE_CRASH` is set.
+/// While `PLUGIN_FIXTURE_GATE` names a file that isn't there, making a plugin waits for it (a helper is ended after a while).
+/// While `PLUGIN_FIXTURE_HANG` is set, making a plugin hangs (see [`hang`]). Loading the file does with `PLUGIN_FIXTURE_LOAD_HANG`.
+fn note_made(synth: bool) {
+    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_LOG") {
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture log");
+        writeln!(log, "{}", std::process::id()).expect("fixture log");
+    }
+    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_GATE") {
+        while !std::path::Path::new(&path).exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    hang("PLUGIN_FIXTURE_HANG");
+    if synth && std::env::var_os("PLUGIN_FIXTURE_CRASH").is_some() {
+        std::process::abort();
+    }
+}
+
 unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const clap_host, id: *const c_char) -> *const clap_plugin {
     let id = unsafe { CStr::from_ptr(id) };
     let reporter = id == c"org.soundcraft.test.reporter" || id == c"org.soundcraft.test.reporter-synth";
@@ -763,6 +795,7 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
     } else {
         return std::ptr::null();
     };
+    note_made(synth);
     let b = Box::new(Fx {
         plugin: clap_plugin {
             desc,
@@ -810,6 +843,7 @@ static FACTORY: clap_plugin_factory =
     clap_plugin_factory { get_plugin_count: Some(factory_count), get_plugin_descriptor: Some(factory_desc), create_plugin: Some(factory_create) };
 
 unsafe extern "C" fn entry_init(_path: *const c_char) -> bool {
+    hang("PLUGIN_FIXTURE_LOAD_HANG");
     true
 }
 unsafe extern "C" fn entry_deinit() {}
