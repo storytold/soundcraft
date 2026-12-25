@@ -2398,9 +2398,15 @@ fn bake_volume_into_clip(c: &mut soundcraft_model::Clip, lane: &soundcraft_model
     let env_db = |at: i64| env.db(at);
     let rel0 = rel(sel0);
     let rel1 = rel(sel1);
+    // A selection that reaches the clip's end keeps the points an end trim has hidden past it, as one from the clip's
+    // start keeps those a start trim has hidden before it.
+    let hidden_after = old_env.last().is_some_and(|p| p.0 > c.length);
     // Later writes win, so the selection anchors replace any point they land on.
-    let mut pts: Vec<(i64, f32)> = old_env.iter().copied().filter(|&(at, _)| at < rel0.saturating_sub(1) || (sel1 < c.end() && at > rel1)).collect();
-    if rel0 > 0 {
+    let mut pts: Vec<(i64, f32)> =
+        old_env.iter().copied().filter(|&(at, _)| at < rel0.saturating_sub(1) || ((sel1 < c.end() || hidden_after) && at > rel1)).collect();
+    // A selection from the clip's start still anchors the points a start trim has hidden before it, so the new level
+    // at the edge doesn't bend the line they make.
+    if rel0 > 0 || old_env.first().is_some_and(|p| p.0 < 0) {
         pts.push((rel0 - 1, env_db(rel0 - 1)));
     }
     pts.push((rel0, env_db(rel0) + delta(sel0)));
@@ -2416,7 +2422,7 @@ fn bake_volume_into_clip(c: &mut soundcraft_model::Clip, lane: &soundcraft_model
         let at = rel(sel1 - 1);
         pts.push((at, env_db(at) + delta(sel1 - 1)));
     }
-    if sel1 < c.end() {
+    if sel1 < c.end() || hidden_after {
         pts.push((rel1, env_db(rel1)));
     }
     pts.sort_by_key(|p| p.0);
