@@ -630,6 +630,9 @@ pub struct Engine {
     /// The host searches for missing recordings in the background after opening a session.
     #[cfg(any(unix, windows))]
     pub defer_catalog: bool,
+    /// What plugins were doing when an earlier run ended without quitting (`plugins.last_crash`). The desktop
+    /// app fills it at launch.
+    pub plugin_crashes: Vec<soundcraft_dsp::plugin_activity::Note>,
     doc: Arc<Session>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
@@ -880,6 +883,7 @@ impl Engine {
             catalog_index: None,
             #[cfg(any(unix, windows))]
             defer_catalog: false,
+            plugin_crashes: Vec::new(),
             saved: Arc::clone(&doc),
             doc,
             undo: Vec::new(),
@@ -1663,6 +1667,12 @@ impl Engine {
             R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => false,
             _ => recording,
         })
+    }
+
+    /// Whether a take runs that a request already waiting for the host ends, such as a Stop. Until the host has run
+    /// it, [`Self::blocked_while_recording`] still refuses commands.
+    pub fn take_is_ending(&self) -> bool {
+        self.transport.recording && !self.records_on()
     }
 
     /// Whether going to the document `to` would take away a track or change its active playlist.

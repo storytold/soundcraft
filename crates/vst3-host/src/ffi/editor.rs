@@ -7,6 +7,7 @@ use super::{
     Arc, Class, ComPtr, ComWrapper, IComponentTrait, IEditControllerTrait, IPlugFrameTrait, IPlugViewTrait, Mutex, Ordering, PoisonError,
     STATE_MAGIC, c_void, ok, param_text_fits, read_c16, sb, sv, window, write_c16,
 };
+use soundcraft_dsp::plugin_activity::{Action, note};
 
 // ---- editor (IPlugView) --------------------------------------------------------------------
 
@@ -139,6 +140,8 @@ pub(super) struct EditorInner {
     /// The editor was closed while the view was inside a call negotiating a user resize: it is
     /// torn down once that call returns (by the next `idle`).
     pub(super) closing: bool,
+    /// The plugin's name, for the note that its view is being taken away.
+    pub(super) title: String,
 }
 
 /// The link between an instance and its editor and state handles. The instance may process on
@@ -216,6 +219,7 @@ impl EditorLink {
         }
         let platform = window::PLATFORM_TYPE.ok_or_else(|| "VST3 editors are not hosted on this platform yet".to_string())?;
         let mut g = self.lock();
+        g.title = title.to_owned();
         if g.window.as_ref().is_some_and(|w| w.is_open()) && !g.closing {
             if let Some(w) = &g.window {
                 w.raise();
@@ -298,6 +302,7 @@ impl EditorLink {
     }
 
     fn teardown(g: &mut EditorInner) {
+        let _activity = g.view.is_some().then(|| note(crate::FORMAT, &g.title, Action::CloseWindow));
         g.closing = false;
         // No more user resizes reach the view once it is being removed.
         if let Some(f) = &g.frame {
