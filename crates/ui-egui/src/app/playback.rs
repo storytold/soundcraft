@@ -5,6 +5,16 @@ use super::{Gesture, MainWindow, MeterDisplay, Range, Samples, SoundApp, TrackId
 /// How long Stop and Record wait for the autosave to write the plan of a take waiting to be placed.
 const WAITING_TAKE_SAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// What Stop's notice about a take it couldn't read back starts with.
+pub(super) fn take_unread() -> &'static str {
+    crate::localization::text("A take couldn't be read from its Media Folder.")
+}
+
+/// What the notice says next, once the plan of the take is on disk.
+pub(super) fn take_waits() -> &'static str {
+    crate::localization::text("It is waiting to be placed: reconnect the folder, then quit SoundCraft and open it again to recover the take.")
+}
+
 /// Whether another automation-write pass is due: the transport moved at least
 /// `step` since `last` in either direction. `last == i64::MIN` marks "never
 /// written", so the first pass after (re)start is always due. Saturating
@@ -601,12 +611,9 @@ impl SoundApp {
         }
         if waiting {
             let recorded = std::mem::take(&mut self.ui.status);
-            let unread = crate::localization::text("A take couldn't be read from its Media Folder.");
+            let unread = take_unread();
             let next = unkept.unwrap_or_else(|| match self.save_waiting_take_plan() {
-                Ok(()) => crate::localization::text(
-                    "It is waiting to be placed: reconnect the folder, then quit SoundCraft and open it again to recover the take.",
-                )
-                .into(),
+                Ok(()) => take_waits().into(),
                 Err(fix) => {
                     // The next frame's autosave tries it again.
                     self.autosaved_rev = 0;
@@ -2247,6 +2254,75 @@ mod tests {
         let timed = app.ui.status.clone();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((&retried, &timed), (&notice, &notice));
+    }
+
+    /// The autosave that failed at Stop works a moment later: the notice says that the take waits, no longer to fix
+    /// the autosave before quitting, and a device lost since keeps its line.
+    #[test]
+    fn stops_notice_says_that_the_take_waits_once_a_later_autosave_works() {
+        let (mut app, dir) = app_whose_take_waits("saved-after-stop", false);
+        let before = app.ui.status.clone();
+        app.ui.status = format!("{before} Audio output: gone.");
+        std::fs::remove_file(app.autosave_dir.as_ref().unwrap()).unwrap();
+        for _ in 0..300 {
+            app.autosave_changes();
+            if !app.take_unsaved {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let (after, announced) = (app.ui.status.clone(), app.ui.announcement.clone());
+        app.close_autosave();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(before.contains("before you quit") && before.contains("Autosave failed"), "{before}");
+        assert!(after.contains(take_unread()) && after.contains("open it again to recover the take."), "{after}");
+        assert!(!after.contains("before you quit") && !after.contains("Autosave failed"), "{after}");
+        assert!(after.ends_with(" Audio output: gone."), "{after}");
+        assert_eq!(announced, after);
+    }
+
+    /// An older autosave that works while the one with the take's plan is still to come leaves the notice alone: quitting
+    /// isn't safe before the plan is on disk.
+    #[test]
+    fn stops_notice_waits_for_the_autosave_that_holds_the_take() {
+        let (mut app, dir) = app_whose_take_waits("older-save-after-stop", false);
+        let before = app.ui.status.clone();
+        let root = app.autosave_dir.clone().unwrap();
+        std::fs::remove_file(&root).unwrap();
+        app.queue_autosave(root.clone());
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        // (right after a write, so this one has to wait a second for its turn)
+        app.queue_autosave(root);
+        app.autosave_changes();
+        let older = (app.ui.status.clone(), app.take_unsaved);
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        app.autosave_changes();
+        let newest = (app.ui.status.clone(), app.take_unsaved);
+        app.close_autosave();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(older, (before, true));
+        assert!(newest.0.contains("open it again to recover the take.") && !newest.1, "{}", newest.0);
+    }
+
+    /// Stop's notice already said that the autosave failed: the same trouble a moment later, after another message, is
+    /// shown but not read out again.
+    #[test]
+    fn a_failure_stops_notice_said_is_not_announced_again() {
+        let (mut app, dir) = app_whose_take_waits("said-at-stop", false);
+        let before = app.ui.announcements;
+        app.ui.status = "Something else".into();
+        for _ in 0..300 {
+            app.autosave_changes();
+            if app.ui.status != "Something else" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let (status, announced) = (app.ui.status.clone(), app.ui.announcements);
+        app.close_autosave();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.contains("Autosave failed"), "{status}");
+        assert_eq!(announced, before);
     }
 
     /// Stop whose autosave fails says to fix that before quitting, and the autosave is tried again

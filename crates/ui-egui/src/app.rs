@@ -86,6 +86,7 @@ impl SoundApp {
             plugin_crash_notices: Vec::new(),
             open_after_crash_notice: Vec::new(),
             panic_rev: 0,
+            autosave_failure_heard: false,
             preset_dir: None,
             last_autosave: None,
             dialogs: dialogs::Dialogs::default(),
@@ -597,7 +598,8 @@ impl SoundApp {
             MainWindow::Edit => edit_window::show(self, ui),
             MainWindow::Mix => mix_window::show(self, ui),
         }
-        status_live_region(ui, &self.ui, false);
+        // Here as well as after the last window: one that fails in every pass ends the pass before that.
+        status_live_region(ui, &mut self.ui, false);
         if self.ui.mix_separate {
             mix_window::show_separate(self, &ctx);
         }
@@ -626,6 +628,8 @@ impl SoundApp {
         // After the drop was routed: a file still hovering shows where it would land.
         edit_window::file_drop::show(self, &ctx);
         shortcuts::run_after_panels(self, &ctx);
+        // After everything that can say something, dropped files too: the next message can't take its place unheard.
+        status_live_region(ui, &mut self.ui, false);
         // Every panel is drawn: a note the MIDI Editor sounds and nothing holds any more ends.
         crate::midi_editor::settle_audition(self, &ctx);
         // Scripted keys never become clipboard events (`shortcuts::clipboard_keys`), but a key the window host
@@ -775,23 +779,32 @@ fn typed_after_release(input: &egui::InputState) -> bool {
 /// screen readers announce on arrival, so the same message made twice is heard twice. With Mix in
 /// its own window, only one window publishes it, the Mix window while it has focus and the main
 /// window otherwise, so it isn't heard once per window. `in_separate_mix` says which is asking.
-pub(crate) fn status_live_region(ui: &egui::Ui, state: &crate::UiState, in_separate_mix: bool) {
-    let announcement = &state.announcement;
-    if announcement.is_empty() || state.status != *announcement {
-        return;
-    }
+/// An announcement of `UiState::say_for_sure` is published the same way, for a while after the status line moved on.
+pub(crate) fn status_live_region(ui: &egui::Ui, state: &mut crate::UiState, in_separate_mix: bool) {
     if state.mix_separate {
         let mix_focused = ui.ctx().input_for(crate::mix_window::separate_viewport(), |i| i.viewport().focused) == Some(true);
         if in_separate_mix != mix_focused {
             return;
         }
     }
-    let id = ui.unique_id().with(("status_live_region", state.announcements));
     let ctx = ui.ctx();
-    ctx.register_accesskit_parent(id, ui.unique_id());
-    let _ = ctx.accesskit_node_builder(id, |node| {
-        node.set_role(egui::accesskit::Role::Status);
-        node.set_live(egui::accesskit::Live::Polite);
-        node.set_label(announcement.to_string());
-    });
+    let publish = |number: u64, message: &str| {
+        let id = ui.unique_id().with(("status_live_region", number));
+        ctx.register_accesskit_parent(id, ui.unique_id());
+        let _ = ctx.accesskit_node_builder(id, |node| {
+            node.set_role(egui::accesskit::Role::Status);
+            node.set_live(egui::accesskit::Live::Polite);
+            node.set_label(message.to_string());
+        });
+    };
+    let now = ctx.input(|i| i.time);
+    state.kept_announcements.retain(|kept| kept.until.is_none_or(|until| now < until));
+    for kept in &mut state.kept_announcements {
+        kept.until.get_or_insert(now + crate::plugin_windows::ANNOUNCEMENT_SECS);
+        publish(kept.number, &kept.message);
+    }
+    let shown = !state.announcement.is_empty() && state.status == state.announcement;
+    if shown && !state.kept_announcements.iter().any(|kept| kept.number == state.announcements) {
+        publish(state.announcements, &state.announcement);
+    }
 }

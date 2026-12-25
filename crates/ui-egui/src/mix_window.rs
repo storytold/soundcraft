@@ -85,7 +85,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         if ui.ctx().viewport_id() == id {
             finish_bypass_gesture(app, &ui.ctx().clone());
         }
-        crate::app::status_live_region(ui, &app.ui, true);
+        crate::app::status_live_region(ui, &mut app.ui, true);
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             separate_closed(app);
         }

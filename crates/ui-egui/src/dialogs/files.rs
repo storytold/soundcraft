@@ -85,7 +85,7 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         Ok(p) => p,
         Err(e) => {
             log::warn!("{e}");
-            app.ui.status = crate::localization::error_text(&e.to_string());
+            app.ui.say(crate::localization::error_text(&e.to_string()));
             return;
         }
     };
@@ -151,7 +151,7 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
         Err(e) => {
             // The open session stays, and so does the take waiting to be placed in it.
             app.take_plan = waiting_take;
-            app.ui.status = crate::localization::error_text(&e.to_string());
+            app.ui.say(crate::localization::error_text(&e.to_string()));
         }
     }
 }

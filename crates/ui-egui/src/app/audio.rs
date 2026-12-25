@@ -195,7 +195,7 @@ impl SoundApp {
 
     /// Whether the status still shows what Stop said about the take it couldn't read back.
     pub(super) fn take_notice_shown(&self) -> bool {
-        self.take_unread && self.ui.status.contains(crate::localization::text("A take couldn't be read from its Media Folder."))
+        self.take_unread && self.ui.status.contains(super::playback::take_unread())
     }
 
     /// `said`, after that notice while it still shows. The notice is the one Stop left, not the

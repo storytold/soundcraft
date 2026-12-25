@@ -176,6 +176,10 @@ pub struct UiState {
     /// as the last one is heard again.
     #[serde(skip)]
     pub announcements: u64,
+    /// Announcements that stay a live region for a while even when the status line moves on
+    /// ([`UiState::say_for_sure`]).
+    #[serde(skip)]
+    pub kept_announcements: Vec<KeptAnnouncement>,
     pub show_automation: bool,
     pub show_color_palette: bool,
     /// Color Palette's Hold: the swatch marked as chosen stays on `color_palette_held` while the selection changes.
@@ -265,6 +269,16 @@ pub struct UiState {
     pub midi_inputs_off: Vec<String>,
 }
 
+/// An announcement of [`UiState::say_for_sure`].
+#[derive(Clone, Debug)]
+pub struct KeptAnnouncement {
+    /// Its count in `UiState::announcements`.
+    pub number: u64,
+    pub message: String,
+    /// When it goes (egui's time), known once it was published.
+    pub until: Option<f64>,
+}
+
 impl UiState {
     /// Has screen readers hear the status line's current message (see `app::status_live_region`),
     /// again even when it is the same as the last one.
@@ -278,6 +292,13 @@ impl UiState {
     pub fn say(&mut self, message: String) {
         self.status = message;
         self.announce_status();
+    }
+
+    /// [`Self::say`] for a message said only once: screen readers hear it even when another message
+    /// takes its place on the status line, or the line is cleared, before the pass is over.
+    pub(crate) fn say_for_sure(&mut self, message: String) {
+        self.say(message.clone());
+        self.kept_announcements.push(KeptAnnouncement { number: self.announcements, message, until: None });
     }
 }
 
@@ -318,6 +339,7 @@ impl Default for UiState {
             status: String::new(),
             announcement: String::new(),
             announcements: 0,
+            kept_announcements: Vec::new(),
             show_automation: false,
             show_color_palette: false,
             color_palette_hold: false,
@@ -710,6 +732,8 @@ pub struct SoundApp {
     pub open_after_crash_notice: Vec<(std::path::PathBuf, Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>)>,
     /// The document revision last autosaved after a caught panic.
     panic_rev: u64,
+    /// Screen readers were told that autosave fails, and no autosave has worked since.
+    autosave_failure_heard: bool,
     /// Folder for user plugin presets (native apps set it).
     pub preset_dir: Option<std::path::PathBuf>,
     last_autosave: Option<std::time::Instant>,
