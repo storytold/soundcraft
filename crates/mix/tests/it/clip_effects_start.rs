@@ -29,8 +29,10 @@ fn set(s: &mut Session, effects: &[(&str, f64)]) {
     }
 }
 
-fn steady(x: &[f32]) -> bool {
-    x.first().is_some_and(|a| *a != 0.0 && x.iter().all(|b| (a - b).abs() < 1.0e-4))
+/// Whether `x` is `dry` made four times as loud (12 dB), from its first sample: the effects' settings, not just a steady level.
+fn louder(x: &[f32], dry: &[f32]) -> bool {
+    let gain = 10.0f32.powf(12.0 / 20.0);
+    x.len() == dry.len() && dry.iter().any(|d| *d != 0.0) && x.iter().zip(dry).all(|(a, d)| (a - d * gain).abs() < 1.0e-4)
 }
 
 /// Plays blocks of 256 from `from` for `len` samples.
@@ -48,13 +50,17 @@ fn play(e: &mut MixEngine, s: &Session, from: i64, len: i64) -> Vec<f32> {
 fn a_clip_has_its_effects_from_its_first_sample() {
     for effects in LOUDER {
         let (mut s, track) = session();
+        let dry = session().0;
         set(&mut s, effects);
         let whole = render_range(&s, Range::new(0, END), 512);
-        assert!(steady(&whole[0][START as usize..]), "{effects:?}: a bounce with the clip in it");
+        let dry_whole = render_range(&dry, Range::new(0, END), 512);
+        assert!(louder(&whole[0][START as usize..], &dry_whole[0][START as usize..]), "{effects:?}: a bounce with the clip in it");
         let middle = render_range(&s, Range::new(START + 5_000, END), 512);
-        assert!(steady(&middle[0]), "{effects:?}: a bounce from inside the clip");
+        let dry_middle = render_range(&dry, Range::new(START + 5_000, END), 512);
+        assert!(louder(&middle[0], &dry_middle[0]), "{effects:?}: a bounce from inside the clip");
         let consolidated = render_clips(&s, track, Range::new(START, END));
-        assert!(steady(&consolidated[0]), "{effects:?}: Consolidate with just the clip selected");
+        let dry_consolidated = render_clips(&dry, track, Range::new(START, END));
+        assert!(louder(&consolidated[0], &dry_consolidated[0]), "{effects:?}: Consolidate with just the clip selected");
     }
 }
 
@@ -67,7 +73,8 @@ fn effects_changed_before_a_jump_are_all_there_after_it() {
         play(&mut e, &s, START, 5_120);
         set(&mut s, effects);
         e.reset();
-        assert!(steady(&play(&mut e, &s, START, 20_480)), "{effects:?}");
+        let dry = play(&mut MixEngine::new(48_000.0, 512), &session().0, START, 20_480);
+        assert!(louder(&play(&mut e, &s, START, 20_480), &dry), "{effects:?}");
     }
 }
 
@@ -79,7 +86,8 @@ fn a_jump_into_a_clip_that_has_not_played_yet_has_its_effects() {
         let mut e = MixEngine::new(48_000.0, 512);
         play(&mut e, &s, 0, 5_120);
         e.reset();
-        assert!(steady(&play(&mut e, &s, START + 5_120, 20_480)), "{effects:?}");
+        let dry = play(&mut MixEngine::new(48_000.0, 512), &session().0, START + 5_120, 20_480);
+        assert!(louder(&play(&mut e, &s, START + 5_120, 20_480), &dry), "{effects:?}");
     }
 }
 
@@ -94,7 +102,8 @@ fn effects_changed_after_a_pass_are_all_there_when_the_next_one_reaches_the_clip
         set(&mut s, effects);
         // Played from before the clip.
         let again = play(&mut e, &s, START - 5_120, 20_480);
-        assert!(steady(&again[5_120..]), "{effects:?}");
+        let dry = play(&mut MixEngine::new(48_000.0, 512), &session().0, START - 5_120, 20_480);
+        assert!(louder(&again[5_120..], &dry[5_120..]), "{effects:?}");
     }
 }
 
