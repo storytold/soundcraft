@@ -1,7 +1,7 @@
 //! Clip menu commands.
 use super::{CommandSpec, always, bad, clip_ids_param, f64_or, has_range, has_selection, i64_or, position_param, str_param, track_param};
 use soundcraft_model::ClipId;
-use soundcraft_time::Samples;
+use soundcraft_time::{Range, Samples};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
@@ -151,7 +151,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Elastic Properties",
             ["Clip"],
             Some("Alt+5"),
-            "{clips?, ratio?: 1.0} — on Elastic Audio tracks (polyphonic/rhythmic/monophonic/x-form) the stretch is rendered pitch-preserving; elsewhere it is varispeed",
+            "{clips?, ratio?: 1.0} — on Elastic Audio tracks (polyphonic/rhythmic/monophonic/x-form) the stretch is rendered pitch-preserving, a ratio at which the given clips would cover each other is refused, and a clip whose audio is missing stays as it is and counts as `skipped`; elsewhere it is varispeed",
             has_selection,
             elastic
         ),
@@ -215,9 +215,11 @@ pub fn specs() -> Vec<CommandSpec> {
 fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = clip_ids_param(e, p);
     let ratio = f64_or(p, "ratio", 1.0).clamp(0.05, 20.0);
+    refuse_covered_clips(e.session(), &ids, ratio)?;
     let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut rendered = 0;
+    let mut skipped = 0;
     for id in &ids {
         let Some((t, c)) = s.find_clip(*id).map(|(t, c)| (t, c.clone())) else { continue };
         let elastic = s.track(t).and_then(|x| x.elastic.clone()).filter(|a| a != "varispeed");
@@ -237,7 +239,10 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
             continue;
         }
         let out_len = soundcraft_time::to_samples(base.length as f64 * ratio).max(1);
-        let Some(src) = super::more_util::render_stretched(s, folder.as_ref(), "clip.elastic_properties", &base, out_len)? else { continue };
+        let Some(src) = super::more_util::render_stretched(s, folder.as_ref(), "clip.elastic_properties", &base, out_len)? else {
+            skipped += 1;
+            continue;
+        };
         if orig.is_none()
             && let soundcraft_model::ClipContent::Audio { source, offset } = base.content
         {
@@ -254,7 +259,39 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
         super::more_util::replace_clip(s, t, *id, nc);
         rendered += 1;
     }
-    Ok(json!({"ratio": ratio, "rendered": rendered}))
+    Ok(json!({"ratio": ratio, "rendered": rendered, "skipped": skipped}))
+}
+
+/// Refuses a `ratio` at which one of the clips `ids`, stretched from its start, would cover another of them. [`elastic`]
+/// replaces them one after the other, in this order, and each overwrites what it covers, stretched already or not.
+fn refuse_covered_clips(s: &soundcraft_model::Session, ids: &[ClipId], ratio: f64) -> Result<()> {
+    /// Where a clip is now and once `elastic` has been at it: the same place, unless it is `rendered`.
+    struct Stretch {
+        id: ClipId,
+        track: soundcraft_model::TrackId,
+        was: Range,
+        to: Range,
+        rendered: bool,
+    }
+    let stretch = |id: &ClipId| {
+        let (track, c) = s.find_clip(*id)?;
+        let (source, len) = warp_original(s, *id).map_or((c.source(), c.length), |(src, _, len)| (Some(src), len.max(1)));
+        let elastic = s.track(track)?.elastic.as_deref().is_some_and(|a| a != "varispeed");
+        let rendered = elastic && source.is_some_and(|src| s.pool.get(src).is_some());
+        let len = if rendered { soundcraft_time::to_samples(len as f64 * ratio).max(1) } else { c.length };
+        Some(Stretch { id: *id, track, was: c.range(), to: Range::new(c.start, c.start.saturating_add(len)), rendered })
+    };
+    let clips: Vec<Stretch> = ids.iter().filter_map(stretch).collect();
+    let covers_another = |(turn, c): (usize, &Stretch)| {
+        clips.iter().enumerate().filter(|(_, other)| other.track == c.track && other.id != c.id).any(|(i, other)| {
+            let there = if i < turn { other.to } else { other.was };
+            c.to.overlaps(&there) && !super::more_util::keeps_crossfade(there, c.was, c.to)
+        })
+    };
+    if clips.iter().enumerate().filter(|(_, c)| c.rendered).any(covers_another) {
+        return Err(bad("clip.elastic_properties", "the stretched clips would cover each other; use a smaller ratio, or move them apart first"));
+    }
+    Ok(())
 }
 
 fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -286,6 +323,26 @@ pub(super) fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Option
     let src = soundcraft_model::SourceId(v("src")? as u64);
     s.source(src)?;
     Some((src, v("off")? as i64, v("len")? as i64))
+}
+
+/// The ratio `clip.elastic_properties` would be given to leave clip `id` as fast as it is, within the range the command
+/// takes. As long too, unless a warped clip was trimmed, split or fitted since: the command renders all of the audio
+/// before the warp. Neither is certain for a clip conformed to the tempo before its first warp: the warp doesn't record
+/// that stretch, and Conform to Tempo goes on from the length it had then. None when it isn't an audio clip.
+pub fn elastic_ratio(s: &soundcraft_model::Session, id: ClipId) -> Option<f64> {
+    let (t, c) = s.find_clip(id).filter(|(_, c)| c.is_audio())?;
+    let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
+    let renders = s.track(t).and_then(|x| x.elastic.as_deref()).is_some_and(|a| a != "varispeed");
+    let ratio = if !renders {
+        stretch
+    } else if warp_original(s, id).is_some() {
+        // Counted from the audio before the warp; Conform to Tempo may have stretched the warped clip since.
+        s.edit.value(&format!("elastic.{}.ratio", id.0), 1.0) * stretch
+    } else {
+        // The first warp starts from the clip as it is, conformed or not.
+        1.0
+    };
+    Some(ratio.clamp(0.05, 20.0))
 }
 
 fn flag(e: &mut Engine, p: &Value, get: fn(&soundcraft_model::Clip) -> bool, set: fn(&mut soundcraft_model::Clip, bool)) -> Result<Value> {
@@ -429,6 +486,23 @@ fn set_env_point(env: &mut Vec<(Samples, f32)>, at: Samples, db: f32) {
     }
 }
 
+/// The clip gain line's level at each edge of `c` that a trim or a cut has left points beyond.
+fn hidden_edges(c: &soundcraft_model::Clip) -> Vec<(Samples, f32)> {
+    let start = c.gain_env.first().is_some_and(|p| p.0 < 0).then_some(0);
+    let end = c.gain_env.last().is_some_and(|p| p.0 > c.length).then_some(c.length);
+    [start, end].into_iter().flatten().map(|at| (at, c.env_db_at(at))).collect()
+}
+
+/// Put a point at each of `edges` ([`hidden_edges`], from before an edit of the points in sight) that has none, so
+/// the edit leaves the level there and the hidden part of the line as they were.
+fn pin_edges(c: &mut soundcraft_model::Clip, edges: &[(Samples, f32)]) {
+    for &(at, db) in edges {
+        if !c.gain_env.iter().any(|&(o, _)| o == at) {
+            set_env_point(&mut c.gain_env, at, db);
+        }
+    }
+}
+
 fn gain_point(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "clip.gain_point";
     let at = position_param(e, CMD, p, "at")?.ok_or_else(|| bad(CMD, "`at` required"))?;
@@ -451,6 +525,7 @@ fn gain_point(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     for id in &ids {
         if let Some(c) = s.find_clip_mut(*id) {
+            let edges = hidden_edges(c);
             if let Some(from) = from {
                 let from = from.saturating_sub(c.start);
                 c.gain_env.retain(|&(o, _)| o != from);
@@ -458,6 +533,7 @@ fn gain_point(e: &mut Engine, p: &Value) -> Result<Value> {
                 c.gain_env = vec![(0, 0.0), (c.length, 0.0)];
             }
             set_env_point(&mut c.gain_env, at.saturating_sub(c.start), db - c.gain_db);
+            pin_edges(c, &edges);
         }
     }
     Ok(json!({"clips": ids.len(), "at": at, "db": db}))
@@ -476,7 +552,10 @@ fn gain_point_remove(e: &mut Engine, p: &Value) -> Result<Value> {
     for id in &ids {
         if let Some(c) = s.find_clip_mut(*id) {
             let rel = at.saturating_sub(c.start);
+            // Without its own point an edge takes its level from the hidden ones again.
+            let edges: Vec<_> = hidden_edges(c).into_iter().filter(|&(at, _)| at != rel).collect();
             c.gain_env.retain(|&(o, _)| o != rel);
+            pin_edges(c, &edges);
         }
     }
     Ok(json!({"clips": ids.len()}))
@@ -585,6 +664,120 @@ mod tests {
             let (mut e, _, cid) = elastic_clip(20_000, 10_000, 20_000);
             e.execute("clip.elastic_properties", &json!({"clips": [cid.0], "ratio": ratio})).unwrap();
             assert_eq!(e.session().find_clip(cid).unwrap().1.length, len, "ratio {ratio}");
+        }
+    }
+
+    /// An [`elastic_clip`] of 20,000 samples at 0 and one as long, with audio of its own, at `start` on the same track.
+    fn two_elastic_clips(start: i64) -> (crate::Engine, TrackId, [ClipId; 2]) {
+        let (mut e, t, a) = elastic_clip(20_000, 10_000, 20_000);
+        let s = e.session_mut();
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 20_000]] };
+        let src = crate::io::add_source(s, "Next", buf, None, soundcraft_model::FileFormat::Wav);
+        let b = s.new_clip_id();
+        crate::edit::place_clip(s, t, soundcraft_model::Clip::audio(b, "Next", src, 0, start, 20_000));
+        (e, t, [a, b])
+    }
+
+    /// Each clip's length; none for a clip that is gone.
+    fn lengths(e: &crate::Engine, clips: [ClipId; 2]) -> [Option<i64>; 2] {
+        clips.map(|id| e.session().find_clip(id).map(|(_, c)| c.length))
+    }
+
+    fn lose_audio(e: &mut crate::Engine, id: ClipId) {
+        let src = e.session().find_clip(id).and_then(|(_, c)| c.source()).unwrap();
+        e.session_mut().pool.remove(src);
+    }
+
+    /// The clips are replaced one after the other: a longer one removed the next, or cut it down to a new clip that
+    /// wasn't stretched.
+    #[test]
+    fn elastic_properties_refuses_a_ratio_at_which_its_clips_cover_each_other() {
+        for (ratio, first) in [(2.0, 0), (2.0, 1), (1.1, 0), (1.1, 1)] {
+            let (mut e, _, clips) = two_elastic_clips(20_000);
+            let (before, steps) = (e.session().clone(), e.undo_history().len());
+            let result = e.execute("clip.elastic_properties", &json!({"clips": [clips[first], clips[1 - first]], "ratio": ratio}));
+            assert_eq!(lengths(&e, clips), [Some(20_000); 2], "ratio {ratio}, clip {first} first: {result:?}");
+            assert!(result.unwrap_err().to_string().contains("cover each other"));
+            assert!(*e.session() == before && e.undo_history().len() == steps, "nothing changed, and there is nothing to undo");
+        }
+        // The one that would be covered can't be stretched itself.
+        let (mut e, _, clips) = two_elastic_clips(20_000);
+        lose_audio(&mut e, clips[1]);
+        let result = e.execute("clip.elastic_properties", &json!({"clips": clips, "ratio": 2.0}));
+        assert_eq!(lengths(&e, clips), [Some(20_000); 2], "{result:?}");
+        assert!(result.is_err());
+        // A clip it wasn't given is overwritten, as by any clip that grows.
+        let (mut e, _, clips) = two_elastic_clips(20_000);
+        e.execute("clip.elastic_properties", &json!({"clips": [clips[0]], "ratio": 2.0})).unwrap();
+        assert_eq!(lengths(&e, clips), [Some(40_000), None]);
+    }
+
+    #[test]
+    fn elastic_properties_stretches_clips_that_stay_clear_of_each_other() {
+        for ratio in [1.0, 0.5] {
+            let (mut e, _, clips) = two_elastic_clips(20_000);
+            let r = e.execute("clip.elastic_properties", &json!({"clips": clips, "ratio": ratio})).unwrap();
+            assert_eq!(r["rendered"], 2, "ratio {ratio}");
+            assert_eq!(lengths(&e, clips), [Some((20_000.0 * ratio) as i64); 2]);
+        }
+        // At the same place on another track.
+        let (mut e, t, clips) = two_elastic_clips(20_000);
+        let other = TrackId(e.execute("track.new", &json!({"count": 1})).unwrap()["tracks"][0].as_u64().unwrap());
+        e.execute("track.elastic", &json!({"track": other.0, "algorithm": "polyphonic"})).unwrap();
+        let s = e.session_mut();
+        let next = s.track_mut(t).and_then(|t| t.playlist_mut()).and_then(|pl| pl.clips.pop()).unwrap();
+        crate::edit::place_clip(s, other, next);
+        e.execute("clip.elastic_properties", &json!({"clips": clips, "ratio": 2.0})).unwrap();
+        assert_eq!(lengths(&e, clips), [Some(40_000); 2], "on two tracks");
+        // Clips that aren't rendered keep their length: on a track without Elastic Audio, and one without its audio.
+        let (mut e, t, clips) = two_elastic_clips(20_000);
+        e.execute("track.elastic", &json!({"track": t.0, "algorithm": "varispeed"})).unwrap();
+        e.execute("clip.elastic_properties", &json!({"clips": clips, "ratio": 2.0})).unwrap();
+        assert_eq!(lengths(&e, clips), [Some(20_000); 2], "varispeed");
+        let (mut e, _, clips) = two_elastic_clips(20_000);
+        lose_audio(&mut e, clips[0]);
+        let r = e.execute("clip.elastic_properties", &json!({"clips": clips, "ratio": 2.0})).unwrap();
+        assert_eq!((&r["rendered"], &r["skipped"]), (&json!(1), &json!(1)));
+        assert_eq!(lengths(&e, clips), [Some(20_000), Some(40_000)], "the first without its audio");
+    }
+
+    /// A warp starts from the audio before the last one, so that length counts and not the present one.
+    #[test]
+    fn elastic_properties_counts_a_warped_clip_from_its_original_length() {
+        // Warped to half its length, with the next clip where it ends now.
+        let (mut e, _, clips) = two_elastic_clips(20_000);
+        e.execute("clip.elastic_properties", &json!({"clips": [clips[0]], "ratio": 0.5})).unwrap();
+        e.session_mut().find_clip_mut(clips[1]).unwrap().start = 10_000;
+        let result = e.execute("clip.elastic_properties", &json!({"clips": clips, "ratio": 1.0}));
+        assert_eq!(lengths(&e, clips), [Some(10_000), Some(20_000)], "{result:?}");
+        assert!(result.unwrap_err().to_string().contains("cover each other"));
+        // Warped to twice its length, with the next clip where it ends now: 1.5 is shorter.
+        let (mut e, _, clips) = two_elastic_clips(40_000);
+        e.execute("clip.elastic_properties", &json!({"clips": [clips[0]], "ratio": 2.0})).unwrap();
+        e.execute("clip.elastic_properties", &json!({"clips": clips, "ratio": 1.5})).unwrap();
+        assert_eq!(lengths(&e, clips), [Some(30_000); 2]);
+    }
+
+    /// On an Elastic Audio track and on a plain one, before and after a warp and Conform to Tempo.
+    #[test]
+    fn a_clips_own_elastic_ratio_keeps_its_length_and_speed() {
+        let steps: [&[&str]; 4] = [&[], &["warp"], &["conform"], &["warp", "conform"]];
+        for (algorithm, before) in ["polyphonic", "none"].into_iter().flat_map(|a| steps.map(|b| (a, b))) {
+            let (mut e, t, cid) = elastic_clip(20_000, 10_000, 20_000);
+            e.execute("track.elastic", &json!({"track": t.0, "algorithm": algorithm})).unwrap();
+            for step in before {
+                match *step {
+                    "warp" => e.execute("clip.elastic_properties", &json!({"clips": [cid], "ratio": 1.5})).unwrap(),
+                    _ => e.execute("clip.conform_to_tempo", &json!({"clips": [cid], "source_bpm": 60.0})).unwrap(),
+                };
+            }
+            let shape = |e: &crate::Engine| e.session().find_clip(cid).map(|(_, c)| (c.length, c.stretch)).unwrap();
+            let (length, stretch) = shape(&e);
+            let ratio = super::elastic_ratio(e.session(), cid).unwrap();
+            e.execute("clip.elastic_properties", &json!({"clips": [cid], "ratio": ratio})).unwrap();
+            assert_eq!(shape(&e).0, length, "{algorithm} after {before:?}: {ratio}");
+            // On the Elastic Audio track the stretch is in the rendered audio.
+            assert_eq!(shape(&e).1, if algorithm == "none" { stretch } else { 1.0 }, "{algorithm} after {before:?}: {ratio}");
         }
     }
 
@@ -713,6 +906,41 @@ mod tests {
         assert!(e.execute("clip.gain_point_remove", &json!({"clip": a.0, "at": 5_000})).is_err());
         assert!(e.undo());
         assert_eq!(points(&e, a), with);
+    }
+
+    #[test]
+    fn an_edit_of_a_gain_point_after_a_cut_keeps_the_level_at_the_cut() {
+        for (left, command, at, params) in [
+            (false, "clip.gain_point", 7_000, json!({"db": -12.0})),
+            (false, "clip.gain_point", 8_000, json!({"db": -12.0, "from": 8_000})),
+            (false, "clip.gain_point_remove", 8_000, json!({})),
+            (true, "clip.gain_point", 3_000, json!({"db": -12.0})),
+            (true, "clip.gain_point_remove", 1_000, json!({})),
+        ] {
+            let (mut e, [a, ..]) = three_clips();
+            for (at, db) in [(1_000, 0.0), (8_000, -7.0), (9_000, -20.0)] {
+                e.execute("clip.gain_point", &json!({"clip": a.0, "at": at, "db": db})).unwrap();
+            }
+            let track = e.session().find_clip(a).unwrap().0;
+            e.execute("edit.separate", &json!({"tracks": [track.0], "at": 6_000})).unwrap();
+            let start = if left { 0 } else { 6_000 };
+            let piece = e.session().track(track).unwrap().clips().iter().find(|c| c.start == start).unwrap().id;
+            let (cut, beyond) = if left { (6_000, 9_000) } else { (0, -6_000) };
+            let before = (line_db(&e, piece, cut), line_db(&e, piece, beyond));
+            let mut params = params;
+            (params["clip"], params["at"]) = (json!(piece.0), json!(at));
+            e.execute(command, &params).unwrap();
+            assert_eq!((line_db(&e, piece, cut), line_db(&e, piece, beyond)), before, "{command} at {at}");
+
+            // A drag moves the point at the cut in steps. The cut keeps its level, however many there are.
+            let points_then = points(&e, piece).len();
+            let step = if left { -100 } else { 100 };
+            for from in [6_000, 6_000 + step] {
+                e.execute("clip.gain_point", &json!({"clip": piece.0, "from": from, "at": from + step, "db": -30.0})).unwrap();
+            }
+            assert_eq!(line_db(&e, piece, cut), before.0, "{command} at {at}, then a drag");
+            assert_eq!(points(&e, piece).len(), points_then + 1);
+        }
     }
 
     /// Three 10 000-sample clips side by side on one track; sync points are set by each test.

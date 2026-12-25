@@ -8,9 +8,9 @@ use crate::{Engine, EngineError, Result};
 use craft_audio::EncodeOptions;
 use serde::{Deserialize, Serialize};
 use soundcraft_model::FileFormat;
-use soundcraft_model::{Clip, ClipContent, ClipId, SourceId, TrackId, TrackKind};
-use soundcraft_time::{Range, Samples};
-use std::collections::BTreeMap;
+use soundcraft_model::{Clip, ClipContent, ClipId, Session, SourceId, TrackId, TrackKind};
+use soundcraft_time::{MAX_POSITION, Range, Samples};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const EXTENSION: &str = "scgrp";
@@ -28,6 +28,179 @@ struct GroupFile {
     lanes: Vec<Vec<Clip>>,
     /// Source id (as written) → audio file path relative to the group file.
     audio: BTreeMap<u64, String>,
+    /// Clip id (as written) → what the session keeps beside the clip. Files from before this have none.
+    #[serde(default)]
+    beside: BTreeMap<u64, Beside>,
+}
+
+/// What a session keeps beside a clip, by its id, and the beats that a MIDI clip covers.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Beside {
+    /// The Clip Effects, by the name of the setting.
+    #[serde(default)]
+    effects: BTreeMap<String, f64>,
+    #[serde(default)]
+    effects_bypassed: bool,
+    /// The performance that Restore Performance goes back to.
+    #[serde(default)]
+    performance: Option<soundcraft_midi::Sequence>,
+    /// The beats that a MIDI clip covers. Its notes count ticks, so at another tempo it needs another length to hold them.
+    #[serde(default)]
+    ticks: Option<Beats>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct Beats {
+    /// Where the clip starts and ends, in ticks from the start of the group.
+    start: f64,
+    end: f64,
+    /// Its events before this tick are heard. They count from the whole tick nearest its start, so this can be a part of a
+    /// tick more or less than its length.
+    heard: f64,
+}
+
+impl Beats {
+    fn of(s: &Session, c: &Clip, origin: Samples) -> Beats {
+        let tick = |at| s.tempo.samples_to_ticks_f(at, s.sample_rate);
+        let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+        let mut heard = tick(c.end()) - base as f64;
+        // A tick falls between samples and plays on the nearest one, so the end can be just past a tick that isn't heard, or
+        // just before one that is. At a slower tempo that would grow to whole samples.
+        let near = heard.round();
+        let plays = s.tempo.tick_to_samples(base.saturating_add(near as i64), s.sample_rate) < c.end();
+        if plays && heard <= near {
+            heard = near + 0.001;
+        } else if !plays && heard > near {
+            heard = near;
+        }
+        Beats { start: tick(c.start) - tick(origin), end: tick(c.end()) - tick(origin), heard }
+    }
+
+    /// From a file, so any number can be there.
+    fn is_sound(&self) -> bool {
+        self.start >= 0.0 && self.start < self.end && self.end <= MAX_POSITION as f64 && (self.heard - (self.end - self.start)).abs() <= 1.0
+    }
+}
+
+impl Beside {
+    /// What `s` keeps beside `c`, which is in a group that starts at `origin`.
+    fn of(s: &Session, c: &Clip, origin: Samples) -> Beside {
+        let prefix = format!("clip_fx.{}.", c.id.0);
+        let effects = s.edit.values.range(prefix.clone()..).map_while(|(key, value)| Some((key.strip_prefix(&prefix)?.to_string(), *value)));
+        Beside {
+            effects: effects.collect(),
+            effects_bypassed: s.edit.flag(&format!("clip_fx.bypass.{}", c.id.0)),
+            performance: s.midi_originals.get(&c.id.0).cloned(),
+            ticks: matches!(c.content, ClipContent::Midi { .. }).then(|| Beats::of(s, c, origin)),
+        }
+    }
+
+    /// Puts it beside `c` in `s`.
+    fn give(self, s: &mut Session, c: &Clip) {
+        let clip = c.id;
+        // From a file, so it gets the bounds that `clip.effects_set` puts on a value, and only the settings that the mixer
+        // reads, which it visits at every block that plays the clip.
+        let known = effect_settings();
+        let usable = self.effects.into_iter().filter(|(setting, value)| value.is_finite() && known.contains(setting));
+        let capped = |setting: &str, value: f64| match setting {
+            "gain" => value.clamp(f64::from(soundcraft_dsp::MIN_DB), f64::from(soundcraft_mix::CLIP_FX_MAX_GAIN_DB)),
+            _ => value,
+        };
+        s.edit.values.extend(usable.map(|(setting, value)| (format!("clip_fx.{}.{setting}", clip.0), capped(&setting, value))));
+        if self.effects_bypassed {
+            s.edit.set_flag(&format!("clip_fx.bypass.{}", clip.0), true);
+        }
+        if let Some(sequence) = self.performance {
+            // From a file, so it gets the same bounds as the notes of a clip.
+            let mut held = Clip { content: ClipContent::Midi { sequence }, ..c.clone() };
+            held.sanitize();
+            if let ClipContent::Midi { sequence } = held.content {
+                s.midi_originals.insert(clip.0, sequence);
+            }
+        }
+    }
+}
+
+/// The settings of Clip Effects that the mixer reads: the gain, and the parameters of the EQ and the compressor.
+fn effect_settings() -> BTreeSet<String> {
+    let params = |module: &str, prefix: &'static str| {
+        soundcraft_dsp::plugin_info(module)
+            .into_iter()
+            .flat_map(|info| info.params.iter())
+            .map(move |p| format!("{prefix}{}", p.id))
+            .collect::<Vec<_>>()
+    };
+    let mut known: BTreeSet<String> = params("eq_7band", "eq.").into_iter().chain(params("compressor", "comp.")).collect();
+    known.insert("gain".into());
+    known
+}
+
+/// What limits a MIDI clip of a group that comes in at another tempo.
+#[derive(Clone, Copy)]
+enum Fit {
+    /// It goes to its beats. When the next clip `touches` its end, it still ends where that one starts.
+    Beats { touches: bool },
+    /// It keeps the time it starts at and grows no further than here, so it doesn't run into the next one.
+    Until(Samples),
+}
+
+/// Gives a MIDI clip of a group at `at` the length its `beats` have here, so the same events are heard, as far as `fit`
+/// lets it. Nothing moves at the same tempo. `delay` is the track's MIDI delay in ticks. Returns whether notes at its end
+/// are no longer heard.
+fn on_its_beats(c: &mut Clip, beats: Beats, at: Samples, fit: Fit, delay: i64, s: &Session) -> bool {
+    if !beats.is_sound() {
+        return false;
+    }
+    let origin = s.tempo.samples_to_ticks_f(at, s.sample_rate);
+    let place = |tick: f64| {
+        let whole = tick.floor();
+        let [before, after] = [0, 1].map(|n| s.tempo.tick_to_samples((whole as i64).saturating_add(n), s.sample_rate));
+        soundcraft_time::to_samples(before as f64 + (tick - whole) * after.saturating_sub(before) as f64)
+    };
+    let (start, on_beat, limit) = match fit {
+        Fit::Beats { touches } => {
+            let end = place(origin + beats.end);
+            (place(origin + beats.start), end, if touches { end } else { Samples::MAX })
+        }
+        Fit::Until(room) => (c.start, place(s.tempo.samples_to_ticks_f(c.start, s.sample_rate) + beats.end - beats.start), room),
+    };
+    // Rounding alone can make a sample of difference.
+    if start.abs_diff(c.start) <= 1 && on_beat.abs_diff(c.end()) <= 1 {
+        return false;
+    }
+    // Playback counts the events from here.
+    let base = s.tempo.samples_to_ticks(start, s.sample_rate);
+    let plays_at = |tick: i64| s.tempo.tick_to_samples(base.saturating_add(tick), s.sample_rate);
+    let whole = beats.heard.floor();
+    let [before, after] = [0, 1].map(|n| plays_at(whole as i64 + n));
+    // Rounded up, so a tick just before the end is still inside the clip.
+    let part = ((beats.heard - whole) * after.saturating_sub(before) as f64).ceil();
+    let exact = before.saturating_add(soundcraft_time::to_samples(part));
+    // On its beat, the end still touches the next clip, and the copies of a loop stay alike. That can be a part of a tick
+    // off from `exact`, which only matters to an event in between.
+    let ClipContent::Midi { sequence } = &c.content else { return false };
+    let mut events = sequence.notes.iter().map(|n| n.start).chain(sequence.ctrls.iter().map(|e| e.tick)).chain(sequence.sysex.iter().map(|e| e.tick));
+    let uncut = if events.any(|tick| (exact.min(on_beat)..exact.max(on_beat)).contains(&plays_at(soundcraft_mix::delayed_tick(tick, delay)))) {
+        exact
+    } else {
+        on_beat
+    };
+    let end = uncut.min(limit);
+    let was = c.length.max(1);
+    (c.start, c.length) = (start, end.saturating_sub(start).max(1));
+    let scale = c.length as f64 / was as f64;
+    let scaled = |x: Samples| soundcraft_time::to_samples(x as f64 * scale);
+    for x in [&mut c.fade_in.len, &mut c.fade_out.len, &mut c.sync_point] {
+        *x = scaled(*x);
+    }
+    let mut free = Samples::MIN;
+    for (x, _) in &mut c.gain_env {
+        *x = scaled(*x).max(free);
+        free = x.saturating_add(1);
+    }
+    let ClipContent::Midi { sequence } = &c.content else { return false };
+    // Even on its beats, a clip can give up a part of a tick to the one it touches.
+    sequence.notes.iter().any(|n| (end..uncut).contains(&plays_at(soundcraft_mix::delayed_tick(n.start, delay))))
 }
 
 /// Write the clips `ids` (grouped by track) to `path`. Returns the number of clips written.
@@ -56,11 +229,12 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
     let stem = p.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Clip Group").to_string();
     let audio_dir_name = format!("{} Audio", crate::io::sanitize_name(&stem));
     let audio_dir = p.with_file_name(&audio_dir_name);
-    let mut audio = BTreeMap::new();
+    let (mut audio, mut beside) = (BTreeMap::new(), BTreeMap::new());
     let mut out_lanes = Vec::new();
     for (_, v) in lanes {
         let mut lane = Vec::new();
         for mut c in v {
+            beside.insert(c.id.0, Beside::of(s, &c, start));
             c.start -= start;
             if let ClipContent::Audio { source, .. } = c.content
                 && let std::collections::btree_map::Entry::Vacant(slot) = audio.entry(source.0)
@@ -73,14 +247,14 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
                 let bytes = craft_audio::encode(&buf.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
                 // As a session's audio is saved, never over other audio: another group's can be here, from a session
                 // whose source has the same name and id.
-                let (name, _) = crate::io::store_wav(&audio_dir, &stem, &bytes, &|_| false)?;
+                let (name, _) = crate::io::store_wav(&audio_dir, &stem, &bytes, &|_| false, &mut |_, _| ())?;
                 slot.insert(format!("{audio_dir_name}/{name}"));
             }
             lane.push(c);
         }
         out_lanes.push(lane);
     }
-    let file = GroupFile { format: FORMAT.into(), version: 1, sample_rate: s.sample_rate.hz(), length: end - start, lanes: out_lanes, audio };
+    let file = GroupFile { format: FORMAT.into(), version: 1, sample_rate: s.sample_rate.hz(), length: end - start, lanes: out_lanes, audio, beside };
     let text = serde_json::to_string_pretty(&file).map_err(|err| EngineError::Io(err.to_string()))?;
     crate::io::write_path(&p, text)?;
     Ok(n)
@@ -139,8 +313,9 @@ fn plays(kind: TrackKind, lane: &[Clip]) -> bool {
 
 /// Import a clip group file at `at`: one lane per track, from the first of `tracks` that can play it down, past tracks
 /// that can't (new tracks are made when the session runs out). When none of `tracks` can play it, `named` ones are
-/// refused; otherwise it gets new tracks. Returns the ids of the placed clips.
-pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: Samples) -> Result<Vec<ClipId>> {
+/// refused; otherwise it gets new tracks. Returns the ids of the placed clips, and how many of them had no room for all
+/// their notes at this tempo.
+pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: Samples) -> Result<(Vec<ClipId>, usize)> {
     let id = "file.import_clip_groups";
     let text = crate::io::read_text(path)?;
     let mut file: GroupFile =
@@ -148,7 +323,7 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
     if file.format != FORMAT {
         return Err(EngineError::BadParams(id.into(), "not a SoundCraft clip group file".into()));
     }
-    if file.lanes.iter().map(|l| l.len().max(1)).sum::<usize>() > MAX_CLIPS || file.audio.len() > MAX_CLIPS {
+    if file.lanes.iter().map(|l| l.len().max(1)).sum::<usize>() > MAX_CLIPS || file.audio.len() > MAX_CLIPS || file.beside.len() > MAX_CLIPS {
         return Err(EngineError::BadParams(id.into(), "clip group file has too many clips".into()));
     }
     // Only audio and MIDI clips are imported, so a lane that has none takes no track.
@@ -166,7 +341,7 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
     let (decoded, file_of) = decode_group_audio(&file.audio, &dir, rate, id)?;
     // Nothing to place (video only, or no lanes): leave the session as it is, with no sources or tracks added.
     if file.lanes.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let s = e.session_mut();
     let sources: Vec<SourceId> = decoded
@@ -182,7 +357,10 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
     // leaves this where it was, so the next lane still searches the same free tracks.
     let mut next = 0;
     let mut placed = Vec::new();
+    let mut shortened = 0;
     let group_id = s.alloc();
+    // Audio keeps its time at another tempo, so the MIDI that came with it does too: what started together still does.
+    let with_audio = file.lanes.iter().any(|lane| is_audio(lane));
     for lane in file.lanes {
         let target = match below.iter().enumerate().skip(next).find(|(_, (_, kind))| plays(*kind, &lane)) {
             Some((i, (t, _))) => {
@@ -202,6 +380,9 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
             }
         };
         let target_kind = s.track(target).map(|t| t.kind);
+        let delay = soundcraft_mix::rtp_delay(s, target);
+        let on_bars = !with_audio && s.track(target).is_some_and(|t| t.ticks_timebase);
+        let mut arrived = Vec::new();
         let mut prepared = Vec::new();
         let mut replaced = Vec::new();
         let mut lane = lane;
@@ -217,16 +398,29 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
             } else if !matches!(c.content, ClipContent::Midi { .. }) || !target_kind.is_some_and(TrackKind::is_midi) {
                 continue;
             }
+            let beside = file.beside.remove(&c.id.0).unwrap_or_default();
             c.id = s.new_clip_id();
             c.start = c.start.max(0);
             let end = crate::edit::clip_at_rate(&mut c, file.sample_rate, s);
             c.start = at.saturating_add(c.start);
+            arrived.push((c, at.saturating_add(end), beside));
+        }
+        let mut starts: Vec<Samples> = arrived.iter().map(|(c, ..)| c.start).collect();
+        starts.sort_unstable();
+        for (mut c, mut end, beside) in arrived {
+            if let Some(beats) = beside.ticks.filter(|_| !c.is_audio()) {
+                let next = starts.get(starts.partition_point(|start| *start < c.end())).copied().unwrap_or(Samples::MAX);
+                let fit = if on_bars { Fit::Beats { touches: next == c.end() } } else { Fit::Until(next) };
+                shortened += usize::from(on_its_beats(&mut c, beats, at, fit, delay, s));
+                end = c.end();
+            }
             c.group = Some(group_id);
             // The file does not hold the Auto Rename schemes of the session it came from.
             c.auto_name = None;
             c.sanitize();
+            beside.give(s, &c);
             placed.push(c.id);
-            replaced.push(Range::new(c.start, at.saturating_add(end).max(c.end())));
+            replaced.push(Range::new(c.start, end.max(c.end())));
             prepared.push(c);
         }
         // Clear what was already on the track first, then add the whole lane at once, so clips of
@@ -239,7 +433,7 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
             pl.sort();
         }
     }
-    Ok(placed)
+    Ok((placed, shortened))
 }
 
 pub(crate) fn with_extension(path: &str) -> PathBuf {
