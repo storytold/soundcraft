@@ -30,6 +30,8 @@ mod native_menu;
 mod nightly_session;
 mod process_identity;
 mod switch;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod x11_errors;
 
 use env::Env;
 use soundcraft_dsp::plugin_activity;
@@ -245,6 +247,7 @@ fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])>
         "file.bounce_mix" => Some(("Audio", craft_audio::ENCODE_EXTENSIONS)),
         "file.export_sibelius" => Some(("MusicXML", &["musicxml"])),
         "file.print_score" => Some(("SVG", &["svg"])),
+        "file.export_session_text" => Some(("Text", &["txt"])),
         "file.export_clip_groups" => Some(("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION])),
         "track.save_preset" => None,
         "ui.theme.export" => Some(("Theme", &["json"])),
@@ -530,6 +533,8 @@ fn main() -> eframe::Result {
     let plugin_activity_dir = env.config_dir.as_ref().filter(|_| env.prefs_enabled()).map(|d| d.join("plugin-activity"));
     let create_app = move |cc: &eframe::CreationContext<'_>| -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
         soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
+        #[cfg(all(unix, not(target_os = "macos")))]
+        x11_errors::ignore_other_connections(cc);
         // Before anything loads a plugin, and only once there is a window to say it in.
         if let Some(dir) = &plugin_activity_dir {
             engine.plugin_crashes = plugin_activity::take_previous(dir);
@@ -720,6 +725,7 @@ mod tests {
             "session.save_copy",
             "session.save_template",
             "file.export_selected_tracks_as_session",
+            "file.export_session_text",
             "file.export_sibelius",
             "file.print_score",
             "file.export_clip_groups",

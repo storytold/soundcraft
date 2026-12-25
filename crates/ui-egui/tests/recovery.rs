@@ -227,6 +227,14 @@ fn the_plugin_that_was_running_at_a_crash_is_named_before_recovery_is_offered() 
         h.get_by_label("OK").click();
         h.run_steps(3);
     });
+    // The session is read on a thread of its own, which can take a while.
+    for _ in 0..500 {
+        if h.state().engine.path.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.run_steps(2);
+    }
     let _ = std::fs::remove_dir_all(&elsewhere);
     assert!(h.query_by_label_contains("Bad Delay").is_none() && h.query_by_label("Recover").is_some());
     assert_eq!(h.state().engine.path, Some(song.to_string_lossy().into_owned()));
@@ -242,7 +250,7 @@ fn a_session_opened_before_the_crash_notice_is_closed_stays_open() {
     let _one = one_at_a_time();
     let dir = folder("recovery-later-choice");
     let mut app = launch(&dir.join("Autosave"));
-    app.open_after_crash_notice = vec![dir.join("Launch.scraft")];
+    app.open_after_crash_notice = vec![(dir.join("Launch.scraft"), None)];
     app.run("session.new", json!({})).unwrap();
     assert!(app.open_after_crash_notice.is_empty());
     drop(app);

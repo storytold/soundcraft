@@ -1,7 +1,9 @@
 //! `Vst3Plugin`: a loaded VST3 instance behind the safe `soundcraft_dsp::Plugin` trait.
 
 use crate::Vst3Error;
-use crate::ffi::{AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Instance, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND, ProcessInput};
+use crate::ffi::{
+    AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Hosted, Instance, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND, ProcessInput,
+};
 use soundcraft_dsp::plugin_activity::{Action, note};
 use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport, Unit};
 use std::collections::HashMap;
@@ -30,7 +32,7 @@ enum Mapping {
 /// A hosted VST3 plugin. Parameter ids are VST3 `ParamID`s as decimal strings ("0", "17", …);
 /// values are plain (display) values with their names and ranges in `info().params`.
 pub struct Vst3Plugin {
-    inst: Instance,
+    inst: Hosted,
     info: &'static PluginInfo,
     /// VST3 id of each `info.params` entry (same order).
     ids: Vec<u32>,
@@ -123,7 +125,7 @@ impl Vst3Plugin {
             ids,
             units,
             maps,
-            inst,
+            inst: Hosted::new(inst),
         };
         let values: Vec<f32> = (0..p.ids.len())
             .map(|i| {

@@ -523,6 +523,35 @@ impl EditorLink {
         self.lock().conn.take()
     }
 
+    /// The instance was dropped on another thread. Whether it must wait for the UI thread to be
+    /// terminated: it was made there, or has its editor there. If so, its handles find it gone from
+    /// now on.
+    pub(super) fn leave_for_main(&self, made_on_ui: bool) -> bool {
+        let mut g = self.lock();
+        let open = g.view.is_some() || g.window.is_some();
+        let wait = made_on_ui || open;
+        if wait {
+            g.component = None;
+            g.controller = None;
+            g.closing = open;
+            if let Some(f) = &g.frame {
+                f.sizer.revoke();
+            }
+        }
+        wait
+    }
+
+    /// Whether a call into the plugin is still going, so it can't be terminated yet: this thread negotiates
+    /// a resize with its view, or its editor is in use (the plugin can run a nested event loop while its
+    /// view is removed, and that can get here: waiting for the lock would never end).
+    pub(super) fn busy(&self) -> bool {
+        match self.inner.try_lock() {
+            Ok(g) => g.frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()),
+            Err(std::sync::TryLockError::Poisoned(g)) => g.into_inner().frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        }
+    }
+
     /// Called by the instance before it terminates: closes the editor and cuts the handles off.
     /// Returns whether plugin objects had to be leaked.
     pub(super) fn kill(&self) -> bool {

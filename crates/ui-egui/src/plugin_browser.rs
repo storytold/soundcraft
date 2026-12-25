@@ -712,7 +712,7 @@ fn apply_preset(app: &mut SoundApp, plugin: &str, track: soundcraft_model::Track
         // A file with no settings in it is not loaded as if it were (an empty settings object is).
         let params =
             v.get("params").and_then(Value::as_object).cloned().ok_or_else(|| crate::localization::text("the preset has no settings").to_string())?;
-        // Old presets may carry settings a built-in plugin no longer has: those are left out so the rest still apply.
+        // Old presets may carry settings a built-in plugin no longer has, or lack ones it has gained.
         match soundcraft_dsp::plugins().iter().find(|p| p.id == plugin) {
             Some(info) => crate::panels::recallable(info, &params),
             None => params,
