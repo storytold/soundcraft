@@ -4851,3 +4851,29 @@ fn recover_keeps_the_open_session_when_its_changes_can_not_be_autosaved() {
     });
     assert!(mine, "{kept:?}");
 }
+
+/// An instrument's knob turned away and back right after Undo, in a window that can't be shown a value (CLAP): what it
+/// was left on is stored, also when that is the value Undo gave back or the one it took away.
+#[test]
+fn an_instruments_knob_turned_away_and_back_right_after_undo_counts() {
+    for (pause, back) in [(false, 0.0), (false, 0.4), (true, 0.0), (true, 0.4)] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.advance_test_clock(std::time::Duration::ZERO);
+        let (keys, param) = keys_with_a_value(&mut app);
+        let at = |share: f32| param.min + (param.max - param.min) * share;
+        let held = |app: &SoundApp| app.engine.session().track(keys).unwrap().instrument.as_ref().unwrap().params[param.id];
+        let report = |app: &mut SoundApp, share: f32| {
+            app.store_editor_changes(vec![(keys, soundcraft_mix::INSTRUMENT_SLOT, param.id.into(), at(share))], Vec::new());
+        };
+        report(&mut app, 0.4);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(held(&app), at(0.0));
+        report(&mut app, 0.7);
+        if pause {
+            app.take_waiting_edits();
+        }
+        report(&mut app, back);
+        app.take_waiting_edits();
+        assert_eq!(held(&app), at(back), "a frame without a report in between: {pause}");
+    }
+}

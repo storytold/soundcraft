@@ -440,6 +440,10 @@ impl SoundApp {
                 // by command) follows the editor when the state is stored, or it would undo the edit
                 // on top of the state when the session is opened again. A command that changes the
                 // stored value after the queue owns the parameter instead.
+                // An edit now, as in `edit_insert_param`: what is reported of it next is no echo of Undo.
+                for m in self.history_moves.iter_mut().filter(|m| m.plugin == (t, slot)) {
+                    m.left.remove(&param);
+                }
                 self.queue_editor_instrument_param(t, param, value);
                 self.keep_instrument_turn(t, now);
                 continue;
