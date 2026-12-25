@@ -837,7 +837,7 @@ fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, frames: usize) {
     let ramp = fader_ramp(&mut strip.fader_db, [volume, vca_level], strip.clock, frames);
     let levels =
         if strip.muted { [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0), Level::Fixed(0.0)] } else { [volume, trim, vca_level, ramp] };
-    apply_gain(&levels, strip.clock, frames, 12.0, &mut strip.buf);
+    apply_gain(&levels, strip.clock, frames, crate::FADER_MAX_DB, &mut strip.buf);
 }
 
 /// Whether the track's mute automation mutes it at `at`. `None` when the lane is not read or

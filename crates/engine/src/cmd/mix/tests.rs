@@ -3500,3 +3500,30 @@ fn clip_gain_to_volume_does_not_boost_a_clip_that_comes_up_after_the_first_one_h
         }
     }
 }
+
+#[test]
+fn clip_gain_to_volume_keeps_an_overlap_louder_than_the_volume_line_can_play() {
+    // Playback holds the fader, the trim line and the VCA together at +12 dB. A trim of 3 dB leaves room on the volume
+    // line for part of the loud clip's gain, one of 12 dB leaves none.
+    for command in ["automation.clip_gain_to_volume", "edit.automation_coalesce_clip_gain_to_volume"] {
+        for trim in [3.0, 12.0] {
+            let (mut e, t) = crossfade_on_the_gain_lines();
+            let vca = e.session_mut().add_track(TrackKind::Vca, ChannelFormat::Mono, Some("Master"));
+            e.session_mut().track_mut(vca).unwrap().mixer.volume_db = 3.0;
+            let tr = e.session_mut().track_mut(t).unwrap();
+            tr.mixer.volume_db = 3.0;
+            tr.mixer.vca = Some(vca.0);
+            tr.lane_mut(&AutoParam::Plugin { slot: u8::MAX, param: "trim".into() }).set_point(0, trim);
+            tr.playlist_mut().unwrap().clips[0].gain_db = 12.0;
+            e.session_mut().edit.selection = Range::new(0, 8192);
+            let before = rendered(e.session());
+            e.execute(command, &json!({"track": t.0, "tracks": [t.0], "start": 0, "end": 8192})).unwrap();
+            let after = rendered(e.session());
+            // Before the overlap the loud clip has only the volume line, which can't play all of its gain.
+            for start in (3072..8192).step_by(512) {
+                let delta = rms_db(&before[start..start + 512], &after[start..start + 512]);
+                assert!(delta.abs() < 0.2, "{command}, trim {trim}: {start} changed by {delta} dB");
+            }
+        }
+    }
+}

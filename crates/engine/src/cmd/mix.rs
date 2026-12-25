@@ -2583,15 +2583,54 @@ fn vol_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
+/// What playback adds up on a track's fader and stops at [`soundcraft_mix::FADER_MAX_DB`]: the volume line (else the
+/// fader), the trim line and the VCA master's volume.
+pub(super) struct FaderStage {
+    /// Each one's line, and its level without one.
+    terms: Vec<(Option<soundcraft_model::AutomationLane>, f32)>,
+}
+
+impl FaderStage {
+    pub(super) fn new(s: &Session, t: &soundcraft_model::Track) -> Self {
+        let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
+        let mut terms = vec![(t.lane(&AutoParam::Volume).cloned(), t.mixer.volume_db), (t.lane(&trim).cloned(), 0.0)];
+        let vca = t.mixer.vca.and_then(|id| s.tracks.iter().find(|x| x.id.0 == id && x.kind == soundcraft_model::TrackKind::Vca && !x.inactive));
+        if let Some(v) = vca {
+            let mode = v.mixer.automation_mode;
+            let lane = v.lane(&AutoParam::Volume).filter(|_| mode.reads() && mode != AutomationMode::Write);
+            terms.push((lane.cloned(), v.mixer.volume_db));
+        }
+        FaderStage { terms }
+    }
+
+    /// Where its lines have points from `from` to `to`.
+    fn points(&self, from: i64, to: i64) -> impl Iterator<Item = i64> {
+        self.terms
+            .iter()
+            .filter_map(|(l, _)| l.as_ref())
+            .flat_map(move |l| l.points.iter().skip(l.points.partition_point(|p| p.at < from)).map(|p| p.at).take_while(move |&at| at <= to))
+    }
+
+    /// As much of `db` of clip gain as the volume line can take over at `at` and still play: none where the stage is
+    /// already past its stop.
+    fn hold(&self, db: f32, at: i64) -> f32 {
+        let room = soundcraft_mix::FADER_MAX_DB - self.terms.iter().map(|(l, d)| l.as_ref().map_or(*d, |l| l.value_at(at, *d))).sum::<f32>();
+        if room < 0.0 { 0.0 } else { db.min(room) }
+    }
+}
+
 /// Gives audio clips that overlap one level in dB where they do, for their gain to go to the volume line, which has one
 /// value at a time. Returns what each clip must keep as its own gain line for the overlap to sound as before, such as
 /// the two sides of a crossfade; none for clips that agree. Only the clips in `range` change: where one of them overlaps
-/// a clip that keeps its gain, the shared level is 0 dB. Muted clips don't count.
+/// a clip that keeps its gain, the shared level is 0 dB. Nor is it more than `fader` has room for, so that the volume
+/// line plays all of it. Muted clips don't count.
 pub(super) fn share_gain_in_overlaps(
     clips: &mut [&mut soundcraft_model::Clip],
     range: soundcraft_time::Range,
+    fader: &FaderStage,
 ) -> Vec<(soundcraft_model::ClipId, Vec<(i64, f32)>)> {
-    /// The shared level stays this near the loudest clip, so that it never follows one into silence.
+    /// The shared level stays this near the loudest clip where the fader has room, so that it never follows one into
+    /// silence.
     const BELOW_LOUDEST: f32 = 24.0;
     let mut order: Vec<usize> = (0..clips.len()).filter(|&i| clips.get(i).is_some_and(|c| c.is_audio() && !c.muted)).collect();
     order.sort_by_key(|&i| clips.get(i).map(|c| c.start));
@@ -2630,11 +2669,14 @@ pub(super) fn share_gain_in_overlaps(
             let last = level(playing.iter().map(|(c, _)| c.end()).max(), &|c| c.end(), to);
             let line = |at: i64| if to > from { first + (last - first) * ((at - from) as f32 / (to - from) as f32) } else { first };
             // A clip that comes up between the two lifts the line there, or it would keep all of that as its own gain.
-            let mut points: Vec<(i64, f32)> = [from, to]
+            let lifted = |at: i64| playing.iter().map(|l| db(l, at) - BELOW_LOUDEST).fold(line(at), f32::max);
+            let ats: Vec<i64> = [from, to].into_iter().chain(inside()).chain(fader.points(from, to)).collect();
+            // Where the fader holds the level down, every point counts, or the line between two could pass over it.
+            let held = ats.iter().any(|&at| (fader.hold(lifted(at), at) - lifted(at)).abs() > 1e-3);
+            let mut points: Vec<(i64, f32)> = ats
                 .into_iter()
-                .chain(inside())
-                .map(|at| (at, playing.iter().map(|l| db(l, at) - BELOW_LOUDEST).fold(line(at), f32::max)))
-                .filter(|&(at, db)| at == from || at == to || db > line(at))
+                .map(|at| (at, fader.hold(lifted(at), at)))
+                .filter(|&(at, db)| at == from || at == to || held || db > line(at))
                 .collect();
             points.sort_by_key(|p| p.0);
             points.dedup_by_key(|p| p.0);
@@ -2701,6 +2743,7 @@ fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
     let r = range_param(e, "automation.clip_gain_to_volume", p)?;
     let s = e.session_mut();
     for t in &tracks {
+        let Some(fader) = s.track(*t).map(|tr| FaderStage::new(s, tr)) else { continue };
         let Some(tr) = s.track_mut(*t) else { continue };
         let base = tr.mixer.volume_db;
         // An existing lane overrides the fader, so the clip gain rides on top of the lane value.
@@ -2710,7 +2753,7 @@ fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
         let mut pts = Vec::new();
         let mut kept = Vec::new();
         if let Some(pl) = tr.playlist_mut() {
-            kept = share_gain_in_overlaps(&mut pl.clips.iter_mut().collect::<Vec<_>>(), r);
+            kept = share_gain_in_overlaps(&mut pl.clips.iter_mut().collect::<Vec<_>>(), r, &fader);
             // Where the clips that play lie: the start of each, and the furthest end up to that one.
             let mut spans: Vec<(i64, i64)> =
                 pl.clips.iter().filter(|c| c.is_audio() && !c.muted && c.range().overlaps(&r)).map(|c| (c.start, c.end())).collect();
