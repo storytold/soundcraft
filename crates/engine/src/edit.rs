@@ -1202,9 +1202,7 @@ fn heal_pair(
 
 fn has_heal_metadata(s: &Session, id: ClipId) -> bool {
     let has_prefix = |prefix: String| s.edit.values.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(&prefix));
-    has_prefix(format!("elastic.{}.", id.0))
-        || ["pitch", "len0"].iter().any(|key| s.edit.values.contains_key(&format!("clip.{key}.{}", id.0)))
-        || s.midi_originals.contains_key(&id.0)
+    has_prefix(format!("elastic.{}.", id.0)) || s.edit.values.contains_key(&format!("clip.pitch.{}", id.0)) || s.midi_originals.contains_key(&id.0)
 }
 
 /// Heal source-contiguous audio splits and cut gaps; refused pairs remain unchanged.

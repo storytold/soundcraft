@@ -142,3 +142,15 @@ fn a_copy_of_a_clip_that_was_stopped_short_gets_its_end_back() {
         assert_eq!((length(ids[0]), length(copy)), (48_000, 48_000), "{how}");
     }
 }
+
+/// A copy of a conformed clip that was cut heals as any other clip does, and still follows the tempo as a whole.
+#[test]
+fn a_cut_copy_of_a_conformed_clip_heals() {
+    let (mut e, track, clip) = slowed();
+    e.execute("edit.move_clips", &json!({"clips": [clip], "by": 120_000, "copy": true})).unwrap();
+    let before = e.session().clone();
+    e.execute("edit.separate", &json!({"tracks": [track], "at": 140_000})).unwrap();
+    let healed = e.execute("edit.heal", &json!({"tracks": [track], "start": 140_000, "end": 140_000})).unwrap();
+    assert_eq!(healed, json!({"healed": 1, "skipped": []}));
+    assert_eq!((&e.session().tracks, &e.session().edit.values), (&before.tracks, &before.edit.values));
+}
