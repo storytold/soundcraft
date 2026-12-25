@@ -3268,7 +3268,7 @@ fn keep_permissions(file: &std::fs::File, old: &Path, replaced: Option<&Held>) -
         mode &= !0o070;
     }
     #[cfg(target_os = "macos")]
-    take_on(file, old, held)?;
+    take_on(file, old, held, (!same_group).then_some(mode))?;
     file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     keep_access_rules(file, old, rules, same_group)
 }
@@ -3286,21 +3286,36 @@ fn keep_permissions(_file: &std::fs::File, _old: &Path, _replaced: Option<&Held>
 /// touched. `old` is read from its end, so none of its bytes come along: there may be no room for
 /// them, and someone the list keeps out could read them, since the system sets the list last. As on
 /// any file made there, the entries the folder hands down are on the new file's list as well.
+///
+/// The copy brings the old mode too. Where the new file can't have the old one's group, that mode would give another
+/// group its rights until the caller takes them away. So with `reduced`, the mode it is to have then, all goes by way
+/// of a file without a name, which nobody else can open.
 #[cfg(target_os = "macos")]
-fn take_on(file: &std::fs::File, old: &Path, held: &std::fs::Metadata) -> std::io::Result<()> {
+fn take_on(file: &std::fs::File, old: &Path, held: &std::fs::Metadata, reduced: Option<u32>) -> std::io::Result<()> {
     use rustix::fs::{XattrFlags, fgetxattr, fremovexattr, fsetxattr};
     use rustix::io::Errno;
     use std::io::Seek as _;
     use std::os::fd::AsRawFd as _;
     use std::os::macos::fs::FileTimesExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
     const QUARANTINE: &str = "com.apple.quarantine";
     let mut old = std::fs::File::open(old)?;
     old.seek(std::io::SeekFrom::End(0))?;
-    let by_handle = |file: &std::fs::File| format!("/dev/fd/{}", file.as_raw_fd());
-    std::fs::copy(by_handle(&old), by_handle(file))?;
-    // The bytes of a file the system keeps compressed are among its attributes, and came along.
-    file.set_len(0)?;
-    (&mut &*file).rewind()?;
+    let copy = |from: &std::fs::File, to: &std::fs::File| -> std::io::Result<()> {
+        std::fs::copy(format!("/dev/fd/{}", from.as_raw_fd()), format!("/dev/fd/{}", to.as_raw_fd()))?;
+        // The bytes of a file the system keeps compressed are among its attributes, and came along.
+        to.set_len(0)?;
+        (&mut &*to).rewind()
+    };
+    match reduced {
+        None => copy(&old, file)?,
+        Some(mode) => {
+            let nameless = tempfile::tempfile()?;
+            copy(&old, &nameless)?;
+            nameless.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            copy(&nameless, file)?;
+        }
+    }
     // The one attribute the system doesn't copy as it is: it may put a quarantine mark of its own on a new
     // file. The new file gets the old one's, or none if that had none.
     let mut mark = [0u8; 4096];
@@ -5531,6 +5546,54 @@ mod export_replacement_tests {
             assert!(now.modified().unwrap() >= found.modified().unwrap());
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no temporary file is left");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// macOS: the new file can't have the group of an old one that belongs to a group this user isn't in. Its own group
+    /// gets nothing then, and all else the old file carries still comes along.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn export_replacement_gives_another_group_nothing() {
+        use std::io::{Seek as _, Write as _};
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = scratch("macos-other-group");
+        let (path, probe) = (dir.join("existing.mid"), dir.join("probe"));
+        // A new file has its folder's group, and few users are in that of /tmp. Moving it keeps the group.
+        let made = Path::new("/tmp").join(format!("sc-other-group-{}", std::process::id()));
+        std::fs::write(&made, "old contents ".repeat(20_000)).unwrap();
+        std::fs::write(&probe, b"").unwrap();
+        let theirs = std::fs::metadata(&made).unwrap().gid();
+        if std::fs::metadata(&probe).unwrap().gid() == theirs || std::os::unix::fs::chown(&probe, None, Some(theirs)).is_ok() {
+            eprintln!("this user is in the group of /tmp; skipping");
+            let _ = (std::fs::remove_file(made), std::fs::remove_dir_all(dir));
+            return;
+        }
+        assert!(tool(&["ditto", "--hfsCompression", made.to_str().unwrap()], &path));
+        assert!(tool(&["chmod", "+a", "_www allow read"], &path) && tool(&["xattr", "-w", "com.apple.metadata:_kMDItemUserTags", "a tag"], &path));
+        for packed in [true, false] {
+            if !packed {
+                std::fs::rename(&made, &path).unwrap();
+                assert!(tool(&["chmod", "+a", "_www allow read"], &path));
+            }
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+            let (before, found) = (carried(&path), std::fs::metadata(&path).unwrap());
+            // Its group has no rights from the start, not only once the caller has set the mode.
+            let part = std::fs::File::create(&probe).unwrap();
+            take_on(&part, &path, &found, Some(0o604)).unwrap();
+            assert_eq!((part.metadata().unwrap().mode() & 0o777, part.metadata().unwrap().len()), (0o604, 0));
+            drop(part);
+            std::fs::remove_file(&probe).unwrap();
+            replace_resolved(&path, Some(&found), b"new", false, |file, bytes| {
+                assert_eq!((file.metadata()?.len(), file.stream_position()?), (0, 0));
+                file.write_all(bytes)
+            })
+            .unwrap();
+            let now = std::fs::metadata(&path).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            assert_eq!(carried(&path), before);
+            assert_eq!(now.mode() & 0o777, if found.gid() == now.gid() { 0o664 } else { 0o604 });
+            assert!(packed || now.gid() != theirs);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// macOS: a quarantine mark the system puts on the new file doesn't stay when the old one had none.
