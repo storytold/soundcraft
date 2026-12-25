@@ -462,6 +462,12 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
                     let clips_named = checked.edits.iter().filter(|edit| too_long(clip_name(&opened.preview, edit))).count();
                     let sources = checked.edits.iter().map(|edit| edit.leaf.index).filter(|&i| named.insert(i) && too_long(&doc.sources[i].name));
                     long += usize::from(long_name) + clips_named + sources.count();
+                    // The track comes in with the layout of the clips that come in, not of any that are left out.
+                    let channels = match checked.layout {
+                        Some(ChannelFormat::Mono) => Some(1),
+                        Some(ChannelFormat::Stereo) => Some(2),
+                        _ => channels,
+                    };
                     json!({"index":index,"name":name,"channels":channels,"clips":checked.edits.len(),"importable":true})
                 }
                 Err(e) => {
