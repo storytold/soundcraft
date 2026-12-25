@@ -44,7 +44,9 @@ has no single source age; mixed or overflowing age metadata retains the earlier 
 clock for these send readers. This preserves the existing mixed-routing policy and does not
 claim complete graph delay compensation. A send that is muted, or whose level is at the bottom,
 puts nothing into its bus. One that its mute lane holds shut still counts with its age, so that
-the curves stay where they are when it opens and shuts, but the Aux doesn't keep that age. While
+the curves stay where they are when it opens and shuts, but the Aux doesn't keep that age. The same
+goes for a post-fader send or a direct output of a track whose own mute lane silences the track for a
+whole block. While
 nothing goes into the bus of an Aux, or while the Aux has no input, it keeps the upstream age of
 what went in last, which it may still be playing. Where such an Aux plays into a
 bus that gets other sound, too, only the age of the other sound counts. Sound that a processor

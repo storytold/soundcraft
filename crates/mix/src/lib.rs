@@ -1349,7 +1349,7 @@ impl MixEngine {
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
         // Mute automation gates the strip before its alignment delays; the filtered LFE feeds
         // are gated at the same frames, or the low-pass would ring on into the mute.
-        let track_muted = (lfe_hz > 0.0).then(|| strip::mute_automation_at(t, active_vca(s, t))).flatten();
+        let track_muted = strip::mute_automation_at(t, active_vca(s, t));
         let gate = strip.clock;
         let muted_at = |delay: usize| {
             let clock = gate.delayed(delay);
@@ -1392,7 +1392,10 @@ impl MixEngine {
             return;
         };
         if let Some(mut dst_age) = dst_age {
-            dst_age.include(strip.send_post_age.delayed(out_delay + skipped), strip.resting, true);
+            // Silenced for the whole block by the track's mute lane, nothing goes in that the bus could play later.
+            let open = nonempty(&spans)
+                .any(|(span, live)| !muted_at(if live { 0 } else { strip.align.len + out_delay }).is_some_and(|muted| span.clone().all(muted)));
+            dst_age.include(strip.send_post_age.delayed(out_delay + skipped), strip.resting, open);
         }
         let lined_up = blk.clock(strip.send_post_age.delayed(out_delay));
         // The input frames of a split block passed both delays.
@@ -1438,12 +1441,14 @@ impl MixEngine {
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
-        let track_muted = (lfe_hz > 0.0).then(|| strip::mute_automation_at(t, active_vca(s, t))).flatten();
+        let track_muted = strip::mute_automation_at(t, active_vca(s, t));
         let gate = strip.clock;
         let muted_at = |delay: usize| {
             let clock = gate.delayed(delay);
             track_muted.as_ref().map(|muted| move |i: usize| muted(clock.at(i)))
         };
+        // Whether the track's mute lane silences every frame of `span`, as they are `delay` frames after the gate.
+        let shut_by_lane = |span: &std::ops::Range<usize>, delay: usize| muted_at(delay).is_some_and(|muted| span.clone().all(muted));
         let frames = blk.frames;
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             let Some(snd) = snd else {
@@ -1494,9 +1499,12 @@ impl MixEngine {
                 if gain <= 0.0 {
                     continue;
                 }
-                // Held shut by its mute lane for the whole span, nothing goes in that the return could play later.
+                // Held shut for the whole span by its mute lane, or after the fader by the track's, nothing goes in
+                // that the return could play later. A pre-fader send taps the strip before the track's mute lane.
                 if let Some(dst_age) = &mut dst_age {
-                    let open = mute.as_ref().is_none_or(|mute| mute.opens(clock, span.clone()));
+                    let track_delay = if live { 0 } else { strip.align.len + if delayed { wait } else { 0 } };
+                    let open =
+                        mute.as_ref().is_none_or(|mute| mute.opens(clock, span.clone())) && (snd.pre_fader || !shut_by_lane(&span, track_delay));
                     dst_age.include(waited.delayed(skipped), strip.resting, open);
                 }
                 let src = with_level(moving, clock, span.clone(), tap, &mut self.send_buf);

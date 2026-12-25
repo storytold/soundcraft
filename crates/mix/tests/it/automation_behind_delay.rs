@@ -218,6 +218,45 @@ fn a_curve_of_a_return_acts_where_it_is_drawn_when_a_mute_lane_let_nothing_into_
     assert_eq!(differs(&want, &got), None);
 }
 
+/// The mute lane of the track silences what the track sends after its fader, or plays into the return by its output, so
+/// nothing goes in: the return's own tone isn't late after the input is taken away.
+#[test]
+fn a_curve_of_a_return_acts_where_it_is_drawn_when_a_mute_lane_of_the_track_let_nothing_into_it() {
+    for by_output in [false, true] {
+        let mut m = mix();
+        let bus = m.session.busses[0].id;
+        let vox = m.session.track_mut(m.vox).unwrap();
+        vox.mixer.inserts[0] = Some(delay(LATE));
+        if by_output {
+            vox.mixer.sends[0] = None;
+            vox.mixer.output = Route::Bus(bus);
+        }
+        let aux = m.session.track_mut(m.aux).unwrap();
+        aux.mixer.inserts[0] = Some(Insert::new("signal_generator"));
+        let volume = aux.lane_mut(&AutoParam::Volume);
+        volume.set_point(JUMP as i64 - 1, -60.0);
+        volume.set_point(JUMP as i64, 0.0);
+        // Nothing is sent or played into the return, as with the track silent from the start.
+        let mut nothing = m.session.clone();
+        let mixer = &mut nothing.track_mut(m.vox).unwrap().mixer;
+        mixer.output = Route::None;
+        if let Some(send) = &mut mixer.sends[0] {
+            send.mute = true;
+        }
+        let mut by_lane = m.session.clone();
+        by_lane.track_mut(m.vox).unwrap().lane_mut(&AutoParam::Mute).set_point(0, 1.0);
+        let [want, got] = [nothing, by_lane].map(|s| {
+            play(s, |at, s| {
+                if at == 2 * LATE {
+                    s.track_mut(m.aux).unwrap().mixer.input = Route::None;
+                }
+            })
+        });
+        assert!(want.iter().flatten().any(|x| x.abs() > 0.05), "the tone is heard, by output {by_output}");
+        assert_eq!(differs(&want, &got), None, "by output {by_output}");
+    }
+}
+
 /// Two returns, of which one plays into the other, too, and is late. The mute lane shuts the send to the second one where
 /// its volume jumps. Playback has other blocks than a bounce, but sounds the same.
 #[test]
