@@ -130,8 +130,8 @@ impl RangeRender {
     /// while processing is delivered before the block that follows. True when that changed a
     /// latency.
     fn warm_up(&mut self, s: &Session) -> bool {
-        self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
-        self.eng.idle_plugins()
+        let changed = self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
+        self.eng.idle_plugins() || changed
     }
 
     /// Renders one more block of the mix of `s` (the session given to [`RangeRender::new`]) and
@@ -152,8 +152,8 @@ impl RangeRender {
         let mut warm_up_changed_latency = false;
         if self.done == 0 {
             self.eng.ensure_synced(s);
-            self.eng.idle_plugins();
-            warm_up_changed_latency = self.warm_up(s);
+            warm_up_changed_latency = self.eng.idle_plugins();
+            warm_up_changed_latency |= self.warm_up(s);
         }
         self.render(s, self.start + self.done as i64, n);
         // Hosted plugins may only find their latency once they process, and apply it when they

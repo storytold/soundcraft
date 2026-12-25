@@ -51,6 +51,7 @@ mod insert_drag;
 mod insert_instruments;
 mod insert_on_many_tracks;
 mod instrument_drag;
+mod io_setup_names;
 mod key_families;
 mod left_out_automation;
 mod lfe_lowpass;
