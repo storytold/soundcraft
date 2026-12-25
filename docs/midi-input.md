@@ -112,10 +112,10 @@ wherever the recording starts. Controllers stay where they were played, and so d
 recording and a note that would leave the clip. Repeats of one pitch played one after another stay
 apart: when several would go to the same line only the nearest does, and a note ends by the time the
 next one starts. Notes of one pitch that sounded together may still share a line. **Event › MIDI
-Operations › Restore Performance…** puts the notes of the take back as they were played; do that
-before you trim or split the clip or record over part of it. As with any clip that keeps its
-performance, Duplicate and Repeat refuse a selection that covers only part of it, and Heal Separation
-doesn't join its pieces again. Input Quantize has no window yet
+Operations › Restore Performance…** puts the notes of the take back as they were played, in the
+pieces of a split or trimmed clip and in copies of a part of it too. Do that before you record over
+part of it. As with any clip that keeps its performance, Heal Separation doesn't join its pieces
+again. Input Quantize has no window yet
 ([#1818](https://github.com/storytold/soundcraft/issues/1818)): switch it on with
 `event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. It is saved
 with the session, and a change during recording applies to the next pass.
