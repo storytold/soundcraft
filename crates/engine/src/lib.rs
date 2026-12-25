@@ -1699,9 +1699,10 @@ impl Engine {
         let locates = !spec.undoable
             && self.merge_hold.is_some()
             && self.transport_requests.get(side_effects.2.len()..).is_some_and(|new| new.iter().any(|r| r.moves_playhead()));
-        if copied && !locates {
+        if result.is_ok() && copied && !locates {
             // Only a command that asks for the document ends a gesture, so Stop doesn't split the pass it ends. One that
-            // left it equal does too: it is in the journal, and a cancel must not go back to before it.
+            // left it equal does too: it is in the journal, and a cancel must not go back to before it. One that fails
+            // doesn't: what it did is taken back below.
             self.merge_key = None;
             self.merge_start = None;
         }
@@ -2528,6 +2529,21 @@ mod merge_tests {
         e.execute("mix.mute", &json!({"track": t.0})).unwrap();
         e.execute_merged("mix.volume", &json!({"track": t.0, "db": -3.0}), "fader").unwrap();
         assert_eq!(e.undo_history().len(), 3);
+    }
+
+    /// A command that is refused in the middle of a drag, an agent's for one, changes nothing: the
+    /// drag stays one step, and a cancel still takes the whole of it back.
+    #[test]
+    fn a_refused_command_does_not_end_a_gesture() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -1.0}), "fader").unwrap();
+        // Refused after it has edited: the first row's track is made before the second row is read.
+        assert!(e.execute("track.new", &json!({"rows": [{"kind": "audio"}, {"kind": "no such kind"}]})).is_err());
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
+        assert_eq!(e.undo_history().len(), 1, "the drag has become two steps");
+        assert!(e.cancel_merge("fader"), "the drag can no longer be cancelled");
+        assert_eq!(volume(&e, t), 0.0);
     }
 }
 
