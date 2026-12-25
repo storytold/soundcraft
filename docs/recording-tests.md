@@ -127,17 +127,18 @@ select bars 4 and 5 again, as in step 1 of the table. Then record the three roun
 "second" then get a playlist each, to play as above.
 
 **With pre-roll.** Undo until the old take is whole again, and turn on **Options › Pre/Post-Roll**.
-Select bars 4 and 5 again, as in step 1 of the table, and record the rounds as in steps 2 and 3, but
-stop just after the third round starts, before its middle.
+Select bars 4 and 5 again, as in step 1 of the table. The recording steps are all in the table.
 
 | Do | You should see and hear |
 |---|---|
-| 1. Press Record and stay quiet for the first bar, then say "first" through the first round and "second" through the next. | It starts at bar 3 and you hear the old take. The pre-roll plays once, before the first round: when the loop jumps back to bar 4, it doesn't start at bar 3 again. |
-| 2. Stop just after the third round starts. | "Loop-recorded 2 take(s)". The third round, stopped before its middle, isn't kept. |
+| 1. Press Record. With #1770, stay quiet for the first bar, then say "first" through the first round and "second" through the next. Without it (see the note below) there is no pre-roll bar: say "first" at once. | With #1770, it starts at bar 3 and you hear the old take. The pre-roll plays once, before the first round: when the loop jumps back to bar 4, it doesn't start at bar 3 again. |
+| 2. Stop after the third round starts, but before its first beat (before half a second into it). | "Loop-recorded 2 take(s)". The third round is too short to be kept. |
 | 3. Play the rounds as above. | The first holds only "first" and the second only "second". Neither holds the pre-roll bar. |
 
 **Waits on [#1770](https://github.com/storytold/soundcraft/pull/1770)**: until then the pre-roll doesn't
-play, and the last round is kept once it holds an eighth of the loop, so the message says 3 take(s).
+play, and the loop starts at bar 4. Stopping before the first beat of the third round still gives 2
+take(s) on both builds. A later stop gives 3 take(s) until then, because the last round is kept once it
+holds an eighth of the loop.
 
 Undo until the old take is whole again, and turn **Loop Record** and **Pre/Post-Roll** off.
 
