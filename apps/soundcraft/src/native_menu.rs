@@ -35,7 +35,7 @@ pub struct NativeMenu {
 }
 
 /// `sync` walks every menu leaf (~500), so it runs a few times a second rather than every frame,
-/// and right after a menu click.
+/// and right after a menu click or when a check row (`menus::WINDOW_TOGGLES`) shows a stale tick.
 const SYNC_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl NativeMenu {
@@ -144,7 +144,13 @@ impl NativeMenu {
     /// Refresh after engine/control changes; avoid touching Cocoa items with unchanged state.
     pub fn sync(&mut self, app: &mut SoundApp) {
         let now = std::time::Instant::now();
-        if self.last_sync.is_some_and(|t| now.duration_since(t) < SYNC_EVERY) {
+        // The UI pass runs after this one, so a window closed by its own button changes a check
+        // row's state only after the sync of that update: the next sync must not wait for the throttle.
+        let stale_toggle = self.entries.iter().any(|e| {
+            e.command.as_deref().is_some_and(|c| menus::WINDOW_TOGGLES.iter().any(|(toggle, _)| *toggle == c))
+                && menus::item_state(app, &e.path, e.command.as_deref()).1 != e.checked
+        });
+        if !stale_toggle && self.last_sync.is_some_and(|t| now.duration_since(t) < SYNC_EVERY) {
             return;
         }
         self.last_sync = Some(now);
