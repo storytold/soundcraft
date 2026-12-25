@@ -18,6 +18,11 @@ pub(super) enum Control {
 pub(crate) struct LinkedMoves(Vec<(TrackId, Control, f32)>);
 
 impl LinkedMoves {
+    /// Drops what is kept for the send of `track` in `slot`: the send there is another one now.
+    pub(crate) fn forget_send(&mut self, track: TrackId, slot: usize) {
+        self.0.retain(|(t, c, _)| *t != track || !matches!(c, Control::SendLevel(s) | Control::SendPan(s) if *s == slot));
+    }
+
     /// Moves `value`, the `control` of `track`, by `by` within `range`. Returns whether it was held at an end.
     pub(super) fn shift(&mut self, track: TrackId, control: Control, value: &mut f32, by: f32, range: (f32, f32)) -> bool {
         let held = |v: f32| v.clamp(range.0, range.1);

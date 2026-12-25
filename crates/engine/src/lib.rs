@@ -1119,6 +1119,7 @@ impl Engine {
     /// Marks the send now in a send slot as another one than the slot held before.
     pub(crate) fn replace_send(&mut self, track: TrackId, slot: usize) {
         self.replace_plugin_state(track, SEND_GENERATION_BASE.saturating_add(slot));
+        self.linked_moves.forget_send(track, slot);
     }
 
     /// Moves whenever a slot is given a state on purpose. A state given again with the bytes the
@@ -1526,6 +1527,8 @@ impl Engine {
             start.undo_before_zoom_cancel.get_or_insert_with(|| self.undo.clone());
         }
         let journaled = self.journaled;
+        // The linked movement kept is the gesture's: a call that starts another one begins with none.
+        let linked_was = (!continuing).then(|| std::mem::take(&mut self.linked_moves));
         self.merge_continuing = continuing && before_len > 0;
         // The gesture's saved start is out of `self` while the command runs: hand the backup over.
         self.merge_backup = start.as_mut().and_then(|s| s.undo_before_zoom_cancel.take());
@@ -1538,6 +1541,9 @@ impl Engine {
         // The first tick's step, if it pushed one, took the capture.
         let pushed = !continuing && self.merge_capture.take().is_none();
         if r.is_err() {
+            if let Some(moves) = linked_was {
+                self.linked_moves = moves;
+            }
             self.merge_key = key_was;
             self.merge_start = if continuing { start.filter(|_| self.undo.len() == before_len) } else { start_was };
             return r;
@@ -1607,8 +1613,7 @@ impl Engine {
     /// How far linked controls would have moved past the end of their range in the gesture the running command continues;
     /// nothing in any other command. Give it back with [`Engine::keep_linked_moves`].
     pub(crate) fn linked_moves(&mut self) -> cmd::LinkedMoves {
-        let moves = std::mem::take(&mut self.linked_moves);
-        if self.merge_continuing { moves } else { Default::default() }
+        if self.merge_continuing { std::mem::take(&mut self.linked_moves) } else { Default::default() }
     }
 
     /// A drag ended whose undo step stays open (an automation pass keeps it until Stop): the next one starts from where
@@ -1618,7 +1623,11 @@ impl Engine {
     }
 
     pub(crate) fn keep_linked_moves(&mut self, moves: cmd::LinkedMoves) -> &Session {
-        self.linked_moves = moves;
+        // Only `execute_merged` is part of a gesture (continuing one, or capturing a new one's first step): what a plain
+        // command held at an end is not for a later drag to wait for.
+        if self.merge_continuing || self.merge_capture.is_some() {
+            self.linked_moves = moves;
+        }
         self.session()
     }
 

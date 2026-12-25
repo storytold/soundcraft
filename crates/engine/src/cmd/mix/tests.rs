@@ -3353,6 +3353,56 @@ fn a_member_changed_during_the_drag_moves_from_its_new_value() {
     assert_eq!(track(&e, "B").mixer.volume_db, -90.0);
 }
 
+/// What a plain command or an earlier drag held at an end of the range is not waited for by the drag going on, nor is
+/// what a replaced send left behind.
+#[test]
+fn a_drag_does_not_wait_for_what_another_drag_or_send_left_at_the_end() {
+    let mut e = linked_pair(&["volume", "send_a_level"]);
+    let ids = ["A", "B"].map(|n| e.session().track_by_name(n).unwrap().id);
+    let reset = |e: &mut Engine| {
+        for (id, db) in ids.into_iter().zip([-100.0, -114.0]) {
+            e.session_mut().track_mut(id).unwrap().mixer.volume_db = db;
+        }
+    };
+    let down = json!({"tracks": ["A"], "db": -144.0});
+    let up = json!({"tracks": ["A"], "db": -134.0});
+    let point = json!({"track": "A", "at": 0, "value": -6.0});
+
+    // A plain command while a step is held, as during an automation pass.
+    reset(&mut e);
+    e.hold_merge(Some("pass"));
+    e.execute("mix.volume", &down).unwrap();
+    e.execute_merged("automation.set_point", &point, "pass").unwrap();
+    e.execute_merged("mix.volume", &up, "drag").unwrap();
+    assert_eq!(track(&e, "B").mixer.volume_db, -134.0);
+    e.hold_merge(None);
+
+    // An ended drag, then a step of the same key that something else opens.
+    reset(&mut e);
+    e.execute_merged("mix.volume", &down, "drag").unwrap();
+    e.end_merge();
+    e.execute_merged("automation.set_point", &point, "drag").unwrap();
+    e.execute_merged("mix.volume", &up, "drag").unwrap();
+    assert_eq!(track(&e, "B").mixer.volume_db, -134.0);
+
+    // Another gesture's refused call leaves the drag going on as it was.
+    e.end_merge();
+    reset(&mut e);
+    e.execute_merged("mix.volume", &down, "drag").unwrap();
+    assert!(e.execute_merged("mix.volume", &json!({"tracks": ["A"]}), "other").is_err());
+    e.execute_merged("mix.volume", &up, "drag").unwrap();
+    assert_eq!(track(&e, "B").mixer.volume_db, -144.0);
+
+    // The send that waited is taken out and another one put in its slot.
+    e.end_merge();
+    e.session_mut().track_mut(ids[1]).unwrap().mixer.sends[0].as_mut().unwrap().level_db = -24.0;
+    e.execute_merged("mix.send_level", &json!({"track": "A", "slot": 0, "db": -144.0}), "drag").unwrap();
+    e.execute_merged("mix.send_remove", &json!({"track": "B", "slot": 0}), "drag").unwrap();
+    e.execute_merged("mix.send", &json!({"track": "B", "slot": 0, "bus": "Verb", "level_db": -144.0}), "drag").unwrap();
+    e.execute_merged("mix.send_level", &json!({"track": "A", "slot": 0, "db": -134.0}), "drag").unwrap();
+    assert_eq!(track(&e, "B").mixer.sends[0].as_ref().unwrap().level_db, -134.0);
+}
+
 /// A VCA master in the group waits at the end of the range like any other member.
 #[test]
 fn a_drag_to_the_end_and_back_keeps_a_grouped_vca_master() {
