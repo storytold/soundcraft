@@ -124,7 +124,7 @@ fn recovering_keeps_the_unsaved_work_it_replaces() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A file that is only shorter than the session expects still plays as far as it goes: it isn't called missing (#3413).
+/// A file that is only shorter than the session expects still plays as far as it goes: the status says it may be cut off, not only missing (#3413).
 #[test]
 fn recovering_says_that_a_file_may_be_cut_off() {
     let _one = one_at_a_time();
