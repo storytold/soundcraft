@@ -15,10 +15,11 @@ pub const STREAM_CACHE_BLOCKS: usize = 32;
 pub const OVERVIEW_FRAMES: usize = 256;
 /// Wider PCM recordings must be decoded in memory.
 pub const MAX_STREAM_CHANNELS: u16 = 64;
-/// The smallest, largest and first [`stream_cache_limit`], in bytes.
+/// The smallest and largest [`stream_cache_limit`], in bytes.
 pub const STREAM_CACHE_MIN: u64 = 128 << 20;
 pub const STREAM_CACHE_MAX: u64 = 64 << 30;
-pub const STREAM_CACHE_DEFAULT: u64 = 1 << 30;
+/// [`stream_cache_default`] on a computer that doesn't say how much memory it has.
+const STREAM_CACHE_DEFAULT: u64 = 1 << 30;
 /// A wanted block ranked no further than this plays now or next, or will once playback starts or
 /// loops: it is read whatever the limit says ([`StreamedAudio::wanted_ranked`]).
 const ESSENTIAL: u64 = 3;
@@ -79,7 +80,7 @@ struct Budget {
     round: AtomicU64,
 }
 
-static BUDGET: LazyLock<Arc<Budget>> = LazyLock::new(|| Arc::new(Budget::new(STREAM_CACHE_DEFAULT)));
+static BUDGET: LazyLock<Arc<Budget>> = LazyLock::new(|| Arc::new(Budget::new(stream_cache_default())));
 
 /// Memory taken from a [`Budget`] for a block before it is read, so that threads reading at the
 /// same time don't all take the same room. Given back unless the block is cached.
@@ -210,6 +211,36 @@ impl Budget {
             self.evict_for(0, 0);
         }
     }
+}
+
+/// The [`stream_cache_limit`] nobody chose: it goes by how much memory this computer has, and
+/// stays the same while the app runs. Not for the audio thread.
+pub fn stream_cache_default() -> u64 {
+    static DEFAULT: LazyLock<u64> = LazyLock::new(|| installed_memory().map_or(STREAM_CACHE_DEFAULT, default_for));
+    *DEFAULT
+}
+
+/// The memory this computer has, in bytes, or what a Linux cgroup (a container, a systemd scope)
+/// lets the app use of it.
+fn installed_memory() -> Option<u64> {
+    use sysinfo::{MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
+    let mut system = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()));
+    let total = system.total_memory();
+    // The limits on the app's own cgroup and those above it, else the one at the root it sees,
+    // which is a container's when its own path can't be followed.
+    let own = sysinfo::get_current_pid().ok().and_then(|pid| {
+        system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), false, ProcessRefreshKind::nothing());
+        system.process(pid)?.cgroup_limits()
+    });
+    let total = own.or_else(|| system.cgroup_limits()).map(|c| c.total_memory).filter(|&c| c > 0).map_or(total, |c| c.min(total));
+    (total > 0).then_some(total)
+}
+
+/// An eighth of `memory`, as the nearest size *Setup › Playback Engine* offers: systems report a
+/// bit less than what is built in. That leaves the rest to plugins, instruments and other apps.
+fn default_for(memory: u64) -> u64 {
+    let part = memory / 8;
+    (28..=35).map(|n| 1u64 << n).min_by_key(|size| size.abs_diff(part)).unwrap_or(STREAM_CACHE_DEFAULT)
 }
 
 /// The memory files played from disk may keep decoded, all together, in bytes.
@@ -1740,6 +1771,29 @@ mod tests {
         TEST_NO_WORKER.with(|c| c.set(false));
         assert!(none.unwrap().is_none(), "no stub is published without a worker");
         assert!(open_streamed(&path, 48_000, 0).unwrap().is_some(), "a later open streams again");
+    }
+
+    #[test]
+    fn the_default_limit_goes_by_the_computers_memory() {
+        const GB: u64 = 1 << 30;
+        const MB: u64 = 1 << 20;
+        for (memory, limit) in [
+            (GB, 256 * MB),
+            (4 * GB, 512 * MB),
+            (8 * GB, GB),
+            (12 * GB, GB),
+            (16 * GB, 2 * GB),
+            // Less than what is built in: the graphics chip has some of it.
+            (15_300 * MB, 2 * GB),
+            (13_900 * MB, 2 * GB),
+            (32 * GB, 4 * GB),
+            (64 * GB, 8 * GB),
+            (1024 * GB, 32 * GB),
+        ] {
+            assert_eq!(default_for(memory), limit, "{} MB", memory / MB);
+        }
+        let here = installed_memory().expect("this computer says how much memory it has");
+        assert_eq!(stream_cache_default(), default_for(here), "{here}");
     }
 
     /// [`own_budget`], until it is dropped: the next test may run on the same thread.
