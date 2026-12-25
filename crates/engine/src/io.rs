@@ -45,17 +45,17 @@ pub use import::{decode_into, decode_link};
 use import::{place_soundtrack, prepare_movie_bytes};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
-    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs,
-    records_midi,
+    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeBuilder, MidiTakeEvent, add_midi_recording, add_midi_recording_from,
+    midi_record_inputs, records_midi,
 };
 pub use open::{LoadedSession, OpenProgress, OpenRequest};
 #[cfg(test)]
-pub(crate) use record::{FAIL_TAKE_READS, REFUSE_PUBLICATION};
+pub(crate) use record::{FAIL_TAKE_READ_OF, FAIL_TAKE_READS, REFUSE_PUBLICATION};
 pub use record::{
     PlacedRecording, Recording, Take, add_recording, finish_recording, finish_recording_keeping, live_span, place_recording, record_folder,
     take_file_samples, take_header, take_into, take_part,
 };
-pub(crate) use record::{place_recording_reporting, take_file, take_names};
+pub(crate) use record::{deleted_from_connected_folder, place_recording_reporting, take_file};
 pub use render::{
     FailedPlugin, MissingAudio, NAMED_MISSING_AUDIO, commit_track, consolidate, fit_name, merge_to_stereo, name_part, refuse_longer,
     render_clip_gain, render_limit, sanitize_name,
@@ -276,6 +276,13 @@ pub fn file_found(path: impl AsRef<Path>) -> bool {
     crate::file_access::check_read(path).is_ok() && path.is_file()
 }
 
+/// Whether `folder` can be listed and holds a file or folder other than the lock publishing a take
+/// leaves there, even in the mount point of a drive that is away.
+pub(crate) fn folder_holds_other_files(folder: &Path) -> bool {
+    const PUBLISH_LOCK: &str = ".craft-bwf-pending-publish.lock";
+    std::fs::read_dir(folder).is_ok_and(|mut entries| entries.any(|entry| entry.is_ok_and(|entry| entry.file_name() != PUBLISH_LOCK)))
+}
+
 /// Is there anything at `path` (a file, a folder, a link) inside the automation write root? A
 /// command about to write there asks this, not [`file_found`]: a file the read root hides is still
 /// written over. Outside the write root nothing is written, so nothing is probed.
@@ -476,6 +483,209 @@ pub(crate) fn mount_of(_: &Path) -> Option<PathBuf> {
 #[cfg(not(target_arch = "wasm32"))]
 /// A file [`open_read`] or [`create_new_file`] opened.
 pub(crate) type OpenFile = std::fs::File;
+
+/// Whether a file's content is kept online (OneDrive, iCloud), so reading it would download it.
+#[cfg(windows)]
+pub fn kept_online(m: &std::fs::Metadata) -> bool {
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    std::os::windows::fs::MetadataExt::file_attributes(m) & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
+}
+
+/// Whether a file's content is kept online (OneDrive, iCloud), so reading it would download it.
+#[cfg(target_os = "macos")]
+pub fn kept_online(m: &std::fs::Metadata) -> bool {
+    const SF_DATALESS: u32 = 0x4000_0000;
+    std::os::macos::fs::MetadataExt::st_flags(m) & SF_DATALESS != 0
+}
+
+/// Whether a file's content is kept online, so reading it would download it: not known here.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn kept_online(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// An audio file to be listened to without importing it (`file.preview_audio`). Nothing of it is
+/// read before [`PreviewSource::decoder`], which can take long: some formats are read from end to
+/// end to tell their length.
+#[derive(Debug)]
+pub struct PreviewSource {
+    /// `None` until the decoder opens it.
+    file: Option<std::fs::File>,
+    path: PathBuf,
+    /// The largest file of a format that is read whole, in bytes.
+    most: u64,
+    /// Whether one kept online may be downloaded.
+    download: bool,
+}
+
+/// Why a preview that may not download leaves a file alone.
+#[cfg(not(target_arch = "wasm32"))]
+const LEFT_ONLINE: &str = "this file is kept online";
+#[cfg(not(target_arch = "wasm32"))]
+const TOO_LARGE: &str = "too large to look into";
+#[cfg(not(target_arch = "wasm32"))]
+const NO_SOUND: &str = "no sound in this movie";
+/// What craft-audio says of a WAV or AIFF header that is wrong in itself, however much of the file it
+/// is shown. A chunk it says is missing may only be further in than was looked.
+#[cfg(not(target_arch = "wasm32"))]
+const WRONG_HEADER: [&str; 7] =
+    ["WAV declares", "bits per sample", "fmt chunk too short", "WAVE_FORMAT_EXTENSIBLE", "AIFF declares zero", "AIFF sample", "invalid sample rate"];
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PreviewSource {
+    /// Opens the file at `path`, once the read roots allow it.
+    pub fn open(path: &Path) -> Result<PreviewSource> {
+        Ok(PreviewSource { file: Some(open_read(path)?), path: path.to_owned(), most: u64::MAX, download: true })
+    }
+
+    /// The file at `path`, not looked at before the decoder opens it on whatever thread asks for
+    /// that: a sleeping drive takes seconds to answer. The read roots in force there apply, so this
+    /// is not for a path automation named.
+    pub fn later(path: &Path) -> PreviewSource {
+        PreviewSource { file: None, path: path.to_owned(), most: u64::MAX, download: true }
+    }
+
+    /// Refuses the file if it is larger than `bytes` and not of a format read a block at a time
+    /// (WAV, AIFF), for what is only looked into and not worth the memory.
+    #[must_use]
+    pub fn at_most(self, bytes: u64) -> PreviewSource {
+        PreviewSource { most: bytes, ..self }
+    }
+
+    /// Refuses the file if it is kept online and `download` is false.
+    #[must_use]
+    pub fn downloading(self, download: bool) -> PreviewSource {
+        PreviewSource { download, ..self }
+    }
+
+    /// Whether `error`, from [`PreviewSource::decoder`], only says that the file was left online.
+    pub fn left_online(error: &str) -> bool {
+        error.ends_with(LEFT_ONLINE)
+    }
+
+    /// Whether `error`, from [`PreviewSource::decoder`], only says that the file is larger than
+    /// [`PreviewSource::at_most`] allows, or a movie without sound: nothing is wrong with it.
+    pub fn sound_file(error: &str) -> bool {
+        error.ends_with(TOO_LARGE) || error.ends_with(NO_SOUND)
+    }
+
+    pub fn downloads(&self) -> bool {
+        self.download
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Reads the file's headers. Returns its audio, from the start, and the speakers its channels
+    /// are for: those of the track an import would make. Reading fails once `wanted` says no.
+    pub fn decoder(
+        self,
+        wanted: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> std::result::Result<(craft_audio::Decoder<'static>, soundcraft_model::ChannelFormat), String> {
+        let ext = self.path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
+        let left_online = || format!("{}: {LEFT_ONLINE}", self.path.display());
+        let file = match self.file {
+            Some(file) => file,
+            None => {
+                // Not even opened where its name says it is online, which is asked only where it may be read.
+                let may_look = || crate::file_access::check_read(&self.path).is_ok();
+                if !self.download && may_look() && std::fs::metadata(&self.path).is_ok_and(|m| kept_online(&m)) {
+                    return Err(left_online());
+                }
+                open_read(&self.path).map_err(|e| e.to_string())?
+            }
+        };
+        // What is read is what was opened: a sync client may have put another file under the name since.
+        if !self.download && file.metadata().is_ok_and(|m| kept_online(&m)) {
+            return Err(left_online());
+        }
+        // The others may have to be held in memory whole only to be opened.
+        let in_blocks = matches!(ext.as_deref(), Some("wav" | "wave" | "bwf" | "rf64" | "aif" | "aiff" | "aifc"));
+        let large = craft_audio::ByteSource::len(&file) > self.most;
+        let too_large = || format!("{}: {TOO_LARGE}", self.path.display());
+        if large && !in_blocks {
+            return Err(too_large());
+        }
+        let source = std::sync::Arc::new(WhileWanted { file, wanted });
+        let mut form = [0; 12];
+        // (a file too short for it is not large; where it can't be read, opening the file says why)
+        let _ = craft_audio::ByteSource::read_at(&*source, 0, &mut form);
+        let aiff = form.starts_with(b"FORM");
+        if large && !(aiff && form.ends_with(b"AIFF")) {
+            // Compressed samples (ADPCM, A-law) are read whole in these formats too, plain AIFF aside: the header tells.
+            let start = FileStart(std::sync::Arc::clone(&source));
+            let plays = craft_audio::Decoder::open(start, ext.as_deref(), &craft_audio::DecodeOptions::default());
+            match plays.map(|dec| dec.info().codec == craft_audio::CodecId::Pcm) {
+                Ok(true) => {}
+                Ok(false) => return Err(too_large()),
+                // An AIFF-C may have its header at the end, and a WAV long chunks before the one that tells.
+                Err(e) if (aiff || form.ends_with(b"WAVE")) && !WRONG_HEADER.iter().any(|w| e.to_string().contains(w)) => {
+                    return Err(too_large());
+                }
+                Err(e) => return Err(format!("{}: {e}", self.path.display())),
+            }
+        }
+        // A movie says in its header that it has no sound; the decoder would read all of it to find out.
+        let movie = matches!(ext.as_deref(), Some("mov" | "mp4" | "mkv" | "webm"));
+        if movie {
+            // A damaged one was read whole to learn that, so once is enough.
+            let tracks = craft_audio::tracks_of(std::sync::Arc::clone(&source), ext.as_deref());
+            if tracks.map_err(|e| format!("{}: {e}", self.path.display()))?.is_empty() {
+                return Err(format!("{}: {NO_SOUND}", self.path.display()));
+            }
+        }
+        let dec = craft_audio::Decoder::open(source, ext.as_deref(), &craft_audio::DecodeOptions::default())
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let format = import::new_track_format(usize::from(dec.info().channels));
+        Ok((dec, format))
+    }
+}
+
+/// A file that can be read only while `wanted` says yes, so reading a long one can be given up.
+#[cfg(not(target_arch = "wasm32"))]
+struct WhileWanted<F> {
+    file: std::fs::File,
+    wanted: F,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<F: Fn() -> bool> craft_audio::ByteSource for WhileWanted<F> {
+    fn len(&self) -> u64 {
+        craft_audio::ByteSource::len(&self.file)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        // Some formats are read whole in one call.
+        const PIECE: usize = 1 << 20;
+        let mut at = offset;
+        for piece in buf.chunks_mut(PIECE) {
+            if !(self.wanted)() {
+                return Err(std::io::Error::other("no longer wanted"));
+            }
+            self.file.read_at(at, piece)?;
+            at += piece.len() as u64;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The first part of a file, as if there were no more: enough for its header.
+struct FileStart<S>(std::sync::Arc<S>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S: craft_audio::ByteSource> craft_audio::ByteSource for FileStart<S> {
+    fn len(&self) -> u64 {
+        self.0.len().min(16 << 20)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.0.read_at(offset, buf)
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Opens the file at `path` for reading, once the read roots allow it: for reading it a block at a
@@ -1700,6 +1910,51 @@ fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<Ch
 
 /// Command ID for bulk file export, shared by non-UI dispatchers.
 pub const BOUNCE_STEMS_ID: &str = "file.bounce_stems";
+/// Whether the mix may still play a send of the muted track `t` from `start` on: one before the fader that is on at
+/// some point and turned up at some point, there or by automation, into a bus an aux or folder listens to. Only a
+/// first look, before [`plays_sound`]: the two may never be so at the same time, or only after what is bounced.
+fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples) -> bool {
+    use soundcraft_model::{AutoParam, Route};
+    let lane = |param| t.lane(&param).filter(|l| t.mixer.automation_mode.reads() && !l.points.is_empty());
+    t.mixer.sends.iter().zip(0u8..).any(|(send, slot)| {
+        let Some(send) = send.as_ref().filter(|send| send.pre_fader) else { return false };
+        let Route::Bus(bus) = send.target else { return false };
+        // The mixer doesn't follow a send's mute automation from or to an ambisonic format.
+        let ambisonic = t.format.is_ambisonic() || s.bus(bus).is_some_and(|b| b.format.is_ambisonic());
+        let mute = lane(AutoParam::SendMute(slot)).filter(|_| !ambisonic);
+        let level = lane(AutoParam::SendLevel(slot));
+        // Between two points a mute stays as it is and a level only rises or falls: the start and the points after it
+        // show all there is.
+        let ever = |l: &soundcraft_model::AutomationLane, base: f32, is: fn(f32) -> bool| {
+            is(l.value_at(start, base)) || l.points.iter().any(|p| p.at >= start && is(p.value))
+        };
+        let up: fn(f32) -> bool = |db| soundcraft_dsp::db_to_gain(db) > 0.0;
+        let heard = |o: &soundcraft_model::Track| matches!(o.kind, TrackKind::Aux | TrackKind::Folder) && !o.inactive && o.mixer.input == send.target;
+        mute.map_or(!send.mute, |l| ever(l, 0.0, |v| v < 0.5))
+            && level.map_or_else(|| up(send.level_db), |l| ever(l, send.level_db, up))
+            && s.tracks.iter().any(heard)
+    })
+}
+
+/// Whether the main mix of `s` plays anything at all over `r`. Renders it up to the first sound. A part that can't be
+/// read plays as silence, so silence with a failed read is an error, which names `stem`. Silence for want of a missing
+/// file or of a plugin that dropped out is noted in `out`, as there is no stem to name them with.
+fn plays_sound(s: &Session, r: Range, stem: &str, out: &mut Stems) -> Result<bool> {
+    let before = soundcraft_mix::read_failures_by_source(s);
+    let mut render = soundcraft_mix::RangeRender::new(s, None, r, 1024);
+    while let Some((block, n)) = render.next_block(s) {
+        if block.iter().any(|c| c.iter().take(n).any(|v| *v != 0.0)) {
+            return Ok(true);
+        }
+    }
+    if soundcraft_mix::read_failures_since(s, render.rendered(), &before) > 0 {
+        return Err(EngineError::Io(format!("{stem}: a streamed source could not be read")));
+    }
+    note_failed_plugins(&mut out.failed_plugins, s, &render.failed_plugins(s));
+    out.missing_audio.extend(missing_audio(s, &render.tracks_heard(s), r));
+    Ok(false)
+}
+
 /// How the system identifies the file at `path`: the same whichever of the file's names is asked for, and `None` when
 /// there is no such file. Compare two right away: some disks give a file a new number after a while.
 #[cfg(unix)]
@@ -1714,7 +1969,8 @@ fn file_id(path: &Path) -> Option<PathBuf> {
 }
 
 /// Bounce one file per audio/instrument track (each soloed, so its sends and auxes are included)
-/// into `dir`. Returns the written paths.
+/// into `dir`. A muted track gets one only when the mix still plays its pre-fader sends, holding
+/// just those. Returns the written paths.
 pub fn bounce_stems(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions) -> Result<Vec<String>> {
     bounce_stems_with(e, dir, r, opts, false).map(|stems| stems.files)
 }
@@ -1739,18 +1995,24 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
     let ext = opts.format.extension();
     let mut out = Stems::default();
     let mut written: Vec<PathBuf> = Vec::new();
-    let stems: Vec<(TrackId, String)> = s
+    let stems: Vec<(TrackId, String, bool)> = s
         .tracks
         .iter()
-        .filter(|t| matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !t.inactive && !t.mixer.mute)
-        .map(|t| (t.id, t.name.clone()))
+        .filter(|t| matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !t.inactive)
+        .filter(|t| !t.mixer.mute || may_send_while_muted(s, t, r.start))
+        .map(|t| (t.id, t.name.clone(), t.mixer.mute))
         .collect();
-    for (id, name) in stems {
+    for (id, name, muted) in stems {
         let mut solo = s.clone();
         for t in &mut solo.tracks {
             t.mixer.solo = t.id == id;
             // Solo Safe keeps a return in the stem of what feeds it. Another track that is Solo Safe has a stem of its own.
             t.mixer.solo_safe &= matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
+            // Nor does a bus as their input keep them: only an aux or folder plays it, but the solo would let the
+            // track's own clips through.
+            if matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) {
+                t.mixer.input = soundcraft_model::Route::None;
+            }
         }
         // A pre-fader send keeps sending when its track is soloed out, so another track's
         // send would put its signal into this stem through a shared return. Clearing the
@@ -1771,6 +2033,9 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             .collect();
         for t in solo.tracks.iter_mut().filter(|t| cleared.contains(&t.id)) {
             t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
+        }
+        if muted && !plays_sound(&solo, r, &name, &mut out)? {
+            continue;
         }
         let file = |k: u32| Path::new(dir).join(render::stem_name(&s.name, &name, &render::numbered(k, ext)));
         let mut path = file(1);
@@ -2051,7 +2316,7 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool, given: &mut 
         // A file that went away while the session is open is written again below. Undo can go back to
         // the path it had, so only its own source gets that name.
         let (src, kept) = if to_write.contains(&i) { (before, same_dir && !before.unsaved) } else { (src, true) };
-        if let Some(name) = file_name(&src.path).filter(|_| kept && in_audio_files(&dir, &src.path, false)) {
+        if let Some(name) = file_name(&src.path).filter(|_| kept && in_audio_files(&dir, &src.path)) {
             names.entry(name).or_default().push(i);
         }
     }
@@ -3730,13 +3995,10 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
 /// back play from the `Audio Files` folder of `dir` (the session's folder), as [`fold_case`] gives
 /// them. One that isn't on disk is missing, not free: a new file of that name there would play in its
 /// place. A source whose file is in another folder (a missing one still looked for in the folder the
-/// session was saved from) keeps no name here. Where automation roots are in force, a folder only a
-/// saved or an older version names is looked up beyond its text only when the roots let it be read.
+/// session was saved from) keeps no name here.
 fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
     // The versions share most of their files and folders, so each path is put together once.
-    // Each path with whether only the versions Undo, Redo and the last save bring back name it, not the
-    // open session: its folder isn't one the caller asked about, so reading it must be allowed.
-    let mut paths = std::collections::HashMap::new();
+    let mut paths = std::collections::HashSet::new();
     let mut others: std::collections::HashMap<&Path, std::collections::HashSet<&str>> = std::collections::HashMap::new();
     for s in std::iter::once(e.session()).chain(e.kept_docs()) {
         // An older version can be from before Save As, with its files beside the session it was then,
@@ -3746,7 +4008,7 @@ fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
         let mut other = s.folder.as_deref().filter(|_| !own).map(|folder| others.entry(folder).or_default());
         for src in s.sources.iter().filter(|src| !linked(src)) {
             if own || Path::new(&src.path).is_absolute() {
-                paths.entry(std::borrow::Cow::Borrowed(src.path.as_str())).and_modify(|kept| *kept &= !open).or_insert(!open);
+                paths.insert(std::borrow::Cow::Borrowed(src.path.as_str()));
             } else if let Some(other) = &mut other {
                 other.insert(src.path.as_str());
             }
@@ -3755,10 +4017,7 @@ fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
     for (folder, files) in others {
         // A relative folder is taken from the one this program runs in, not from `dir`.
         let folder = std::path::absolute(Path::new(".").join(folder)).unwrap_or_else(|_| folder.to_path_buf());
-        for file in files {
-            // A path the open session names too stays unchecked.
-            paths.entry(std::borrow::Cow::Owned(folder.join(file).to_string_lossy().into_owned())).or_insert(true);
-        }
+        paths.extend(files.into_iter().map(|file| std::borrow::Cow::Owned(folder.join(file).to_string_lossy().into_owned())));
     }
     // Hundreds of files share a folder, and looking one up goes to the disk. A path ending in `.`,
     // `..` or a separator names a folder, not a file in it, and keeps no name. For the others the
@@ -3766,9 +4025,9 @@ fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
     // looking up the stored path itself refuses some names (`Aux.wav`, `...`) that an ordinary file
     // of the same folder is not refused for, and those must not decide for the folder. The folder is
     // told by the text before the file name, separator included (`/` is the root, not the folder
-    // `dir` holds), and whether reading it is checked.
+    // `dir` holds).
     let mut folders = std::collections::HashMap::new();
-    let mut here = |path: &str, kept: bool| {
+    let mut here = |path: &str| {
         let (folder, name) = path.rsplit_once(['/', '\\']).map_or(("", path), |(folder, name)| (&path[..folder.len() + 1], name));
         // A name with a drive in front (`C:take.wav`) is in that drive's folder, not in `dir`'s.
         let (folder, name) = match name.as_bytes() {
@@ -3778,18 +4037,17 @@ fn named_files(e: &Engine, dir: &Path) -> std::collections::HashSet<String> {
         if matches!(name, "" | "." | "..") {
             return false;
         }
-        *folders.entry((folder.to_owned(), kept)).or_insert_with(|| in_audio_files(dir, &format!("{folder}probe.wav"), kept))
+        *folders.entry(folder.to_owned()).or_insert_with(|| in_audio_files(dir, &format!("{folder}probe.wav")))
     };
-    paths.into_iter().filter(|(path, kept)| here(path, *kept)).filter_map(|(path, _)| file_name(&path)).collect()
+    paths.into_iter().filter(|path| here(path)).filter_map(|path| file_name(&path)).collect()
 }
 
 /// Whether `file`, a path a session stores (a relative one is taken from `dir`, the session's
 /// folder), is directly in the `Audio Files` folder of `dir`. The text of the paths is compared
 /// first, as [`fold_case`] gives it, after resolving `.` and `..`, with `\` separating folders on
 /// every system as when the file is opened: the folder may be gone. A path that names the folder
-/// another way ([`leads_to_audio_files`]) counts too, looked up only where the automation roots let
-/// its folders be read when `read_checked`.
-fn in_audio_files(dir: &Path, file: &str, read_checked: bool) -> bool {
+/// another way ([`leads_to_audio_files`]) counts too.
+fn in_audio_files(dir: &Path, file: &str) -> bool {
     let normal = |path: &Path| {
         let full = std::path::absolute(Path::new(".").join(path)).unwrap_or_else(|_| path.to_path_buf());
         let mut out = PathBuf::new();
@@ -3806,28 +4064,35 @@ fn in_audio_files(dir: &Path, file: &str, read_checked: bool) -> bool {
     };
     let text = normal(&dir.join(file.replace('\\', std::path::MAIN_SEPARATOR_STR)));
     let audio_dir = normal(&dir.join("Audio Files"));
-    Path::new(&text).parent() == Some(Path::new(&audio_dir)) || leads_to_audio_files(dir, file, read_checked)
+    Path::new(&text).parent() == Some(Path::new(&audio_dir)) || leads_to_audio_files(dir, file)
 }
 
 /// Whether the stored path `file` reaches the `Audio Files` folder of `dir` under another name, such
 /// as through a link. Only a path that opening the session would follow is looked up
-/// ([`stored_path`]), and only when none of its links leads to another computer. With `read_checked`,
-/// a folder is looked up only when the automation roots in force allow reading it, as the folder of a
-/// path an older version holds and the person didn't name now.
+/// ([`stored_path`]), and only when none of its links leads to another computer. Where
+/// automation roots are in force and don't cover the folder, its files keep their names.
 #[cfg(not(target_arch = "wasm32"))]
-fn leads_to_audio_files(dir: &Path, file: &str, read_checked: bool) -> bool {
+fn leads_to_audio_files(dir: &Path, file: &str) -> bool {
     let dir = std::path::absolute(Path::new(".").join(dir)).unwrap_or_else(|_| dir.to_path_buf());
     let Ok(path) = stored_path(file, &dir.join("session.scraft")) else { return false };
-    let readable = |folder: &Path| !read_checked || crate::file_access::check_read(folder).is_ok();
-    let Some(folder) = path.parent().filter(|folder| may_look_up_in(folder, &[&dir]) && readable(folder)) else { return false };
+    let Some(folder) = path.parent() else { return false };
+    // Without the folder it can't be told whether it is `Audio Files`, and a name kept for nothing
+    // only skips a free one.
+    let covered = |folder: &Path| crate::file_access::check_read(folder).is_ok();
+    if !covered(folder) {
+        return true;
+    }
+    if !may_look_up_in(folder, &[&dir]) {
+        return false;
+    }
     let audio_files = folder.file_name().and_then(OsStr::to_str).is_some_and(|name| fold_case(name) == "audio files");
     // `Audio Files` itself can be gone, or be a link to a folder of another name.
-    same_path(folder, &dir.join("Audio Files")) || audio_files && folder.parent().is_some_and(|parent| readable(parent) && same_path(parent, &dir))
+    same_path(folder, &dir.join("Audio Files")) || audio_files && folder.parent().is_some_and(|parent| !covered(parent) || same_path(parent, &dir))
 }
 
 /// The browser has no folders.
 #[cfg(target_arch = "wasm32")]
-fn leads_to_audio_files(_: &Path, _: &str, _: bool) -> bool {
+fn leads_to_audio_files(_: &Path, _: &str) -> bool {
     false
 }
 
