@@ -1,5 +1,6 @@
 use super::{Arc, Pos2, Rect, Samples, Session, Track, TrackId, Ui, pos2};
 use soundcraft_engine::Engine;
+use soundcraft_engine::cmd::INSERT_SECTIONS;
 use soundcraft_model::ZoomState;
 
 pub const HEADER_W: f32 = 136.0;
@@ -18,20 +19,21 @@ pub(super) const COLUMN_TITLES_H: f32 = 16.0;
 /// An optional Edit-window column: view id, menu label, title and width.
 pub(super) type Column = (&'static str, &'static str, &'static str, f32);
 
-pub(super) const COLUMNS: [Column; 7] = [
-    ("instruments", "Instruments", "INSTRUMENT", PLUGIN_COLUMN_W),
-    ("inserts_ae", "Inserts A-E", "INSERTS A-E", PLUGIN_COLUMN_W),
-    ("inserts_fj", "Inserts F-J", "INSERTS F-J", PLUGIN_COLUMN_W),
-    ("sends_ae", "Sends A-E", "SENDS A-E", PLUGIN_COLUMN_W),
-    ("sends_fj", "Sends F-J", "SENDS F-J", PLUGIN_COLUMN_W),
-    ("io", "I/O", "I/O", 94.0),
-    ("comments", "Comments", "COMMENTS", COLUMN_W),
-];
+/// Every optional column, left to right.
+pub(super) fn columns() -> impl Iterator<Item = Column> {
+    let inserts = INSERT_SECTIONS.iter().map(|s| (s.id, s.label, s.title, PLUGIN_COLUMN_W));
+    std::iter::once(("instruments", "Instruments", "INSTRUMENT", PLUGIN_COLUMN_W)).chain(inserts).chain([
+        ("sends_ae", "Sends A-E", "SENDS A-E", PLUGIN_COLUMN_W),
+        ("sends_fj", "Sends F-J", "SENDS F-J", PLUGIN_COLUMN_W),
+        ("io", "I/O", "I/O", 94.0),
+        ("comments", "Comments", "COMMENTS", COLUMN_W),
+    ])
+}
 
 /// Optional Edit-window columns (View › Edit Window Views) that are switched on, left to right.
 pub fn edit_columns(s: &Session) -> Vec<Column> {
     let all = s.edit.flag("edit_view.all");
-    COLUMNS.into_iter().filter(|c| all || s.edit.flag(&format!("edit_view.{}", c.0))).collect()
+    columns().filter(|c| all || s.edit.flag(&format!("edit_view.{}", c.0))).collect()
 }
 
 /// The meter at the right of a track header: one bar per channel as Pro Tools draws it, at the
