@@ -4,8 +4,8 @@ use super::module::Bundle;
 use super::process::{BusBuffers, EventList, MemoryStream, NoteEvent, ParamChanges};
 use super::{
     Arc, ComPtr, ComWrapper, EVENT_CAP, IAudioProcessorTrait, IComponentTrait, IConnectionPointTrait, IEditControllerTrait, IMidiMappingTrait,
-    IPluginBaseTrait, MAX_BUS_CHANNELS, MAX_BUSES, MAX_PARAMS, MAX_STATE_BYTES, Mutex, Ordering, PARAM_QUEUE_CAP, PITCH_BEND, QUEUE_POINTS,
-    STATE_MAGIC, Transport, Vst3Error, ok, read_c16, sb, sv,
+    IPluginBaseTrait, MAX_BUS_CHANNELS, MAX_BUSES, MAX_PARAMS, MAX_STATE_BYTES, ManuallyDrop, Mutex, Ordering, PARAM_QUEUE_CAP, PITCH_BEND,
+    PoisonError, QUEUE_POINTS, STATE_MAGIC, Transport, Vst3Error, ok, read_c16, sb, sv,
 };
 
 // ---- instances -----------------------------------------------------------------------------
@@ -577,18 +577,83 @@ pub(crate) struct ProcessInput<'a> {
     pub transport: Option<&'a Transport>,
 }
 
+/// The plugin's [`Instance`]. Dropped on another thread, it waits for the UI thread if it was made there or has its
+/// editor open there: VST3 terminates a plugin there, and what the plugin still has waiting there needs it alive.
+/// Otherwise it goes where it is dropped. An audio stream that ends late, say, lets go of its plugins on its own thread.
+pub(crate) struct Hosted {
+    inst: ManuallyDrop<Instance>,
+    /// Made on the UI thread.
+    made_on_ui: bool,
+}
+
+/// Let go of on another thread, until the UI thread comes by ([`release_dropped`]).
+static DROPPED: Mutex<Vec<Instance>> = Mutex::new(Vec::new());
+
+fn dropped() -> std::sync::MutexGuard<'static, Vec<Instance>> {
+    DROPPED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Lets go of the plugins that were dropped on other threads. UI thread only (no-op elsewhere).
+pub(crate) fn release_dropped() {
+    if super::window::on_main_thread() {
+        // Not under the lock: a plugin may take its time.
+        let gone = std::mem::take(&mut *dropped());
+        // One whose own nested event loop got here goes the next time, once its call returned.
+        let (busy, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(|inst| inst.editor.busy());
+        dropped().extend(busy);
+        drop(gone);
+    }
+}
+
+impl Hosted {
+    pub fn new(inst: Instance) -> Hosted {
+        Hosted { inst: ManuallyDrop::new(inst), made_on_ui: super::window::on_main_thread() }
+    }
+}
+
+impl std::ops::Deref for Hosted {
+    type Target = Instance;
+    fn deref(&self) -> &Instance {
+        &self.inst
+    }
+}
+
+impl std::ops::DerefMut for Hosted {
+    fn deref_mut(&mut self) -> &mut Instance {
+        &mut self.inst
+    }
+}
+
+impl Drop for Hosted {
+    fn drop(&mut self) {
+        // SAFETY: taken once, here, and `self.inst` is not used again.
+        let inst = unsafe { ManuallyDrop::take(&mut self.inst) };
+        // (else it goes here and now)
+        if !super::window::on_main_thread() && inst.editor.leave_for_main(self.made_on_ui) {
+            dropped().push(inst);
+        }
+    }
+}
+
 impl Drop for Instance {
     fn drop(&mut self) {
         // Close any editor and cut its handles off before the controller goes away.
+        let conn = self.editor.take_conn();
         if self.editor.kill() {
             self.bundle.mark_leaked();
         }
         self.shutdown();
-        if let Some((a, b)) = self.connections.take() {
-            // SAFETY: the pair was connected in `instantiate`; disconnect before terminating.
+        if let Some((a, b)) = self.connections.take()
+            && let Some((pa, pb)) =
+                conn.as_ref().and_then(|(x, y)| x.as_com_ref::<sv::IConnectionPoint>().zip(y.as_com_ref::<sv::IConnectionPoint>()))
+        {
+            // SAFETY: the four endpoints were connected in `instantiate`; each link is
+            // disconnected before either side terminates.
             unsafe {
-                a.disconnect(b.as_ptr());
-                b.disconnect(a.as_ptr());
+                a.disconnect(pa.as_ptr());
+                b.disconnect(pb.as_ptr());
+                pa.disconnect(b.as_ptr());
+                pb.disconnect(a.as_ptr());
             }
         }
         if let Some(c) = self.controller.take() {
