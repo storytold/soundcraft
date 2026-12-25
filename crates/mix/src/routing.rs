@@ -212,7 +212,7 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
     let reaches = |routes: &[Route], route: &Route| routes.contains(if main_path(route) { &Route::Main } else { route });
     loop {
         let before = heard.len();
-        for t in s.tracks.iter().filter(|t| !t.inactive && !matches!(t.kind, TrackKind::Master | TrackKind::Vca)) {
+        for t in s.tracks.iter().filter(|t| !t.inactive && !matches!(t.kind, TrackKind::Master | TrackKind::Vca | TrackKind::BasicFolder)) {
             if heard.contains(&t.id) {
                 continue;
             }
@@ -277,9 +277,10 @@ fn soloed(s: &Session, t: &Track) -> bool {
     t.mixer.solo || active_vca(s, t).is_some_and(|v| v.mixer.solo)
 }
 
-/// `t` makes the solo: it plays and is soloed, by itself or through its VCA. A VCA passes no audio, so it is no source.
+/// `t` makes the solo: it plays and is soloed, by itself or through its VCA. A VCA and a basic
+/// folder pass no audio, so neither is a source, whatever a session file says.
 fn solo_source(s: &Session, t: &Track) -> bool {
-    !t.inactive && t.kind != TrackKind::Vca && soloed(s, t)
+    !t.inactive && !matches!(t.kind, TrackKind::Vca | TrackKind::BasicFolder) && soloed(s, t)
 }
 
 /// The solo is on: a track makes it ([`solo_source`]). A soloed VCA with no members solos nothing.

@@ -113,7 +113,7 @@ pub(crate) use mix::current_value;
 pub use mix::{route_to_track_destinations, route_to_track_refusal};
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
-pub use track::{can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};
+pub use track::{can_create_track, can_merge_to_stereo, duplicate_group_name, group_show_only_available, group_show_only_changes, groups_suspended};
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.

@@ -519,7 +519,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         return;
     }
     let tool = s.edit.tool;
-    let auto_view = soundcraft_model::parse_auto_param(&track.view);
+    let auto_view = super::automation::lane_automation(track);
     let gain_icons_visible = auto_view.is_none();
     let gain_icon_at = |q: Pos2| {
         let c = clip_at(track, sample_at(&then, tl, q.x).max(0)).filter(|_| gain_icons_visible)?;

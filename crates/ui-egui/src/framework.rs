@@ -74,8 +74,8 @@ impl WindowSystem for ScriptedWindows {
     fn key_held(&self, name: &str) -> Option<bool> {
         self.system.key_held(name)
     }
-    fn warp_pointer(&self, to: [f32; 2]) -> bool {
-        self.system.warp_pointer(to)
+    fn app_active(&self) -> Option<bool> {
+        self.system.app_active()
     }
     fn monitors(&self) -> Vec<Monitor> {
         self.system.monitors()
@@ -133,7 +133,7 @@ pub fn install_headless(ctx: &egui::Context) {
 pub(crate) fn host() -> Arc<Host> {
     Arc::new(
         Host::builder(AppInfo { id: "soundcraft", name: "SoundCraft", version: env!("CARGO_PKG_VERSION") })
-            .icon_png(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.soundcraft.png"))
+            .app_icon(craft_host::AppIconSource::new(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.soundcraft.png")))
             .build(),
     )
 }
@@ -360,5 +360,40 @@ mod tests {
         // Off macOS the keys are the ones shown there.
         let pc = command_overrides(&changed, false);
         assert_eq!(pc.get("window.shortcuts"), Some(&[crate::shortcuts::shortcut_label(save, false)][..]));
+    }
+
+    /// The runtime asks the system through [`ScriptedWindows`], which has to pass on every question: one it doesn't
+    /// know gets the answer of a system that can't tell.
+    #[test]
+    fn the_scripted_windows_pass_on_what_the_system_tells() {
+        struct Told;
+        impl WindowSystem for Told {
+            fn desktop_pointer(&self) -> Option<[f32; 2]> {
+                Some([1.0, 2.0])
+            }
+            fn buttons_held(&self) -> Option<HeldButtons> {
+                Some(HeldButtons::NONE)
+            }
+            fn discard_marked_text(&self) -> bool {
+                true
+            }
+            fn command_held(&self) -> Option<bool> {
+                Some(true)
+            }
+            fn key_held(&self, name: &str) -> Option<bool> {
+                Some(name == "Space")
+            }
+            fn app_active(&self) -> Option<bool> {
+                Some(false)
+            }
+            fn monitors(&self) -> Vec<Monitor> {
+                Vec::new()
+            }
+        }
+        let windows = ScriptedWindows { system: Arc::new(Told), scripted: ScriptedButton::default() };
+        assert_eq!(windows.desktop_pointer(), Some([1.0, 2.0]));
+        assert!(windows.buttons_held().is_some() && windows.discard_marked_text());
+        assert_eq!((windows.command_held(), windows.key_held("Space")), (Some(true), Some(true)));
+        assert_eq!(windows.app_active(), Some(false), "palettes would stay above other apps");
     }
 }

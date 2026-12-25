@@ -760,8 +760,7 @@ fn draw_fades(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         let midpoint = fade_control_position(fade, a, b, body_r);
         let active = matches!(app.gesture, Some(Gesture::FadeCurve { clip: id, fade_in, .. }) if id == clip.id && fade_in == side);
         let hovered = painter.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| near_fade_midpoint(p, midpoint));
-        if !dim && s.edit.tool == Tool::Smart && soundcraft_model::parse_auto_param(&track.view).is_none() && b - a >= 32.0 && vis.contains(midpoint)
-        {
+        if !dim && s.edit.tool == Tool::Smart && super::automation::lane_automation(track).is_none() && b - a >= 32.0 && vis.contains(midpoint) {
             // Filled and ringed like the part of the clip it sits in. Hovered or dragged, a white
             // ring brightens; the dark ring on a selected body grows and thickens instead.
             let covered = in_covered(midpoint.x);

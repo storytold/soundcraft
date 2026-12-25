@@ -40,6 +40,10 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     view_selector(app, ui, track, head, inset);
     voice_row(app, ui, track, head, inset);
     field_row(app, ui, track, head, head_bg, inset);
+    // A basic folder has no audio path yet, so no level to meter.
+    if track.kind == TrackKind::BasicFolder {
+        return;
+    }
     let md = app.meters.get(&id).copied().unwrap_or_default();
     let channels = meter_channels(app.engine.session(), track);
     // Every track's meter starts where a stereo meter would; wider ones run on into the space the
@@ -140,7 +144,7 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) 
     if h >= 40.0 && track.kind.has_playlist() {
         let ar = at(3.0, h - 12.0, 9.0, 9.0);
         let aresp = ui.interact(ar, ui.scope_id().with(("auto_lane", id.0)), Sense::click());
-        let showing = soundcraft_model::parse_auto_param(&track.view).is_some();
+        let showing = super::automation::lane_automation(track).is_some();
         ui.painter().rect_filled(ar, 1.5, shade(strip, if aresp.hovered() || showing { 0.6 } else { 0.45 }));
         let (a, b) = (ar.min + vec2(2.5, 2.5), ar.max - vec2(2.5, 2.5));
         ui.painter().line_segment([a, b], Stroke::new(1.0, ink));
@@ -302,7 +306,8 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     let m = &track.mixer;
     let is_master = track.kind == TrackKind::Master;
     if h >= 37.0 && !is_master {
-        let (records, mixes) = (track.kind.has_playlist(), true);
+        // A basic folder has no audio path yet, so it has nothing to solo or mute.
+        let (records, mixes) = (track.kind.has_playlist(), track.kind != TrackKind::BasicFolder);
         let implied = soundcraft_mix::solo_mutes(app.engine.session(), track);
         let record_safe = soundcraft_engine::record_safe::is_on(app.engine.session(), id);
         let keys = [
@@ -353,7 +358,8 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, ins
     let is_master = track.kind == TrackKind::Master;
     let view_y = if is_master { 20.0 } else { 39.0 };
     let view_min_h = if is_master { 37.0 } else { 58.0 };
-    if h >= view_min_h {
+    // A basic folder has no clips and no audio path yet: no view to pick.
+    if h >= view_min_h && track.kind != TrackKind::BasicFolder {
         let vresp = header_selector(
             ui,
             at(17.0 + inset, view_y, 105.0 - inset, 17.0),
@@ -394,9 +400,9 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, ins
     }
 }
 
-/// Freeze, voice and automation mode.
+/// Freeze, voice and automation mode. A basic folder has no audio path yet, so none of them.
 fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: f32) {
-    if track.kind == TrackKind::Master {
+    if matches!(track.kind, TrackKind::Master | TrackKind::BasicFolder) {
         return;
     }
     let t = Tokens::current();
@@ -783,6 +789,10 @@ fn column_ui(ui: &mut Ui, col: &str, r: Rect) -> Ui {
 /// One optional Edit-window column for a track (I/O, inserts, sends, comments).
 pub(super) fn header_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: Rect, head_bg: Color32) {
     match col {
+        // A basic folder has no audio path yet: no I/O, instrument, inserts or sends to show.
+        "io" | "instruments" | "inserts_ae" | "inserts_fj" | "sends_ae" | "sends_fj" if track.kind == TrackKind::BasicFolder => {
+            ui.painter().rect_filled(r, 0.0, Tokens::current().slot_well);
+        }
         "io" => io_column(app, ui, track, r),
         "comments" => {
             ui.painter().rect_filled(r, 0.0, head_bg);

@@ -25,8 +25,27 @@ use std::io::Read as _;
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct CustomLook {
+    #[serde(deserialize_with = "with_current_names")]
     pub dark: BTreeMap<String, String>,
+    #[serde(deserialize_with = "with_current_names")]
     pub light: BTreeMap<String, String>,
+}
+
+/// The accent colour's token path before craft-theme renamed it, which saved looks and scripts still use.
+const OLD_ACCENT: &str = "accent.solid";
+
+/// The path craft-theme uses now for a token path.
+fn current_name(path: &str) -> &str {
+    if path == OLD_ACCENT { ColorToken::AccentIndicator.path() } else { path }
+}
+
+/// Reads a mode's colours, taking the ones saved under an older token name along.
+fn with_current_names<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let mut colors: BTreeMap<String, String> = serde::Deserialize::deserialize(d)?;
+    if let Some(accent) = colors.remove(OLD_ACCENT) {
+        colors.entry(current_name(OLD_ACCENT).to_owned()).or_insert(accent);
+    }
+    Ok(colors)
 }
 
 impl CustomLook {
@@ -81,7 +100,7 @@ pub const SECTIONS: &[LookSection] = &[
             (ColorToken::LineBorder, "Borders"),
             (ColorToken::TextNormal, "Text"),
             (ColorToken::TextMuted, "Dim text"),
-            (ColorToken::AccentSolid, "Accent"),
+            (ColorToken::AccentIndicator, "Accent"),
         ],
     },
     LookSection {
@@ -101,7 +120,7 @@ fn editable() -> impl Iterator<Item = ColorToken> {
 }
 
 fn editable_token(path: &str) -> Option<ColorToken> {
-    editable().find(|t| t.path() == path)
+    editable().find(|t| t.path() == current_name(path))
 }
 
 /// `#rrggbb`, or `#rrggbbaa` for a translucent colour.
@@ -210,12 +229,12 @@ pub(crate) fn label_of(token: ColorToken) -> &'static str {
         T::LineMark => "Check marks",
         T::TextFaint => "Faint text",
         T::TextOnSelected => "Text on selected rows",
-        T::TextOnAccent => "Text on the accent",
+        T::TextOnAccentIndicator => "Text on the accent",
         T::AccentText => "Accent-colored text",
-        T::StatusGoodFg | T::StatusGoodOnNeutral => "Success text",
-        T::StatusWarnFg | T::StatusWarnOnNeutral => "Warning text",
-        T::StatusBadFg | T::StatusBadOnNeutral => "Error text",
-        T::StatusInfoFg | T::StatusInfoOnNeutral => "Info text",
+        T::StatusGoodText | T::StatusGoodOnNeutral => "Success text",
+        T::StatusWarnText | T::StatusWarnOnNeutral => "Warning text",
+        T::StatusBadText | T::StatusBadOnNeutral => "Error text",
+        T::StatusInfoText | T::StatusInfoOnNeutral => "Info text",
         T::OverlayHalo => "Dark outline",
         _ => OTHER_COLOR,
     }
@@ -531,11 +550,11 @@ mod tests {
     #[test]
     fn a_look_exported_before_dim_text_changed_brings_only_the_users_colours() {
         let mut file = CustomLook::default();
-        file.set(Mode::Dark, ColorToken::AccentSolid, parse_color("#c04000"));
+        file.set(Mode::Dark, ColorToken::AccentIndicator, parse_color("#c04000"));
         file.set(Mode::Dark, ColorToken::TextMuted, parse_color("#969698"));
         file.set(Mode::Light, ColorToken::TextMuted, parse_color("#969698"));
         let look = look_of(&theme_with(crate::theme::builtin_theme(), &file));
-        assert_eq!(look.dark.keys().collect::<Vec<_>>(), ["accent.solid"], "{:?}", look.dark);
+        assert_eq!(look.dark.keys().collect::<Vec<_>>(), [ColorToken::AccentIndicator.path()], "{:?}", look.dark);
         assert_eq!(look.light.keys().collect::<Vec<_>>(), ["text.muted"], "the same grey in Light was picked");
     }
 
@@ -619,6 +638,15 @@ mod tests {
         }
         assert!(app.run("ui.theme.reset", json!({"section": "nowhere"})).is_err());
         assert_eq!(app.ui.custom_look, CustomLook::default());
+    }
+
+    #[test]
+    fn an_accent_saved_under_its_old_name_is_kept() {
+        let accent = Color32::from_rgb(0xc0, 0x40, 0x00);
+        let look: CustomLook = serde_json::from_value(json!({"dark": {"accent.solid": "#c04000"}})).unwrap();
+        assert_eq!(look.color(Mode::Dark, ColorToken::AccentIndicator), Some(accent));
+        let saved_again = serde_json::from_value(serde_json::to_value(&look).unwrap()).unwrap();
+        assert_eq!(look, saved_again);
     }
 
     #[test]

@@ -28,6 +28,17 @@ fn harness(open: impl FnOnce(&mut SoundApp)) -> AppHarness {
     h
 }
 
+/// `number` (written with a `.`) as typed into a dialog's number field: with the decimal mark the field reads, the
+/// region's, which follows the system locale ("0,25" in French). A `.` there is not a decimal mark in every region.
+fn in_region(number: &str) -> String {
+    let mark = std::cell::Cell::new('.');
+    Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .build_ui(|ui| mark.set(craft_ui::runtime::env::Env::of(ui).units().reader(None).decimal_separator()))
+        .run_steps(1);
+    number.replace('.', &mark.get().to_string())
+}
+
 fn press(h: &mut AppHarness, key: Key) {
     h.key_press_modifiers(Modifiers::NONE, key);
     h.run_steps(3);
@@ -105,8 +116,15 @@ fn tempo_change_opens_on_its_value_and_keeps_it_within_the_engine_limits() {
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
     h.event(Event::Text("5000".into()));
     h.run_steps(2);
+    let before = h.state().engine.session().tempo.tempo_at_tick(0);
     press(&mut h, Key::Enter);
-    // The field clamps what it is given, so the dialog never sends a tempo the engine refuses.
+    // The field clamps what it is given and the Enter that clamped it shows the range alert, so the dialog stays open
+    // and sends nothing yet.
+    assert!(h.state().dialogs.open_name().is_some(), "the Enter that clamped the tempo keeps the dialog open");
+    assert_eq!(h.state().engine.session().tempo.tempo_at_tick(0), before, "nothing is sent while the alert shows");
+    // The next Enter sends the clamped value, so the dialog never sends a tempo the engine refuses.
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None, "Enter on the clamped value closes the dialog");
     let bpm = h.state().engine.session().tempo.tempo_at_tick(0);
     assert!(bpm <= 1000.0 && bpm > 120.0, "the typed tempo is kept within the limit: {bpm}");
 }
@@ -277,7 +295,7 @@ fn repeat_runs_the_whole_count_its_field_shows_after_a_typed_fraction() {
             menus::invoke_menu(app, "edit.repeat", "Edit > Repeat...");
         });
         h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-        h.event(Event::Text(typed.into()));
+        h.event(Event::Text(in_region(typed)));
         h.run_steps(2);
         // Tab away so the field commits what was typed, then accept with OK.
         press(&mut h, Key::Tab);
@@ -297,7 +315,7 @@ fn repeat_runs_the_whole_count_its_field_shows_after_a_typed_fraction() {
 fn shift_keeps_a_typed_fraction_of_a_second() {
     let mut h = harness(|app| menus::invoke_menu(app, "edit.shift", "Edit > Shift..."));
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    h.event(Event::Text("0.25".into()));
+    h.event(Event::Text(in_region("0.25")));
     h.run_steps(2);
     press(&mut h, Key::Tab);
     assert!(matches!(h.state().dialogs.open, Some(Dialog::Number { value, .. }) if (value - 0.25).abs() < 1e-9), "Shift keeps 0.25 s");

@@ -2000,6 +2000,23 @@ fn group_attributes_are_validated_and_reported() {
 }
 
 #[test]
+fn attributes_changed_on_a_group_that_followed_the_session_defaults_are_saved() {
+    let mut e = linked_pair(&["volume"]);
+    let s = e.session_mut();
+    s.group_attribute_defaults = Some(vec!["volume".into()]);
+    s.groups[0].use_defaults = true;
+    let g = s.groups[0].id.0;
+    // A new name alone leaves the group following the defaults, also when the dialog sends its attributes along.
+    e.execute("track.group_modify", &json!({"group": g, "name": "Pair", "attributes": ["volume"]})).unwrap();
+    assert!(e.session().groups[0].use_defaults);
+    e.execute("track.group_duplicate", &json!({"group": g, "attributes": ["pan"]})).unwrap();
+    e.execute("track.group_modify", &json!({"group": g, "attributes": ["mute"]})).unwrap();
+    let reopened = soundcraft_model::Session::from_json(&e.session().to_json().unwrap()).unwrap();
+    let attributes: Vec<_> = reopened.groups.iter().map(|g| g.attributes.clone()).collect();
+    assert_eq!(attributes, [["mute"], ["pan"]]);
+}
+
+#[test]
 fn modifying_a_group_without_attributes_keeps_its_saved_ones() {
     let mut e = linked_pair(&["volume"]);
     // A session saved by another build can hold names this one does not link.
