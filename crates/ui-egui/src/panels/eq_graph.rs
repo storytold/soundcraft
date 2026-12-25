@@ -167,6 +167,12 @@ impl RimDrag {
         };
         [axis(0, hz, moved.x), axis(1, db, moved.y)]
     }
+
+    /// Where a drag that is called off puts the band back: the value the drag began with on the axes it moved, and what the
+    /// band holds (`now`) on the others, so a change made to those from elsewhere in the meantime stays.
+    fn restore(&self, now: [f64; 2]) -> [f64; 2] {
+        [0, 1].map(|i| if self.owned[i] { self.before[i] } else { now[i] })
+    }
 }
 
 /// The part of a band's disc outside the plot's own node, which is a small square whatever the disc's name needs. It lies
@@ -243,8 +249,9 @@ impl Rim {
         let before = Mixed::Same(drag.before.map(Mixed::Same));
         let drag = rim.interact_pointer_pos().map_or(drag, |pos| drag.reach(pos));
         let to = rim.interact_pointer_pos().map(|pos| keep(drag.value_at(graph, pos, now)));
+        let back = drag.restore(now);
         if rim.dragged_by(PointerButton::Primary) {
-            let to = to.unwrap_or(drag.before);
+            let to = to.unwrap_or(back);
             ui.data_mut(|d| d.insert_temp(id, RimDrag { pass, ..drag }));
             events.push(EditEvent::update(gesture, to.map(Mixed::Same)));
             return (events, Some(to));
@@ -260,8 +267,8 @@ impl Rim {
             // Escape, or the pointer was taken away: the band goes back.
             None => {
                 let reason = if held { CancelReason::Escape } else { CancelReason::Blur };
-                events.push(EditEvent::cancel(gesture, reason, Some(before)));
-                (events, Some(drag.before))
+                events.push(EditEvent::cancel(gesture, reason, Some(Mixed::Same(back.map(Mixed::Same)))));
+                (events, Some(back))
             }
         }
     }

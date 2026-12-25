@@ -105,9 +105,13 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         plot.curve(curve).show(ui)
     };
     let wheeled = wheel_run(ui, (tid, slot), view, &shown.nodes);
+    // Which insert is in the slot: a drag that began on another one, put in its place since, writes nothing to this one.
+    let instance = app.engine.state_generation(tid, slot);
     for (band, out) in view.bands.iter().zip(&shown.nodes) {
+        let id = egui::Id::unique(("eq_move_written", tid.0, slot, band.freq));
         if out.edit.events.began() {
-            let id = egui::Id::unique(("eq_move_written", tid.0, slot, band.freq));
+            ui.data_mut(|d| d.insert_temp(id, MoveState { instance: Some(instance), ..MoveState::default() }));
+        } else if out.edit.events.ended().is_some() && out.edit.events.landed().is_none() {
             ui.data_mut(|d| d.remove::<MoveState>(id));
         }
     }
@@ -128,6 +132,12 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         let escaped = change.what == "move" && matches!(out.edit.events.ended(), Some(EditEvent::Cancel { reason: CancelReason::Escape, .. }));
         let move_id = egui::Id::unique(("eq_move_written", tid.0, slot, band.freq));
         let mut moving = ui.data(|d| d.get_temp::<MoveState>(move_id)).unwrap_or_default();
+        if change.what == "move" && moving.instance.is_some_and(|began_on| began_on != instance) {
+            if escaped || change.ends {
+                ui.data_mut(|d| d.remove::<MoveState>(move_id));
+            }
+            continue;
+        }
         moving.split |= change.what == "move" && moving.start.is_some() && app.engine.merge_key() != Some(merge.as_str());
         let stored = [Some(band.freq), band.gain].map(|id| id.map_or(0.0, &value));
         let returned = change.what == "move" && change.ends && moving.start.is_some_and(|start| change.lands_at(band, stored, start, by_rim));
@@ -158,7 +168,7 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         if change.what == "move" {
             if escaped || change.ends {
                 ui.data_mut(|d| d.remove::<MoveState>(move_id));
-            } else if moving.start.is_some() {
+            } else if moving.start.is_some() || moving.instance.is_some() {
                 ui.data_mut(|d| d.insert_temp(move_id, moving));
             }
         }
@@ -193,6 +203,8 @@ struct MoveState {
     start: Option<[f32; 2]>,
     /// Another edit came between the move's own, so it no longer owns one undo step.
     split: bool,
+    /// Which insert the move began on (`Engine::state_generation`); `None` for a key step, which is one edit.
+    instance: Option<u64>,
 }
 
 /// The parameters one node changes in one pass, and whether that ends its undo step.

@@ -580,6 +580,49 @@ fn a_drag_by_the_edge_keeps_a_change_made_to_the_axis_it_did_not_move() {
     assert!(after["low_mid_gain"] > up["low_mid_gain"], "the drag goes on along the axis it moves");
 }
 
+/// Escape puts back what a drag by the edge moved, and leaves a change made to the other axis from elsewhere as it is.
+#[test]
+fn escape_on_a_drag_by_the_edge_keeps_a_change_made_to_the_axis_it_did_not_move() {
+    let (mut h, track) = harness_at(1.0 / 60.0);
+    let before = params(&h, track);
+    let from = disc_edge(&h, "LMF", 1.0);
+    move_to(&mut h, from);
+    pointer(&mut h, from, true);
+    for y in [-10.0, -20.0, -30.0] {
+        move_to(&mut h, from + vec2(0.0, y));
+    }
+    assert_eq!(changed(&before, &params(&h, track)), ["low_mid_gain"]);
+    h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"low_mid_freq": 777.0}})).unwrap();
+    h.key_press(egui::Key::Escape);
+    h.run_steps(1);
+    pointer(&mut h, from + vec2(0.0, -30.0), false);
+    h.run_steps(2);
+    let after = params(&h, track);
+    assert_eq!(after["low_mid_freq"], 777.0, "{after:?}");
+    assert_eq!(after["low_mid_gain"].to_bits(), before["low_mid_gain"].to_bits(), "the gain goes back");
+}
+
+/// A drag by the edge that began on an insert writes nothing to the one put in its place in the middle of the drag.
+#[test]
+fn a_drag_by_the_edge_writes_nothing_to_an_insert_put_in_its_place() {
+    let (mut h, track) = harness();
+    let from = disc_edge(&h, "LMF", 1.0);
+    move_to(&mut h, from);
+    pointer(&mut h, from, true);
+    for x in [10.0, 20.0] {
+        move_to(&mut h, from + vec2(x, 0.0));
+    }
+    h.state_mut().engine.execute("mix.insert", &json!({"track": track.0, "slot": SLOT, "plugin": "eq_7band"})).unwrap();
+    h.run_steps(2);
+    let fresh = params(&h, track);
+    for x in [30.0, 40.0] {
+        move_to(&mut h, from + vec2(x, 0.0));
+    }
+    pointer(&mut h, from + vec2(40.0, 0.0), false);
+    h.run_steps(2);
+    assert_eq!(params(&h, track), fresh);
+}
+
 /// A disc let go by its edge a pointer's width from where it was pressed has moved: the drag's own values are kept, not
 /// rounded back to the start by the grid a node's drag lands on.
 #[test]
