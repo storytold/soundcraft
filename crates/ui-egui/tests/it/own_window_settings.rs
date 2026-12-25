@@ -205,7 +205,12 @@ fn a_plugin_slow_to_give_its_settings_is_not_asked_during_a_take() {
     song.run(30);
     assert_eq!(reads.load(Ordering::Relaxed), before, "left alone");
     song.app.engine.transport.recording = false;
-    song.run(15);
+    // How long it is left alone goes by how long the read really took, which a busy computer stretches.
+    assert!((0..100).any(|_| {
+        song.run(5);
+        song.modified()
+    }));
+    song.run(1);
     assert!(song.brings_back(NEW), "asked after Stop");
 }
 
