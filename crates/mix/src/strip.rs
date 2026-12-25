@@ -1000,6 +1000,13 @@ pub(crate) fn listens(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
         && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording) && crate::monitors_armed_input(s)))
 }
 
+/// Whether `t` may hear its live input at all, whatever the transport: [`listens`] for some block.
+/// Stable across punch edges, so what such a track keeps of its waits (`kept_wait`) does not move
+/// there.
+pub(crate) fn may_hear_input(s: &Session, t: &Track) -> bool {
+    t.kind == TrackKind::Audio && (t.mixer.input_monitor || (t.mixer.record_arm && crate::monitors_armed_input(s)))
+}
+
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
     let Block { pos, frames, soloed_out, .. } = blk;
     zero_buf(&mut strip.buf, frames);

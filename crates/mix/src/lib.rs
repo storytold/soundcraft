@@ -1138,7 +1138,7 @@ impl MixEngine {
             // waits as well.
             close_overlaps(s, main_first, self.device_channels, &mut self.aux_fed_outputs, &mut self.overlaps);
         }
-        if pdc && !self.main_outputs.is_empty() {
+        if pdc && !self.main_outputs.is_empty() && s.tracks.iter().any(|t| strip::may_hear_input(s, t)) {
             self.find_on_main(s);
         }
         // A monitored input is heard as soon as its own inserts let it, not lined up with the
@@ -1165,7 +1165,9 @@ impl MixEngine {
             }
             // A monitored input does not wait on a named output path or beside an aux return either,
             // but for the master inserts where it also plays on the main mix (`kept_wait`).
-            st.on_main = self.on_main.get(*i).copied().flatten();
+            // Only a track that may hear its input keeps part of its wait; any other waits whole, so
+            // a change in its routing never moves what its lines hold.
+            st.on_main = if strip::may_hear_input(s, t) { self.on_main.get(*i).copied().flatten() } else { None };
             let wait = self.route_wait(s, t, &t.mixer.output);
             let kept = self.kept_wait(s, t, st.on_main, &t.mixer.output);
             st.out_kept.set(kept, ch);
@@ -1211,8 +1213,11 @@ impl MixEngine {
             st.align.process(&mut st.buf, frames);
             st.send_post_age = st.send_post_age.delayed(st.align.len);
             st.out_extra.set(self.route_wait(s, t, &t.mixer.output), ch);
-            // An aux never hears an input.
-            st.out_kept.set(0, ch);
+            // An aux never hears an input: nothing is kept (a track made an aux drops what it kept;
+            // its line already has these channels, so this takes no memory).
+            if st.out_kept.len > 0 {
+                st.out_kept.set(0, ch);
+            }
             self.route_strip(s, t, &mut st, blk);
             self.strips.insert(t.id, st);
         }
@@ -1360,8 +1365,9 @@ impl MixEngine {
     /// cannot skip. The path's copy waits as long, so the input is heard once on those channels;
     /// never longer than the route's whole wait, which lines up playback. The rest only lines it
     /// up with other tracks and aux returns, which a monitored input does not wait for: the return
-    /// of an aux it feeds comes later by that aux's latency, as extra pre-delay. The same for a
-    /// track that plays its clips, so its lines do not jump at a punch edge.
+    /// of an aux it feeds comes later by the slowest aux return's latency. Only for a track that
+    /// may hear its input (`on_main` is `None` for any other), and the same while it plays its
+    /// clips, so its lines do not jump at a punch edge.
     fn kept_wait(&self, s: &Session, t: &Track, on_main: Option<usize>, route: &Route) -> usize {
         let shares_main = match route {
             Route::Hardware(name) => output_index(s, name).is_some_and(|i| self.main_outputs.contains(&i)),
