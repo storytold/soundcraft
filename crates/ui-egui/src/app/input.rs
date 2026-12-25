@@ -14,6 +14,9 @@ impl SoundApp {
         // copy appended last time before appending the still-pending batch again: otherwise a
         // single queued key press would arrive once per hidden tick and run N times on restore.
         self.remove_injected(raw);
+        if !self.synthetic_pointer_active {
+            crate::framework::hold_scripted_button(ctx, None);
+        }
         self.release_scripted_modifiers(ctx, &mut raw.events);
         self.host_keys_down = None;
         // An expired key/scroll batch was already stripped from the retained input above. A UI
@@ -77,8 +80,9 @@ impl SoundApp {
         }
         let mut injected = Vec::with_capacity(batch.len() * 2);
         for e in &batch {
-            if let egui::Event::PointerButton { pressed: true, modifiers, .. } = e {
+            if let egui::Event::PointerButton { pressed: true, modifiers, button, .. } = e {
                 self.synthetic_pointer_active = true;
+                crate::framework::hold_scripted_button(ctx, Some(*button));
                 self.synthetic_modifiers = Some(*modifiers).filter(egui::Modifiers::any);
             }
             if let egui::Event::PointerButton { pos, .. } | egui::Event::PointerMoved(pos) = e {

@@ -58,10 +58,11 @@ fn tab(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"selection": r}))
 }
 
-/// Whether Tab has a stop after the insertion point or the selection's start. Every stop of a clip lies at or before
-/// its end, which is a stop itself.
-pub fn tab_stop_ahead(s: &Session) -> bool {
-    let from = s.edit.selection.start;
+/// Whether Tab has a stop after the insertion point or the selection's start, or, to `extend` the selection, after its
+/// end. Every stop of a clip lies at or before its end, which is a stop itself.
+pub fn tab_stop_ahead(s: &Session, extend: bool) -> bool {
+    let sel = s.edit.selection;
+    let from = if extend { sel.end } else { sel.start };
     s.tracks.iter().filter(|t| s.edit.selected_tracks.contains(&t.id)).flat_map(|t| t.clips()).any(|c| c.start.max(c.end()) > from)
 }
 

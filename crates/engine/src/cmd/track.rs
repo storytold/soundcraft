@@ -1,5 +1,5 @@
 //! Track menu commands.
-use super::more_util::{activate_playlist, midi_settings_of_copy};
+use super::more_util::{activate_playlist, midi_settings_of_copy, new_playlist_name};
 use super::{
     CommandSpec, always, bad, bool_or, comments_param, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param,
     tracks_required, validate_automation_target,
@@ -197,8 +197,16 @@ pub fn specs() -> Vec<CommandSpec> {
             |t, v| t.frozen = v,
             |t| t.frozen
         )),
-        cmd!("track.commit", "Commit...", ["Track"], Some("Alt+Shift+C"), "{tracks?}", has_selection, commit),
-        cmd!("track.bounce", "Bounce...", ["Track"], Some("Cmd+Alt+Shift+B"), "{tracks?}", has_selection, commit),
+        cmd!(
+            "track.commit",
+            "Commit...",
+            ["Track"],
+            Some("Alt+Shift+C"),
+            "{tracks?} → tracks; a warning and failed_plugins as file.bounce_mix gives them",
+            has_selection,
+            commit
+        ),
+        cmd!("track.bounce", "Bounce...", ["Track"], Some("Cmd+Alt+Shift+B"), "{tracks?} → as track.commit", has_selection, commit),
         cmd!("track.bypass_inserts", "All", ["Track", "Bypass Inserts"], Some("Shift+A"), "{tracks?, bypass?: bool}", has_selection, bypass_inserts),
         cmd!(
             "track.mute_sends",
@@ -1869,13 +1877,15 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.commit", p)?;
-    let mut out = Vec::new();
+    let (mut out, mut failed) = (Vec::new(), Vec::new());
     for t in tracks {
-        if let Some(id) = crate::io::commit_track(e, t)? {
+        if let Some(id) = crate::io::commit_track(e, t, &mut failed)? {
             out.push(id);
         }
     }
-    Ok(json!({"tracks": out}))
+    let mut reply = json!({"tracks": out});
+    crate::io::report_failed_plugins(&mut reply, &failed);
+    Ok(reply)
 }
 
 fn bypass_inserts(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1918,7 +1928,7 @@ fn new_playlist(e: &mut Engine, p: &Value, dup: bool) -> Result<Value> {
             c.id = crate::clip_effects::id_for_copy(s, c.id);
         }
         if let Some(tr) = s.track_mut(*t) {
-            let n = name.clone().unwrap_or_else(|| format!("{}.{:02}", tr.name, tr.playlists.len() + 1));
+            let n = name.clone().unwrap_or_else(|| new_playlist_name(tr));
             tr.playlists.push(Playlist { name: n, clips });
             let last = tr.playlists.len() - 1;
             activate_playlist(s, *t, last);
@@ -2886,5 +2896,26 @@ mod tests {
         assert_eq!(e.execute("track.playlist_delete_unused", &json!({"track": "A"})).unwrap()["deleted"], 3);
         assert_eq!(target(&e), None, "a deleted playlist is no target");
         assert_eq!((names(&e, "A").len(), names(&e, "B").len()), (1, 4), "without a list, the track's own");
+    }
+
+    #[test]
+    fn a_new_playlist_never_gets_the_name_of_another_one() {
+        for (add, range) in [
+            ("track.playlist_new", json!({})),
+            ("track.playlist_duplicate", json!({})),
+            ("edit.copy_to_new_playlist", json!({"start": 0, "end": 100})),
+            ("edit.move_to_new_playlist", json!({"start": 0, "end": 100})),
+        ] {
+            let mut e = Engine::default();
+            e.execute("track.new", &json!({"kind": "audio", "name": "A"})).unwrap();
+            for _ in 0..3 {
+                e.execute("track.playlist_new", &json!({})).unwrap();
+            }
+            // With an earlier playlist gone, the count is the number of the last one.
+            e.execute("track.playlist_delete_unused", &json!({"playlists": [{"track": "A", "index": 0}]})).unwrap();
+            e.execute(add, &range).unwrap();
+            let names: Vec<_> = e.session().tracks[0].playlists.iter().map(|p| p.name.clone()).collect();
+            assert_eq!(names.iter().collect::<std::collections::BTreeSet<_>>().len(), 4, "{add}: {names:?}");
+        }
     }
 }
