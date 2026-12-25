@@ -102,7 +102,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let ids = clip_ids_param(e, p);
             let mut n = 0;
             for id in ids {
-                if crate::io::render_clip_gain(e, "clip.gain_render", id)? {
+                if crate::io::render_clip_gain(e, "clip.gain_render", id, false)? {
                     n += 1
                 }
             }
@@ -181,8 +181,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(t) if s.track(t).is_some_and(|x| x.kind == soundcraft_model::TrackKind::Audio) => t,
                     Some(_) => return Err(bad("clip.place_source", "audio files go on audio tracks")),
                     None => {
-                        let t =
-                            s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::for_channels(chans.min(2)), Some(&name));
+                        let t = s.add_track(soundcraft_model::TrackKind::Audio, crate::io::new_track_format(chans), Some(&name));
                         crate::no_input::assign_first_input(s, t)
                     }
                 };
@@ -281,7 +280,7 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// The audio a warped clip was rendered from, while that file is still in the session.
-fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Option<(soundcraft_model::SourceId, Samples, Samples)> {
+pub(super) fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Option<(soundcraft_model::SourceId, Samples, Samples)> {
     let v = |k: &str| s.edit.values.get(&format!("elastic.{}.{k}", id.0)).copied();
     let src = soundcraft_model::SourceId(v("src")? as u64);
     s.source(src)?;
@@ -377,7 +376,8 @@ fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         for (at, nc) in copies {
             let length = nc.length;
-            let _ = crate::edit::paste(s, tid, at, &[nc], length, false);
+            let placed = crate::edit::paste(s, tid, at, &[nc], length, false).unwrap_or_default();
+            crate::clip_effects::share(s, placed.into_iter().map(|copy| (id, copy)));
             made += 1;
         }
     }
@@ -428,6 +428,23 @@ fn set_env_point(env: &mut Vec<(Samples, f32)>, at: Samples, db: f32) {
     }
 }
 
+/// The clip gain line's level at each edge of `c` that a trim or a cut has left points beyond.
+fn hidden_edges(c: &soundcraft_model::Clip) -> Vec<(Samples, f32)> {
+    let start = c.gain_env.first().is_some_and(|p| p.0 < 0).then_some(0);
+    let end = c.gain_env.last().is_some_and(|p| p.0 > c.length).then_some(c.length);
+    [start, end].into_iter().flatten().map(|at| (at, c.env_db_at(at))).collect()
+}
+
+/// Put a point at each of `edges` ([`hidden_edges`], from before an edit of the points in sight) that has none, so
+/// the edit leaves the level there and the hidden part of the line as they were.
+fn pin_edges(c: &mut soundcraft_model::Clip, edges: &[(Samples, f32)]) {
+    for &(at, db) in edges {
+        if !c.gain_env.iter().any(|&(o, _)| o == at) {
+            set_env_point(&mut c.gain_env, at, db);
+        }
+    }
+}
+
 fn gain_point(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "clip.gain_point";
     let at = position_param(e, CMD, p, "at")?.ok_or_else(|| bad(CMD, "`at` required"))?;
@@ -450,6 +467,7 @@ fn gain_point(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     for id in &ids {
         if let Some(c) = s.find_clip_mut(*id) {
+            let edges = hidden_edges(c);
             if let Some(from) = from {
                 let from = from.saturating_sub(c.start);
                 c.gain_env.retain(|&(o, _)| o != from);
@@ -457,6 +475,7 @@ fn gain_point(e: &mut Engine, p: &Value) -> Result<Value> {
                 c.gain_env = vec![(0, 0.0), (c.length, 0.0)];
             }
             set_env_point(&mut c.gain_env, at.saturating_sub(c.start), db - c.gain_db);
+            pin_edges(c, &edges);
         }
     }
     Ok(json!({"clips": ids.len(), "at": at, "db": db}))
@@ -475,7 +494,10 @@ fn gain_point_remove(e: &mut Engine, p: &Value) -> Result<Value> {
     for id in &ids {
         if let Some(c) = s.find_clip_mut(*id) {
             let rel = at.saturating_sub(c.start);
+            // Without its own point an edge takes its level from the hidden ones again.
+            let edges: Vec<_> = hidden_edges(c).into_iter().filter(|&(at, _)| at != rel).collect();
             c.gain_env.retain(|&(o, _)| o != rel);
+            pin_edges(c, &edges);
         }
     }
     Ok(json!({"clips": ids.len()}))
@@ -517,9 +539,9 @@ fn quantize_to_grid(e: &mut Engine, p: &Value) -> Result<Value> {
     let moves: Vec<(soundcraft_model::ClipId, i64)> =
         ids.iter().filter_map(|id| s.find_clip(*id).map(|(_, c)| (*id, crate::edit::grid_delta(s, c, 0, false, &ids)))).collect();
     let s = e.session_mut();
-    for (id, d) in &moves {
-        crate::edit::move_clips(s, &[*id], *d, &[]);
-    }
+    // One clip at a time by the amounts planned above; their automation is read before any moves.
+    let order: Vec<ClipId> = moves.iter().map(|(id, _)| *id).collect();
+    crate::edit::move_clips_in_turn(s, &order, |_, id| moves.iter().find(|(m, _)| *m == id).map(|(_, d)| *d));
     Ok(json!({"clips": moves.len()}))
 }
 
@@ -712,6 +734,41 @@ mod tests {
         assert!(e.execute("clip.gain_point_remove", &json!({"clip": a.0, "at": 5_000})).is_err());
         assert!(e.undo());
         assert_eq!(points(&e, a), with);
+    }
+
+    #[test]
+    fn an_edit_of_a_gain_point_after_a_cut_keeps_the_level_at_the_cut() {
+        for (left, command, at, params) in [
+            (false, "clip.gain_point", 7_000, json!({"db": -12.0})),
+            (false, "clip.gain_point", 8_000, json!({"db": -12.0, "from": 8_000})),
+            (false, "clip.gain_point_remove", 8_000, json!({})),
+            (true, "clip.gain_point", 3_000, json!({"db": -12.0})),
+            (true, "clip.gain_point_remove", 1_000, json!({})),
+        ] {
+            let (mut e, [a, ..]) = three_clips();
+            for (at, db) in [(1_000, 0.0), (8_000, -7.0), (9_000, -20.0)] {
+                e.execute("clip.gain_point", &json!({"clip": a.0, "at": at, "db": db})).unwrap();
+            }
+            let track = e.session().find_clip(a).unwrap().0;
+            e.execute("edit.separate", &json!({"tracks": [track.0], "at": 6_000})).unwrap();
+            let start = if left { 0 } else { 6_000 };
+            let piece = e.session().track(track).unwrap().clips().iter().find(|c| c.start == start).unwrap().id;
+            let (cut, beyond) = if left { (6_000, 9_000) } else { (0, -6_000) };
+            let before = (line_db(&e, piece, cut), line_db(&e, piece, beyond));
+            let mut params = params;
+            (params["clip"], params["at"]) = (json!(piece.0), json!(at));
+            e.execute(command, &params).unwrap();
+            assert_eq!((line_db(&e, piece, cut), line_db(&e, piece, beyond)), before, "{command} at {at}");
+
+            // A drag moves the point at the cut in steps. The cut keeps its level, however many there are.
+            let points_then = points(&e, piece).len();
+            let step = if left { -100 } else { 100 };
+            for from in [6_000, 6_000 + step] {
+                e.execute("clip.gain_point", &json!({"clip": piece.0, "from": from, "at": from + step, "db": -30.0})).unwrap();
+            }
+            assert_eq!(line_db(&e, piece, cut), before.0, "{command} at {at}, then a drag");
+            assert_eq!(points(&e, piece).len(), points_then + 1);
+        }
     }
 
     /// Three 10 000-sample clips side by side on one track; sync points are set by each test.

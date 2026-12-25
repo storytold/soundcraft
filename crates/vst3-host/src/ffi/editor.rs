@@ -1,9 +1,11 @@
+use super::host::ConnProxy;
 use super::instance::Instance;
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::run_loop;
+use super::sizer::{ViewSizer, rect_size};
 use super::{
-    Class, ComPtr, ComWrapper, IComponentTrait, IEditControllerTrait, IPlugFrameTrait, IPlugViewTrait, Mutex, Ordering, PoisonError, STATE_MAGIC,
-    c_void, ok, read_c16, sb, sv, window,
+    Arc, Class, ComPtr, ComWrapper, IComponentTrait, IEditControllerTrait, IPlugFrameTrait, IPlugViewTrait, Mutex, Ordering, PoisonError,
+    STATE_MAGIC, c_void, ok, param_text_fits, read_c16, sb, sv, window, write_c16,
 };
 
 // ---- editor (IPlugView) --------------------------------------------------------------------
@@ -15,28 +17,28 @@ pub(crate) struct PlugFrame {
     /// The host window (an `NSWindow*` on macOS, the X11 window id on Linux), not owned; null
     /// when there is none.
     window: std::sync::atomic::AtomicPtr<c_void>,
+    /// Shared with the host window's resize handling (delegate / window procedure).
+    pub(super) sizer: Arc<ViewSizer>,
     #[cfg(all(unix, not(target_os = "macos")))]
     run_loop: run_loop::RunLoop,
     #[cfg(target_os = "linux")]
     wayland: Mutex<WaylandFrame>,
 }
 
-/// What a view in a Wayland window reaches through its frame, and the size it last asked for.
+/// The Wayland window a view is in, as its frame reaches it, and the window's size.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct WaylandFrame {
-    /// The window's objects while the view is attached to a Wayland window.
-    objects: Option<window::Parent>,
+    /// The window while the view is attached to a Wayland window.
+    parent: Option<Arc<dyn window::Parent>>,
     size: (i32, i32),
-    /// A `resizeView` not applied yet: the window follows on the next `idle`, then the view
-    /// hears `onSize` (not from inside its own call).
-    resize: Option<sb::ViewRect>,
 }
 
 impl PlugFrame {
-    fn new(window: *mut c_void) -> PlugFrame {
+    pub(super) fn new(window: *mut c_void, sizer: Arc<ViewSizer>) -> PlugFrame {
         PlugFrame {
             window: std::sync::atomic::AtomicPtr::new(window),
+            sizer,
             #[cfg(all(unix, not(target_os = "macos")))]
             run_loop: run_loop::RunLoop::default(),
             #[cfg(target_os = "linux")]
@@ -51,8 +53,49 @@ impl PlugFrame {
 
     /// Ties the frame to a Wayland window (`None`: none, or no longer).
     #[cfg(target_os = "linux")]
-    fn set_wayland(&self, objects: Option<window::Parent>, size: (i32, i32)) {
-        *self.wayland() = WaylandFrame { objects, size, resize: None };
+    pub(super) fn set_wayland(&self, parent: Option<Arc<dyn window::Parent>>, size: (i32, i32)) {
+        *self.wayland() = WaylandFrame { parent, size };
+    }
+
+    /// The window's objects, while the frame is tied to a Wayland window.
+    #[cfg(target_os = "linux")]
+    fn wayland_objects(&self) -> Option<window::Objects> {
+        self.wayland().parent.as_ref().map(|p| p.objects())
+    }
+
+    /// Sizes the host window to `w`×`h`; `false` when a Wayland window couldn't and kept its size.
+    fn resize_window(&self, w: f64, h: f64) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            // Not under the frame's lock: the plugin may ask the frame for the window meanwhile.
+            let parent = self.wayland().parent.clone();
+            if let Some(p) = parent {
+                return match p.resize(w, h) {
+                    Ok(()) => {
+                        self.wayland().size = (w as i32, h as i32);
+                        true
+                    }
+                    Err(e) => {
+                        log::warn!("vst3: editor resize: {e}");
+                        false
+                    }
+                };
+            }
+        }
+        window::resize(self.window.load(Ordering::Relaxed), w, h);
+        true
+    }
+
+    /// Commits a Wayland window once its view took a new size: the compositor moves the plugin's
+    /// subsurface on its parent's next commit. No-op otherwise.
+    fn commit_window(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let parent = self.wayland().parent.clone();
+            if let Some(p) = parent {
+                p.commit();
+            }
+        }
     }
 
     /// Services the view's run loop (X11 only): ready file descriptors and due timers.
@@ -82,20 +125,21 @@ impl Class for PlugFrame {
 #[cfg(target_os = "linux")]
 impl sb::IWaylandFrameTrait for PlugFrame {
     unsafe fn getWaylandSurface(&self, _display: *mut vst3::wl_display) -> *mut vst3::wl_surface {
-        self.wayland().objects.map_or(std::ptr::null_mut(), |o| o.surface as *mut vst3::wl_surface)
+        self.wayland_objects().map_or(std::ptr::null_mut(), |o| o.surface as *mut vst3::wl_surface)
     }
 
     unsafe fn getParentSurface(&self, size: *mut sb::ViewRect, _display: *mut vst3::wl_display) -> *mut vst3::xdg_surface {
-        let f = self.wayland();
+        let objects = self.wayland_objects();
+        let (w, h) = self.wayland().size;
         // SAFETY: the plugin's out-pointer (or null, handled).
-        if let (Some(r), Some(_)) = (unsafe { size.as_mut() }, f.objects) {
-            *r = sb::ViewRect { left: 0, top: 0, right: f.size.0, bottom: f.size.1 };
+        if let (Some(r), Some(_)) = (unsafe { size.as_mut() }, objects) {
+            *r = sb::ViewRect { left: 0, top: 0, right: w, bottom: h };
         }
-        f.objects.map_or(std::ptr::null_mut(), |o| o.xdg_surface as *mut vst3::xdg_surface)
+        objects.map_or(std::ptr::null_mut(), |o| o.xdg_surface as *mut vst3::xdg_surface)
     }
 
     unsafe fn getParentToplevel(&self, _display: *mut vst3::wl_display) -> *mut vst3::xdg_toplevel {
-        self.wayland().objects.map_or(std::ptr::null_mut(), |o| o.toplevel as *mut vst3::xdg_toplevel)
+        self.wayland_objects().map_or(std::ptr::null_mut(), |o| o.toplevel as *mut vst3::xdg_toplevel)
     }
 }
 
@@ -128,34 +172,67 @@ impl sb::Linux::IRunLoopTrait for PlugFrame {
 
 impl IPlugFrameTrait for PlugFrame {
     unsafe fn resizeView(&self, view: *mut sb::IPlugView, new_size: *mut sb::ViewRect) -> sb::tresult {
+        // As the VST3 SDK's example host does: only the attached view may resize the window, and
+        // not again from inside its own resize (a view that re-requests a size from `onSize`
+        // would otherwise recurse until the stack overflows).
+        if view.is_null() || view != self.sizer.attached() {
+            return sb::kInvalidArgument;
+        }
         // SAFETY: in-pointer from the plugin (or null, handled).
         let Some(r) = (unsafe { new_size.as_mut() }) else { return sb::kInvalidArgument };
-        #[cfg(target_os = "linux")]
-        {
-            let mut f = self.wayland();
-            if f.objects.is_some() {
-                f.resize = Some(*r);
-                return sb::kResultOk;
-            }
+        // A user resize is being negotiated (the plugin pumps a nested event loop in
+        // `checkSizeConstraint`): the window takes the negotiated size next, so this one would
+        // leave it out of step with the view.
+        if self.sizer.user_negotiating() {
+            return sb::kResultFalse;
         }
+        let Some(_resizing) = self.sizer.plugin_resize() else { return sb::kResultFalse };
         let (w, h) = rect_size(r);
-        window::resize(self.window.load(Ordering::Relaxed), w, h);
-        // SAFETY: the plugin passes its own live view (or null, handled).
-        if let Some(v) = unsafe { vst3::ComRef::from_raw(view) } {
+        // The window notifications this resize causes are not user resizes: don't negotiate them.
+        let _guard = self.sizer.applying();
+        // An editor closed meanwhile (a plugin pumping a nested event loop in `onSize`) is torn
+        // down once this returns: its window and this frame stay while the plugin runs in them.
+        self.sizer.holding(|| {
+            let (pw, ph) = self.sizer.last();
+            // A window that kept its size (a Wayland window without a new buffer) leaves the view
+            // at its size too.
+            if !self.resize_window(w, h) {
+                return sb::kResultFalse;
+            }
+            // Resizing the window runs its procedure synchronously, which may close the editor: a
+            // view taken away meanwhile is not told the size.
+            if self.sizer.attached() != view {
+                return sb::kResultFalse;
+            }
+            // SAFETY: the plugin passes its own live view (checked against the attached one above).
+            let Some(v) = (unsafe { vst3::ComRef::from_raw(view) }) else { return sb::kInvalidArgument };
             // SAFETY: valid view; `r` is the plugin's own writable rect.
-            unsafe { v.onSize(r) };
-        }
-        sb::kResultOk
+            let answer = unsafe { v.onSize(r) };
+            // Remembered only once the view took it (as for user resizes): a size it refused is
+            // offered again by the next user resize to it.
+            if answer != sb::kResultOk {
+                // The window goes back to the size the view last took.
+                self.resize_window(pw, ph);
+                return sb::kResultFalse;
+            }
+            self.sizer.set_last(w, h);
+            // The view has laid itself out at the new size: show it there.
+            self.commit_window();
+            sb::kResultOk
+        })
     }
 }
 
 /// The window types a view may be attached with here, most preferred first.
+#[cfg(target_os = "linux")]
 fn platform_types() -> Vec<*const std::ffi::c_char> {
-    #[cfg(target_os = "linux")]
-    let preferred = Some(window::WAYLAND_TYPE);
-    #[cfg(not(target_os = "linux"))]
-    let preferred = None;
-    preferred.into_iter().chain(window::PLATFORM_TYPE).collect()
+    window::platform_types()
+}
+
+/// The window types a view may be attached with here (one, or none where editors aren't hosted).
+#[cfg(not(target_os = "linux"))]
+fn platform_types() -> Vec<*const std::ffi::c_char> {
+    window::PLATFORM_TYPE.into_iter().collect()
 }
 
 /// Opens a host window for a view attached with `platform`.
@@ -169,11 +246,51 @@ fn host_window(platform: *const std::ffi::c_char, title: &str, w: f64, h: f64) -
     window::HostWindow::new(title, w, h)
 }
 
-/// Width and height of a view rect, clamped to a sane window size.
-fn rect_size(r: &sb::ViewRect) -> (f64, f64) {
-    let w = r.right.saturating_sub(r.left).clamp(1, 16_384);
-    let h = r.bottom.saturating_sub(r.top).clamp(1, 16_384);
-    (f64::from(w), f64::from(h))
+/// How one window type went for a view (see [`first_attached`]).
+enum Attempt<V> {
+    /// The editor is open.
+    Open,
+    /// The window didn't open: the view, untouched, is given back for the next type.
+    NoWindow(String, V),
+    /// The view didn't attach: the next type needs a fresh one.
+    Refused(String),
+    /// Stop here (the editor was closed while it opened).
+    Stop(String),
+}
+
+/// Tries `platforms` in order until a view attaches: the first view for as long as no window
+/// took it, then a fresh one from `fresh` after a view refused to attach, since a plugin may keep
+/// state from a failed `attached`. The last error when none attaches.
+fn first_attached<P: Copy, V>(
+    platforms: &[P],
+    first: V,
+    mut fresh: impl FnMut(P) -> Result<V, String>,
+    mut attempt: impl FnMut(V, P) -> Attempt<V>,
+) -> Result<(), String> {
+    let mut spare = Some(first);
+    let mut last = String::from("no window type to try");
+    for &p in platforms {
+        let view = match spare.take() {
+            Some(v) => v,
+            None => match fresh(p) {
+                Ok(v) => v,
+                Err(e) => {
+                    last = e;
+                    continue;
+                }
+            },
+        };
+        match attempt(view, p) {
+            Attempt::Open => return Ok(()),
+            Attempt::NoWindow(e, v) => {
+                last = e;
+                spare = Some(v);
+            }
+            Attempt::Refused(e) => last = e,
+            Attempt::Stop(e) => return Err(e),
+        }
+    }
+    Err(last)
 }
 
 #[derive(Default)]
@@ -185,6 +302,12 @@ pub(super) struct EditorInner {
     pub(super) view: Option<ComPtr<sb::IPlugView>>,
     pub(super) frame: Option<ComWrapper<PlugFrame>>,
     pub(super) window: Option<window::HostWindow>,
+    /// Queued `component ↔ controller` messages (`IConnectionPoint` proxies, drained per frame
+    /// on the main thread so a sender never runs its peer's `notify` on its own thread — #1358).
+    pub(super) conn: Option<(ComWrapper<ConnProxy>, ComWrapper<ConnProxy>)>,
+    /// The editor was closed while the view was inside a call negotiating a user resize: it is
+    /// torn down once that call returns (by the next `idle`).
+    pub(super) closing: bool,
 }
 
 /// The link between an instance and its editor and state handles. The instance may process on
@@ -207,8 +330,9 @@ impl EditorLink {
         self.lock().controller.is_some()
     }
 
-    fn create_view(g: &EditorInner) -> Result<ComPtr<sb::IPlugView>, String> {
-        let c = g.controller.as_ref().ok_or_else(|| "the plugin is gone".to_string())?;
+    /// A new view from the controller (`None` once the instance is gone).
+    fn create_view(controller: Option<&ComPtr<sv::IEditController>>) -> Result<ComPtr<sb::IPlugView>, String> {
+        let c = controller.ok_or_else(|| "the plugin is gone".to_string())?;
         // SAFETY: valid controller; the name is a static NUL-terminated string.
         let raw = unsafe { c.createView(c"editor".as_ptr()) };
         // SAFETY: a non-null view comes with one reference owned by the caller.
@@ -233,7 +357,7 @@ impl EditorLink {
     /// size, without attaching it anywhere. For diagnostics and tests.
     pub fn probe(&self) -> Result<(u32, u32), String> {
         let g = self.lock();
-        let view = EditorLink::create_view(&g)?;
+        let view = EditorLink::create_view(g.controller.as_ref())?;
         EditorLink::supported_platforms(&view)?;
         let mut r = sb::ViewRect { left: 0, top: 0, right: 0, bottom: 0 };
         // SAFETY: valid view; `r` is writable.
@@ -244,45 +368,98 @@ impl EditorLink {
         Ok((w as u32, h as u32))
     }
 
+    /// Creates the view and asks it how it would take a user resize to `w`×`h`, without
+    /// attaching it: `None` when it can't resize (`canResize`), else the size `checkSizeConstraint`
+    /// settles on. The same negotiation the host window runs, except that `canResize` and
+    /// `checkSizeConstraint` are asked before `attached` (the window asks once attached), which
+    /// some plugins answer differently. For diagnostics and tests. Main thread only, like
+    /// `open`: a plugin may create its platform view in `createView`.
+    pub fn probe_resize(&self, w: u32, h: u32) -> Result<Option<(u32, u32)>, String> {
+        if !window::on_main_thread() {
+            return Err("plugin editors must be probed for resizing on the main thread".into());
+        }
+        let g = self.lock();
+        let view = EditorLink::create_view(g.controller.as_ref())?;
+        // SAFETY: valid view.
+        let resizable = unsafe { view.canResize() } == sb::kResultTrue;
+        let sizer = ViewSizer::new(f64::from(w), f64::from(h));
+        sizer.set_view(Some(view), resizable);
+        let out = sizer.constrain(f64::from(w), f64::from(h)).map(|(a, b)| (a as u32, b as u32));
+        sizer.set_view(None, false);
+        Ok(out)
+    }
+
     /// Opens (or raises) the editor in a host window. Main thread only.
     pub fn open(&self, title: &str) -> Result<(), String> {
         if !window::on_main_thread() {
             return Err("plugin editors must be opened on the main thread".into());
         }
         let mut g = self.lock();
-        if let Some(w) = &g.window {
-            if w.is_visible() {
+        if g.window.as_ref().is_some_and(|w| w.is_open()) && !g.closing {
+            if let Some(w) = &g.window {
                 w.raise();
-                return Ok(());
             }
-            // The user closed the window: start over.
-            EditorLink::teardown(&mut g);
+            return Ok(());
         }
-        let view = EditorLink::create_view(&g)?;
+        // A close still pending, or the user closed the window: start over.
+        if g.closing || g.window.is_some() {
+            EditorLink::close_view(&mut g);
+            if g.closing {
+                return Err("the editor is still closing".into());
+            }
+        }
+        let view = EditorLink::create_view(g.controller.as_ref())?;
         let platforms = EditorLink::supported_platforms(&view)?;
         let mut r = sb::ViewRect { left: 0, top: 0, right: 400, bottom: 300 };
         // SAFETY: valid view; `r` is writable. On failure the default size stays.
         unsafe { view.getSize(&mut r) };
         let (w, h) = rect_size(&r);
-        // The first window type that opens (on Linux: Wayland when a compositor runs, else X11).
-        let mut opened = Err(String::new());
-        for p in platforms {
-            opened = host_window(p, title, w, h).map(|win| (p, win));
-            if opened.is_ok() {
-                break;
-            }
-        }
-        let (platform, win) = opened?;
-        let frame = ComWrapper::new(PlugFrame::new(win.raw()));
+        let controller = g.controller.clone();
+        let g = &mut *g;
+        // The first window type the view attaches to, in the order `platform_types` gives.
+        first_attached(
+            &platforms,
+            view,
+            |p| {
+                let v = EditorLink::create_view(controller.as_ref())?;
+                // SAFETY: valid view; `p` is a static NUL-terminated string.
+                if unsafe { v.isPlatformTypeSupported(p) } != sb::kResultTrue {
+                    return Err("the editor does not support this platform's windows".into());
+                }
+                Ok(v)
+            },
+            |view, p| EditorLink::attach(g, view, p, title, (w, h)),
+        )
+    }
+
+    /// Opens a host window of type `platform` and attaches `view` to it.
+    fn attach(
+        g: &mut EditorInner,
+        view: ComPtr<sb::IPlugView>,
+        platform: *const std::ffi::c_char,
+        title: &str,
+        (w, h): (f64, f64),
+    ) -> Attempt<ComPtr<sb::IPlugView>> {
+        let mut win = match host_window(platform, title, w, h) {
+            Ok(win) => win,
+            Err(e) => return Attempt::NoWindow(e, view),
+        };
+        let sizer = Arc::new(ViewSizer::new(w, h));
+        win.set_sizer(&sizer);
+        let frame = ComWrapper::new(PlugFrame::new(win.raw(), sizer.clone()));
         #[cfg(target_os = "linux")]
-        frame.set_wayland(win.wayland_objects(), (w as i32, h as i32));
+        frame.set_wayland(win.wayland_parent(), (w as i32, h as i32));
         if let Some(f) = frame.as_com_ref::<sb::IPlugFrame>() {
             // SAFETY: valid view; the frame outlives the view's attachment (kept in `g.frame`
             // and detached in `teardown`).
             unsafe { view.setFrame(f.as_ptr()) };
         }
+        sizer.expect_view(&view);
         // SAFETY: valid view; the parent is the live content view of `win`, of the type named.
         if !ok(unsafe { view.attached(win.parent(), platform) }) {
+            // No resize reaches a view that never attached, not even one it asks for while its
+            // frame is taken away.
+            sizer.revoke();
             // SAFETY: valid view; detach our frame again.
             unsafe { view.setFrame(std::ptr::null_mut()) };
             // Release anything it registered while attaching, as `teardown` does.
@@ -291,16 +468,52 @@ impl EditorLink {
             #[cfg(target_os = "linux")]
             frame.set_wayland(None, (0, 0));
             win.close();
-            return Err("the editor could not attach to its window".into());
+            // The next window type gets a fresh view (see `first_attached`).
+            return Attempt::Refused("the editor could not attach to its window".into());
         }
-        win.raise();
+        // Asked once attached: some plugins only know whether their editor resizes by then.
+        // SAFETY: valid, attached view.
+        let resizable = unsafe { view.canResize() } == sb::kResultTrue;
+        // The resize border first: the frame change it causes is not a user resize (the sizer
+        // negotiates only once it has the view).
+        win.set_resizable(resizable);
+        // The user may have closed the window while `attached` ran (a plugin pumping a nested
+        // event loop): the view stays away from resizes and the editor is torn down now, the
+        // plugin's call having returned.
+        let opened = sizer.attach_view(view.clone(), resizable);
         g.view = Some(view);
         g.frame = Some(frame);
         g.window = Some(win);
-        Ok(())
+        if !opened {
+            EditorLink::teardown(g);
+            return Attempt::Stop("the editor was closed while it opened".into());
+        }
+        // Shows the window; on Wayland, its commit places the view's new subsurface.
+        if let Some(w) = &g.window {
+            w.raise();
+        }
+        Attempt::Open
+    }
+
+    /// Closes the editor: tears the view down, or, when this thread is inside a call into the
+    /// view negotiating a user resize (a plugin pumping a nested event loop in
+    /// `checkSizeConstraint`), takes the view away from resizes now and leaves `removed` to
+    /// `idle`, once that call returned.
+    fn close_view(g: &mut EditorInner) {
+        if let Some(f) = g.frame.as_ref().filter(|f| f.sizer.negotiating_here()) {
+            f.sizer.set_view(None, false);
+            g.closing = true;
+            return;
+        }
+        EditorLink::teardown(g);
     }
 
     fn teardown(g: &mut EditorInner) {
+        g.closing = false;
+        // No more user resizes reach the view once it is being removed.
+        if let Some(f) = &g.frame {
+            f.sizer.set_view(None, false);
+        }
         if let Some(view) = g.view.take() {
             // SAFETY: valid, attached view; main thread (callers check). `removed` before the
             // window goes, and the frame is detached before it is released.
@@ -361,27 +574,42 @@ impl EditorLink {
     /// Closes the editor. Main thread only (no-op elsewhere).
     pub fn close(&self) {
         if window::on_main_thread() {
-            EditorLink::teardown(&mut self.lock());
+            EditorLink::close_view(&mut self.lock());
         }
     }
 
     pub fn is_open(&self) -> bool {
         let g = self.lock();
+        if g.closing {
+            return false;
+        }
         match &g.window {
-            Some(w) if window::on_main_thread() => w.is_visible(),
+            Some(w) if window::on_main_thread() => w.is_open(),
             Some(_) => true,
             None => false,
         }
     }
 
-    /// Main-thread housekeeping: tears the view down when the user closed its window.
+    /// Hides the editor's window while SoundCraft asks something, or shows it again. Main thread only.
+    pub fn set_aside(&self, aside: bool) {
+        let g = self.lock();
+        if !g.closing
+            && let Some(w) = &g.window
+        {
+            w.set_aside(aside);
+        }
+    }
+
+    /// Main-thread housekeeping: delivers queued `component ↔ controller` messages (#1358)
+    /// and tears the view down when the user closed its window.
     pub fn idle(&self) {
         if !window::on_main_thread() {
             return;
         }
+        self.deliver_conn();
         let mut g = self.lock();
-        if g.window.as_ref().is_some_and(|w| !w.is_visible()) {
-            EditorLink::teardown(&mut g);
+        if g.closing || g.window.as_ref().is_some_and(|w| !w.is_open()) {
+            EditorLink::close_view(&mut g);
         } else {
             // a timer-driven editor's WM_TIMERs and the paints they invalidate are starved while
             // the transport keeps the queue busy (#1447)
@@ -396,21 +624,11 @@ impl EditorLink {
         }
     }
 
-    /// A Wayland window's share of `idle`: applies a size the view asked for, then tells the view
-    /// and commits (the compositor moves the subsurface on the parent's commit), and passes on
-    /// keys typed in the window.
+    /// A Wayland window's share of `idle`: passes on keys typed in the window (and the repeats of
+    /// a held one).
     #[cfg(target_os = "linux")]
     fn wayland_turn(g: &EditorInner) {
-        let (Some(win), Some(view), Some(frame)) = (&g.window, &g.view, &g.frame) else { return };
-        let resize = frame.wayland().resize.take();
-        if let Some(mut r) = resize {
-            let (w, h) = rect_size(&r);
-            win.resize(w, h);
-            frame.wayland().size = (w as i32, h as i32);
-            // SAFETY: valid, attached view; main thread; `r` is our own rect.
-            unsafe { view.onSize(&mut r) };
-            win.commit();
-        }
+        let (Some(win), Some(view)) = (&g.window, &g.view) else { return };
         for k in win.take_keys() {
             // SAFETY: valid, attached view; main thread.
             unsafe {
@@ -421,6 +639,31 @@ impl EditorLink {
                 }
             }
         }
+    }
+
+    /// Delivers queued `component ↔ controller` messages (#1358), on the main thread only:
+    /// `IConnectionPoint::notify` is a UI-thread call in the VST3 interface contract, offline
+    /// rendering included. SoundCraft's offline renders are driven on the main thread, where
+    /// this runs between blocks; called from any other thread the messages stay queued for the
+    /// next main-thread `idle` rather than breaking the plugin's thread contract.
+    pub fn deliver_conn(&self) {
+        if !window::on_main_thread() {
+            return;
+        }
+        let g = self.lock();
+        if let Some((to_ctrl, to_comp)) = &g.conn {
+            EditorLink::deliver_conn_pair(to_ctrl, to_comp);
+        }
+    }
+
+    /// One delivery round over a pair of connection proxies.
+    pub(super) fn deliver_conn_pair(to_ctrl: &ConnProxy, to_comp: &ConnProxy) {
+        to_ctrl.deliver();
+        to_comp.deliver();
+        // Delivering to the component can make it answer the controller immediately; carry
+        // that answer in the same idle rather than leaving it one frame (or, offline, the
+        // rest of the render) behind.
+        to_ctrl.deliver();
     }
 
     /// Normalized → plain through the controller (main thread).
@@ -444,6 +687,20 @@ impl EditorLink {
         v.is_finite().then(|| v.clamp(0.0, 1.0))
     }
 
+    /// The controller's current normalized value. Main thread only (`None` elsewhere, and once the
+    /// instance is gone).
+    pub fn normalized_value(&self, id: u32) -> Option<f64> {
+        if !window::on_main_thread() {
+            return None;
+        }
+        let g = self.lock();
+        let c = g.controller.as_ref()?;
+        // SAFETY: valid controller (the instance clears it under this lock before it terminates),
+        // main thread.
+        let v = unsafe { c.getParamNormalized(id) };
+        v.is_finite().then(|| v.clamp(0.0, 1.0))
+    }
+
     /// The plugin's own text for a normalized value (`getParamStringByValue`). Main thread only
     /// (`None` elsewhere, and once the instance is gone).
     pub fn value_text(&self, id: u32, n: f64) -> Option<String> {
@@ -458,6 +715,24 @@ impl EditorLink {
         ok(unsafe { c.getParamStringByValue(id, n.clamp(0.0, 1.0), &mut s) }).then(|| read_c16(&s)).filter(|t| !t.is_empty())
     }
 
+    /// Normalized value for the plugin's own text (`getParamValueByString`). Main thread only
+    /// (`None` elsewhere, once the instance is gone, or when `text` does not fit a `String128`).
+    pub fn value_from_text(&self, id: u32, text: &str) -> Option<f64> {
+        if !window::on_main_thread() || !param_text_fits(text) {
+            return None;
+        }
+        let g = self.lock();
+        let c = g.controller.as_ref()?;
+        let mut s: sv::String128 = [0; 128];
+        // `param_text_fits` already rejected a NUL and anything [`write_c16`] would truncate.
+        write_c16(text, &mut s);
+        let mut value = 0.0;
+        // SAFETY: valid controller (the instance clears it under this lock before it terminates),
+        // main thread; `s` holds all of `text` plus its terminating NUL, and `value` is writable.
+        let result = unsafe { c.getParamValueByString(id, s.as_mut_ptr(), &mut value) };
+        (ok(result) && value.is_finite()).then(|| value.clamp(0.0, 1.0))
+    }
+
     /// Shows a value change in the editor (`setParamNormalized`, main thread).
     pub fn set_normalized(&self, id: u32, n: f64) {
         if !window::on_main_thread() || !n.is_finite() {
@@ -470,11 +745,47 @@ impl EditorLink {
         }
     }
 
+    /// Takes the connection proxies out so the instance can disconnect them: a `None` left
+    /// behind keeps a later `idle` from delivering to dead plugin objects.
+    pub(super) fn take_conn(&self) -> Option<(ComWrapper<ConnProxy>, ComWrapper<ConnProxy>)> {
+        self.lock().conn.take()
+    }
+
+    /// The instance was dropped on another thread. Whether it must wait for the UI thread to be
+    /// terminated: it was made there, or has its editor there. If so, its handles find it gone from
+    /// now on.
+    pub(super) fn leave_for_main(&self, made_on_ui: bool) -> bool {
+        let mut g = self.lock();
+        let open = g.view.is_some() || g.window.is_some();
+        let wait = made_on_ui || open;
+        if wait {
+            g.component = None;
+            g.controller = None;
+            g.closing = open;
+            if let Some(f) = &g.frame {
+                f.sizer.revoke();
+            }
+        }
+        wait
+    }
+
+    /// Whether a call into the plugin is still going, so it can't be terminated yet: this thread negotiates
+    /// a resize with its view, or its editor is in use (the plugin can run a nested event loop while its
+    /// view is removed, and that can get here: waiting for the lock would never end).
+    pub(super) fn busy(&self) -> bool {
+        match self.inner.try_lock() {
+            Ok(g) => g.frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()),
+            Err(std::sync::TryLockError::Poisoned(g)) => g.into_inner().frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        }
+    }
+
     /// Called by the instance before it terminates: closes the editor and cuts the handles off.
     /// Returns whether plugin objects had to be leaked.
     pub(super) fn kill(&self) -> bool {
         let mut g = self.lock();
         let mut leaked = false;
+        let mut cut_off = None;
         if g.view.is_some() || g.window.is_some() {
             if window::on_main_thread() {
                 EditorLink::teardown(&mut g);
@@ -485,15 +796,25 @@ impl EditorLink {
                     std::mem::forget(v);
                     leaked = true;
                 }
-                // `HostWindow` has no destructor: dropping it leaks its retain on purpose.
+                // `HostWindow` has no destructor: dropping it leaks its retain on purpose. The
+                // leaked window keeps its resize handling, so cut it off from the view first.
                 g.window = None;
                 if let Some(f) = g.frame.take() {
-                    std::mem::forget(f);
+                    f.sizer.revoke();
+                    cut_off = Some(f);
                 }
             }
         }
         g.component = None;
         g.controller = None;
+        drop(g);
+        // Not under the link's lock: a user resize on the main thread holds the view's lock while
+        // it calls the plugin, and a nested call into the link from there (`is_open`, `close`)
+        // would wait for ours. This waits for that call to return; the plugin terminates after.
+        if let Some(f) = cut_off {
+            std::mem::forget(f.sizer.take_view());
+            std::mem::forget(f);
+        }
         leaked
     }
 }
@@ -530,7 +851,7 @@ mod tests {
     fn the_run_loop_fires_due_timers_and_ready_descriptors() {
         use sb::Linux::IRunLoopTrait;
         use std::time::{Duration, Instant};
-        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut()));
+        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), Arc::new(ViewSizer::new(1.0, 1.0))));
         let rl = frame.as_com_ref::<sb::Linux::IRunLoop>().expect("the frame is the view's run loop");
         let ticks = ComWrapper::new(Ticks::default());
         let timer = ticks.as_com_ref::<sb::Linux::ITimerHandler>().unwrap().as_ptr();
@@ -575,13 +896,28 @@ mod tests {
         }
     }
 
-    /// A view in a Wayland window finds the window through its frame, and its resizes wait for
-    /// the editor link's next `idle` instead of happening inside the plugin's own call.
+    /// A window with fixed objects that takes every size: no compositor needed.
+    #[cfg(target_os = "linux")]
+    struct StillWindow;
+
+    #[cfg(target_os = "linux")]
+    impl window::Parent for StillWindow {
+        fn objects(&self) -> window::Objects {
+            window::Objects { surface: 0x1000, xdg_surface: 0x2000, toplevel: 0x3000 }
+        }
+        fn resize(&self, _w: f64, _h: f64) -> Result<(), String> {
+            Ok(())
+        }
+        fn commit(&self) {}
+    }
+
+    /// A view in a Wayland window finds the window and its size through its frame, only while the
+    /// frame is tied to it.
     #[cfg(target_os = "linux")]
     #[test]
-    fn wayland_frames_point_at_their_window_and_queue_resizes() {
+    fn wayland_frames_point_at_their_window_while_tied_to_it() {
         use sb::IWaylandFrameTrait;
-        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut()));
+        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), Arc::new(ViewSizer::new(1.0, 1.0))));
         let wf = frame.as_com_ref::<sb::IWaylandFrame>().expect("the frame is the view's IWaylandFrame");
         let display = std::ptr::null_mut();
         let mut r = sb::ViewRect { left: 0, top: 0, right: 0, bottom: 0 };
@@ -590,7 +926,7 @@ mod tests {
             assert!(wf.getWaylandSurface(display).is_null(), "no window yet");
             assert!(wf.getParentSurface(&mut r, display).is_null());
         }
-        frame.set_wayland(Some(window::Parent { surface: 0x1000, xdg_surface: 0x2000, toplevel: 0x3000 }), (320, 240));
+        frame.set_wayland(Some(Arc::new(StillWindow)), (320, 240));
         // SAFETY: as above.
         unsafe {
             assert_eq!(wf.getWaylandSurface(display) as usize, 0x1000);
@@ -599,16 +935,62 @@ mod tests {
             assert!(!wf.getParentSurface(std::ptr::null_mut(), display).is_null(), "a null size is allowed");
         }
         assert_eq!((r.right - r.left, r.bottom - r.top), (320, 240), "the parent's size");
-        let mut asked = sb::ViewRect { left: 0, top: 0, right: 400, bottom: 300 };
-        // SAFETY: as above; a null view is allowed.
-        assert_eq!(unsafe { frame.resizeView(std::ptr::null_mut(), &mut asked) }, sb::kResultOk);
-        let queued = frame.wayland().resize.take().map(|q| (q.right, q.bottom));
-        assert_eq!(queued, Some((400, 300)), "queued for the next idle");
         frame.set_wayland(None, (0, 0));
         // SAFETY: as above.
         unsafe { assert!(wf.getWaylandSurface(display).is_null(), "cut off once the window goes") };
         let host = ComWrapper::new(super::super::HostContext::default());
         assert!(host.as_com_ref::<sb::IWaylandHost>().is_some(), "plugins find IWaylandHost on the host context");
+    }
+
+    /// A view that refuses to attach to one window type is tried on the next with a fresh view; a
+    /// window that doesn't open leaves the view to the next type; a close while opening stops.
+    #[test]
+    fn opening_tries_the_next_window_type_until_a_view_attaches() {
+        // Views are numbers; fresh ones count up from 1.
+        let mut made = 0;
+        let mut tried = Vec::new();
+        let out = first_attached(
+            &["wayland", "x11"],
+            0,
+            |_| {
+                made += 1;
+                Ok(made)
+            },
+            |v, p| {
+                tried.push((p, v));
+                if p == "wayland" { Attempt::Refused("refused".into()) } else { Attempt::Open }
+            },
+        );
+        assert!(out.is_ok());
+        assert_eq!(tried, vec![("wayland", 0), ("x11", 1)], "X11 got a fresh view after Wayland refused it");
+
+        let mut tried = Vec::new();
+        let out = first_attached(
+            &["wayland", "x11"],
+            0,
+            |_| -> Result<i32, String> { panic!("no window took the first view") },
+            |v, p| {
+                tried.push((p, v));
+                if p == "wayland" { Attempt::NoWindow("no compositor".into(), v) } else { Attempt::Open }
+            },
+        );
+        assert!(out.is_ok());
+        assert_eq!(tried, vec![("wayland", 0), ("x11", 0)], "the untouched view goes on to X11");
+
+        let mut tried = 0;
+        let out = first_attached(
+            &["x11", "wayland"],
+            0,
+            |_| Ok(1),
+            |_, _| {
+                tried += 1;
+                Attempt::Stop("closed".into())
+            },
+        );
+        assert!(out.is_err() && tried == 1, "a close while opening stops there");
+
+        let out = first_attached(&["wayland"], 0, |_| Ok(1), |_, _| Attempt::Refused("refused".into()));
+        assert_eq!(out, Err("refused".into()), "a Wayland-only view reports its refusal");
     }
 
     /// A plugin-side handler that calls back into the run loop from its destructor, as a plugin's
@@ -642,7 +1024,7 @@ mod tests {
     #[test]
     fn releasing_a_handler_may_call_back_into_the_run_loop() {
         use sb::Linux::IRunLoopTrait;
-        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut()));
+        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), Arc::new(ViewSizer::new(1.0, 1.0))));
         let rl = frame.to_com_ptr::<sb::Linux::IRunLoop>().expect("the frame is the view's run loop");
         for case in 0..3 {
             let handler = ComWrapper::new(Reentrant { run_loop: rl.clone() });
