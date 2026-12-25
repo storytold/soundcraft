@@ -267,6 +267,8 @@ fn a_hidden_window_still_autosaves() {
     let hidden = egui::ViewportInfo { minimized: Some(true), ..Default::default() };
     let raw = egui::RawInput { viewports: [(egui::ViewportId::ROOT, hidden)].into_iter().collect(), ..Default::default() };
     let _ = egui::Context::default().run_logic(&raw, |ctx| app.logic(ctx));
+    // Written on a thread of its own, which finishes before it goes.
+    drop(app.autosaver.take());
     assert!(app.latest_autosave().is_some());
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -291,6 +293,7 @@ fn an_open_plugin_editor_gesture_is_autosaved() {
         let (mut app, dir) = app_with_editor_gesture("gesture-autosave", gesture);
         app.last_autosave = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(121));
         app.autosave();
+        drop(app.autosaver.take());
         assert_eq!(app.latest_autosave().is_some(), gesture);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -4247,4 +4250,45 @@ fn exporting_tracks_as_a_session_stores_the_plugins_settings_first() {
         |e: &soundcraft_engine::Engine| e.session().track(keys).and_then(|t| t.instrument.as_ref()).and_then(|i| i.params.get("cutoff").copied());
     assert_eq!(cutoff(&part), Some(440.0));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Recover replaces the open session only once its unsaved changes are in an autosave.
+#[test]
+fn recover_keeps_the_open_session_when_its_changes_can_not_be_autosaved() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Autosave");
+    let edited = |name: &str| {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono", "name": name})).unwrap();
+        app
+    };
+    let has = |app: &SoundApp, name: &str| app.engine.session().track_by_name(name).is_some();
+    let mut earlier = edited("Earlier");
+    earlier.autosave_dir = Some(root.clone());
+    earlier.close_autosave();
+    let left = soundcraft_engine::autosave::leftovers(&root);
+    assert_eq!(left.len(), 1, "{left:?}");
+
+    let mut app = edited("Mine");
+    let blocked = dir.path().join("a file, not a folder");
+    std::fs::write(&blocked, b"x").unwrap();
+    app.autosave_dir = Some(blocked);
+    app.recover(&left[0]);
+    assert!(has(&app, "Mine") && !has(&app, "Earlier"), "{}", app.ui.status);
+    assert!(app.ui.status.contains("nothing was recovered"), "{}", app.ui.status);
+    assert_eq!(soundcraft_engine::autosave::leftovers(&root).len(), 1, "the work to recover is still there");
+    assert_eq!(app.leftovers, left, "and it is offered again");
+
+    let mut app = edited("Mine");
+    let other = dir.path().join("Other");
+    app.autosave_dir = Some(other.clone());
+    app.recover(&left[0]);
+    assert!(has(&app, "Earlier"), "{}", app.ui.status);
+    drop(app);
+    let kept = soundcraft_engine::autosave::leftovers(&other);
+    let mine = kept.iter().any(|l| {
+        let mut next = soundcraft_engine::Engine::default();
+        soundcraft_engine::autosave::recover_with_status(&mut next, l).is_ok() && next.session().track_by_name("Mine").is_some()
+    });
+    assert!(mine, "{kept:?}");
 }
