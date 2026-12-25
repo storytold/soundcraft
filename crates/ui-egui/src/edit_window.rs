@@ -67,6 +67,8 @@ pub(crate) use scroll::leave_room_for_gutters;
 use scroll::{FollowFrame, follow_update};
 use scroll::{follow_zoom_toggle, hscrollbar, scroll_and_zoom, scroll_into_view};
 pub use scroll::{zoom_toggle, zoom_toggle_to_track_area};
+#[cfg(test)]
+pub(crate) use tracks::track_menu_item_enabled;
 pub(crate) use tracks::{click_track, height_targets, track_context_menu};
 use tracks::{in_edit_window, track_row};
 use universe::universe;
@@ -310,7 +312,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     // Below the tracks a click clears the selection and a double-click opens New Tracks.
     let empty = Rect::from_min_max(pos2(full.min.x, y.max(tl.min.y)), tl.max);
     if empty.height() > 4.0 {
-        let resp = ui.interact(empty, ui.scope_id().with("empty"), Sense::click());
+        let resp = ui.interact(empty, ui.scope_id().with("empty"), Sense::CLICK);
         if resp.double_clicked() {
             let _ = crate::dialogs::open_or_refuse(app, "track.new");
         } else if resp.clicked() {
@@ -331,7 +333,8 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
         let frac = tl.height() / content_h;
         let off = app.edit_layout.scroll_y / content_h;
         let thumb = Rect::from_min_size(pos2(vs.min.x + 2.0, vs.min.y + vs.height() * off), vec2(vs.width() - 4.0, (vs.height() * frac).max(20.0)));
-        let resp = ui.interact(vs, ui.scope_id().with("vscroll"), Sense::drag());
+        let resp = ui.interact(vs, ui.scope_id().with("vscroll"), Sense::DRAG);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ScrollBar, true, crate::localization::text("Scroll the tracks")));
         ui.painter().rect_filled(thumb, 3.0, t.scroll_thumb(t.panel_bg, resp.hovered() || resp.dragged()));
         if resp.dragged() {
             app.edit_layout.scroll_by(resp.drag_delta().y / frac, tl.height());

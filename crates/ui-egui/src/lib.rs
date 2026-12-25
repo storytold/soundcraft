@@ -30,6 +30,7 @@ pub mod framework;
 pub mod icons;
 pub mod import;
 pub mod keymap;
+mod knob;
 pub mod localization;
 pub mod look;
 #[cfg(any(unix, windows))]
@@ -611,6 +612,9 @@ pub struct SoundApp {
     /// drag in the track area) counts as moved: Stop leaves it there too.
     record_selection: Option<Range>,
     recorder_failed: bool,
+    /// What the last Stop found wrong with a take's files, or met writing it (each as the status shows it, and the
+    /// words that say it), for the status of a stop the app makes on its own.
+    stop_note: Vec<(String, String)>,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
     /// Key presses of this pass that wait for the panels (`shortcuts::run_after_panels`).
@@ -696,6 +700,10 @@ pub struct SoundApp {
     host_modifiers: egui::Modifiers,
     /// Cancel that press before the next egui input pass, without a release click/drop.
     cancel_synthetic_pointer: bool,
+    /// The press that egui holds: where it went down, and the finger that did it.
+    held_press: Option<(egui::Pos2, Option<egui::TouchId>)>,
+    /// The input since the system took that finger back. It waits until egui holds nothing.
+    taken_back: Option<Vec<egui::Event>>,
     /// `ui.key` requests waiting for the framework's injected input to run.
     injected_acks: VecDeque<control::InjectedAck>,
     /// A key/text batch crossed its deadline after [`Self::raw_input_hook`] had already appended it
@@ -820,6 +828,8 @@ pub struct SoundApp {
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
     record_hint: Option<(f64, &'static str)>,
     pub quit_requested: bool,
+    /// The quit came over the control channel, where nobody is asked to save: unsaved work stays in its autosave.
+    pub(crate) quit_keeps_work: bool,
     pub(crate) bounce_close_pending: bool,
     /// The held close was answered in Save Changes (Don't Save): it quits without asking again.
     pub(crate) bounce_close_decided: bool,
