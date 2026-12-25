@@ -77,16 +77,11 @@ impl SoundApp {
             let at = self.position();
             self.capture_plugin_states();
             if was_playing {
-                self.stop_play();
+                self.stop_play_unasked();
             }
-            if let Some(player) = self.player.take() {
-                player.close_editors();
-                // The old ASIO callback must be dropped before reopening the device.
-            }
-            let restored = Player::with_config(self.engine.session_arc(), &self.ui.audio);
-            self.attach_midi(&restored);
+            let restored = self.reopen_player();
             restored.locate(at);
-            self.player = Some(restored);
+            self.set_player(Some(restored));
         }
         self.recorder_failed = true;
         self.say_audio_problem(input_failure_status(&e.message, e.rebuild_output, was_playing), false);
@@ -1162,6 +1157,20 @@ mod audio_input_tests {
         assert!(stopped.starts_with("Audio input: duplex build refused"), "{stopped}");
         assert!(stopped.ends_with(reconnect), "{stopped}");
         assert_eq!(input_failure_status("no audio input device", false, true), "No audio input: no audio input device");
+    }
+
+    /// The output reopened after a failed shared capture is the one the engine asks for plugin text
+    /// and values, as after Apply and Reconnect.
+    #[test]
+    fn the_output_reopened_after_a_failed_shared_capture_is_the_engines_plugin_source() {
+        use soundcraft_playback::record::InputOpenError;
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+        // Nothing installed now, so only the reopen can install a source.
+        app.engine.set_live_plugins(None);
+        app.input_open_failed(&InputOpenError { message: "duplex build refused".into(), rebuild_output: true });
+        assert!(app.engine.has_live_plugins(), "the reopened player is the engine's plugin source");
     }
 
     /// The output a failed shared ASIO capture took down is reopened where the transport was, with
