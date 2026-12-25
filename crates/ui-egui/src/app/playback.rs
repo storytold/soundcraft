@@ -121,6 +121,12 @@ impl SoundApp {
     }
 
     pub(crate) fn stop_play(&mut self) {
+        // Pressed while stopped, Stop has no playback to follow: the position is where an earlier one ended.
+        self.stop_transport(self.engine.transport.playing);
+    }
+
+    /// Stop the transport. `played` is whether this ends playback, which Insertion Follows Playback then follows.
+    fn stop_transport(&mut self, played: bool) {
         if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
             p.set_speed(1.0);
@@ -128,7 +134,7 @@ impl SoundApp {
         }
         // Stopped before the takes are placed: a long take then plays from its file, which the
         // engine opens only once the transport no longer runs.
-        let was_playing = std::mem::take(&mut self.engine.transport.playing);
+        self.engine.transport.playing = false;
         // An automation pass ends here, not on the next frame: a Play queued after this Stop
         // starts a new pass instead of carrying this one on. It ends before the take is placed, so
         // the take is the newest step and one Undo removes it. The record pass stops taking in
@@ -147,8 +153,7 @@ impl SoundApp {
         // mutable borrow, so no session borrow may span it.
         let (follow_insertion, after_playback) = {
             let s = self.engine.session();
-            // Pressed while stopped, Stop has no playback to follow: the position is where an earlier one ended.
-            (was_playing && s.edit.insertion_follows_playback, s.edit.scrolling == "after_playback")
+            (played && s.edit.insertion_follows_playback, s.edit.scrolling == "after_playback")
         };
         // A selection moved or made during the record pass is where the transport goes after it.
         let cued = std::mem::take(&mut self.selection_cued);
@@ -1155,7 +1160,14 @@ impl SoundApp {
         self.finish_recording_at_locate(midi_pass);
         self.locate(at);
         self.selection_cued = cue_after;
-        self.stop_play();
+        // The pass was playing up to here, although the transport is marked as stopped already. Unlinked, a jump moves only the
+        // selection that is played.
+        let edit = &self.engine.session().edit;
+        let selected = (!edit.link_timeline_edit).then_some(edit.selection);
+        self.stop_transport(true);
+        if let Some(selected) = selected {
+            self.engine.session_mut().edit.selection = selected;
+        }
     }
 
     /// Locate to zero, stopping there when that ended a record pass.
@@ -2612,6 +2624,33 @@ mod tests {
                 assert_eq!(app.position(), 48_000, "the marker is where Play goes on after Stop");
             }
             assert_eq!(takes(&app).iter().find(|t| t.0 == 192_000), Some(&(192_000, 384_000, 1)), "{cmd}: the loop take");
+        }
+    }
+
+    /// A move that ends a record pass and stops there puts the insertion point there too, with Insertion Follows Playback on,
+    /// also when the range that was recorded holds the place: the next Record goes on from it.
+    #[test]
+    fn a_step_or_return_to_zero_that_ends_a_pass_takes_the_insertion_along() {
+        for linked in [true, false] {
+            for (cmd, start) in [("transport.rewind", 192_000), ("transport.fast_forward", 192_000), ("transport.rtz", 0)] {
+                let mut app = unlinked_loop_pass();
+                app.run("transport.stop", json!({})).unwrap();
+                app.handle_transport(1.0 / 60.0);
+                app.run("options.link_timeline_edit", json!({"value": linked})).unwrap();
+                let range = Range::new(start, start + 192_000);
+                app.run("edit.select", json!({"start": range.start, "end": range.end, "timeline": true})).unwrap();
+                app.run("transport.record", json!({})).unwrap();
+                app.handle_transport(1.0 / 60.0);
+                app.handle_transport(2.0);
+                let at = app.run(cmd, json!({"seconds": 1})).unwrap()["at"].as_i64().unwrap();
+                assert!(range.contains(at), "{cmd}: the range holds {at}");
+                app.handle_transport(1.0 / 60.0);
+                assert!(!app.engine.transport.recording && !app.is_playing(), "{cmd}, linked: {linked}: the pass ends and stops");
+                assert_eq!(soundcraft_engine::playback_range(app.engine.session()), Range::point(at), "{cmd}, linked: {linked}");
+                if !linked {
+                    assert_ne!(app.engine.session().edit.selection, Range::point(at), "{cmd}: the edit selection stays");
+                }
+            }
         }
     }
 
