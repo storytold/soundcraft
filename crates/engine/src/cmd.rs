@@ -1,12 +1,13 @@
 //! The command registry. One module per menu area; each exposes `specs()`.
 
 use crate::{Engine, EngineError, Result};
+pub(crate) use midi::NoteSteps;
 use serde_json::Value;
 use soundcraft_model::{ClipId, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::sync::OnceLock;
 
-pub use track_paths::{PathRef, PathView, path_view, tracks_using_path};
+pub use track_paths::{PathRef, PathView, feeds_output, path_view, tracks_using_path};
 
 mod aaf;
 mod audio_midi;
@@ -21,6 +22,7 @@ mod edit_more;
 mod event;
 pub(crate) mod event_more;
 mod file;
+pub mod folder_block;
 mod health;
 pub(crate) mod impulse;
 mod instrument;
@@ -53,6 +55,7 @@ mod video;
 pub(crate) mod view;
 mod view_more;
 mod vst3;
+mod width_pan;
 mod zoom_toggle;
 
 /// See [`Engine::plugin_slots_moved`].
@@ -90,6 +93,7 @@ mod panic_probe {
 
 #[cfg(test)]
 pub(crate) use clap::leave_out_system_plugin_folders;
+pub use clip::elastic_ratio;
 pub use clip_more::is_looped;
 pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS};
 pub use file::bounce_job;
@@ -179,6 +183,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(aaf::specs());
         v.extend(edit::specs());
         v.extend(edit_more::specs());
+        v.extend(folder_block::specs());
         v.extend(view::specs());
         v.extend(track::specs());
         v.extend(clip::specs());
