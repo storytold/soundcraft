@@ -13,8 +13,15 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     // so a press outside the window sets the question aside until it is answered: from then on Space and Enter are the
     // session's again, not Recover's, which would replace what is open. An open dialog comes first too.
     let aside_id = egui::Id::unique("recover_unsaved_work_aside");
-    let aside = ctx.data(|d| d.get_temp::<bool>(aside_id).unwrap_or(false));
-    let holds = !aside && app.dialogs.open.is_none();
+    let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("Recover Unsaved Work"));
+    let mut aside = ctx.data(|d| d.get_temp::<bool>(aside_id).unwrap_or(false));
+    // Work begun without a press in the window sets it aside too: a file dropped on it or opened from the file manager, a
+    // pick in the macOS menu bar, a take. Recover would replace that work, and Discard erases the other.
+    if !aside && begun(app) {
+        aside = true;
+        set_aside(ctx, aside_id, layer);
+    }
+    let holds = !aside;
     // Escape closes the question for now, as the window's close button does: the autosave stays for the next run.
     if holds && crate::framework::escape_pressed(ctx) {
         open = false;
@@ -32,7 +39,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             ui.separator();
             ui.horizontal(|ui| {
                 let discard = ui.button(crate::localization::text("Discard"));
-                if discard.clicked() && (discard.clicked_by(egui::PointerButton::Primary) || !crate::dialogs::only_key_repeats(ui)) {
+                if answers(ui, &discard) {
                     recover = Some(false);
                 }
                 let recover_button =
@@ -40,17 +47,18 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 let can_recover = !app.engine.transport.recording;
                 let recover_resp =
                     ui.add_enabled(can_recover, recover_button).on_disabled_hover_text(crate::localization::text("Stop recording first"));
-                // The question starts on Recover, its default; on Discard while Recover is unavailable. Only while the focus
-                // is outside the window, so Tab can still reach its close button.
+                // The question starts on Recover, its default. Only while the focus is outside the window, so Tab can still
+                // reach its close button.
                 if holds && !crate::dialogs::focus_is_on_layer(ui.ctx(), ui.layer_id()) {
-                    if can_recover { recover_resp.request_focus() } else { discard.request_focus() }
+                    recover_resp.request_focus();
                 }
-                // An Enter still held from the last question doesn't answer this one.
-                if recover_resp.clicked() && (recover_resp.clicked_by(egui::PointerButton::Primary) || !crate::dialogs::only_key_repeats(ui)) {
+                if answers(ui, &recover_resp) {
                     recover = Some(true);
                 }
             });
         });
+    // Set aside, it is closed by Escape as the other floating windows are.
+    crate::panels::escape::window(ctx, &window, &mut open);
     if let Some(window) = &window {
         // It interrupts the start with a question about the user's work, so it is an alert.
         let role = egui::accesskit::Role::AlertDialog;
@@ -63,12 +71,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         } else {
             ctx.accesskit_node_builder(window.response.id, |b| b.set_role(role));
         }
-        if pressed_outside && !aside {
-            ctx.data_mut(|d| d.insert_temp(aside_id, true));
-            if let Some(id) = ctx.memory(|m| m.focused())
-                && crate::dialogs::focus_is_on_layer(ctx, window.response.layer_id)
-            {
-                ctx.memory_mut(|m| m.surrender_focus(id));
+        if pressed_outside {
+            // A key that comes with the press is the session's as well.
+            recover = None;
+            if !aside {
+                set_aside(ctx, aside_id, layer);
             }
         }
     }
@@ -81,6 +88,36 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Some(false) => soundcraft_engine::autosave::discard(&left),
         None => {}
     }
+}
+
+/// Whether there is work in the open session or on its way into it, or something else that needs the keyboard.
+fn begun(app: &SoundApp) -> bool {
+    app.dialogs.open.is_some()
+        || app.ui.show_preferences
+        || app.ui.show_search
+        || app.engine.transport.recording
+        || app.engine.transport.playing
+        || app.engine.path.is_some()
+        || app.imports.busy()
+        || app.opening.pending()
+        || app.has_unsaved_changes()
+}
+
+/// From now on the keyboard is the session's again.
+fn set_aside(ctx: &egui::Context, aside_id: egui::Id, layer: egui::LayerId) {
+    ctx.data_mut(|d| d.insert_temp(aside_id, true));
+    if let Some(id) = ctx.memory(|m| m.focused())
+        && crate::dialogs::focus_is_on_layer(ctx, layer)
+    {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+}
+
+/// Whether `button` was pressed by the pointer, assistive technology or a fresh key: an Enter still held from the last
+/// question doesn't answer this one.
+fn answers(ui: &egui::Ui, button: &egui::Response) -> bool {
+    let assistive = ui.input(|i| i.has_accesskit_action_request(button.id, egui::accesskit::Action::Click));
+    button.clicked() && (button.clicked_by(egui::PointerButton::Primary) || assistive || !crate::dialogs::only_key_repeats(ui))
 }
 
 fn ago(secs: u64) -> String {

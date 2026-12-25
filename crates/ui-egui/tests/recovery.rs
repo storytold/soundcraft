@@ -294,3 +294,80 @@ fn a_held_enter_answers_one_question_only() {
     assert!(!h.state().ui.status.contains("Other"), "its repeats don't answer the next one: {}", h.state().ui.status);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn space_after_a_dropped_file_keeps_the_session_beside_the_question() {
+    let _one = one_at_a_time();
+    let (dir, _, mut h) = launch_with_a_leftover("recovery-drop");
+    let wav = dir.join("Door.wav");
+    let sound = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 48_000]; 2] };
+    std::fs::write(&wav, craft_audio::encode(&sound, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+    // What the app runs for a file dropped on its window.
+    soundcraft_ui_egui::dialogs::open_path(h.state_mut(), &wav);
+    for _ in 0..600 {
+        h.run_steps(1);
+        if !track_names(&h).is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.run_steps(3);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(track_names(&h), ["Door"], "Space must not press Recover");
+}
+
+#[test]
+fn space_after_a_recovery_leaves_the_next_question_alone() {
+    let _one = one_at_a_time();
+    let (dir, _, mut h) = launch_with_a_leftover("recovery-next");
+    let mut second = h.state().leftovers[0].clone();
+    second.name = "Other".into();
+    h.state_mut().leftovers.push(second);
+    h.get_by_label("Recover").click();
+    h.run_steps(3);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!h.state().ui.status.contains("Other"), "Space must not press the next Recover: {}", h.state().ui.status);
+}
+
+/// A file dropped on the window is the session's from the start, also while it is still being read.
+#[test]
+fn space_while_a_dropped_file_is_read_keeps_the_session_beside_the_question() {
+    let _one = one_at_a_time();
+    let (dir, _, mut h) = launch_with_a_leftover("recovery-reading");
+    let wav = dir.join("Door.wav");
+    let sound = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 48_000]; 2] };
+    std::fs::write(&wav, craft_audio::encode(&sound, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+    soundcraft_ui_egui::dialogs::open_path(h.state_mut(), &wav);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    let asked = h.state().leftovers.len();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(asked, 1, "Space must not answer the question");
+}
+
+/// The next question doesn't take the keyboard during a take: on Discard, Space deletes the work it asks about.
+#[test]
+fn space_during_a_take_leaves_the_next_question_alone() {
+    let _one = one_at_a_time();
+    let (dir, _, mut h) = launch_with_a_leftover("recovery-take");
+    let mut second = h.state().leftovers[0].clone();
+    second.name = "Other".into();
+    // Nothing there to delete: only whether it was answered counts.
+    second.dir = dir.join("Other");
+    h.state_mut().leftovers.push(second);
+    h.state_mut().engine.transport.recording = true;
+    h.run_steps(2);
+    h.get_by_label("Discard").click();
+    h.run_steps(3);
+    assert_eq!(h.state().leftovers.len(), 1, "the first question is answered");
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    let asked = h.state().leftovers.len();
+    h.state_mut().engine.transport.recording = false;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(asked, 1, "Space must not press Discard");
+}
