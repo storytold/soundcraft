@@ -50,9 +50,10 @@ fn say_notice(ui: &mut UiState, notice: &str) {
     ui.say(line);
 }
 
-/// Whether a session or audio file given at launch is still being read or decoded.
+/// Whether a session or audio file given at launch is still waiting for the notice about a plugin
+/// that crashed, or is being read or decoded.
 fn launch_files_busy(app: &SoundApp) -> bool {
-    app.opening.busy() || app.imports.busy()
+    !app.open_after_crash_notice.is_empty() || app.opening.busy() || app.imports.busy()
 }
 
 /// Sends the title only when it changes, remembered here as X11 and Wayland can't read it back.
@@ -758,6 +759,18 @@ mod tests {
         assert_eq!(titles("Song — SoundCraft"), 1);
         assert_eq!(titles("Song — SoundCraft"), 0);
         assert_eq!(titles("Song * — SoundCraft"), 1);
+    }
+
+    /// A file given at launch waits while the notice about a plugin that crashed is up: the settings
+    /// notice is kept until it has been opened too, as its status line replaces the settings notice.
+    #[test]
+    fn a_file_waiting_for_the_crash_notice_keeps_the_settings_notice_pending() {
+        use soundcraft_dsp::plugin_activity::{Action, Note};
+        let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, super::Services::default());
+        assert!(!super::launch_files_busy(&app));
+        app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
+        soundcraft_ui_egui::dialogs::open_path(&mut app, std::path::Path::new("Launch.scraft"));
+        assert!(super::launch_files_busy(&app));
     }
 
     /// The save dialog keeps the extension of the name its command suggests: a filter for other files would replace it.
