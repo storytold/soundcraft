@@ -93,13 +93,14 @@ pub fn track_key(prefix: &str, t: TrackId, name: &str) -> String {
     format!("{prefix}.{}.{name}", t.0)
 }
 
-/// What the edit state keeps by the number of track `t` and playback applies to its MIDI (Real-Time Properties and Track
-/// Offset), under the keys of track `copy`. `rate`: how many samples of the copy's session make one of the track's.
+/// What the edit state keeps by the number of track `t` and playback applies to its MIDI (Real-Time Properties, Track
+/// Offset and channel), under the keys of track `copy`. `rate`: how many samples of the copy's session make one of the track's.
 pub fn midi_settings_of_copy(edit: &EditState, t: TrackId, copy: TrackId, rate: f64) -> Vec<(String, f64)> {
     let offset = edit.values.get(&format!("midi.offset.{}", t.0)).map(|v| (format!("midi.offset.{}", copy.0), (v * rate).round()));
     let of_track = track_key("rtp", t, "");
     let properties = edit.values.iter().filter_map(|(k, v)| Some((track_key("rtp", copy, k.strip_prefix(&of_track)?), *v)));
-    offset.into_iter().chain(properties).collect()
+    let channel = edit.values.get(&soundcraft_mix::midi_channel_key(t)).map(|v| (soundcraft_mix::midi_channel_key(copy), *v));
+    offset.into_iter().chain(channel).chain(properties).collect()
 }
 
 /// The track's designated target playlist index, if valid.

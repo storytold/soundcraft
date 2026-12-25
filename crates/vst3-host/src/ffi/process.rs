@@ -362,20 +362,46 @@ impl IBStreamTrait for MemoryStream {
 /// A host → plugin note event, safe to build anywhere; converted inside `process`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum NoteEvent {
-    On { time: u32, key: u8, velocity: f32 },
-    Off { time: u32, key: u8 },
-    Pressure { time: u32, key: u8, pressure: f32 },
+    On {
+        time: u32,
+        channel: u8,
+        key: u8,
+        velocity: f32,
+        id: i32,
+    },
+    Off {
+        time: u32,
+        channel: u8,
+        key: u8,
+        id: i32,
+    },
+    Pressure {
+        time: u32,
+        channel: u8,
+        key: u8,
+        pressure: f32,
+        id: i32,
+    },
+    /// One expression of the note `id`.
+    Expression {
+        time: u32,
+        id: i32,
+        kind: u32,
+        value: f64,
+    },
 }
 
 impl NoteEvent {
     pub fn time(&self) -> u32 {
         match *self {
-            NoteEvent::On { time, .. } | NoteEvent::Off { time, .. } | NoteEvent::Pressure { time, .. } => time,
+            NoteEvent::On { time, .. } | NoteEvent::Off { time, .. } | NoteEvent::Pressure { time, .. } | NoteEvent::Expression { time, .. } => time,
         }
     }
     pub fn set_time(&mut self, t: u32) {
         match self {
-            NoteEvent::On { time, .. } | NoteEvent::Off { time, .. } | NoteEvent::Pressure { time, .. } => *time = t,
+            NoteEvent::On { time, .. } | NoteEvent::Off { time, .. } | NoteEvent::Pressure { time, .. } | NoteEvent::Expression { time, .. } => {
+                *time = t;
+            }
         }
     }
 
@@ -386,17 +412,22 @@ impl NoteEvent {
         e.sampleOffset = i32::try_from(self.time().saturating_sub(offset)).unwrap_or(0);
         e.flags = sv::Event_::EventFlags_::kIsLive as u16;
         match self {
-            NoteEvent::On { key, velocity, .. } => {
+            NoteEvent::On { channel, key, velocity, id, .. } => {
                 e.r#type = sv::Event_::EventTypes_::kNoteOnEvent as u16;
-                e.__field0.noteOn = sv::NoteOnEvent { channel: 0, pitch: i16::from(key), tuning: 0.0, velocity, length: 0, noteId: -1 };
+                e.__field0.noteOn =
+                    sv::NoteOnEvent { channel: i16::from(channel), pitch: i16::from(key), tuning: 0.0, velocity, length: 0, noteId: id };
             }
-            NoteEvent::Off { key, .. } => {
+            NoteEvent::Off { channel, key, id, .. } => {
                 e.r#type = sv::Event_::EventTypes_::kNoteOffEvent as u16;
-                e.__field0.noteOff = sv::NoteOffEvent { channel: 0, pitch: i16::from(key), velocity: 0.0, noteId: -1, tuning: 0.0 };
+                e.__field0.noteOff = sv::NoteOffEvent { channel: i16::from(channel), pitch: i16::from(key), velocity: 0.0, noteId: id, tuning: 0.0 };
             }
-            NoteEvent::Pressure { key, pressure, .. } => {
+            NoteEvent::Pressure { channel, key, pressure, id, .. } => {
                 e.r#type = sv::Event_::EventTypes_::kPolyPressureEvent as u16;
-                e.__field0.polyPressure = sv::PolyPressureEvent { channel: 0, pitch: i16::from(key), pressure, noteId: -1 };
+                e.__field0.polyPressure = sv::PolyPressureEvent { channel: i16::from(channel), pitch: i16::from(key), pressure, noteId: id };
+            }
+            NoteEvent::Expression { id, kind, value, .. } => {
+                e.r#type = sv::Event_::EventTypes_::kNoteExpressionValueEvent as u16;
+                e.__field0.noteExpressionValue = sv::NoteExpressionValueEvent { typeId: kind, noteId: id, value };
             }
         }
         e

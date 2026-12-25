@@ -28,7 +28,8 @@ pub struct AuPlugin {
     values: Vec<f32>,
     /// Pending MIDI, kept sorted by time. Never grows past `EVENT_CAP`.
     events: Vec<MidiEvent>,
-    held: [bool; 128],
+    /// Keys down, bit `n` for channel `n`.
+    held: [u16; 128],
     /// Takes audio input (effects); instruments replace the buffer contents.
     has_input: bool,
     /// The sidechain is on, from the next `prepare`.
@@ -59,7 +60,7 @@ impl AuPlugin {
             ids,
             values,
             events: Vec::with_capacity(EVENT_CAP),
-            held: [false; 128],
+            held: [0; 128],
             has_input,
             key_on: false,
             takes_midi,
@@ -158,7 +159,7 @@ impl Plugin for AuPlugin {
 
     fn reset(&mut self) {
         self.events.clear();
-        self.held = [false; 128];
+        self.held = [0; 128];
         self.inst.reset();
     }
 
@@ -207,26 +208,38 @@ impl Plugin for AuPlugin {
         self.tail
     }
 
+    fn midi_channels(&self) -> u8 {
+        if self.takes_midi { 16 } else { 1 }
+    }
+
     fn note_on(&mut self, offset: usize, note: u8, velocity: u8) {
-        if note > 127 {
-            return;
-        }
-        let time = u32::try_from(offset).unwrap_or(u32::MAX);
-        // Velocity 0 would be a note-off.
-        self.push_event(MidiEvent { time, status: 0x90, data1: note, data2: velocity.clamp(1, 127) });
-        if let Some(h) = self.held.get_mut(note as usize) {
-            *h = true;
-        }
+        self.note_on_channel(offset, 0, note, velocity);
     }
 
     fn note_off(&mut self, offset: usize, note: u8) {
+        self.note_off_channel(offset, 0, note);
+    }
+
+    fn note_on_channel(&mut self, offset: usize, channel: u8, note: u8, velocity: u8) {
         if note > 127 {
             return;
         }
-        let time = u32::try_from(offset).unwrap_or(u32::MAX);
-        self.push_event(MidiEvent { time, status: 0x80, data1: note, data2: 0 });
+        let (time, channel) = (u32::try_from(offset).unwrap_or(u32::MAX), channel & 15);
+        // Velocity 0 would be a note-off.
+        self.push_event(MidiEvent { time, status: 0x90 | channel, data1: note, data2: velocity.clamp(1, 127) });
         if let Some(h) = self.held.get_mut(note as usize) {
-            *h = false;
+            *h |= 1 << channel;
+        }
+    }
+
+    fn note_off_channel(&mut self, offset: usize, channel: u8, note: u8) {
+        if note > 127 {
+            return;
+        }
+        let (time, channel) = (u32::try_from(offset).unwrap_or(u32::MAX), channel & 15);
+        self.push_event(MidiEvent { time, status: 0x80 | channel, data1: note, data2: 0 });
+        if let Some(h) = self.held.get_mut(note as usize) {
+            *h &= !(1 << channel);
         }
     }
 
@@ -238,13 +251,18 @@ impl Plugin for AuPlugin {
     }
 
     fn all_notes_off(&mut self) {
+        let mut used = 1u16;
         for k in 0..128u8 {
-            if self.held.get(k as usize).copied().unwrap_or(false) {
-                self.note_off(0, k);
+            let on = self.held.get(usize::from(k)).copied().unwrap_or(0);
+            used |= on;
+            for c in (0..16u8).filter(|c| on & (1 << c) != 0) {
+                self.note_off_channel(0, c, k);
             }
         }
         // CC 123: All Notes Off (catches anything the unit still sustains).
-        self.push_event(MidiEvent { time: 0, status: 0xB0, data1: 123, data2: 0 });
+        for c in (0..16u8).filter(|c| used & (1 << c) != 0) {
+            self.push_event(MidiEvent { time: 0, status: 0xB0 | c, data1: 123, data2: 0 });
+        }
     }
 
     fn load_state(&mut self, data: &[u8]) -> bool {

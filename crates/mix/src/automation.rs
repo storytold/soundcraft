@@ -3,7 +3,7 @@ use super::{AutoParam, Range, Samples, Session, TICKS_PER_QUARTER, Track, Transp
 use soundcraft_dsp::MIN_DB;
 use soundcraft_model::AutomationLane;
 
-pub(crate) fn transport_at(s: &Session, pos: Samples, playing: bool, recording: bool) -> Transport {
+pub(crate) fn transport_at(s: &Session, pos: Samples, playing: bool, recording: bool, cycle: Option<soundcraft_time::Range>) -> Transport {
     let sr = s.sample_rate;
     let ticks = Some(s.tempo.samples_to_ticks_f(pos, sr)).filter(|t| t.is_finite()).unwrap_or(0.0);
     let tick = ticks.floor() as i64;
@@ -22,6 +22,11 @@ pub(crate) fn transport_at(s: &Session, pos: Samples, playing: bool, recording: 
         bar_start: s.tempo.bar_start_tick(bar) as f64 / q,
         // A session file can number its first bar anything, up to the ends of the range.
         bar: bar.saturating_sub(1),
+        cycle: cycle.filter(|r| r.end > r.start).map(|r| {
+            let quarters = |at| Some(s.tempo.samples_to_ticks_f(at, sr) / q).filter(|t| t.is_finite()).unwrap_or(0.0);
+            let seconds = |at| at as f64 / sr.as_f64().max(1.0);
+            soundcraft_dsp::Cycle { quarters: (quarters(r.start), quarters(r.end)), seconds: (seconds(r.start), seconds(r.end)) }
+        }),
     }
 }
 

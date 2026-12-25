@@ -186,14 +186,88 @@ pub fn midi_port_bit(port: u8) -> u64 {
     1u64 << u32::from(port).min(63)
 }
 
-/// 128 notes, one bit each.
+/// The [`EditState`](soundcraft_model::EditState) value that says on which channel a track's notes and controllers go
+/// to its instrument: absent or 0 as they are, 1 to 16 all on that one, [`MPE_CHANNEL`] as they are, for MPE.
+pub fn midi_channel_key(t: soundcraft_model::TrackId) -> String {
+    format!("midi.channel.{}", t.0)
+}
+
+/// See [`midi_channel_key`].
+pub const MPE_CHANNEL: u8 = 17;
+
+/// On which channels a track plays its instrument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChannelRoute {
+    One(u8),
+    Each,
+}
+
+impl ChannelRoute {
+    /// The route of `t` to `inst`, which is told about MPE.
+    pub(crate) fn of(s: &soundcraft_model::Session, t: &Track, inst: &mut dyn Plugin) -> ChannelRoute {
+        let set = if s.edit.values.is_empty() {
+            0.0
+        } else {
+            crate::clips::Key::new(format_args!("midi.channel.{}", t.id.0)).map_or(0.0, |k| s.edit.value(k.as_str(), 0.0))
+        };
+        let set = if set >= 0.0 { set.min(255.0) as u8 } else { 0 };
+        inst.set_mpe(set == MPE_CHANNEL);
+        match (inst.midi_channels(), set) {
+            (0 | 1, _) => ChannelRoute::One(0),
+            (n, 1..=16) => ChannelRoute::One(if set <= n { set - 1 } else { 0 }),
+            _ => ChannelRoute::Each,
+        }
+    }
+
+    /// Where what is on `channel` goes.
+    pub(crate) fn map(self, channel: u8) -> u8 {
+        match self {
+            ChannelRoute::One(c) => c,
+            ChannelRoute::Each => channel & 0x0F,
+        }
+    }
+
+    pub(crate) fn voice(self, channel: u8, pitch: u8) -> Voice {
+        Voice(u16::from(self.map(channel)) << 7 | u16::from(pitch & 0x7F))
+    }
+
+    /// Every channel something may go to.
+    pub(crate) fn channels(self) -> std::ops::Range<u8> {
+        match self {
+            ChannelRoute::One(c) => c..c + 1,
+            ChannelRoute::Each => 0..16,
+        }
+    }
+}
+
+/// A pitch on a channel of the instrument: what one note-off ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Voice(u16);
+
+impl Voice {
+    /// No pitch.
+    const NONE: Voice = Voice(u16::MAX);
+
+    pub(crate) fn on(self, inst: &mut dyn Plugin, at: usize, velocity: u8) {
+        inst.note_on_channel(at, (self.0 >> 7) as u8, (self.0 & 0x7F) as u8, velocity);
+    }
+
+    pub(crate) fn off(self, inst: &mut dyn Plugin, at: usize) {
+        inst.note_off_channel(at, (self.0 >> 7) as u8, (self.0 & 0x7F) as u8);
+    }
+}
+
+/// What a clip or a live source gives a controller, by the instrument's channel: bit `n` for CC `n`.
+pub(crate) type SentControls = [u128; 16];
+
+/// 128 notes on each of 16 channels, one bit each.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct NoteSet([u64; 2]);
+struct NoteSet([u128; 16]);
 
 impl NoteSet {
-    fn set(&mut self, note: u8, on: bool) {
-        let Some(w) = self.0.get_mut(usize::from(note >> 6) & 1) else { return };
-        let bit = 1u64 << (note & 63);
+    fn set(&mut self, note: Voice, on: bool) {
+        let Some(w) = self.0.get_mut(usize::from(note.0 >> 7)) else { return };
+        let bit = 1u128 << (note.0 & 0x7F);
         if on {
             *w |= bit;
         } else {
@@ -201,21 +275,22 @@ impl NoteSet {
         }
     }
 
-    fn has(&self, note: u8) -> bool {
-        self.0.get(usize::from(note >> 6) & 1).is_some_and(|w| w & (1u64 << (note & 63)) != 0)
+    fn has(&self, note: Voice) -> bool {
+        self.0.get(usize::from(note.0 >> 7)).is_some_and(|w| w & (1u128 << (note.0 & 0x7F)) != 0)
     }
 
     fn is_empty(&self) -> bool {
-        self.0 == [0, 0]
+        self.0 == [0; 16]
     }
 
-    fn union(&self, other: &NoteSet) -> NoteSet {
-        let ([a, b], [c, d]) = (self.0, other.0);
-        NoteSet([a | c, b | d])
+    fn union(mut self, other: &NoteSet) -> NoteSet {
+        self.0.iter_mut().zip(&other.0).for_each(|(a, b)| *a |= b);
+        self
     }
 
-    fn notes(self) -> impl Iterator<Item = u8> {
-        (0..128u8).filter(move |n| self.has(*n))
+    fn notes(self) -> impl Iterator<Item = Voice> {
+        let on_channel = |(c, w): (usize, u128)| (0..128u16).filter(move |n| w & (1u128 << n) != 0).map(move |n| Voice((c as u16) << 7 | n));
+        self.0.into_iter().enumerate().filter(|(_, w)| *w != 0).flat_map(on_channel)
     }
 }
 
@@ -274,7 +349,7 @@ impl Owner {
         all_accepted(self.ports, self.channels, input, ports)
     }
 
-    fn holds(&self, note: u8) -> bool {
+    fn holds(&self, note: Voice) -> bool {
         self.used && (self.down.has(note) || self.sustained.has(note))
     }
 
@@ -316,20 +391,15 @@ impl LiveCtrl {
 }
 
 /// The controllers that Reset All Controllers leaves alone and that have a default in MIDI:
-/// `(controller, default, bit in [`LiveNotes::defaults_owed`])`.
-const KEPT_BY_RESET: [(u8, u8, u8); 2] = [(7, 100, 1), (10, 64, 2)];
+/// `(controller, default)`.
+const KEPT_BY_RESET: [(u8, u8); 2] = [(7, 100), (10, 64)];
+
+/// Channels of the instrument, for each of [`KEPT_BY_RESET`]: bit `n` for channel `n`.
+type KeptChannels = [u16; 2];
 
 /// The place of `msg` in [`KEPT_BY_RESET`], when it sets one of them.
 fn kept_index(msg: &LiveMidi) -> Option<usize> {
     KEPT_BY_RESET.iter().position(|(cc, ..)| msg.status & 0xF0 == 0xB0 && *cc == msg.data1)
-}
-
-/// The bit of `msg` in [`LiveNotes::defaults_owed`], when it sets one of [`KEPT_BY_RESET`].
-fn kept_by_reset(msg: &LiveMidi) -> u8 {
-    if msg.status & 0xF0 != 0xB0 {
-        return 0;
-    }
-    KEPT_BY_RESET.iter().find(|(cc, ..)| *cc == msg.data1).map_or(0, |(.., bit)| *bit)
 }
 
 /// Clip note-offs a strip can hold back in one block ([`LiveNotes::clip_off_held_back`]); past
@@ -339,6 +409,8 @@ const MAX_CLIP_OFFS: usize = 16;
 /// Per-strip state of the live notes, by owner.
 #[derive(Debug)]
 pub(crate) struct LiveNotes {
+    /// The channels of the instrument they go to.
+    route: ChannelRoute,
     owners: [Owner; MAX_OWNERS],
     /// Controllers, pitch bend, aftertouch or a program change were passed to the instrument.
     controllers: bool,
@@ -350,19 +422,19 @@ pub(crate) struct LiveNotes {
     /// full table forgot: the instrument may still have a value of theirs.
     forgotten_ports: u64,
     forgotten_channels: u16,
-    /// For each of [`KEPT_BY_RESET`], the port and channel that set it last: that is the value
-    /// the instrument has. The default is owed when that source goes, not when another does
+    /// For each of [`KEPT_BY_RESET`] and each channel of the instrument, the port and channel that set it last: that is
+    /// the value the instrument has. The default is owed when that source goes, not when another does
     /// (one that set it earlier, or one whose value the full table forgot).
-    kept_last: [Option<(u8, u8)>; 2],
+    kept_last: [[Option<(u8, u8)>; 16]; 2],
     /// Note-offs of the clips that were held back in this block because a live key held the
     /// pitch: `(pitch, sample offset, where the last live owner let go of the pitch in this
     /// block)`, the last `usize::MAX` while it has not. What becomes of them is settled once the
     /// block's live events are all played ([`Self::settle_clip_offs`]).
-    clip_offs: [(u8, usize, usize); MAX_CLIP_OFFS],
+    clip_offs: [(Voice, usize, usize); MAX_CLIP_OFFS],
     clip_offs_len: usize,
     /// Which of [`KEPT_BY_RESET`] a live source that is gone had set: the next reset of the
     /// instrument's controllers does not undo that ([`Self::restore_defaults`]).
-    defaults_owed: u8,
+    defaults_owed: KeptChannels,
     /// Pitches the track's clips hold on the same instrument right now ([`Self::set_clip_notes`]).
     clip: NoteSet,
     /// Pitches the editor auditions on this track ([`Self::audition`]).
@@ -384,16 +456,17 @@ pub(crate) struct LiveNotes {
 impl Default for LiveNotes {
     fn default() -> Self {
         LiveNotes {
+            route: ChannelRoute::One(0),
             owners: [Owner::default(); MAX_OWNERS],
             controllers: false,
             ctrls: [LiveCtrl::default(); MAX_LIVE_CTRLS],
             ctrl_order: 0,
             forgotten_ports: 0,
             forgotten_channels: 0,
-            kept_last: [None; 2],
-            clip_offs: [(0, 0, usize::MAX); MAX_CLIP_OFFS],
+            kept_last: [[None; 16]; 2],
+            clip_offs: [(Voice::NONE, 0, usize::MAX); MAX_CLIP_OFFS],
             clip_offs_len: 0,
-            defaults_owed: 0,
+            defaults_owed: [0; 2],
             clip: NoteSet::default(),
             audition: NoteSet::default(),
             audition_tail: 0,
@@ -410,14 +483,37 @@ impl LiveNotes {
     pub(crate) fn clear(&mut self) {
         // What live input did to the volume and the pan is still on the instrument.
         let owed = self.kept_set();
-        *self = LiveNotes::default();
-        self.defaults_owed = owed;
+        *self = LiveNotes { route: self.route, defaults_owed: owed, ..LiveNotes::default() };
     }
 
-    /// Which of [`KEPT_BY_RESET`] live input has set on the instrument, as far as is known.
-    fn kept_set(&self) -> u8 {
-        let last = KEPT_BY_RESET.iter().zip(&self.kept_last).filter(|(_, last)| last.is_some()).fold(0, |m, ((.., bit), _)| m | bit);
-        self.ctrls.iter().filter(|c| c.msg.status != 0).fold(self.defaults_owed | last, |m, c| m | kept_by_reset(&c.msg))
+    /// The channels of the instrument notes and controllers go to. True when they are others than before: the caller has
+    /// everything let go of first.
+    pub(crate) fn set_route(&mut self, route: ChannelRoute) -> bool {
+        std::mem::replace(&mut self.route, route) != route
+    }
+
+    pub(crate) fn route(&self) -> ChannelRoute {
+        self.route
+    }
+
+    /// Where the live sources that are left have set one of [`KEPT_BY_RESET`].
+    fn kept_live(&self) -> KeptChannels {
+        let mut out = KeptChannels::default();
+        for c in self.ctrls.iter().filter(|c| c.msg.status != 0) {
+            if let Some(o) = kept_index(&c.msg).and_then(|i| out.get_mut(i)) {
+                *o |= 1 << self.route.map(c.msg.channel());
+            }
+        }
+        out
+    }
+
+    /// Where live input has set one of [`KEPT_BY_RESET`] on the instrument, as far as is known.
+    fn kept_set(&self) -> KeptChannels {
+        let mut out = self.kept_live();
+        for ((o, owed), last) in out.iter_mut().zip(self.defaults_owed).zip(&self.kept_last) {
+            *o |= last.iter().enumerate().filter(|(_, l)| l.is_some()).fold(owed, |m, (c, _)| m | 1 << c);
+        }
+        out
     }
 
     /// The sources picked by `gone` (a port and a channel) went away: where one of them had set
@@ -425,11 +521,13 @@ impl LiveNotes {
     /// one, so that the caller resets the controllers.
     fn kept_last_gone(&mut self, gone: impl Fn(u8, u8) -> bool) -> bool {
         let mut any = false;
-        for ((.., bit), last) in KEPT_BY_RESET.iter().zip(self.kept_last.iter_mut()) {
-            if last.is_some_and(|(port, channel)| gone(port, channel)) {
-                self.defaults_owed |= bit;
-                *last = None;
-                any = true;
+        for (owed, last) in self.defaults_owed.iter_mut().zip(self.kept_last.iter_mut()) {
+            for (channel, last) in last.iter_mut().enumerate() {
+                if last.is_some_and(|(port, channel)| gone(port, channel)) {
+                    *owed |= 1 << channel;
+                    *last = None;
+                    any = true;
+                }
             }
         }
         any
@@ -442,7 +540,7 @@ impl LiveNotes {
 
     /// The clips' note-off for `pitch` at sample `offset` of this block was not sent, as a live
     /// key holds the pitch.
-    pub(crate) fn clip_off_held_back(&mut self, pitch: u8, offset: usize) {
+    pub(crate) fn clip_off_held_back(&mut self, pitch: Voice, offset: usize) {
         if let Some(slot) = self.clip_offs.get_mut(self.clip_offs_len) {
             *slot = (pitch, offset, usize::MAX);
             self.clip_offs_len += 1;
@@ -453,7 +551,7 @@ impl LiveNotes {
     /// holds it. When note-offs of the clips for it were held back in this block, where it ends
     /// is settled after the block's live events ([`Self::settle_clip_offs`]): the key may go
     /// down again before the clip's note would have ended.
-    fn end_note(&mut self, inst: &mut dyn Plugin, at: usize, note: u8) {
+    fn end_note(&mut self, inst: &mut dyn Plugin, at: usize, note: Voice) {
         if self.sounding(note) {
             return;
         }
@@ -463,7 +561,7 @@ impl LiveNotes {
             held_back = true;
         }
         if !held_back {
-            inst.note_off(at, note);
+            note.off(inst, at);
         }
     }
 
@@ -473,7 +571,7 @@ impl LiveNotes {
     /// instrument gets to release it before the new press), and when the clips held nothing by
     /// then, the note ends where the key went up. Held back note-offs that come later stay held
     /// back: the key is down again.
-    fn press_settles_clip_offs(&mut self, inst: &mut dyn Plugin, at: usize, note: u8) {
+    fn press_settles_clip_offs(&mut self, inst: &mut dyn Plugin, at: usize, note: Voice) {
         let n = self.clip_offs_len;
         let Some(released) = self.clip_offs.iter().take(n).filter(|(pitch, ..)| *pitch == note).map(|(.., r)| *r).filter(|r| *r != usize::MAX).max()
         else {
@@ -482,9 +580,9 @@ impl LiveNotes {
         let (mut sent, mut later) = (false, false);
         for entry in self.clip_offs.iter_mut().take(n).filter(|(pitch, ..)| *pitch == note) {
             if entry.1 >= released && entry.1 < at {
-                inst.note_off(entry.1, note);
+                note.off(inst, entry.1);
                 // Done with: no pitch has this number.
-                entry.0 = u8::MAX;
+                entry.0 = Voice::NONE;
                 sent = true;
             } else {
                 later |= entry.1 >= at;
@@ -492,7 +590,7 @@ impl LiveNotes {
             }
         }
         if !sent && !later && !self.clip.has(note) {
-            inst.note_off(released, note);
+            note.off(inst, released);
         }
     }
 
@@ -507,7 +605,7 @@ impl LiveNotes {
         for (i, &(note, _, released)) in offs.iter().take(n).enumerate() {
             // Each pitch once, at its first entry; not one no live owner let go of.
             let first = offs.iter().take(i).all(|(pitch, ..)| *pitch != note);
-            if !first || note == u8::MAX || released == usize::MAX || self.sounding(note) {
+            if !first || note == Voice::NONE || released == usize::MAX || self.sounding(note) {
                 continue;
             }
             // The last time a live owner let go of it in this block.
@@ -515,11 +613,11 @@ impl LiveNotes {
                 offs.iter().take(n).filter(|(pitch, ..)| *pitch == note).map(|(.., at)| *at).filter(|at| *at != usize::MAX).max().unwrap_or(released);
             let mut any = false;
             for &(_, off, _) in offs.iter().take(n).filter(|(pitch, off, _)| *pitch == note && *off >= released) {
-                inst.note_off(off, note);
+                note.off(inst, off);
                 any = true;
             }
             if !any {
-                inst.note_off(released, note);
+                note.off(inst, released);
             }
         }
     }
@@ -528,20 +626,22 @@ impl LiveNotes {
     /// controllers the clips gave a value, bit `n` for CC `n`): the volume and the pan that a
     /// live source which is gone had set go back to MIDI's defaults, unless the clips or a live
     /// source that is still there say otherwise. See "Controllers" in the module text.
-    pub(crate) fn restore_defaults(&mut self, from_clips: u128, inst: &mut dyn Plugin) {
+    pub(crate) fn restore_defaults(&mut self, from_clips: &SentControls, inst: &mut dyn Plugin) {
         let owed = std::mem::take(&mut self.defaults_owed);
-        let live = self.ctrls.iter().filter(|c| c.msg.status != 0).fold(0, |m, c| m | kept_by_reset(&c.msg));
-        for (cc, default, bit) in KEPT_BY_RESET {
-            if owed & bit != 0 && live & bit == 0 && from_clips & (1u128 << cc) == 0 {
-                inst.midi(0, [0xB0, cc, default]);
+        let live = self.kept_live();
+        for (((cc, default), owed), live) in KEPT_BY_RESET.into_iter().zip(owed).zip(live) {
+            for (channel, _) in (0u8..16).zip(from_clips).filter(|(c, clips)| (owed & !live) & (1 << c) != 0 && **clips & (1u128 << cc) == 0) {
+                inst.midi(0, [0xB0 | channel, cc, default]);
             }
         }
         // Where the source that set the volume or the pan last is gone and another one's value
         // is sent again ([`Self::resend_controllers`]), that one is the last setter from now on:
         // when it goes too, the default is owed.
-        for ((cc, ..), last) in KEPT_BY_RESET.iter().zip(self.kept_last.iter_mut()).filter(|(_, last)| last.is_none()) {
-            let newest = self.ctrls.iter().filter(|c| c.msg.status & 0xF0 == 0xB0 && c.msg.data1 == *cc).max_by_key(|c| c.order);
-            *last = newest.map(|c| (c.msg.port, c.msg.channel()));
+        for ((cc, ..), last) in KEPT_BY_RESET.iter().zip(self.kept_last.iter_mut()) {
+            for (channel, last) in (0u8..16).zip(last).filter(|(_, last)| last.is_none()) {
+                let here = |c: &&LiveCtrl| c.msg.status & 0xF0 == 0xB0 && c.msg.data1 == *cc && self.route.map(c.msg.channel()) == channel;
+                *last = self.ctrls.iter().filter(here).max_by_key(|c| c.order).map(|c| (c.msg.port, c.msg.channel()));
+            }
         }
     }
 
@@ -558,7 +658,7 @@ impl LiveNotes {
     /// Whether a live owner holds `note` (a key down or the pedal). The clips ask before they end
     /// a note of the same pitch: instruments release by pitch, so that note-off would silence
     /// the key that is still down.
-    pub(crate) fn holds(&self, note: u8) -> bool {
+    pub(crate) fn holds(&self, note: Voice) -> bool {
         self.audition.has(note) || self.owners.iter().any(|o| o.holds(note))
     }
 
@@ -572,13 +672,13 @@ impl LiveNotes {
             any = true;
             match e {
                 AuditionEvent::On { note, velocity } => {
-                    let (note, velocity) = (note & 0x7F, (velocity & 0x7F).max(1));
+                    let (note, velocity) = (self.route.voice(0, note), (velocity & 0x7F).max(1));
                     self.audition.set(note, true);
                     self.press_settles_clip_offs(inst, 0, note);
-                    inst.note_on(0, note, velocity);
+                    note.on(inst, 0, velocity);
                 }
                 AuditionEvent::Off { note } => {
-                    let note = note & 0x7F;
+                    let note = self.route.voice(0, note);
                     if self.audition.has(note) {
                         self.audition.set(note, false);
                         self.end_note(inst, 0, note);
@@ -658,7 +758,7 @@ impl LiveNotes {
         self.end_ringing();
         if let Some(inst) = inst {
             for note in freed.notes().filter(|n| !self.sounding(*n)) {
-                inst.note_off(0, note);
+                note.off(inst, 0);
             }
             // It stops rendering here: a release still ringing would be frozen in it.
             if rang || !freed.is_empty() {
@@ -687,15 +787,15 @@ impl LiveNotes {
     /// The pitches the track's clips hold on the instrument, told before each block's live
     /// events. A live release of such a pitch is not sent on: the clip's note goes on sounding
     /// and ends with its own note-off.
-    pub(crate) fn set_clip_notes(&mut self, held: &[u8]) {
+    pub(crate) fn set_clip_notes(&mut self, held: &[Voice]) {
         self.clip = NoteSet::default();
         for &note in held {
-            self.clip.set(note & 0x7F, true);
+            self.clip.set(note, true);
         }
     }
 
     /// Whether anything still holds `note` on the instrument: a live owner or a clip.
-    fn sounding(&self, note: u8) -> bool {
+    fn sounding(&self, note: Voice) -> bool {
         self.clip.has(note) || self.holds(note)
     }
 
@@ -729,7 +829,8 @@ impl LiveNotes {
     /// `d1`, `d2`) as the last value its owner gave that controller. When the table is full
     /// the oldest value goes.
     fn keep_controller(&mut self, e: &LiveMidi, d1: u8, d2: u8) {
-        if let Some(last) = kept_index(&LiveMidi { data1: d1, ..*e }).and_then(|i| self.kept_last.get_mut(i)) {
+        let to = usize::from(self.route.map(e.channel()));
+        if let Some(last) = kept_index(&LiveMidi { data1: d1, ..*e }).and_then(|i| self.kept_last.get_mut(i)?.get_mut(to)) {
             *last = Some((e.port, e.channel()));
         }
         self.ctrl_order = self.ctrl_order.saturating_add(1);
@@ -755,7 +856,7 @@ impl LiveNotes {
         let mut after = 0u64;
         // The table is small: take the next oldest each time instead of sorting a copy.
         while let Some(c) = self.ctrls.iter().filter(|c| c.msg.status != 0 && c.order > after).min_by_key(|c| c.order) {
-            inst.midi(0, [c.msg.status & 0xF0, c.msg.data1, c.msg.data2]);
+            inst.midi(0, [c.msg.status & 0xF0 | self.route.map(c.msg.channel()), c.msg.data1, c.msg.data2]);
             after = c.order;
         }
     }
@@ -835,7 +936,7 @@ impl LiveNotes {
         self.ctrls = [LiveCtrl::default(); MAX_LIVE_CTRLS];
         self.forgotten_ports = 0;
         self.forgotten_channels = 0;
-        self.kept_last = [None; 2];
+        self.kept_last = [[None; 16]; 2];
         std::mem::take(&mut self.controllers)
     }
 
@@ -867,26 +968,27 @@ impl LiveNotes {
             }
             let at = usize::try_from(e.offset).unwrap_or(0).min(frames.saturating_sub(1));
             let (d1, d2) = (e.data1 & 0x7F, e.data2 & 0x7F);
+            let key = self.route.voice(channel, d1);
             match e.status & 0xF0 {
                 0x90 if d2 > 0 => {
                     let Some(o) = self.place(e.port, channel).and_then(|i| self.owners.get_mut(i)) else { continue };
-                    o.down.set(d1, true);
-                    o.sustained.set(d1, false);
-                    self.press_settles_clip_offs(inst, at, d1);
-                    inst.note_on(at, d1, d2);
+                    o.down.set(key, true);
+                    o.sustained.set(key, false);
+                    self.press_settles_clip_offs(inst, at, key);
+                    key.on(inst, at, d2);
                 }
                 0x80 | 0x90 => {
                     let Some(o) = self.find(e.port, channel).and_then(|i| self.owners.get_mut(i)) else { continue };
-                    if !o.down.has(d1) {
+                    if !o.down.has(key) {
                         continue;
                     }
-                    o.down.set(d1, false);
+                    o.down.set(key, false);
                     if o.pedal {
-                        o.sustained.set(d1, true);
+                        o.sustained.set(key, true);
                         continue;
                     }
                     o.settle();
-                    self.end_note(inst, at, d1);
+                    self.end_note(inst, at, key);
                 }
                 // Sustain pedal down: the owner needs a place to keep it.
                 0xB0 if d1 == 64 && d2 >= 64 => {
@@ -916,7 +1018,7 @@ impl LiveNotes {
                 status @ (0xA0 | 0xB0 | 0xC0 | 0xD0 | 0xE0) if status != 0xB0 || d1 < 120 => {
                     // Program change and channel pressure have one data byte.
                     let d2 = if matches!(status, 0xC0 | 0xD0) { 0 } else { d2 };
-                    inst.midi(at, [status, d1, d2]);
+                    inst.midi(at, [status | self.route.map(channel), d1, d2]);
                     self.controllers = true;
                     // Poly aftertouch belongs to a key and is not kept.
                     if status != 0xA0 {
@@ -968,6 +1070,7 @@ mod tests {
         LiveMidi { offset: 0, port, status, data1, data2 }
     }
 
+    /// Plays `events` on a track that listens to everything and returns what the instrument got.
     /// Plays `events` on a track that listens to everything and returns what the instrument got.
     fn play(live: &mut LiveNotes, events: &[LiveMidi]) -> Vec<(bool, u8)> {
         let mut s = soundcraft_model::Session::default();
@@ -1027,7 +1130,7 @@ mod tests {
             live.audition(&mut log, std::iter::empty(), false, 512, 1000);
             assert!(!live.audition_rendered(false, 0.0, 512, (600, 5000)), "a note still held is never reset");
         }
-        assert!(live.holds(60) && live.auditioning());
+        assert!(live.holds(Voice(60)) && live.auditioning());
     }
 
     #[test]
@@ -1035,12 +1138,12 @@ mod tests {
         let (mut live, mut log) = (LiveNotes::default(), Log::default());
         let on = |note| AuditionEvent::On { note, velocity: 100 };
         live.audition(&mut log, [on(60), on(64)].into_iter(), false, 512, 1000);
-        assert!(live.holds(60) && live.holds(64) && live.auditioning());
+        assert!(live.holds(Voice(60)) && live.holds(Voice(64)) && live.auditioning());
         // The clips hold 64 too: its audition's release leaves the clip's note sounding.
-        live.set_clip_notes(&[64]);
+        live.set_clip_notes(&[Voice(64)]);
         live.audition(&mut log, [AuditionEvent::Off { note: 60 }, AuditionEvent::Off { note: 64 }].into_iter(), false, 512, 1000);
         assert_eq!(log.0, [(true, 60), (true, 64), (false, 60)]);
-        assert!(!live.holds(60) && !live.holds(64), "nothing auditioned is left held");
+        assert!(!live.holds(Voice(60)) && !live.holds(Voice(64)), "nothing auditioned is left held");
         // A second release changes nothing; the tail runs out over the blocks that follow.
         live.audition(&mut log, [AuditionEvent::Off { note: 60 }].into_iter(), false, 512, 1000);
         assert_eq!(log.0.len(), 3);
@@ -1092,9 +1195,9 @@ mod tests {
     #[test]
     fn a_live_release_leaves_a_pitch_that_a_clip_holds() {
         let mut live = LiveNotes::default();
-        live.set_clip_notes(&[60]);
+        live.set_clip_notes(&[Voice(60)]);
         assert_eq!(play(&mut live, &[ev(0, 0x90, 60, 100), ev(0, 0x90, 64, 100)]), [(true, 60), (true, 64)]);
-        assert!(live.holds(60) && !live.holds(61));
+        assert!(live.holds(Voice(60)) && !live.holds(Voice(61)));
         assert_eq!(play(&mut live, &[ev(0, 0x80, 60, 0), ev(0, 0x80, 64, 0)]), [(false, 64)], "the clip's note goes on");
         // The same for the pedal, All Notes Off and a port that lost its input.
         play(&mut live, &[ev(0, 0xB0, 64, 127), ev(0, 0x90, 60, 100), ev(0, 0x80, 60, 0)]);
@@ -1124,10 +1227,10 @@ mod tests {
         // sample 32, or at sample 450: the note ends at the later of the two.
         for (release, ends) in [(32, 400), (450, 450)] {
             let (mut live, mut log) = (LiveNotes::default(), Log::default());
-            live.set_clip_notes(&[60]);
+            live.set_clip_notes(&[Voice(60)]);
             live.play(t, &mut log, &[at(0, 0x90)], None, 512);
             live.begin_block();
-            live.clip_off_held_back(60, 400);
+            live.clip_off_held_back(Voice(60), 400);
             live.set_clip_notes(&[]);
             live.play(t, &mut log, &[at(release, 0x80)], None, 512);
             assert_eq!((log.0.last(), log.2.as_slice()), (Some(&(false, 60)), &[ends][..]), "key up at {release}");
@@ -1136,13 +1239,13 @@ mod tests {
         // offsets of the note-offs the instrument gets.
         let block = |offs: &[usize], events: &[LiveMidi]| {
             let (mut live, mut log) = (LiveNotes::default(), Log::default());
-            live.set_clip_notes(&[60]);
+            live.set_clip_notes(&[Voice(60)]);
             live.play(t, &mut log, &[at(0, 0x90)], None, 512);
             live.begin_block();
-            offs.iter().for_each(|off| live.clip_off_held_back(60, *off));
+            offs.iter().for_each(|off| live.clip_off_held_back(Voice(60), *off));
             live.set_clip_notes(&[]);
             live.play(t, &mut log, events, None, 512);
-            (log.2, live.holds(60))
+            (log.2, live.holds(Voice(60)))
         };
         // The key goes up and down again before the clip's note would have ended: no note-off,
         // or it would end the new press. The key going up once more ends the note there, or at
@@ -1164,7 +1267,7 @@ mod tests {
         // Nothing is carried into the next block: a release there ends the note where it is.
         let (mut live, mut log) = (LiveNotes::default(), Log::default());
         live.play(t, &mut log, &[at(0, 0x90)], None, 512);
-        live.clip_off_held_back(60, 400);
+        live.clip_off_held_back(Voice(60), 400);
         live.begin_block();
         live.play(t, &mut log, &[at(32, 0x80)], None, 512);
         assert_eq!(log.2, [32]);
@@ -1250,16 +1353,16 @@ mod tests {
         assert_eq!(play(&mut live, &[ev(7, 0x80, 100, 0), ev(7, 0xB0, 64, 0), ev(7, 0xB0, 123, 0)]), []);
         // Neither is another channel of port 1.
         assert_eq!(play(&mut live, &[ev(1, 0x83, 100, 0)]), []);
-        assert!(live.holds(100) && live.holds(101));
+        assert!(live.holds(Voice(100)) && live.holds(Voice(101)));
         // Port 7 loses its input: the shared place, which it is not in, keeps its notes.
         let mut log = Log::default();
         assert!(!live.release_ports(midi_port_bit(7), &mut log));
-        assert!(log.0.is_empty() && live.holds(100) && live.holds(101), "{:?}", log.0);
+        assert!(log.0.is_empty() && live.holds(Voice(100)) && live.holds(Voice(101)), "{:?}", log.0);
         // Port 1 is in it: the place goes, with what the others hold there (it does not know
         // whose is whose; the place was channel 16 of port 0 before it was shared).
         live.release_ports(midi_port_bit(1), &mut log);
         assert_eq!(log.0, [(false, 75), (false, 100), (false, 101)]);
-        assert!(live.holds(60), "port 0 keeps its own places");
+        assert!(live.holds(Voice(60)), "port 0 keeps its own places");
         // The owners that did join still release there.
         play(&mut live, &[ev(1, 0x90, 100, 100)]);
         assert_eq!(play(&mut live, &[ev(1, 0x80, 100, 0)]), [(false, 100)]);
@@ -1419,14 +1522,84 @@ mod tests {
     }
 
     #[test]
-    fn note_set_covers_all_128_notes() {
+    fn note_set_covers_all_notes_of_all_channels() {
         let mut s = NoteSet::default();
-        for n in [0u8, 63, 64, 127] {
+        for n in [0u16, 63, 64, 127, 128, 2047].map(Voice) {
             assert!(!s.has(n));
             s.set(n, true);
             assert!(s.has(n));
         }
-        s.set(64, false);
-        assert!(!s.has(64) && s.has(63) && !s.is_empty());
+        s.set(Voice(64), false);
+        assert!(!s.has(Voice(64)) && s.has(Voice(63)) && !s.is_empty());
+        assert_eq!(s.notes().collect::<Vec<_>>(), [0u16, 63, 127, 128, 2047].map(Voice));
+    }
+
+    /// An instrument that keeps its channels apart, and writes down what comes on which.
+    #[derive(Default)]
+    struct Parts(Vec<(u8, bool, u8)>, Vec<[u8; 3]>);
+
+    impl Plugin for Parts {
+        fn info(&self) -> &'static PluginInfo {
+            soundcraft_dsp::create("gain").unwrap().info()
+        }
+        fn prepare(&mut self, _: f32, _: usize, _: usize) {}
+        fn reset(&mut self) {}
+        fn set_param(&mut self, _: &str, _: f32) -> bool {
+            false
+        }
+        fn param(&self, _: &str) -> Option<f32> {
+            None
+        }
+        fn process(&mut self, _: &mut [Vec<f32>], _: usize) {}
+        fn midi_channels(&self) -> u8 {
+            16
+        }
+        fn note_on_channel(&mut self, _: usize, channel: u8, note: u8, _: u8) {
+            self.0.push((channel, true, note));
+        }
+        fn note_off_channel(&mut self, _: usize, channel: u8, note: u8) {
+            self.0.push((channel, false, note));
+        }
+        fn midi(&mut self, _: usize, msg: [u8; 3]) {
+            self.1.push(msg);
+        }
+    }
+
+    /// One pitch on two channels is two notes; the setting of the track puts them on one channel, where they are one.
+    #[test]
+    fn channels_reach_an_instrument_that_keeps_them_apart() {
+        let mut s = soundcraft_model::Session::default();
+        let id = s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
+        let keys = [ev(0, 0x91, 60, 100), ev(0, 0x95, 60, 100), ev(0, 0xE5, 0, 80), ev(0, 0x81, 60, 0), ev(0, 0x85, 60, 0)];
+        let mut run = |setting: Option<f64>| {
+            if let Some(v) = setting {
+                s.edit.values.insert(midi_channel_key(id), v);
+            }
+            let (mut live, mut inst) = (LiveNotes::default(), Parts::default());
+            let t = s.track(id).unwrap();
+            live.set_route(ChannelRoute::of(&s, t, &mut inst));
+            live.play(t, &mut inst, &keys, None, 512);
+            assert!(!live.active());
+            (inst.0, inst.1)
+        };
+        let each = vec![(1, true, 60), (5, true, 60), (1, false, 60), (5, false, 60)];
+        assert_eq!(run(None), (each.clone(), vec![[0xE5, 0, 80]]));
+        assert_eq!(run(Some(3.0)), (vec![(2, true, 60), (2, true, 60), (2, false, 60)], vec![[0xE2, 0, 80]]), "all on channel 3");
+        assert_eq!(run(Some(f64::from(MPE_CHANNEL))).0, each);
+    }
+
+    /// The volume a device set on its channel goes back to the default there, and only there.
+    #[test]
+    fn a_default_is_restored_on_the_channel_it_was_changed_on() {
+        let mut s = soundcraft_model::Session::default();
+        let id = s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, None);
+        let (mut live, mut inst) = (LiveNotes::default(), Parts::default());
+        live.set_route(ChannelRoute::Each);
+        live.play(s.track(id).unwrap(), &mut inst, &[ev(0, 0xB4, 7, 20), ev(1, 0xB6, 7, 30)], None, 512);
+        assert!(live.release_ports(midi_port_bit(0), &mut inst));
+        inst.1.clear();
+        live.restore_defaults(&SentControls::default(), &mut inst);
+        live.resend_controllers(&mut inst);
+        assert_eq!(inst.1, [[0xB4, 7, 100], [0xB6, 7, 30]]);
     }
 }

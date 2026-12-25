@@ -192,6 +192,13 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Mitä plugin kuuntelee oman raitansa sijaan, esimerkiksi bassorumpua, joka vaimentaa bassoa"
         }
         "The sidechain doesn't hear what comes from {auxes}" => "Sidechain ei kuule sitä, mikä tulee lähteestä {auxes}",
+        "MIDI Channel to Instrument" => "MIDI-kanava instrumentille",
+        "Programs v" => "Ohjelmat v",
+        "MIDI channel: {channel} v" => "MIDI-kanava: {channel} v",
+        "As recorded" => "Kuten äänitetty",
+        "The MIDI channel the notes are sent on; with MPE, each note bends and swells by itself" => {
+            "MIDI-kanava, jolla nuotit lähetetään; MPE:llä jokainen nuotti taipuu ja voimistuu erikseen"
+        }
         "Presets v" => "Esiasetukset v",
         "Processes selected clips offline" => "Käsittelee valitut klipit offline-tilassa",
         "Quantize" => "Kvantisoi",

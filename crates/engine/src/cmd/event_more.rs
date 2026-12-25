@@ -116,6 +116,15 @@ pub fn specs() -> Vec<CommandSpec> {
             |e, p| performance(e, p, true)
         ),
         cmd!(noundo "event.midi_track_offsets", "MIDI Track Offsets", ["Event"], None, "{track?, offset?: samples|{seconds}} — sets (or lists) per-track MIDI playback offsets", always, midi_offsets),
+        cmd!(
+            "event.midi_channel",
+            "MIDI Channel to Instrument",
+            [],
+            None,
+            "{tracks?, channel: \"each\" (as recorded or imported, the default) | 1..16 (everything on that one) | \"mpe\" (as recorded, and a VST3 or CLAP instrument shapes each note by the pitch bend, CC 74 and pressure of its own channel, 2 to 16)} → {tracks, channel}. For hosted instruments that keep MIDI channels apart; others get everything on channel 1.",
+            always,
+            midi_channel
+        ),
         cmd!(noundo "event.midi_rtp", "MIDI Real-Time Properties", ["Event"], None, "{tracks?, velocity?: ±127, transpose?: ±127, duration?: % (100), delay?: ticks, clear?: bool} — 960 ticks per quarter note", always, midi_rtp),
         cmd!(
             "event.extract_chords",
@@ -536,6 +545,27 @@ fn midi_offsets(e: &mut Engine, p: &Value) -> Result<Value> {
         .map(|tr| json!({"track": tr.id, "name": tr.name, "offset": s.edit.value(&format!("midi.offset.{}", tr.id.0), 0.0)}))
         .collect();
     Ok(json!({"offsets": all}))
+}
+
+fn midi_channel(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "event.midi_channel";
+    let tracks = tracks_param(e, id, p)?;
+    let set = match p.get("channel") {
+        Some(Value::String(s)) if s == "each" => 0,
+        Some(Value::String(s)) if s == "mpe" => soundcraft_mix::MPE_CHANNEL,
+        Some(v) if v.as_u64().is_some_and(|n| (1..=16).contains(&n)) => v.as_u64().unwrap_or(0) as u8,
+        _ => return Err(bad(id, "`channel` must be \"each\", 1..16 or \"mpe\"")),
+    };
+    let s = e.session_mut();
+    for t in &tracks {
+        let key = soundcraft_mix::midi_channel_key(*t);
+        if set == 0 {
+            s.edit.values.remove(&key);
+        } else {
+            s.edit.values.insert(key, f64::from(set));
+        }
+    }
+    Ok(json!({"tracks": tracks, "channel": p.get("channel")}))
 }
 
 fn midi_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1248,6 +1278,28 @@ mod tests {
         e.execute("event.move_song_start", &json!({"to": 48_000})).unwrap();
         assert_eq!(e.session().track(t).unwrap().clips()[0].start, 48_000);
         assert_eq!(e.session().edit.value("song.start", 0.0), 48_000.0);
+    }
+
+    #[test]
+    fn the_midi_channel_is_a_setting_that_goes_with_a_copy() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument", "name": "Synth"})).unwrap();
+        let t = e.session().tracks.last().unwrap().id;
+        let of = |e: &Engine, t: TrackId| e.session().edit.value(&soundcraft_mix::midi_channel_key(t), 0.0);
+        for (set, stored) in [(json!(3), 3.0), (json!("mpe"), f64::from(soundcraft_mix::MPE_CHANNEL))] {
+            e.execute("event.midi_channel", &json!({"track": t.0, "channel": set})).unwrap();
+            assert_eq!(of(&e, t), stored);
+        }
+        e.execute("track.duplicate", &json!({"tracks": [t.0]})).unwrap();
+        let copy = e.session().tracks.iter().find(|x| x.id != t && x.kind.is_midi()).unwrap().id;
+        assert_eq!(of(&e, copy), f64::from(soundcraft_mix::MPE_CHANNEL));
+        e.execute("event.midi_channel", &json!({"track": t.0, "channel": "each"})).unwrap();
+        assert!(!e.session().edit.values.contains_key(&soundcraft_mix::midi_channel_key(t)));
+        assert!(e.undo());
+        assert_eq!(of(&e, t), f64::from(soundcraft_mix::MPE_CHANNEL));
+        for wrong in [json!(0), json!(17), json!("all"), json!(null)] {
+            assert!(e.execute("event.midi_channel", &json!({"track": t.0, "channel": wrong})).is_err());
+        }
     }
 
     #[test]

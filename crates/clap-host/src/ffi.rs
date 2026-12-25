@@ -14,10 +14,11 @@ use crate::{ClapError, scan};
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::{
-    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT,
-    CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_TIME_SIGNATURE,
-    CLAP_TRANSPORT_IS_PLAYING, CLAP_TRANSPORT_IS_RECORDING, clap_event_header, clap_event_midi, clap_event_note, clap_event_param_value,
-    clap_event_transport, clap_input_events, clap_output_events,
+    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_VALUE,
+    CLAP_EVENT_TRANSPORT, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
+    CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_LOOP_ACTIVE, CLAP_TRANSPORT_IS_PLAYING, CLAP_TRANSPORT_IS_RECORDING, clap_event_header,
+    clap_event_midi, clap_event_note, clap_event_note_expression, clap_event_param_value, clap_event_transport, clap_input_events,
+    clap_output_events,
 };
 use clap_sys::ext::audio_ports::{CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS, clap_audio_port_info, clap_plugin_audio_ports};
 use clap_sys::ext::gui::{CLAP_EXT_GUI, clap_host_gui, clap_plugin_gui, clap_window};
@@ -151,6 +152,7 @@ mod tests {
             quarters: 3.5,
             bar_start: 3.0,
             bar: 1,
+            cycle: Some(soundcraft_dsp::Cycle { quarters: (1.0, 5.0), seconds: (0.5, 2.5) }),
             ..Transport::default()
         };
         let e = transport_event(&t);
@@ -160,6 +162,10 @@ mod tests {
         assert_eq!((e.song_pos_beats, e.bar_start), (7 * CLAP_BEATTIME_FACTOR / 2, 3 * CLAP_BEATTIME_FACTOR));
         assert_eq!(e.song_pos_seconds, 2 * CLAP_SECTIME_FACTOR);
         assert_eq!((e.tempo, e.bar_number, e.tsig_num, e.tsig_denom), (90.0, 1, 3, 4));
+        assert_eq!(e.flags & CLAP_TRANSPORT_IS_LOOP_ACTIVE, CLAP_TRANSPORT_IS_LOOP_ACTIVE);
+        assert_eq!((e.loop_start_beats, e.loop_end_beats), (CLAP_BEATTIME_FACTOR, 5 * CLAP_BEATTIME_FACTOR));
+        assert_eq!((e.loop_start_seconds, e.loop_end_seconds), (CLAP_SECTIME_FACTOR / 2, 5 * CLAP_SECTIME_FACTOR / 2));
+        assert_eq!(transport_event(&Transport { cycle: None, ..t }).flags & CLAP_TRANSPORT_IS_LOOP_ACTIVE, 0);
         let nan = transport_event(&Transport { quarters: f64::NAN, ..t });
         assert_eq!(nan.song_pos_beats, 0);
     }

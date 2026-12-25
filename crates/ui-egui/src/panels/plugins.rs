@@ -8,6 +8,97 @@ struct Scrub {
     siblings: Vec<TrackId>,
 }
 
+/// The setting of a track's MIDI channel (see [`soundcraft_mix::midi_channel_key`]).
+fn channel_of(app: &SoundApp, tid: TrackId) -> u8 {
+    app.engine.session().edit.value(&soundcraft_mix::midi_channel_key(tid), 0.0).clamp(0.0, f64::from(soundcraft_mix::MPE_CHANNEL)) as u8
+}
+
+fn channel_label(set: u8, button: bool) -> String {
+    let what = match set {
+        0 => crate::localization::text("As recorded").to_string(),
+        soundcraft_mix::MPE_CHANNEL => "MPE".to_string(),
+        n => n.to_string(),
+    };
+    if button { crate::localized_format!("MIDI channel: {channel} v", channel = what) } else { what }
+}
+
+fn channel_menu(app: &mut SoundApp, ui: &mut egui::Ui, tid: TrackId) {
+    let now = channel_of(app, tid);
+    let mut picked = None;
+    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+        for set in [0, soundcraft_mix::MPE_CHANNEL].into_iter().chain(1..=16) {
+            if ui.selectable_label(now == set, channel_label(set, false)).clicked() {
+                picked = Some(set);
+            }
+        }
+    });
+    if let Some(set) = picked {
+        ui.close();
+        let channel = match set {
+            0 => json!("each"),
+            soundcraft_mix::MPE_CHANNEL => json!("mpe"),
+            n => json!(n),
+        };
+        let _ = app.run("event.midi_channel", json!({"track": tid.0, "channel": channel}));
+    }
+}
+
+/// The value of parameter `p` that selects program `i` of `count`.
+fn program_value(p: &soundcraft_dsp::ParamInfo, i: usize, count: usize) -> f32 {
+    p.min + (p.max - p.min) * i as f32 / count.saturating_sub(1).max(1) as f32
+}
+
+/// The plugin's own programs: a list for each part that has some.
+fn program_menu(
+    app: &mut SoundApp,
+    ui: &mut egui::Ui,
+    tid: TrackId,
+    slot: usize,
+    info: &soundcraft_dsp::PluginInfo,
+    ins: &soundcraft_model::Insert,
+    lists: &[soundcraft_dsp::ProgramList],
+) {
+    let mut picked = None;
+    let mut show = |ui: &mut egui::Ui, list: &soundcraft_dsp::ProgramList| {
+        let Some(p) = info.param(&list.param) else { return };
+        let count = list.programs.len();
+        let now = ins.params.get(p.id).copied().unwrap_or(p.default);
+        let half = 0.5 * program_value(p, 1, count) - 0.5 * p.min;
+        let row = ui.spacing().interact_size.y;
+        egui::ScrollArea::vertical().max_height(420.0).show_rows(ui, row, count, |ui, rows| {
+            for i in rows {
+                let value = program_value(p, i, count);
+                let name = list.programs.get(i).map_or("", String::as_str);
+                if ui.selectable_label((value - now).abs() < half, format!("{}  {name}", i + 1)).clicked() {
+                    picked = Some((p.id, value));
+                }
+            }
+        });
+    };
+    match lists {
+        [one] => show(ui, one),
+        many => {
+            for (i, list) in many.iter().enumerate() {
+                ui.push_id(i, |ui| ui.menu_button(&list.name, |ui| show(ui, list)));
+            }
+        }
+    }
+    if let Some((id, value)) = picked {
+        ui.close();
+        // The plugin's own controls are told as well: there it sets the values the program brings, which it then reports.
+        if slot == soundcraft_mix::INSTRUMENT_SLOT {
+            let set = json!({"track": tid.0, "slot": "instrument", "param": id, "value": value});
+            if app.run("mix.insert_param", set).is_ok() {
+                app.correct_editor(tid, slot, id, value);
+            }
+        } else {
+            app.engine.end_merge();
+            let _ = app.edit_insert_param(tid, slot, id, value, "program", true);
+            app.engine.end_merge();
+        }
+    }
+}
+
 /// The name of the track or bus the insert's sidechain listens to, if it has one that is there.
 fn key_name(app: &SoundApp, tid: TrackId, ins: &soundcraft_model::Insert) -> Option<String> {
     use soundcraft_mix::KeySource;
@@ -208,6 +299,30 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         if menu.inner == Some(true) {
                             menu.response.request_focus();
                         }
+                    }
+                }
+                let lists = app.player().map(|p| p.program_lists(tid, slot)).unwrap_or_default();
+                if !lists.is_empty() {
+                    let menu = ui.menu_button(crate::localization::text("Programs v"), |ui| {
+                        popups.push((ui.layer_id(), at));
+                        program_menu(app, ui, tid, slot, info, &ins, &lists);
+                        ui.will_parent_close()
+                    });
+                    if menu.inner == Some(true) {
+                        menu.response.request_focus();
+                    }
+                }
+                if instrument && soundcraft_mix::is_third_party(&ins.plugin) {
+                    let menu = ui.menu_button(channel_label(channel_of(app, tid), true), |ui| {
+                        popups.push((ui.layer_id(), at));
+                        channel_menu(app, ui, tid);
+                        ui.will_parent_close()
+                    });
+                    menu.response.clone().on_hover_text(crate::localization::text(
+                        "The MIDI channel the notes are sent on; with MPE, each note bends and swells by itself",
+                    ));
+                    if menu.inner == Some(true) {
+                        menu.response.request_focus();
                     }
                 }
                 if soundcraft_mix::is_third_party(&ins.plugin) {
@@ -853,6 +968,16 @@ fn preset_menu(
 
 #[cfg(test)]
 mod tests {
+    /// The value a program menu sets: the step itself for a parameter of steps, or its share of another range.
+    #[test]
+    fn a_program_is_a_step_of_its_parameter() {
+        let p = soundcraft_dsp::plugin_info("compressor").unwrap().param("threshold").unwrap();
+        assert_eq!([0, 3, 60].map(|i| super::program_value(p, i, 61)), [-60.0, -57.0, 0.0]);
+        assert_eq!(super::program_value(p, 0, 1), -60.0);
+        let steps = soundcraft_dsp::ParamInfo { min: 0.0, max: 4.0, ..p.clone() };
+        assert_eq!([0, 1, 4].map(|i| super::program_value(&steps, i, 5)), [0.0, 1.0, 4.0]);
+    }
+
     /// `AUX` can't be a file's name, so it is saved as `_AUX`: not over the preset someone named that.
     #[test]
     fn a_preset_whose_name_had_to_be_changed_never_replaces_another() {

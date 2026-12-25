@@ -14,6 +14,10 @@ pub(crate) struct HostContext {
     pub latency_changed: AtomicBool,
     /// The controller changed values without `performEdit` (`kParamValuesChanged`: the plugin loaded a program, say).
     pub values_changed: AtomicBool,
+    /// What MIDI does in the plugin changed (`kMidiCCAssignmentChanged`, `kNoteExpressionChanged`).
+    pub midi_changed: AtomicBool,
+    /// Its programs or their names changed.
+    pub programs_changed: AtomicBool,
     /// The plugin's state changed in a way its parameters don't show (`IComponentHandler2::setDirty`).
     pub dirty: AtomicBool,
     /// `performEdit` values (normalized), bounded by `EDIT_CAP`.
@@ -25,6 +29,8 @@ impl Default for HostContext {
         HostContext {
             latency_changed: AtomicBool::new(false),
             values_changed: AtomicBool::new(false),
+            midi_changed: AtomicBool::new(false),
+            programs_changed: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
         }
@@ -42,7 +48,7 @@ impl HostContext {
 }
 
 impl Class for HostContext {
-    type Interfaces = (sv::IHostApplication, sv::IComponentHandler, sv::IComponentHandler2, sv::IPlugInterfaceSupport);
+    type Interfaces = (sv::IHostApplication, sv::IComponentHandler, sv::IComponentHandler2, sv::IPlugInterfaceSupport, sv::IUnitHandler);
 }
 
 /// Answers `IHostApplication::getName`.
@@ -67,6 +73,9 @@ fn plug_interface_supported(iid: *const sb::TUID) -> sb::tresult {
         sv::IEditController::IID,
         sv::IConnectionPoint::IID,
         sv::IMidiMapping::IID,
+        sv::IUnitInfo::IID,
+        sv::INoteExpressionController::IID,
+        sv::INoteExpressionPhysicalUIMapping::IID,
         sb::IPlugView::IID,
     ];
     if used.contains(&tuid_bytes(iid)) { sb::kResultTrue } else { sb::kResultFalse }
@@ -196,9 +205,27 @@ impl IComponentHandlerTrait for HostContext {
         if flags as u32 & values != 0 {
             self.values_changed.store(true, Ordering::Release);
         }
-        let done = values | sv::RestartFlags_::kLatencyChanged as u32;
+        if flags as u32 & sv::RestartFlags_::kParamTitlesChanged as u32 != 0 {
+            self.programs_changed.store(true, Ordering::Release);
+        }
+        let midi = sv::RestartFlags_::kMidiCCAssignmentChanged as u32 | sv::RestartFlags_::kNoteExpressionChanged as u32;
+        if flags as u32 & midi != 0 {
+            self.midi_changed.store(true, Ordering::Release);
+        }
+        let done = values | midi | sv::RestartFlags_::kLatencyChanged as u32;
         // The plugin is told when it asked for something else, such as new buses, that is not done here.
         if flags as u32 & !done == 0 { sb::kResultOk } else { sb::kResultFalse }
+    }
+}
+
+impl sv::IUnitHandlerTrait for HostContext {
+    unsafe fn notifyUnitSelection(&self, _unit: sv::UnitID) -> sb::tresult {
+        sb::kResultOk
+    }
+    unsafe fn notifyProgramListChange(&self, _list: sv::ProgramListID, _program: sb::int32) -> sb::tresult {
+        self.programs_changed.store(true, Ordering::Release);
+        self.values_changed.store(true, Ordering::Release);
+        sb::kResultOk
     }
 }
 

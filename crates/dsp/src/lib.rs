@@ -255,6 +255,26 @@ pub struct Transport {
     /// Start of the current bar, in quarter notes, and its number (0 for the first bar).
     pub bar_start: f64,
     pub bar: i64,
+    /// The loop the transport plays in, when looping is on.
+    pub cycle: Option<Cycle>,
+}
+
+/// The two ends of the transport's loop.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Cycle {
+    /// In quarter notes.
+    pub quarters: (f64, f64),
+    pub seconds: (f64, f64),
+}
+
+/// The programs of a plugin that one of its parameters selects from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProgramList {
+    /// The plugin's name for the list, or for the part of it that the list belongs to.
+    pub name: String,
+    /// The parameter ([`ParamInfo::id`]) that selects a program.
+    pub param: String,
+    pub programs: Vec<String>,
 }
 
 /// Whether a parameter target was admitted by the plugin setter.
@@ -346,6 +366,22 @@ pub trait Plugin: Send {
     /// Instruments: note events at sample offsets within the next block.
     fn note_on(&mut self, _offset: usize, _note: u8, _velocity: u8) {}
     fn note_off(&mut self, _offset: usize, _note: u8) {}
+    /// How many MIDI channels the plugin keeps apart, 1 to 16. With 1 every note and message comes on channel 1.
+    fn midi_channels(&self) -> u8 {
+        1
+    }
+    /// [`Plugin::note_on`] on MIDI channel `channel` (0 to 15).
+    fn note_on_channel(&mut self, offset: usize, _channel: u8, note: u8, velocity: u8) {
+        self.note_on(offset, note, velocity);
+    }
+    /// [`Plugin::note_off`] on MIDI channel `channel` (0 to 15).
+    fn note_off_channel(&mut self, offset: usize, _channel: u8, note: u8) {
+        self.note_off(offset, note);
+    }
+    /// Whether the notes come as MPE has them: each on a channel of its own (2 to 16), whose pitch bend, pressure and
+    /// CC 74 are that note's. A plugin that can shape single notes then does it by that. Costs nothing when it is the
+    /// same as before.
+    fn set_mpe(&mut self, _on: bool) {}
     /// Instruments: any other MIDI 1.0 channel message (control change, pitch bend, pressure,
     /// program change) at a sample offset within the next block.
     fn midi(&mut self, _offset: usize, _msg: [u8; 3]) {}
@@ -449,6 +485,11 @@ pub trait PluginEditor: Send {
     /// `None` when the instance is gone or the id is unknown.
     fn param(&self, _id: &str) -> Option<f32> {
         None
+    }
+    /// The plugin's own programs (its factory presets), when it says which it has. Main thread only. Kept until the
+    /// plugin changes them, so it may be asked every frame.
+    fn program_lists(&mut self) -> std::sync::Arc<[ProgramList]> {
+        std::sync::Arc::default()
     }
     /// Whether this is an ARA plugin's document: the calls below then do something.
     fn is_ara(&self) -> bool {

@@ -36,6 +36,7 @@ pub(crate) mod ara_host;
 mod editor;
 mod host;
 mod instance;
+mod midi_map;
 mod module;
 mod process;
 /// The `Linux::IRunLoop` a view gets through its frame. X11 plugin editors have no event loop of
@@ -50,9 +51,10 @@ mod sizer;
 pub(crate) use ara::ARA_CATEGORY;
 pub(crate) use editor::EditorLink;
 pub(crate) use host::HostContext;
-pub(crate) use instance::{Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam};
+pub(crate) use instance::{Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_PROGRAM, PARAM_READ_ONLY, ProcessInput, RawParam};
 #[cfg(test)]
 use instance::{apply_transport, split_state};
+pub(crate) use midi_map::MidiMap;
 pub(crate) use module::{Bundle, exit_modules, hex};
 use process::QUEUE_POINTS;
 pub(crate) use process::{BusBuffers, NoteEvent};
@@ -272,6 +274,7 @@ mod tests {
             samples: 96_000,
             quarters: 3.5,
             bar_start: 3.0,
+            cycle: Some(soundcraft_dsp::Cycle { quarters: (1.0, 5.0), seconds: (0.5, 2.5) }),
             ..Transport::default()
         };
         apply_transport(&mut c, &t);
@@ -280,8 +283,10 @@ mod tests {
         assert_eq!(c.state & kRecording as u32, 0);
         assert_eq!((c.tempo, c.timeSigNumerator, c.timeSigDenominator), (90.0, 3, 4));
         assert_eq!((c.projectTimeSamples, c.projectTimeMusic, c.barPositionMusic), (96_000, 3.5, 3.0));
-        apply_transport(&mut c, &Transport { playing: false, ..t });
-        assert_eq!(c.state & playing, 0);
+        let cycle = kCycleValid as u32 | kCycleActive as u32;
+        assert_eq!((c.state & cycle, c.cycleStartMusic, c.cycleEndMusic), (cycle, 1.0, 5.0));
+        apply_transport(&mut c, &Transport { playing: false, cycle: None, ..t });
+        assert_eq!(c.state & (playing | cycle), 0);
     }
 
     #[test]
@@ -379,10 +384,16 @@ mod tests {
             use sv::{IComponentHandler2Trait as _, IPlugInterfaceSupportTrait as _};
             assert_eq!(h.restartComponent(sv::RestartFlags_::kParamValuesChanged as i32), sb::kResultOk);
             assert_eq!(h.restartComponent(sv::RestartFlags_::kIoChanged as i32), sb::kResultFalse, "not done here, and said so");
+            assert_eq!(h.restartComponent(sv::RestartFlags_::kMidiCCAssignmentChanged as i32), sb::kResultOk);
+            assert!(h.midi_changed.load(Ordering::Relaxed) && !h.programs_changed.load(Ordering::Relaxed));
+            assert_eq!(sv::IUnitHandlerTrait::notifyProgramListChange(&h, 1, -1), sb::kResultOk);
+            assert!(h.programs_changed.load(Ordering::Relaxed));
             assert_eq!(h.setDirty(1), sb::kResultOk);
             let known = sv::IMidiMapping::IID.map(|b| b as c_char);
             assert_eq!(h.isPlugInterfaceSupported(&known), sb::kResultTrue);
-            let unused = sv::IUnitInfo::IID.map(|b| b as c_char);
+            let units = sv::IUnitInfo::IID.map(|b| b as c_char);
+            assert_eq!(h.isPlugInterfaceSupported(&units), sb::kResultTrue);
+            let unused = sv::IKeyswitchController::IID.map(|b| b as c_char);
             assert_eq!(h.isPlugInterfaceSupported(&unused), sb::kResultFalse);
             assert_eq!(h.isPlugInterfaceSupported(std::ptr::null()), sb::kInvalidArgument);
         }
@@ -413,7 +424,7 @@ mod tests {
             assert_ne!(q.getPoint(0, std::ptr::null_mut(), &mut v), sb::kResultOk);
         }
         let el = EventList::new(1);
-        let mut e = NoteEvent::On { time: 5, key: 60, velocity: 1.0 }.to_raw(2);
+        let mut e = NoteEvent::On { time: 5, channel: 3, key: 60, velocity: 1.0, id: 7 }.to_raw(2);
         // SAFETY: as above.
         unsafe {
             assert_eq!(el.addEvent(&mut e), sb::kResultOk);
@@ -422,7 +433,7 @@ mod tests {
             let mut out: sv::Event = std::mem::zeroed();
             assert_eq!(el.getEvent(0, &mut out), sb::kResultOk);
             assert_eq!(out.sampleOffset, 3);
-            assert_eq!(out.__field0.noteOn.pitch, 60);
+            assert_eq!((out.__field0.noteOn.pitch, out.__field0.noteOn.channel, out.__field0.noteOn.noteId), (60, 3, 7));
             assert_ne!(el.getEvent(1, &mut out), sb::kResultOk);
         }
         let s = MemoryStream { inner: Mutex::new((Vec::new(), 0)) };

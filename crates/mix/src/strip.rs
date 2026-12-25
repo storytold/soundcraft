@@ -3,7 +3,9 @@ use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::instances::{
     INSTRUMENT_SLOT, InstanceSetup, PluginFailures, PreparedInstance, create_ara_instance, create_instance_for, is_third_party, made_outside,
 };
-use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
+use super::live_midi::{
+    AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, ChannelRoute, LiveMidi, LiveNotes, MidiPorts, Voice, midi_thru,
+};
 use super::midi::{chase_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
 use super::send_automation::{Clock, SignalAge};
@@ -129,7 +131,7 @@ pub(crate) struct Strip {
     pub(crate) sample: Option<Arc<SourceAudio>>,
     /// MIDI notes currently sounding on the instrument (pitch), for note-offs at stops/seek. Room
     /// for [`HELD_NOTES`] from the start, so the audio thread never grows it.
-    pub(crate) held: Vec<u8>,
+    pub(crate) held: Vec<Voice>,
     /// Notes held by live MIDI input.
     pub(crate) live: LiveNotes,
     /// The instrument's next block starts somewhere new: send it the controllers in effect there.
@@ -437,6 +439,8 @@ pub(crate) struct LiveInput<'a> {
     pub(crate) audition_lost: bool,
     pub(crate) monitor_only: bool,
     pub(crate) recording: bool,
+    /// The loop that playback goes round, or would.
+    pub(crate) cycle: Option<soundcraft_time::Range>,
     /// Where in the block record-armed tracks hear their input while recording.
     pub(crate) armed_input: ArmedInput,
     /// What ghosts play into the busses, for the auxes that are ghosts too.
@@ -614,14 +618,22 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             apply_params(inst, ins, t, INSTRUMENT_SLOT, pos);
         }
         inst.plugin.set_transport(transport);
+        let route = ChannelRoute::of(s, t, inst.plugin.as_mut());
+        if strip.live.set_route(route) {
+            // What sounds was struck on the channels of before: it is let go of there, and struck again on the new ones.
+            inst.plugin.all_notes_off();
+            strip.held.clear();
+            strip.live.clear();
+            strip.chase = true;
+        }
         // Whether the clips' controller values were sent to the instrument for this block.
         // A start or seek: notes already sounding are struck again too (not when only a live
         // source went away, below; those notes are still held).
         let chase = std::mem::take(&mut strip.chase);
         let mut chased = chase | std::mem::take(&mut strip.restore_controllers);
         if chased {
-            let from_clips = chase_controllers(s, t, pos, inst);
-            strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
+            let from_clips = chase_controllers(s, t, pos, inst, route);
+            strip.live.restore_defaults(&from_clips, inst.plugin.as_mut());
             // What a device still holds (a bend, the mod wheel) goes on top; it won't send it again.
             strip.live.resend_controllers(inst.plugin.as_mut());
         }
@@ -635,8 +647,8 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         // start of the block keeps its new value.
         strip.live.begin_block();
         if midi_thru(t) && strip.live.reconcile(t, live.midi_lost, live.ports, inst.plugin.as_mut()) {
-            let from_clips = chase_controllers(s, t, pos, inst);
-            strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
+            let from_clips = chase_controllers(s, t, pos, inst, route);
+            strip.live.restore_defaults(&from_clips, inst.plugin.as_mut());
             strip.live.resend_controllers(inst.plugin.as_mut());
             chased = true;
         }
@@ -655,7 +667,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             // live key still holds.
             for note in strip.held.drain(..) {
                 if !strip.live.holds(note) {
-                    inst.plugin.note_off(0, note);
+                    note.off(inst.plugin.as_mut(), 0);
                 }
             }
             // The clips' sustain pedal goes up too (its own pedal-up will not be played), or the
@@ -664,7 +676,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             // The same after the clips' controllers were sent again while stopped (a live device
             // went away): a pedal the clips hold down there has no pedal-up coming either.
             if std::mem::take(&mut strip.clips_played) || chased {
-                inst.plugin.midi(0, [0xB0, 64, 0]);
+                route.channels().for_each(|c| inst.plugin.midi(0, [0xB0 | c, 64, 0]));
             }
         }
         strip.live.set_clip_notes(&strip.held);
@@ -711,9 +723,9 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
                 // source goes away (the clips' values here, then live input's, a held bend or the
                 // mod wheel), and not by a chase in a later block, whose controller reset would
                 // undo live input's. Stopped, the clips' pedal is not held (as above).
-                let from_clips = chase_controllers(s, t, pos, inst);
-                inst.plugin.midi(0, [0xB0, 64, 0]);
-                strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
+                let from_clips = chase_controllers(s, t, pos, inst, route);
+                route.channels().for_each(|c| inst.plugin.midi(0, [0xB0 | c, 64, 0]));
+                strip.live.restore_defaults(&from_clips, inst.plugin.as_mut());
                 strip.live.resend_controllers(inst.plugin.as_mut());
             }
         }
@@ -729,7 +741,7 @@ pub(crate) fn warm_up_instrument(s: &Session, t: &Track, strip: &mut Strip, pos:
     if let Some(ins) = &t.instrument {
         apply_params(inst, ins, t, INSTRUMENT_SLOT, pos);
     }
-    inst.plugin.set_transport(&transport_at(s, pos, false, false));
+    inst.plugin.set_transport(&transport_at(s, pos, false, false, None));
     let mut silence = vec![vec![0.0f32; max_block]; inst.ch.max(1)];
     let mut left = frames;
     while left > 0 && max_block > 0 {
@@ -872,7 +884,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     // Whether this block ends on live input, set by the arm that feeds it.
     let mut ends_on_input = false;
     let mut input_age = SignalAge::Known(0);
-    let transport = transport_at(s, pos, !live.monitor_only, live.recording);
+    let transport = transport_at(s, pos, !live.monitor_only, live.recording, live.cycle);
     match t.kind {
         // Record-enable alone is heard only with Options > Monitor Input on Record-Enabled Tracks (#42).
         TrackKind::Audio

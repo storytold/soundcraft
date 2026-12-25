@@ -1,11 +1,13 @@
 //! `Vst3Plugin`: a loaded VST3 instance behind the safe `soundcraft_dsp::Plugin` trait.
 
 use crate::Vst3Error;
-use crate::ffi::{AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Instance, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND, ProcessInput};
-use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport, Unit};
+use crate::ffi::{
+    AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Instance, MidiMap, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND, ProcessInput,
+};
+use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, ProgramList, Transport, Unit};
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use vst3::ComWrapper;
 
 /// The input port of the sidechain (`ffi::KEY_BUS`).
@@ -51,8 +53,16 @@ pub struct Vst3Plugin {
     written: Vec<u64>,
     /// Pending notes, kept sorted by time. Never grows past `EVENT_CAP`.
     notes: Vec<NoteEvent>,
-    /// The parameter each MIDI controller drives (see `Instance::midi_mapping`).
-    midi_map: Vec<Option<u32>>,
+    /// What the plugin does with MIDI, and one that the editor handle read on the main thread, with whether it is newer.
+    midi_map: MidiMap,
+    new_midi_map: Arc<Mutex<(bool, MidiMap)>>,
+    /// The notes come as MPE has them ([`Plugin::set_mpe`]).
+    mpe: bool,
+    /// With MPE, what each channel's bend, CC 74 and pressure are, for the notes on it.
+    fingers: [Finger; 16],
+    /// The number of each sounding note, by channel and key, and the last one given.
+    note_ids: Vec<i32>,
+    last_id: i32,
     /// Controller points for the next block: (time, param id, normalized value, call order).
     /// Bounded.
     controls: Vec<(u32, u32, f64, u64)>,
@@ -67,7 +77,8 @@ pub struct Vst3Plugin {
     key_on: bool,
     has_key: bool,
     event_input: bool,
-    held: [bool; 128],
+    /// Keys down, bit `n` for channel `n`.
+    held: [u16; 128],
     channels: usize,
     max_block: usize,
     latency: usize,
@@ -109,7 +120,12 @@ impl Vst3Plugin {
             unsynced: ids.iter().map(|_| AtomicU64::new(SYNCED)).collect(),
             written: vec![0; ids.len()],
             notes: Vec::with_capacity(EVENT_CAP),
-            midi_map: Vec::new(),
+            midi_map: MidiMap::default(),
+            new_midi_map: Arc::default(),
+            mpe: false,
+            fingers: [Finger::default(); 16],
+            note_ids: vec![-1; 16 * 128],
+            last_id: 0,
             controls: Vec::with_capacity(EVENT_CAP),
             calls: 0,
             inputs: BusBuffers::new(&[], 0),
@@ -119,7 +135,7 @@ impl Vst3Plugin {
             key_on: false,
             has_key: false,
             event_input: false,
-            held: [false; 128],
+            held: [0; 128],
             channels: 2,
             max_block: 0,
             latency: 0,
@@ -254,6 +270,101 @@ impl Vst3Plugin {
     fn push_note(&mut self, e: NoteEvent) {
         push_sorted(&mut self.notes, e);
     }
+
+    fn push_control(&mut self, time: u32, id: u32, value: f64) {
+        if self.controls.len() < self.controls.capacity() {
+            let order = self.next_call();
+            self.controls.push((time, id, value, order));
+        }
+    }
+
+    /// Whether what MPE says of single notes goes to the plugin as note expression.
+    fn shapes_notes(&self) -> bool {
+        self.mpe && self.midi_map.expression.is_some()
+    }
+
+    /// The finger on `channel` moved: so do the notes it holds.
+    fn move_finger(&mut self, time: u32, channel: u8, which: Move, to: f64) {
+        if let Some(f) = self.fingers.get_mut(usize::from(channel)) {
+            match which {
+                Move::Bend => f.bend = to,
+                Move::Slide => f.slide = to,
+                Move::Press => f.press = to,
+            }
+        }
+        for key in 0..128u8 {
+            if self.held.get(usize::from(key)).is_some_and(|h| h & (1 << channel) != 0) {
+                self.shape(time, channel, key, which);
+            }
+        }
+    }
+
+    /// Tells the plugin where the finger on `channel` is now, for the note `key` it holds.
+    fn shape(&mut self, time: u32, channel: u8, key: u8, which: Move) {
+        let Some(to) = self.midi_map.expression else { return };
+        let Some(at) = self.fingers.get(usize::from(channel)).map(|f| f.of(which)) else { return };
+        let Some(id) = self.note_ids.get(voice(channel, key)).copied().filter(|id| *id >= 0) else { return };
+        let (kind, value) = match which {
+            Move::Bend => (to.x, if to.x == Some(TUNING) { tuning(at * MPE_BEND_SEMITONES) } else { 0.5 + 0.5 * at }),
+            Move::Slide => (to.y, at),
+            Move::Press if to.z.is_none() => {
+                self.push_note(NoteEvent::Pressure { time, channel: 0, key, pressure: at as f32, id });
+                return;
+            }
+            Move::Press => (to.z, at),
+        };
+        if let Some(kind) = kind {
+            self.push_note(NoteEvent::Expression { time, id, kind, value });
+        }
+    }
+}
+
+/// How far the full pitch bend of a note's own channel goes in MPE.
+const MPE_BEND_SEMITONES: f64 = 48.0;
+
+/// VST3's tuning expression: 0.5 is in tune, and the whole range 240 semitones.
+const TUNING: u32 = 2;
+
+fn tuning(semitones: f64) -> f64 {
+    (0.5 + semitones / 240.0).clamp(0.0, 1.0)
+}
+
+/// Where a finger is on the key it holds, as MPE tells it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Finger {
+    /// -1 to 1.
+    bend: f64,
+    slide: f64,
+    press: f64,
+}
+
+impl Default for Finger {
+    fn default() -> Self {
+        // (CC 74 rests in the middle)
+        Finger { bend: 0.0, slide: 64.0 / 127.0, press: 0.0 }
+    }
+}
+
+impl Finger {
+    fn of(&self, which: Move) -> f64 {
+        match which {
+            Move::Bend => self.bend,
+            Move::Slide => self.slide,
+            Move::Press => self.press,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Move {
+    Bend,
+    Slide,
+    Press,
+}
+
+/// The place of a key on a channel in [`Vst3Plugin::note_ids`].
+fn voice(channel: u8, key: u8) -> usize {
+    usize::from(channel & 15) * 128 + usize::from(key & 127)
 }
 
 /// Same bound as the AU and CLAP hosts: 256 Unicode scalars are still parsed, one more is refused
@@ -312,9 +423,13 @@ fn push_sorted(notes: &mut Vec<NoteEvent>, e: NoteEvent) {
 /// Keeps only the pending releases, one per key and moved to the start of the next block, so at
 /// most 128 remain and `all_notes_off` always has room in the queue.
 fn keep_releases(notes: &mut Vec<NoteEvent>) {
-    let mut seen = [false; 128];
+    let mut seen = [0u16; 128];
     notes.retain(|e| match *e {
-        NoteEvent::Off { key, .. } => seen.get_mut(usize::from(key)).is_some_and(|s| !std::mem::replace(s, true)),
+        NoteEvent::Off { channel, key, .. } => seen.get_mut(usize::from(key)).is_some_and(|s| {
+            let first = *s & (1 << (channel & 15)) == 0;
+            *s |= 1 << (channel & 15);
+            first
+        }),
         _ => false,
     });
     for e in notes.iter_mut() {
@@ -394,7 +509,7 @@ impl Plugin for Vst3Plugin {
                 self.max_block = mb;
                 self.latency = self.inst.latency() as usize;
                 self.tail = self.inst.tail() as usize;
-                self.midi_map = self.inst.midi_mapping();
+                self.midi_map = self.inst.midi_map();
             }
             Err(e) => {
                 log::warn!("{}: {e}", self.info.id);
@@ -427,7 +542,8 @@ impl Plugin for Vst3Plugin {
         keep_releases(&mut self.notes);
         self.controls.clear();
         self.all_notes_off();
-        self.held = [false; 128];
+        self.held = [0; 128];
+        self.fingers = [Finger::default(); 16];
         // What the processor still holds (a reverb's tail) would play when the transport starts
         // again (#2011). The releases above are sent with the next block, which processing
         // again begins.
@@ -524,53 +640,110 @@ impl Plugin for Vst3Plugin {
         self.tail
     }
 
+    fn midi_channels(&self) -> u8 {
+        if self.shapes_notes() { 16 } else { self.midi_map.channels.max(1) }
+    }
+
+    fn set_mpe(&mut self, on: bool) {
+        self.mpe = on;
+    }
+
     fn note_on(&mut self, offset: usize, note: u8, velocity: u8) {
-        if note > 127 || !self.event_input {
-            return;
-        }
-        let time = u32::try_from(offset).unwrap_or(u32::MAX);
-        self.push_note(NoteEvent::On { time, key: note, velocity: f32::from(velocity.min(127)) / 127.0 });
-        if let Some(h) = self.held.get_mut(note as usize) {
-            *h = true;
-        }
+        self.note_on_channel(offset, 0, note, velocity);
     }
 
     fn note_off(&mut self, offset: usize, note: u8) {
+        self.note_off_channel(offset, 0, note);
+    }
+
+    fn note_on_channel(&mut self, offset: usize, channel: u8, note: u8, velocity: u8) {
         if note > 127 || !self.event_input {
             return;
         }
-        let time = u32::try_from(offset).unwrap_or(u32::MAX);
-        self.push_note(NoteEvent::Off { time, key: note });
-        if let Some(h) = self.held.get_mut(note as usize) {
-            *h = false;
+        let (time, channel) = (u32::try_from(offset).unwrap_or(u32::MAX), channel & 15);
+        let shaped = self.shapes_notes();
+        let id = if shaped {
+            self.last_id = self.last_id.wrapping_add(1).max(1);
+            self.last_id
+        } else {
+            -1
+        };
+        // The notes of MPE are all one part's: only their numbers tell them apart.
+        let to = if shaped { 0 } else { channel };
+        self.push_note(NoteEvent::On { time, channel: to, key: note, velocity: f32::from(velocity.min(127)) / 127.0, id });
+        if let Some(n) = self.note_ids.get_mut(voice(channel, note)) {
+            *n = id;
+        }
+        if let Some(h) = self.held.get_mut(usize::from(note)) {
+            *h |= 1 << channel;
+        }
+        if shaped && channel > 0 {
+            // What the finger did before it touched the key is the note's from its start.
+            for which in [Move::Bend, Move::Slide, Move::Press] {
+                if self.fingers.get(usize::from(channel)).is_some_and(|f| f.of(which) != Finger::default().of(which)) {
+                    self.shape(time, channel, note, which);
+                }
+            }
+        }
+    }
+
+    fn note_off_channel(&mut self, offset: usize, channel: u8, note: u8) {
+        if note > 127 || !self.event_input {
+            return;
+        }
+        let (time, channel) = (u32::try_from(offset).unwrap_or(u32::MAX), channel & 15);
+        let id = self.note_ids.get_mut(voice(channel, note)).map_or(-1, |n| std::mem::replace(n, -1));
+        // (a numbered note was struck with MPE on, whatever it is now)
+        let to = if id >= 0 { 0 } else { channel };
+        self.push_note(NoteEvent::Off { time, channel: to, key: note, id });
+        if let Some(h) = self.held.get_mut(usize::from(note)) {
+            *h &= !(1 << channel);
         }
     }
 
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {
         let time = u32::try_from(offset).unwrap_or(u32::MAX);
+        let channel = msg[0] & 15;
         let [_, d1, d2] = msg.map(|b| b & 0x7F);
+        let bend = f64::from(u16::from(d2) << 7 | u16::from(d1));
+        // With MPE, channel 1 is for all the notes and the others for one each.
+        let finger = self.shapes_notes() && channel > 0;
         let (ctrl, value) = match msg[0] & 0xF0 {
+            0xE0 if finger => return self.move_finger(time, channel, Move::Bend, (bend - 8192.0) / 8192.0),
+            0xD0 if finger => return self.move_finger(time, channel, Move::Press, f64::from(d1) / 127.0),
+            0xB0 if finger => {
+                match d1 {
+                    74 => self.move_finger(time, channel, Move::Slide, f64::from(d2) / 127.0),
+                    121 => self.fingers[usize::from(channel)] = Finger::default(),
+                    _ => {}
+                }
+                return;
+            }
+            0xC0 => match self.midi_map.program(channel, d1) {
+                Some((id, value)) => return self.push_control(time, id, value),
+                None => return,
+            },
             0xB0 => (usize::from(d1), f64::from(d2) / 127.0),
             0xD0 => (AFTERTOUCH, f64::from(d1) / 127.0),
-            0xE0 => (PITCH_BEND, f64::from(u16::from(d2) << 7 | u16::from(d1)) / 16383.0),
+            0xE0 => (PITCH_BEND, bend / 16383.0),
             0xA0 if self.event_input => {
-                self.push_note(NoteEvent::Pressure { time, key: d1, pressure: f32::from(d2) / 127.0 });
+                let id = self.note_ids.get(voice(channel, d1)).copied().unwrap_or(-1);
+                let to = if id >= 0 { 0 } else { channel };
+                self.push_note(NoteEvent::Pressure { time, channel: to, key: d1, pressure: f32::from(d2) / 127.0, id });
                 return;
             }
             _ => return,
         };
-        if let Some(&Some(id)) = self.midi_map.get(ctrl)
-            && self.controls.len() < self.controls.capacity()
-        {
-            let order = self.next_call();
-            self.controls.push((time, id, value, order));
+        if let Some(id) = self.midi_map.control(channel, ctrl) {
+            self.push_control(time, id, value);
         }
     }
 
     fn all_notes_off(&mut self) {
         for k in 0..128u8 {
-            if self.held.get(k as usize).copied().unwrap_or(false) {
-                self.note_off(0, k);
+            let on = self.held.get(usize::from(k)).copied().unwrap_or(0);
+            for c in (0..16u8).filter(|c| on & (1 << c) != 0) {
+                self.note_off_channel(0, c, k);
             }
         }
     }
@@ -613,6 +786,8 @@ impl Plugin for Vst3Plugin {
             ids: self.ids.clone(),
             maps: self.maps.clone(),
             known: Vec::new(),
+            new_midi_map: Arc::clone(&self.new_midi_map),
+            programs: None,
         };
         editor.known = editor.read_values();
         Some(Box::new(editor))
@@ -639,6 +814,12 @@ impl Vst3Plugin {
     fn run(&mut self, io: &mut [Vec<f32>], key: &[Vec<f32>], frames: usize) {
         if !self.inst.is_active() || self.max_block == 0 {
             return;
+        }
+        if let Ok(mut new) = self.new_midi_map.try_lock()
+            && std::mem::take(&mut new.0)
+        {
+            // Swapped, not dropped: the old one's memory is freed on the main thread.
+            std::mem::swap(&mut new.1, &mut self.midi_map);
         }
         let ch = self.channels.min(io.len());
         let frames = io.iter().take(ch).map(Vec::len).fold(frames, usize::min);
@@ -717,6 +898,10 @@ struct Vst3Editor {
     /// The controller's normalized values as last known (same order as `ids`; NaN while unknown), to tell which ones
     /// the plugin changed when it only says that some did.
     known: Vec<f64>,
+    /// See [`Vst3Plugin::new_midi_map`].
+    new_midi_map: Arc<Mutex<(bool, MidiMap)>>,
+    /// The plugin's programs, once asked for.
+    programs: Option<Arc<[ProgramList]>>,
 }
 
 impl Vst3Editor {
@@ -779,6 +964,14 @@ impl PluginEditor for Vst3Editor {
 
     fn idle(&mut self) -> Vec<(String, f32)> {
         self.link.idle();
+        if self.host.midi_changed.swap(false, Ordering::Acquire)
+            && let Some(map) = self.link.midi_map()
+        {
+            *self.new_midi_map.lock().unwrap_or_else(PoisonError::into_inner) = (true, map);
+        }
+        if self.host.programs_changed.swap(false, Ordering::Acquire) {
+            self.programs = None;
+        }
         let mut out = Vec::new();
         for (vid, n) in self.host.take_edits() {
             let Some(i) = self.ids.iter().position(|&x| x == vid) else { continue };
@@ -811,6 +1004,13 @@ impl PluginEditor for Vst3Editor {
 
     fn shows_host_values(&self) -> bool {
         true
+    }
+
+    fn program_lists(&mut self) -> Arc<[ProgramList]> {
+        if self.programs.is_none() {
+            self.programs = self.link.program_lists();
+        }
+        self.programs.clone().unwrap_or_default()
     }
 
     fn set_param(&mut self, id: &str, value: f32) {
@@ -889,11 +1089,11 @@ mod tests {
     fn reset_keeps_room_to_release_every_held_key() {
         let mut notes = Vec::with_capacity(EVENT_CAP);
         for i in 0..EVENT_CAP {
-            push_sorted(&mut notes, NoteEvent::Off { time: i as u32, key: (i % 4) as u8 });
+            push_sorted(&mut notes, NoteEvent::Off { time: i as u32, channel: 0, key: (i % 4) as u8, id: -1 });
         }
         keep_releases(&mut notes);
         for key in 0..128u8 {
-            push_sorted(&mut notes, NoteEvent::Off { time: 0, key });
+            push_sorted(&mut notes, NoteEvent::Off { time: 0, channel: 0, key, id: -1 });
         }
         for key in 0..128u8 {
             assert!(notes.iter().any(|e| matches!(*e, NoteEvent::Off { key: k, .. } if k == key)), "key {key} was never released");
@@ -971,5 +1171,12 @@ mod tests {
             Some(0.5)
         );
         assert_eq!(calls, 1, "a successful first parse does not try the suffix");
+    }
+
+    /// VST3 counts a tuning of 240 semitones over the whole range, in tune in the middle.
+    #[test]
+    fn a_bend_is_a_tuning_and_voices_have_places_of_their_own() {
+        assert_eq!([tuning(0.0), tuning(12.0), tuning(-120.0), tuning(500.0)], [0.5, 0.55, 0.0, 1.0]);
+        assert_eq!([voice(0, 0), voice(1, 0), voice(15, 127)], [0, 128, 16 * 128 - 1]);
     }
 }

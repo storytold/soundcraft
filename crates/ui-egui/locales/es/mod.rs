@@ -1522,6 +1522,13 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Lo que el plugin escucha en lugar de su propia pista, como un bombo que baja el bajo"
         }
         "The sidechain doesn't hear what comes from {auxes}" => "El sidechain no oye lo que viene de {auxes}",
+        "MIDI Channel to Instrument" => "Canal MIDI al instrumento",
+        "Programs v" => "Programas v",
+        "MIDI channel: {channel} v" => "Canal MIDI: {channel} v",
+        "As recorded" => "Como se grabó",
+        "The MIDI channel the notes are sent on; with MPE, each note bends and swells by itself" => {
+            "El canal MIDI por el que se envían las notas; con MPE, cada nota se desafina y crece por sí misma"
+        }
         "Presets v" => "Presets v",
         "Previous" => "Anterior",
         "Print Score..." => "Imprimir partitura...",

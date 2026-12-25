@@ -1,6 +1,7 @@
 //! `ClapPlugin`: a loaded CLAP instance behind the safe `soundcraft_dsp::Plugin` trait.
 
 use crate::ffi::{EVENT_CAP, Event, GuiLink, Instance, NotePort, PortBuffers, ProcessInput, key_port, main_port};
+use clap_sys::events::{CLAP_NOTE_EXPRESSION_BRIGHTNESS, CLAP_NOTE_EXPRESSION_PRESSURE, CLAP_NOTE_EXPRESSION_TUNING};
 use clap_sys::ext::note_ports::{CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI};
 use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport};
 use std::sync::Arc;
@@ -53,7 +54,11 @@ pub struct ClapPlugin {
     notes: NoteMode,
     /// The note port takes raw MIDI (controllers, pitch bend, program changes).
     midi_in: bool,
-    held: [bool; 128],
+    /// Keys down, bit `n` for channel `n`.
+    held: Held,
+    /// The notes come as MPE has them ([`Plugin::set_mpe`]), and what bend, CC 74 and pressure are on each channel.
+    mpe: bool,
+    fingers: [[f64; 3]; 16],
     channels: usize,
     max_block: usize,
     /// The latency of the last block played, read during its turn: a restart right after the block
@@ -83,7 +88,9 @@ impl ClapPlugin {
             out_main: None,
             notes: NoteMode::None,
             midi_in: false,
-            held: [false; 128],
+            held: [0; 128],
+            mpe: false,
+            fingers: [AT_REST; 16],
             channels: 2,
             max_block: 0,
             latency: 0,
@@ -104,6 +111,11 @@ impl ClapPlugin {
         self.queue.retain(|e| !matches!(e, Event::Param { .. }));
     }
 
+    /// Whether what MPE says of single notes goes to the plugin as note expression.
+    fn shapes_notes(&self) -> bool {
+        self.mpe && self.notes == NoteMode::Clap
+    }
+
     /// Queues an event other than a note release; see [`push_event`]. A note played while the plugin is off
     /// is dropped here: it is not to sound once the plugin is back.
     fn push(&mut self, e: Event) {
@@ -112,6 +124,22 @@ impl ClapPlugin {
         }
         push_event(&mut self.queue, e, false);
     }
+}
+
+/// Bend (-1 to 1), CC 74 and pressure of a finger that does nothing.
+const AT_REST: [f64; 3] = [0.0, 64.0 / 127.0, 0.0];
+
+/// How far the full pitch bend of a note's own channel goes in MPE.
+const MPE_BEND_SEMITONES: f64 = 48.0;
+
+/// The expression of a note whose finger's bend, CC 74 or pressure (`which`) is now at `at`.
+fn shape(time: u32, channel: u8, key: u8, which: usize, at: f64) -> Event {
+    let (kind, value) = match which {
+        0 => (CLAP_NOTE_EXPRESSION_TUNING, at * MPE_BEND_SEMITONES),
+        1 => (CLAP_NOTE_EXPRESSION_BRIGHTNESS, at),
+        _ => (CLAP_NOTE_EXPRESSION_PRESSURE, at),
+    };
+    Event::Expression { time, channel, key, kind, value }
 }
 
 /// Inserts keeping the queue time-sorted; drops the event when the queue is full (never
@@ -151,22 +179,34 @@ fn starts_note(e: &Event) -> bool {
     }
 }
 
+/// The channels each key is down on, bit `n` for channel `n`.
+type Held = [u16; 128];
+
+fn is_held(held: &Held, channel: u8, key: u8) -> bool {
+    held.get(usize::from(key)).is_some_and(|h| h & (1 << (channel & 15)) != 0)
+}
+
+fn let_go(held: &mut Held, channel: u8, key: u8) {
+    if let Some(h) = held.get_mut(usize::from(key)) {
+        *h &= !(1 << (channel & 15));
+    }
+}
+
 /// Queues the release of `key` at `time`. The key stays held when the queue has no room, so a
 /// later reset still releases it (#1464).
-fn queue_release(queue: &mut Vec<Event>, held: &mut [bool; 128], notes: NoteMode, time: u32, key: u8) {
-    if let Some(e) = release_event(notes, time, key)
+fn queue_release(queue: &mut Vec<Event>, held: &mut Held, notes: NoteMode, time: u32, channel: u8, key: u8) {
+    if let Some(e) = release_event(notes, time, channel, key)
         && push_event(queue, e, true)
-        && let Some(h) = held.get_mut(usize::from(key))
     {
-        *h = false;
+        let_go(held, channel, key);
     }
 }
 
 /// The release of `key` in the note port's dialect (`None` without a note port).
-fn release_event(notes: NoteMode, time: u32, key: u8) -> Option<Event> {
+fn release_event(notes: NoteMode, time: u32, channel: u8, key: u8) -> Option<Event> {
     match notes {
-        NoteMode::Clap => Some(Event::NoteOff { time, key }),
-        NoteMode::Midi => Some(Event::Midi { time, data: [0x80, key, 0] }),
+        NoteMode::Clap => Some(Event::NoteOff { time, channel, key }),
+        NoteMode::Midi => Some(Event::Midi { time, data: [0x80 | channel, key, 0] }),
         NoteMode::None => None,
     }
 }
@@ -174,29 +214,25 @@ fn release_event(notes: NoteMode, time: u32, key: u8) -> Option<Event> {
 /// The queue after a reset: [`keep_releases`], then a release at the start of the next block for
 /// every key still `held` that has none yet, so each key is released once. Clears `held`.
 ///
-/// It never runs out of room: events other than `note_off` releases fill at most
+/// It never runs out of room for the keys of one channel: events other than `note_off` releases fill at most
 /// `capacity - RELEASE_RESERVE` slots, and the releases left are one per key.
-fn release_on_reset(queue: &mut Vec<Event>, held: &mut [bool; 128], notes: NoteMode) {
+fn release_on_reset(queue: &mut Vec<Event>, held: &mut Held, notes: NoteMode) {
     keep_releases(queue);
     for e in queue.iter() {
-        let key = match *e {
-            Event::NoteOff { key, .. } => Some(key),
-            // Channel 1, where `note_off` sends them.
-            Event::Midi { data: [status, key, velocity], .. } if status & 0x0F == 0 && is_midi_note_off(status, velocity) => Some(key),
-            _ => None,
-        };
-        if let Some(h) = key.and_then(|k| held.get_mut(usize::from(k))) {
-            *h = false;
+        match *e {
+            Event::NoteOff { channel, key, .. } => let_go(held, channel, key),
+            Event::Midi { data: [status, key, velocity], .. } if is_midi_note_off(status, velocity) => let_go(held, status & 0x0F, key),
+            _ => {}
         }
     }
     for key in 0..128u8 {
-        if held.get(usize::from(key)).copied().unwrap_or(false)
-            && let Some(e) = release_event(notes, 0, key)
-        {
-            let _ = push_event(queue, e, true);
+        for channel in (0..16u8).filter(|c| is_held(held, *c, key)) {
+            if let Some(e) = release_event(notes, 0, channel, key) {
+                let _ = push_event(queue, e, true);
+            }
         }
     }
-    *held = [false; 128];
+    *held = [0; 128];
 }
 
 /// What a reset keeps of the pending events: parameter changes, and the releases (CLAP note-offs
@@ -204,11 +240,11 @@ fn release_on_reset(queue: &mut Vec<Event>, held: &mut [bool; 128], notes: NoteM
 /// and other MIDI belong to the position being left. One release per key leaves room in the queue
 /// for `all_notes_off`.
 fn keep_releases(queue: &mut Vec<Event>) {
-    let mut clap_off = [false; 128];
+    let mut clap_off = [[false; 128]; 16];
     let mut midi_off = [[false; 128]; 16];
     queue.retain(|e| match *e {
         Event::Param { .. } => true,
-        Event::NoteOff { key, .. } => first_release(clap_off.get_mut(usize::from(key))),
+        Event::NoteOff { channel, key, .. } => first_release(clap_off.get_mut(usize::from(channel & 0x0F)).and_then(|c| c.get_mut(usize::from(key)))),
         Event::Midi { data: [status, key, velocity], .. } if is_midi_note_off(status, velocity) => {
             first_release(midi_off.get_mut(usize::from(status & 0x0F)).and_then(|c| c.get_mut(usize::from(key))))
         }
@@ -359,6 +395,7 @@ impl Plugin for ClapPlugin {
 
     fn reset(&mut self) {
         self.inst.reset();
+        self.fingers = [AT_REST; 16];
         // Keep pending releases and release whatever is still held: CLAP asks `reset` to kill
         // voices, but some plugins' doesn't (Surge XT's), and they would sound on with nothing
         // left to release them (#1464).
@@ -435,40 +472,90 @@ impl Plugin for ClapPlugin {
         self.transport = Some(*transport);
     }
 
+    fn midi_channels(&self) -> u8 {
+        if self.notes == NoteMode::None { 1 } else { 16 }
+    }
+
+    fn set_mpe(&mut self, on: bool) {
+        self.mpe = on;
+    }
+
     fn note_on(&mut self, offset: usize, note: u8, velocity: u8) {
-        if note > 127 {
-            return;
-        }
-        let time = u32::try_from(offset).unwrap_or(u32::MAX);
-        let vel = velocity.min(127);
-        match self.notes {
-            NoteMode::Clap => self.push(Event::NoteOn { time, key: note, velocity: f64::from(vel) / 127.0 }),
-            NoteMode::Midi => self.push(Event::Midi { time, data: [0x90, note, vel] }),
-            NoteMode::None => return,
-        }
-        if let Some(h) = self.held.get_mut(note as usize) {
-            *h = true;
-        }
+        self.note_on_channel(offset, 0, note, velocity);
     }
 
     fn note_off(&mut self, offset: usize, note: u8) {
+        self.note_off_channel(offset, 0, note);
+    }
+
+    fn note_on_channel(&mut self, offset: usize, channel: u8, note: u8, velocity: u8) {
+        if note > 127 {
+            return;
+        }
+        let (time, channel) = (u32::try_from(offset).unwrap_or(u32::MAX), channel & 15);
+        let vel = velocity.min(127);
+        match self.notes {
+            NoteMode::Clap => self.push(Event::NoteOn { time, channel, key: note, velocity: f64::from(vel) / 127.0 }),
+            NoteMode::Midi => self.push(Event::Midi { time, data: [0x90 | channel, note, vel] }),
+            NoteMode::None => return,
+        }
+        if let Some(h) = self.held.get_mut(note as usize) {
+            *h |= 1 << channel;
+        }
+        if self.shapes_notes() && channel > 0 {
+            // What the finger did before it touched the key is the note's from its start.
+            let now = self.fingers.get(usize::from(channel)).copied().unwrap_or(AT_REST);
+            for (which, (at, _)) in now.into_iter().zip(AT_REST).enumerate().filter(|(_, (at, rest))| at != rest) {
+                self.push(shape(time, channel, note, which, at));
+            }
+        }
+    }
+
+    fn note_off_channel(&mut self, offset: usize, channel: u8, note: u8) {
         if note > 127 {
             return;
         }
         let time = u32::try_from(offset).unwrap_or(u32::MAX);
-        queue_release(&mut self.queue, &mut self.held, self.notes, time, note);
+        queue_release(&mut self.queue, &mut self.held, self.notes, time, channel & 15, note);
     }
 
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {
-        if self.midi_in {
-            self.push(Event::Midi { time: u32::try_from(offset).unwrap_or(u32::MAX), data: msg });
+        let time = u32::try_from(offset).unwrap_or(u32::MAX);
+        let channel = msg[0] & 15;
+        let (d1, d2) = (msg[1] & 0x7F, msg[2] & 0x7F);
+        // With MPE, channel 1 is for all the notes and the others for one each.
+        if self.shapes_notes() && channel > 0 {
+            let moved = match (msg[0] & 0xF0, d1) {
+                (0xE0, _) => (0, (f64::from(u16::from(d2) << 7 | u16::from(d1)) - 8192.0) / 8192.0),
+                (0xB0, 74) => (1, f64::from(d2) / 127.0),
+                (0xD0, _) => (2, f64::from(d1) / 127.0),
+                (0xB0, 121) => {
+                    if let Some(f) = self.fingers.get_mut(usize::from(channel)) {
+                        *f = AT_REST;
+                    }
+                    return;
+                }
+                _ => return,
+            };
+            if let Some(f) = self.fingers.get_mut(usize::from(channel)).and_then(|f| f.get_mut(moved.0)) {
+                *f = moved.1;
+            }
+            for key in 0..128u8 {
+                if is_held(&self.held, channel, key) {
+                    self.push(shape(time, channel, key, moved.0, moved.1));
+                }
+            }
+        } else if self.midi_in {
+            self.push(Event::Midi { time, data: msg });
         }
     }
 
     fn all_notes_off(&mut self) {
         for k in 0..128u8 {
-            if self.held.get(k as usize).copied().unwrap_or(false) {
-                self.note_off(0, k);
+            for c in 0..16u8 {
+                if is_held(&self.held, c, k) {
+                    self.note_off_channel(0, c, k);
+                }
             }
         }
     }
@@ -679,14 +766,14 @@ mod tests {
             assert_eq!(queue.len(), EVENT_CAP - RELEASE_RESERVE - NOTE_HEADROOM);
             for key in 0..NOTE_HEADROOM as u8 {
                 let e = if notes == NoteMode::Clap {
-                    Event::NoteOn { time: 1, key, velocity: 1.0 }
+                    Event::NoteOn { time: 1, channel: 0, key, velocity: 1.0 }
                 } else {
                     Event::Midi { time: 1, data: [0x90, key, 127] }
                 };
                 assert!(push_event(&mut queue, e, false), "{notes:?}: note {key} survives the parameter burst");
             }
             for key in 0..RELEASE_RESERVE as u8 {
-                assert!(push_event(&mut queue, release_event(notes, 2, key).unwrap(), true), "{notes:?}: release {key}");
+                assert!(push_event(&mut queue, release_event(notes, 2, 0, key).unwrap(), true), "{notes:?}: release {key}");
             }
             assert_eq!(queue.len(), EVENT_CAP);
             assert_eq!(queue_param(&mut queue, 0, 0.75), ParamAdmission::Accepted);
@@ -704,16 +791,16 @@ mod tests {
         for count in [769, 896, 4096] {
             let mut queue = Vec::with_capacity(offline_event_capacity(count));
             for key in 0..RELEASE_RESERVE as u8 {
-                assert!(push_event(&mut queue, release_event(NoteMode::Clap, 0, key).unwrap(), true));
+                assert!(push_event(&mut queue, release_event(NoteMode::Clap, 0, 0, key).unwrap(), true));
             }
             for id in 0..count as u32 {
                 assert_eq!(queue_param(&mut queue, id, 0.125), ParamAdmission::Accepted);
             }
             for key in 0..NOTE_HEADROOM as u8 {
-                assert!(push_event(&mut queue, Event::NoteOn { time: 0, key, velocity: 1.0 }, false));
+                assert!(push_event(&mut queue, Event::NoteOn { time: 0, channel: 0, key, velocity: 1.0 }, false));
             }
             for key in 0..RELEASE_RESERVE as u8 {
-                assert!(push_event(&mut queue, release_event(NoteMode::Clap, 0, key).unwrap(), true));
+                assert!(push_event(&mut queue, release_event(NoteMode::Clap, 0, 0, key).unwrap(), true));
             }
             assert_eq!(queue.iter().filter(|e| matches!(e, Event::Param { .. })).count(), count);
         }
@@ -725,10 +812,10 @@ mod tests {
     fn reset_keeps_params_and_one_release_per_key() {
         let mut q = vec![
             Event::Param { time: 0, id: 4, value: 0.5 },
-            Event::NoteOn { time: 3, key: 60, velocity: 1.0 },
-            Event::NoteOff { time: 5, key: 60 },
-            Event::NoteOff { time: 9, key: 60 },
-            Event::NoteOff { time: 12, key: 64 },
+            Event::NoteOn { time: 3, channel: 0, key: 60, velocity: 1.0 },
+            Event::NoteOff { time: 5, channel: 0, key: 60 },
+            Event::NoteOff { time: 9, channel: 0, key: 60 },
+            Event::NoteOff { time: 12, channel: 0, key: 64 },
             Event::Midi { time: 20, data: [0x90, 62, 90] },
             Event::Midi { time: 21, data: [0xB0, 64, 127] },
             Event::Midi { time: 22, data: [0x80, 62, 0] },
@@ -742,8 +829,8 @@ mod tests {
             q,
             vec![
                 Event::Param { time: 0, id: 4, value: 0.5 },
-                Event::NoteOff { time: 0, key: 60 },
-                Event::NoteOff { time: 0, key: 64 },
+                Event::NoteOff { time: 0, channel: 0, key: 60 },
+                Event::NoteOff { time: 0, channel: 0, key: 64 },
                 Event::Midi { time: 0, data: [0x80, 62, 0] },
                 Event::Midi { time: 0, data: [0x83, 62, 0] },
                 Event::Midi { time: 0, data: [0x91, 67, 0] },
@@ -763,14 +850,14 @@ mod tests {
             assert_eq!(q.len(), EVENT_CAP - RELEASE_RESERVE, "parameter changes leave the reserve free");
             // Keys 0..4 already have a release queued, and are held again after it.
             for key in 0..4u8 {
-                let _ = push_event(&mut q, release_event(notes, 7, key).unwrap(), true);
+                let _ = push_event(&mut q, release_event(notes, 7, 0, key).unwrap(), true);
             }
-            let mut held = [true; 128];
+            let mut held = [1; 128];
             release_on_reset(&mut q, &mut held, notes);
-            assert_eq!(held, [false; 128]);
+            assert_eq!(held, [0; 128]);
             assert_eq!(q.iter().filter(|e| matches!(e, Event::Param { .. })).count(), EVENT_CAP - RELEASE_RESERVE, "{notes:?}");
             for key in 0..128u8 {
-                let want = release_event(notes, 0, key).unwrap();
+                let want = release_event(notes, 0, 0, key).unwrap();
                 assert_eq!(q.iter().filter(|e| **e == want).count(), 1, "{notes:?}: key {key} is released once");
             }
             assert_eq!(q.len(), EVENT_CAP);
@@ -784,25 +871,25 @@ mod tests {
     fn a_release_the_full_queue_drops_is_sent_by_the_next_reset() {
         for notes in [NoteMode::Clap, NoteMode::Midi] {
             let mut q = Vec::with_capacity(EVENT_CAP);
-            let mut held = [false; 128];
+            let mut held = [0; 128];
             for id in 0..EVENT_CAP as u32 {
                 let _ = push_event(&mut q, Event::Param { time: 0, id, value: 0.0 }, false);
             }
             // Key 0 pressed and released over and over fills the reserve with its releases.
             for t in 0..RELEASE_RESERVE as u32 {
-                held[0] = true;
-                queue_release(&mut q, &mut held, notes, t, 0);
+                held[0] = 1;
+                queue_release(&mut q, &mut held, notes, t, 0, 0);
             }
             assert_eq!(q.len(), EVENT_CAP, "{notes:?}: the queue is full");
-            held[5] = true;
-            queue_release(&mut q, &mut held, notes, 0, 5);
-            assert!(held[5], "{notes:?}: a release that was not queued leaves its key held");
+            held[5] = 1;
+            queue_release(&mut q, &mut held, notes, 0, 0, 5);
+            assert!(held[5] == 1, "{notes:?}: a release that was not queued leaves its key held");
             release_on_reset(&mut q, &mut held, notes);
             for key in [0u8, 5] {
-                let want = release_event(notes, 0, key).unwrap();
+                let want = release_event(notes, 0, 0, key).unwrap();
                 assert_eq!(q.iter().filter(|e| **e == want).count(), 1, "{notes:?}: key {key} is released once");
             }
-            assert_eq!(held, [false; 128]);
+            assert_eq!(held, [0; 128]);
         }
     }
 
@@ -811,10 +898,30 @@ mod tests {
     fn reset_keeps_room_to_release_every_held_key() {
         let mut q = Vec::with_capacity(EVENT_CAP);
         for i in 0..EVENT_CAP {
-            q.push(Event::NoteOff { time: i as u32, key: (i % 4) as u8 });
+            q.push(Event::NoteOff { time: i as u32, channel: 0, key: (i % 4) as u8 });
         }
         keep_releases(&mut q);
-        let want: Vec<Event> = (0..4u8).map(|key| Event::NoteOff { time: 0, key }).collect();
+        let want: Vec<Event> = (0..4u8).map(|key| Event::NoteOff { time: 0, channel: 0, key }).collect();
         assert_eq!(q, want, "one release per key remains");
+    }
+
+    /// One pitch held on two channels is two notes, each released on its own channel, once.
+    #[test]
+    fn a_reset_releases_each_channel_of_a_key() {
+        let mut queue = Vec::with_capacity(EVENT_CAP);
+        let mut held: Held = [0; 128];
+        held[60] = 1 | 1 << 5;
+        queue_release(&mut queue, &mut held, NoteMode::Clap, 9, 5, 60);
+        assert_eq!(held[60], 1);
+        release_on_reset(&mut queue, &mut held, NoteMode::Clap);
+        assert_eq!(queue, [Event::NoteOff { time: 0, channel: 5, key: 60 }, Event::NoteOff { time: 0, channel: 0, key: 60 }]);
+        assert_eq!(held, [0; 128]);
+    }
+
+    /// A bend of an MPE channel is so many semitones of its note.
+    #[test]
+    fn a_finger_becomes_the_expression_of_its_note() {
+        let bend = shape(3, 2, 60, 0, 0.25);
+        assert_eq!(bend, Event::Expression { time: 3, channel: 2, key: 60, kind: CLAP_NOTE_EXPRESSION_TUNING, value: 12.0 });
     }
 }

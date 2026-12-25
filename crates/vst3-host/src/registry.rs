@@ -1,6 +1,8 @@
 //! The process-wide VST3 registry: scan cache, leaked `PluginInfo`s, instantiation.
 
-use crate::ffi::{ARA_CATEGORY, Bundle, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, RawParam, on_main_thread};
+use crate::ffi::{
+    ARA_CATEGORY, Bundle, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_PROGRAM, PARAM_READ_ONLY, RawParam, on_main_thread,
+};
 use crate::plugin::Vst3Plugin;
 use crate::scan as paths;
 use crate::{AUDIO_MODULE_CLASS, Vst3Descriptor, Vst3Error, parse_id};
@@ -1004,8 +1006,9 @@ fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
 /// Builds and leaks the `PluginInfo` for one plugin type. Called once per id (cached), or twice
 /// when the first build was off the main thread and had choice labels to read (`provisional`).
 fn build_info(d: &Vst3Descriptor, inst: &Instance) -> &'static PluginInfo {
-    let params: Vec<ParamInfo> =
-        inst.params().iter().filter(|p| p.flags & (PARAM_HIDDEN | PARAM_READ_ONLY | PARAM_BYPASS) == 0).map(|p| param_info(inst, p)).collect();
+    // A hidden parameter that selects a program is still what the program menu sets.
+    let shown = |p: &&RawParam| p.flags & (PARAM_READ_ONLY | PARAM_BYPASS) == 0 && (p.flags & PARAM_HIDDEN == 0 || p.flags & PARAM_PROGRAM != 0);
+    let params: Vec<ParamInfo> = inst.params().iter().filter(shown).map(|p| param_info(inst, p)).collect();
     let short: String = d.name.chars().take(8).collect();
     Box::leak(Box::new(PluginInfo {
         id: leak(d.id.clone()),

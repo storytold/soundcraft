@@ -873,6 +873,11 @@ impl Player {
         self.side().editors.get(&(track, slot)).is_some_and(|editor| editor.has_window())
     }
 
+    /// The programs of the plugin in this slot, when it says which it has. Main thread only.
+    pub fn program_lists(&self, track: TrackId, slot: usize) -> Arc<[soundcraft_dsp::ProgramList]> {
+        self.side().editors.get_mut(&(track, slot)).map(|e| e.program_lists()).unwrap_or_default()
+    }
+
     /// Gives a slot this editor in place of its instance's own, for tests driving a fake one (an
     /// editor that can't open here, say). Main thread only.
     #[doc(hidden)]

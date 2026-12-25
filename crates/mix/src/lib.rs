@@ -99,7 +99,7 @@ pub use key::{KeySource, can_listen, is_key_param, key_source, makes_a_loop, set
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{
     AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,
-    MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input,
+    MONITOR_ARMED_INPUT, MPE_CHANNEL, MidiPorts, midi_channel_key, midi_port_bit, midi_thru, monitors_armed_input,
 };
 pub use meter::{Late, Loudness, StripMeter};
 pub use midi::{delayed_tick, rtp_delay};
@@ -246,6 +246,8 @@ pub struct MixEngine {
     pub audition_lost: bool,
     /// Transport stopped: only monitored inputs sound (no clips).
     pub monitor_only: bool,
+    /// The loop playback goes round, set by the audio host.
+    pub looped: Option<Range>,
     /// Recording: plug-ins see a recording transport. Input-monitored tracks hear their input;
     /// record-armed tracks do too with Options > Monitor Input on Record-Enabled Tracks, and are
     /// silent where they record with it off (see `punch`).
@@ -329,6 +331,7 @@ impl MixEngine {
             audition: Vec::new(),
             audition_lost: false,
             monitor_only: false,
+            looped: None,
             recording: false,
             punch: None,
             metronome: false,
@@ -814,7 +817,7 @@ impl MixEngine {
             }
         }
         let busses = std::mem::take(&mut self.busses);
-        let live_in = self.live_input(armed_input);
+        let live_in = self.live_input(s, armed_input);
         let wave = |(i, _): &(usize, Strip)| self.plan.waves.get(*i).copied().unwrap_or(0);
         let mut from = 0;
         while let Some(now) = work.get(from).map(wave) {
@@ -876,8 +879,14 @@ impl MixEngine {
         }
     }
 
+    /// The loop plugins are told about: the one that plays, or, stopped, the one that playback would go round.
+    fn cycle(&self, s: &Session) -> Option<Range> {
+        let next = (self.monitor_only && s.edit.loop_playback).then_some(s.edit.selection);
+        self.looped.or(next).filter(|r| r.end > r.start)
+    }
+
     /// The live audio and MIDI input of the block.
-    fn live_input(&self, armed_input: ArmedInput) -> LiveInput<'_> {
+    fn live_input(&self, s: &Session, armed_input: ArmedInput) -> LiveInput<'_> {
         LiveInput {
             input: &self.input,
             midi: &self.midi,
@@ -887,6 +896,7 @@ impl MixEngine {
             audition_lost: self.audition_lost,
             monitor_only: self.monitor_only,
             recording: self.recording,
+            cycle: self.cycle(s),
             armed_input,
             ghosts: &self.ghost_busses,
         }
@@ -1052,7 +1062,7 @@ impl MixEngine {
                 st.lfe.prepare(t.mixer.sends.len(), self.max_block);
             }
             key::feed_late(s, &mut st, &self.heard(), frames);
-            let live_in = self.live_input(armed_input);
+            let live_in = self.live_input(s, armed_input);
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
             let ch = st.buf.len();
             let target = self.target(self.plan.level.get(i).copied().unwrap_or(0));
@@ -1081,7 +1091,7 @@ impl MixEngine {
     fn render_masters(&mut self, s: &Session, blk: Block) {
         let Block { pos, frames, .. } = blk;
         // Master faders process the main mix.
-        let transport = transport_at(s, pos, !self.monitor_only, self.recording);
+        let transport = transport_at(s, pos, !self.monitor_only, self.recording, self.cycle(s));
         // The tracks and Aux returns in the main mix wait for the slowest.
         let mut age = send_automation::SignalAge::Known(0).delayed(self.track_latency + self.aux_latency);
         for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {

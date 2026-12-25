@@ -447,6 +447,23 @@ impl EditorLink {
         v.is_finite().then(|| v.clamp(0.0, 1.0))
     }
 
+    /// What the plugin does with MIDI now. Main thread only (`None` elsewhere, and once the instance is gone).
+    pub fn midi_map(&self) -> Option<super::midi_map::MidiMap> {
+        if !window::on_main_thread() {
+            return None;
+        }
+        let g = self.lock();
+        g.component.as_ref().map(|c| super::midi_map::MidiMap::read(c, g.controller.as_ref()))
+    }
+
+    /// The plugin's programs. Main thread only (`None` elsewhere, and once the instance is gone).
+    pub fn program_lists(&self) -> Option<Arc<[soundcraft_dsp::ProgramList]>> {
+        if !window::on_main_thread() {
+            return None;
+        }
+        self.lock().controller.as_ref().map(super::midi_map::program_lists)
+    }
+
     /// The plugin's own text for a normalized value (`getParamStringByValue`). Main thread only
     /// (`None` elsewhere, and once the instance is gone).
     pub fn value_text(&self, id: u32, n: f64) -> Option<String> {

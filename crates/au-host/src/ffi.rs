@@ -183,6 +183,9 @@ struct HostTime {
     tempo: AtomicU64,
     quarters: AtomicU64,
     bar_start: AtomicU64,
+    /// The loop in quarter notes, when looping is on.
+    cycling: AtomicBool,
+    cycle: [AtomicU64; 2],
     numerator: AtomicU32,
     denominator: AtomicU32,
     sample_rate: AtomicU64,
@@ -198,6 +201,8 @@ impl HostTime {
             tempo: AtomicU64::new(120f64.to_bits()),
             quarters: AtomicU64::new(0),
             bar_start: AtomicU64::new(0),
+            cycling: AtomicBool::new(false),
+            cycle: [AtomicU64::new(0), AtomicU64::new(0)],
             numerator: AtomicU32::new(4),
             denominator: AtomicU32::new(4),
             sample_rate: AtomicU64::new(48_000f64.to_bits()),
@@ -213,6 +218,9 @@ impl HostTime {
         self.tempo.store(t.tempo.to_bits(), Ordering::Relaxed);
         self.quarters.store(t.quarters.to_bits(), Ordering::Relaxed);
         self.bar_start.store(t.bar_start.to_bits(), Ordering::Relaxed);
+        self.cycling.store(t.cycle.is_some(), Ordering::Relaxed);
+        let (start, end) = t.cycle.unwrap_or_default().quarters;
+        self.cycle.iter().zip([start, end]).for_each(|(a, q)| a.store(q.to_bits(), Ordering::Relaxed));
         self.numerator.store(t.numerator, Ordering::Relaxed);
         self.denominator.store(t.denominator, Ordering::Relaxed);
     }
@@ -286,9 +294,10 @@ unsafe extern "C" fn transport_state2(
         put(recording, u8::from(t.recording.load(Ordering::Relaxed)));
         put(changed, u8::from(t.changed.swap(false, Ordering::Relaxed)));
         put(sample, t.samples.load(Ordering::Relaxed) as f64);
-        put(cycling, 0);
-        put(cycle_start, 0.0);
-        put(cycle_end, 0.0);
+        put(cycling, u8::from(t.cycling.load(Ordering::Relaxed)));
+        let [start, end] = &t.cycle;
+        put(cycle_start, f64::from_bits(start.load(Ordering::Relaxed)));
+        put(cycle_end, f64::from_bits(end.load(Ordering::Relaxed)));
     }
     0
 }
@@ -1900,9 +1909,9 @@ mod tests {
         let mut sampler = Instance::new(code(*b"aumu"), code(*b"samp"), code(*b"appl"), false).expect("AUSampler ships with macOS");
         assert_eq!(offline(&sampler), Some(0));
         assert!(sampler.set_offline(true));
-        sampler.configure(48_000.0, 512, 2).unwrap();
+        sampler.configure(48_000.0, 512, 2, false).unwrap();
         assert_eq!(offline(&sampler), Some(1));
-        sampler.configure(44_100.0, 256, 2).unwrap();
+        sampler.configure(44_100.0, 256, 2, false).unwrap();
         assert_eq!(offline(&sampler), Some(1), "told again when the unit is re-initialized");
         assert!(sampler.set_offline(false));
         assert_eq!(offline(&sampler), Some(0));
@@ -1923,7 +1932,16 @@ mod tests {
     #[test]
     fn host_callbacks_report_the_transport() {
         let time = HostTime::new();
-        time.set(&Transport { playing: true, tempo: 120.0, numerator: 3, denominator: 4, samples: 48_000, quarters: 2.25, ..Transport::default() });
+        time.set(&Transport {
+            playing: true,
+            tempo: 120.0,
+            numerator: 3,
+            denominator: 4,
+            samples: 48_000,
+            quarters: 2.25,
+            cycle: Some(soundcraft_dsp::Cycle { quarters: (1.0, 5.0), ..Default::default() }),
+            ..Transport::default()
+        });
         let user = ptr::from_ref(&time).cast_mut().cast::<c_void>();
         let (mut beat, mut tempo) = (0.0, 0.0);
         // SAFETY: `user` points at a live `HostTime`; the out-pointers are locals.

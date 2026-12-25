@@ -1,11 +1,12 @@
 use super::editor::EditorLink;
 use super::host::HostContext;
+use super::midi_map::MidiMap;
 use super::module::Bundle;
 use super::process::{BusBuffers, EventList, MemoryStream, NoteEvent, ParamChanges};
 use super::{
-    Arc, ComPtr, ComWrapper, EVENT_CAP, IAudioProcessorTrait, IComponentTrait, IConnectionPointTrait, IEditControllerTrait, IMidiMappingTrait,
-    IPluginBaseTrait, MAX_BUS_CHANNELS, MAX_BUSES, MAX_PARAMS, MAX_STATE_BYTES, Mutex, Ordering, PARAM_QUEUE_CAP, PITCH_BEND, QUEUE_POINTS,
-    STATE_MAGIC, Transport, Vst3Error, ok, read_c16, sb, sv,
+    Arc, ComPtr, ComWrapper, EVENT_CAP, IAudioProcessorTrait, IComponentTrait, IConnectionPointTrait, IEditControllerTrait, IPluginBaseTrait,
+    MAX_BUS_CHANNELS, MAX_BUSES, MAX_PARAMS, MAX_STATE_BYTES, Mutex, Ordering, PARAM_QUEUE_CAP, PITCH_BEND, QUEUE_POINTS, STATE_MAGIC, Transport,
+    Vst3Error, ok, read_c16, sb, sv,
 };
 
 // ---- instances -----------------------------------------------------------------------------
@@ -21,6 +22,8 @@ pub(crate) struct RawParam {
     pub flags: i32,
 }
 
+/// Selects a program (`kIsProgramChange`).
+pub(crate) const PARAM_PROGRAM: i32 = sv::ParameterInfo_::ParameterFlags_::kIsProgramChange as i32;
 pub(crate) const PARAM_HIDDEN: i32 = sv::ParameterInfo_::ParameterFlags_::kIsHidden;
 
 pub(crate) const PARAM_READ_ONLY: i32 = sv::ParameterInfo_::ParameterFlags_::kIsReadOnly;
@@ -47,7 +50,7 @@ fn dir_name(dir: sv::BusDirections) -> &'static str {
 
 pub(super) fn apply_transport(c: &mut sv::ProcessContext, t: &Transport) {
     use sv::ProcessContext_::StatesAndFlags_::{
-        kBarPositionValid, kContTimeValid, kPlaying, kProjectTimeMusicValid, kRecording, kTempoValid, kTimeSigValid,
+        kBarPositionValid, kContTimeValid, kCycleActive, kCycleValid, kPlaying, kProjectTimeMusicValid, kRecording, kTempoValid, kTimeSigValid,
     };
     let mut state = kTempoValid | kTimeSigValid | kProjectTimeMusicValid | kBarPositionValid | kContTimeValid;
     if t.playing {
@@ -55,6 +58,10 @@ pub(super) fn apply_transport(c: &mut sv::ProcessContext, t: &Transport) {
     }
     if t.recording {
         state |= kRecording;
+    }
+    if let Some(cycle) = t.cycle {
+        state |= kCycleValid | kCycleActive;
+        (c.cycleStartMusic, c.cycleEndMusic) = cycle.quarters;
     }
     // The flag constants are the C default enum type: i32 on Windows, u32 elsewhere.
     #[allow(clippy::unnecessary_cast)]
@@ -223,18 +230,9 @@ impl Instance {
         v.is_finite().then(|| v.clamp(0.0, 1.0))
     }
 
-    /// The parameter each MIDI controller drives on channel 1 (`IMidiMapping`), indexed by VST3's
-    /// controller numbers: CCs 0–127, then [`AFTERTOUCH`] and [`PITCH_BEND`]. Main thread only.
-    pub fn midi_mapping(&self) -> Vec<Option<u32>> {
-        let Some(m) = self.controller.as_ref().and_then(|c| c.cast::<sv::IMidiMapping>()) else { return Vec::new() };
-        (0..=PITCH_BEND)
-            .map(|n| {
-                let mut id: sv::ParamID = 0;
-                let n = i16::try_from(n).unwrap_or(0);
-                // SAFETY: valid mapping interface on the main thread; `id` is a local.
-                ok(unsafe { m.getMidiControllerAssignment(0, 0, n, &mut id) }).then_some(id)
-            })
-            .collect()
+    /// What the plugin does with MIDI. Main thread only.
+    pub fn midi_map(&self) -> MidiMap {
+        MidiMap::read(&self.component, self.controller.as_ref())
     }
 
     pub fn value_text(&self, id: u32, normalized: f64) -> Option<String> {

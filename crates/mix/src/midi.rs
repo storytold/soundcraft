@@ -1,5 +1,5 @@
 use super::clips::Key;
-use super::live_midi::LiveNotes;
+use super::live_midi::{ChannelRoute, LiveNotes, SentControls, Voice};
 use super::strip::{HELD_NOTES, PluginSlot, Strip};
 use super::{ClipContent, CtrlKind, Range, SampleSource, Samples, Session, SourceAudio, Track};
 use std::sync::Arc;
@@ -49,11 +49,12 @@ pub(crate) fn schedule_notes(
     pos: Samples,
     frames: usize,
     inst: &mut PluginSlot,
-    held: &mut Vec<u8>,
+    held: &mut Vec<Voice>,
     live: &mut LiveNotes,
     chase: bool,
 ) {
     let sr = s.sample_rate;
+    let route = live.route();
     // MIDI Track Offsets: the track's notes sound `offset` samples later (earlier if negative), so
     // the block looks that far back into the clips.
     let offset = midi_offset(s, t);
@@ -122,7 +123,7 @@ pub(crate) fn schedule_notes(
                     }
                     let at = s.tempo.tick_to_samples(base.saturating_add(tick), sr);
                     if at >= pos && at < end && at < clip.end() {
-                        inst.plugin.midi(usize::try_from(at - pos).unwrap_or(0), ctrl_message(c.kind, c.value, dp));
+                        inst.plugin.midi(usize::try_from(at - pos).unwrap_or(0), ctrl_message(route.map(c.channel), c.kind, c.value, dp));
                     }
                 }
                 continue;
@@ -147,56 +148,66 @@ pub(crate) fn schedule_notes(
                 // struck and released together in the note-on pass: its note-off cannot come
                 // first, or the note would stay held.
                 let instant = off <= on;
+                let voice = route.voice(n.channel, n.pitch);
                 let off_here = off >= pos && off < end;
                 if pass == 2 && ((on >= pos && on < end) || (chase && on < pos && off > pos)) {
                     let at = usize::try_from(on - pos).unwrap_or(0);
-                    inst.plugin.note_on(at, n.pitch, n.velocity);
+                    voice.on(inst.plugin.as_mut(), at, n.velocity);
                     if instant {
-                        if live.holds(n.pitch) {
-                            live.clip_off_held_back(n.pitch, at);
+                        if live.holds(voice) {
+                            live.clip_off_held_back(voice, at);
                         } else {
-                            inst.plugin.note_off(at, n.pitch);
+                            voice.off(inst.plugin.as_mut(), at);
                         }
-                    } else if !off_here && !held.contains(&n.pitch) && held.len() < HELD_NOTES {
+                    } else if !off_here && !held.contains(&voice) && held.len() < HELD_NOTES {
                         // A note that also ends in this block is not held past it.
-                        held.push(n.pitch);
+                        held.push(voice);
                     }
                 }
                 if pass == 0 && off_here && !instant {
                     let at = usize::try_from(off - pos).unwrap_or(0);
-                    if live.holds(n.pitch) {
-                        live.clip_off_held_back(n.pitch, at);
+                    if live.holds(voice) {
+                        live.clip_off_held_back(voice, at);
                     } else {
-                        inst.plugin.note_off(at, n.pitch);
+                        voice.off(inst.plugin.as_mut(), at);
                     }
-                    held.retain(|p| *p != n.pitch);
+                    held.retain(|p| *p != voice);
                 }
             }
         }
     }
 }
 
-/// A controller event as a MIDI 1.0 message on channel 1 (where the notes go), with `transpose`
+/// A controller event as a MIDI 1.0 message on `channel` (0 to 15), with `transpose`
 /// applied to a poly-pressure key.
-fn ctrl_message(kind: CtrlKind, value: i32, transpose: i64) -> [u8; 3] {
+fn ctrl_message(channel: u8, kind: CtrlKind, value: i32, transpose: i64) -> [u8; 3] {
     let v7 = value.clamp(0, 127) as u8;
     match kind {
-        CtrlKind::Cc(n) => [0xB0, n & 0x7F, v7],
+        CtrlKind::Cc(n) => [0xB0 | channel, n & 0x7F, v7],
         CtrlKind::PitchBend => {
             let v = value.saturating_add(8192).clamp(0, 16383);
-            [0xE0, (v & 0x7F) as u8, (v >> 7) as u8]
+            [0xE0 | channel, (v & 0x7F) as u8, (v >> 7) as u8]
         }
-        CtrlKind::ChannelPressure => [0xD0, v7, 0],
-        CtrlKind::PolyPressure(k) => [0xA0, (i64::from(k) + transpose).clamp(0, 127) as u8, v7],
-        CtrlKind::Program => [0xC0, v7, 0],
+        CtrlKind::ChannelPressure => [0xD0 | channel, v7, 0],
+        CtrlKind::PolyPressure(k) => [0xA0 | channel, (i64::from(k) + transpose).clamp(0, 127) as u8, v7],
+        CtrlKind::Program => [0xC0 | channel, v7, 0],
     }
 }
 
 /// Before an instrument plays from `pos`: reset its controllers, then send each one the last value
-/// it had on this track before `pos`. Returns the control changes that were given a value, bit
-/// `n` for CC `n`.
-pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut PluginSlot) -> u128 {
-    inst.plugin.midi(0, [0xB0, 121, 0]);
+/// it had on this track before `pos`, on each of the channels of `route`. Returns the control changes that were given a
+/// value.
+pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut PluginSlot, route: ChannelRoute) -> SentControls {
+    let mut sent = SentControls::default();
+    for (channel, sent) in (0u8..16).zip(&mut sent).filter(|(c, _)| route.channels().contains(c)) {
+        *sent = chase_channel(s, t, pos, inst, route, channel);
+    }
+    sent
+}
+
+/// [`chase_controllers`] on one channel of the instrument.
+fn chase_channel(s: &Session, t: &Track, pos: Samples, inst: &mut PluginSlot, route: ChannelRoute, channel: u8) -> u128 {
+    inst.plugin.midi(0, [0xB0 | channel, 121, 0]);
     let pos = pos.saturating_sub(midi_offset(s, t));
     const BEND: usize = 128;
     const PRESSURE: usize = 129;
@@ -214,7 +225,7 @@ pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut
         }
         let base = s.tempo.samples_to_ticks(clip.start, sr);
         let until = pos.min(clip.end());
-        for c in sequence.ctrls.iter().filter(|c| c.tick >= 0) {
+        for c in sequence.ctrls.iter().filter(|c| c.tick >= 0 && route.map(c.channel) == channel) {
             let slot = match c.kind {
                 CtrlKind::Cc(n) => usize::from(n & 0x7F),
                 CtrlKind::PitchBend => BEND,
@@ -239,7 +250,7 @@ pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut
             n => CtrlKind::Cc(u8::try_from(n).unwrap_or(0)),
         };
         if at != i64::MIN {
-            inst.plugin.midi(0, ctrl_message(kind, value, 0));
+            inst.plugin.midi(0, ctrl_message(channel, kind, value, 0));
             if slot < 128 {
                 sent |= 1u128 << slot;
             }

@@ -1,9 +1,9 @@
 use super::{
-    CLAP_BEATTIME_FACTOR, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_VALUE,
-    CLAP_EVENT_TRANSPORT, CLAP_SECTIME_FACTOR, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
-    CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_PLAYING, CLAP_TRANSPORT_IS_RECORDING, MAX_STATE_BYTES, Transport, c_void, clap_event_header,
-    clap_event_midi, clap_event_note, clap_event_param_value, clap_event_transport, clap_input_events, clap_istream, clap_ostream,
-    clap_output_events,
+    CLAP_BEATTIME_FACTOR, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON,
+    CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT, CLAP_SECTIME_FACTOR, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE,
+    CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_LOOP_ACTIVE, CLAP_TRANSPORT_IS_PLAYING,
+    CLAP_TRANSPORT_IS_RECORDING, MAX_STATE_BYTES, Transport, c_void, clap_event_header, clap_event_midi, clap_event_note, clap_event_note_expression,
+    clap_event_param_value, clap_event_transport, clap_input_events, clap_istream, clap_ostream, clap_output_events,
 };
 
 // ---- events --------------------------------------------------------------------------------
@@ -18,12 +18,22 @@ pub(crate) enum Event {
     },
     NoteOn {
         time: u32,
+        channel: u8,
         key: u8,
         velocity: f64,
     },
     NoteOff {
         time: u32,
+        channel: u8,
         key: u8,
+    },
+    /// One expression (`CLAP_NOTE_EXPRESSION_*`) of the note `key` on `channel`.
+    Expression {
+        time: u32,
+        channel: u8,
+        key: u8,
+        kind: i32,
+        value: f64,
     },
     /// A raw MIDI 1.0 message (for plugins whose note port speaks only MIDI).
     Midi {
@@ -35,12 +45,20 @@ pub(crate) enum Event {
 impl Event {
     pub fn time(&self) -> u32 {
         match *self {
-            Event::Param { time, .. } | Event::NoteOn { time, .. } | Event::NoteOff { time, .. } | Event::Midi { time, .. } => time,
+            Event::Param { time, .. }
+            | Event::NoteOn { time, .. }
+            | Event::NoteOff { time, .. }
+            | Event::Midi { time, .. }
+            | Event::Expression { time, .. } => time,
         }
     }
     pub fn set_time(&mut self, t: u32) {
         match self {
-            Event::Param { time, .. } | Event::NoteOn { time, .. } | Event::NoteOff { time, .. } | Event::Midi { time, .. } => *time = t,
+            Event::Param { time, .. }
+            | Event::NoteOn { time, .. }
+            | Event::NoteOff { time, .. }
+            | Event::Midi { time, .. }
+            | Event::Expression { time, .. } => *time = t,
         }
     }
 }
@@ -50,6 +68,7 @@ pub(super) enum RawEvent {
     Note(clap_event_note),
     Param(clap_event_param_value),
     Midi(clap_event_midi),
+    Expression(clap_event_note_expression),
 }
 
 impl RawEvent {
@@ -60,6 +79,7 @@ impl RawEvent {
             RawEvent::Note(e) => &e.header,
             RawEvent::Param(e) => &e.header,
             RawEvent::Midi(e) => &e.header,
+            RawEvent::Expression(e) => &e.header,
         }
     }
 
@@ -82,21 +102,30 @@ impl RawEvent {
                 key: -1,
                 value,
             }),
-            Event::NoteOn { time, key, velocity } => RawEvent::Note(clap_event_note {
+            Event::NoteOn { time, channel, key, velocity } => RawEvent::Note(clap_event_note {
                 header: header(size_of::<clap_event_note>(), CLAP_EVENT_NOTE_ON, time),
                 note_id: -1,
                 port_index: 0,
-                channel: 0,
+                channel: i16::from(channel),
                 key: i16::from(key),
                 velocity,
             }),
-            Event::NoteOff { time, key } => RawEvent::Note(clap_event_note {
+            Event::NoteOff { time, channel, key } => RawEvent::Note(clap_event_note {
                 header: header(size_of::<clap_event_note>(), CLAP_EVENT_NOTE_OFF, time),
                 note_id: -1,
                 port_index: 0,
-                channel: 0,
+                channel: i16::from(channel),
                 key: i16::from(key),
                 velocity: 0.0,
+            }),
+            Event::Expression { time, channel, key, kind, value } => RawEvent::Expression(clap_event_note_expression {
+                header: header(size_of::<clap_event_note_expression>(), CLAP_EVENT_NOTE_EXPRESSION, time),
+                expression_id: kind,
+                note_id: -1,
+                port_index: 0,
+                channel: i16::from(channel),
+                key: i16::from(key),
+                value,
             }),
             Event::Midi { time, data } => {
                 RawEvent::Midi(clap_event_midi { header: header(size_of::<clap_event_midi>(), CLAP_EVENT_MIDI, time), port_index: 0, data })
@@ -115,6 +144,10 @@ pub(super) fn transport_event(t: &Transport) -> clap_event_transport {
     if t.recording {
         flags |= CLAP_TRANSPORT_IS_RECORDING;
     }
+    if t.cycle.is_some() {
+        flags |= CLAP_TRANSPORT_IS_LOOP_ACTIVE;
+    }
+    let cycle = t.cycle.unwrap_or_default();
     clap_event_transport {
         header: clap_event_header {
             size: u32::try_from(size_of::<clap_event_transport>()).unwrap_or(u32::MAX),
@@ -128,10 +161,10 @@ pub(super) fn transport_event(t: &Transport) -> clap_event_transport {
         song_pos_seconds: fixed(t.seconds, CLAP_SECTIME_FACTOR),
         tempo: t.tempo,
         tempo_inc: 0.0,
-        loop_start_beats: 0,
-        loop_end_beats: 0,
-        loop_start_seconds: 0,
-        loop_end_seconds: 0,
+        loop_start_beats: fixed(cycle.quarters.0, CLAP_BEATTIME_FACTOR),
+        loop_end_beats: fixed(cycle.quarters.1, CLAP_BEATTIME_FACTOR),
+        loop_start_seconds: fixed(cycle.seconds.0, CLAP_SECTIME_FACTOR),
+        loop_end_seconds: fixed(cycle.seconds.1, CLAP_SECTIME_FACTOR),
         bar_start: fixed(t.bar_start, CLAP_BEATTIME_FACTOR),
         bar_number: i32::try_from(t.bar).unwrap_or(0),
         tsig_num: u16::try_from(t.numerator).unwrap_or(4),
