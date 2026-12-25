@@ -10,6 +10,7 @@
 
 use super::{SoundApp, Stroke, Tokens, TrackId, Ui, json};
 use crate::SendDrag;
+use crate::controls::EditorUi as _;
 use egui::{Rect, Response, StrokeKind};
 
 /// Starts a drag from a used send's letter (`handle`), marks the send slot `r` under a dragged
@@ -103,7 +104,7 @@ pub(super) fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, s
                                 Some(bus) => crate::localized_format!("Send {letter}: {bus}", letter = letter(k), bus = bus),
                                 None => crate::localized_format!("Send {letter}", letter = letter(k)),
                             };
-                            if ui.button(text).clicked() {
+                            if ui.action(text).clicked() {
                                 let to = SendDrag { track: *t, slot: k };
                                 // The refusal shows under the send whose menu this is: the slot moved
                                 // to may be in a section the Mix window hides.

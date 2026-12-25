@@ -1,6 +1,7 @@
 //! The Mix window: one channel strip per track.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold, regular, rgb};
 use crate::widgets::{
     PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text,
@@ -744,6 +745,8 @@ fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
             let shown = format!("{db} dB");
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
             readout_style(c.style_mut(), t.counter_text);
+            // Keep the same counter font and ink as the editable preamp above. A standard
+            // button can elide the dB suffix on a narrow strip with wider system fonts.
             let resp = c
                 .add_sized(kr.size(), egui::Button::new(shown.as_str()).truncate())
                 .accessible_name(format!("{shown}, {}, {}", crate::localization::text("reset PREAMP trim"), track.name))
@@ -1121,7 +1124,7 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
         );
         egui::Popup::menu(&resp).show(|ui| {
             for m in soundcraft_model::AutomationMode::ALL {
-                if ui.selectable_label(m == mode, crate::localization::text(m.label())).clicked() {
+                if ui.choice(m == mode, crate::localization::text(m.label())).clicked() {
                     let _ = app.run("mix.automation_mode", json!({"track": id.0, "mode": m.label()}));
                 }
             }

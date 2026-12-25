@@ -3,6 +3,7 @@
 //! appearance commands General already had), so the control channel can do whatever the window does.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::localization::text;
 use crate::look::{LookSection, SECTIONS, hex, token_color};
 use crate::theme::{Tokens, bold, mono, regular};
@@ -106,7 +107,7 @@ fn sidebar(app: &mut SoundApp, ui: &mut egui::Ui, current: usize) {
     ui.add_space(4.0);
     ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
         for (i, s) in SECTIONS.iter().enumerate() {
-            if ui.selectable_label(i == current, text(s.label)).clicked() {
+            if ui.choice(i == current, text(s.label)).clicked() {
                 app.extra.look.section = i;
                 app.extra.look.error = None;
             }
@@ -118,7 +119,7 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
     ui.add_space(4.0);
     // Here rather than under the colours, where it could be scrolled out of sight.
     if let Some(e) = &app.extra.look.error {
-        ui.add(egui::Label::new(crate::localized_format!("Not applied: {}", e)).wrap());
+        ui.add(crate::controls::Caption::new(crate::localized_format!("Not applied: {}", e)).wrap());
     }
     // A reset clears the mode on show and leaves the other mode's colours, as the note above the colours says.
     let mode = crate::look::showing();
@@ -151,13 +152,13 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
             report(app, ui.ctx(), result, "Look exported");
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(text("Reset all")).on_hover_text(&settings_tip).clicked() && commit_drafts(app, ui.ctx()) {
+            if ui.add(recovery_action(ui, text("Reset all"))).on_hover_text(&settings_tip).clicked() && commit_drafts(app, ui.ctx()) {
                 let result = app.run("ui.theme.reset", json!({"mode": crate::look::mode_id(mode)}));
                 reset_general_settings(app);
                 report(app, ui.ctx(), result, "Every section reset");
             }
             let section_tip = if section.id == "general" { settings_tip.as_str() } else { text(reset_tip) };
-            if ui.button(text("Reset section")).on_hover_text(section_tip).clicked() && commit_drafts(app, ui.ctx()) {
+            if ui.add(recovery_action(ui, text("Reset section"))).on_hover_text(section_tip).clicked() && commit_drafts(app, ui.ctx()) {
                 let result = app.run("ui.theme.reset", json!({"section": section.id, "mode": crate::look::mode_id(mode)}));
                 if section.id == "general" {
                     reset_general_settings(app);
@@ -171,8 +172,13 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
 }
 
 /// A footer button that opens a file chooser: off, and saying `why_not`, where the app has none (the web build).
+// Recovery actions keep the built-in button face even when the draft makes
+// the rest of the interface unreadable. Craft chooses the ink on this face.
+fn recovery_action(ui: &egui::Ui, label: &str) -> crate::controls::Action {
+    crate::controls::Action::new(label).fill(ui.visuals().widgets.inactive.bg_fill)
+}
 fn file_button(ui: &mut egui::Ui, label: &'static str, can_pick: bool, why_not: &'static str) -> egui::Response {
-    ui.add_enabled(can_pick, egui::Button::new(text(label))).on_disabled_hover_text(text(why_not))
+    ui.add_enabled(can_pick, recovery_action(ui, text(label))).on_disabled_hover_text(text(why_not))
 }
 
 /// Apply every colour typed but not yet entered, before a footer action reads or replaces the look: the footer is
@@ -230,13 +236,13 @@ fn report(app: &mut SoundApp, ctx: &egui::Context, result: Result<serde_json::Va
 
 fn section_body(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
     let t = Tokens::current();
-    ui.label(RichText::new(text(section.label)).font(bold(15.0)).color(t.text));
+    ui.caption(RichText::new(text(section.label)).font(bold(15.0)).color(t.text));
     ui.add_space(4.0);
     preview(ui, section, &t);
     ui.add_space(6.0);
     if section.id == "general" {
         general_settings(app, ui);
-        ui.separator();
+        ui.rule();
     }
     let mode = crate::look::showing();
     // A field typed into for the other mode lost its row when the mode changed: apply it to that mode, as leaving the
@@ -248,7 +254,7 @@ fn section_body(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
     egui::Frame::new().fill(own.panel_bg).inner_margin(6.0).show(ui, |ui| {
         *ui.visuals_mut() = crate::theme::builtin_visuals(mode);
         ui.set_min_width(ui.available_width());
-        ui.label(RichText::new(text(note)).font(regular(11.0)).color(own.text_dim));
+        ui.caption(RichText::new(text(note)).font(regular(11.0)).color(own.text_dim));
         ui.add_space(2.0);
         // Read before the grid, whose own width follows its rows.
         let right = ui.max_rect().right();
@@ -267,7 +273,7 @@ fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, toke
     let Some(current) = token_color(t, token) else { return };
     let own = crate::theme::builtin_tokens(mode);
     let name = text(label);
-    ui.label(RichText::new(name).color(own.text));
+    ui.caption(RichText::new(name).color(own.text));
     let mut picked = current;
     // Explicit ids: egui's automatic ones count the widgets before them, so a warning that comes or goes under an
     // earlier colour would close this one's open picker and drop the keyboard focus.
@@ -306,8 +312,8 @@ fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, toke
     }
     ui.horizontal(|ui| {
         if app.ui.custom_look.color(mode, token).is_some() {
-            ui.label(RichText::new(text("Custom")).font(regular(11.0)).color(own.text_dim));
-            let reset = ui.scope_builder(egui::UiBuilder::new().scope_id(row.with("reset")), |ui| ui.button(text("Reset"))).inner;
+            ui.caption(RichText::new(text("Custom")).font(regular(11.0)).color(own.text_dim));
+            let reset = ui.scope_builder(egui::UiBuilder::new().scope_id(row.with("reset")), |ui| ui.add(recovery_action(ui, text("Reset")))).inner;
             let reset = reset.on_hover_text(text("Go back to SoundCraft's color"));
             // Every changed row has a Reset, so each one's name says which color it is for, after the word it shows.
             let reset_name = format!("{}, {swatch_name}", text("Reset"));
@@ -322,7 +328,7 @@ fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, toke
     // A pair the look makes hard to read is said in words under the colour; the colour is still applied.
     let warnings = crate::theme::look_warnings(mode);
     for (other, w) in crate::look::warnings_for(token, &warnings) {
-        ui.label("");
+        ui.caption("");
         let (ratio, minimum) = (format!("{:.1}", w.ratio), format!("{:.1}", w.minimum));
         let words = crate::localized_format!("Low contrast with {}: {} to 1, needs {} to 1", text(crate::look::label_of(other)), ratio, minimum);
         // Drawn across the columns to the right, and only its height given to the grid: as an ordinary cell it would
@@ -332,7 +338,7 @@ fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, toke
         let mut line = ui
             .new_child(egui::UiBuilder::new().id_salt((token.path(), other.path())).max_rect(room).layout(egui::Layout::top_down(egui::Align::Min)));
         egui::Frame::new().fill(own.panel_bg).stroke(egui::Stroke::new(1.0, own.border)).inner_margin(vec2(6.0, 2.0)).show(&mut line, |ui| {
-            ui.label(RichText::new(words).font(regular(11.0)).color(own.text));
+            ui.caption(RichText::new(words).font(regular(11.0)).color(own.text));
         });
         ui.allocate_space(vec2(0.0, line.min_rect().height()));
         ui.end_row();
@@ -402,9 +408,9 @@ fn general_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
         let _ = app.run("ui.interface_scale", json!({"scale": scale}));
     }
     let mut chosen_effects = None;
-    egui::ComboBox::from_label(text("Reduce visual effects")).selected_text(text(app.ui.reduce_visual_effects.label())).show_ui(ui, |ui| {
+    crate::controls::Picker::from_label(text("Reduce visual effects")).selected_text(text(app.ui.reduce_visual_effects.label())).show_ui(ui, |ui| {
         for mode in crate::preferences::ReduceVisualEffects::ALL {
-            if ui.selectable_label(app.ui.reduce_visual_effects == mode, text(mode.label())).clicked() {
+            if ui.choice(app.ui.reduce_visual_effects == mode, text(mode.label())).clicked() {
                 chosen_effects = Some(mode);
             }
         }
@@ -413,9 +419,9 @@ fn general_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
         let _ = app.run("ui.reduce_visual_effects", json!({"mode": mode.id()}));
     }
     let mut selected_language = None;
-    egui::ComboBox::from_label(text("Language")).selected_text(text(language.native_name())).show_ui(ui, |ui| {
+    crate::controls::Picker::from_label(text("Language")).selected_text(text(language.native_name())).show_ui(ui, |ui| {
         for choice in crate::localization::Language::ALL {
-            if ui.selectable_label(language == choice, text(choice.native_name())).clicked() {
+            if ui.choice(language == choice, text(choice.native_name())).clicked() {
                 selected_language = Some(choice);
             }
         }
@@ -424,9 +430,9 @@ fn general_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
         let _ = app.run("ui.language", json!({"language": choice.id()}));
     }
     let mut chosen = None;
-    egui::ComboBox::from_label(text("Theme")).selected_text(text(app.ui.theme.label())).show_ui(ui, |ui| {
+    crate::controls::Picker::from_label(text("Theme")).selected_text(text(app.ui.theme.label())).show_ui(ui, |ui| {
         for mode in crate::theme::ThemeMode::ALL {
-            if ui.selectable_label(app.ui.theme == mode, text(mode.label())).clicked() {
+            if ui.choice(app.ui.theme == mode, text(mode.label())).clicked() {
                 chosen = Some(mode);
             }
         }

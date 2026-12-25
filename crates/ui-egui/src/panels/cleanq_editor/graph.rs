@@ -226,7 +226,7 @@ fn edges(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor) {
     let resp = button(ui, rr, &c, Btn::new(&label).name(&name).key("range"));
     egui::Popup::menu(&resp).show(|ui| {
         for r in RANGES {
-            if ui.add(egui::Button::selectable(st.range == r, format!("\u{00B1}{r} dB"))).clicked() {
+            if ui.add(crate::controls::Action::choice(st.range == r, format!("\u{00B1}{r} dB"))).clicked() {
                 st.range = r;
                 ui.close();
             }

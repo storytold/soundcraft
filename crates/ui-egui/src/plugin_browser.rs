@@ -16,6 +16,7 @@
 //! warnings go to a live region.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::plugin_manager::{category_label, format_label};
 use crate::theme::{Tokens, bold, regular};
 use egui::{Color32, Key, Rect, Sense, Ui, pos2, vec2};
@@ -441,7 +442,7 @@ fn drag_label(ctx: &egui::Context) {
         .interactable(false)
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new(drag.name.as_str()).color(t.text));
+                ui.caption(egui::RichText::new(drag.name.as_str()).color(t.text));
             });
         });
 }
@@ -912,10 +913,10 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     let selected_at = lines.iter().position(|l| Some(&plugins[l.plugin].id) == b.selected.as_ref() && l.preset == b.selected_preset);
 
     // The live region: results and warnings are read out when they change.
-    let note = ui.label(egui::RichText::new(b.note.as_str()).color(t.text_dim).font(regular(11.0)));
+    let note = ui.caption(egui::RichText::new(b.note.as_str()).color(t.text_dim).font(regular(11.0)));
     ui.ctx().accesskit_node_builder(note.id, |node| node.set_live(egui::accesskit::Live::Polite));
     if !b.saved {
-        ui.label(
+        ui.caption(
             egui::RichText::new(crate::localization::text("Favorites and hidden plugins are kept for this run only."))
                 .color(t.text_dim)
                 .font(regular(11.0)),
@@ -940,7 +941,7 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     ui.painter().hline(head.x_range(), head.max.y, egui::Stroke::new(1.0, t.border));
     if lines.is_empty() {
         let why = if b.side == Side::Recent { "Nothing inserted lately." } else { "No plugins match." };
-        ui.label(egui::RichText::new(crate::localization::text(why)).color(t.text_dim));
+        ui.caption(egui::RichText::new(crate::localization::text(why)).color(t.text_dim));
     }
 
     // Keys while the list has the keyboard.
@@ -1086,17 +1087,17 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                 asks.push(Ask::Select(l.plugin, l.preset.clone()));
             }
             resp.context_menu(|ui| {
-                if ui.button(crate::localization::text("Insert")).clicked() {
+                if ui.action(crate::localization::text("Insert")).clicked() {
                     asks.push(Ask::Insert(l.plugin, l.preset.clone()));
                     ui.close();
                 }
                 let fav = if p.favorite { "Remove from Favorites" } else { "Add to Favorites" };
-                if ui.button(crate::localization::text(fav)).clicked() {
+                if ui.action(crate::localization::text(fav)).clicked() {
                     asks.push(Ask::Mark(l.plugin, "plugins.set_favorite"));
                     ui.close();
                 }
                 let hide = if p.hidden { "Show" } else { "Hide" };
-                if ui.button(crate::localization::text(hide)).clicked() {
+                if ui.action(crate::localization::text(hide)).clicked() {
                     asks.push(Ask::Mark(l.plugin, "plugins.set_hidden"));
                     ui.close();
                 }
@@ -1111,7 +1112,7 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
     let plugins = Arc::clone(&app.plugin_browser.plugins);
     let Some((at, p)) = app.plugin_browser.selected.as_ref().and_then(|s| plugins.iter().enumerate().find(|(_, p)| &p.id == s)) else {
-        ui.label(egui::RichText::new(crate::localization::text("Select a plugin to see its details and presets.")).color(t.text_dim));
+        ui.caption(egui::RichText::new(crate::localization::text("Select a plugin to see its details and presets.")).color(t.text_dim));
         return;
     };
     // The picture: a placeholder coloured by category, with the category named on it.
@@ -1122,8 +1123,8 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     ui.painter().text(tile.center(), egui::Align2::CENTER_CENTER, label, bold(18.0), t.text_on(fill));
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
-        ui.label(egui::RichText::new(&p.name).font(bold(15.0)).color(t.text));
-        ui.label(egui::RichText::new(p.details()).font(regular(11.5)).color(t.text_dim));
+        ui.caption(egui::RichText::new(&p.name).font(bold(15.0)).color(t.text));
+        ui.caption(egui::RichText::new(p.details()).font(regular(11.5)).color(t.text_dim));
     });
     let destination = destination(app, p.instrument());
     ui.horizontal(|ui| {
@@ -1131,14 +1132,14 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             Some(d) => crate::localized_format!("Insert on {track}", track = d),
             None => crate::localization::text("Insert").to_string(),
         };
-        let insert = egui::Button::new(egui::RichText::new(label).font(bold(12.0)).color(t.on_selection))
+        let insert = crate::controls::Action::new(egui::RichText::new(label).font(bold(12.0)).color(t.on_selection))
             .fill(t.accent)
             .min_size(vec2(ui.available_width() - 40.0, 28.0));
         let resp = ui.add_enabled(destination.is_some(), insert);
         if resp.on_disabled_hover_text(crate::localization::text("Select a track first")).clicked() {
             asks.push(Ask::Insert(at, app.plugin_browser.selected_preset.clone()));
         }
-        let star = egui::Button::new(egui::RichText::new(if p.favorite { "★" } else { "☆" }).font(regular(15.0)).color(if p.favorite {
+        let star = crate::controls::Action::new(egui::RichText::new(if p.favorite { "★" } else { "☆" }).font(regular(15.0)).color(if p.favorite {
             t.meter_yellow
         } else {
             t.text
@@ -1151,7 +1152,7 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             asks.push(Ask::Mark(at, "plugins.set_favorite"));
         }
     });
-    ui.separator();
+    ui.rule();
     presets(app, ui, t, at, p, asks);
 }
 
@@ -1167,7 +1168,7 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
         "Insert the plugin on the track first: Save current keeps its settings there."
     };
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(crate::localization::text("Presets")).font(bold(13.0)).color(t.text));
+        ui.caption(egui::RichText::new(crate::localization::text("Presets")).font(bold(13.0)).color(t.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_enabled_ui(can_save, |ui| {
                 let b = &mut app.plugin_browser;
@@ -1177,10 +1178,10 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
                         b.preset_name = crate::localized_format!("{plugin} preset", plugin = p.name);
                     }
                     crate::widgets::named_text_field(
-                        ui.add(egui::TextEdit::singleline(&mut b.preset_name).desired_width(160.0)),
+                        ui.add(crate::controls::Input::new(&mut b.preset_name).desired_width(160.0)),
                         crate::localization::text("Preset name"),
                     );
-                    if ui.button(crate::localization::text("Save")).clicked() {
+                    if ui.action(crate::localization::text("Save")).clicked() {
                         asks.push(Ask::SavePreset(at, b.preset_name.clone()));
                         ui.close();
                     }
@@ -1192,7 +1193,7 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
     });
     let section = |ui: &mut Ui, title: &str| {
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(crate::localization::text(title).to_uppercase()).font(bold(10.5)).color(t.text_dim));
+        ui.caption(egui::RichText::new(crate::localization::text(title).to_uppercase()).font(bold(10.5)).color(t.text_dim));
     };
     let selected = app.plugin_browser.selected_preset.clone();
     let own = app.plugin_browser.presets.get(&p.id).cloned().unwrap_or_default();
@@ -1203,8 +1204,8 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
         let mut line = |ui: &mut Ui, name: &str, own: bool| {
             let on = selected.as_deref() == Some(name);
             let shown = preset_label(name);
-            let resp =
-                ui.add(egui::Button::selectable(on, egui::RichText::new(shown).font(regular(12.0))).min_size(vec2(ui.available_width(), 24.0)));
+            let resp = ui
+                .add(crate::controls::Action::choice(on, egui::RichText::new(shown).font(regular(12.0))).min_size(vec2(ui.available_width(), 24.0)));
             let spoken = crate::localized_format!("{preset}, preset", preset = shown);
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, on, &spoken));
             let resp = resp.on_hover_text(crate::localization::text("Click to select, double-click to insert with this preset"));
@@ -1221,14 +1222,14 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
                         b.preset_name = name.to_string();
                     }
                     crate::widgets::named_text_field(
-                        ui.add(egui::TextEdit::singleline(&mut b.preset_name).desired_width(160.0)),
+                        ui.add(crate::controls::Input::new(&mut b.preset_name).desired_width(160.0)),
                         crate::localization::text("New name"),
                     );
-                    if ui.button(crate::localization::text("Rename")).clicked() {
+                    if ui.action(crate::localization::text("Rename")).clicked() {
                         asks.push(Ask::RenamePreset(at, name.to_string(), b.preset_name.clone()));
                         ui.close();
                     }
-                    if ui.button(crate::localization::text("Delete")).clicked() {
+                    if ui.action(crate::localization::text("Delete")).clicked() {
                         asks.push(Ask::DeletePreset(at, name.to_string()));
                         ui.close();
                     }
@@ -1237,20 +1238,20 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
         };
         section(ui, "Your presets");
         if own.is_empty() {
-            ui.label(egui::RichText::new(crate::localization::text("None yet")).font(regular(11.5)).color(t.text_dim));
+            ui.caption(egui::RichText::new(crate::localization::text("None yet")).font(regular(11.5)).color(t.text_dim));
         }
         for name in &own {
             line(ui, name, true);
         }
         section(ui, "Factory");
         if p.instrument() {
-            ui.label(
+            ui.caption(
                 egui::RichText::new(crate::localization::text("Presets for instruments aren't supported yet.")).font(regular(11.5)).color(t.text_dim),
             );
         } else if p.format == "builtin" {
             line(ui, FACTORY_DEFAULT, false);
         } else {
-            ui.label(
+            ui.caption(
                 egui::RichText::new(crate::localization::text("This plugin's own presets aren't read yet.")).font(regular(11.5)).color(t.text_dim),
             );
         }

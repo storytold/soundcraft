@@ -2420,6 +2420,8 @@ fn a_settled_pass_that_did_not_receive_the_batch_does_not_ack_it() {
 fn transport_simulation_advances_by_monotonic_elapsed_time_only() {
     let ctx = egui::Context::default();
     let mut app = super::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, super::Services::default());
+    // Two passes of the same frame have the same timestamp, even on a busy test host.
+    app.advance_test_clock(std::time::Duration::ZERO);
     app.sim = Some((0, None, None));
     app.engine.transport.playing = true;
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() };
@@ -2428,7 +2430,7 @@ fn transport_simulation_advances_by_monotonic_elapsed_time_only() {
     let before = app.position();
     let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
     let same_frame = app.position() - before;
-    assert!(same_frame.abs() < 480, "a repeated pass advanced {same_frame} samples");
+    assert_eq!(same_frame, 0, "a repeated pass advanced {same_frame} samples");
     app.advance_test_clock(std::time::Duration::from_millis(200));
     let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
     let elapsed = app.position() - before;

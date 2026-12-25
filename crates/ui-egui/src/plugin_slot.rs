@@ -17,6 +17,7 @@
 //! them, Enter inserts, F marks a favorite, and Escape returns to the search. Results go to a live region.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::plugin_browser::{Plugin, Target, mark, refresh, slot_letter, tint};
 use crate::plugin_manager::{category_label, chip, format_label};
 use crate::theme::{Tokens, bold, regular};
@@ -238,20 +239,20 @@ fn title_bar(app: &SoundApp, ui: &mut Ui, t: &Tokens, aim: Option<(TrackId, usiz
     ui.horizontal_centered(|ui| {
         match aim {
             Some((track, slot)) => {
-                ui.label(egui::RichText::new(track_name(track)).font(bold(13.0)).color(t.text));
+                ui.caption(egui::RichText::new(track_name(track)).font(bold(13.0)).color(t.text));
                 let where_ = crate::localized_format!("· Insert {slot}", slot = slot_letter(slot));
-                ui.label(egui::RichText::new(where_).font(regular(13.0)).color(t.text_dim));
+                ui.caption(egui::RichText::new(where_).font(regular(13.0)).color(t.text_dim));
             }
             None => {
                 let note = match app.engine.target_tracks().first() {
                     Some(&id) => crate::localized_format!("No slot picked: inserts on {track}'s first free slot", track = track_name(id)),
                     None => crate::localization::text("No slot picked: select a track, or click an empty insert slot").to_string(),
                 };
-                ui.add(egui::Label::new(egui::RichText::new(note).font(regular(12.5)).color(t.text_dim)).truncate());
+                ui.add(crate::controls::Caption::new(egui::RichText::new(note).font(regular(12.5)).color(t.text_dim)).truncate());
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let close = ui.add(egui::Button::new(egui::RichText::new("×").font(regular(18.0))).frame(false).min_size(vec2(32.0, 32.0)));
+            let close = ui.add(crate::controls::Action::new(egui::RichText::new("×").font(regular(18.0))).frame(false).min_size(vec2(32.0, 32.0)));
             close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localization::text("Close")));
             if close.clicked() {
                 asks.push(Ask::Close);
@@ -335,11 +336,11 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         let mut categories: Vec<&str> = plugins.iter().filter(|p| !p.hidden && !p.instrument()).map(|p| p.category.as_str()).collect();
         categories.sort_unstable();
         categories.dedup();
-        let category = egui::ComboBox::from_id_salt("soundcraft-plugin-slot-category").selected_text(shown).show_ui(ui, |ui| {
+        let category = crate::controls::Picker::new("soundcraft-plugin-slot-category").selected_text(shown).show_ui(ui, |ui| {
             ui.visuals_mut().selection.stroke.color = t.on_selection;
-            ui.selectable_value(&mut s.category, None, crate::localization::text("All effects"));
+            ui.choose(&mut s.category, None, crate::localization::text("All effects"));
             for c in categories {
-                ui.selectable_value(&mut s.category, Some(c.to_string()), crate::localization::text(category_label(c)));
+                ui.choose(&mut s.category, Some(c.to_string()), crate::localization::text(category_label(c)));
             }
         });
         category.response.accessible_name(crate::localization::text("Category"));
@@ -347,7 +348,7 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     let (group, view) = (s.group, s.view);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
-        ui.label(egui::RichText::new(crate::localization::text("Group by")).font(regular(11.5)).color(t.text_dim));
+        ui.caption(egui::RichText::new(crate::localization::text("Group by")).font(regular(11.5)).color(t.text_dim));
         egui::Frame::new().fill(t.panel_bg2).corner_radius(6.0).inner_margin(2.0).show(ui, |ui| {
             ui.horizontal(|ui| {
                 for g in Group::ALL {
@@ -373,7 +374,7 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     });
 
     // The live region: results and warnings are read out when they change.
-    let note = ui.label(egui::RichText::new(app.plugin_slot.note.as_str()).color(t.text_dim).font(regular(11.0)));
+    let note = ui.caption(egui::RichText::new(app.plugin_slot.note.as_str()).color(t.text_dim).font(regular(11.0)));
     ui.ctx().accesskit_node_builder(note.id, |node| node.set_live(egui::accesskit::Live::Polite));
     ui.painter().hline(ui.max_rect().x_range(), ui.cursor().min.y - 4.0, egui::Stroke::new(1.0, t.border));
 
@@ -390,7 +391,7 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     let s = &app.plugin_slot;
     if groups.is_empty() {
         let why = if s.recent { "Nothing inserted lately." } else { "No plugins match." };
-        ui.label(egui::RichText::new(crate::localization::text(why)).color(t.text_dim));
+        ui.caption(egui::RichText::new(crate::localization::text(why)).color(t.text_dim));
     }
     // The items in the order the keyboard walks them, as they are drawn: in the list each plugin then its matched
     // presets; in the grid a pair of tiles, then the presets of both.
@@ -709,11 +710,13 @@ fn buttons(app: &SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     let s = &app.plugin_slot;
     let picked = insertable(app);
     ui.horizontal_centered(|ui| {
-        let full = egui::Button::new(crate::localization::text("Full browser")).min_size(vec2(0.0, 32.0));
+        let full = crate::controls::Action::new(crate::localization::text("Full browser")).min_size(vec2(0.0, 32.0));
         let full_w = 110.0;
         let label = egui::RichText::new(crate::localization::text("Insert")).font(bold(13.0)).color(t.on_selection);
-        let insert =
-            ui.add_enabled(picked.is_some(), egui::Button::new(label).fill(t.accent).min_size(vec2(ui.available_width() - full_w - 6.0, 32.0)));
+        let insert = ui.add_enabled(
+            picked.is_some(),
+            crate::controls::Action::new(label).fill(t.accent).min_size(vec2(ui.available_width() - full_w - 6.0, 32.0)),
+        );
         if insert.clicked()
             && let Some(i) = picked
         {

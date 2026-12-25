@@ -3,6 +3,7 @@
 
 mod audition;
 mod fretboard;
+use crate::controls::EditorUi as _;
 pub(crate) use fretboard::has_keyboard as fret_has_keyboard;
 
 use crate::SoundApp;
@@ -1157,15 +1158,15 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
             (crate::localization::text("Remove Duplicate Notes"), "event.remove_duplicate_notes", json!({})),
         ];
         for (label, id, params) in items {
-            if ui.button(label).clicked() {
+            if ui.action(label).clicked() {
                 op = Some((label, id, params));
             }
         }
         // The fretboard always names the notes on its neck.
         if MidiEditorView::current(app.engine.session()) != MidiEditorView::Fretboard {
-            ui.separator();
+            ui.rule();
             let mut names = soundcraft_engine::cmd::midi_editor_note_names(app.engine.session());
-            if ui.checkbox(&mut names, crate::localization::text("Show Note Names")).changed() {
+            if crate::widgets::checkbox(ui, &mut names, crate::localization::text("Show Note Names")).changed() {
                 let _ = app.run("midi.editor_note_names", json!({"value": names}));
             }
         }
@@ -1175,13 +1176,13 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
     // The velocity steps change the selected notes only, so they wait for a selection.
     let has_selection = !app.midi.selected.is_empty();
     let vel_down = crate::localization::text("Vel −10");
-    let resp = tb.add_enabled(has_selection, egui::Button::new(vel_down).small());
+    let resp = tb.add_enabled(has_selection, crate::controls::Action::new(vel_down).small());
     widths.push(resp.rect.width());
     if resp.clicked() {
         op = Some((vel_down, "event.change_velocity", json!({"add": -10})));
     }
     let vel_up = crate::localization::text("Vel +10");
-    let resp = tb.add_enabled(has_selection, egui::Button::new(vel_up).small());
+    let resp = tb.add_enabled(has_selection, crate::controls::Action::new(vel_up).small());
     widths.push(resp.rect.width());
     if resp.clicked() {
         op = Some((vel_up, "event.change_velocity", json!({"add": 10})));
@@ -1196,14 +1197,14 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
     let options = tb.menu_button(crate::localization::text("Quantize options"), |ui| {
         for strength in [100u8, 75, 50, 25] {
             let label = crate::localized_format!("Quantize at {strength}% strength", strength = strength);
-            if ui.button(&label).clicked() {
+            if ui.action(&label).clicked() {
                 picked = Some((label, quantize(strength, 0)));
             }
         }
-        ui.separator();
+        ui.rule();
         for swing in [25u8, 50, 75] {
             let label = crate::localized_format!("Quantize with {swing}% swing", swing = swing);
-            if ui.button(&label).clicked() {
+            if ui.action(&label).clicked() {
                 picked = Some((label, quantize(100, swing)));
             }
         }
@@ -1296,11 +1297,11 @@ fn grid_menu(app: &mut SoundApp, ui: &mut Ui) -> f32 {
                 pick = Some(id(v, dotted, triplet));
             }
         }
-        ui.separator();
-        if ui.checkbox(&mut triplet.clone(), crate::localization::text("Triplet")).clicked() {
+        ui.rule();
+        if crate::widgets::checkbox(ui, &mut triplet.clone(), crate::localization::text("Triplet")).clicked() {
             pick = Some(id(value, false, !triplet));
         }
-        if ui.checkbox(&mut dotted.clone(), crate::localization::text("Dotted")).clicked() {
+        if crate::widgets::checkbox(ui, &mut dotted.clone(), crate::localization::text("Dotted")).clicked() {
             pick = Some(id(value, !dotted, false));
         }
     });

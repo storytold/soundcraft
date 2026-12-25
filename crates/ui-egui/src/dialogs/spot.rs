@@ -1,5 +1,6 @@
 //! The Spot dialog: exact positions for clips in Spot mode.
 
+use crate::controls::EditorUi as _;
 use crate::theme::mono;
 use egui::{Id, RichText, TextEdit, Ui, vec2};
 use serde_json::{Value, json};
@@ -133,7 +134,7 @@ pub(crate) fn recorded_at(s: &Session, time_reference: u64) -> Samples {
 /// or show the formatted value when read-only.
 fn spot_field_row(ui: &mut Ui, s: &Session, d: &mut Spot, i: usize, label: &str) {
     let show = |at: Samples, f: TimeFormat| s.format_position(at, f);
-    let lab = ui.label(label);
+    let lab = ui.caption(label);
     if d.editable(i) {
         let id = Id::unique(("spot_field", i));
         if !ui.memory(|m| m.has_focus(id)) {
@@ -151,16 +152,16 @@ fn spot_field_row(ui: &mut Ui, s: &Session, d: &mut Spot, i: usize, label: &str)
             select_all(ui, id, &d.text[i]);
         }
     } else {
-        ui.label(RichText::new(show(d.value(i), d.format)).font(mono(13.0)));
+        ui.caption(RichText::new(show(d.value(i), d.format)).font(mono(13.0)));
     }
     ui.end_row();
 }
 
 fn original_time_stamp_row(ui: &mut Ui, s: &Session, d: &mut Spot, at: Samples) {
-    ui.label(crate::localization::text("Original Time Stamp"));
+    ui.caption(crate::localization::text("Original Time Stamp"));
     ui.horizontal(|ui| {
-        ui.label(RichText::new(s.format_position(at, TimeFormat::Timecode)).font(mono(13.0)));
-        if ui.button(crate::localization::text("Use")).on_hover_text(crate::localization::text("Spot to where it was recorded")).clicked() {
+        ui.caption(RichText::new(s.format_position(at, TimeFormat::Timecode)).font(mono(13.0)));
+        if ui.action(crate::localization::text("Use")).on_hover_text(crate::localization::text("Spot to where it was recorded")).clicked() {
             d.start = at;
         }
     });
@@ -170,10 +171,10 @@ fn original_time_stamp_row(ui: &mut Ui, s: &Session, d: &mut Spot, at: Samples) 
 /// The dialog's fields; the caller adds OK and Cancel.
 pub fn fields(ui: &mut Ui, s: &Session, d: &mut Spot) {
     egui::Grid::new("spot").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
-        let scale = ui.label(crate::localization::text("Time Scale"));
-        let time_scale = egui::ComboBox::from_id_salt("spot_scale").selected_text(crate::localization::text(d.format.label())).show_ui(ui, |ui| {
+        let scale = ui.caption(crate::localization::text("Time Scale"));
+        let time_scale = crate::controls::Picker::new("spot_scale").selected_text(crate::localization::text(d.format.label())).show_ui(ui, |ui| {
             for f in TimeFormat::ALL {
-                ui.selectable_value(&mut d.format, f, crate::localization::text(f.label()));
+                ui.choose(&mut d.format, f, crate::localization::text(f.label()));
             }
         });
         time_scale.response.labelled_by(scale.id);
@@ -184,8 +185,8 @@ pub fn fields(ui: &mut Ui, s: &Session, d: &mut Spot) {
             }
             spot_field_row(ui, s, d, i, label);
         }
-        ui.label(crate::localization::text("Duration"));
-        ui.label(RichText::new(format_length(d.start, d.len, d.format, s.sample_rate, &s.tempo, s.frame_rate)).font(mono(13.0)));
+        ui.caption(crate::localization::text("Duration"));
+        ui.caption(RichText::new(format_length(d.start, d.len, d.format, s.sample_rate, &s.tempo, s.frame_rate)).font(mono(13.0)));
         ui.end_row();
         if let Some(at) = d.stamp {
             original_time_stamp_row(ui, s, d, at);

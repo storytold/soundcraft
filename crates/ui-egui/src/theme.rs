@@ -791,7 +791,7 @@ pub(crate) fn builtin_theme() -> ThemeDef {
             light: SeedOverrides { neutral: Some(to_rgba(l.panel_bg)), accent: Some(to_rgba(l.accent)), status: light_status.map(|c| Some(*c)) },
             dark: SeedOverrides::default(),
         },
-        shape: None,
+        shape: Some(craft_theme::ShapeSeed { button_radius: Some(3.0), radius: None, radius_offset: None, edge: None, knob: None, wells: None }),
         variants: Variants::Both,
         pins: ModePins { light: pins(l, Mode::Light), dark: pins(d, Mode::Dark) },
         high_contrast: ModePins::default(),

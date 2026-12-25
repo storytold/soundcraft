@@ -1,4 +1,5 @@
 use super::{ClipId, Rect, Sense, SoundApp, SourceId, Tokens, Ui, bold, json, panel_header, pos2, regular, rgb, vec2, with_pending_offset};
+use crate::controls::EditorUi as _;
 
 /// One row of the clip list: a whole file, or a clip on a track (positions in the session).
 #[derive(Clone, Copy)]
@@ -155,26 +156,26 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
             ui.ctx().accesskit_node_builder(resp.id, |node| node.set_selected(selected));
             resp.context_menu(|ui| {
                 if whole {
-                    if ui.button(crate::localization::text("Place on New Track")).clicked() {
+                    if ui.action(crate::localization::text("Place on New Track")).clicked() {
                         let _ = app.run("clip.place_source", json!({"source": id}));
                         ui.close();
                     }
                     let sel_track = app.engine.session().edit.selected_tracks.first().map(|t| t.0);
                     if let Some(t) = sel_track
-                        && ui.button(crate::localization::text("Place on Selected Track")).clicked()
+                        && ui.action(crate::localization::text("Place on Selected Track")).clicked()
                     {
                         let _ = app.run("clip.place_source", json!({"source": id, "track": t}));
                         ui.close();
                     }
-                    ui.separator();
+                    ui.rule();
                 }
-                if !whole && ui.button(crate::localization::text("Auto Rename…")).clicked() {
+                if !whole && ui.action(crate::localization::text("Auto Rename…")).clicked() {
                     // The selected clips when the row is one of them, otherwise the row's clip.
                     let clips = if selected { app.engine.session().edit.selected_clips.clone() } else { vec![ClipId(id)] };
                     app.dialogs.open_auto_rename(&app.engine, clips);
                     ui.close();
                 }
-                if ui.button(crate::localization::text("Clear…")).clicked() {
+                if ui.action(crate::localization::text("Clear…")).clicked() {
                     let (clips, sources) = if whole { (vec![], vec![SourceId(id)]) } else { (vec![ClipId(id)], vec![]) };
                     app.dialogs.open_clear(&app.engine, clips, sources);
                     ui.close();

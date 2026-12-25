@@ -4,6 +4,7 @@
 //! `mix.impulse_load` and `mix.impulse_clear`, so it undoes and scripts like any edit.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, mono, regular};
 use egui::{Align2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -38,7 +39,7 @@ pub fn response_line(app: &SoundApp, ins: &Insert) -> String {
 pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, ins: &Insert) {
     ui.horizontal(|ui| {
         let can_pick = app.services.pick_open.is_some();
-        let load = ui.add_enabled(can_pick, egui::Button::new(crate::localization::text("Load Impulse Response…")));
+        let load = ui.add_enabled(can_pick, crate::controls::Action::new(crate::localization::text("Load Impulse Response…")));
         let load = if can_pick {
             load
         } else {
@@ -55,12 +56,12 @@ pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
                 Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
             }
         }
-        if ins.sample.is_some() && ui.button(crate::localization::text("Clear Impulse Response")).clicked() {
+        if ins.sample.is_some() && ui.action(crate::localization::text("Clear Impulse Response")).clicked() {
             let _ = app.run("mix.impulse_clear", json!({"track": tid.0, "slot": slot}));
         }
     });
     let line = response_line(app, ins);
-    let said = ui.label(egui::RichText::new(line).font(mono(11.0)).color(Tokens::current().text_dim));
+    let said = ui.caption(egui::RichText::new(line).font(mono(11.0)).color(Tokens::current().text_dim));
     // A screen reader hears the new response when one is loaded or cleared.
     ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
     response_picture(app, ui, ins);

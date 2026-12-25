@@ -5,6 +5,7 @@
 //! `session.open` from the CLI, MCP and the control channel still answers once it is open.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold};
 use serde_json::{Value, json};
 use soundcraft_engine::file_access::{self, AutomationRoots};
@@ -332,15 +333,15 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context, esc_taken: bool) {
     egui::Modal::new(egui::Id::unique("open_progress")).show(ctx, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
         ui.set_width(320.0);
-        let title = ui.label(egui::RichText::new(crate::localized_format!("Opening {name}", name = file_name(&job.path))).font(bold(13.0)));
-        ui.add(egui::ProgressBar::new(job.progress.fraction())).labelled_by(title.id);
+        let title = ui.caption(egui::RichText::new(crate::localized_format!("Opening {name}", name = file_name(&job.path))).font(bold(13.0)));
+        ui.progress(job.progress.fraction()).labelled_by(title.id);
         ui.horizontal(|ui| {
-            stop |= ui.button(crate::localization::text("Cancel")).clicked();
+            stop |= ui.action(crate::localization::text("Cancel")).clicked();
             let phase = match job.progress.sources() {
                 Some((done, all)) => crate::localized_format!("{done} of {all} audio files", done = done, all = all),
                 None => crate::localization::text("Reading the session").to_owned(),
             };
-            ui.label(egui::RichText::new(phase).color(Tokens::current().text_dim));
+            ui.caption(egui::RichText::new(phase).color(Tokens::current().text_dim));
         });
     });
     if stop {

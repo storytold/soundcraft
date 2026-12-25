@@ -7031,7 +7031,10 @@ fn context_menu_delete_opens_the_delete_track_dialog() {
     let kick = app.engine.session().track_by_name("Kick").unwrap().id;
     let tracks = app.engine.session().tracks.len();
     let mut h = Harness::builder()
-        .with_context_setup(|ctx| crate::fonts::install(ctx, true))
+        .with_context_setup(|ctx| {
+            crate::framework::install_headless(ctx);
+            crate::fonts::install(ctx, true);
+        })
         .build_ui_state(|ui, app: &mut SoundApp| track_context_menu(app, ui, kick, egui::Id::unique("context-menu-delete")), app);
     h.run();
     h.get_by_role_and_label(Role::Button, "Delete").click();

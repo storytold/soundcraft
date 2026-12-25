@@ -205,6 +205,7 @@ fn a_built_in_instruments_menu_opens_its_parameters() {
     let keys = engine.session().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
     let app = SoundApp::new(engine, None, Services::default());
     let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
         .with_size(vec2(400.0, 400.0))
         .build_ui_state(move |ui, app: &mut SoundApp| soundcraft_ui_egui::mix_window::instrument_menu(app, ui, keys), app);
     h.step();

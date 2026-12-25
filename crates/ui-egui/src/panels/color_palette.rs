@@ -13,6 +13,7 @@
 //! None says so and changes nothing. For a memory location both give it the default marker colour.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, rgb};
 use egui::{Color32, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, vec2};
 use serde_json::json;
@@ -71,18 +72,18 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         target_menu(app, ui);
         match app.ui.color_palette_target {
             PaletteTarget::Tracks => {
-                ui.label(crate::localization::text("Apply to selected tracks (Shift: selected clips)"));
+                ui.caption(crate::localization::text("Apply to selected tracks (Shift: selected clips)"));
             }
             // A clip has one colour, shown in the Clip List and the Edit window alike; say so rather than promise a
             // colour for the list alone.
             PaletteTarget::ClipsInClipList => {
-                ui.label(crate::localization::text("The selected clips take the color in the Edit window too"));
+                ui.caption(crate::localization::text("The selected clips take the color in the Edit window too"));
             }
             _ => {}
         }
         buttons(app, ui);
         ui.scope(|ui| swatches(app, ui));
-        ui.separator();
+        ui.rule();
         ui.add(
             egui::Slider::new(&mut app.ui.track_tint, 0.0..=1.0).show_value(false).text(crate::localization::text("Track tint in the Edit window")),
         );
@@ -105,12 +106,12 @@ fn target_menu(app: &mut SoundApp, ui: &mut Ui) {
     ui.horizontal(|ui| {
         let mut target = app.ui.color_palette_target;
         // The label goes first, as it reads, and names the menu.
-        let caption = ui.label(crate::localization::text("Apply to"));
-        egui::ComboBox::from_id_salt("color-palette-target")
+        let caption = ui.caption(crate::localization::text("Apply to"));
+        crate::controls::Picker::new("color-palette-target")
             .selected_text(crate::localization::text(target.label()))
             .show_ui(ui, |ui| {
                 for t in PaletteTarget::ALL {
-                    ui.selectable_value(&mut target, t, crate::localization::text(t.label()));
+                    ui.choose(&mut target, t, crate::localization::text(t.label()));
                 }
             })
             .response
@@ -127,18 +128,18 @@ fn target_menu(app: &mut SoundApp, ui: &mut Ui) {
         let mut item = picked_item(app);
         // Only the picked one's name is made each frame; the rest only while the menu is open.
         let shown = item.and_then(|id| item_name(app, target, id)).unwrap_or_else(|| crate::localization::text(empty).to_string());
-        let caption = ui.label(crate::localization::text(label));
-        egui::ComboBox::from_id_salt("color-palette-item")
+        let caption = ui.caption(crate::localization::text(label));
+        crate::controls::Picker::new("color-palette-item")
             .selected_text(shown)
             .show_ui(ui, |ui| {
                 let s = app.engine.session();
                 if target == PaletteTarget::Groups {
                     for g in &s.groups {
-                        ui.selectable_value(&mut item, Some(g.id.0), &g.name);
+                        ui.choose(&mut item, Some(g.id.0), &g.name);
                     }
                 } else {
                     for m in &s.markers {
-                        ui.selectable_value(&mut item, Some(m.id.0), format!("{} {}", m.number, m.name));
+                        ui.choose(&mut item, Some(m.id.0), format!("{} {}", m.number, m.name));
                     }
                 }
             })
@@ -302,7 +303,7 @@ fn buttons(app: &mut SoundApp, ui: &mut Ui) {
     let target = app.ui.color_palette_target;
     ui.horizontal(|ui| {
         let hold = ui
-            .add(egui::Button::selectable(app.ui.color_palette_hold, crate::localization::text("Hold Color")))
+            .add(crate::controls::Action::choice(app.ui.color_palette_hold, crate::localization::text("Hold Color")))
             .on_hover_text(crate::localization::text("Keep the chosen color marked while the selection changes"));
         let shift = ui.input(|i| i.modifiers.shift);
         if hold.clicked() {
@@ -323,7 +324,7 @@ fn buttons(app: &mut SoundApp, ui: &mut Ui) {
             PaletteTarget::Groups => ("Groups have no automatic color to go back to.", "Make the group black"),
             PaletteTarget::Markers => ("Give the memory location the default marker color", "Give the memory location the default marker color"),
         };
-        let default = ui.add_enabled(target != PaletteTarget::Groups, egui::Button::new(crate::localization::text("Default")));
+        let default = ui.add_enabled(target != PaletteTarget::Groups, crate::controls::Action::new(crate::localization::text("Default")));
         let default = if target == PaletteTarget::Groups {
             default.on_disabled_hover_text(crate::localization::text(default_tip))
         } else {
@@ -332,7 +333,7 @@ fn buttons(app: &mut SoundApp, ui: &mut Ui) {
         if default.clicked() {
             apply(app, Paint::Default, shift);
         }
-        if ui.button(crate::localization::text("None")).on_hover_text(crate::localization::text(none_tip)).clicked() {
+        if ui.action(crate::localization::text("None")).on_hover_text(crate::localization::text(none_tip)).clicked() {
             apply(app, Paint::None, shift);
         }
     });
@@ -349,7 +350,7 @@ fn say(app: &mut SoundApp, text: &str) {
 fn current_chip(ui: &mut Ui, color: Option<[u8; 3]>) {
     let t = Tokens::current();
     ui.horizontal(|ui| {
-        ui.label(crate::localization::text("Current color"));
+        ui.caption(crate::localization::text("Current color"));
         let (r, resp) = ui.allocate_exact_size(vec2(SWATCH * 2.0, SWATCH * 0.75), Sense::hover());
         let (name, code) = match color {
             Some([red, green, blue]) => {
@@ -369,7 +370,7 @@ fn current_chip(ui: &mut Ui, color: Option<[u8; 3]>) {
         }
         p.rect_stroke(r, 3.0, Stroke::new(1.0, swatch_outline(&t)), StrokeKind::Inside);
         resp.on_hover_text(&name);
-        ui.label(egui::RichText::new(code).monospace());
+        ui.caption(egui::RichText::new(code).monospace());
     });
 }
 
@@ -463,7 +464,7 @@ fn swatch(ui: &mut Ui, row: usize, column: usize, color: [u8; 3], size: f32, on:
         p.rect_stroke(r.expand(GAP), 4.0, Stroke::new(GAP, t.text), StrokeKind::Inside);
     }
     resp.on_hover_ui(|ui| {
-        ui.label(format!("{name} {}", hex()));
+        ui.caption(format!("{name} {}", hex()));
     })
 }
 

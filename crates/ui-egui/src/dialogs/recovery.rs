@@ -1,6 +1,7 @@
 //! The offer to recover unsaved work an earlier run left in the autosave folder.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold};
 use egui::{Align2, vec2};
 
@@ -18,14 +19,19 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             let age = left.saved.elapsed().map_or_else(|_| crate::localization::text("recently").to_owned(), |d| ago(d.as_secs()));
             let what = crate::localization::text(if left.recording { "unsaved changes and an unfinished recording" } else { "unsaved changes" });
-            ui.label(crate::localized_format!("“{name}” has {what} from an earlier run, autosaved {age}.", name = left.name, what = what, age = age));
-            ui.separator();
+            ui.caption(crate::localized_format!(
+                "“{name}” has {what} from an earlier run, autosaved {age}.",
+                name = left.name,
+                what = what,
+                age = age
+            ));
+            ui.rule();
             ui.horizontal(|ui| {
-                if ui.button(crate::localization::text("Discard")).clicked() {
+                if ui.action(crate::localization::text("Discard")).clicked() {
                     recover = Some(false);
                 }
                 let recover_button =
-                    egui::Button::new(egui::RichText::new(crate::localization::text("Recover")).strong()).fill(Tokens::current().accent);
+                    crate::controls::Action::new(egui::RichText::new(crate::localization::text("Recover")).strong()).fill(Tokens::current().accent);
                 if ui
                     .add_enabled(!app.engine.transport.recording, recover_button)
                     .on_disabled_hover_text(crate::localization::text("Stop recording first"))

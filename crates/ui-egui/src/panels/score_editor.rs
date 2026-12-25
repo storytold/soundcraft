@@ -5,6 +5,7 @@
 //! meter map, and the clef split at middle C.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{bold, regular};
 use egui::{Align2, Color32, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 use soundcraft_model::ClipContent;
@@ -46,14 +47,14 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         .default_size(vec2(900.0, 340.0))
         .show(ctx, |ui| {
             let Some(cid) = crate::midi_editor::target_clip(app) else {
-                ui.label(crate::localization::text("Select a MIDI clip or MIDI track."));
+                ui.caption(crate::localization::text("Select a MIDI clip or MIDI track."));
                 return;
             };
             let s = app.engine.session();
             let Some((tid, clip)) = s.find_clip(cid).map(|(t, c)| (t, c.clone())) else { return };
             let ClipContent::Midi { sequence } = &clip.content else { return };
             let title = s.track(tid).map_or(String::new(), |t| t.name.clone());
-            ui.label(egui::RichText::new(format!("{title} — {}", clip.name)).font(bold(13.0)));
+            ui.caption(egui::RichText::new(format!("{title} — {}", clip.name)).font(bold(13.0)));
             let len_ticks = (s.tempo.samples_to_ticks(clip.end(), s.sample_rate) - s.tempo.samples_to_ticks(clip.start, s.sample_rate)).max(1);
             let px_per_tick = 0.07f32;
             let width = (len_ticks as f32 * px_per_tick + 120.0).max(ui.available_width());
@@ -154,7 +155,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     }
                 }
             });
-            ui.label(
+            ui.caption(
                 egui::RichText::new(crate::localization::text("Notation view of the MIDI clip; edit notes in the MIDI Editor or Event List."))
                     .small(),
             );

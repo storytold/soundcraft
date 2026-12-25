@@ -2,6 +2,8 @@
 //! Updates, as craft-update's dialogs on the app's [`DialogHost`](craft_ui::dialog::DialogHost).
 
 use crate::SoundApp;
+#[cfg(target_arch = "wasm32")]
+use crate::controls::EditorUi as _;
 
 #[cfg(not(target_arch = "wasm32"))]
 use craft_ui::dialog::DialogResult;
@@ -180,7 +182,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
             .collapsible(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.label(crate::localization::text("Update check is not supported in the web browser."));
+                ui.caption(crate::localization::text("Update check is not supported in the web browser."));
             });
         crate::panels::escape_window(ctx, &shown, &mut open);
         app.updates_rt.manual_window_open = open;

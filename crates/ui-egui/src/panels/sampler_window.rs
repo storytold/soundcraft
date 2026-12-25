@@ -4,6 +4,7 @@
 //! they undo and script like any edit.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, mono, regular};
 use egui::{Align2, Color32, CursorIcon, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -150,7 +151,7 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     let audio = ins.sample.and_then(|id| s.pool.get(id)).cloned();
     ui.horizontal(|ui| {
         let can_pick = app.services.pick_open.is_some();
-        let load = ui.add_enabled(can_pick, egui::Button::new(crate::localization::text("Load Sample…")));
+        let load = ui.add_enabled(can_pick, crate::controls::Action::new(crate::localization::text("Load Sample…")));
         let load = if can_pick { load } else { load.on_disabled_hover_text(crate::localization::text("Drop an audio file on this window")) };
         if load.clicked()
             && let Some(pick) = &app.services.pick_open
@@ -163,7 +164,7 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
                 Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
             }
         }
-        if ins.sample.is_some() && ui.button(crate::localization::text("Clear")).clicked() {
+        if ins.sample.is_some() && ui.action(crate::localization::text("Clear")).clicked() {
             let _ = app.run("mix.sampler_clear", json!({"track": tid.0}));
         }
     });
@@ -181,7 +182,7 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
         (Some(src), None) => format!("{}: missing", src.name),
         _ => "No sample".to_string(),
     };
-    ui.label(egui::RichText::new(info).font(mono(11.0)).color(t.text_dim));
+    ui.caption(egui::RichText::new(info).font(mono(11.0)).color(t.text_dim));
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(300.0), 96.0), Sense::click_and_drag());
     let p = ui.painter_at(r);
     p.rect_filled(r, 4.0, t.playlist_bg);
