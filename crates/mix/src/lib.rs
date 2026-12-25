@@ -112,7 +112,7 @@ use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
 pub use pan::{itu_stereo_fold, mono_instrument_pan};
 pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
 use parts::{Offered, bus_channels, new_bus, structure_key};
-use routing::{processing_order, solo_muted_tracks};
+use routing::{active_vca, processing_order, solo_muted_tracks};
 pub use routing::{reads_bus, solo_mutes};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1026,7 +1026,7 @@ impl MixEngine {
         }
         for (i, st) in work.iter_mut() {
             if let Some(t) = s.tracks.get(*i) {
-                self.route_strip(t, st, blk);
+                self.route_strip(s, t, st, blk);
             }
         }
         for (i, st) in work.drain(..) {
@@ -1058,7 +1058,7 @@ impl MixEngine {
             st.align.process(&mut st.buf, frames);
             st.send_post_age = st.send_post_age.delayed(st.align.len);
             st.out_extra.set(0, ch);
-            self.route_strip(t, &mut st, blk);
+            self.route_strip(s, t, &mut st, blk);
             self.strips.insert(t.id, st);
         }
     }
@@ -1174,13 +1174,13 @@ impl MixEngine {
     }
 
     /// Send, meter and pan a processed strip into the busses / main mix.
-    fn route_strip(&mut self, t: &Track, strip: &mut Strip, blk: Block) {
+    fn route_strip(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
         strip.lfe.mutes.mark(strip.muted);
-        self.route_strip_feeds(t, strip, blk);
+        self.route_strip_feeds(s, t, strip, blk);
         strip.lfe.settle(blk.frames);
     }
 
-    fn route_strip_feeds(&mut self, t: &Track, strip: &mut Strip, blk: Block) {
+    fn route_strip_feeds(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
         let frames = blk.frames;
         let m = self.meters.entry(t.id).or_default();
         m.measure(&strip.buf, frames, strip.gr);
@@ -1195,7 +1195,7 @@ impl MixEngine {
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
         // Mute automation gates the strip before its alignment delays; the filtered LFE feeds
         // are gated at the same frames, or the low-pass would ring on into the mute.
-        let track_muted = strip::mute_automation_at(t);
+        let track_muted = (lfe_hz > 0.0).then(|| strip::mute_automation_at(t, active_vca(s, t))).flatten();
         let gate = strip.clock;
         let muted_at = |delay: usize| {
             let clock = gate.delayed(delay);

@@ -5625,6 +5625,22 @@ fn the_lfe_low_pass_does_not_ring_into_a_mute_automation_gate() {
     }
 }
 
+/// The mute automation of the track's VCA Master silences the filtered LFE feed too.
+#[test]
+fn the_lfe_low_pass_does_not_ring_into_the_mute_automation_of_a_vca_master() {
+    let (mut s, t) = surround_session_with_sine(60.0, 4_800);
+    s.track_mut(t).unwrap().mixer.surround = Some(SurroundPan { lfe_db: 0.0, ..SurroundPan::default() });
+    s.edit.values.insert(LFE_LOWPASS_KEY.to_string(), 120.0);
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().mixer.vca = Some(vca.0);
+    let lane = s.track_mut(vca).unwrap().lane_mut(&AutoParam::Mute);
+    lane.set_point(999, 0.0);
+    lane.set_point(1_000, 1.0);
+    let lfe = render_range(&s, Range::new(0, 4_800), 512).swap_remove(3);
+    assert!(lfe[..1_000].iter().any(|x| x.abs() > 0.1), "the tone reaches the LFE");
+    assert!(lfe[1_000..].iter().all(|x| *x == 0.0), "silent while muted");
+}
+
 /// The Mute key silences the filtered LFE feed with the rest of the track: the low-pass does not
 /// ring on into the muted block.
 #[test]
