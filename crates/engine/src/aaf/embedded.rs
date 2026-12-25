@@ -587,6 +587,10 @@ fn arrange(items: &[CItem], sr: u32) -> Places {
                 if later(spans[b].1, faded_in) || later(begins, start) {
                     out.shortened.insert(b);
                 }
+                // A fade out that is longer than the gap before this clip delays it too.
+                if later(begins, start) {
+                    out.shortened.extend(over);
+                }
                 out.faded.insert(b);
                 (begins, faded_in)
             }
@@ -788,17 +792,21 @@ fn check_track<'a>(reader: &'a Media, sr: u32, t: &'a CTrack) -> Result<CheckedT
     let places = arrange(&t.items, sr);
     for (i, item) in t.items.iter().enumerate() {
         if let CItem::Clip(c) = item {
-            let mut l = leaf(doc, c, sr)?;
-            let src = &doc.sources[l.index];
-            let this = match src.channels {
-                1 => ChannelFormat::Mono,
-                2 => ChannelFormat::Stereo,
-                _ => return Err(bad("unsupported channel layout")),
+            let channels = |l: &Leaf| match doc.sources[l.index].channels {
+                1 => Some(ChannelFormat::Mono),
+                2 => Some(ChannelFormat::Stereo),
+                _ => None,
             };
+            // A clip left out adds no audio, so what its source is doesn't matter, except for the layout of a track with no other.
             if places.covered.contains(&i) {
-                left_out.get_or_insert(this);
+                if let Some(this) = leaf(doc, c, sr).ok().as_ref().and_then(channels) {
+                    left_out.get_or_insert(this);
+                }
                 continue;
             }
+            let mut l = leaf(doc, c, sr)?;
+            let src = &doc.sources[l.index];
+            let this = channels(&l).ok_or_else(|| bad("unsupported channel layout"))?;
             // A clip of no length has no place, and is refused.
             let Some(place) = places.clips.get(&i) else { return Err(bad("clip of no length")) };
             if samples(Tick(place.begins), sr) < 0 || samples(Tick(place.ends), sr) > MAX_POSITION {

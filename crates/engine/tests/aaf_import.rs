@@ -1472,6 +1472,40 @@ fn a_fade_that_reaches_over_several_clips_is_noted_once() {
     assert!(notes.contains("are shortened (1 occurrences)"), "{notes}");
 }
 
+/// A fade into a gap shorter than it is counted with the fade in after the gap that it delays, and a fade in that
+/// the gap before it is too short for is counted too.
+#[test]
+fn every_fade_beside_a_gap_that_does_not_fit_is_noted() {
+    use Faded::{Clip, Fade, Gap};
+    let cases: [(&[Faded], &str); 2] = [
+        (&[Clip(10), Fade(8, 4), Gap(1), Fade(1, 0), Clip(10)], "are shortened (2 occurrences)"),
+        (&[Gap(2), Fade(6, 3), Clip(10)], "are shortened (1 occurrences)"),
+    ];
+    for (items, note) in cases {
+        let (_, notes, _) = import_fades(false, 1, items);
+        assert!(notes.contains(note), "{notes}");
+    }
+}
+
+/// A clip left out adds no audio, so a source that the import can't resolve doesn't refuse the track that has it.
+#[test]
+fn a_clip_left_out_with_a_source_that_needs_several_edits_does_not_refuse_its_track() {
+    use craft_aaf::model::{CItem, CTransition, Document};
+    use craft_aaf::time::{FrameRate, Tick};
+    let fade = || CItem::Transition(CTransition { len: Tick::from_units(6, 25), cut: Tick::from_units(3, 25), effect: "constant_power".into() });
+    let f = DocAaf::new();
+    f.write(&Document {
+        compositions: vec![sound_composition("Fades", FrameRate::FPS_25, vec![cut(0, 0, 10), fade(), cut(1, 0, 4), fade(), cut(0, 38400, 10)])],
+        nested: vec![sound_composition("Inner", FrameRate::FPS_25, vec![cut(0, 0, 10), cut(0, 9600, 10)])],
+        sources: vec![f.source("Embedded", 96000, true), nested(&f)],
+    });
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    assert_eq!(p["tracks"][0]["importable"], json!(true), "{p}");
+    e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0]})).unwrap();
+    assert_eq!(e.session().tracks[0].clips().len(), 2);
+}
+
 /// A hard cut in place of a fade takes as many samples off the clip as its start moves by, also where a frame isn't
 /// a whole number of samples: what is left of the clip plays where it did.
 #[test]
