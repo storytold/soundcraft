@@ -1375,6 +1375,31 @@ fn a_new_channel_strip_in_the_middle_of_a_sound_does_not_click() {
     assert!(max_step(out) < 0.05, "{}", max_step(out));
 }
 
+#[test]
+fn a_channel_strip_section_switched_during_a_bypass_is_as_set_when_the_strip_comes_back() {
+    let set = [("gate_threshold", 0.0), ("comp_threshold", -40.0), ("comp_ratio", 10.0), ("high_gain", 12.0), ("eq_on", 0.0)];
+    let x = sine(200.0, 0.5, 24_060)[60..].to_vec();
+    // The bypass comes long after the last switch, or in the middle of the fade out it started.
+    for into_fade in [0, 100] {
+        for section in ["gate_on", "comp_on", "eq_on"] {
+            let mut p = prepared("channel_strip");
+            for (id, v) in set {
+                p.set_param(id, v);
+            }
+            p.set_param(section, 1.0);
+            run(p.as_mut(), &[x.clone(), x.clone()]);
+            p.set_param(section, 0.0);
+            if into_fade > 0 {
+                run(p.as_mut(), &[x[..into_fade].to_vec(), x[..into_fade].to_vec()]);
+            }
+            // The mixer calls `resume` before the first block after a bypass.
+            p.resume();
+            let back = run(p.as_mut(), &[x.clone(), x.clone()]);
+            assert!(back[0] == x, "{section}, {into_fade} samples into its fade: the strip is all off, and the sound is not as it went in");
+        }
+    }
+}
+
 /// Switching how a plugin plays while a tone runs through it gives no jump: the sound never moves much
 /// faster than it does with either setting left alone.
 #[test]

@@ -144,7 +144,7 @@ pub struct ChannelStrip {
     switches: [Switch; 3],
     switch_step: f32,
     dry: Vec<Vec<f32>>,
-    /// Nothing has played since the last reset, so the sections start switched as they are set.
+    /// Nothing has played since the last reset or bypass, so the sections start switched as they are set.
     fresh: bool,
 }
 
@@ -287,5 +287,7 @@ impl Plugin for ChannelStrip {
         self.gate.resume();
         self.comp.resume();
         self.eq.reset();
+        // What was switched during the bypass is as it is set from the first sample on.
+        self.fresh = true;
     }
 }
