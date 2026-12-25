@@ -480,15 +480,15 @@ fn retain_midi_window(sequence: &mut soundcraft_midi::Sequence, window: std::ops
 
 /// The MIDI clips of `track` that a clip pasted over `pasted` merges into, in order, each with its
 /// start. When the pasted notes last until `end`, past the samples they were copied from, a clip that
-/// begins before `end` counts too once there is another to merge into. A locked clip that begins after
-/// the paste point is left out: it can't be extended to the front, and a paste overlaps it.
+/// begins before `end` counts too once there is another to merge into. An edit-locked clip never counts, and
+/// a time-locked one only when it is the first at the paste point: a paste overlaps any other.
 fn merge_hosts(s: &Session, track: soundcraft_model::TrackId, pasted: Range, end: Samples) -> Vec<(ClipId, Samples)> {
     let Some(tr) = s.track(track) else { return Vec::new() };
-    let mut hosts: Vec<_> = tr
-        .clips()
-        .iter()
-        .filter(|c| matches!(c.content, ClipContent::Midi { .. }) && c.end() > pasted.start && c.start < end.max(pasted.end))
-        .filter(|c| c.start <= pasted.start || !ops::locked(c))
+    let midi = || tr.clips().iter().filter(|c| matches!(c.content, ClipContent::Midi { .. }) && !c.edit_locked);
+    let first = midi().filter(|c| c.range().contains(pasted.start)).min_by_key(|c| c.start).map(|c| c.id);
+    let mut hosts: Vec<_> = midi()
+        .filter(|c| c.end() > pasted.start && c.start < end.max(pasted.end))
+        .filter(|c| !c.time_locked || Some(c.id) == first)
         .map(|c| (c.id, c.start))
         .collect();
     hosts.sort_by_key(|(_, start)| *start);
@@ -510,6 +510,12 @@ fn merge_events(host: &mut Clip, pasted: &soundcraft_midi::Sequence, paste_tick:
     sequence.ctrls.extend(pasted.ctrls.iter().filter_map(|c| Some(soundcraft_midi::CtrlEvent { tick: here(c.tick)?, ..*c })));
     sequence.sysex.extend(pasted.sysex.iter().filter_map(|e| Some(soundcraft_midi::SysExEvent { tick: here(e.tick)?, ..e.clone() })));
     sequence.sort();
+}
+
+/// The first tick that plays at or after `at`. The nearest tick can play just before it.
+fn first_tick_from(tempo: &soundcraft_time::TempoMap, sr: soundcraft_time::SampleRate, at: Samples) -> i64 {
+    let near = tempo.samples_to_ticks(at, sr);
+    near.saturating_add(i64::from(tempo.tick_to_samples(near, sr) < at))
 }
 
 fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -549,7 +555,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                     let mut beside = Vec::new();
                     let apart = first_start > pos && s.find_clip(first).is_some_and(|(_, h)| h.muted);
                     if apart {
-                        beside.push(Range::new(pos, first_start));
+                        beside.push((Range::new(pos, first_start), first_tick_from(&tempo, sr, first_start)));
                     } else if first_start > pos
                         && let Some(h) = s.find_clip_mut(first)
                     {
@@ -564,23 +570,28 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         }
                     }
                     let pasted = std::mem::take(sequence);
+                    // The tick where each clip takes over. A note that plays just before a muted one stays out of it.
+                    let mut starts = Vec::with_capacity(hosts.len());
+                    for &(id, start) in &hosts {
+                        let muted = s.find_clip(id).is_some_and(|(_, h)| h.muted);
+                        let tick = if muted { first_tick_from(&tempo, sr, start) } else { tempo.samples_to_ticks(start, sr) };
+                        starts.push(tick.max(starts.last().copied().unwrap_or(tick)));
+                    }
                     for (i, (hid, _)) in hosts.iter().enumerate() {
                         let next = hosts.get(i + 1).map(|(_, start)| *start);
                         let Some(h) = s.find_clip_mut(*hid) else { continue };
                         let host_tick = tempo.samples_to_ticks(h.start, sr);
-                        let from = if i == 0 && !apart { i64::MIN } else { host_tick };
-                        let mut to = next.map_or(i64::MAX, |start| tempo.samples_to_ticks(start, sr));
+                        let from = starts.get(i).copied().filter(|_| i > 0 || apart).unwrap_or(i64::MIN);
+                        let mut to = starts.get(i + 1).copied().unwrap_or(i64::MAX);
                         let mut end = want_end.min(next.unwrap_or(Samples::MAX));
                         if h.muted && end > h.end() {
-                            beside.push(Range::new(h.end(), end));
+                            beside.push((Range::new(h.end(), end), to));
                             to = tempo.samples_to_ticks(h.end(), sr);
                             end = h.end();
                         }
                         let longer = end > h.end();
                         // Notes an earlier trim hid past the clip's end stay silent when it gets longer.
-                        let last = tempo.samples_to_ticks(h.end(), sr);
-                        let plays = tempo.tick_to_samples(last, sr) < h.end();
-                        let old_end = last.saturating_add(i64::from(plays)).saturating_sub(host_tick);
+                        let old_end = first_tick_from(&tempo, sr, h.end()).saturating_sub(host_tick);
                         if longer && let ClipContent::Midi { sequence } = &mut h.content {
                             retain_midi_window(sequence, i64::MIN..old_end);
                         }
@@ -589,8 +600,8 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                             h.trim_end_to(end);
                         }
                     }
-                    for range in beside {
-                        let (from, to) = (tempo.samples_to_ticks(range.start, sr), tempo.samples_to_ticks(range.end, sr));
+                    for (range, to) in beside {
+                        let from = tempo.samples_to_ticks(range.start, sr);
                         let mut part = c.clone();
                         part.start = range.start;
                         part.trim_end_to(range.end);
@@ -601,17 +612,29 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                             continue;
                         }
                         part.id = s.new_clip_id();
-                        ops::place_clip(s, *t, part);
+                        // Not `place_clip`: a longer clip under the muted one can play here, and keeps its notes.
+                        if let Some(pl) = s.track_mut(*t).and_then(|tr| tr.playlist_mut()) {
+                            pl.clips.push(part);
+                        }
+                    }
+                    // The first clip can have moved in front of a locked one, and new ones were added.
+                    if let Some(pl) = s.track_mut(*t).and_then(|tr| tr.playlist_mut()) {
+                        pl.sort();
                     }
                     merged += 1;
                 }
                 None => {
-                    // Only extend through empty space. Keep the existing placement behavior
+                    // Only extend through empty space and over locked clips. Keep the existing placement behavior
                     // inside the original sample range and preserve material beyond it.
                     if want_end > sample_end
                         && let Some(track) = s.track(*t)
                     {
-                        let limit = track.clips().iter().filter(|other| other.end() > sample_end).map(|other| other.start.max(sample_end)).min();
+                        let limit = track
+                            .clips()
+                            .iter()
+                            .filter(|other| !ops::locked(other) && other.end() > sample_end)
+                            .map(|other| other.start.max(sample_end))
+                            .min();
                         c.length = want_end.min(limit.unwrap_or(Samples::MAX)).saturating_sub(pos);
                     }
                     c.id = s.new_clip_id();

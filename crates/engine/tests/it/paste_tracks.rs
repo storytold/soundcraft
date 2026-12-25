@@ -274,3 +274,124 @@ fn merge_midi_beside_a_muted_clip_is_heard() {
     let bar = vec![0, 960, 1920, 2880];
     assert_eq!(parts, [(0, 1, false, bar.clone(), 4), (1, 1, true, bar.clone(), 8), (2, 1, false, bar, 4)]);
 }
+
+/// The pitch and start, in ticks from the session's start, of every note a track lets you hear.
+fn heard(e: &Engine, t: TrackId) -> Vec<(u8, i64)> {
+    let s = e.session();
+    let mut notes = Vec::new();
+    for c in s.track(t).unwrap().clips().iter().filter(|c| !c.muted) {
+        let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { continue };
+        let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+        let ticks = sequence.notes.iter().map(|n| (n.pitch, base + n.start));
+        notes.extend(ticks.filter(|(_, tick)| s.tempo.tick_to_samples(*tick, s.sample_rate) < c.end()));
+    }
+    notes.sort_unstable();
+    notes
+}
+
+/// A track with MIDI clips from a start to an end, muted and edit-locked or not, that may lie over each other, each with
+/// a note of the given pitch on every beat. The notes heard on it before and after Merge MIDI puts three bars with a
+/// pitch 60 on every beat at the session's start.
+type There = (i64, i64, u8, bool, bool);
+fn merged_over(there: &[There]) -> (Engine, TrackId, Vec<(u8, i64)>, Vec<(u8, i64)>) {
+    let phrase = |pitch: u8, length: i64| {
+        let note = |i| soundcraft_midi::Note { start: i * 960, length: 480, pitch, velocity: 100, release_velocity: 64, channel: 0 };
+        soundcraft_midi::Sequence { notes: (0..(length + 23_999) / 24_000).map(note).collect(), ..Default::default() }
+    };
+    let mut s = Session::default();
+    let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let id = s.new_clip_id();
+    ops::place_clip(&mut s, from, Clip::midi(id, "copied", 0, 288_000, phrase(60, 288_000)));
+    for &(start, end, pitch, muted, locked) in there {
+        let mut clip = Clip::midi(s.new_clip_id(), "there", start, end - start, phrase(pitch, end - start));
+        (clip.muted, clip.edit_locked) = (muted, locked);
+        s.track_mut(onto).unwrap().playlist_mut().unwrap().clips.push(clip);
+    }
+    let mut e = Engine::new(s);
+    let before = heard(&e, onto);
+    e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 288_000})).unwrap();
+    e.execute("edit.paste_merge_midi", &json!({"tracks": [onto.0], "at": 0})).unwrap();
+    let after = heard(&e, onto);
+    (e, onto, before, after)
+}
+
+/// Merge MIDI leaves an edit-locked clip that lies over another one alone: all notes go into the one under it.
+#[test]
+fn merge_midi_leaves_an_edit_locked_clip_over_another_alone() {
+    let locked = |start| (start, 48_000, 74, false, true);
+    let (e, onto, before, after) = merged_over(&[(0, 96_000, 72, false, false), locked(0), locked(24_000)]);
+    for c in e.session().track(onto).unwrap().clips().iter().filter(|c| c.edit_locked) {
+        let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { continue };
+        assert!(sequence.notes.iter().all(|n| n.pitch == 74), "the locked clip at {} got notes", c.start);
+    }
+    assert_eq!(after.len(), before.len() + 12, "every copied note is heard");
+}
+
+/// A longer clip under a muted one keeps the notes it plays past the muted clip's end.
+#[test]
+fn merge_midi_past_a_muted_clip_keeps_the_notes_of_a_clip_under_it() {
+    let (_, _, before, after) = merged_over(&[(0, 288_000, 72, false, false), (96_000, 192_000, 74, true, false)]);
+    assert!(before.iter().all(|n| after.contains(n)), "{after:?}");
+    assert_eq!(after.len(), before.len() + 8, "all but the four that fall on the muted clip");
+}
+
+/// A copied note just before a muted clip is heard, also when the clip starts on no tick and the nearest is the note's.
+#[test]
+fn merge_midi_just_before_a_muted_clip_is_heard() {
+    for in_front in [None, Some((0, 48_000, 72, false, false))] {
+        let there: Vec<_> = in_front.into_iter().chain([(96_001, 192_000, 74, true, false)]).collect();
+        let (_, _, _, after) = merged_over(&there);
+        assert!(after.contains(&(60, 3840)), "{in_front:?}: {after:?}");
+    }
+}
+
+/// A clip that grows to the front goes before a locked one it passes: a track's clips stay in order.
+#[test]
+fn merge_midi_past_a_locked_clip_keeps_the_clips_in_order() {
+    let (e, onto, ..) = merged_over(&[(24_000, 48_000, 74, false, true), (96_000, 192_000, 72, false, false)]);
+    assert!(e.session().track(onto).unwrap().clips().is_sorted_by_key(|c| c.start));
+}
+
+/// Merge MIDI never writes into an edit-locked clip, also when it is the first or the only one there: the notes go into
+/// another clip or one of their own over it. Undo takes them out again.
+#[test]
+fn merge_midi_never_writes_into_an_edit_locked_clip() {
+    let locked = (0, 480_000, 74, false, true);
+    for others in [vec![], vec![(24_000, 96_000, 72, false, false)]] {
+        let there: Vec<_> = [locked].into_iter().chain(others).collect();
+        let (mut e, onto, before, after) = merged_over(&there);
+        let kept = |e: &Engine| e.session().track(onto).unwrap().clips().iter().find(|c| c.edit_locked).cloned().unwrap();
+        let clip = kept(&e);
+        assert_eq!(heard(&e, onto).iter().filter(|(pitch, _)| *pitch == 74).count(), 20);
+        let soundcraft_model::ClipContent::Midi { sequence } = &clip.content else { panic!("not MIDI") };
+        assert!(sequence.notes.iter().all(|n| n.pitch == 74), "the locked clip got notes");
+        assert_eq!(after.len(), before.len() + 12, "every copied note is heard");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(heard(&e, onto), before);
+        assert_eq!(kept(&e), clip);
+    }
+}
+
+/// Pasted at half the tempo, the notes need more room than they were copied from: they get it over an edit-locked clip.
+#[test]
+fn merge_midi_over_an_edit_locked_clip_at_a_slower_tempo_is_heard() {
+    let mut s = Session::default();
+    let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let note = |i: i64| soundcraft_midi::Note { start: i * 960, length: 480, pitch: 60, velocity: 100, release_velocity: 64, channel: 0 };
+    let id = s.new_clip_id();
+    ops::place_clip(
+        &mut s,
+        from,
+        Clip::midi(id, "copied", 0, 96_000, soundcraft_midi::Sequence { notes: (0..4).map(note).collect(), ..Default::default() }),
+    );
+    let mut clip = Clip::midi(s.new_clip_id(), "there", 96_000, 480_000, soundcraft_midi::Sequence::default());
+    clip.edit_locked = true;
+    ops::place_clip(&mut s, onto, clip);
+    s.tempo.set_tempo(3840, 60.0).unwrap();
+    let mut e = Engine::new(s);
+    e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 96_000})).unwrap();
+    e.execute("edit.paste_merge_midi", &json!({"tracks": [onto.0], "at": 96_000})).unwrap();
+    assert_eq!(heard(&e, onto).len(), 4, "every copied note is heard at half the tempo");
+}
