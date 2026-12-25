@@ -43,6 +43,14 @@ fn send_until_full(reqs: &mut Vec<TransportRequest>, mut push: impl FnMut(TrackI
     all
 }
 
+/// A take's placement offset from the device timing, `offset` input samples, when its pass played
+/// at `speed`. One that began before its start was heard (positive) counts the input it took in
+/// before then, in the take's own samples. One that began after (negative) starts where the
+/// playhead had got to by its first sample: at half speed that is half as far as the input's time.
+fn offset_at_speed(offset: Samples, speed: f64) -> Samples {
+    if offset < 0 { (offset as f64 * speed).round() as Samples } else { offset }
+}
+
 /// The status of a loop recording that placed no audio clip. A take file that could not be read
 /// or decoded is reported as such, with its error; only a take that was read and stopped before
 /// the middle of its first pass is reported as discarded, as stopped before the loop start when
@@ -626,7 +634,8 @@ impl SoundApp {
                     }
                     compensation
                 } else {
-                    offset
+                    let speed = player.and_then(|p| p.heard_at(start, rate)).map_or(1.0, |(_, speed)| speed);
+                    offset_at_speed(offset, speed)
                 }
             }
             None if !log => compensation,
@@ -5258,6 +5267,25 @@ mod tests {
             let _ = std::fs::remove_file(&take);
             assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(0, 96_000)], "{request}");
         }
+    }
+
+    /// Record during Half-Speed playback, with the first input after the record start was heard:
+    /// the take starts where the playhead had got to by then, which at half speed is half as far
+    /// as the time the input missed. A take that began before its start was heard, or one at full
+    /// speed, is placed as before. (Found on a Scarlett 2i2 with a cable: 228–612 samples late.)
+    #[test]
+    fn a_take_that_began_after_its_start_was_heard_at_half_speed_starts_where_the_playhead_was() {
+        use soundcraft_playback::latency::{Moment, placement_offset};
+        let t0 = std::time::Instant::now();
+        let heard = Moment { at: t0, clock: Some(10.0) };
+        let late = Moment { at: t0 + std::time::Duration::from_millis(10), clock: Some(10.010) };
+        let early = Moment { at: t0.checked_sub(std::time::Duration::from_millis(10)).unwrap_or(t0), clock: Some(9.990) };
+        let offset = placement_offset(heard, late, 48_000.0, None);
+        assert_eq!(offset, -480);
+        assert_eq!(offset_at_speed(offset, 0.5), -240, "half speed: the playhead moved 240 samples");
+        assert_eq!(offset_at_speed(offset, 1.0), -480);
+        let before = placement_offset(heard, early, 48_000.0, None);
+        assert_eq!(offset_at_speed(before, 0.5), before, "input taken in before the start counts whole");
     }
 
     /// A pass that plays to its end stops by itself: no punch-out was heard, and the take keeps
