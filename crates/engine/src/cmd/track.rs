@@ -1099,9 +1099,10 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": out}))
 }
 
-/// The routing folders among `tracks`, each with the bus it sums its members on. One that only tracks outside it feed,
-/// such as a converted effect return, isn't among them: its copy hears them too, like the copy of an Aux Input. Of the
-/// folders that hear one bus, the one that it has its name from comes first.
+/// The routing folders among `tracks` that hear a bus one of them sums its members on, each with that bus. A folder that
+/// only tracks outside it feed, such as a converted effect return, sums nothing on its bus: unless another of `tracks`
+/// does, it isn't among them, and its copy hears these tracks too, like the copy of an Aux Input. Of the folders that
+/// hear one bus, the one that it has its name from comes first.
 pub(super) fn summing_folders(s: &Session, tracks: &[TrackId]) -> Vec<(TrackId, soundcraft_model::BusId)> {
     let feeds = |t: &Track, bus: &Route| t.mixer.output == *bus || t.mixer.sends.iter().flatten().any(|send| send.target == *bus);
     let sums = |folder: TrackId, bus: soundcraft_model::BusId| {
@@ -1110,8 +1111,9 @@ pub(super) fn summing_folders(s: &Session, tracks: &[TrackId]) -> Vec<(TrackId, 
     let names = |folder: TrackId, bus: soundcraft_model::BusId| {
         s.track(folder).zip(s.bus(bus)).is_some_and(|(folder, bus)| bus_named_after(&bus.name, &folder.name))
     };
-    let owned = tracks.iter().filter_map(|t| Some((*t, owned_folder_bus(s, *t)?)));
-    let mut folders: Vec<_> = owned.filter(|(folder, bus)| sums(*folder, *bus)).collect();
+    let owned: Vec<_> = tracks.iter().filter_map(|t| Some((*t, owned_folder_bus(s, *t)?))).collect();
+    let summed: Vec<_> = owned.iter().filter(|(folder, bus)| sums(*folder, *bus)).map(|(_, bus)| *bus).collect();
+    let mut folders: Vec<_> = owned.into_iter().filter(|(_, bus)| summed.contains(bus)).collect();
     folders.sort_by_key(|(folder, bus)| !names(*folder, *bus));
     folders
 }
@@ -1371,13 +1373,19 @@ fn flag(
 /// A routing folder owns its summing bus; never reuse a user bus with the same name, which [`Session::add_bus`] compares
 /// without case.
 pub(super) fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
-    for suffix in 1..=s.busses.len().saturating_add(2) {
+    let used = |name: &str| s.busses.iter().any(|bus| bus.name.eq_ignore_ascii_case(name) && Some(bus.id) != own);
+    unused_bus_name(base, s.busses.len(), used)
+}
+
+/// `base`, or that with the first number from 2 on, whichever is the first that isn't `used`. At most `count` names are.
+pub(super) fn unused_bus_name(base: &str, count: usize, used: impl Fn(&str) -> bool) -> String {
+    for suffix in 1..=count.saturating_add(2) {
         let candidate = if suffix == 1 { base.to_string() } else { format!("{base} {suffix}") };
-        if !s.busses.iter().any(|bus| bus.name.eq_ignore_ascii_case(&candidate) && Some(bus.id) != own) {
+        if !used(&candidate) {
             return candidate;
         }
     }
-    format!("{base} {}", s.busses.len().saturating_add(3))
+    format!("{base} {}", count.saturating_add(3))
 }
 
 fn move_to_folder(e: &mut Engine, p: &Value) -> Result<Value> {

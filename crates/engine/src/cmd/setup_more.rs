@@ -769,13 +769,15 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Points the routes of imported tracks at the busses of this session. They are matched by name (created when missing),
 /// so that a track and its folder find each other when they are imported one after the other, in either order. A folder
-/// that sums its tracks gets a bus of its own when a track here hears the one of that name already. That one is called
-/// after the folder as it is named here, when the donor's bus has its name from the folder's. `tracks` holds each of the
-/// donor's tracks with what it is here.
+/// that sums its tracks gets a bus of its own when a track here hears the one of that name already, and the folders that
+/// hear one bus with it share that. It is called after the folder as it is named here, when the donor's bus has its name
+/// from the folder's, and it is not made with the name of another of the donor's busses, whose tracks would find it.
+/// `tracks` holds each of the donor's tracks with what it is here.
 fn import_busses(s: &mut Session, donor: &Session, tracks: &[(TrackId, TrackId)]) {
     let ids: Vec<TrackId> = tracks.iter().map(|(donors, _)| *donors).collect();
     let folders = super::track::summing_folders(donor, &ids);
     let mut busses: std::collections::BTreeMap<u64, BusId> = Default::default();
+    let before: Vec<BusId> = s.busses.iter().map(|bus| bus.id).collect();
     for mixer in ids.iter().filter_map(|id| donor.track(*id)).map(|t| &t.mixer) {
         let sends = mixer.sends.iter().flatten().map(|send| &send.target);
         for route in [&mixer.input, &mixer.output].into_iter().chain(sends) {
@@ -800,13 +802,18 @@ fn import_busses(s: &mut Session, donor: &Session, tracks: &[(TrackId, TrackId)]
                     if tracks.iter().any(|(_, id)| *id == t.id) { busses.get(&input.0) == Some(&existing.id) } else { input == existing.id }
                 })
             };
+            let donors = |name: &str| donor.busses.iter().any(|other| other.id != b && other.name.eq_ignore_ascii_case(name));
+            // A bus that was here before the import is matched by name. One that the import makes for another of the
+            // donor's busses is not the folder's.
+            let taken = |name: &str| heard(name) || (donors(name) && !s.bus_by_name(name).is_some_and(|bus| before.contains(&bus.id)));
             // The donor's name as long as it is free or nothing here hears that bus: the folder's tracks find it by that.
             let mut name = bus.name.clone();
             if here.name != there.name && super::track::bus_named_after(&name, &there.name) && heard(&name) {
                 name = format!("{} Bus", here.name);
             }
-            if heard(&name) {
-                name = super::track::unique_folder_bus_name(s, &name, None);
+            if taken(&name) {
+                let used = |name: &str| s.bus_by_name(name).is_some() || donors(name);
+                name = super::track::unused_bus_name(&name, s.busses.len().saturating_add(donor.busses.len()), used);
             }
             busses.insert(b.0, s.add_bus(&name, bus.format));
         }

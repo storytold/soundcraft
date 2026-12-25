@@ -401,6 +401,21 @@ fn a_bus_that_two_folders_hear_does_not_have_its_name_from_one_that_only_begins_
     }
 }
 
+/// Also when only one of them sums on it, whether or not that is the one that the bus has its name from.
+#[test]
+fn folders_that_hear_one_bus_share_the_new_one_though_only_one_sums_on_it() {
+    for feeder in ["T1", "T5"] {
+        let mut e = session();
+        e.execute("track.input", &json!({"tracks": ["Folder 2"], "input": "Folder 1 Bus"})).unwrap();
+        e.execute("track.output", &json!({"tracks": ["T1", "T2"], "output": "main"})).unwrap();
+        e.execute("track.output", &json!({"tracks": [feeder], "output": "Folder 1 Bus"})).unwrap();
+        e.execute("track.duplicate", &json!({"tracks": ["Folder 2", "Folder 1", "T1", "T5"]})).unwrap();
+        assert_ne!(folder_bus(&e, "Folder 1.dup"), folder_bus(&e, "Folder 1"), "{feeder}");
+        assert_eq!(folder_bus(&e, "Folder 2.dup"), folder_bus(&e, "Folder 1.dup"), "{feeder}");
+        assert_eq!(folder_bus_name(&e, "Folder 1.dup"), "Folder 1.dup Bus", "{feeder}");
+    }
+}
+
 /// Imports `tracks` into `e` from the session of `donor`.
 fn import(e: &mut Engine, donor: &Engine, tracks: &[&str]) {
     let dir = tempfile::tempdir().unwrap();
@@ -570,6 +585,21 @@ fn an_imported_folder_that_gets_another_name_still_hears_its_tracks() {
             }
             assert_eq!(output(&e, "T1"), folder_bus(&e, "Folder 1 1"), "{kind}, {order:?}");
         }
+    }
+}
+
+/// Here, the new bus of `Folder 1 1` would be `Folder 1 1 Bus`, which `T3` of the donor plays into.
+#[test]
+fn the_new_bus_of_an_imported_folder_has_no_name_that_the_donor_uses_for_another() {
+    for imports in [&[&["Folder 1", "T3"][..]][..], &[&["Folder 1"], &["T3"]]] {
+        let (mut e, mut donor) = (Engine::default(), session());
+        e.execute("track.new", &json!({"name": "Folder 1"})).unwrap();
+        e.execute("track.input", &json!({"tracks": ["Folder 1"], "input": "Folder 1 Bus"})).unwrap();
+        donor.execute("track.output", &json!({"tracks": ["T3"], "output": "Folder 1 1 Bus"})).unwrap();
+        for tracks in imports {
+            import(&mut e, &donor, tracks);
+        }
+        assert_ne!(output(&e, "T3"), folder_bus(&e, "Folder 1 1"), "{imports:?}");
     }
 }
 
