@@ -1502,12 +1502,8 @@ fn moving_a_selection_to_a_playlist_leaves_a_locked_clip_only_in_the_main_playli
             };
             assert_eq!(playlist(&e, t, 0), main, "{ctx}: main playlist");
             let dest = if cmd == "edit.move_to_duplicate_playlist" {
-                // The duplicate starts as a copy of the whole main playlist, locked clips included.
-                if lock.is_some() {
-                    vec![(10_000, 10_000), (25_000, 3_000), (29_000, 5_000)]
-                } else {
-                    vec![(10_000, 10_000), (25_000, 3_000), (29_000, 1_000), (30_000, 4_000)]
-                }
+                // The duplicate is a copy of the whole main playlist, locked clips included, with no cut at the selection's end.
+                vec![(10_000, 10_000), (25_000, 3_000), (29_000, 5_000)]
             } else {
                 moved
             };
