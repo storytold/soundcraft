@@ -1657,6 +1657,22 @@ fn in_menu(ctx: &egui::Context, layer: egui::LayerId, id: egui::Id) -> bool {
     })
 }
 
+/// Gives the first enabled item of the menu drawn as `menu` the focus, once, when a key that opened it set `pending`.
+/// The control behind registered for the focus before the menu existed, so moving the focus "next" finds nothing after
+/// it, and a menu's first frame takes no input: `pending` stays until a frame has an enabled item.
+pub fn focus_first_item(menu: &Response, pending: egui::Id) {
+    let ctx = &menu.ctx;
+    if !ctx.data(|d| d.get_temp::<bool>(pending)).unwrap_or(false) {
+        return;
+    }
+    let first =
+        ctx.viewport(|v| v.this_pass.widgets.get_layer(menu.layer_id).find(|w| w.id != menu.id && w.enabled && w.sense.is_focusable()).map(|w| w.id));
+    if let Some(first) = first {
+        ctx.memory_mut(|m| m.request_focus(first));
+        ctx.data_mut(|d| d.remove::<bool>(pending));
+    }
+}
+
 /// A right-click menu on `resp` that the keyboard opens too: Shift+F10 while `resp` has the focus.
 /// Opened that way it sits below the control and its first item takes the focus, so Enter or Space
 /// chooses it and Tab walks on through the rest. When a menu that had the focus closes, by Escape or by
@@ -1701,8 +1717,6 @@ pub fn button_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(&
 
 fn show_menu(resp: &Response, popup: egui::Popup<'_>, popup_id: egui::Id, by_key: bool, give_back: bool, add_contents: impl FnOnce(&mut Ui)) {
     let ctx = &resp.ctx;
-    // `resp` registered for the focus before the menu existed, so moving the focus "next" finds nothing after it,
-    // and a menu's first frame takes no input: on its first frame that does, its first enabled item takes the focus.
     let pending = popup_id.with("focus_first");
     let focus_inside = popup_id.with("focus_inside");
     if by_key {
@@ -1721,15 +1735,7 @@ fn show_menu(resp: &Response, popup: egui::Popup<'_>, popup_id: egui::Id, by_key
         return;
     };
     let menu = shown.response.layer_id;
-    if ctx.data(|d| d.get_temp::<bool>(pending)).unwrap_or(false) {
-        let first = ctx.viewport(|v| {
-            v.this_pass.widgets.get_layer(menu).find(|w| w.id != shown.response.id && w.enabled && w.sense.is_focusable()).map(|w| w.id)
-        });
-        if let Some(first) = first {
-            ctx.memory_mut(|m| m.request_focus(first));
-            ctx.data_mut(|d| d.remove::<bool>(pending));
-        }
-    }
+    focus_first_item(&shown.response, pending);
     if let Some(f) = ctx.memory(|m| m.focused())
         && in_menu(ctx, menu, f)
     {
