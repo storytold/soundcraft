@@ -1133,3 +1133,15 @@ fn channel_strip_compressor_comes_back_the_same_at_every_block_size() {
     let off = short.iter().zip(&long).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
     assert!(off < 1e-3, "blocks of 32 and 2048 samples differ by {off}");
 }
+
+#[test]
+fn a_new_channel_strip_in_the_middle_of_a_sound_does_not_click() {
+    // The mixer prepares a plugin and then gives it its stored settings, so an insert that comes back
+    // while the session plays starts this way.
+    let mut p = prepared("channel_strip");
+    p.set_param("high_gain", 12.0);
+    let x = sine(200.0, 0.5, 4860)[60..].to_vec();
+    let out = &run(p.as_mut(), &[x.clone(), x])[0];
+    assert!((out[0] - 0.5).abs() < 0.05, "it starts at {}, the tone is at 0.5", out[0]);
+    assert!(max_step(out) < 0.05, "{}", max_step(out));
+}

@@ -242,7 +242,8 @@ impl Plugin for ChannelStrip {
         let on = [self.p.on(1), self.p.on(5), self.p.on(11)];
         let step = self.switch_step;
         let at_once = frames > self.dry.first().map_or(0, Vec::len);
-        let eq_was_off = self.switches[2].level == 0.0;
+        // A strip that was just prepared holds no sound yet, and gliding to its settings keeps a sound it comes back into whole.
+        let eq_was_off = !self.fresh && self.switches[2].level == 0.0;
         if frames > 0 && (std::mem::take(&mut self.fresh) || at_once) {
             self.switches = on.map(|on| Switch { level: if on { 1.0 } else { 0.0 }, out_left: None });
         }
