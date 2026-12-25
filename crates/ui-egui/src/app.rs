@@ -85,6 +85,7 @@ impl SoundApp {
             gesture: None,
             stopped_volume_overrides: HashSet::new(),
             stopped_send_overrides: HashSet::new(),
+            carried: std::collections::HashMap::new(),
             edit_layout: edit_window::EditLayout::default(),
             midi: midi_editor::MidiEditorState::default(),
             ops: ops_windows::OpsState::default(),

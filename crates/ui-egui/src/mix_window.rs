@@ -1347,7 +1347,7 @@ fn displayed_volume_db(track: &Track, position: i64, overrides_automation: bool)
 
 fn fader_is_grabbed(app: &SoundApp, id: TrackId) -> bool {
     let Some(crate::Gesture::Fader { track, .. }) = app.gesture else { return false };
-    track == id || ridden_members(app, track, None).any(|t| t.id == id)
+    track == id || carried_members(app, track, None).any(|t| t.id == id)
 }
 
 /// The tracks in `lead`'s mix group whose faders (or, with `send`, whose sends in that slot) are written along when its
@@ -1359,6 +1359,21 @@ fn ridden_members(app: &SoundApp, lead: TrackId, send: Option<usize>) -> impl It
         .into_iter()
         .filter_map(|id| s.track(id))
         .filter(|t| matches!(t.mixer.automation_mode, M::Touch | M::Latch | M::TouchLatch))
+}
+
+/// Which control of a member is ridden: its fader, or the send now in the slot.
+fn control_instance(app: &SoundApp, id: TrackId, send: Option<usize>) -> u64 {
+    send.map_or(0, |slot| app.engine.send_generation(id, slot))
+}
+
+/// Whether the held control's moves already carry this member along.
+fn carries(app: &SoundApp, id: TrackId, send: Option<usize>) -> bool {
+    app.carried.get(&id) == Some(&control_instance(app, id, send))
+}
+
+/// The [`ridden_members`] that a move of the held control has carried along: they are held with it.
+pub(crate) fn carried_members(app: &SoundApp, lead: TrackId, send: Option<usize>) -> impl Iterator<Item = &Track> {
+    ridden_members(app, lead, send).filter(move |t| carries(app, t.id, send))
 }
 
 /// Latch keeps writing after mouse-up, so it must keep the fader on its manual value for the
@@ -1380,10 +1395,15 @@ pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId
 /// Sample the displayed level before grabbing the fader switches it to its stored value. The members of its group whose
 /// automation is written along move from the level they show too, also before Play: the fader may still be held then.
 pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, db: f32) {
+    if !matches!(app.gesture, Some(crate::Gesture::Fader { track, .. }) if track == id) {
+        app.carried.clear();
+    }
     let (members, levels): (Vec<_>, Vec<_>) = ridden_members(app, id, None)
         .map(|t| (t.id, json!({"track": t.id.0, "db": mixer_display_volume_db(app, t, t.id).clamp(-144.0, 12.0)})))
         .unzip();
-    commit_volume_with(app, id, db, levels);
+    if commit_volume_with(app, id, db, levels) {
+        app.carried = members.iter().map(|t| (*t, control_instance(app, *t, None))).collect();
+    }
     if !app.is_playing() {
         app.stopped_volume_overrides.extend(members);
     }
@@ -1399,13 +1419,16 @@ pub(crate) fn commit_volume(app: &mut SoundApp, id: TrackId, db: f32) {
     commit_volume_with(app, id, db, Vec::new());
 }
 
-fn commit_volume_with(app: &mut SoundApp, id: TrackId, db: f32, group_levels: Vec<serde_json::Value>) {
-    let Some(track) = app.engine.session().track(id) else { return };
+/// Returns whether the move went through.
+fn commit_volume_with(app: &mut SoundApp, id: TrackId, db: f32, group_levels: Vec<serde_json::Value>) -> bool {
+    let Some(track) = app.engine.session().track(id) else { return false };
     let from = if track.mixer.volume_db == db { track.mixer.volume_db } else { mixer_display_volume_db(app, track, id) };
     let params = json!({"track": id.0, "db": db, "group_from_db": from, "group_levels": group_levels});
-    if app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0)).is_ok() && !app.is_playing() {
+    let moved = app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0)).is_ok();
+    if moved && !app.is_playing() {
         app.stopped_volume_overrides.insert(id);
     }
+    moved
 }
 
 /// Volume readout, kind label and name plate.

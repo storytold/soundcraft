@@ -346,29 +346,34 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 /// Moves a send held with the mouse. When it is grabbed, the linked sends whose automation is written along move from
-/// the level they play, as grouped faders do: their stored level can be far from their curve. Also before Play, as the
-/// send may still be held then: a second move goes on from the level the first one left them at.
+/// the level they play, as grouped faders do: their stored level can be far from their curve. So does one that joins them
+/// while the send is held, at the next move. Also before Play, as the send may still be held then: a second move goes on
+/// from the level the first one left them at.
 pub(crate) fn move_send_fader(app: &mut SoundApp, id: TrackId, slot: usize, db: f32) {
-    let held = matches!(app.gesture, Some(crate::Gesture::SendFader { track, slot: s }) if track == id && s == slot);
+    if !matches!(app.gesture, Some(crate::Gesture::SendFader { track, slot: s }) if track == id && s == slot) {
+        app.carried.clear();
+    }
     let position = app.position();
     let stopped = !app.is_playing();
-    let levels: Vec<_> = if !held {
-        super::ridden_members(app, id, Some(slot))
-            .filter(|t| t.mixer.automation_mode == soundcraft_model::AutomationMode::Touch || !app.touched_sends.contains(&(t.id, slot)))
-            .filter(|t| !stopped || !app.stopped_send_overrides.contains(&(t.id, slot)))
-            .filter_map(|t| {
-                let stored = t.mixer.sends.get(slot)?.as_ref()?.level_db;
-                let lane = t.lane(&soundcraft_model::AutoParam::SendLevel(slot.try_into().ok()?)).filter(|l| !l.points.is_empty())?;
-                Some((t.id, lane.value_at(position, stored).clamp(-144.0, 12.0)))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let members: Vec<_> = super::ridden_members(app, id, Some(slot))
+        .filter(|t| t.mixer.sends.get(slot).is_some_and(Option::is_some))
+        .map(|t| (t.id, super::control_instance(app, t.id, Some(slot))))
+        .collect();
+    let levels: Vec<_> = super::ridden_members(app, id, Some(slot))
+        .filter(|t| !super::carries(app, t.id, Some(slot)))
+        .filter(|t| t.mixer.automation_mode == soundcraft_model::AutomationMode::Touch || !app.touched_sends.contains(&(t.id, slot)))
+        .filter(|t| !stopped || !app.stopped_send_overrides.contains(&(t.id, slot)))
+        .filter_map(|t| {
+            let stored = t.mixer.sends.get(slot)?.as_ref()?.level_db;
+            let lane = t.lane(&soundcraft_model::AutoParam::SendLevel(slot.try_into().ok()?)).filter(|l| !l.points.is_empty())?;
+            Some((t.id, lane.value_at(position, stored).clamp(-144.0, 12.0)))
+        })
+        .collect();
     let group: Vec<_> = levels.iter().map(|(t, db)| json!({"track": t.0, "db": db})).collect();
     let params = json!({"track": id.0, "slot": slot, "db": db, "group_levels": group});
     let moved = app.engine.execute_merged("mix.send_level", &params, &format!("send:{}:{slot}", id.0)).is_ok();
     if moved {
+        app.carried = members.into_iter().collect();
         keep_stopped_send_levels(app, id, slot);
     }
     app.gesture = Some(crate::Gesture::SendFader { track: id, slot });

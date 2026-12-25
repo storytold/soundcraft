@@ -691,10 +691,16 @@ impl SoundApp {
             Some(Gesture::SendFader { track, slot }) => Some((*track, *slot)),
             _ => None,
         };
-        // A group rides as one: the members that follow the control held are held with it.
-        let members = |t: Option<TrackId>, send| t.map_or_else(Vec::new, |t| soundcraft_engine::cmd::group_members(self.engine.session(), t, send));
+        // A group rides as one: the members the held control's moves carry along are held with it.
+        let members = |t: Option<TrackId>, send| {
+            t.map_or_else(Vec::new, |t| crate::mix_window::carried_members(self, t, send).map(|m| m.id).collect::<Vec<_>>())
+        };
         let fader_group = members(fader_track, None);
         let send_group = members(send_fader.map(|(t, _)| t), send_fader.map(|(_, slot)| slot));
+        // One that stopped following (left the group, set to Read, its send replaced) needs a new move to follow again.
+        if fader_track.is_some() || send_fader.is_some() {
+            self.carried.retain(|t, _| fader_group.contains(t) || send_group.contains(t));
+        }
         let writes = |m: M, touched_now: bool, touched: bool| match m {
             M::Write => true,
             M::Touch => touched_now,
