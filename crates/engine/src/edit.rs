@@ -694,6 +694,39 @@ pub fn place_clip(s: &mut Session, track: TrackId, clip: Clip) {
     }
 }
 
+/// Place `clip`, a copy of what `from` holds on the same track, as [`place_clip`] does. With
+/// Automation Follows Edit the automation under `from` is copied with it, as [`copy_clips`] does.
+/// Where the tempo differs, each point keeps its musical place in the copy, as its notes do.
+/// Returns whether automation that was already there was replaced.
+pub fn place_copy(s: &mut Session, track: TrackId, from: Range, clip: Clip) -> bool {
+    let mut points = copy_automation(s, track, from);
+    let samples = |tick| s.tempo.tick_to_samples(tick, s.sample_rate);
+    let tick = |at| s.tempo.samples_to_ticks(at, s.sample_rate);
+    let moved = tick(clip.start).saturating_sub(tick(from.start));
+    let last = clip.length.saturating_sub(1).max(0);
+    for (_, p) in &mut points {
+        let to = tick(from.start.saturating_add(p.at)).saturating_add(moved);
+        let at = samples(to).saturating_sub(clip.start);
+        // Up to two ticks away is only the rounding to ticks: at the same tempo a point stays put.
+        if at.saturating_sub(p.at).abs() > samples(to.saturating_add(2)).saturating_sub(samples(to)) {
+            p.at = at;
+        }
+        p.at = p.at.clamp(0, last);
+    }
+    let mut replaced = false;
+    if let Some(t) = s.track_mut(track) {
+        let params: HashSet<&AutoParam> = points.iter().map(|(param, _)| param).collect();
+        for param in params {
+            let lane = t.lane_mut(param);
+            replaced |= lane.points.iter().any(|p| clip.range().contains(p.at));
+            lane.clear_range(clip.start, clip.end());
+        }
+    }
+    put_automation(s, track, clip.start, &points);
+    place_clip(s, track, clip);
+    replaced
+}
+
 /// Insert silence: shift material at/after `range.start` right by the range length (Insert Time;
 /// Shuffle mode edits use [`make_room`]).
 pub fn insert_silence(s: &mut Session, track: TrackId, range: Range) {

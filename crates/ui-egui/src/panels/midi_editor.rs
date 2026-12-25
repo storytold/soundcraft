@@ -3,6 +3,7 @@
 
 mod audition;
 mod fretboard;
+pub(crate) mod patterns;
 pub(crate) use fretboard::has_keyboard as fret_has_keyboard;
 
 use crate::SoundApp;
@@ -75,6 +76,8 @@ pub struct MidiEditorState {
     /// The header toolbar's width last frame, so it can be laid out left to right yet end at the
     /// header's right edge.
     pub toolbar_width: f32,
+    /// The pattern menu's and the song map's state.
+    pub(crate) patterns: patterns::PatternUi,
     /// The other tracks last shown behind `clip`, so a change to them is announced once; `None`
     /// until the clip has been drawn.
     pub reference: Option<Vec<TrackId>>,
@@ -239,31 +242,21 @@ pub struct NoteDrag {
     pub copy: bool,
 }
 
-/// The MIDI clip being edited: the first selected MIDI clip, else a MIDI clip under the insertion
-/// point on a selected track. The one that is open stays while the selection reaches it, so
-/// Select All doesn't swap it for another clip under the next key.
+/// The MIDI clip being edited (see [`soundcraft_engine::cmd::edited_midi_clip`]). The one that is open stays while the
+/// selection reaches it, so Select All doesn't swap it for another clip under the next key.
 pub fn target_clip(app: &SoundApp) -> Option<ClipId> {
     let s = app.engine.session();
-    for id in &s.edit.selected_clips {
-        if let Some((_, c)) = s.find_clip(*id)
-            && matches!(c.content, ClipContent::Midi { .. })
-        {
-            return Some(*id);
-        }
-    }
-    let at = s.edit.selection.start;
-    let reached = || {
-        s.tracks
-            .iter()
-            .filter(|t| s.edit.selected_tracks.contains(&t.id) && t.kind.is_midi())
-            .flat_map(|t| t.clips().iter())
-            .filter(|c| c.range().contains(at) || c.range().overlaps(&s.edit.selection))
-    };
-    reached()
-        .find(|c| Some(c.id) == app.midi.clip)
-        .or_else(|| reached().next())
-        .or_else(|| s.tracks.iter().filter(|t| s.edit.selected_tracks.contains(&t.id) && t.kind.is_midi()).flat_map(|t| t.clips().iter()).next())
-        .map(|c| c.id)
+    let edit = &s.edit;
+    let open = app.midi.clip.filter(|id| {
+        let picked = edit.selected_clips.iter().filter_map(|id| s.find_clip(*id)).any(|(_, c)| matches!(c.content, ClipContent::Midi { .. }));
+        !picked
+            && s.find_clip(*id).is_some_and(|(track, c)| {
+                edit.selected_tracks.contains(&track)
+                    && s.track(track).is_some_and(|t| t.kind.is_midi() && t.clips().iter().any(|x| x.id == *id))
+                    && (c.range().contains(edit.selection.start) || c.range().overlaps(&edit.selection))
+            })
+    });
+    open.or_else(|| soundcraft_engine::cmd::edited_midi_clip(s))
 }
 
 /// The notes of the editor's clip, when the selection or a gesture names some of them by index:
@@ -744,6 +737,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         t.header_text,
     );
     let palette_x = view_switch(app, ui, header, title.max.x + SWITCH_GAP);
+    patterns::keys(app, ui, full);
     // Taken before the empty state too, so a request made without a clip cannot grab the focus later.
     let focus_grid = std::mem::take(&mut app.ui.focus_step_grid);
     if MidiEditorView::current(app.engine.session()) == MidiEditorView::StepGrid {
@@ -754,11 +748,14 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
             return;
         };
         app.midi.switch_clip(cid);
+        let map_x = patterns::menu(app, ui, header, palette_x);
+        patterns::map_to_edge(app, ui, header, map_x);
         let body = Rect::from_min_max(pos2(full.min.x + 6.0, header.max.y + 4.0), pos2(full.max.x - 4.0, full.max.y - 2.0));
         super::step_grid::show(app, &mut ui.new_child(egui::UiBuilder::new().id_salt("step_grid_view").max_rect(body)), focus_grid);
         return;
     }
-    let info_x = tool_palette(app, ui, header, palette_x);
+    let menu_x = tool_palette(app, ui, header, palette_x);
+    let info_x = patterns::menu(app, ui, header, menu_x);
     live_region(app, ui, header);
     let Some(cid) = target_clip(app) else {
         empty_state(app, ui, full, header);
@@ -788,6 +785,15 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     } else {
         (header, info_x)
     };
+    // The song map comes before the toolbar, as it does on screen, so Tab reaches it first. Its room
+    // is measured with every note selected, so selecting notes never moves it.
+    let count = note_count(app, sequence.notes.len(), sequence.notes.len());
+    let count_width = ui.painter().layout_no_wrap(count, regular(11.0), t.text_dim).size().x;
+    let map = patterns::map_width(header, info_x, needed, count_width);
+    if let Some(width) = map {
+        patterns::map(app, ui, header, info_x, width);
+    }
+    let hint_x = info_x + map.map_or(0.0, |width| width + SWITCH_GAP);
     // The row's background goes under the toolbar, but its height is known only once it is drawn.
     let row_bg = ui.painter().add(egui::Shape::Noop);
     let (toolbar_left, toolbar_bottom) = midi_toolbar(app, ui, bar_row, bar_left, own_row, cid, grid_ticks);
@@ -802,47 +808,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         ui.ctx().request_discard("the MIDI Editor's toolbar changed rows");
     }
     let hint_end = if own_row { header.max.x } else { toolbar_left };
-    let (name, notes, selected) = (clip.name.as_str(), sequence.notes.len(), app.midi.selected.len());
-    let fretboard_view = MidiEditorView::current(app.engine.session()) == MidiEditorView::Fretboard;
-    let hint = match MidiEditorTool::current(app.engine.session()) {
-        MidiEditorTool::Erase if fretboard_view => crate::localized_format!(
-            "{name} · {notes} notes · Erase does nothing on the neck: choose Select or Draw to write a fret",
-            name = name,
-            notes = notes
-        ),
-        _ if fretboard_view => crate::localized_format!(
-            "{name} · {notes} notes · click a fret, or use the arrows and Enter, to write it at the insertion point",
-            name = name,
-            notes = notes
-        ),
-        MidiEditorTool::Erase => crate::localized_format!(
-            "{name} · {notes} notes · {selected} selected · click or drag across notes: erase · Esc: cancel",
-            name = name,
-            notes = notes,
-            selected = selected
-        ),
-        MidiEditorTool::Select if app.engine.session().edit.tool != Tool::Pencil => crate::localized_format!(
-            "{name} · {notes} notes · {selected} selected · drag: move/select · drag an end: resize · arrows: move · Delete: remove",
-            name = name,
-            notes = notes,
-            selected = selected
-        ),
-        _ => crate::localized_format!(
-            "{name} · {notes} notes · {selected} selected · Pencil: add · drag: move/select · drag an end: resize · arrows: move · Delete: remove",
-            name = name,
-            notes = notes,
-            selected = selected
-        ),
-    };
-    // The tracks shown come first: a narrow header cuts the end of the hint off.
-    let hint = match &reference {
-        Some(names) => format!("{} · {hint}", crate::localized_format!("Also showing: {names}", names = names)),
-        None => hint,
-    };
-    // The hint stops short of the toolbar rather than running under it in a narrow editor.
-    let hint_room = Rect::from_min_max(pos2(info_x, header.min.y), pos2(hint_end - 8.0, header.max.y));
-    ui.painter().with_clip_rect(hint_room).text(pos2(info_x, header.center().y), Align2::LEFT_CENTER, hint, regular(11.0), t.text_dim);
-    if fretboard_view {
+    draw_hint(app, ui, header, hint_x, hint_end, sequence.notes.len(), reference.as_deref());
+    if MidiEditorView::current(app.engine.session()) == MidiEditorView::Fretboard {
         let at = {
             let s = app.engine.session();
             s.tempo.samples_to_ticks(s.edit.selection.start, s.sample_rate) - s.tempo.samples_to_ticks(clip.start, s.sample_rate)
@@ -929,6 +896,47 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         painter.line_segment(line, Stroke::new(1.5, colour));
     }
     properties::window(app, ui.ctx(), cid);
+}
+
+/// How many notes the clip has and, where notes can be selected, how many are.
+fn note_count(app: &SoundApp, notes: usize, selected: usize) -> String {
+    if MidiEditorView::current(app.engine.session()) == MidiEditorView::Fretboard {
+        crate::localized_format!("{notes} notes", notes = notes)
+    } else {
+        crate::localized_format!("{notes} notes · {selected} selected", notes = notes, selected = selected)
+    }
+}
+
+/// The header's hint, from `left` to `end`: the other tracks shown (`reference`), the note count and
+/// what the tool does. Where the whole of it doesn't fit, what the tool does is only in its tip.
+fn draw_hint(app: &SoundApp, ui: &mut Ui, header: Rect, left: f32, end: f32, notes: usize, reference: Option<&str>) {
+    let t = Tokens::current();
+    let s = app.engine.session();
+    let fretboard = MidiEditorView::current(s) == MidiEditorView::Fretboard;
+    let how = match MidiEditorTool::current(s) {
+        MidiEditorTool::Erase if fretboard => crate::localization::text("Erase does nothing on the neck: choose Select or Draw to write a fret"),
+        _ if fretboard => crate::localization::text("click a fret, or use the arrows and Enter, to write it at the insertion point"),
+        MidiEditorTool::Erase => crate::localization::text("click or drag across notes: erase · Esc: cancel"),
+        MidiEditorTool::Select if s.edit.tool != Tool::Pencil => {
+            crate::localization::text("drag: move/select · drag an end: resize · arrows: move · Delete: remove")
+        }
+        _ => crate::localization::text("Pencil: add · drag: move/select · drag an end: resize · arrows: move · Delete: remove"),
+    };
+    let count = note_count(app, notes, app.midi.selected.len());
+    // The tracks shown come first: a narrow header cuts the end of the hint off.
+    let count = match reference {
+        Some(names) => format!("{} · {count}", crate::localized_format!("Also showing: {names}", names = names)),
+        None => count,
+    };
+    let whole = format!("{count} · {how}");
+    // The hint stops short of the toolbar rather than running under it in a narrow editor.
+    let room = Rect::from_min_max(pos2(left, header.min.y), pos2((end - 8.0).max(left), header.max.y));
+    let fits = ui.painter().layout_no_wrap(whole.clone(), regular(11.0), t.text_dim).size().x <= room.width();
+    let shown = if fits { whole.as_str() } else { count.as_str() };
+    ui.painter().with_clip_rect(room).text(pos2(left, header.center().y), Align2::LEFT_CENTER, shown, regular(11.0), t.text_dim);
+    if !fits {
+        ui.interact(room, ui.scope_id().with("midi_hint"), Sense::hover()).on_hover_text(whole);
+    }
 }
 
 /// The playhead's tick from the start of the clip shown, or `None` while it is outside the clip.
@@ -1134,7 +1142,7 @@ fn grid_ticks_of(app: &SoundApp) -> i64 {
 }
 
 /// Whether a toolbar `width` wide leaves the header for a row of its own: it does when it would
-/// reach left of `info_x`, where the tool palette ends.
+/// reach left of `info_x`, where the pattern menu ends.
 fn toolbar_needs_own_row(header: Rect, info_x: f32, width: f32) -> bool {
     header.max.x - 6.0 - width < info_x
 }

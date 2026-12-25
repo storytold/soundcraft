@@ -1055,6 +1055,9 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         Key::ArrowLeft | Key::ArrowRight if plain && app.ui.window == MainWindow::Edit && !piano_roll_has_pointer(app) => {
             centre_on_selection(app, key == Key::ArrowRight)
         }
+        // Previous and next pattern are the MIDI Editor's: with it out of sight the keys do nothing, rather than
+        // move the edit selection to another clip.
+        Key::ArrowUp | Key::ArrowDown if mods_match(Modifiers::ALT, m, mac) => !midi_editor_front(app),
         // Commands Keyboard Focus: single-key editing (Edit window only).
         k if !m.command
             && !m.alt
@@ -1286,7 +1289,12 @@ fn timeline_half_width(app: &SoundApp) -> f64 {
 /// another tab, its notes aren't on screen and its keys aren't read, so Delete is the Edit
 /// window's Clear there (#1627).
 fn midi_editor_drawn(app: &SoundApp) -> bool {
-    piano_roll_shown(app)
+    piano_roll_shown(app) && midi_editor_front(app)
+}
+
+/// Whether the MIDI editor is on screen, in any of its views.
+fn midi_editor_front(app: &SoundApp) -> bool {
+    app.ui.show_midi_editor
         // The Mix window has no MIDI Editor, and leaves the rect as it was.
         && (app.ui.mix_separate || app.ui.window == MainWindow::Edit)
         && midi_dock_drawn(app)
@@ -1891,7 +1899,9 @@ mod tests {
                     let asked = asked.dialogs.open.as_ref().map(std::mem::discriminant);
                     assert_eq!(Some(std::mem::discriminant(opened)), asked, "{shortcut:?} opened {opened:?}, mac: {mac}");
                 } else if taken {
-                    assert_eq!(app.engine.journal.back().map(|(id, _)| id.as_str()), Some(command.id), "{shortcut:?}, mac: {mac}");
+                    // The pattern keys do nothing while the MIDI Editor is out of sight, as it is here.
+                    let ran = (!command.id.starts_with("midi.pattern_")).then_some(command.id);
+                    assert_eq!(app.engine.journal.back().map(|(id, _)| id.as_str()), ran, "{shortcut:?}, mac: {mac}");
                 }
             }
             for (id, _, _, shortcut) in crate::menus::UI_COMMANDS {

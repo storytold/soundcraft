@@ -75,6 +75,7 @@ mod midi_header_menus;
 mod midi_inputs;
 mod midi_note_keys;
 mod midi_panel;
+mod midi_patterns;
 mod midi_quantize;
 mod midi_reference;
 mod midi_tools;
