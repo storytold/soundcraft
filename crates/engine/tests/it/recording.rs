@@ -52,13 +52,19 @@ fn what_starts_playback_over_waits_for_the_take() {
 /// requests before it: it doesn't wait for a take that one of them ends, and does for one that a Record starts.
 #[test]
 fn what_starts_playback_over_goes_by_the_requests_before_it() {
-    let requests: [(bool, &[&str], bool); 6] = [
+    let requests: [(bool, &[&str], bool); 11] = [
         (true, &["transport.stop"], true),
         (true, &["transport.pause"], true),
         (true, &["transport.toggle"], true),
         (true, &["transport.record"], true),
         (true, &["transport.stop", "transport.record"], false),
         (false, &["transport.record"], false),
+        // A jump ends the take.
+        (true, &["transport.rtz"], true),
+        (true, &["transport.go_to_end"], true),
+        (true, &["transport.fast_forward"], true),
+        (true, &["transport.rtz", "transport.record"], false),
+        (false, &["transport.record", "transport.rtz"], true),
     ];
     for (recording, before, goes_on) in requests {
         for (id, params) in what_starts_playback_over() {
