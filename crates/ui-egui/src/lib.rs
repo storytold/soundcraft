@@ -471,6 +471,20 @@ pub enum Gesture {
         /// A range a Shift-press inside the selection keeps: the drag only grows it.
         hold: Option<soundcraft_time::Range>,
     },
+    /// A range dragged out on an alternate playlist's lane, which the main playlist takes on release.
+    Comp {
+        track: TrackId,
+        /// The main playlist's index, and the take's index and clips, as the drag began: a command may change them.
+        main: usize,
+        playlist: usize,
+        clips: Vec<soundcraft_model::ClipId>,
+        /// Where the press was on the screen, until the pointer has gone too far to the side of it for a click.
+        from_x: Option<f32>,
+        /// Where the press was in the song. That near to it there is no range.
+        from: Samples,
+        anchor: Samples,
+        to: Option<Samples>,
+    },
     MoveClips(edit_window::ClipDrag),
     /// A block on a closed folder's lane, or one of its edges.
     Block(edit_window::BlockDrag),
