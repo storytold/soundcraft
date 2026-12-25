@@ -20,7 +20,7 @@ workspace = true
 [dependencies]
 soundcraft-vst3-host.workspace = true
 soundcraft-clap-host.workspace = true
-soundcraft-engine.workspace = true
+soundcraft-engine = { workspace = true, features = ["whisper", "speech-download"] }
 soundcraft-automation.workspace = true
 craft-audio.workspace = true
 soundcraft-dsp.workspace = true

@@ -15,7 +15,7 @@ workspace = true
 asio = ["soundcraft-playback/asio"]
 
 [dependencies]
-soundcraft-engine.workspace = true
+soundcraft-engine = { workspace = true, features = ["whisper", "speech-download"] }
 craft-audio.workspace = true
 craft-nightly.workspace = true
 soundcraft-ui-egui.workspace = true
