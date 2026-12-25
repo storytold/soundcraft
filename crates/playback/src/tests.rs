@@ -178,9 +178,8 @@ fn output_config_can_use_the_full_device_width() {
 #[test]
 fn core_audio_opens_every_interface_output() {
     // An interface that offers a stereo configuration besides its full width: named paths on
-    // outputs 3 and up need the full width. (A device offering only its full width, as an RME
-    // Fireface UFX does under Core Audio, opens it at the rate it runs at; see
-    // `a_widened_output_opens_at_the_rate_the_interface_runs_at`.)
+    // outputs 3 and up need the full width. (A device offering only its full width opens all of
+    // its outputs at the chosen rate; see `a_widened_output_opens_at_the_chosen_rate`.)
     use crate::stream::output_width;
     let interface = [range(2, 44_100, 192_000, cpal::SampleFormat::F32), range(30, 44_100, 192_000, cpal::SampleFormat::F32)];
     let opened = |host: &str| pick_output_config(&interface, &[48_000], output_width(host, 2)).map(|(c, _, _)| c.channels);
