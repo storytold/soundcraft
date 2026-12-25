@@ -111,7 +111,8 @@ impl BatchRename {
             return false;
         }
         let result = egui::Modal::new(egui::Id::unique("batch_rename_tracks")).show(ctx, |ui| {
-            ui.set_min_width(ui.ctx().content_rect().width().clamp(230.0, 620.0));
+            // Leave room for the modal's own margins inside a narrow window.
+            ui.set_width((ui.ctx().content_rect().width() - 32.0).clamp(230.0, 620.0));
             ui.heading(text("Batch Rename Tracks"));
             self.show(ui, &mut app.engine, first_frame)
         });
@@ -150,8 +151,37 @@ impl BatchRename {
 
     /// Returns Cancel and the captured Apply parameters, respectively.
     fn show(&mut self, ui: &mut egui::Ui, e: &mut Engine, first_frame: bool) -> (bool, Option<Value>) {
-        ui.label(crate::localized_format!("{} selected tracks · numbered in session order", self.tracks.len()));
-        ui.columns(2, |columns| {
+        // The stages and the preview scroll together on a short window, so Cancel and Apply stay on screen.
+        let height = (ui.ctx().content_rect().height() - 160.0).max(80.0);
+        egui::ScrollArea::vertical().id_salt("batch_rename_body").max_height(height).show(ui, |ui| {
+            ui.label(crate::localized_format!("{} selected tracks · numbered in session order", self.tracks.len()));
+            self.stages(ui, first_frame);
+            self.refresh(e);
+            ui.separator();
+            ui.strong(text("Name preview"));
+            self.name_preview(ui);
+        });
+        ui.small(text("Names must be unique and contain 1–64 Unicode scalars. Apply creates one Undo step."));
+        let ready = self.error.is_empty() && self.preview["valid"] == true && self.preview["changed"].as_u64().unwrap_or_default() > 0;
+        let mut apply = None;
+        ui.separator();
+        let cancel = ui
+            .horizontal(|ui| {
+                let cancel = ui.button(text("Cancel")).clicked();
+                if ui.add_enabled(ready, egui::Button::new(egui::RichText::new(text("Apply")).strong())).clicked() {
+                    apply = Some(self.params());
+                }
+                cancel
+            })
+            .inner;
+        (cancel, apply)
+    }
+
+    fn stages(&mut self, ui: &mut egui::Ui, first_frame: bool) {
+        // Two columns of stages, or one where they do not fit side by side.
+        let count_of_columns = if ui.available_width() < 520.0 { 1 } else { 2 };
+        ui.columns(count_of_columns, |columns| {
+            let last = columns.len() - 1;
             columns[0].group(|ui| {
                 let replace = ui.checkbox(&mut self.replace, text("1. Replace"));
                 if first_frame {
@@ -173,14 +203,14 @@ impl BatchRename {
                     ui.small(text("Counts Unicode scalars, including spaces."));
                 });
             });
-            columns[1].group(|ui| {
+            columns[last].group(|ui| {
                 ui.checkbox(&mut self.add, text("3. Add"));
                 ui.add_enabled_ui(self.add, |ui| {
                     field(ui, "Prefix", &mut self.prefix);
                     field(ui, "Suffix", &mut self.suffix);
                 });
             });
-            columns[1].group(|ui| {
+            columns[last].group(|ui| {
                 ui.checkbox(&mut self.numbering, text("4. Numbering"));
                 ui.add_enabled_ui(self.numbering, |ui| {
                     ui.horizontal(|ui| {
@@ -197,24 +227,28 @@ impl BatchRename {
                 });
             });
         });
-        self.refresh(e);
-        ui.separator();
-        ui.strong(text("Name preview"));
+    }
+
+    fn name_preview(&self, ui: &mut egui::Ui) {
+        let error_ink = Tokens::current().error_ink();
         if !self.error.is_empty() {
-            ui.colored_label(Tokens::current().meter_red, error_text(&self.error));
+            ui.colored_label(error_ink, error_text(&self.error));
         }
         egui::ScrollArea::vertical().id_salt("batch_track_preview").max_height(180.0).show(ui, |ui| {
-            egui::Grid::new("batch_track_names").striped(true).min_col_width(230.0).max_col_width(280.0).show(ui, |ui| {
+            // Both columns stay in view on a narrow window: they shrink, and long names wrap.
+            let half = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+            let (min, max) = if half < 230.0 { (half, half) } else { (230.0, 280.0) };
+            egui::Grid::new("batch_track_names").striped(true).min_col_width(min).max_col_width(max).show(ui, |ui| {
                 ui.strong(text("Current name"));
                 ui.strong(text("Proposed name"));
                 ui.end_row();
                 if let Some(rows) = self.preview.get("rows").and_then(Value::as_array) {
                     for row in rows {
-                        ui.label(row.get("old").and_then(Value::as_str).unwrap_or_default());
+                        ui.add(egui::Label::new(row.get("old").and_then(Value::as_str).unwrap_or_default()).wrap());
                         ui.vertical(|ui| {
-                            ui.label(row.get("name").and_then(Value::as_str).unwrap_or_default());
+                            ui.add(egui::Label::new(row.get("name").and_then(Value::as_str).unwrap_or_default()).wrap());
                             if let Some(err) = row.get("error").and_then(Value::as_str) {
-                                ui.colored_label(Tokens::current().meter_red, text(err));
+                                ui.add(egui::Label::new(egui::RichText::new(text(err)).color(error_ink)).wrap());
                             }
                         });
                         ui.end_row();
@@ -222,20 +256,6 @@ impl BatchRename {
                 }
             });
         });
-        ui.small(text("Names must be unique and contain 1–64 Unicode scalars. Apply creates one Undo step."));
-        let ready = self.error.is_empty() && self.preview["valid"] == true && self.preview["changed"].as_u64().unwrap_or_default() > 0;
-        let mut apply = None;
-        ui.separator();
-        let cancel = ui
-            .horizontal(|ui| {
-                let cancel = ui.button(text("Cancel")).clicked();
-                if ui.add_enabled(ready, egui::Button::new(egui::RichText::new(text("Apply")).strong())).clicked() {
-                    apply = Some(self.params());
-                }
-                cancel
-            })
-            .inner;
-        (cancel, apply)
     }
 }
 
@@ -436,6 +456,22 @@ mod tests {
         h.get_by_label("Cancel").click();
         h.run_steps(3);
         assert!(h.state().dialogs.open.is_none());
+    }
+
+    #[test]
+    fn batch_rename_fits_a_narrow_short_window() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = harness(app());
+        h.set_size(egui::vec2(320.0, 480.0));
+        h.run_steps(4);
+        let screen = h.ctx.content_rect();
+        for label in ["Cancel", "Apply"] {
+            assert!(screen.contains_rect(h.get_by_label(label).rect()), "{label}");
+        }
+        for label in ["1. Replace", "4. Numbering", "Current name", "Proposed name"] {
+            let rect = h.get_by_label(label).rect();
+            assert!(rect.left() >= screen.left() && rect.right() <= screen.right(), "{label}: {rect:?}");
+        }
     }
 
     #[test]

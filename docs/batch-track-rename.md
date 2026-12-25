@@ -1,6 +1,6 @@
 # Batch track naming
 
-**Last updated:** 2026-12-24
+**Last updated:** 2026-12-25
 
 Select tracks, then choose **Batch Rename Tracks** from the Track menu or the track context menu
 in Edit, Mix or Track List. In the Track List, focus a track and press **Shift+F10** to open its menu.
@@ -40,8 +40,11 @@ Programmatic callers use `track.batch_rename_preview` and `track.batch_rename` w
 Omit `tracks` to use the selected tracks, or pass a single `track` ID/name. Do not pass both.
 Repeated references to the same track are rejected, including name/ID aliases.
 Resolve names before applying; IDs avoid ambiguity in the existing case-insensitive lookup fallback.
-Pass the preview's revision back as `expected_revision` to reject stale application. Preview returns
-`valid`, `changed`, `revision` and rows containing `track`, `old`, `name` and `error`; it does not journal.
+Pass the preview's revision back as `expected_revision` to reject stale application. The revision
+counts changes within one running SoundCraft engine and does not identify it: discard a preview, and
+preview again, after a restart, a reconnection that may reach another window or process, or a switch to
+another one. Preview returns `valid`, `changed`, `revision` and rows containing `track`, `old`, `name`
+and `error`; it does not journal.
 Apply validates again and returns the same result shape. Counts are strict integers; numbering uses
 checked unsigned 64-bit arithmetic and 1–20 digit padding. At most 4096 targets, 256 UTF-8 bytes per
 Find/replacement/prefix/suffix, and 1024 bytes per existing/intermediate name are accepted. Trimming
@@ -55,6 +58,7 @@ future work.
 
 | Date | Change |
 |---|---|
+| 2026-12-25 | Said that a preview revision holds only for the engine that issued it. |
 | 2026-12-24 | Documented the Track List keyboard menu and routing-folder bus names. |
 | 2026-12-11 | Ported the command and modal to the current command registry, dialog lifecycle and keyboard handling. |
 | 2026-10-24 | Retained duplicate-target rejection with the current shared target resolver. |
