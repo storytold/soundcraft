@@ -3268,8 +3268,13 @@ fn swap_in(
         // "Access is denied" comes before anything is moved, so the old file has its name. Any other
         // failure (a program that holds the file open, say) is no reason to write into it.
         let untouched = std::fs::symlink_metadata(file).is_ok() && std::fs::symlink_metadata(&backup).is_err();
-        settle_failed_swap(file, tmp, &backup);
+        let new_file_left = settle_failed_swap(file, tmp, &backup);
         if err.kind() == std::io::ErrorKind::PermissionDenied && untouched {
+            // Where files can't be removed, writing on would leave the new file and the copy of the
+            // old contents beside the target with every export: refuse before the file is touched.
+            if let Err(left) = new_file_left {
+                return Err(failed(&format!("the new file {} could not be removed ({left}), so the old file was left as it is", tmp.display())));
+            }
             return write_over(file, held, &backup, write);
         }
         return Err(failed(&err));
@@ -3301,7 +3306,9 @@ fn swap_files(file: &Path, tmp: &Path, backup: &Path) -> std::io::Result<()> {
 /// stays the same file with the access list it has. A whole, synced copy of its old contents is
 /// first made under the free name `backup` beside it, and removed once the new contents are synced.
 /// If no copy can be made, the file isn't touched. If the write fails, the old contents are put
-/// back; if even that fails, the copy stays and the error names it. It stays too if this process
+/// back; if even that fails, the copy stays and the error names it. The copy that can't be removed
+/// after a write or a put-back (a folder that lets this user make files but not delete them) stays
+/// too, and the error names it, though the new contents are written. It stays too if this process
 /// stops mid-write, and nothing puts it back by itself. The file isn't cut short before it is
 /// written, so on a full disk the old contents still have their room. Only the file that was
 /// `held` is written, and nobody else can write, move or remove it, or open the copy, meanwhile.
@@ -3318,13 +3325,17 @@ fn write_over(file: &Path, held: &Held, backup: &Path, write: impl Fn(&mut std::
     let mut old = Vec::new();
     target.read_to_end(&mut old).map_err(|err| failed(&err))?;
     let mut copy = std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(backup).map_err(|err| failed(&err))?;
+    // Removes the copy; if that fails it stays beside the file, and the error says where.
     let drop_copy = |copy: std::fs::File| {
         drop(copy);
-        let _ = std::fs::remove_file(backup);
+        std::fs::remove_file(backup)
+            .map_err(|err| format!("the copy of the old contents could not be removed ({err}) and stays in {}", backup.display()))
     };
     if let Err(err) = copy.write_all(&old).and_then(|()| copy.sync_all()) {
-        drop_copy(copy);
-        return Err(failed(&err));
+        return Err(match drop_copy(copy) {
+            Ok(()) => failed(&err),
+            Err(kept) => failed(&format!("{err}; {kept}")),
+        });
     }
     let rewrite = |target: &mut std::fs::File, write: &dyn Fn(&mut std::fs::File) -> std::io::Result<()>| {
         target.rewind()?;
@@ -3334,14 +3345,14 @@ fn write_over(file: &Path, held: &Held, backup: &Path, write: impl Fn(&mut std::
         target.sync_all()
     };
     let Err(err) = rewrite(&mut target, &write) else {
-        drop_copy(copy);
-        return Ok(());
+        // The new contents are in place; a copy that stays is reported rather than left unsaid.
+        return drop_copy(copy).map_err(|kept| failed(&format!("the new contents are written, but {kept}")));
     };
     match rewrite(&mut target, &|target| target.write_all(&old)) {
-        Ok(()) => {
-            drop_copy(copy);
-            Err(failed(&err))
-        }
+        Ok(()) => Err(match drop_copy(copy) {
+            Ok(()) => failed(&err),
+            Err(kept) => failed(&format!("{err}; {kept}")),
+        }),
         Err(lost) => Err(failed(&format!("{err}; putting the old contents back failed too ({lost}), so they are kept in {}", backup.display()))),
     }
 }
@@ -3349,13 +3360,15 @@ fn write_over(file: &Path, held: &Held, backup: &Path, write: impl Fn(&mut std::
 /// After a failed `ReplaceFile`, makes sure a preset is still under `file`'s name. If the old file
 /// is there, the new one is dropped. If it was moved aside, it is moved back. If neither is there,
 /// the new file holds the only copy, and it takes the name.
+/// Returns the error if the new file was to be dropped and couldn't be, so it stays beside `file`.
 #[cfg(windows)]
-fn settle_failed_swap(file: &Path, tmp: &Path, backup: &Path) {
+fn settle_failed_swap(file: &Path, tmp: &Path, backup: &Path) -> std::io::Result<()> {
     let present = |path: &Path| std::fs::symlink_metadata(path).is_ok();
     if present(file) || (present(backup) && std::fs::rename(backup, file).is_ok()) {
-        let _ = std::fs::remove_file(tmp);
+        std::fs::remove_file(tmp)
     } else {
         let _ = std::fs::rename(tmp, file);
+        Ok(())
     }
 }
 
