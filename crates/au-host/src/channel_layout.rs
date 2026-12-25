@@ -62,8 +62,11 @@ const ERR_PROPERTY_NOT_IN_USE: i32 = -10850;
 /// `kAudioUnitErr_InvalidPropertyValue`: the bus takes a layout but has none set, as units on
 /// Apple's AU base classes say it, when asked about the property and when it is read.
 const ERR_INVALID_PROPERTY_VALUE: i32 = -10851;
-/// `kAudio_ParamError`, for a reply too short to be a layout.
+/// `kAudio_ParamError`, for a reply too short to be a layout or a size too large for one.
 const ERR_PARAM: i32 = -50;
+/// The most bytes a reported layout may take: the header and 200 channel descriptions, far more
+/// than any bus has channels. A unit that reports more is not read.
+const MAX_LAYOUT_SIZE: usize = 4096;
 
 impl BusLayout {
     /// The layout a header (tag, bitmap, number of descriptions) describes. A named tag
@@ -85,6 +88,8 @@ impl BusLayout {
         let size = match info {
             (ERR_INVALID_PROPERTY, _) => return Ok(BusLayout::NotTaken),
             (0, 0) | (ERR_PROPERTY_NOT_IN_USE | ERR_INVALID_PROPERTY_VALUE, _) => return Ok(BusLayout::Empty),
+            // The unit decides this size, so it is bounded before a buffer is allocated for it.
+            (0, size) if size as usize > MAX_LAYOUT_SIZE => return Err(ERR_PARAM),
             (0, size) => size as usize,
             (st, _) => return Err(st),
         };
@@ -235,6 +240,14 @@ mod tests {
         assert_eq!(BusLayout::read((0, 52), described), Ok(BusLayout::Layout { tag: TAG_USE_DESCRIPTIONS, channels: 2 }));
         assert_eq!(BusLayout::read((0, 52), |_| (ERR_CANNOT_DO_NOW, 0)), Err(ERR_CANNOT_DO_NOW), "reading it failed");
         assert!(BusLayout::read((0, 52), |_| (0, 4)).is_err(), "shorter than a layout's header");
+        // The size is the unit's to report: one past the bound is refused without a buffer.
+        assert_eq!(BusLayout::read((0, MAX_LAYOUT_SIZE as u32 + 1), unread), Err(ERR_PARAM), "too large to be a layout");
+        assert_eq!(BusLayout::read((0, u32::MAX), unread), Err(ERR_PARAM));
+        let at_bound = |buf: &mut [u32]| {
+            assert_eq!(buf.len() * 4, MAX_LAYOUT_SIZE);
+            (0, MAX_LAYOUT_SIZE as u32)
+        };
+        assert!(BusLayout::read((0, MAX_LAYOUT_SIZE as u32), at_bound).is_ok(), "the bound itself is read");
     }
 
     /// A unit with no layout on a bus says so in one of several ways, and each is no layout:
