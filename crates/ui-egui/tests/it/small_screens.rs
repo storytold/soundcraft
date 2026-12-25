@@ -511,10 +511,35 @@ fn the_momentum_of_a_swipe_from_the_toolbar_leaves_the_notes_alone() {
     let toolbar = h.get_by_role_and_label(Role::Button, "Quantize").rect().center();
     h.hover_at(toolbar);
     h.run_steps(1);
-    swipe(&mut h, egui::MouseWheelSource::Trackpad, 3, -8.0);
+    // As far as the panel goes: with a wide system font the toolbar takes two lines, and the notes begin further down.
+    swipe(&mut h, egui::MouseWheelSource::Trackpad, 10, -8.0);
     assert!(notes_rect(&h).contains(toolbar), "the notes are under the pointer");
     swipe(&mut h, egui::MouseWheelSource::Momentum, 40, -8.0);
     assert_eq!(h.state().midi.scroll, rows, "the notes stay");
+    // A new swipe there is the notes' own, with the pointer where it was.
+    swipe(&mut h, egui::MouseWheelSource::Trackpad, 10, -8.0);
+    assert!(h.state().midi.scroll > rows, "the notes scroll");
+}
+
+/// Where the whole editor fits, the panel has nothing to scroll: a short step from the piano keys to the notes is
+/// enough for the wheel to turn them.
+#[test]
+fn a_short_step_from_the_keys_to_the_notes_is_enough_in_a_large_window() {
+    let mut h = harness(vec2(1600.0, 1000.0), open_piano_roll);
+    let notes = notes_rect(&h);
+    h.hover_at(notes.left_center() - vec2(3.0, 0.0));
+    h.run_steps(1);
+    for _ in 0..5 {
+        wheel(&h, egui::MouseWheelUnit::Point, vec2(0.0, -8.0));
+        h.run_steps(2);
+    }
+    let rows = h.state().midi.scroll;
+    h.hover_at(notes.left_center() + vec2(3.0, 0.0));
+    for _ in 0..5 {
+        wheel(&h, egui::MouseWheelUnit::Point, vec2(0.0, -8.0));
+        h.run_steps(2);
+    }
+    assert!(h.state().midi.scroll > rows, "the notes scroll");
 }
 
 /// Wheel notches over the notes scroll them, also right after some beside them and without a pause between.

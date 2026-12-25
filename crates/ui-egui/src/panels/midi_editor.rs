@@ -887,7 +887,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     if over_notes && app.midi.wheel_beside.is_none() {
         // The wheel is the notes' here: a panel that scrolls the whole editor stays still.
         app.midi.scroll -= ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
-    } else if moves && ui.rect_contains_pointer(full) {
+    } else if moves && ui.rect_contains_pointer(full) && !ui.clip_rect().contains_rect(full) {
         let at = app.midi.wheel_beside.filter(|_| over_notes).map(|(_, at)| at).or(pointer);
         app.midi.wheel_beside = at.map(|at| (now, at));
     }
