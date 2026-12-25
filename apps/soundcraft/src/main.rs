@@ -37,7 +37,20 @@ use env::Env;
 use soundcraft_engine::Engine;
 use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window, video_window};
 
-struct App(SoundApp, Option<&'static logging::AppLogger>, Env, #[cfg(target_os = "macos")] Option<native_menu::NativeMenu>);
+/// The window's app, its logger, the environment, the settings notice that a file still loading at
+/// launch may have replaced on the status line (put back once it is done), and on macOS the menu.
+struct App(SoundApp, Option<&'static logging::AppLogger>, Env, Option<String>, #[cfg(target_os = "macos")] Option<native_menu::NativeMenu>);
+
+/// Adds `notice` after what the status line says and has screen readers hear the whole line.
+fn say_notice(ui: &mut UiState, notice: &str) {
+    let line = if ui.status.is_empty() { notice.to_owned() } else { format!("{} {notice}", ui.status) };
+    ui.say(line);
+}
+
+/// Whether a session or audio file given at launch is still being read or decoded.
+fn launch_files_busy(app: &SoundApp) -> bool {
+    app.opening.busy() || app.imports.busy()
+}
 
 /// Sends the title only when it changes, remembered here as X11 and Wayland can't read it back.
 fn set_title(ctx: &egui::Context, title: String) {
@@ -70,13 +83,21 @@ impl eframe::App for App {
             logger.report_audio_thread();
         }
         #[cfg(target_os = "macos")]
-        if let Some(menu) = &mut self.3 {
+        if let Some(menu) = &mut self.4 {
             menu.process(&mut self.0);
         }
         hand_over_monitors(&mut self.0, frame);
         self.0.guarded(|app| app.logic(ctx));
+        // The files given at launch are done: a session opening or an import placed replaced the
+        // status line, so the settings notice goes back on it unless it is still there.
+        if self.3.is_some()
+            && !launch_files_busy(&self.0)
+            && let Some(notice) = self.3.take().filter(|notice| !self.0.ui.status.contains(notice.as_str()))
+        {
+            say_notice(&mut self.0.ui, &notice);
+        }
         #[cfg(target_os = "macos")]
-        if let Some(menu) = &mut self.3 {
+        if let Some(menu) = &mut self.4 {
             menu.sync(&mut self.0);
         }
         // Files dropped on the window: audio on an instrument track or a Sampler window loads
@@ -569,9 +590,6 @@ fn main() -> eframe::Result {
         for f in &files {
             dialogs::open_path(&mut app, f);
         }
-        if let Some(notice) = settings_notice {
-            app.ui.status = if app.ui.status.is_empty() { notice } else { format!("{} {notice}", app.ui.status) };
-        }
         #[cfg(target_os = "windows")]
         if software_notice.get() {
             let _language = soundcraft_ui_egui::localization::enter(app.ui.language);
@@ -579,6 +597,16 @@ fn main() -> eframe::Result {
                 "Windows is drawing SoundCraft on the CPU, which is slow and keeps the processor busy. Updating the graphics driver should fix this.",
             );
             app.ui.status = if app.ui.status.is_empty() { notice.to_owned() } else { format!("{} {notice}", app.ui.status) };
+        }
+        // Last, so nothing written to the status line after it breaks the match with what screen
+        // readers hear. A file given at launch that is still loading replaces the status line when it
+        // is done, so the notice is kept to be put back then.
+        let mut settings_notice = settings_notice;
+        if let Some(notice) = &settings_notice {
+            say_notice(&mut app.ui, notice);
+            if !launch_files_busy(&app) {
+                settings_notice = None;
+            }
         }
         // If the system menu bar cannot be built, keep the egui menu bar rather than fail to start.
         #[cfg(target_os = "macos")]
@@ -596,6 +624,7 @@ fn main() -> eframe::Result {
             app,
             logger,
             env,
+            settings_notice,
             #[cfg(target_os = "macos")]
             menu,
         )))
