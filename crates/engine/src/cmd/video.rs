@@ -342,6 +342,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Issue #2237: a file with a movie's name and only sound in it says so when that sound is too long to hold in
+    /// memory, and importing it as audio converts it. A movie with a picture doesn't, and neither does a file that was
+    /// written since.
+    #[test]
+    fn a_movie_file_with_only_long_sound_is_told_apart_and_converts_as_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let sound: Vec<[i16; 2]> = (0..48_000).map(|i| [(i % 1_000) as i16; 2]).collect();
+        let movie = soundcraft_video::synth::h264_mp4_with_sound(3, 3, &sound).unwrap();
+        // The same file with its picture track marked as something else: only the sound is left.
+        let mut sound_only = movie.clone();
+        let picture = sound_only.windows(4).position(|w| w == b"vide").unwrap();
+        sound_only[picture..picture + 4].copy_from_slice(b"meta");
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let (movie, talk) = (file("movie.mp4", &movie), file("talk.mp4", &sound_only));
+        let prepare = |path: &std::path::Path| crate::io::prepare_movie(path.to_str().unwrap(), 48_000).unwrap();
+
+        let short = prepare(&talk);
+        assert!(short.picture.is_err() && short.audio.is_ok(), "sound that fits comes with the movie import");
+        assert_eq!(short.only_long_sound(&talk), None);
+
+        let _limit = crate::io::ImportLimit::set(10_000);
+        assert_eq!(prepare(&movie).only_long_sound(&movie), None, "the picture still comes in");
+        let long = prepare(&talk);
+        assert!(long.is_empty() && long.only_long_sound(&talk).is_some());
+        let large =
+            crate::io::LargeImport { dir: dir.path().join("Audio Files"), owner_only: false, cancel: Default::default(), named: Default::default() };
+        let converted = crate::io::decode_import_into(talk.to_str().unwrap(), 48_000, Some(&large)).unwrap();
+        assert_eq!(converted.frames(), 48_000);
+
+        std::fs::write(&talk, b"another file by now").unwrap();
+        assert_eq!(long.only_long_sound(&talk), None);
+    }
+
     /// The path the import queue asks with may name another file by the time the command runs (a link pointed
     /// elsewhere, a folder renamed): nothing was prepared for that file. The command does not take this for a
     /// direct call, which would read and decode it on the UI thread.
