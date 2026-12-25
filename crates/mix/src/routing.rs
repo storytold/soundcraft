@@ -237,6 +237,21 @@ fn feeds(from: &Track, to: &Track) -> bool {
     from.mixer.output == Route::Bus(*b) || from.mixer.sends.iter().flatten().any(|sn| sn.target == Route::Bus(*b))
 }
 
+/// The auxes and folders that the sound of `track` goes through, however many come one behind the other: those its
+/// output or a send feeds, those that these feed, and so on.
+pub fn returns_behind(s: &Session, track: TrackId) -> HashSet<TrackId> {
+    let mut reached = HashSet::new();
+    let mut next: Vec<TrackId> = vec![track];
+    while let Some(from) = next.pop().and_then(|id| s.track(id)) {
+        for t in s.tracks.iter().filter(|t| matches!(t.kind, TrackKind::Aux | TrackKind::Folder) && !t.inactive && feeds(from, t)) {
+            if reached.insert(t.id) {
+                next.push(t.id);
+            }
+        }
+    }
+    reached
+}
+
 /// A track's own solo, or the solo of the active VCA master it belongs to: soloing a VCA solos its members.
 fn soloed(s: &Session, t: &Track) -> bool {
     t.mixer.solo || active_vca(s, t).is_some_and(|v| v.mixer.solo)
