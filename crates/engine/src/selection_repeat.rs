@@ -1,5 +1,6 @@
 //! Immutable, bounded arrangement duplication. General clipboard editing is independent.
 
+use crate::edit::keep_cut_crossfades;
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationLane, AutomationPoint, Clip, ClipContent, ClipId, EditMode, Session, TrackId};
@@ -66,7 +67,7 @@ impl Budget {
             .metadata
             .checked_add(metadata.checked_mul(copies).ok_or_else(|| unsupported("metadata count overflow"))?)
             .filter(|n| *n <= MAX_METADATA)
-            .ok_or_else(|| unsupported("resulting metadata exceeds 65536 entries"))?;
+            .ok_or_else(|| unsupported("copied metadata exceeds 65536 entries"))?;
         Ok(())
     }
 }
@@ -86,6 +87,42 @@ fn metadata_suffix(key: &str, id: ClipId) -> Option<String> {
     None
 }
 
+/// The families of per-clip metadata whose keys are `<family>.<clip>.<setting>`.
+const PREFIXED_FAMILIES: [&str; 2] = ["clip_fx", "elastic"];
+/// The families whose key is `<family>.<clip>`.
+const EXACT_FAMILIES: [&str; 4] = ["clip.bpm", "clip.len0", "clip.pitch", "clip_fx.bypass"];
+
+/// The keys of `edit.values` that belong to clip `id` (those `metadata_suffix` accepts), looked up by prefix, so the
+/// work depends on the clip's own entries and not on the size of the session's metadata.
+fn clip_value_keys(s: &Session, id: ClipId) -> Vec<(&String, f64)> {
+    let mut out = Vec::new();
+    for family in PREFIXED_FAMILIES {
+        let prefix = format!("{family}.{}.", id.0);
+        out.extend(s.edit.values.range(prefix.clone()..).take_while(|(key, _)| key.starts_with(&prefix)).map(|(key, value)| (key, *value)));
+    }
+    for family in EXACT_FAMILIES {
+        if let Some((key, value)) = s.edit.values.get_key_value(format!("{family}.{}", id.0).as_str()) {
+            out.push((key, *value));
+        }
+    }
+    out
+}
+
+/// The keys of `edit.flags` that belong to clip `id`, looked up the same way.
+fn clip_flag_keys(s: &Session, id: ClipId) -> Vec<&String> {
+    let mut out = Vec::new();
+    for family in PREFIXED_FAMILIES {
+        let prefix = format!("{family}.{}.", id.0);
+        out.extend(s.edit.flags.range(prefix.clone()..).take_while(|key| key.starts_with(&prefix)));
+    }
+    for family in EXACT_FAMILIES {
+        if let Some(key) = s.edit.flags.get(format!("{family}.{}", id.0).as_str()) {
+            out.push(key);
+        }
+    }
+    out
+}
+
 fn metadata_owner(key: &str) -> Option<u64> {
     for prefix in ["clip_fx.bypass.", "clip.bpm.", "clip.len0.", "clip.pitch."] {
         if let Some(rest) = key.strip_prefix(prefix) {
@@ -100,7 +137,8 @@ fn metadata_owner(key: &str) -> Option<u64> {
     None
 }
 
-fn clip_cost(s: &Session, c: &Clip) -> Result<(usize, usize, usize)> {
+/// The events and bytes of the clip itself, then the number of its metadata entries and their bytes.
+fn clip_cost(s: &Session, c: &Clip) -> Result<(usize, usize, usize, usize)> {
     let mut points = c.gain_env.len();
     let mut bytes = std::mem::size_of::<Clip>().checked_add(c.name.len()).ok_or_else(|| unsupported("clip size overflow"))?;
     // SysEx events count as events, and their payloads, which a copy duplicates, as bytes.
@@ -122,13 +160,12 @@ fn clip_cost(s: &Session, c: &Clip) -> Result<(usize, usize, usize)> {
         .checked_add(points.checked_mul(64).ok_or_else(|| unsupported("event size overflow"))?)
         .ok_or_else(|| unsupported("clip size overflow"))?;
     let mut metadata = 0;
-    for key in s.edit.values.keys().chain(s.edit.flags.iter()) {
-        if metadata_suffix(key, c.id).is_some() {
-            metadata += 1;
-            bytes = bytes.checked_add(key.len().saturating_add(128)).ok_or_else(|| unsupported("metadata size overflow"))?;
-        }
+    let mut metadata_bytes = 0usize;
+    for key in clip_value_keys(s, c.id).into_iter().map(|(key, _)| key).chain(clip_flag_keys(s, c.id)) {
+        metadata += 1;
+        metadata_bytes = metadata_bytes.checked_add(key.len().saturating_add(128)).ok_or_else(|| unsupported("metadata size overflow"))?;
     }
-    Ok((points, bytes, metadata))
+    Ok((points, bytes, metadata, metadata_bytes))
 }
 
 /// Event fields a copy can carry. Events past the clip's end are allowed: a trim that keeps the
@@ -176,8 +213,8 @@ fn check_clip(s: &Session, c: &Clip) -> Result<()> {
         || c.fade_out.len > c.length
         || !c.fade_out.curvature.is_finite()
         || !(-1.0..=1.0).contains(&c.fade_out.curvature)
-        // Points past the end stay where Separate or an end trim leaves them; a piece drops them.
-        || c.gain_env.iter().any(|(at, value)| *at < 0 || !value.is_finite())
+        // Points past either edge stay where Separate or a trim leaves them, and a piece keeps them too.
+        || c.gain_env.iter().any(|(_, value)| !value.is_finite())
         || c.gain_env.windows(2).any(|w| w.first().zip(w.get(1)).is_some_and(|(a, b)| a.0 >= b.0))
     {
         return Err(unsupported("clip has invalid timing or processing"));
@@ -202,10 +239,8 @@ fn check_clip(s: &Session, c: &Clip) -> Result<()> {
         }
         ClipContent::Video { .. } => return Err(unsupported("video repetition is not supported by this planner")),
     }
-    for (key, value) in &s.edit.values {
-        if metadata_suffix(key, c.id).is_some() && !value.is_finite() {
-            return Err(unsupported("clip metadata contains a nonfinite value"));
-        }
+    if clip_value_keys(s, c.id).iter().any(|(_, value)| !value.is_finite()) {
+        return Err(unsupported("clip metadata contains a nonfinite value"));
     }
     Ok(())
 }
@@ -217,14 +252,15 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
     }
     // Per-clip effect, elastic and saved-performance settings describe the whole clip,
     // so a piece can't carry them.
-    if s.midi_originals.contains_key(&c.id.0) || s.edit.values.keys().chain(s.edit.flags.iter()).any(|key| metadata_suffix(key, c.id).is_some()) {
+    if s.midi_originals.contains_key(&c.id.0) || !clip_value_keys(s, c.id).is_empty() || !clip_flag_keys(s, c.id).is_empty() {
         return Err(unsupported("a piece of a clip with clip effects or a saved performance cannot be copied or split safely"));
     }
     Ok(())
 }
 
 /// The part of `c` inside `range`, placed at `start`. Source offset, stretch and gain follow
-/// the trim; a fade at a cut edge is dropped. MIDI is assigned in the source before rebasing.
+/// the trim; a fade at a cut edge is dropped. Gain points before the piece's start and past its end stay, hidden.
+/// MIDI is assigned in the source before rebasing.
 fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Result<Clip> {
     if range.is_empty() || range.start < c.start || range.end > c.end() {
         return Err(unsupported("fragment lies outside its clip"));
@@ -232,7 +268,7 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Resu
     let mut out = c.clone();
     out.id = id;
     if range.start > out.start {
-        out.trim_start_to(range.start);
+        crate::edit::trim_start(&mut out, range.start);
         out.fade_in = soundcraft_model::Fade::default();
     }
     if range.end < out.end() {
@@ -240,15 +276,15 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Resu
         out.fade_out = soundcraft_model::Fade::default();
     }
     if !out.gain_env.is_empty() && (range.start > c.start || range.end < c.end()) {
-        // Keep the gain at both ends of the piece and drop the points the trim left outside it.
+        // Keep the gain at both ends of the piece. The points the trim left before and past the piece stay
+        // hidden, as Separate leaves them.
         let last = out.length.saturating_sub(1);
         let (first_db, last_db) = (out.env_db_at(0), out.env_db_at(last));
-        out.gain_env.retain(|&(at, _)| (0..out.length).contains(&at));
-        if out.gain_env.first().is_none_or(|&(at, _)| at != 0) {
-            out.gain_env.insert(0, (0, first_db));
-        }
-        if out.gain_env.last().is_none_or(|&(at, _)| at != last) {
-            out.gain_env.push((last, last_db));
+        for (at, db) in [(0, first_db), (last, last_db)] {
+            if !out.gain_env.iter().any(|&(o, _)| o == at) {
+                let place = out.gain_env.partition_point(|&(o, _)| o < at);
+                out.gain_env.insert(place, (at, db));
+            }
         }
     }
     if range != c.range()
@@ -588,23 +624,34 @@ fn check_target(s: &Session, track: &soundcraft_model::Track) -> Result<()> {
     Ok(())
 }
 
+/// The gain points a crossfade that an edge of `range` cuts adds to `c`.
+fn added_points(c: &Clip, clips: &[Clip], range: Range) -> usize {
+    keep_cut_crossfades(c, clips, range).map_or(0, |kept| kept.gain_env.len().saturating_sub(c.gain_env.len()))
+}
+
 /// Check and cost one clip of a target track: its copies, and how the destination edit touches it.
-fn cost_clip(s: &Session, c: &Clip, span: Span, limit: i64, budget: &mut Budget) -> Result<()> {
+fn cost_clip(s: &Session, c: &Clip, clips: &[Clip], span: Span, limit: i64, budget: &mut Budget) -> Result<()> {
     let Span { range, destination, count, shuffle, .. } = span;
     let end = c
         .start
         .checked_add(c.length)
         .filter(|end| c.start >= 0 && c.length > 0 && *end <= cmd::MAX_POSITION)
         .ok_or_else(|| unsupported("invalid destination clip timing"))?;
-    let (points, bytes, metadata) = clip_cost(s, c)?;
+    let (points, bytes, metadata, metadata_bytes) = clip_cost(s, c)?;
     let touched = if shuffle { end > destination.start && c.start < limit } else { c.range().overlaps(&destination) };
-    // The clip stays once; a touched one may be split into two pieces. Its metadata is already in
-    // the budget's starting count (a split piece carries none), so only the copies add metadata.
+    // The clip stays once; a touched one may be split into two pieces. The session already holds its
+    // metadata (a split piece carries none), so only the copies add entries and their bytes.
     let pieces = if touched { 2 } else { 1 };
-    budget.charge(pieces, points.saturating_mul(pieces), bytes.saturating_mul(pieces), 0, 1)?;
+    // A crossfade at an edge of the destination (outside Shuffle) adds points to the pieces that stay.
+    let added = if shuffle || !touched { 0 } else { added_points(c, clips, destination) };
+    let (kept_points, kept_bytes) = (points.saturating_add(added), bytes.saturating_add(added.saturating_mul(64)));
+    budget.charge(pieces, kept_points.saturating_mul(pieces), kept_bytes.saturating_mul(pieces), 0, 1)?;
     if let Some(piece) = c.range().intersect(&range) {
         check_fragment(s, c, piece)?;
-        budget.charge(1, points, bytes, metadata, count)?;
+        // A crossfade the selection cuts adds points to the copy's gain line.
+        let added = added_points(c, clips, range);
+        let (points, bytes) = (points.saturating_add(added), bytes.saturating_add(added.saturating_mul(64)));
+        budget.charge(1, points, bytes.saturating_add(metadata_bytes), metadata, count)?;
     }
     if !touched {
         return Ok(());
@@ -725,12 +772,12 @@ fn place_copies(s: &Session, c: &Clip, span: Span, positions: &[i64], ids: &mut 
 /// Give every new clip identity the per-clip settings and saved performance of the clip it came from.
 fn map_metadata(s: &Session, plan: &mut Plan) -> Result<()> {
     for (old, new) in &plan.mappings {
-        for (key, value) in &s.edit.values {
+        for (key, value) in clip_value_keys(s, *old) {
             if let Some(template) = metadata_suffix(key, *old) {
-                plan.values.push((template.replacen("{id}", &new.0.to_string(), 1), *value));
+                plan.values.push((template.replacen("{id}", &new.0.to_string(), 1), value));
             }
         }
-        for key in &s.edit.flags {
+        for key in clip_flag_keys(s, *old) {
             if let Some(template) = metadata_suffix(key, *old) {
                 plan.flags.push(template.replacen("{id}", &new.0.to_string(), 1));
             }
@@ -739,8 +786,8 @@ fn map_metadata(s: &Session, plan: &mut Plan) -> Result<()> {
             plan.performances.push((new.0, sequence.clone()));
         }
     }
-    if plan.values.len().saturating_add(plan.flags.len()).saturating_add(s.edit.values.len()).saturating_add(s.edit.flags.len()) > MAX_METADATA {
-        return Err(unsupported("resulting clip metadata exceeds 65536 entries"));
+    if plan.values.len().saturating_add(plan.flags.len()) > MAX_METADATA {
+        return Err(unsupported("copied clip metadata exceeds 65536 entries"));
     }
     Ok(())
 }
@@ -768,20 +815,13 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
     if targets.is_empty() {
         return Err(unsupported("no selected track is of a kind that holds clips"));
     }
-    if targets.len() > MAX_TRACKS || s.edit.values.len().saturating_add(s.edit.flags.len()) > MAX_METADATA {
-        return Err(unsupported("target or metadata limit exceeded"));
+    if targets.len() > MAX_TRACKS {
+        return Err(unsupported("target limit exceeded"));
     }
     let Inventory { all_ids, first_id } = inventory(s)?;
-    let scans = targets
-        .iter()
-        .filter_map(|id| s.track(*id))
-        .map(|t| t.clips().len())
-        .try_fold(0usize, |a, n| a.checked_add(n))
-        .and_then(|n| n.checked_mul(s.edit.values.len().saturating_add(s.edit.flags.len())));
-    if scans.is_none_or(|n| n > 2_000_000) {
-        return Err(unsupported("clip metadata scan exceeds the work limit"));
-    }
-    let mut budget = Budget { metadata: s.edit.values.len() + s.edit.flags.len(), ..Budget::default() };
+    // Each clip's metadata is looked up by its prefix, so the scanning work is the clip's own entries. The budget
+    // bounds the clips and the entries the copies add, not what the session already holds.
+    let mut budget = Budget::default();
     let mut shuffle_limits = BTreeMap::new();
     // Cost the entire plan before cloning clip sequences, envelopes or metadata.
     for id in &targets {
@@ -791,16 +831,13 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         let limit = if span.shuffle { shuffle_limit(s, *id, destination.start, destination.len())? } else { i64::MAX };
         shuffle_limits.insert(*id, limit);
         for c in &playlist.clips {
-            cost_clip(s, c, span, limit, &mut budget)?;
+            cost_clip(s, c, &playlist.clips, span, limit, &mut budget)?;
         }
         if follow {
             for lane in &track.automation {
                 cost_lane(lane, span, limit, &mut budget)?;
             }
         }
-    }
-    if budget.clips.checked_mul(s.edit.values.len().saturating_add(s.edit.flags.len())).is_none_or(|n| n > 2_000_000) {
-        return Err(unsupported("resulting metadata scan exceeds the work limit"));
     }
     first_id
         .checked_add(u64::try_from(budget.clips).map_err(|_| unsupported("clip id count overflow"))?)
@@ -827,11 +864,15 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         let limit = shuffle_limits.get(&id).copied().ok_or_else(|| unsupported("target insertion boundary disappeared"))?;
         let mut clips = Vec::new();
         for c in track.clips() {
-            place_existing(s, c, span, limit, &mut ids, &mut plan, &mut clips)?;
+            // Outside Shuffle the destination cuts the clips it overlaps, so a crossfade at its edges keeps its
+            // level as a gain line, like the copies. Shuffle cuts them at its insertion point instead.
+            let kept = if span.shuffle { None } else { keep_cut_crossfades(c, track.clips(), destination) };
+            place_existing(s, kept.as_ref().unwrap_or(c), span, limit, &mut ids, &mut plan, &mut clips)?;
         }
         let span = Span { delay: soundcraft_mix::rtp_delay(s, id), ..span };
         for c in track.clips() {
-            copied_ids.extend(place_copies(s, c, span, &positions, &mut ids, &mut plan, &mut clips)?);
+            let kept = keep_cut_crossfades(c, track.clips(), range);
+            copied_ids.extend(place_copies(s, kept.as_ref().unwrap_or(c), span, &positions, &mut ids, &mut plan, &mut clips)?);
         }
         clips.sort_by_key(|c| (c.start, c.id.0));
         let automation = if follow {
@@ -875,8 +916,11 @@ pub(crate) fn run(e: &mut Engine, p: &Value, kind: Kind) -> Result<Value> {
             }
         }
     }
-    s.edit.values.retain(|key, _| !plan.removed.iter().any(|id| metadata_suffix(key, *id).is_some()));
-    s.edit.flags.retain(|key| !plan.removed.iter().any(|id| metadata_suffix(key, *id).is_some()));
+    // A removed clip's entries are found by their owner, one lookup per entry.
+    let removed_entry =
+        |key: &str| metadata_owner(key).is_some_and(|owner| plan.removed.contains(&ClipId(owner)) && metadata_suffix(key, ClipId(owner)).is_some());
+    s.edit.values.retain(|key, _| !removed_entry(key));
+    s.edit.flags.retain(|key| !removed_entry(key));
     s.midi_originals.retain(|id, _| !plan.removed.contains(&ClipId(*id)));
     s.edit.values.extend(plan.values);
     s.edit.flags.extend(plan.flags);

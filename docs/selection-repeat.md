@@ -59,7 +59,8 @@ identities within the plan, without changing the live session during preflight. 
 existing clip, per-clip processing or live loop identities is refused.
 
 When a selection or destination edge cuts through a clip, the source offset, stretch and gain line
-follow the trim. A fade on a kept clip edge stays, and a fade at the cut is dropped. Each MIDI
+follow the trim. A fade on a kept clip edge stays, and a fade at the cut is dropped. When the
+selection cuts a crossfade, the copy keeps the rest of its curve on its gain line instead. Each MIDI
 note, controller and SysEx event belongs to the piece containing the sample where the event
 starts in the source. The start of a piece is included and its end is excluded, so Shuffle can't
 leave the same event on both sides of a split. The events are re-anchored after this decision;
@@ -91,9 +92,12 @@ selection and MIDI Grabber merging require a separate policy.
 ## Bounds and verification
 
 Planning limits include 4,096 tracks/targets, 100,000 clips/playlists, 1,000,000 aggregate
-automation/MIDI/envelope events, 65,536 metadata entries, 128 MiB of estimated document payload (MIDI SysEx payloads included),
-and two million clip/metadata comparisons per planning phase. Repeated deep data and destination
-fragments count toward the limits. Timeline placement, IDs and reservations use checked arithmetic.
+automation/MIDI/envelope events, 65,536 metadata entries added by the copies, 128 MiB of estimated
+document payload (MIDI SysEx payloads included).
+Each clip's metadata is looked up by its clip ID prefix, so the work grows with the clip's own entries and not with the
+session's. Metadata entries the session already holds count toward neither the metadata nor the payload
+limit. Repeated deep data and destination fragments count toward the limits. Timeline placement, IDs and
+reservations use checked arithmetic.
 These limits bound the proposed document plan; they do not bound total process memory, the
 original session or the engine's copy-on-write snapshot.
 
@@ -108,6 +112,7 @@ path or repository-wide contributor rule.
 
 ## Revision history
 
+- 2026-12-24: A copy of a crossfade that the selection cuts keeps its level.
 - 2026-12-18: Shuffle drops automation points that would cross the locked barrier instead of refusing; Slip no longer refuses a destination that only trims a clip with per-clip settings or a saved performance.
 - 2026-12-17: Every clip view is a target (Clip Gain and Playlists were refused); a clip with gain-line points past its end, as Separate leaves them, copies again; a hidden MIDI event stays hidden in a whole copy whose start rounds to another tick.
 
