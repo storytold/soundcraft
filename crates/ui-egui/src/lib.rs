@@ -684,6 +684,11 @@ pub struct SoundApp {
     stop_note: Vec<(String, String)>,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
+    /// What the status line was told when the audio output or input device stopped or did not
+    /// open, and whether it says that a recording stopped, until the user acts on it: the devices
+    /// are opened again (Apply, Reconnect), Play, or a record pass starts. MIDI news leaves the line
+    /// alone while it still says this.
+    audio_problem: Option<(String, bool)>,
     /// Key presses of this pass that wait for the panels (`shortcuts::run_after_panels`).
     presses_after_panels: Vec<shortcuts::Press>,
     /// No frame has looked for the output device's answer yet: the status line may hold notices
@@ -726,6 +731,9 @@ pub struct SoundApp {
     /// a session replacement should clear. A later command error, an explicit status or a
     /// replacement resets it.
     document_command_status: Option<String>,
+    /// The status text of the last Copy to Send that skipped tracks: a later copy that skips none clears the line only
+    /// while it still shows this, so an unrelated message stays.
+    copy_to_send_status: Option<String>,
     /// What the last save said about plugin settings it couldn't read, taken off the status line by one that reads them.
     save_note: Option<String>,
     pub audio_health_report: Option<Result<Value, String>>,

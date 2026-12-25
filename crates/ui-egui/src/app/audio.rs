@@ -62,7 +62,7 @@ impl SoundApp {
             }
             Err(e) => {
                 self.recorder_failed = true;
-                self.ui.status = crate::localized_format!("No audio input: {e}", e = e);
+                self.say_audio_problem(crate::localized_format!("No audio input: {e}", e = e), false);
             }
         }
     }
@@ -105,7 +105,7 @@ impl SoundApp {
         if recording || playing {
             self.stop_play_unasked();
         }
-        self.ui.status = if recording && self.take_unread {
+        let said = if recording && self.take_unread {
             self.stopped_with_take_unread(&cause, Some(then))
         } else if recording {
             let stopped = crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then);
@@ -115,9 +115,7 @@ impl SoundApp {
         } else {
             self.after_take_notice(crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then))
         };
-        if recording && self.take_unread {
-            self.ui.announce_status();
-        }
+        self.say_audio_problem(said, recording);
     }
 
     /// Whether the pass being recorded takes in audio. A pass that records only MIDI doesn't need
@@ -160,6 +158,7 @@ impl SoundApp {
         if recording {
             self.stop_play_unasked();
         }
+        let device = matches!(trouble, Trouble::Device(_));
         // How to get the device back: said after what Stop told about the take when quitting and
         // opening SoundCraft again, which reopens the devices too, isn't what recovers that take.
         let mut reconnect = None;
@@ -180,7 +179,7 @@ impl SoundApp {
             Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again.")),
             Trouble::Bug(what) => (what, crate::localization::text("Save the session, then record again.")),
         };
-        self.ui.status = if recording && self.take_unread {
+        let said = if recording && self.take_unread {
             self.stopped_with_take_unread(&what, reconnect)
         } else if recording {
             let stopped = crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then);
@@ -188,9 +187,28 @@ impl SoundApp {
         } else {
             self.after_take_notice(crate::localized_format!("Audio input: {what} {then}", what = what, then = then))
         };
-        if recording && self.take_unread {
-            self.ui.announce_status();
+        if device {
+            self.say_audio_problem(said, recording);
+        } else {
+            // A disk or writer problem has nothing to do with the devices: it is said as any other line.
+            self.ui.say(said);
         }
+    }
+
+    /// Put on the status line that an audio device stopped, and what to do about it (`stopped_take`:
+    /// the line says that a recording stopped), and hold it there against MIDI news (`audio_problem`).
+    pub(super) fn say_audio_problem(&mut self, said: String, stopped_take: bool) {
+        // A line that begins with the notice of a take Stop couldn't read back says already that the recording stopped.
+        let noticed = self.take_notice.as_ref().is_some_and(|notice| said.starts_with(notice.as_str()));
+        let shown = self.audio_problem.as_ref().filter(|(line, _)| !noticed && *line == self.ui.status);
+        let (line, stopped_take) = audio_problem_line(shown, said, stopped_take);
+        self.ui.say(line.clone());
+        self.audio_problem = Some((line, stopped_take));
+    }
+
+    /// Whether the status line still shows what was said about an audio device problem.
+    pub(super) fn shows_audio_problem(&self) -> bool {
+        self.audio_problem.as_ref().is_some_and(|(line, _)| *line == self.ui.status)
     }
 
     /// Whether the status still shows what Stop said about the take it couldn't read back.
@@ -465,6 +483,23 @@ impl SoundApp {
         if let Err(e) = self.engine.execute("mix.insert_state", &params) {
             log::warn!("restoring plugin state (mix.insert_state): {e}");
         }
+    }
+}
+
+/// The status line for an audio device problem `said` (`stopped_take`: it says that a recording
+/// stopped), given the problem line still shown, if any. When the input and the output fail
+/// together, the first says that the recording stopped and the second comes when it already has:
+/// it is added to the first, so the stopped recording and the kept take are still said.
+fn audio_problem_line(shown: Option<&(String, bool)>, said: String, stopped_take: bool) -> (String, bool) {
+    match shown {
+        Some((line, true)) if !stopped_take => {
+            if line.contains(&said) {
+                (line.clone(), true)
+            } else {
+                (format!("{line} {said}"), true)
+            }
+        }
+        _ => (said, stopped_take),
     }
 }
 

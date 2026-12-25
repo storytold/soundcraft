@@ -169,6 +169,9 @@ pub enum TransportRequest {
     Stop,
     TogglePlay,
     Record,
+    /// Cmd+. (Ctrl+. off macOS): while recording, stop and discard the take (in Loop Record every
+    /// pass of it), leaving no clip, file or undo step; otherwise Stop.
+    CancelTake,
     /// Record, into this edit selection: the one the Record had when it was asked. A command
     /// after it (Return to Zero) moved the selection before the host started the pass.
     RecordInto(soundcraft_time::Range),
@@ -1869,6 +1872,8 @@ impl Engine {
         self.transport_requests.iter().fold(self.transport.recording, |recording, r| match r {
             R::Record | R::RecordInto(_) => !recording,
             R::Stop | R::Pause | R::TogglePlay | R::ResetSession => false,
+            // Destructive Record refuses to cancel, so that take goes on.
+            R::CancelTake => recording && self.session().edit.record_mode == "destructive",
             // A jump ends the take. A cue leaves it running.
             R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => false,
             _ => recording,
