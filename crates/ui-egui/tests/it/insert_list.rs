@@ -136,3 +136,150 @@ fn two_edit_window_columns_scroll_a_column_at_a_time() {
     wheel_down(&mut h, a, 1);
     assert_eq!(place(&h, 'D', "Vox"), a, "the second column is now the first");
 }
+
+/// `tracks` tracks with a Gain each, and eight on the one at `long`, in the Edit window. Its list shows
+/// the last of them: D to H.
+fn edit_with_a_long_chain(tracks: usize, long: usize) -> Harness {
+    let mut h = harness("window.edit");
+    h.state_mut().run("session.new", json!({})).unwrap();
+    for n in 0..tracks {
+        let name = format!("T{n}");
+        h.state_mut().run("track.new", json!({"name": name})).unwrap();
+        for slot in 0..if n == long { 8 } else { 1 } {
+            h.state_mut().run("mix.insert", json!({"track": name, "slot": slot, "plugin": "gain"})).unwrap();
+        }
+    }
+    h.state_mut().run("view.edit_inserts_ae", json!({"value": true})).unwrap();
+    h.run_steps(6);
+    h
+}
+
+fn swipe(h: &mut Harness, source: egui::MouseWheelSource, phase: egui::TouchPhase, y: f32, modifiers: egui::Modifiers) {
+    h.event(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, y), phase, source, modifiers });
+    h.run_steps(1);
+}
+
+/// A swipe down the tracks goes on when a list comes under the pointer, and so does its glide after the fingers lift.
+#[test]
+fn a_swipe_that_began_on_the_tracks_passes_a_long_list() {
+    use egui::{MouseWheelSource as Source, TouchPhase as Phase};
+    let mut h = edit_with_a_long_chain(30, 3);
+    let from = place(&h, 'A', "T0");
+    let rows = &h.state().edit_layout.rows;
+    let gap = rows[3].1[1] - rows[0].1[1];
+    h.event(egui::Event::PointerMoved(from));
+    h.run_steps(3);
+    let none = egui::Modifiers::NONE;
+    // The fingers stop with the long list right under the pointer.
+    swipe(&mut h, Source::Trackpad, Phase::Start, 0.0, none);
+    for _ in 0..10 {
+        swipe(&mut h, Source::Trackpad, Phase::Move, -gap / 10.0, none);
+    }
+    swipe(&mut h, Source::Trackpad, Phase::End, 0.0, none);
+    h.run_steps(3);
+    let lifted = h.state().edit_layout.scroll_y;
+    assert!((lifted - gap).abs() < 6.0, "the list is under the pointer: {lifted} of {gap}");
+    let d = place(&h, 'D', "T3");
+    assert!((d.y - from.y).abs() < 6.0);
+    swipe(&mut h, Source::Momentum, Phase::Start, 0.0, none);
+    for _ in 0..10 {
+        swipe(&mut h, Source::Momentum, Phase::Move, -2.0, none);
+    }
+    swipe(&mut h, Source::Momentum, Phase::End, 0.0, none);
+    h.run_steps(3);
+    let glided = h.state().edit_layout.scroll_y - lifted;
+    assert!(glided > 14.0, "the glide moves the tracks on: {glided}");
+    assert!((d.y - place(&h, 'D', "T3").y - glided).abs() < 0.5, "and not the list");
+    // A new swipe over the list is the list's.
+    let at = place(&h, 'E', "T3");
+    h.event(egui::Event::PointerMoved(at));
+    h.run_steps(3);
+    let tracks = h.state().edit_layout.scroll_y;
+    swipe(&mut h, Source::Trackpad, Phase::Start, 0.0, none);
+    for _ in 0..4 {
+        swipe(&mut h, Source::Trackpad, Phase::Move, -17.0, none);
+    }
+    swipe(&mut h, Source::Trackpad, Phase::End, 0.0, none);
+    h.run_steps(3);
+    assert_eq!(h.state().edit_layout.scroll_y, tracks, "the tracks stay");
+    assert!(place(&h, 'E', "T3").y < at.y, "the list scrolls");
+}
+
+/// The list leaves the wheel with a key held alone, so the tracks take it there too.
+#[test]
+fn the_wheel_with_alt_held_over_a_list_scrolls_the_tracks() {
+    let mut h = edit_with_a_long_chain(30, 2);
+    let d = place(&h, 'D', "T2");
+    h.event(egui::Event::PointerMoved(d));
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    h.run_steps(3);
+    swipe(&mut h, egui::MouseWheelSource::Wheel, egui::TouchPhase::Move, -40.0, egui::Modifiers::ALT);
+    h.run_steps(20);
+    let tracks = h.state().edit_layout.scroll_y;
+    assert!(tracks > 30.0, "the tracks moved {tracks}");
+    assert!((d.y - place(&h, 'D', "T2").y - tracks).abs() < 0.5, "the list didn't");
+}
+
+/// In a Mix window too short for its strips, Shift+Tab onto a slot out of the list's view brings it into the Mix's too.
+#[test]
+fn a_short_mix_follows_the_focus_into_the_list() {
+    let mut h = harness("window.mix");
+    h.set_size(vec2(1200.0, 320.0));
+    h.run_steps(4);
+    let send = h.get_by_label("a, Send A for Vox").rect();
+    h.get_by_label("a, Send A for Vox").focus();
+    h.run_steps(3);
+    let bar = h.get_by_role_and_label(egui::accesskit::Role::ScrollBar, "Mix").rect();
+    let at = h.get_by_label("a, Send A for Vox").rect().center();
+    // Scroll down until Send A is at the top, with the pointer off the lists.
+    h.event(egui::Event::PointerMoved(at));
+    h.run_steps(2);
+    let down = h.get_by_label("a, Send A for Vox").rect().top() - bar.top();
+    swipe(&mut h, egui::MouseWheelSource::Wheel, egui::TouchPhase::Move, -down, egui::Modifiers::NONE);
+    h.run_steps(25);
+    assert!(h.get_by_label("a, Send A for Vox").rect().top() < send.top().max(bar.top() + 20.0), "Send A is at the top");
+    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::Tab);
+    h.run_steps(30);
+    let id = h.ctx.memory(|m| m.focused()).expect("something has the focus");
+    let focus = h.ctx.read_response(id).expect("it was drawn").rect;
+    let i = place(&h, 'I', "Vox");
+    assert!((focus.center().y - i.y).abs() < 2.0, "the focus is on slot I, the last of the list: {focus:?}, {i:?}");
+    assert!(focus.top() >= bar.top() - 0.5 && focus.bottom() <= bar.bottom() + 0.5, "{focus:?} is in view, {bar:?}");
+}
+
+/// The bottom edge of the last row in view is that row's own, not that of the slot scrolled out below it.
+#[test]
+fn a_click_on_the_lists_bottom_edge_stays_on_the_last_row() {
+    let mut h = harness("window.mix");
+    let e = h.get_by_label("Replace Insert E for Vox").rect();
+    assert_eq!(e.bottom(), h.get_by_label("Replace Insert F for Vox").rect().top(), "the dots touch at the list's edge");
+    let edge = egui::pos2(e.center().x, e.bottom());
+    h.hover_at(edge);
+    h.run_steps(2);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.run_steps(2);
+    }
+    let vox = h.state().engine.session().tracks[0].id;
+    let menu = h.state().ui.plugin_window_focus.menu_slot.map(|(slot, _)| slot);
+    assert!(menu != Some((vox, 5)), "the hidden slot F got the click");
+}
+
+/// Another session's tracks can have the same ids: its lists open at the top.
+#[test]
+fn a_session_opens_with_its_lists_at_the_top() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lists.scraft");
+    let mut h = harness("window.mix");
+    h.state_mut().run("session.save_as", json!({"path": path})).unwrap();
+    let (a, b) = (place(&h, 'A', "Vox"), place(&h, 'B', "Vox"));
+    wheel_down(&mut h, b, 3);
+    assert!(place(&h, 'A', "Vox").y < a.y, "scrolled");
+    // This one's list hasn't shown the new plugin's slot yet when the session goes.
+    h.state_mut().run("mix.insert", json!({"track": "Bass", "plugin": "gain"})).unwrap();
+    let bass = place(&h, 'A', "Bass");
+    h.state_mut().run("session.open", json!({"path": path, "replace": true})).unwrap();
+    h.run_steps(30);
+    assert_eq!(place(&h, 'A', "Vox"), a);
+    assert_eq!(place(&h, 'A', "Bass"), bass);
+}

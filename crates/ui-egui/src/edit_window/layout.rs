@@ -106,7 +106,7 @@ pub struct EditLayout {
     /// The current swipe's movement per axis until either passes 6 points; it scrolls only along the larger.
     #[serde(skip)]
     pub(super) swipe: egui::Vec2,
-    /// Where the insert lists that can scroll were drawn: the wheel over them is theirs, not the track list's.
+    /// Where the insert lists that take the wheel were drawn: it is theirs, not the track list's.
     #[serde(skip)]
     pub(super) insert_lists: Vec<Rect>,
     /// This frame's marker lines, worked out once for the window and every lane.

@@ -251,21 +251,29 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
             }
             drawn
         });
+        let listed = app.extra.insert_reveals.focused.take();
         if tall {
-            reveal_focused_control(ui, strips.response.rect, &strips.inner);
+            reveal_focused_control(ui, strips.response.rect, &strips.inner, listed);
         }
     });
 }
 
 /// Reveal a newly focused Mix control vertically while keeping the horizontal position.
-fn reveal_focused_control(ui: &Ui, strips: Rect, drawn: &[StripLayout]) {
+/// `listed` is an insert slot that took the focus, where its list is about to show it.
+fn reveal_focused_control(ui: &Ui, strips: Rect, drawn: &[StripLayout], listed: Option<(egui::Id, Rect)>) {
     let Some(id) = ui.ctx().memory(|memory| memory.focused()) else { return };
     let Some(focus) = ui.ctx().read_response(id) else { return };
-    if focus.layer_id != ui.layer_id() || !focus.gained_focus() {
+    let listed = listed.filter(|(slot, _)| *slot == id);
+    if focus.layer_id != ui.layer_id() || (listed.is_none() && !focus.gained_focus()) {
         return;
     }
     // The nested text editor can grow beyond the strip, but the Mix reveals only its fixed box.
-    let rect = drawn.iter().filter_map(|strip| strip.comments).find_map(|(field, bounds)| (field == id).then_some(bounds)).unwrap_or(focus.rect);
+    let rect = drawn
+        .iter()
+        .filter_map(|strip| strip.comments)
+        .chain(listed)
+        .find_map(|(field, bounds)| (field == id).then_some(bounds))
+        .unwrap_or(focus.rect);
     if !strips.contains_rect(rect) {
         return;
     }
