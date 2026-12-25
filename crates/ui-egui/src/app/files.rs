@@ -37,6 +37,10 @@ impl SoundApp {
         if self.document_command_status.take().is_some_and(|status| status == self.ui.status) {
             self.ui.status.clear();
         }
+        // So is what the last save said about the old session's plugins.
+        if self.save_note.take().is_some_and(|note| note == self.ui.status) {
+            self.ui.status.clear();
+        }
     }
 
     /// The session is modified, a plugin editor gesture still holds a state the session hasn't

@@ -213,6 +213,27 @@ fn a_save_that_reads_the_settings_takes_the_note_away() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The note is about the session that was saved: it goes with it, and another message stays.
+#[test]
+fn the_note_goes_with_its_session() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-gone-{}", std::process::id()));
+    for (id, params) in [("session.close", json!({})), ("session.new", json!({"sample_rate": 48000}))] {
+        for other in [None, Some("Something else")] {
+            let mut app = with_a_silent_plugin(&dir);
+            app.run("session.save", json!({})).unwrap();
+            assert!(told(&app), "{id}: {:?}", app.ui.status);
+            if let Some(other) = other {
+                app.ui.status = other.into();
+            }
+            app.run(id, params.clone()).unwrap();
+            assert!(!told(&app), "{id}: {:?}", app.ui.status);
+            assert!(other.is_none_or(|other| app.ui.status == other), "{id}: {:?}", app.ui.status);
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 /// The save dialog closes and the window draws on: nothing puts another message over the note.
 #[test]
 fn the_note_stays_after_the_save_dialog_closes() {
