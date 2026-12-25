@@ -2,9 +2,13 @@
 
 mod armed_input_monitoring;
 mod automation_follows_slip;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod big_session_memory;
 mod bounce;
 mod clap_e2e;
 mod cleanq_solo;
+mod clip_effects;
+mod commit_mix;
 mod commit_multichannel;
 mod consolidate_selection;
 mod crossfade_handles;
@@ -18,14 +22,19 @@ mod heal_safety;
 mod hostile_files;
 mod hostile_params;
 mod hostile_sessions;
+mod import_midi;
 mod long_renders;
 mod media_catalog;
 mod merge_to_stereo;
 mod midi_offset;
+mod midi_quantize_in_clips;
 mod midi_settings_of_copies;
 mod min_secs_with_timecode_counter;
+mod missing_audio_names;
+mod missing_audio_renders;
 mod mix_required_params;
 mod muted_clip_audio;
+mod muted_midi_export;
 mod new_track_rows;
 mod paste_tracks;
 mod plugin_presets;

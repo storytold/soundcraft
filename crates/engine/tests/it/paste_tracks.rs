@@ -118,3 +118,27 @@ fn repeat_to_fill_checks_only_the_clips_it_places() {
     assert!(got.is_err(), "a MIDI clip inside the range onto an audio track must be refused, got {got:?}");
     assert_eq!(r.e.session().tracks, before.tracks);
 }
+
+/// Paste Special > Merge MIDI follows the same rules as Paste, with or without a MIDI clip to merge into.
+#[test]
+fn merge_midi_maps_tracks_like_paste_and_refuses_the_wrong_kind() {
+    let mut r = rig();
+    for (from, onto) in [(r.a1, vec![r.keys.0]), (r.keys, vec![r.a1.0]), (r.keys, vec![r.aux.0])] {
+        r.e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 48_000})).unwrap();
+        // At 24_000 the target has a clip of its own, at 96_000 it is empty.
+        for at in [24_000, 96_000] {
+            let before = r.e.session_arc();
+            let undo = r.e.undo_label().map(str::to_string);
+            let got = r.e.execute("edit.paste_merge_midi", &json!({"tracks": onto, "at": at}));
+            assert!(got.is_err(), "{from:?} onto {onto:?} at {at} must be refused, got {got:?}");
+            assert!(std::sync::Arc::ptr_eq(&r.e.session_arc(), &before), "a refused paste never touches the session");
+            assert_eq!(r.e.undo_label().map(str::to_string), undo, "a refused paste adds no undo step");
+        }
+    }
+
+    let more = r.e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("More"));
+    r.e.execute("edit.copy", &json!({"tracks": [r.keys.0], "start": 0, "end": 48_000})).unwrap();
+    r.e.execute("edit.paste_merge_midi", &json!({"tracks": [r.keys.0, more.0], "at": 96_000})).unwrap();
+    assert_eq!(names_at(&r.e, r.keys, 96_000), ["m"]);
+    assert!(starts(&r.e, more).is_empty(), "one copied track goes only to the first selected track");
+}

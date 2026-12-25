@@ -160,7 +160,11 @@ fn recovered_work_that_could_not_be_autosaved_says_so_and_stays() {
     let mut app = launch(&blocked);
     app.engine.recovery.folder = Some(root.clone());
     let left = leftovers(&root);
-    let opened = app.run("session.recovery.open", json!({"dir": left[0].dir})).unwrap();
+    app.run("track.new", json!({"name": "Mine"})).unwrap();
+    assert!(app.run("session.recovery.open", json!({"dir": left[0].dir})).is_err());
+    assert!(app.engine.session().track_by_name("Mine").is_some(), "unsaved changes stay unless told otherwise");
+    // Told to drop them, it goes on although they can't be autosaved either.
+    let opened = app.run("session.recovery.open", json!({"dir": left[0].dir, "replace": true})).unwrap();
     assert!(app.engine.session().track_by_name("Vocal").is_some());
     let why = opened["autosave_error"].as_str().unwrap();
     assert!(opened["removed"] == false && app.ui.status.contains(why), "{opened} {}", app.ui.status);
@@ -254,7 +258,8 @@ fn a_panic_in_a_frame_autosaves_and_the_app_carries_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// What `docs/mcp.md` says: until the recovered work is saved, replacing it keeps its autosave.
+/// What `docs/mcp.md` says: until the recovered work is saved, replacing it keeps its autosave. So does
+/// quitting.
 #[test]
 fn work_recovered_by_a_command_in_the_window_can_be_recovered_again() {
     let _one = one_at_a_time();
@@ -264,15 +269,49 @@ fn work_recovered_by_a_command_in_the_window_can_be_recovered_again() {
     first.run("track.new", json!({"name": "Vocal"})).unwrap();
     first.close_autosave();
     drop(first);
-    let mut app = launch(&root);
-    app.engine.recovery.folder = Some(root.clone());
-    app.engine.recovery.keeper = soundcraft_engine::recovery::Keeper::Window;
-    let left = leftovers(&root);
-    let opened = app.run("session.recovery.open", json!({"dir": left[0].dir})).unwrap();
-    assert!(opened["removed"] == true && app.engine.is_dirty(), "{opened}");
-    app.run("session.new", json!({})).unwrap();
-    app.close_autosave();
-    let found = app.run("session.recovery.list", json!({})).unwrap()["found"].clone();
+    for end in ["session.new", "app.quit"] {
+        let mut app = launch(&root);
+        app.engine.recovery.folder = Some(root.clone());
+        app.engine.recovery.keeper = soundcraft_engine::recovery::Keeper::Window;
+        let left = leftovers(&root);
+        let opened = app.run("session.recovery.open", json!({"dir": left[0].dir})).unwrap();
+        assert!(opened["removed"] == true && app.engine.is_dirty(), "{opened}");
+        app.run(end, json!({})).unwrap();
+        app.close_autosave();
+        drop(app);
+        assert_eq!(leftovers(&root).len(), 1, "{end}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(found.as_array().unwrap().len(), 1, "{found}");
+}
+
+/// The recovery folder can hold the only copy of a recording. While that can't be read, Recover opens
+/// the rest and leaves the folder, so the recording can be recovered later.
+#[test]
+fn recovering_keeps_a_folder_whose_audio_could_not_be_read() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-unread");
+    let root = dir.join("Autosave");
+    let mut first = launch(&root);
+    first.engine = soundcraft_engine::demo::demo_engine();
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.close_autosave();
+    drop(first);
+    let left = leftovers(&root).remove(0);
+    let audio = std::fs::read_dir(left.dir.join("Audio Files")).unwrap().flatten().next().unwrap().path();
+    // A folder in its place stands for a file that can't be read just now, also for an administrator.
+    let away = dir.join("away.wav");
+    std::fs::rename(&audio, &away).unwrap();
+    std::fs::create_dir(&audio).unwrap();
+    let mut app = launch(&root);
+    app.recover(&left);
+    assert!(app.engine.session().track_by_name("Vocal").is_some());
+    assert!(left.dir.is_dir(), "the only copy was deleted: {}", app.ui.status);
+    drop(app);
+    std::fs::remove_dir(&audio).unwrap();
+    std::fs::rename(&away, &audio).unwrap();
+    let mut app = launch(&root);
+    app.recover(&left);
+    assert!(!app.ui.status.contains("missing"), "{}", app.ui.status);
+    assert!(!left.dir.exists(), "all of it is in the new autosave now");
+    let _ = std::fs::remove_dir_all(&dir);
 }
