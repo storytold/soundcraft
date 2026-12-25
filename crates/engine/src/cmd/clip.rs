@@ -225,6 +225,7 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
         // Start from the unwarped original if this clip was warped before.
         let key = |k: &str| format!("elastic.{}.{k}", id.0);
         let orig = warp_original(s, *id);
+        let unwarped = unwarp(s, &c);
         let mut base = c.clone();
         if let Some((src, off, len)) = orig {
             base.content = soundcraft_model::ClipContent::Audio { source: src, offset: off };
@@ -255,6 +256,7 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
         nc.length = out_len;
         nc.stretch = 1.0;
         nc.clamp_fades();
+        crate::edit::move_marks(&mut nc, |at| soundcraft_time::to_samples(unwarped(at) * ratio));
         super::more_util::replace_clip(s, t, *id, nc);
         rendered += 1;
     }
@@ -300,12 +302,14 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
     for id in &ids {
         let key = |k: &str| format!("elastic.{}.{k}", id.0);
         let orig = warp_original(s, *id);
-        if let Some(c) = s.find_clip_mut(*id) {
+        let unwarped = s.find_clip(*id).map(|(_, c)| unwarp(s, c));
+        if let Some((c, unwarped)) = s.find_clip_mut(*id).zip(unwarped) {
             c.stretch = 1.0;
             if let Some((src, off, len)) = orig {
                 c.content = soundcraft_model::ClipContent::Audio { source: src, offset: off };
                 c.length = len.max(1);
                 c.clamp_fades();
+                crate::edit::move_marks(c, |at| soundcraft_time::to_samples(unwarped(at)));
                 n += 1;
             }
         }
@@ -322,6 +326,13 @@ pub(super) fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Option
     let src = soundcraft_model::SourceId(v("src")? as u64);
     s.source(src)?;
     Some((src, v("off")? as i64, v("len")? as i64))
+}
+
+/// Where a place in `c` is in the audio it was warped from, or in the clip itself if it wasn't.
+fn unwarp(s: &soundcraft_model::Session, c: &soundcraft_model::Clip) -> impl Fn(Samples) -> f64 + use<> {
+    let ratio = s.edit.values.get(&format!("elastic.{}.ratio", c.id.0)).copied().filter(|r| r.is_finite() && *r > 0.0);
+    let warped = warp_original(s, c.id).and(ratio).map(|ratio| (c.source_offset() as f64, super::clip_more::speed(c), ratio));
+    move |at| warped.map_or(at as f64, |(offset, speed, ratio)| (offset + at as f64 / speed) / ratio)
 }
 
 /// The ratio `clip.elastic_properties` would be given to leave clip `id` as fast as it is, within the range the command
@@ -606,6 +617,7 @@ fn quantize_to_grid(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use serde_json::json;
     use soundcraft_model::{ClipId, TrackId};
+    use soundcraft_time::Samples;
 
     #[test]
     fn elastic_warp_renders_and_remove_warp_restores() {
@@ -645,6 +657,43 @@ mod tests {
     fn rendered_peak(e: &crate::Engine, t: TrackId, cid: ClipId) -> f32 {
         let range = e.session().find_clip(cid).unwrap().1.range();
         soundcraft_mix::render_clips(e.session(), t, range).iter().flatten().fold(0.0, |m, x| m.max(x.abs()))
+    }
+
+    #[test]
+    fn a_warped_and_trimmed_clip_gets_no_sync_point() {
+        for (command, ratio) in [("clip.remove_warp", 1.0), ("clip.elastic_properties", 2.0)] {
+            let (mut e, _, cid) = elastic_clip(20_000, 10_000, 20_000);
+            e.execute("clip.elastic_properties", &json!({"clips": [cid.0], "ratio": 1.5})).unwrap();
+            e.execute("edit.trim_clip", &json!({"clip": cid.0, "start": 13_000})).unwrap();
+            e.execute(command, &json!({"clips": [cid.0], "ratio": ratio})).unwrap();
+            assert_eq!(e.session().find_clip(cid).unwrap().1.sync_point, 0, "{command}");
+        }
+    }
+
+    /// Also when the clip was trimmed or conformed after the warp, which brings all of the audio back.
+    #[test]
+    fn clip_gain_and_the_sync_point_stay_on_the_sound_through_warps() {
+        // The clip gain falls where the tone starts, 10,000 samples in.
+        let (mut e, _, cid) = elastic_clip(20_000, 10_000, 20_000);
+        let c = e.session_mut().find_clip_mut(cid).unwrap();
+        (c.gain_env, c.sync_point) = (vec![(9_000, 0.0), (9_001, -60.0)], 10_000);
+        let at_tone = |e: &crate::Engine, tone: Samples| {
+            let c = e.session().find_clip(cid).unwrap().1;
+            assert!((c.sync_point - tone).abs() <= 2, "sync point at {}, tone at {tone}", c.sync_point);
+            assert!(c.env_db_at(tone * 85 / 100) > -1.0 && c.env_db_at(tone) < -59.0, "tone at {tone}: {:?}", c.gain_env);
+        };
+        let warp = |e: &mut crate::Engine, ratio: f64| e.execute("clip.elastic_properties", &json!({"clips": [cid.0], "ratio": ratio})).unwrap();
+        warp(&mut e, 1.5);
+        at_tone(&e, 15_000);
+        warp(&mut e, 0.5);
+        at_tone(&e, 5_000);
+        e.execute("clip.conform_to_tempo", &json!({"clip": cid.0, "source_bpm": 240.0})).unwrap();
+        at_tone(&e, 10_000);
+        e.session_mut().find_clip_mut(cid).unwrap().trim_start_to(2_000);
+        warp(&mut e, 2.0);
+        at_tone(&e, 20_000);
+        e.execute("clip.remove_warp", &json!({"clips": [cid.0]})).unwrap();
+        at_tone(&e, 10_000);
     }
 
     /// Elastic Properties stretches the material the clip plays, by the requested ratio (#227).
