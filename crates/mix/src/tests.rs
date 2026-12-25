@@ -6518,6 +6518,119 @@ fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
     assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
 }
 
+/// A hosted gain that glides to a new value. Its state is the value it was last given. With `relayed`
+/// a new value only reaches the sound through the main thread.
+struct Glider {
+    inner: Box<dyn Plugin>,
+    relayed: bool,
+    given: f32,
+    target: f32,
+    now: f32,
+}
+
+impl Plugin for Glider {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, _: f32, _: usize, _: usize) {}
+    fn reset(&mut self) {}
+    fn set_param(&mut self, _: &str, v: f32) -> bool {
+        self.given = v;
+        if !self.relayed {
+            self.target = v;
+        }
+        true
+    }
+    fn param(&self, _: &str) -> Option<f32> {
+        Some(self.given)
+    }
+    fn idle(&mut self) {
+        self.target = self.given;
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        for i in 0..frames {
+            self.now += (self.target - self.now) * 0.005;
+            for c in io.iter_mut() {
+                c[i] *= self.now;
+            }
+        }
+    }
+    fn save_state(&mut self) -> Option<Vec<u8>> {
+        Some(self.given.to_le_bytes().to_vec())
+    }
+    fn load_state(&mut self, d: &[u8]) -> bool {
+        self.given = f32::from_le_bytes(d.try_into().unwrap());
+        self.target = self.given;
+        self.now = self.given;
+        true
+    }
+}
+
+#[test]
+fn a_bounce_starts_the_same_wherever_playback_left_a_knob() {
+    const START: i64 = 4_800;
+    let lane = |points: &[(i64, f32)]| {
+        let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: 1, param: "gain".into() });
+        points.iter().for_each(|&(at, v)| lane.set_point(at, v));
+        Some(lane)
+    };
+    for (id, relayed) in [("clap:test.glider", false), ("clap:test.relayed-glider", true)] {
+        instances::register_test_plugin(id, move || {
+            Box::new(Glider { inner: soundcraft_dsp::create("gain").unwrap(), relayed, given: 1.0, target: 1.0, now: 1.0 })
+        });
+        // A lane that moves, one that jumps where the bounce starts, and a knob without a lane.
+        for lane in [lane(&[(0, 0.35), (24_000, 0.65)]), lane(&[(0, 0.9), (START - 1, 0.9), (START, 0.35)]), None] {
+            let (mut s, t) = session_with_dc(0.5, 24_000);
+            let track = s.track_mut(t).unwrap();
+            // Something before it that makes the sound late.
+            track.mixer.inserts[0] = Some(Insert::new("maximizer"));
+            let stored = lane.is_none();
+            track.automation.extend(lane);
+            // The knob's place in the saved state: where the bounce wants it, and where two stops left it.
+            let [there, high, low] = [0.35f32, 0.65, 0.1].map(|knob| {
+                let mut ins = Insert::new(id);
+                ins.set_state_bytes(&knob.to_le_bytes());
+                if stored {
+                    ins.params.insert("gain".into(), 0.35);
+                }
+                s.track_mut(t).unwrap().mixer.inserts[1] = Some(ins);
+                render_range(&s, Range::new(START, 24_000), 512)
+            });
+            let peak = there[0].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(peak > 0.05, "{id} plays: {peak}");
+            for other in [&high, &low] {
+                let apart = there[0].iter().zip(&other[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(apart < peak * 1e-3, "{id}, stored {stored}: {apart} apart at a peak of {peak}");
+            }
+        }
+        instances::unregister_test_plugin(id);
+    }
+}
+
+/// At a jump right where the bounce starts, the glide doesn't start from the value before the jump.
+#[test]
+fn a_bounce_that_starts_at_a_jump_starts_with_the_new_value() {
+    const ID: &str = "clap:test.jump-glider";
+    instances::register_test_plugin(ID, || {
+        Box::new(Glider { inner: soundcraft_dsp::create("gain").unwrap(), relayed: false, given: 1.0, target: 1.0, now: 1.0 })
+    });
+    let (mut s, t) = session_with_dc(0.5, 24_000);
+    let track = s.track_mut(t).unwrap();
+    track.mixer.inserts[0] = Some(Insert::new("maximizer"));
+    track.mixer.inserts[1] = Some(Insert::new(ID));
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: 1, param: "gain".into() });
+    [(0, 0.9), (4_799, 0.9), (4_800, 0.35)].into_iter().for_each(|(at, v)| lane.set_point(at, v));
+    track.automation.push(lane);
+    let mut render = RangeRender::new(&s, None, Range::new(4_800, 24_000), 512);
+    render.next_block(&s).unwrap();
+    let latency = render.engine().latency;
+    let out = render_range(&s, Range::new(4_800, 24_000), 512);
+    instances::unregister_test_plugin(ID);
+    assert!(latency > 0, "nothing makes the sound late");
+    let (first, last) = (out[0][0], out[0][19_000]);
+    assert!((first - last).abs() < last.abs() * 1e-2, "starts at {first}, stays at {last}");
+}
+
 /// A hosted plugin that takes a knob change only on the thread that made it, as plugins do that
 /// pass one they get on another thread on to a message loop. Its level is the knob, and as an
 /// instrument also the last controller. Its latency shows once it ran, so a bounce starts it over.
