@@ -59,7 +59,8 @@ use soundcraft_dsp::pan::{PanLaw, SpeakerPos, SurroundParams, gains};
 use soundcraft_dsp::{Plugin, SampleSource, Transport, db_to_gain};
 use soundcraft_midi::CtrlKind;
 use soundcraft_model::{
-    AutoParam, BusId, ChannelFormat, Clip, ClipContent, Route, Session, SourceAudio, Speaker, SurroundPan, Track, TrackId, TrackKind,
+    AutoParam, BusId, ChannelFormat, Clip, ClipContent, INSTRUMENT_AUTO_SLOT, Insert, Route, Session, SourceAudio, Speaker, SurroundPan, Track,
+    TrackId, TrackKind,
 };
 use soundcraft_time::{Range, Samples, TICKS_PER_QUARTER};
 use std::collections::{HashMap, HashSet};
@@ -107,8 +108,8 @@ pub use offline::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use overview::{BuiltOverview, Keep, OverviewStore};
-pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
+pub use pan::{itu_stereo_fold, mono_instrument_pan};
 pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
 use parts::{Offered, bus_channels, new_bus, structure_key};
 use routing::{processing_order, solo_muted_tracks};
@@ -265,6 +266,8 @@ pub struct MixEngine {
     unload: Vec<(TrackId, usize)>,
     /// Instances `sync` took out of service, for the host to drop (see [`MixEngine::take_retired`]).
     retired: Vec<Box<dyn Plugin>>,
+    /// The next block sends plugins their start values: they are new, or were prepared again.
+    start_values: bool,
     /// Ownership workspace reused for parallel strip processing.
     work: Vec<(usize, Strip)>,
     /// What a send with a moving level taps, with that level.
@@ -281,6 +284,32 @@ pub fn loudness_weight(sp: Speaker) -> f32 {
     } else {
         1.0
     }
+}
+
+/// Whether an offline render processes `t` on the thread that drives it, the main thread, because a
+/// hosted plugin on it gets a knob change: from a lane with points on a track whose automation mode
+/// reads, from a MIDI controller, or its start values in the `first` block. Some plugins pass a change they get on any other thread on to the main
+/// thread's message loop. That loop stands still while a command bounces, and runs only now and
+/// then behind the Bounce dialog, so the change came late or never.
+fn moves_hosted_knobs(t: &Track, first: bool) -> bool {
+    let hosted = |ins: &Insert| is_third_party(&ins.plugin);
+    let instrument = t.instrument.as_ref().is_some_and(hosted);
+    if first && (instrument || t.mixer.inserts.iter().flatten().any(hosted)) {
+        return true;
+    }
+    // The engine drives a plugin lane only when it has points and the track's automation mode reads.
+    let reads = t.mixer.automation_mode.reads();
+    let lane = |l: &soundcraft_model::AutomationLane| {
+        reads
+            && !l.points.is_empty()
+            && match l.param {
+                AutoParam::Plugin { slot: INSTRUMENT_AUTO_SLOT, .. } => instrument,
+                AutoParam::Plugin { slot, .. } => t.mixer.inserts.get(usize::from(slot)).and_then(Option::as_ref).is_some_and(hosted),
+                _ => false,
+            }
+    };
+    let controllers = |c: &Clip| matches!(&c.content, ClipContent::Midi { sequence } if !sequence.ctrls.is_empty());
+    t.automation.iter().any(lane) || instrument && t.clips().iter().any(controllers)
 }
 
 impl MixEngine {
@@ -326,6 +355,7 @@ impl MixEngine {
             offered: Offered::default(),
             unload: Vec::new(),
             retired: Vec::new(),
+            start_values: true,
             work: Vec::new(),
             send_buf: vec![vec![0.0; max_block]; MAX_CHANNELS],
         }
@@ -512,6 +542,7 @@ impl MixEngine {
     /// Offline only: plugins allocate when they activate.
     pub(crate) fn reset_and_reprepare(&mut self) {
         self.reset();
+        self.start_values = true;
         let (sr, mb) = (self.sample_rate, self.max_block);
         for s in self.strips.values_mut() {
             for p in s.plugins.iter_mut().flatten().chain(s.instrument.as_mut()) {
@@ -567,6 +598,7 @@ impl MixEngine {
     /// Bring plugin instances in line with the session (creates/destroys as needed). Allocates;
     /// call outside the realtime thread when the document changes, or let `render` do it.
     pub fn sync(&mut self, s: &Session) {
+        self.start_values = true;
         let mb = self.max_block;
         let main_ch = main_channels(s);
         let fmt = s.main_format();
@@ -820,9 +852,11 @@ impl MixEngine {
             }
         }
         let busses = std::mem::take(&mut self.busses);
+        let first = std::mem::take(&mut self.start_values);
         let live_in = self.live_input(armed_input);
         let solo_muted = &self.solo_muted;
-        run_strips(&mut work, |(i, st)| {
+        let here = |(i, _): &(usize, Strip)| s.tracks.get(*i).is_some_and(|t| moves_hosted_knobs(t, first));
+        run_strips(&mut work, here, |(i, st)| {
             if let Some(t) = s.tracks.get(*i) {
                 let blk = Block { soloed_out: solo_muted.get(*i).copied().unwrap_or(false), ..blk };
                 process_strip(s, t, st, &busses, &live_in, blk);
