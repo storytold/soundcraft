@@ -401,7 +401,7 @@ fn pick_insert_instrument_now(app: &mut SoundApp, id: TrackId, plugin: &str) {
 /// slot already holds is only opened: inserting it again would reset its settings (#2563).
 fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &str) {
     // The tracks chosen now, whatever is selected once the plugin has been tried.
-    let tracks = match insert_reach(ui.input(|i| i.modifiers)) {
+    let tracks = match track_reach(ui.input(|i| i.modifiers)) {
         Reach::One => None,
         Reach::All => Some(app.engine.session().tracks.iter().map(|t| t.id).collect()),
         Reach::Selected => {
@@ -536,15 +536,15 @@ pub(super) fn quick_menu_many_tracks_hint(mac: bool, instruments: bool) -> Strin
     }
 }
 
-/// The tracks a plugin picked from an insert's menu goes on.
+/// The tracks a pick in a menu reaches, by the keys held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reach {
+pub(super) enum Reach {
     One,
     Selected,
     All,
 }
 
-fn insert_reach(m: egui::Modifiers) -> Reach {
+pub(super) fn track_reach(m: egui::Modifiers) -> Reach {
     if SELECTED_TRACKS.held(m) {
         Reach::Selected
     } else if ALL_TRACKS.held(m) {
@@ -1020,10 +1020,10 @@ mod tests {
     #[test]
     fn the_track_keys_reach_selected_and_all_and_nothing_else_widens() {
         use egui::Modifiers;
-        assert_eq!(insert_reach(Modifiers::ALT | Modifiers::SHIFT), Reach::Selected);
-        assert_eq!(insert_reach(Modifiers::ALT), Reach::All);
+        assert_eq!(track_reach(Modifiers::ALT | Modifiers::SHIFT), Reach::Selected);
+        assert_eq!(track_reach(Modifiers::ALT), Reach::All);
         for m in [Modifiers::NONE, Modifiers::SHIFT, Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::ALT] {
-            assert_eq!(insert_reach(m), Reach::One, "{m:?}");
+            assert_eq!(track_reach(m), Reach::One, "{m:?}");
         }
     }
 
