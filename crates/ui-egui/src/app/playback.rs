@@ -684,12 +684,14 @@ impl SoundApp {
     /// point, on the level its fader has now: the ride is heard, and not the earlier automation it is about to replace,
     /// which the document keeps until the ride gets there. The curve before that point stays, for playback to read from
     /// the moment it comes round a loop.
-    pub(crate) fn session_to_play(&self) -> std::sync::Arc<soundcraft_model::Session> {
+    pub(crate) fn session_to_play(&mut self) -> std::sync::Arc<soundcraft_model::Session> {
         let mut session = self.engine.session_arc();
         // Nothing is written yet since the start or a jump.
         if self.last_write_at == i64::MIN {
             return session;
         }
+        // A send that has just taken the slot of a ridden one plays its own automation.
+        self.forget_replaced_sends();
         for ((t, param), before) in &self.write_pass.writing {
             let Some(level) = self.level_now(*t, param) else { continue };
             let end = self.heard(*t, param, self.last_write_at);

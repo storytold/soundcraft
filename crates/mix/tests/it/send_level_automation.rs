@@ -188,6 +188,11 @@ fn a_moved_send_fader_goes_from_its_old_level_to_the_new_one_over_the_next_block
             let heard = played(s.clone(), &[(0, &before), (1, &before), (2, &before), (3, &after)]);
             let ramp = |i: usize| from + (to - from) * i as f32 / (BLOCK - 1) as f32;
             has_level(&format!("{kind:?}, {from} to {to} dB"), &heard[3], &unity[3], ramp);
+            // A ride that is being written: its automation ends just before the block, on the level the fader has now.
+            let start = |s: &mut Session| s.track_mut(t).unwrap().lane_mut(&AutoParam::SendLevel(0)).points = points(&[(0, from)]);
+            let ride = |s: &mut Session| s.track_mut(t).unwrap().lane_mut(&AutoParam::SendLevel(0)).set_point(3 * BLOCK as i64 - 100, to);
+            let heard = played(s.clone(), &[(0, &start), (1, &start), (2, &start), (3, &ride)]);
+            has_level(&format!("{kind:?}, a ride from {from} to {to} dB"), &heard[3], &unity[3], ramp);
         }
     }
 }

@@ -433,8 +433,9 @@ impl SoundApp {
         // Auditions that changed with the session (an insert moved while auditioned) go in the
         // same message, so playback never pairs the new session with the old slots.
         let auditions = self.audition_changes();
+        let session = self.session_to_play();
         if let Some(p) = &self.player {
-            p.update_session_with(self.session_to_play(), self.engine.state_generations(), auditions);
+            p.update_session_with(session, self.engine.state_generations(), auditions);
         }
     }
 

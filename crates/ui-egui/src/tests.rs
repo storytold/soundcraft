@@ -4024,6 +4024,33 @@ fn stop_after_a_send_was_moved_onto_a_ridden_one_writes_nothing_for_the_replaced
     assert!(lane.is_none_or(|l| l.points.is_empty()), "the ride of the send it replaced is not written over what the moved send brought");
 }
 
+/// The player gets the automation that the moved send brought along as it is, at once, and not cut off where the ride of
+/// the send it replaced was.
+#[test]
+fn a_send_moved_onto_a_ridden_one_is_played_by_its_own_automation() {
+    use soundcraft_model::{AutoParam, AutomationPoint};
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+    let sec = i64::from(app.engine.session().sample_rate.hz());
+    let bus = app.engine.session().busses[0].name.clone();
+    app.run("mix.send", json!({"track": "Lead", "slot": 1, "bus": bus, "level_db": -6.0})).unwrap();
+    let curve: Vec<_> = (0..10).map(|i| AutomationPoint { at: i * sec, value: -10.0 - i as f32 }).collect();
+    app.engine.session_mut().track_mut(lead).unwrap().lane_mut(&AutoParam::SendLevel(0)).points.clone_from(&curve);
+    app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": "latch"})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40);
+    app.pointer_down = true;
+    app.gesture = Some(super::Gesture::SendFader { track: lead, slot: 1 });
+    app.engine.execute_merged("mix.send_level", &json!({"track": lead.0, "slot": 1, "db": -20.0}), &format!("send:{}:1", lead.0)).unwrap();
+    play_frames(&mut app, 4);
+    let_go(&mut app);
+    app.run("mix.send_transfer", json!({"track": "Lead", "slot": 0, "to_slot": 1})).unwrap();
+    let played = app.session_to_play();
+    let points = |s: &soundcraft_model::Session| s.track(lead).unwrap().lane(&AutoParam::SendLevel(1)).map(|l| l.points.clone());
+    assert_eq!(points(app.engine.session()), Some(curve.clone()), "the send brought its automation along");
+    assert_eq!(points(&played), Some(curve), "and plays it");
+}
+
 /// A send put into a slot during the pass, then ridden, plays the level it was set to before the ride and steps back to it
 /// at Stop, not the ridden level.
 #[test]

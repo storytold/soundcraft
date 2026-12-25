@@ -301,11 +301,13 @@ pub(crate) fn pan_segment(t: &Track, clock: Clock, start: usize, frames: usize) 
     (at.max(clock.start), start.saturating_add(left).min(frames))
 }
 
-/// The bus that the send in slot `i` goes to and the level of its fader, when it is the fader that sets the level.
-pub(crate) fn send_fader(t: &Track, i: usize) -> Option<(BusId, f32)> {
+/// The bus that the send in slot `i` goes to and the level that holds from `pos` on until somebody moves it: that of its
+/// fader, or of its automation past the last point, where a ride that is being written has it.
+pub(crate) fn send_fader(t: &Track, i: usize, pos: Samples) -> Option<(BusId, f32)> {
     let send = t.mixer.sends.get(i)?.as_ref()?;
     let Route::Bus(bus) = send.target else { return None };
-    send_lane(t, i).is_none().then_some((bus, send.level_db))
+    let level = send_lane(t, i).map_or(Level::Fixed(send.level_db), |lane| Level::Lane(lane, send.level_db));
+    level.held(pos).map(|_| (bus, send_level(t, i, send.level_db, pos)))
 }
 
 /// What goes on top of the level of a send whose fader moved to `now` since the previous block, when it was at `before`
@@ -331,8 +333,9 @@ pub(crate) fn send_gain<'a>(
     span: std::ops::Range<usize>,
 ) -> (f32, Option<[Level<'a>; 2]>) {
     let first = span.start;
-    let moving = ramp.map(|ramp| [Level::Fixed(base), ramp]).or_else(|| Some([send_level_ramp(t, i, clock, span)?, Level::Fixed(0.0)]));
-    if moving.is_some() { (1.0, moving) } else { (db_to_gain(send_level(t, i, base, clock.at(first))), None) }
+    let held = send_level(t, i, base, clock.at(first));
+    let moving = ramp.map(|ramp| [Level::Fixed(held), ramp]).or_else(|| Some([send_level_ramp(t, i, clock, span)?, Level::Fixed(0.0)]));
+    if moving.is_some() { (1.0, moving) } else { (db_to_gain(held), None) }
 }
 
 /// What a send taps, with a level that moves within the frames `span` on a copy of them in `buf`.
