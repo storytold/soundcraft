@@ -234,6 +234,45 @@ fn play_from_while_looping_drops_the_selection_loop() {
     assert_eq!(app.engine.transport.position, 480_000 + 24_000);
 }
 
+/// Loop Playback with Pre/Post-Roll on starts at the pre-roll point, plays it once, and then
+/// goes round the selection alone: no post-roll after the end and no pre-roll on each round.
+#[test]
+fn loop_playback_plays_the_pre_roll_once_then_loops_the_selection() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let (start, end) = (144_000, 240_000);
+    // Set directly: these lengths have no UI path yet, and naming their commands here would hide that
+    // from `command_reachability`.
+    let edit = &mut app.engine.session_mut().edit;
+    (edit.pre_roll, edit.post_roll) = (48_000, 48_000);
+    app.run("options.pre_post_roll", json!({"value": true})).unwrap();
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": start, "end": end})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.is_playing());
+    let first = app.engine.transport.position;
+    assert_eq!(first, start - 48_000, "playback starts at the pre-roll point");
+    // Each step plays 0.1 s.
+    let step = i64::from(app.engine.session().sample_rate.hz()) / 10;
+    let mut wrapped = false;
+    let mut last = first;
+    for _ in 0..40 {
+        app.handle_transport(0.1);
+        let pos = app.engine.transport.position;
+        assert!(pos < end, "no post-roll: the loop goes round at the selection end ({pos})");
+        if pos < last {
+            wrapped = true;
+            assert!(last + step >= end, "each round plays up to the selection end before it goes round ({last})");
+            assert!(pos >= start, "each round starts at the selection, not at the pre-roll point ({pos})");
+        }
+        if wrapped {
+            assert!(pos >= start, "after the first round playback stays inside the selection ({pos})");
+        }
+        last = pos;
+    }
+    assert!(wrapped, "the selection loops");
+}
+
 #[test]
 fn record_with_nothing_armed_says_what_to_do() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
@@ -267,6 +306,8 @@ fn a_hidden_window_still_autosaves() {
     let hidden = egui::ViewportInfo { minimized: Some(true), ..Default::default() };
     let raw = egui::RawInput { viewports: [(egui::ViewportId::ROOT, hidden)].into_iter().collect(), ..Default::default() };
     let _ = egui::Context::default().run_logic(&raw, |ctx| app.logic(ctx));
+    // Written on a thread of its own, which finishes before it goes.
+    drop(app.autosaver.take());
     assert!(app.latest_autosave().is_some());
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -291,6 +332,7 @@ fn an_open_plugin_editor_gesture_is_autosaved() {
         let (mut app, dir) = app_with_editor_gesture("gesture-autosave", gesture);
         app.last_autosave = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(121));
         app.autosave();
+        drop(app.autosaver.take());
         assert_eq!(app.latest_autosave().is_some(), gesture);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -932,6 +974,48 @@ fn exporting_tracks_as_a_session_takes_an_edit_the_editor_had_not_yet_handed_ove
     let cutoff = soundcraft_dsp::plugin_info("subtractive_synth").and_then(|i| i.param("cutoff")).unwrap();
     let stored = part.session().track(keys).and_then(|t| t.instrument.as_ref()).and_then(|i| i.params.get("cutoff").copied());
     assert_eq!(stored, Some(660.0f32.clamp(cutoff.min, cutoff.max)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Save Copy, Bounce Mix and Bounce Stems run on a detached copy, which takes an edit still
+/// waiting in a plugin's editor first, like any other save: the copy holds it, not an older
+/// queued value.
+#[test]
+fn a_detached_export_takes_an_edit_the_editor_had_not_yet_handed_over() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    let dir = std::env::temp_dir().join(format!("soundcraft-ui-export-detached-edit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for id in ["session.save_copy", "file.bounce_mix", soundcraft_engine::io::BOUNCE_STEMS_ID, "bounce dialog"] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+        app.engine.execute("mix.instrument_param", &json!({"track": keys.0, "param": "cutoff", "value": 1000})).unwrap();
+        push_queued_param(&mut app, keys, "cutoff", 440.0);
+        let reports = Rc::new(RefCell::new(vec![(keys, soundcraft_mix::INSTRUMENT_SLOT, "cutoff".to_string(), 660.0)]));
+        let (latest, polls, captures) = (Rc::new(Cell::new(1u8)), Rc::new(Cell::new(0)), Rc::new(RefCell::new(Vec::new())));
+        app.editor_poll_fixture = Some(poll_fixture(&reports, &latest, &polls, &captures));
+        app.editor_poll_due = false;
+        let params = match id {
+            "session.save_copy" => json!({"path": dir.join("Copy.scraft")}),
+            "file.bounce_mix" => json!({"path": dir.join("Mix.wav"), "start": 0, "end": 32}),
+            "bounce dialog" => json!({"path": dir.join("Dialog.wav"), "start": 0, "end": 32}),
+            _ => json!({"dir": dir.join("Stems"), "start": 0, "end": 32}),
+        };
+        if id == "bounce dialog" {
+            crate::bounce::start(&mut app, &params);
+            assert!(app.bounce.is_some());
+        } else {
+            app.run(id, params).unwrap();
+        }
+        assert_eq!(polls.get(), 1, "{id} polled the editors before the copy was made");
+        if id == "session.save_copy" {
+            let mut copy = soundcraft_engine::Engine::default();
+            soundcraft_engine::io::open_session(&mut copy, dir.join("Copy.scraft")).unwrap();
+            let cutoff = soundcraft_dsp::plugin_info("subtractive_synth").and_then(|i| i.param("cutoff")).unwrap();
+            let stored = copy.session().track(keys).and_then(|t| t.instrument.as_ref()).and_then(|i| i.params.get("cutoff").copied());
+            assert_eq!(stored, Some(660.0f32.clamp(cutoff.min, cutoff.max)));
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2534,6 +2618,139 @@ fn assert_history_unchanged(
     assert_eq!(&app.engine.journal, journal);
 }
 
+/// The whole window in a headless harness. `hold` moves the app's clock and egui's input time on
+/// together, so a press can be held as long as a person would.
+fn transport_harness(app: SoundApp) -> egui_kittest::Harness<'static, SoundApp> {
+    let mut h =
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.input_mut().time = Some(0.0);
+    h.run_steps(4);
+    h
+}
+
+/// Press the primary button at `at`, keep it down `secs` seconds, then let go there. Returns
+/// whether a pass was still recording just before the release.
+fn hold(h: &mut egui_kittest::Harness<'static, SoundApp>, at: egui::Pos2, secs: f64) -> bool {
+    use egui::{Event, Modifiers, PointerButton};
+    let tick = 0.1;
+    let step = |h: &mut egui_kittest::Harness<'static, SoundApp>, event: Option<Event>| {
+        let t = h.input().time.unwrap_or(0.0) + tick;
+        h.input_mut().time = Some(t);
+        h.state_mut().advance_test_clock(std::time::Duration::from_secs_f64(tick));
+        if let Some(e) = event {
+            h.event(e);
+        }
+        h.step();
+    };
+    step(h, Some(Event::PointerMoved(at)));
+    step(h, Some(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }));
+    for _ in 0..(secs / tick).round() as usize {
+        step(h, None);
+    }
+    let recording = h.state().engine.transport.recording;
+    step(h, Some(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }));
+    for _ in 0..3 {
+        step(h, None);
+    }
+    recording
+}
+
+/// The centre of the toolbar key named `label`.
+fn toolbar_key(h: &egui_kittest::Harness<'static, SoundApp>, label: &str) -> egui::Pos2 {
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label(label).rect().center()
+}
+
+/// The toolbar's Rewind and Fast Forward held down for two seconds act once when let go: stopped
+/// at 4 s, the insertion moves one step, and does not move again.
+#[test]
+fn holding_rewind_or_fast_forward_steps_once_on_release() {
+    for (label, step) in [("Rewind", -48_000), ("Fast Forward", 48_000)] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("transport.locate", json!({"at": 192_000})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        let mut h = transport_harness(app);
+        let at = toolbar_key(&h, label);
+        hold(&mut h, at, 2.0);
+        assert_eq!(h.state().position(), 192_000 + step, "{label}: one step on release");
+        h.run_steps(10);
+        assert_eq!(h.state().position(), 192_000 + step, "{label}: no repeat");
+        assert!(!h.state().is_playing());
+    }
+}
+
+/// The toolbar's Rewind or Fast Forward held down during a record pass leaves the pass running
+/// while held; the release ends the take there and stops a step away.
+#[test]
+fn holding_rewind_or_fast_forward_during_a_pass_ends_the_take_on_release() {
+    use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+    for (label, step) in [("Rewind", -48_000), ("Fast Forward", 48_000)] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        app.run("mix.record_arm", json!({"value": true})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        app.run("transport.locate", json!({"at": 192_000})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        app.midi_take.push(RecordedMidi { at: 196_800, port: 0, status: 0x90, data1: 60, data2: 100 });
+        app.midi_take.push(RecordedMidi { at: 199_200, port: 0, status: 0x80, data1: 60, data2: 0 });
+        let mut h = transport_harness(app);
+        assert!(h.state().engine.transport.recording);
+        let at = toolbar_key(&h, label);
+        assert!(hold(&mut h, at, 2.0), "{label}: the pass goes on while the key is held");
+        let app = h.state();
+        assert!(!app.engine.transport.recording && !app.is_playing(), "{label}: the release ends the pass and stops");
+        let clips: Vec<_> = app.engine.session().tracks[0].clips().iter().map(|c| (c.range().start, c.range().end)).collect();
+        assert_eq!(clips.len(), 1, "{label}: one take");
+        let released = clips[0].1;
+        assert!(released >= 192_000 + 96_000, "{label}: the take runs through the hold, to {released}");
+        assert_eq!(app.position(), released + step, "{label}: a step from the release");
+    }
+}
+
+/// #1702: a MIDI import that replaces the session's tempo says so on the status line; one that keeps it doesn't.
+#[test]
+fn midi_import_that_replaces_the_tempo_says_so_on_the_status_line() {
+    let smf = soundcraft_midi::Smf {
+        format: 1,
+        tracks: vec![soundcraft_midi::SmfTrack {
+            name: "Keys".into(),
+            sequence: soundcraft_midi::Sequence {
+                notes: vec![soundcraft_midi::Note { pitch: 60, velocity: 100, start: 0, length: 960, channel: 0, release_velocity: 64 }],
+                ..Default::default()
+            },
+        }],
+        tempos: vec![(0, 100.0)],
+        ..Default::default()
+    };
+    let dir = std::env::temp_dir().join(format!("soundcraft-ui-import-midi-tempo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("keys.mid");
+    std::fs::write(&path, soundcraft_midi::write_smf(&smf).unwrap()).unwrap();
+    let path = path.to_string_lossy().into_owned();
+    for (tempo_map, announced) in [(true, true), (false, false)] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("event.tempo", json!({"bpm": 60.0})).unwrap();
+        app.ui.status.clear();
+        let heard = app.ui.announcements;
+        app.run("file.import_midi", json!({"path": path, "tempo_map": tempo_map})).unwrap();
+        assert_eq!(app.ui.status.contains("tempo"), announced, "tempo_map {tempo_map}: {:?}", app.ui.status);
+        // The notice is also heard through the status line's live region, not only seen.
+        assert_eq!(app.ui.announcements > heard, announced, "tempo_map {tempo_map}: heard as well as seen");
+        if announced {
+            assert_eq!(app.ui.announcement, app.ui.status);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A short stereo tone on disk for the file-drop tests.
 fn drop_tone(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("sc-ui-file-drop-{}", std::process::id()));
@@ -2777,6 +2994,34 @@ fn a_file_dropped_on_a_window_over_a_lane_is_left_to_the_shell() {
     assert_eq!(app.take_dropped_files().len(), 1, "left to the shell");
     assert!(!app.imports.busy());
     assert!(app.engine.session().track(audio).unwrap().clips().is_empty());
+}
+
+/// A movie released over a lane does not go onto that track: it is left to the shell, whose import reads it on a worker,
+/// never on this thread, and puts its sound on a track of its own at the edit selection. It gets no ghost.
+#[test]
+fn a_movie_dropped_on_a_lane_is_read_in_the_background_and_its_sound_lands_at_the_selection() {
+    let (ctx, mut app, audio) = drop_app();
+    let sound: Vec<[i16; 2]> = (0..24_000).map(|i| [((i as f32 * 0.05).sin() * 8_000.0) as i16; 2]).collect();
+    let mp4 = drop_tone("dropped-movie.wav").with_extension("mp4");
+    std::fs::write(&mp4, soundcraft_video::synth::h264_mp4_with_sound(30, 10, &sound).unwrap()).unwrap();
+    app.run("edit.select", serde_json::json!({"start": 4_800, "end": 4_800})).unwrap();
+    let p = drop_lane_point(&app, audio);
+    for _ in 0..3 {
+        drop_frame(&mut app, &ctx, Some(p), &[&mp4], &[]);
+    }
+    assert_eq!(app.file_drops.hover_starts, 0, "no ghost, so nothing is decoded for one");
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&mp4]);
+    let left = app.take_dropped_files();
+    assert_eq!(left.len(), 1, "left to the shell");
+    // What the shell does with it.
+    crate::dialogs::open_path(&mut app, left[0].path());
+    assert!(app.imports.busy() && app.engine.session().sources.is_empty(), "it waits for a worker: nothing was read here");
+    drop_settle(&mut app, &ctx);
+    assert_eq!(app.imports.spawned, 1, "{}", app.ui.status);
+    let s = app.engine.session();
+    assert!(s.track(audio).unwrap().clips().is_empty(), "not on the track it was released over");
+    let sound: Vec<_> = s.tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Audio).flat_map(|t| t.clips()).map(|c| c.start).collect();
+    assert_eq!(sound, vec![4_800], "{}", app.ui.status);
 }
 
 /// A file dropped on a track is not placed in another session opened before its audio was read, even when that
@@ -3357,6 +3602,65 @@ fn undoing_the_step_after_a_locate_keeps_the_first_rides_ending() {
     }
 }
 
+/// As for a locate: the points that close the ride where Fast Forward or a marker recall leaves it
+/// are in the undo step before the move.
+#[test]
+fn undoing_the_step_after_a_move_keeps_the_first_rides_ending() {
+    for (mode, recall) in [("latch", false), ("touch", false), ("latch", true), ("touch", true)] {
+        let case = if recall { format!("{mode}, marker recall") } else { format!("{mode}, fast forward") };
+        let (mut app, kick, sec) = kick_ride(mode);
+        app.run("markers.add", json!({"number": 99, "at": sec * 7})).unwrap();
+        let steps = app.engine.undo_history().len();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 3 s
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 40); // to 5 s
+        if mode == "latch" {
+            let_go(&mut app);
+        }
+        let left = app.engine.transport.position;
+        if recall {
+            app.run("markers.recall", json!({"number": 99})).unwrap();
+        } else {
+            app.run("transport.fast_forward", json!({"seconds": 2})).unwrap();
+        }
+        play_frames(&mut app, 10); // the ride goes on from the new place, to 7.5 s
+        let_go(&mut app);
+        play_frames(&mut app, 2);
+        stop_pass(&mut app);
+        assert_eq!(app.engine.undo_history().len(), steps + 2, "{case}: one undo step each side of the move");
+        app.run("edit.undo", json!({})).unwrap();
+        let (held, back) = (kick_volume(&app, left - 1), kick_volume(&app, left));
+        assert!((held - -30.0).abs() < 0.5, "{case}: the first ride holds to where the playhead left ({held})");
+        assert!((back - -10.0).abs() < 0.5, "{case}: and steps back there, not into a slope ({back})");
+    }
+}
+
+/// Fast Forward ends a record pass and stops: a fader ride made during the pass ends where the
+/// playhead left, and nothing is written over the stretch that was skipped.
+#[test]
+fn a_ride_ends_where_fast_forward_ends_the_record_pass() {
+    for mode in ["latch", "touch"] {
+        let (mut app, kick, sec) = kick_ride(mode);
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 3 s
+        app.engine.transport.recording = true;
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 40); // to 5 s
+        let left = app.engine.transport.position;
+        app.run("transport.fast_forward", json!({"seconds": 2})).unwrap();
+        app.handle_transport(0.0);
+        app.write_automation();
+        assert!(!app.is_playing() && !app.engine.transport.recording, "{mode}: the pass ends and the transport stops");
+        assert_eq!(app.position(), left + 2 * sec, "{mode}");
+        let (held, skipped) = (kick_volume(&app, left - 1), kick_volume(&app, left + sec));
+        assert!((held - -30.0).abs() < 0.5, "{mode}: the ride holds to where the playhead left ({held})");
+        assert!((skipped - -10.0).abs() < 0.5, "{mode}: the skipped stretch keeps its curve ({skipped})");
+    }
+}
+
 /// A locate right after a writing frame: the ride holds its value to the sample before the playhead
 /// leaves and steps back there, instead of ramping back from the write before.
 #[test]
@@ -3443,6 +3747,44 @@ fn a_locate_back_while_touch_is_held_or_in_write_keeps_the_ride() {
         assert!((v - fader).abs() < 1e-3, "write: {v} at {at} instead of the fader's {fader}");
     }
     assert_eq!(app.engine.session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
+}
+
+/// Writing on from another place, after a locate or a loop wrap, leaves what plays before that place
+/// as it was: nobody heard it, and nothing was written over it.
+#[test]
+fn a_write_pass_leaves_the_curve_before_a_landing_point_alone() {
+    for jump_to in [1, 12] {
+        let (mut app, _, sec) = kick_ride("write");
+        app.run("transport.locate", json!({"at": 3 * sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 5 s
+        let skipped = [sec / 2, sec * 9 / 10, 10 * sec, sec * 119 / 10];
+        let before = skipped.map(|at| kick_volume(&app, at));
+        app.run("transport.locate", json!({"at": jump_to * sec})).unwrap();
+        play_frames(&mut app, 20);
+        stop_pass(&mut app);
+        for (at, was) in skipped.into_iter().zip(before).filter(|(at, _)| *at < jump_to * sec) {
+            let v = kick_volume(&app, at);
+            assert!((v - was).abs() < 0.1, "a locate to {jump_to} s: {v} at {at} instead of {was}");
+        }
+    }
+
+    // Switched to Write in the middle of a round: the next one starts before anything it wrote.
+    let (mut app, _, sec) = kick_ride("read");
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": 2 * sec, "end": 6 * sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20);
+    app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "write"})).unwrap();
+    play_frames(&mut app, 80); // past the wrap, 1 s into the second round
+    // The lane goes on being written in the second round: a level changed without a fader gesture is recorded.
+    app.run("mix.volume", json!({"track": "Kick", "db": -3.0})).unwrap();
+    play_frames(&mut app, 20);
+    stop_pass(&mut app);
+    let v = kick_volume(&app, sec * 19 / 10);
+    assert!((v - -10.0).abs() < 0.1, "a loop wrap: {v} before the loop instead of -10 dB");
+    let v = kick_volume(&app, sec * 7 / 2);
+    assert!((v - -3.0).abs() < 0.1, "a loop wrap: {v} written in the second round instead of -3 dB");
 }
 
 /// Latch on a fader and a send of one track, then a locate back and Stop: both lanes keep their
@@ -4004,6 +4346,35 @@ fn a_moved_plugin_takes_the_edit_its_editor_had_not_yet_handed_over() {
     assert_eq!(threshold, Some(-12.0));
 }
 
+/// Undo right after a knob was turned in a plugin's own editor, before the (throttled) poll took it, takes back that
+/// turn and not the step before it, and Redo turns the knob again.
+#[test]
+fn undo_takes_back_the_edit_a_plugin_editor_had_not_yet_handed_over() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("track.new", &json!({"count": 1, "name": "Vox"})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "compressor", "params": {"threshold": -30.0}})).unwrap();
+    e.execute("mix.volume", &json!({"track": "Vox", "db": -3.0})).unwrap();
+    let mut app = SoundApp::new(e, None, Services::default());
+    let vox = app.engine.session().track_by_name("Vox").unwrap().id;
+    let held = |app: &SoundApp| {
+        let mixer = &app.engine.session().track(vox).unwrap().mixer;
+        (mixer.inserts[0].as_ref().and_then(|i| i.params.get("threshold").copied()), mixer.volume_db)
+    };
+    let before = held(&app);
+    let reports = Rc::new(RefCell::new(vec![(vox, 0, "threshold".to_string(), -12.0)]));
+    let (latest, polls, captures) = (Rc::new(Cell::new(1u8)), Rc::new(Cell::new(0)), Rc::new(RefCell::new(Vec::new())));
+    app.editor_poll_fixture = Some(poll_fixture(&reports, &latest, &polls, &captures));
+    app.editor_poll_due = false;
+    app.run("edit.undo", json!({})).unwrap();
+    app.editor_poll_due = true;
+    app.apply_editor_edits();
+    assert_eq!(held(&app), before, "only the knob went back");
+    app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(held(&app), (Some(-12.0), before.1), "Redo is still there");
+}
+
 /// A window queued to open on a slot once the player has its new plugin opens only for that
 /// plugin: an Undo, or another plugin given the slot, before it opens drops it.
 #[test]
@@ -4141,4 +4512,63 @@ fn exporting_tracks_as_a_session_stores_the_plugins_settings_first() {
         |e: &soundcraft_engine::Engine| e.session().track(keys).and_then(|t| t.instrument.as_ref()).and_then(|i| i.params.get("cutoff").copied());
     assert_eq!(cutoff(&part), Some(440.0));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Send To picks the folder itself, so the status line says where the score went.
+#[test]
+fn sending_the_score_says_where_the_file_is() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let path = std::env::temp_dir().join(format!("soundcraft-ui-send-score-{}.musicxml", std::process::id()));
+    app.run("file.send_to_sibelius", json!({"path": path, "replace": true})).unwrap();
+    assert!(app.ui.status.contains(path.to_str().unwrap()), "{}", app.ui.status);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Recover replaces the open session only once its unsaved changes are in an autosave.
+#[test]
+fn recover_keeps_the_open_session_when_its_changes_can_not_be_autosaved() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Autosave");
+    let edited = |name: &str| {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono", "name": name})).unwrap();
+        app
+    };
+    let has = |app: &SoundApp, name: &str| app.engine.session().track_by_name(name).is_some();
+    let mut earlier = edited("Earlier");
+    earlier.autosave_dir = Some(root.clone());
+    earlier.close_autosave();
+    let left = soundcraft_engine::autosave::leftovers(&root);
+    assert_eq!(left.len(), 1, "{left:?}");
+
+    let mut app = edited("Mine");
+    let blocked = dir.path().join("a file, not a folder");
+    std::fs::write(&blocked, b"x").unwrap();
+    app.autosave_dir = Some(blocked);
+    app.recover(&left[0]);
+    assert!(has(&app, "Mine") && !has(&app, "Earlier"), "{}", app.ui.status);
+    assert!(app.ui.status.contains("nothing was recovered"), "{}", app.ui.status);
+    assert_eq!(soundcraft_engine::autosave::leftovers(&root).len(), 1, "the work to recover is still there");
+    assert_eq!(app.leftovers, left, "and it is offered again");
+    // The autosave isn't tried again by itself: another failure would take the place of what to do now.
+    // (longer than the autosaver waits between two writes)
+    let refused = app.ui.status.clone();
+    for _ in 0..30 {
+        app.autosave_changes();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(app.ui.status, refused);
+
+    let mut app = edited("Mine");
+    let other = dir.path().join("Other");
+    app.autosave_dir = Some(other.clone());
+    app.recover(&left[0]);
+    assert!(has(&app, "Earlier"), "{}", app.ui.status);
+    drop(app);
+    let kept = soundcraft_engine::autosave::leftovers(&other);
+    let mine = kept.iter().any(|l| {
+        let mut next = soundcraft_engine::Engine::default();
+        soundcraft_engine::autosave::recover_with_status(&mut next, l).is_ok() && next.session().track_by_name("Mine").is_some()
+    });
+    assert!(mine, "{kept:?}");
 }

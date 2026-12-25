@@ -21,6 +21,7 @@ mod strip_silence;
 #[cfg(test)]
 use audiosuite::SPEED_RAMP_CHOICES;
 use audiosuite::audiosuite_window;
+pub(crate) use files::ask_before_replacing;
 pub(crate) use files::opened;
 pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, run_or_ask, takes_path, unicode};
 use files::{OPEN_PENDING, default_dir, open_pending_session, path_dialog, templates_folder};
@@ -29,6 +30,8 @@ pub use strip_silence::{StripRects, strip_silence_rectangles};
 
 pub mod new_tracks;
 pub mod ops_windows;
+pub mod plugin_crash;
+pub mod position_forms;
 pub(super) mod recent;
 pub mod recovery;
 mod rename_forms;
@@ -127,6 +130,14 @@ pub enum Dialog {
     Fades {
         shape: String,
     },
+    // Clip › Elastic Properties: the audio clips it is for and their ratio, None while they differ. `opened` is the ratio
+    // it opened with, `refused` the last one the command turned down, with the reason.
+    Elastic {
+        clips: Vec<ClipId>,
+        ratio: Option<f64>,
+        opened: Option<f64>,
+        refused: Option<(f64, String)>,
+    },
     StripSilence {
         threshold: f64,
         min_ms: f64,
@@ -166,6 +177,8 @@ pub enum Dialog {
         opened: (&'static str, [bool; 8]),
         document_epoch: u64,
     },
+    // Setup › Current Timecode Position…, Current Feet+Frames Position… and Video Sync Offset….
+    Position(position_forms::PositionForm),
     // Clip › Loop…: `length` is typed in `format`, measured from `start` (the first selected clip's).
     // `filled` is the text the field opened with and the exact length it stands for.
     Loop {
@@ -279,6 +292,8 @@ pub struct Dialogs {
     after_save: Option<(String, Value)>,
     /// Import Audio's choice to link its file instead of copying it.
     link_audio: bool,
+    /// The bit depth Export Clips as Files writes.
+    pub clip_bit_depth: String,
     /// The Media Folder Import Audio copies its file to, instead of into the session.
     import_folder: Option<std::path::PathBuf>,
     /// A session the browser read while the open one had changes, waiting for `SaveChanges`.
@@ -291,10 +306,14 @@ pub struct Dialogs {
     strip_rectangles: StripRectangles,
     /// True while a dialog was drawn on the previous frame.
     shown: bool,
+    /// Existing Bounce destination announced on the previous frame, if any.
+    bounce_replace_announced: Option<std::path::PathBuf>,
     /// The control that opened the dialog, which takes the keyboard focus back when it closes.
     return_focus: Option<egui::Id>,
     /// The group an open Create Group dialog copies: its OK makes the copy, with the group's other settings.
     duplicate_of: Option<GroupId>,
+    /// The reason a ratio was refused, as Elastic Properties put it on the status line (see [`forget_refusal`]).
+    refusal: Option<String>,
     /// The layer of the floating window drawn last frame, so the shortcuts can tell its own
     /// controls from the rest of the app's.
     pub(crate) floating_layer: Option<egui::LayerId>,
@@ -312,6 +331,9 @@ pub struct Dialogs {
     turned_down: Option<craft_ui::dialog::DialogId>,
     /// Set once the hosted form closes on the host (a client's OK or Cancel), which can be before the app's next pass.
     hosted_closed: setup_forms::Closed,
+    /// The position form whose value its command refused, with the reason as the status line says it, which goes with
+    /// the form.
+    refused: Option<(setup_forms::Hosted, String)>,
     /// The forms closed on the dialog host whose results are still to be taken.
     closing: Vec<craft_ui::dialog::DialogId>,
     /// The open dialog was set again in the place of the hosted form while that form was still open, so the form stays
@@ -353,6 +375,7 @@ impl Dialogs {
             Dialog::TempoChange { .. } => "tempo_change",
             Dialog::Spot(_) => "spot",
             Dialog::Fades { .. } => "fades",
+            Dialog::Elastic { .. } => "elastic_properties",
             Dialog::StripSilence { .. } => "strip_silence",
             Dialog::StripSilenceRename { .. } => "strip_silence_rename",
             Dialog::AutoRename { .. } => "auto_rename",
@@ -360,6 +383,7 @@ impl Dialogs {
             Dialog::Group { id: Some(_), .. } => "modify_group",
             Dialog::Session { .. } => "session",
             Dialog::MidiInputFilter { .. } => "midi_input_filter",
+            Dialog::Position(p) => p.name(),
             Dialog::Loop { .. } => "clip_looping",
             Dialog::ScoreSetup { .. } => "score_setup",
             Dialog::SaveChanges { .. } => "save_changes",
@@ -379,7 +403,7 @@ impl Dialogs {
     }
 
     /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
-    /// session can reuse those ids for other objects.
+    /// session can reuse those ids for other objects, or a reading of the old session.
     pub(crate) fn session_replaced(&mut self, document_epoch: u64) {
         self.document_epoch = document_epoch;
         self.ids_epoch = self.ids_epoch.wrapping_add(1);
@@ -396,9 +420,11 @@ impl Dialogs {
                     | Dialog::DeleteTracks { .. }
                     | Dialog::DeletePlaylists { .. }
                     | Dialog::AutoRename { .. }
+                    | Dialog::Elastic { .. }
                     | Dialog::Spot(_)
                     | Dialog::Group { .. }
                     | Dialog::MidiInputFilter { .. }
+                    | Dialog::Position(_)
             )
         ) {
             self.open = None;
@@ -519,6 +545,7 @@ impl Dialogs {
                     | Dialog::RenameClip { .. }
                     | Dialog::ClipGain { .. }
                     | Dialog::AutoRename { .. }
+                    | Dialog::Elastic { .. }
             )
         ) {
             self.open = None;
@@ -563,7 +590,8 @@ impl Dialogs {
     /// duplicated meanwhile brings a plugin that plays the same file). Clips and files a command took away leave its
     /// lists, so Remove sends only ids that are still there, and the question closes when none is left. The plugins the
     /// question was asked about change only with its words, so a command that puts other plugins under the same words
-    /// still makes Remove ask again.
+    /// still makes Remove ask again. Elastic Properties closes when a clip it is for is gone, as OK would pass over that
+    /// one without a word; with all of them there, it takes a refused ratio again: they may have room for it now.
     pub(crate) fn session_changed(&mut self, s: &Session) {
         match &mut self.open {
             Some(Dialog::MemoryLocation(l)) => l.recheck(s),
@@ -585,6 +613,12 @@ impl Dialogs {
                     }
                 }
             }
+            Some(Dialog::Elastic { clips, refused, .. }) => {
+                *refused = None;
+                if clips.iter().any(|id| audio_clip(s, *id).is_none()) {
+                    self.open = None;
+                }
+            }
             _ => {}
         }
     }
@@ -597,6 +631,31 @@ impl Dialogs {
         let names = first.auto_name.and_then(|k| s.auto_names.get(&k)).map_or_else(StripNames::default, StripNames::from);
         self.set(Dialog::AutoRename { clips, names });
         true
+    }
+
+    /// Clip › Elastic Properties for the audio clips among the selected ones, filled in with their ratio when they share
+    /// one. False when there is no audio clip.
+    fn open_elastic(&mut self, e: &Engine) -> bool {
+        let ids = soundcraft_engine::cmd::clip_ids_param(e, &json!({}));
+        let (clips, ratios): (Vec<_>, Vec<_>) =
+            ids.into_iter().filter_map(|id| Some((id, soundcraft_engine::cmd::elastic_ratio(e.session(), id)?))).unzip();
+        let Some(&first) = ratios.first() else { return false };
+        let ratio = ratios.iter().all(|r| (r - first).abs() < 1e-9).then_some(first);
+        self.set(Dialog::Elastic { clips, ratio, opened: ratio, refused: None });
+        true
+    }
+
+    /// Whether the save that is asked for is the one before quitting.
+    pub(crate) fn saves_to_quit(&self) -> bool {
+        self.after_save.as_ref().is_some_and(|(id, _)| id == "app.quit")
+    }
+
+    /// Closes the question about saving that `id` waits for, and lets go of `id`.
+    pub(crate) fn drop_question(&mut self, id: &str) {
+        if matches!(&self.open, Some(Dialog::SaveChanges { then }) if then.0 == id) {
+            self.open = None;
+        }
+        self.after_save.take_if(|(then, _)| then == id);
     }
 
     /// Open the dialog for a command; false when it opens none: the command has no dialog, or nothing to show in it, or
@@ -712,6 +771,7 @@ impl Dialogs {
                 Dialog::ScoreSetup { title: s.title, composer: s.composer, bars_per_system: s.bars_per_system, show_track_names: s.show_track_names }
             }
             "clip.auto_rename" => return self.open_auto_rename(e, e.session().edit.selected_clips.clone()),
+            "clip.elastic_properties" => return self.open_elastic(e),
             "clip.rename" => {
                 let target = soundcraft_engine::cmd::clip_ids_param(e, &json!({})).first().and_then(|id| e.session().find_clip(*id));
                 let Some((_, clip)) = target else { return false };
@@ -726,8 +786,11 @@ impl Dialogs {
                 let length = soundcraft_time::format_length(clip.start, exact, format, s.sample_rate, &s.tempo, s.frame_rate);
                 Dialog::Loop { by: LoopBy::Count, count: 4, length: length.clone(), format, start: clip.start, filled: (length, exact) }
             }
-            _ => match path_dialog(id, &home, &name) {
-                Some(d) => d,
+            _ => match position_forms::open(e.session(), id, self.document_epoch).or_else(|| path_dialog(id, &home, &name)) {
+                Some(d) => {
+                    self.clip_bit_depth = "24".into();
+                    d
+                }
                 None => return false,
             },
         };
@@ -908,6 +971,15 @@ fn import_folder(_: &mut SoundApp, _: &mut egui::Ui) -> Option<std::path::PathBu
     None
 }
 
+fn bit_depth_combo(ui: &mut egui::Ui, bit_depth: &mut String) {
+    let selected = crate::localized_format!("{b}-bit", b = bit_depth);
+    egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(selected).show_ui(ui, |ui| {
+        for b in ["16", "24", "32f"] {
+            ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
+        }
+    });
+}
+
 /// The path prompt's form; the command to run once it is confirmed.
 fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut String, key: &str, enter: bool) -> Option<(String, Value)> {
     let label = if key == "dir" { crate::localization::text("Folder path") } else { crate::localization::text("File path") };
@@ -922,6 +994,10 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
         } else if let Some(folder) = import_folder(app, ui) {
             params["media_folder"] = json!(folder);
         }
+    }
+    if cmd == "file.export_clips" {
+        bit_depth_combo(ui, &mut app.dialogs.clip_bit_depth);
+        params["bit_depth"] = json!(app.dialogs.clip_bit_depth);
     }
     let mut picked = None;
     // Import Audio picks several files at once; every other open dialog takes one.
@@ -951,6 +1027,7 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
             | "session.save_copy"
             | "session.save_template"
             | "file.export_selected_tracks_as_session"
+            | "file.export_session_text"
             | "file.export_sibelius"
             | "file.print_score"
             | "file.export_clip_groups"
@@ -1054,26 +1131,30 @@ fn strip_silence_form(
 
 /// Puts what a dialog's command did on the status line, where its result says more than "done".
 fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
-    let names = |key: &str| {
-        let names = v[key].as_array().map(|m| m.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-        (!names.is_empty()).then_some(names)
-    };
     if cmd == "file.export_clips" {
-        app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
-    } else if let Some(names) = names("incomplete_samples") {
-        // A preset saved without its sampler's audio says so, rather than look complete.
-        app.ui.say(crate::localized_format!("Saved without the sampler's sample, which has no audio in this session: {}", names));
-    } else if v["unverified_sample"] == true {
-        // A preset older than its sample's description can't say which audio it was.
-        app.ui.say(
-            crate::localization::text(
-                "This preset was saved before presets recorded their sample, so the Sampler loads without it: load the sample again",
+        let dir = v["dir"].as_str().unwrap_or_default();
+        app.ui.say(if v["clipped"].as_u64().unwrap_or(0) == 0 {
+            crate::localized_format!("Exported {} clip(s) to {}", v["written"], dir)
+        } else {
+            crate::localized_format!(
+                "Exported {} clip(s) to {}. Cut off at full scale: {}. Choose 32f-bit to keep the level.",
+                v["written"],
+                dir,
+                v["clipped"]
             )
-            .to_string(),
-        );
-    } else if let Some(names) = names("missing_samples") {
-        // A preset whose sampler sample isn't in this session says which to load again.
-        app.ui.say(crate::localized_format!("The sampler's sample isn't in this session: load {} again", names));
+        });
+    } else if (v["incomplete_samples"].is_array() || v["missing_samples"].is_array())
+        && let Some(warning) = v["warning"].as_str()
+    {
+        // A track preset saved or loaded without audio one of its plugins plays (the Sampler's
+        // sample, an IR Reverb's impulse response) says which, rather than look complete.
+        app.ui.say(crate::localization::error_text(warning));
+    } else if cmd == "clip.elastic_properties" {
+        match v["skipped"].as_u64().unwrap_or(0) {
+            0 => {}
+            1 => app.ui.say(crate::localized_format!("1 clip was not stretched: its audio file is missing")),
+            n => app.ui.say(crate::localized_format!("{n} clips were not stretched: their audio files are missing", n = n)),
+        }
     }
 }
 
@@ -1154,6 +1235,7 @@ fn show_clip_gain(
 /// With no dialog open, forget the last one and give the keyboard focus back to the control that opened it.
 fn no_dialog_open(app: &mut SoundApp, ctx: &egui::Context) {
     app.dialogs.shown = false;
+    app.dialogs.bounce_replace_announced = None;
     app.dialogs.duplicate_of = None;
     if let Some(opener) = app.dialogs.return_focus.take() {
         ctx.memory_mut(|m| m.request_focus(opener));
@@ -1213,12 +1295,14 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::Spot(spot) if spot.copies() => "Spot Copy",
         Dialog::Spot(_) => "Spot",
         Dialog::Fades { .. } => "Fades",
+        Dialog::Elastic { .. } => "Elastic Properties",
         Dialog::StripSilence { .. } => "Strip Silence",
         Dialog::StripSilenceRename { .. } | Dialog::AutoRename { .. } => "Rename Selected Clips",
         Dialog::Group { id: None, .. } => "Create Group",
         Dialog::Group { id: Some(_), .. } => "Modify Group",
         Dialog::Session { .. } => "Session Setup",
         Dialog::MidiInputFilter { .. } => "MIDI Input Filter",
+        Dialog::Position(p) => p.title(),
         Dialog::Loop { .. } => "Clip Looping",
         Dialog::ScoreSetup { .. } => "Score Setup",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
@@ -1238,6 +1322,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     setup_forms::finish(app);
     setup_forms::close_stale(app);
+    forget_refusal(app, ctx);
     let Some(mut d) = app.dialogs.open.take() else {
         no_dialog_open(app, ctx);
         return;
@@ -1245,6 +1330,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     // On the first frame a dialog is drawn, clear the keyboard focus a widget outside it may still hold, and ignore Enter:
     // an Enter in that frame is the one that opened the dialog from a menu item or the command palette.
     let first_frame = !std::mem::replace(&mut app.dialogs.shown, true);
+    if first_frame || !matches!(d, Dialog::Bounce { .. }) {
+        app.dialogs.bounce_replace_announced = None;
+    }
     if first_frame {
         ctx.memory_mut(|m| {
             m.stop_text_input();
@@ -1323,11 +1411,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                                 ui.selectable_value(format, f, f.container().name());
                             }
                         });
-                        egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(format!("{bit_depth}-bit")).show_ui(ui, |ui| {
-                            for b in ["16", "24", "32f"] {
-                                ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
-                            }
-                        });
+                        bit_depth_combo(ui, bit_depth);
                     });
                     ui.horizontal(|ui| {
                         let label = ui.label(crate::localization::text("Sample Rate"));
@@ -1352,8 +1436,17 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     );
                     let p = bounce_path(path, *format);
                     let replace = !cfg!(target_arch = "wasm32") && std::fs::symlink_metadata(&p).is_ok();
+                    // A change away from focus (including editing the path) must be heard, not just painted.
+                    let previous = &mut app.dialogs.bounce_replace_announced;
                     if replace {
-                        ui.label(crate::localized_format!("“{}” already exists. Do you want to replace it?", p.file_name().unwrap_or_default().to_string_lossy()));
+                        let warning = crate::localized_format!("“{}” already exists. Do you want to replace it?", p.file_name().unwrap_or_default().to_string_lossy());
+                        if previous.as_ref() != Some(&p) {
+                            announce(ctx, warning.clone(), Politeness::Polite);
+                            *previous = Some(p.clone());
+                        }
+                        ui.label(warning);
+                    } else if previous.take().is_some() {
+                        announce(ctx, crate::localization::text("Bounce is available."), Politeness::Polite);
                     }
                     if buttons(ui, if replace { "Replace" } else { "Bounce" }, enter && !replace) {
                         let mut params = json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f", "replace": replace});
@@ -1426,7 +1519,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         } else {
                             // Something replaced the named tracks while the question was open: delete nothing.
                             keep = false;
-                            app.ui.status = crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned();
+                            app.ui.say(crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned());
                         }
                     }
                 }
@@ -1464,8 +1557,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 Dialog::Number { .. }
                 | Dialog::TempoChange { .. }
                 | Dialog::Fades { .. }
+                | Dialog::Elastic { .. }
                 | Dialog::Session { .. }
                 | Dialog::MidiInputFilter { .. }
+                | Dialog::Position(_)
                 | Dialog::ScoreSetup { .. }
                 | Dialog::NewSession { .. }
                 | Dialog::MemoryLocation(_)
@@ -1555,6 +1650,14 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 Dialog::SaveChanges { then } => {
                     let name = &app.engine.session().name;
                     let revert = then.0 == "session.revert";
+                    // Discarding here is the whole point: carry `replace: true` so `session.open` doesn't refuse it (#2027).
+                    let discard = || {
+                        let mut params = then.1.clone();
+                        if let (true, Value::Object(map)) = (then.0 == "session.open", &mut params) {
+                            map.insert("replace".into(), json!(true));
+                        }
+                        (then.0.clone(), params)
+                    };
                     if revert || cfg!(target_arch = "wasm32") {
                         let (question, ok) = if revert {
                             (crate::localized_format!("Revert “{name}” to its last saved version?", name = name), "Revert")
@@ -1563,14 +1666,14 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         };
                         ui.label(crate::localized_format!("{question} Your changes will be lost.", question = question));
                         if buttons(ui, ok, false) {
-                            action = Some(then.clone());
+                            action = Some(discard());
                         }
                     } else {
                         ui.label(crate::localized_format!("Save changes to “{name}” before closing?", name = name));
                         ui.separator();
                         ui.horizontal(|ui| {
                             if ui.button(crate::localization::text("Don't Save")).clicked() {
-                                action = Some(then.clone());
+                                action = Some(discard());
                             }
                             if buttons(ui, "Save", enter) {
                                 save_first = Some(then.clone());
@@ -1598,6 +1701,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.dialogs.pending_session = None;
         ctx.memory_mut(|m| m.data.remove::<bool>(egui::Id::unique("dlg_cancel")));
     }
+    cancel_opening_for_quit(app, &d, action.is_some());
     if let Some(strip) = rename_from
         && keep
     {
@@ -1626,8 +1730,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.dialogs.after_save = Some(then);
     }
     if let Some(params) = bounce_params {
-        keep = false;
-        crate::bounce::start(app, &params);
+        keep = !crate::bounce::start(app, &params);
     }
     if let Some((cmd, params)) = &action
         && !confirmed
@@ -1638,14 +1741,14 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
-        keep = run_dialog_action(app, &d, &cmd, params);
+        keep = run_dialog_action(app, &mut d, &cmd, params);
     }
-    if saving
-        && let Some((then, params)) = app.dialogs.after_save.take()
-        && !app.engine.is_dirty()
-        && let Err(e) = run_then(app, &then, params)
-    {
-        app.ui.status = crate::localization::error_text(&e);
+    // A publication began before the save: it is refused, so what waited on it is dropped. Say so.
+    if saving && crate::bounce::publishing(app) && app.dialogs.after_save.take().is_some() {
+        app.ui.say(crate::localization::text("Wait for the bounce to finish publishing: nothing was saved and the session stays open").to_owned());
+    }
+    if saving {
+        run_after_save(app);
     }
     if keep {
         app.dialogs.open = Some(d);
@@ -1654,19 +1757,67 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         ctx.memory_mut(|m| m.data.remove::<String>(attribute_preset_outcome_key()));
     }
     setup_forms::close_stale(app);
+    forget_refusal(app, ctx);
+}
+
+/// Takes the reason a ratio was refused off the status line once its dialog is gone: it closed, also by Undo or another
+/// session, or another took its place.
+fn forget_refusal(app: &mut SoundApp, ctx: &egui::Context) {
+    if matches!(app.dialogs.open, Some(Dialog::Elastic { refused: Some(_), .. })) {
+        return;
+    }
+    if app.dialogs.refusal.take().is_some_and(|why| why == app.ui.status) {
+        app.ui.status.clear();
+        // The status line was drawn before the dialogs.
+        ctx.request_repaint();
+    }
+}
+
+/// Quitting without saving: the session still being read isn't opened. (Save can still be backed out of.)
+fn cancel_opening_for_quit(app: &mut SoundApp, d: &Dialog, answered: bool) {
+    if answered && matches!(d, Dialog::SaveChanges { then } if then.0 == "app.quit") {
+        crate::opening::cancel(app);
+    }
+}
+
+/// Carries on with what waited on a save, once the save worked.
+fn run_after_save(app: &mut SoundApp) {
+    if let Some((then, params)) = app.dialogs.after_save.take()
+        && !app.engine.is_dirty()
+    {
+        if then == "app.quit" {
+            crate::opening::cancel(app);
+        }
+        if let Err(e) = run_then(app, &then, params, true) {
+            app.ui.status = crate::localization::error_text(&e);
+        }
+    }
 }
 
 /// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open.
-fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -> bool {
+fn run_dialog_action(app: &mut SoundApp, d: &mut Dialog, cmd: &str, params: Value) -> bool {
     if cmd == "file.import_audio" {
         // Decoded in the background so a long file doesn't freeze the app (#597).
         crate::import::start(app, params);
         return d.floats();
     }
-    match run_then(app, cmd, params) {
+    if cmd == "file.import_video" {
+        // Read, and its soundtrack decoded, in the background too (#2252).
+        crate::import::start_video(app, params);
+        return d.floats();
+    }
+    match run_then(app, cmd, params, matches!(d, Dialog::SaveChanges { .. })) {
         Ok(v) => report(app, cmd, &v),
         Err(e) => {
             app.ui.status = crate::localization::error_text(&e);
+            // Elastic Properties stays open too, with the reason under its field: the clips can't be stretched that far.
+            if let Dialog::Elastic { ratio: Some(ratio), refused, .. } = d {
+                let why = crate::mix_window::drop_notice::reason(&e);
+                app.ui.say(why.clone());
+                app.dialogs.refusal = Some(why.clone());
+                *refused = Some((*ratio, why));
+                return true;
+            }
             // A floating window (Strip Silence) stays open as it does on success, so the selection or settings can be
             // corrected. A group the command refuses (a name already in use) keeps its form, so what was typed and
             // ticked can be corrected instead of entered again.
@@ -1691,13 +1842,19 @@ fn number_params(cmd: &str, key: &str, value: f64) -> Value {
     if key == "by_seconds" { json!({"by": {"seconds": value}}) } else { json!({key: value}) }
 }
 
-/// Runs a dialog's command, or what `SaveChanges` carries on with.
-fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, String> {
+/// Runs a dialog's command, or what `SaveChanges` carries on with (`answering`).
+fn run_then(app: &mut SoundApp, cmd: &str, params: Value, answering: bool) -> Result<Value, String> {
     if cmd == OPEN_PENDING {
         open_pending_session(app);
         return Ok(Value::Null);
     }
-    app.run(cmd, params)
+    // Save Changes can be answered after a publication began: the quit waits for it, like a window close.
+    if cmd == "app.quit" && crate::bounce::defer_close(app) {
+        // Don't Save was the answer: the quit that follows the write doesn't ask again.
+        app.bounce_close_decided = true;
+        return Ok(Value::Null);
+    }
+    if answering { crate::opening::answer(app, cmd, params) } else { crate::opening::run(app, cmd, params) }
 }
 
 /// Cancel/OK row; returns true when OK was pressed (or Enter).
@@ -1839,7 +1996,7 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
         ui.ctx().memory_mut(|m| m.data.remove::<Vec<String>>(list_key));
     }
     if let Some(n) = chosen {
-        match app.run("track.group_attributes_load_preset", json!({"path": dir.join(format!("{n}.json")).to_string_lossy()})) {
+        match app.run_quietly("track.group_attributes_load_preset", json!({"path": dir.join(format!("{n}.json")).to_string_lossy()})) {
             Ok(v) => {
                 let loaded: Vec<&str> = v["attributes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 for (flag, on) in flags.iter_mut().zip(attribute_flags(&loaded)) {
@@ -1852,8 +2009,7 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
                 });
             }
             Err(err) => {
-                app.ui.status = crate::localization::error_text(&err);
-                let said = crate::localization::text("Could not load the preset").to_owned();
+                let said = format!("{}: {}", crate::localization::text("Could not load the preset"), crate::localization::error_text(&err));
                 ui.ctx().memory_mut(|m| m.data.insert_temp(outcome_key, said));
             }
         }
@@ -2331,6 +2487,31 @@ mod tests {
         assert_eq!(app.engine.session().tracks.len(), tracks);
     }
 
+    /// Don't Save, answered while the mix is being written, quits once it is written: the question is not asked again.
+    #[test]
+    fn dont_save_answered_during_publication_quits_without_asking_again() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.run("track.new", json!({})).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        crate::bounce::start(&mut app, &json!({"path": dir.path().join("Mix.wav"), "start": 0, "end": 1024}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !app.bounce.as_ref().is_some_and(|job| job.is_publishing()) {
+            assert!(app.bounce.is_some() && std::time::Instant::now() < deadline, "{}", app.ui.status);
+            crate::bounce::step(&mut app, &ctx);
+        }
+        assert!(run_then(&mut app, "app.quit", json!({}), false).is_ok());
+        assert!(!app.quit_requested, "the quit waits for the write");
+        let mut closed = false;
+        while app.bounce.is_some() {
+            assert!(std::time::Instant::now() < deadline, "{}", app.ui.status);
+            let out = ctx.run_logic(&egui::RawInput::default(), |ctx| crate::bounce::step(&mut app, ctx));
+            closed |= out.viewport_commands.get(&egui::ViewportId::ROOT).is_some_and(|v| v.iter().any(|c| matches!(c, egui::ViewportCommand::Close)));
+        }
+        assert!(closed, "the close was not sent after the write");
+        assert!(app.quit_requested, "the answer was ignored: the window would ask again");
+    }
+
     /// Windows and Linux chords cover every editable field and row action.
     #[test]
     fn new_tracks_windows_and_linux_chords_cover_every_field_and_row_action() {
@@ -2454,7 +2635,9 @@ mod tests {
     #[test]
     fn a_command_with_nothing_to_ask_about_keeps_the_pending_save_action() {
         let e = Engine::default();
-        for id in ["track.playlist_delete_unused", "track.delete", "clip.clear", "clip.rename", "clip.loop", "clip.auto_rename"] {
+        for id in
+            ["track.playlist_delete_unused", "track.delete", "clip.clear", "clip.rename", "clip.loop", "clip.auto_rename", "clip.elastic_properties"]
+        {
             let mut d = Dialogs { after_save: Some(("app.quit".into(), json!({}))), ..Dialogs::default() };
             assert!(!d.open_for_command(&e, id), "{id}");
             assert!(d.after_save.is_some(), "{id}");
@@ -2747,6 +2930,16 @@ mod tests {
         e.execute("track.duplicate", &json!({"track": keys.0})).unwrap();
         d.session_changed(e.session());
         assert!(message(&d).contains(" These plugins lose the audio they play: Sampler on Keys, Sampler on "), "{}", message(&d));
+    }
+
+    #[test]
+    fn elastic_properties_closes_when_a_clip_it_is_for_is_removed() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let clips = ["Pad", "Bass"].map(|t| app.engine.session().track_by_name(t).unwrap().clips()[0].id);
+        app.run("edit.select", json!({"clips": clips})).unwrap();
+        assert!(app.dialogs.open_for_command(&app.engine, "clip.elastic_properties"));
+        app.run("edit.clear", json!({"clips": [clips[1]]})).unwrap();
+        assert_eq!(app.dialogs.open_name(), None);
     }
 
     #[test]
@@ -3238,6 +3431,32 @@ mod tests {
         assert!(app.engine.session().tracks.is_empty(), "then the track");
     }
 
+    /// The track's right-click menu greys out Delete and the other Track commands that wait for
+    /// the take, as the Track menu does, so Delete asks nothing it can't do; a command that keeps
+    /// the track stays available, and after Stop Delete comes back.
+    #[test]
+    fn the_track_menu_greys_out_what_waits_for_the_take() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        let keys = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(0.0);
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+        app.handle_transport(0.5);
+        let enabled = |app: &SoundApp, cmd: &str| crate::edit_window::track_menu_item_enabled(app, cmd, &[keys.0]);
+        for cmd in ["track.delete", "track.split_into_mono", "track.move_to_new_folder"] {
+            assert!(!enabled(&app, cmd), "{cmd}: greyed out during the pass");
+        }
+        assert!(enabled(&app, "track.hide"), "a command that keeps the track stays available");
+        assert!(app.engine.transport.recording);
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert!(enabled(&app, "track.delete"), "Delete comes back after Stop");
+    }
+
     /// A menu command that waits for the take, picked where its greyed-out item is not checked
     /// (Search, or `ui.menu.invoke` from the control port), is refused as its shortcut is: New
     /// Session and Open Session reach no save question, which would stop the take, and Track ›
@@ -3290,6 +3509,55 @@ mod tests {
         app.engine.transport.recording = false;
         assert!(open_or_refuse(&mut app, "track.new"));
         assert_eq!(app.dialogs.open_name(), Some("new_tracks"));
+    }
+
+    /// What leaves the session while a take is recording is refused with the reason, also without unsaved changes:
+    /// Quit in the window's own menu, closing the window, a dropped session file and one the browser read. No question
+    /// opens and the window stays. After Stop, Quit asks about the take (#3786).
+    #[test]
+    fn leaving_the_session_during_a_pass_is_refused_and_the_take_goes_on() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let close_window = |app: &mut SoundApp| {
+            let mut raw = egui::RawInput::default();
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            let mut out = ctx.run_ui(raw, |ui| app.close_path(ui.ctx()));
+            out.textures_delta.clear();
+            out.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::CancelClose)
+        };
+        for modified in [true, false] {
+            let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+            app.run("mix.record_arm", json!({"value": true})).unwrap();
+            let bytes = serde_json::to_vec(app.engine.session()).unwrap();
+            app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+            if !modified {
+                app.engine.mark_clean();
+            }
+            app.run("transport.record", json!({})).unwrap();
+            app.handle_transport(0.0);
+            app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+            app.handle_transport(0.5);
+            assert_eq!(app.engine.is_dirty(), modified);
+            for way in ["quit", "close", "drop", "browser"] {
+                app.ui.status.clear();
+                match way {
+                    "quit" => assert!(run_or_ask(&mut app, "app.quit", json!({})).is_err()),
+                    "close" => assert!(close_window(&mut app), "the window stays open"),
+                    "drop" => open_path(&mut app, std::path::Path::new("Other.scraft")),
+                    _ => open_session_bytes(&mut app, "Other.scraft".into(), bytes.clone()),
+                }
+                assert!(app.engine.transport.recording, "{way}: the take goes on");
+                assert!(app.dialogs.open.is_none() && !app.quit_requested && !app.opening.pending(), "{way}");
+                assert!(app.ui.status.contains("stop recording first"), "{way}: {}", app.ui.status);
+            }
+            app.run("transport.stop", json!({})).unwrap();
+            app.handle_transport(0.0);
+            assert_eq!(app.engine.session().tracks[0].clips().len(), 1, "the take is placed at Stop");
+            assert!(close_window(&mut app), "held open by the question");
+            assert!(matches!(app.dialogs.open, Some(Dialog::SaveChanges { .. })));
+        }
     }
 
     /// A shortcut for a command that waits for the take (New Session, Open Session, New Tracks) is
