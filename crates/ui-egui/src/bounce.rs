@@ -63,8 +63,15 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     // Control commands run before this slice, but their transport requests are applied later
-    // in the frame. Do not start a publication while a new take is about to be recorded.
-    if !publishing && app.engine.transport_requests.iter().any(|r| matches!(r, soundcraft_engine::TransportRequest::Record)) {
+    // in the frame. Do not start a publication while a new take is about to be recorded, whether the
+    // request is a plain Record or a RecordInto that Return to Zero made of it.
+    if !publishing
+        && app
+            .engine
+            .transport_requests
+            .iter()
+            .any(|r| matches!(r, soundcraft_engine::TransportRequest::Record | soundcraft_engine::TransportRequest::RecordInto(_)))
+    {
         app.bounce = None;
         app.ui.say(crate::localization::text("Finish or cancel the bounce before recording").to_owned());
         return;
@@ -92,10 +99,11 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
                 done.peak_db,
                 done.lufs
             );
+            let audio: Vec<(&str, &str)> = done.missing_audio.iter().map(|m| (m.audio.as_str(), m.track.as_str())).collect();
             let missing: Vec<(&str, &str)> = done.missing_plugins.iter().map(|m| (m.plugin.as_str(), m.track.as_str())).collect();
             let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();
             // First, so a narrow window doesn't cut it off.
-            let said = [missing_plugins(&missing), failed_plugins(&failed), Some(bounced)];
+            let said = [missing_audio(&audio), missing_plugins(&missing), failed_plugins(&failed), Some(bounced)];
             said.into_iter().flatten().collect::<Vec<_>>().join(" ")
         }
         Err(e) => crate::localization::error_text(&e.to_string()),
@@ -207,16 +215,44 @@ fn failed_plugins(failed: &[(&str, &str)]) -> Option<String> {
     }
 }
 
-/// Puts the plugins that a command's `reply` says are missing from what it rendered on the status line.
-pub(crate) fn explain_left_out_plugins(app: &mut SoundApp, reply: &Value) {
-    let named = |key: &str| -> Vec<(&str, &str)> {
-        let plugins = reply[key].as_array().into_iter().flatten();
-        plugins.filter_map(|p| Some((p["plugin"].as_str()?, p["track"].as_str()?))).collect()
+/// The status line about audio (each with its track) that a bounce was rendered without.
+fn missing_audio(missing: &[(&str, &str)]) -> Option<String> {
+    match missing {
+        [] => None,
+        [(name, track)] => Some(crate::localized_format!(
+            "The audio file of {name} on {track} is missing, so this was rendered without it.",
+            name = name,
+            track = track
+        )),
+        many => {
+            let named = many.iter().take(soundcraft_engine::io::NAMED_MISSING_AUDIO);
+            let names: Vec<String> = named.map(|(name, track)| crate::localized_format!("{name} on {track}", name = name, track = track)).collect();
+            let more = many.len().saturating_sub(names.len());
+            let mut names = names.join(", ");
+            if more > 0 {
+                names = crate::localized_format!("{names} and {count} more", names = names, count = more);
+            }
+            Some(crate::localized_format!(
+                "{count} audio files are missing, so this was rendered without them: {names}.",
+                count = many.len(),
+                names = names
+            ))
+        }
+    }
+}
+
+/// Puts what a command's `reply` says is missing from what it rendered on the status line.
+pub(crate) fn explain_what_is_missing(app: &mut SoundApp, reply: &Value) {
+    let listed = |list: &str, name: &str| -> Vec<(&str, &str)> {
+        let all = reply[list].as_array().into_iter().flatten();
+        all.filter_map(|x| Some((x[name].as_str()?, x["track"].as_str()?))).collect()
     };
-    let said = [missing_plugins(&named("missing_plugins")), failed_plugins(&named("failed_plugins"))];
-    let said: Vec<String> = said.into_iter().flatten().collect();
-    if !said.is_empty() {
-        app.ui.say(said.join(" "));
+    let audio = missing_audio(&listed("missing_audio", "audio"));
+    let missing = missing_plugins(&listed("missing_plugins", "plugin"));
+    let failed = failed_plugins(&listed("failed_plugins", "plugin"));
+    let status: Vec<String> = [audio, missing, failed].into_iter().flatten().collect();
+    if !status.is_empty() {
+        app.ui.say(status.join(" "));
     }
 }
 
