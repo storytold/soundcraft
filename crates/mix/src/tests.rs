@@ -6205,6 +6205,116 @@ fn an_input_up_to_a_punch_out_inside_a_block_does_not_wait_on_an_output_path() {
     }
 }
 
+/// A mono track hearing "In 1" (monitored, or armed and punched in over `punch` while recording)
+/// routed to `output`, on an engine with 4 device channels and delay compensation on.
+fn adv_listening_track(s: &mut Session, output: Route, punch: Option<Range>) -> (TrackId, MixEngine) {
+    s.edit.click = false;
+    s.edit.delay_compensation = true;
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let m = &mut s.track_mut(t).unwrap().mixer;
+    m.input = Route::Hardware("In 1".into());
+    m.output = output;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_hardware_channels(4);
+    match punch {
+        None => s.track_mut(t).unwrap().mixer.input_monitor = true,
+        Some(range) => {
+            s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+            s.track_mut(t).unwrap().mixer.record_arm = true;
+            eng.recording = true;
+            eng.punch = Some(range);
+        }
+    }
+    (t, eng)
+}
+
+/// Renders 4096 frames of `s`, the input carrying an impulse of 0.25 at each of `impulses`: the
+/// main mix's first channel, then each physical channel.
+fn adv_render(s: &Session, eng: &mut MixEngine, impulses: &[usize]) -> (Vec<f32>, Vec<Vec<f32>>) {
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let (mut main, mut physical) = (Vec::new(), vec![Vec::new(); 4]);
+    for pos in (0..4096).step_by(512) {
+        let mut input = vec![0.0f32; 512];
+        for &at in impulses.iter().filter(|&&at| (pos..pos + 512).contains(&at)) {
+            input[at - pos] = 0.25;
+        }
+        eng.input = vec![input];
+        eng.clear_hardware_output(512);
+        eng.render(s, pos as i64, 512, &mut out);
+        main.extend_from_slice(&out[0][..512]);
+        for (dst, src) in physical.iter_mut().zip(eng.hardware_output()) {
+            dst.extend_from_slice(&src[..512]);
+        }
+    }
+    (main, physical)
+}
+
+/// Punched in and out inside blocks (2 and 4), with impulses in the input frames of both split
+/// blocks and of the whole block between them; or monitored, with one impulse.
+const ADV_PUNCH: Range = Range { start: 1024 + 50, end: 2048 + 300 };
+fn adv_cases() -> [(Option<Range>, &'static [usize]); 2] {
+    [(None, &[1100]), (Some(ADV_PUNCH), &[1100, 1600, 2100])]
+}
+
+/// A monitored input routed to a cue path and sent through an aux with a look-ahead that returns
+/// there: the dry signal is heard at once and the return comes later by the aux's latency, like
+/// extra pre-delay on the effect (a known limit: the input does not wait for an aux it feeds). The
+/// same on the main mix. Also for an input punched in and out inside blocks: each copy once,
+/// nothing else, nothing after the punch-out.
+#[test]
+fn adv_monitored_input_dry_and_aux_return_on_cue_line_up() {
+    // The cue on its own channels, and the main mix the same way.
+    for to in [Route::Hardware("Cue".into()), Route::Main] {
+        for (punch, impulses) in adv_cases() {
+            for by_send in [false, true] {
+                let mut s = Session::default();
+                s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 2, format: ChannelFormat::Mono });
+                let bus = s.add_bus("Verb Bus", ChannelFormat::Mono);
+                let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Verb"));
+                let a = &mut s.track_mut(aux).unwrap().mixer;
+                a.input = Route::Bus(bus);
+                a.output = to.clone();
+                a.inserts[0] = Some(lookahead());
+                let output = if by_send { Route::None } else { to.clone() };
+                let (t, mut eng) = adv_listening_track(&mut s, output, punch);
+                let m = &mut s.track_mut(t).unwrap().mixer;
+                for (slot, target) in [(0, Some(Route::Bus(bus))), (1, by_send.then(|| to.clone()))] {
+                    m.sends[slot] = target.map(|target| soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(target) });
+                }
+                let (main, physical) = adv_render(&s, &mut eng, impulses);
+                let heard = if to == Route::Main { &main } else { &physical[2] };
+                let mut want: Vec<usize> = impulses.iter().flat_map(|&at| [at, at + 240]).collect();
+                want.sort_unstable();
+                let case = format!("{to:?}, punch {punch:?}, send: {by_send}");
+                assert_eq!(impulse_at(heard), want, "{case}: the dry input at once, the aux return 240 later");
+                for &at in impulses {
+                    assert!(heard[at].abs() > 0.1, "{case}: the dry input at {at}: {}", heard[at]);
+                }
+            }
+        }
+    }
+}
+
+/// A monitored input on the main mix and sent to a mono cue that shares the main mix's first
+/// channel, with a look-ahead on the master fader: both copies reach that channel on the same
+/// frame, so it is heard once. Also for a punch inside blocks.
+#[test]
+fn adv_monitored_input_on_main_and_overlapping_cue_heard_once() {
+    for (punch, impulses) in adv_cases() {
+        let mut s = Session::default();
+        s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+        let (t, mut eng) = adv_listening_track(&mut s, Route::Main, punch);
+        let send = soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Hardware("Cue".into())) };
+        s.track_mut(t).unwrap().mixer.sends[0] = Some(send);
+        let (main, physical) = adv_render(&s, &mut eng, impulses);
+        let want: Vec<usize> = impulses.iter().map(|at| at + 240).collect();
+        assert_eq!(impulse_at(&main), want, "punch {punch:?}: the master look-ahead delays the main mix");
+        assert_eq!(impulse_at(&physical[0]), want, "punch {punch:?}: the cue on channel 0 lines up with the main mix");
+    }
+}
+
 /// The monitored input's exemption is its own: a track playing back during the same pass still
 /// waits for the latent track (#1766 review).
 #[test]
