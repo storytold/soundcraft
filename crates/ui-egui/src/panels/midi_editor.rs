@@ -6,7 +6,7 @@ mod fretboard;
 pub(crate) use fretboard::has_keyboard as fret_has_keyboard;
 
 use crate::SoundApp;
-use crate::theme::{Tokens, bold, regular};
+use crate::theme::{MidiRollTokens, Tokens, bold, regular};
 use egui::{Align2, Color32, CursorIcon, Key, Modifiers, PointerButton, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::{Value, json};
 use soundcraft_engine::cmd::{MidiEditorTool, MidiEditorView};
@@ -17,9 +17,7 @@ use soundcraft_time::TICKS_PER_QUARTER;
 const KEY_W: f32 = 48.0;
 const ROW_H: f32 = 9.0;
 const VEL_H: f32 = 64.0;
-/// The Dark theme's white-key row, which reference-note outlines are measured against.
-const ROW_WHITE: Color32 = Color32::from_rgb(40, 40, 42);
-/// WCAG non-text minimum: reference-note outlines keep it against the lighter roll row.
+/// WCAG non-text minimum: reference-note outlines keep it against every roll row.
 const REFERENCE_CONTRAST: f64 = 3.0;
 
 mod clip_edges;
@@ -539,10 +537,13 @@ struct RefNote {
     pitch: u8,
 }
 
-/// A reference track's colour, lightened where needed to keep `REFERENCE_CONTRAST` against the roll.
-fn reference_ink([r, g, b]: [u8; 3]) -> Color32 {
-    let bg = craft_theme::Rgba::rgb(ROW_WHITE.r(), ROW_WHITE.g(), ROW_WHITE.b());
-    let craft_theme::Rgba([r, g, b, _]) = craft_theme::ensure_contrast(craft_theme::Rgba::rgb(r, g, b), bg, REFERENCE_CONTRAST);
+/// A reference track's colour, moved away from the roll's where needed to keep `REFERENCE_CONTRAST`
+/// against both rows of the theme. A theme's rows are both dark or both light, so the second step moves
+/// the ink the same way as the first and keeps the contrast it gained.
+fn reference_ink([r, g, b]: [u8; 3], m: &MidiRollTokens) -> Color32 {
+    let craft_theme::Rgba([r, g, b, _]) = [m.row_white, m.row_black]
+        .into_iter()
+        .fold(craft_theme::Rgba::rgb(r, g, b), |ink, row| craft_theme::ensure_contrast(ink, row.into(), REFERENCE_CONTRAST));
     Color32::from_rgb(r, g, b)
 }
 
@@ -554,11 +555,12 @@ fn reference_ink([r, g, b]: [u8; 3]) -> Color32 {
 fn reference_notes(s: &Session, edited: ClipId, edited_track: TrackId, base_tick: i64, len_ticks: i64) -> impl Iterator<Item = RefNote> + '_ {
     let range = s.find_clip(edited).map(|(_, c)| c.range());
     let sr = s.sample_rate;
+    let roll = Tokens::current().midi;
     let clips = soundcraft_engine::cmd::midi_reference_tracks(s)
         .into_iter()
         .filter_map(move |id| s.track(id).filter(|t| t.id != edited_track))
         .flat_map(move |track| {
-            let ink = reference_ink(track.color);
+            let ink = reference_ink(track.color, &roll);
             track.clips().iter().filter(move |c| range.is_some_and(|r| c.range().overlaps(&r))).map(move |c| (ink, c))
         });
     clips.flat_map(move |(ink, other)| {
@@ -2623,6 +2625,19 @@ mod tests {
         assert!(moves_any(&notes, &[1], 0, -1, 3840));
         assert!(!moves_any(&notes, &[1], 3360, 0, 3840), "the copy would start at the clip's end");
         assert!(moves_any(&notes, &[0, 1], 3360, 0, 3840), "the first note's copy still lands in the clip");
+    }
+
+    #[test]
+    fn reference_notes_stand_out_on_every_row_of_both_themes() {
+        for (name, m) in [("dark", Tokens::DARK.midi), ("light", Tokens::LIGHT.midi)] {
+            for track in [[0, 0, 0], [40, 40, 42], [90, 140, 220], [230, 200, 60], [255, 255, 255]] {
+                let ink = reference_ink(track, &m);
+                for row in [m.row_white, m.row_black] {
+                    let ratio = craft_theme::contrast::contrast_ratio(ink.into(), row.into());
+                    assert!(ratio >= REFERENCE_CONTRAST, "{name}: {track:?} drawn as {ink:?} is {ratio:.2} on {row:?}");
+                }
+            }
+        }
     }
 
     #[test]
