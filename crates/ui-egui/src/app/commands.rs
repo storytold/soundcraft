@@ -1,3 +1,4 @@
+use super::audio::unread_settings_status;
 use super::{HashMap, SoundApp, TrackId, Value, bounce, menus, midi_editor};
 use soundcraft_engine::cmd::{groups_suspended, send_level_target, send_slot_target};
 use soundcraft_model::Session;
@@ -233,10 +234,14 @@ impl SoundApp {
 
     /// Adds to the status line and to a command's reply which plugins weren't asked for their settings: what was saved,
     /// rendered or moved has older ones. Said last, after what the command itself said: the status line was `before` it.
-    pub(crate) fn tell_unasked_settings(&mut self, before: &str, reply: &mut Value) {
-        let Some(mut old) = self.unasked_settings_status() else { return };
-        // Saved on the way out: the session stays open this once, or nobody could read it.
-        if self.dialogs.stay_after_save() {
+    pub(crate) fn tell_unasked_settings(&mut self, id: &str, before: &str, reply: &mut Value) {
+        let named = self.take_unasked();
+        let Some(mut old) = unread_settings_status(&named) else { return };
+        // Saved on the way out: the session stays open once for these plugins, or nobody could read it. Not again: one
+        // that keeps changing would hold it open for good. (Another command can run while Save As waits for a name.)
+        let saved = matches!(id, "session.save" | "session.save_as");
+        if saved && named.iter().any(|n| !self.stayed_open_for.contains(n)) && self.dialogs.stay_after_save() {
+            self.stayed_open_for.extend(named);
             old = format!("{old} {}", crate::localization::text("The session was saved and is still open."));
         }
         let said = if self.ui.status == before { old.clone() } else { format!("{} {old}", self.ui.status) };
@@ -434,7 +439,7 @@ impl SoundApp {
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
-                self.tell_unasked_settings(&status_before, &mut v);
+                self.tell_unasked_settings(id, &status_before, &mut v);
                 Ok(v)
             }
             Err(e) => {

@@ -654,6 +654,8 @@ pub struct SoundApp {
     unanswering: Option<std::collections::BTreeSet<String>>,
     /// Such plugins whose settings would have been read since that was last told, each by name and track.
     unasked: Vec<String>,
+    /// Those that a save on the way out has kept this session open for, to say it.
+    stayed_open_for: std::collections::BTreeSet<String>,
     /// What to say about them when the running bounce is done.
     bounce_unasked: Option<String>,
     /// The document revision last handed to the autosaver (0 once that autosave is stale).

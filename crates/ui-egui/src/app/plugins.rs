@@ -233,7 +233,8 @@ impl SoundApp {
     /// Says on the status line, after what is there, which plugins weren't asked for their settings, when no command has
     /// said it: a new track width and a new audio device make plugins again.
     pub(super) fn say_unasked_settings(&mut self) {
-        if let Some(old) = self.unasked_settings_status() {
+        // (once: a few changes of width in a row would say it as often)
+        if let Some(old) = self.unasked_settings_status().filter(|old| !self.ui.status.contains(old.as_str())) {
             self.ui.say(if self.ui.status.is_empty() { old } else { format!("{} {old}", self.ui.status) });
         }
     }
@@ -246,10 +247,15 @@ impl SoundApp {
 
     /// What to say about the plugins that weren't asked for their settings since the last call, if any.
     pub(crate) fn unasked_settings_status(&mut self) -> Option<String> {
+        unread_settings_status(&self.take_unasked())
+    }
+
+    /// The plugins that weren't asked for their settings since the last call, each named once.
+    pub(super) fn take_unasked(&mut self) -> Vec<String> {
         let mut named = std::mem::take(&mut self.unasked);
         named.sort_unstable();
         named.dedup();
-        unread_settings_status(&named)
+        named
     }
 
     /// Asks the plugin in `slot` for its settings although it never came back from that before, and every other instance
@@ -269,6 +275,8 @@ impl SoundApp {
         if let Some(w) = &self.autosaver {
             w.answers(&id);
         }
+        // Should one never come back again, that is news.
+        self.stayed_open_for.clear();
         let (states, _) = self.read_plugin_states(&slots);
         let read = states.iter().any(|(t, s, _)| (*t, *s) == slot);
         !self.store_plugin_states(states).contains(&slot) && read

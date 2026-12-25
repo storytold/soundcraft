@@ -132,6 +132,12 @@ fn a_plugin_that_is_left_alone_can_be_moved_and_widened() {
     assert!(h.state().ui.status.contains("Vox"), "{}", h.state().ui.status);
     let live = h.state().player().unwrap().capture_state(t, 0);
     assert_eq!(live, Some(settings(0.5)), "made again from what the session has");
+    // Said once, however often the width changes.
+    for format in ["mono", "stereo"] {
+        h.state_mut().run("track.change_width", json!({"track": t.0, "format": format})).unwrap();
+        h.step();
+    }
+    assert_eq!(h.state().ui.status.matches("Vox").count(), 1, "{}", h.state().ui.status);
     let moved = h.state_mut().run("mix.insert_move", json!({"track": t.0, "from": 0, "to": 1})).unwrap();
     assert!(moved["unread_plugin_settings"].is_string(), "{moved}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -231,5 +237,116 @@ fn saving_on_the_way_out_shows_which_settings_are_older() {
     assert!(!app.quit_requested, "it went before anyone could read it");
     h.state_mut().run("app.quit", json!({})).unwrap();
     assert!(h.state().quit_requested, "nothing holds it now");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Its window reports a change on every frame.
+struct AlwaysChanging;
+
+impl soundcraft_dsp::PluginEditor for AlwaysChanging {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        false
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+    fn state_changed(&mut self) -> bool {
+        true
+    }
+}
+
+/// One frame of the window, which also takes what the plugins' windows report.
+fn frame(h: &mut egui_kittest::Harness<'static, SoundApp>) {
+    let ctx = h.ctx.clone();
+    h.state_mut().raw_input_hook(&ctx, &mut egui::RawInput::default());
+    h.step();
+}
+
+/// A session with `song`'s path (none: never saved) and a plugin on Vox that isn't asked and says all the time that it changed.
+fn always_changing(dir: &std::path::Path, song: Option<&std::path::Path>) -> (egui_kittest::Harness<'static, SoundApp>, soundcraft_model::TrackId) {
+    crate::track_preset_state::install_clap_fixture();
+    let root = dir.join("Autosave");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("plugins-that-never-answer.json"), json!([PLUGIN]).to_string()).unwrap();
+    let mut e = soundcraft_engine::Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": PLUGIN})).unwrap();
+    if let Some(song) = song {
+        e.execute("session.save_as", &json!({"path": song})).unwrap();
+    }
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    player.set_editor(t, 0, Box::new(AlwaysChanging));
+    let mut app = SoundApp::new(e, Some(player), Services::default());
+    app.autosave_dir = Some(root);
+    let mut h = harness(app);
+    frame(&mut h);
+    frame(&mut h);
+    (h, t)
+}
+
+/// Closes with `then`, and Save in the question, which has to come.
+fn close_and_save(h: &mut egui_kittest::Harness<'static, SoundApp>, then: &str, params: serde_json::Value) {
+    use egui_kittest::kittest::Queryable;
+    assert!(soundcraft_ui_egui::dialogs::ask_to_save(h.state_mut(), then, &params), "the session counts as changed");
+    frame(h);
+    frame(h);
+    h.get_by_label("Save").click();
+    frame(h);
+    frame(h);
+}
+
+/// A plugin that is left alone and keeps saying that it changed makes the session changed again right after each save. Save
+/// on the way out holds the session open once for it, and gets out the second time.
+#[test]
+fn saving_on_the_way_out_gets_out_with_a_plugin_that_keeps_changing() {
+    let dir = std::env::temp_dir().join(format!("sc-left-alone-changing-{}", std::process::id()));
+    let (mut h, _) = always_changing(&dir, Some(&dir.join("Song.scraft")));
+    close_and_save(&mut h, "app.quit", json!({}));
+    assert!(!h.state().quit_requested, "it went before anyone could read it");
+    assert!(h.state().ui.status.contains("on Vox"), "{}", h.state().ui.status);
+    close_and_save(&mut h, "app.quit", json!({}));
+    assert!(h.state().quit_requested, "it asks again at every close");
+    drop(h);
+
+    // The same with another session opened instead.
+    let (mut h, _) = always_changing(&dir, Some(&dir.join("Song 2.scraft")));
+    let mut other = soundcraft_engine::Engine::default();
+    other.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Other"));
+    let path = dir.join("Other.scraft");
+    other.execute("session.save_as", &json!({"path": path})).unwrap();
+    for _ in 0..2 {
+        close_and_save(&mut h, "session.open", json!({"path": path}));
+    }
+    for _ in 0..200 {
+        frame(&mut h);
+        std::thread::sleep(Duration::from_millis(5));
+        if h.state().engine.session().track_by_name("Other").is_some() {
+            break;
+        }
+    }
+    assert!(h.state().engine.session().track_by_name("Other").is_some(), "{}", h.state().ui.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Save on the way out of a session that was never saved asks for a name. A command that names the plugin meanwhile has
+/// saved nothing, and the close still waits for the save.
+#[test]
+fn a_command_during_save_as_does_not_say_the_session_was_saved() {
+    let dir = std::env::temp_dir().join(format!("sc-left-alone-unsaved-{}", std::process::id()));
+    let (mut h, t) = always_changing(&dir, None);
+    close_and_save(&mut h, "app.quit", json!({}));
+    assert_eq!(h.state().dialogs.open_name(), Some("path"));
+    let moved = h.state_mut().run("mix.insert_move", json!({"track": t.0, "from": 0, "to": 1})).unwrap();
+    let said = moved["unread_plugin_settings"].as_str().unwrap();
+    assert!(said.contains("on Vox") && !said.contains("was saved"), "{said}");
+    assert!(h.state().engine.path.is_none());
+    frame(&mut h);
+    // The save that is then made is the one that says it.
+    let saved = h.state_mut().run("session.save_as", json!({"path": dir.join("Song.scraft")})).unwrap();
+    assert!(saved["unread_plugin_settings"].as_str().unwrap().contains("was saved"), "{saved}");
     let _ = std::fs::remove_dir_all(&dir);
 }

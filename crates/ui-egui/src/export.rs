@@ -126,7 +126,7 @@ impl SoundApp {
         match &mut result {
             Ok(reply) => {
                 crate::bounce::explain_what_is_missing(self, reply);
-                self.tell_unasked_settings(&status_before, reply);
+                self.tell_unasked_settings(id, &status_before, reply);
             }
             Err(error) => {
                 self.unasked.clear();

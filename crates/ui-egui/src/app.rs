@@ -74,6 +74,7 @@ impl SoundApp {
             autosaver: None,
             unanswering: None,
             unasked: Vec::new(),
+            stayed_open_for: Default::default(),
             bounce_unasked: None,
             autosaved_rev: 0,
             leftovers: Vec::new(),

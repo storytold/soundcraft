@@ -11,6 +11,7 @@ impl SoundApp {
         self.export_edits.clear();
         // They name plugins of the old session.
         self.unasked.clear();
+        self.stayed_open_for.clear();
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
