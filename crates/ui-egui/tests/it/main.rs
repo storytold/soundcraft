@@ -42,6 +42,7 @@ mod frame_time_option;
 mod group_dialog;
 mod groups_list_actions;
 mod header_meters;
+mod headphone_mix_menu;
 mod hide_floating;
 mod idle;
 mod import_browse;
