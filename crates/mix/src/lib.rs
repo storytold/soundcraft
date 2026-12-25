@@ -1476,7 +1476,7 @@ impl MixEngine {
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             // For every slot, also one that isn't heard now: its fader may move meanwhile.
             let age = if snd.as_ref().is_some_and(|snd| snd.pre_fader) { strip.send_pre_age } else { strip.send_post_age };
-            let fader = send_fader(t, i, blk.clock(age).at(0));
+            let fader = send_fader(t, i, blk.clock(age), frames);
             let ramp = strip.send_faders.get_mut(i).and_then(|before| send_ramp(before, fader, frames));
             let Some(snd) = snd else {
                 if let Some(line) = strip.send_extra.get_mut(i) {

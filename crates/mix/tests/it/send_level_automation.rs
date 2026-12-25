@@ -193,6 +193,20 @@ fn a_moved_send_fader_goes_from_its_old_level_to_the_new_one_over_the_next_block
             let ride = |s: &mut Session| s.track_mut(t).unwrap().lane_mut(&AutoParam::SendLevel(0)).set_point(3 * BLOCK as i64 - 100, to);
             let heard = played(s.clone(), &[(0, &start), (1, &start), (2, &start), (3, &ride)]);
             has_level(&format!("{kind:?}, a ride from {from} to {to} dB"), &heard[3], &unity[3], ramp);
+            // The same ride over a curve that is at `from` when the block starts and would go on rising.
+            let curve = |s: &mut Session| {
+                s.track_mut(t).unwrap().lane_mut(&AutoParam::SendLevel(0)).points =
+                    points(&[(0, from - 6.0), (3 * BLOCK as i64, from), (6 * BLOCK as i64, from + 6.0)]);
+            };
+            let ride = |s: &mut Session| {
+                let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::SendLevel(0));
+                lane.points.truncate(1);
+                lane.set_point(3 * BLOCK as i64 - 100, to);
+            };
+            if from > -144.0 {
+                let heard = played(s.clone(), &[(0, &curve), (1, &curve), (2, &curve), (3, &ride)]);
+                has_level(&format!("{kind:?}, a ride from a curve at {from} to {to} dB"), &heard[3], &unity[3], ramp);
+            }
         }
     }
 }
