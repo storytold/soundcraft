@@ -1112,6 +1112,160 @@ fn a_drag_goes_on_while_any_button_is_down_in_a_slow_frame_too() {
     }
 }
 
+type Inputs = Vec<Vec<egui::Event>>;
+
+/// A finger, in a browser or on Wayland. A browser first reports the button alone, in a pass of its own, then again with the touch.
+fn finger(browser: bool, id: u64, phase: egui::TouchPhase, pos: Pos2) -> Inputs {
+    use egui::{Event, TouchPhase};
+    let touch = Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(id), phase, pos, force: None };
+    let press = button(pos, egui::PointerButton::Primary, true);
+    match (phase, browser) {
+        (TouchPhase::Start, true) => vec![vec![press.clone()], vec![press, touch]],
+        (TouchPhase::Start, false) => vec![vec![touch, Event::PointerMoved(pos), press]],
+        (TouchPhase::Move, _) => vec![vec![Event::PointerMoved(pos), touch]],
+        (TouchPhase::End, true) => vec![vec![release(pos)], vec![release(pos), Event::PointerGone, touch]],
+        (TouchPhase::End, false) => vec![vec![touch, release(pos), Event::PointerGone]],
+        (TouchPhase::Cancel, true) => vec![vec![touch]],
+        (TouchPhase::Cancel, false) => vec![vec![touch, Event::PointerGone]],
+    }
+}
+
+fn finger_drag(browser: bool, from: Pos2, to: Pos2, end: Inputs) -> Inputs {
+    use egui::TouchPhase::{Move, Start};
+    [finger(browser, 1, Start, from), finger(browser, 1, Move, from.lerp(to, 0.5)), finger(browser, 1, Move, to), end].concat()
+}
+
+/// Two fingers that land together in a browser, which repeats the first one's press with the second one's touch. The system takes both back.
+fn two_fingers(at: Pos2, next: Pos2) -> Inputs {
+    use egui::TouchPhase::{Cancel, Start};
+    let mut inputs = [finger(true, 1, Start, at), finger(true, 2, Start, next), finger(true, 1, Cancel, at), finger(true, 2, Cancel, next)].concat();
+    inputs[3][0] = button(at, egui::PointerButton::Primary, true);
+    vec![inputs[0].clone(), inputs[1..3].concat(), inputs[3..].concat()]
+}
+
+/// `next` starts in the last one of `inputs`.
+fn at_once(mut inputs: Inputs, mut next: Inputs) -> Inputs {
+    inputs.last_mut().unwrap().append(&mut next.remove(0));
+    [inputs, next].concat()
+}
+
+fn feed(h: &mut Harness<SoundApp>, inputs: Inputs) {
+    for events in [inputs, vec![vec![]; 3]].concat() {
+        let (ctx, mut raw) = (h.ctx.clone(), std::mem::take(h.input_mut()));
+        raw.events.extend(events);
+        h.state_mut().raw_input_hook(&ctx, &mut raw);
+        *h.input_mut() = raw;
+        h.step();
+    }
+}
+
+fn status_bar(h: &Harness<SoundApp>) -> Pos2 {
+    h.ctx.content_rect().center_bottom() - vec2(0.0, 8.0)
+}
+
+fn tracks_and_panels(h: &Harness<SoundApp>) -> serde_json::Value {
+    json!([h.state().engine.session().tracks, h.state().ui.docking])
+}
+
+/// The system takes a finger back for a gesture of its own, and no release comes.
+#[test]
+fn a_drag_whose_finger_the_system_takes_back_drops_nothing_then_or_at_the_next_tap() {
+    use egui::TouchPhase::{Cancel, End, Start};
+    for what in ["a clip", "a file", "a tab"] {
+        let (mut h, mut from, mut to) = drag_for("a clip");
+        if what == "a file" {
+            (from, to) = (h.get_by_label("Hats (1ch)").rect().center(), timeline(&h).min + vec2(40.0, 20.0));
+        } else if what == "a tab" {
+            (from, to) = (h.get_by_role_and_label(Role::Tab, "Clips").rect().center(), timeline(&h).center());
+        }
+        let (before, at) = (tracks_and_panels(&h), lane_point(&h, 3));
+        let tap = [finger(false, 9, Start, at), finger(false, 9, End, at)].concat();
+        let on_wayland = finger_drag(false, from, to, finger(false, 1, Cancel, to));
+        // No release comes for a finger that is lifted outside the window there.
+        let after_one_outside = [finger(false, 2, Start, to), vec![finger(false, 2, End, to)[0][..1].to_vec()], on_wayland.clone()].concat();
+        // In a slow frame a whole tap comes in one input, and craft-ui holds its release back.
+        let tap_on_nothing = [finger(false, 2, Start, status_bar(&h)), finger(false, 2, End, status_bar(&h))].concat().concat();
+        let after_a_tap = [vec![tap_on_nothing], on_wayland].concat();
+        let on_nothing = two_fingers(status_bar(&h), status_bar(&h) - vec2(300.0, 0.0));
+        let mut taken_back = vec![after_one_outside, after_a_tap, on_nothing, two_fingers(from, from)];
+        for browser in [true, false] {
+            let inputs = finger_drag(browser, from, to, finger(browser, 1, Cancel, to));
+            for apart in usize::from(browser)..inputs.len() {
+                taken_back.push([inputs[..apart].to_vec(), vec![inputs[apart..].concat()]].concat());
+            }
+        }
+        for inputs in taken_back {
+            feed(&mut h, inputs.clone());
+            let held = h.ctx.input(|i| i.pointer.any_down() || i.pointer.has_pointer()) || egui::DragAndDrop::has_any_payload(&h.ctx);
+            feed(&mut h, tap.clone());
+            assert!(!held && tracks_and_panels(&h) == before, "{what}, held: {held}, {inputs:?}");
+            feed(&mut h, at_once(inputs.clone(), tap.clone()));
+            assert!(tracks_and_panels(&h) == before, "{what}, with the tap in the input of the cancel, {inputs:?}");
+        }
+    }
+}
+
+#[test]
+fn a_finger_the_system_takes_back_takes_no_other_press_with_it() {
+    use egui::TouchPhase::{Cancel, End, Move, Start};
+    let after = |inputs: &dyn Fn(Pos2, Pos2) -> Inputs| {
+        let (mut h, from, to) = drag_for("a clip");
+        feed(&mut h, inputs(from, to));
+        tracks_and_panels(&h)
+    };
+    let drag = |from, to| finger_drag(true, from, to, finger(true, 1, End, to));
+    let dropped = after(&drag);
+    assert!(dropped != after(&|_, _| vec![]), "a finger drops the clip");
+    let moved = |to| vec![vec![egui::Event::PointerMoved(to)]];
+    let palm = |at| [finger(true, 2, Start, at + vec2(0.0, 60.0)), finger(true, 2, Cancel, at), moved(at)].concat();
+    let press = |at| vec![vec![button(at, egui::PointerButton::Primary, true)]];
+    let below = |at| two_fingers(at + vec2(0.0, 60.0), at + vec2(0.0, 60.0));
+    let slowly =
+        |from, to| [finger(true, 1, Start, from), vec![vec![]; 3], finger(true, 1, Move, to), finger(true, 1, Move, to), finger(true, 1, End, to)];
+    let next = |end: Inputs, at| vec![[end, finger(false, 2, Start, at), finger(false, 2, Cancel, at)].concat().concat()];
+    let cases: [(&str, &dyn Fn(Pos2, Pos2) -> Inputs); 6] = [
+        ("a palm, while a finger drags", &|from, to| finger_drag(true, from, to, [palm(to), finger(true, 1, End, to)].concat())),
+        ("a palm, while the mouse drags", &|from, to| [press(from), moved(to), palm(to), vec![vec![release(to)]]].concat()),
+        ("the next finger, in the input of the drop", &|from, to| finger_drag(false, from, to, next(finger(false, 1, End, to), to))),
+        ("a finger, in the input of the mouse's drop", &|from, to| [press(from), moved(to), next(vec![vec![release(to)]], to)].concat()),
+        ("two fingers, right before", &|from, to| [below(to), slowly(from, to).concat()].concat()),
+        ("two fingers, in the input of the press", &|from, to| at_once(below(to), slowly(from, to).concat())),
+    ];
+    for (taken_back, inputs) in cases {
+        assert!(after(inputs) == dropped, "{taken_back}");
+    }
+    for moves in 0..3 {
+        let (mut h, from, to) = drag_for("a clip");
+        let lands = finger(true, 2, Start, status_bar(&h));
+        feed(&mut h, lands);
+        assert!(!h.ctx.egui_is_using_pointer(), "the status bar takes no press");
+        let dragged = vec![vec![egui::Event::PointerMoved(to)]; moves];
+        feed(&mut h, [press(from), dragged, finger(true, 2, Cancel, to), moved(to), moved(to), vec![vec![release(to)]]].concat());
+        assert!(tracks_and_panels(&h) == dropped, "a palm that lay on the status bar, {moves} moves into a drag of the mouse");
+    }
+    let (mut h, from, to) = drag_for("a clip");
+    h.state_mut().synthetic = [press(from), moved(to), moved(to), moved(to), vec![vec![release(to)]]].concat().concat();
+    feed(&mut h, palm(to));
+    assert!(tracks_and_panels(&h) == dropped, "a palm, while a script drags");
+    let [kick, snare] = ["Kick", "Snare"].map(|track| h.get_by_label(&format!("Mute for {track}")).rect().center());
+    for browser in [true, false] {
+        let tap = [finger(browser, 2, Start, snare), finger(browser, 2, End, snare)].concat();
+        let [start, cancel] = [Start, Cancel].map(|phase| finger(browser, 1, phase, kick));
+        let tapped = after(&|_, _| tap.clone());
+        let after_kick = at_once([start.clone(), cancel.clone()].concat(), tap.clone());
+        assert!(after(&|_, _| after_kick.clone()) == tapped, "a tap on Snare's Mute, after a finger on Kick's, {browser}");
+        let [tap, start, cancel] = [tap, start, cancel].map(|inputs| inputs.concat());
+        let mut in_slow_frames = vec![vec![[&tap[..], &start, &cancel].concat()], vec![tap.clone(), [&start[..], &cancel].concat()]];
+        // A browser runs a pass for every press, so its presses share an input only while the hook waits after an earlier cancel.
+        if !browser {
+            in_slow_frames.push(vec![[tap, start].concat(), cancel]);
+        }
+        for inputs in in_slow_frames {
+            assert!(after(&|_, _| inputs.clone()) == tapped, "a tap on Snare's Mute, before a finger on Kick's, {inputs:?}");
+        }
+    }
+}
+
 #[test]
 fn a_click_after_a_drag_does_not_move_its_end_in_a_slow_frame() {
     let press = |at| button(at, egui::PointerButton::Primary, true);
