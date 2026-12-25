@@ -46,6 +46,8 @@ pub struct Export {
     /// A further note when the audio is linked: the clips named otherwise than their recording.
     /// The file has their names, but importers, ours included, show the recording's.
     pub renamed: Vec<String>,
+    /// The exported tracks with at least one clip in the file. The others are silence there too.
+    pub heard: HashSet<TrackId>,
     /// Session tracks and clips exported. One stereo track is two AAF tracks, and overlapping
     /// clips add more, so these are not the document's counts.
     pub tracks: usize,
@@ -134,6 +136,7 @@ struct Builder<'a> {
     /// Notes on what is not in the file at all.
     missing: Notes,
     renamed: Notes,
+    heard: HashSet<TrackId>,
     tracks: usize,
     clips: usize,
     /// Set when a time reached the writer's limit, where it would be moved.
@@ -424,7 +427,10 @@ impl<'a> Builder<'a> {
         self.tracks += 1;
         self.clips += lanes.iter().map(Vec::len).sum::<usize>();
         let vca = track.mixer.vca.and_then(|id| self.session.tracks.iter().find(|t| t.id.0 == id && t.kind == TrackKind::Vca && !t.inactive));
-        if track.mixer.mute || vca.is_some_and(|v| v.mixer.mute) {
+        if !lanes.is_empty() {
+            self.heard.insert(track.id);
+        }
+        if !lanes.is_empty() && (track.mixer.mute || vca.is_some_and(|v| v.mixer.mute)) {
             // AAF has no track mute; the clips are delivered so the receiving editor can choose.
             self.notes.add("Muted tracks were exported unmuted", &track.name);
         }
@@ -499,9 +505,13 @@ impl<'a> Builder<'a> {
             .tracks
             .iter()
             .flat_map(|t| t.playlists.iter().flat_map(|p| p.clips.iter()))
-            .filter_map(|c| if let ClipContent::Audio { source, .. } = c.content { Some(source) } else { None })
+            .flat_map(|c| {
+                // A clip stretched by Elastic Audio plays a rendered copy; its original stays in use behind it.
+                let original = session.edit.values.get(&format!("elastic.{}.src", c.id.0)).map(|id| SourceId(*id as u64));
+                let played = if let ClipContent::Audio { source, .. } = c.content { Some(source) } else { None };
+                played.into_iter().chain(original)
+            })
             .chain(session.tracks.iter().flat_map(|t| t.mixer.inserts.iter().flatten().chain(&t.instrument)).filter_map(|plugin| plugin.sample))
-            .chain(session.room_tone.map(|tone| tone.source))
             .collect();
         for source in session.sources.iter().filter(|s| !used.contains(&s.id)) {
             self.missing.add("Recordings that are on no track were left out", &source.name);
@@ -516,7 +526,7 @@ impl<'a> Builder<'a> {
                 MarkerKind::Marker => 0,
                 MarkerKind::Selection => m.end.saturating_sub(m.start).max(0),
                 MarkerKind::None => {
-                    self.notes.add("Memory locations without a position were left out", &m.name);
+                    self.missing.add("Memory locations without a position were left out", &m.name);
                     continue;
                 }
             };
@@ -527,7 +537,7 @@ impl<'a> Builder<'a> {
             if let Some(track) = m.track
                 && !included.contains(&track)
             {
-                self.notes.add("Track markers of tracks not exported were left out", &m.name);
+                self.missing.add("Track markers of tracks not exported were left out", &m.name);
                 continue;
             }
             if m.track.is_some() {
@@ -598,6 +608,7 @@ pub fn build_with_frames(session: &Session, only: Option<&[TrackId]>, source_fra
         notes: Notes::default(),
         missing: Notes::default(),
         renamed: Notes::default(),
+        heard: HashSet::new(),
         tracks: 0,
         clips: 0,
         too_far: Cell::new(false),
@@ -672,6 +683,7 @@ pub fn build_with_frames(session: &Session, only: Option<&[TrackId]>, source_fra
         notes,
         missing,
         renamed: b.renamed.lines(),
+        heard: b.heard,
         tracks: counts.0,
         clips: counts.1,
         markers: counts.2,

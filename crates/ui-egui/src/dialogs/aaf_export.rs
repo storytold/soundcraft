@@ -101,9 +101,12 @@ impl AafExport {
             ui.label(crate::localization::text("Replacing an existing AAF is not available on Windows yet. Choose a new file name."));
         }
         if let Some(error) = &self.error {
-            // Announced when it appears: focus stays on the button that failed.
-            let resp = ui.label(error);
-            let _ = resp.ctx.accesskit_node_builder(resp.id, |node| node.set_live(egui::accesskit::Live::Assertive));
+            // It can name hundreds of tracks and recordings, so it scrolls and the buttons stay in the window.
+            egui::ScrollArea::vertical().id_salt("aaf-export-error").max_height(120.0).show(ui, |ui| {
+                // Announced when it appears: focus stays on the button that failed.
+                let resp = ui.label(error);
+                let _ = resp.ctx.accesskit_node_builder(resp.id, |node| node.set_live(egui::accesskit::Live::Assertive));
+            });
         }
         let ready = !self.path.trim().is_empty() && !nothing_selected && !refused;
         // Enter exports to a new file only. Replacing takes a click, an assistive-technology click or a fresh Enter or

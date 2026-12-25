@@ -226,6 +226,12 @@ fn nothing_to_export_says_why_the_clips_were_left_out() {
     clips_of(&mut e)[0].muted = true;
     let err = e.execute("file.export_aaf", &json!({"path": dir.join("n.aaf")})).unwrap_err().to_string();
     assert!(err.contains("nothing to export") && err.contains("Muted clips were left out"), "{err}");
+    // A marker can be the only thing there is, and be left out as well.
+    e.session_mut().tracks[0].playlists[0].clips.clear();
+    e.execute("markers.add", &json!({"name": "Zoomed in", "at": 0})).unwrap();
+    e.session_mut().markers[0].kind = soundcraft_model::MarkerKind::None;
+    let err = e.execute("file.export_aaf", &json!({"path": dir.join("n.aaf")})).unwrap_err().to_string();
+    assert!(err.contains("Zoomed in"), "{err}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1025,6 +1031,57 @@ fn a_plain_song_has_nothing_to_report() {
     let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0), (2_000, 1_000, 500)]);
     let (reply, _) = export(&mut e, &dir.join("a.aaf"), json!({"audio": "embedded"}));
     assert_eq!(reply["notes"], json!([]), "{reply}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Nothing of an empty track, or of one with only muted clips, is heard in the AAF.
+#[test]
+fn a_track_without_audio_in_the_file_is_not_called_heard_or_unmuted() {
+    let dir = scratch("not-heard");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
+    let mut silent = clips_of(&mut e)[0].clone();
+    let s = e.session_mut();
+    let soloed = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Synth"));
+    s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Empty"));
+    let all_muted = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("All muted"));
+    silent.id = ClipId(s.alloc());
+    silent.muted = true;
+    for track in &mut s.tracks {
+        track.mixer.solo = track.id == soloed;
+        track.mixer.mute = track.kind == TrackKind::Audio;
+        if track.id == all_muted {
+            track.playlists[0].clips.push(silent.clone());
+        }
+    }
+    let (reply, _) = export(&mut e, &dir.join("a.aaf"), json!({"audio": "embedded"}));
+    let told = |name: &str, reason: &str| naming(&reply, name).iter().any(|n| n.contains(reason));
+    for reason in ["heard in the AAF", "exported unmuted"] {
+        assert!(told("Voice", reason), "{reply}");
+        for name in ["Empty", "All muted"] {
+            assert!(!told(name, reason), "{name}: {reply}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The room tone's recording is not in the file; what Elastic Audio stretched is, as its stretched copy.
+#[test]
+fn a_recording_is_missing_only_when_none_of_it_is_in_the_file() {
+    let dir = scratch("used-behind");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 4_800, 0)]);
+    let clip = clips_of(&mut e)[0].id;
+    let s = e.session_mut();
+    let mut room = s.sources[0].clone();
+    room.id = SourceId(s.alloc());
+    room.name = "quiet room".into();
+    s.room_tone = Some(soundcraft_model::RoomTone { source: room.id, offset: 0, length: 1_000, gain_db: 0.0 });
+    s.sources.push(room);
+    let sung = s.sources[0].name.clone();
+    e.execute("track.elastic", &json!({"track": "Voice", "algorithm": "polyphonic"})).unwrap();
+    e.execute("clip.elastic_properties", &json!({"clips": [clip.0], "ratio": 1.5})).unwrap();
+    let (reply, _) = export(&mut e, &dir.join("a.aaf"), json!({"audio": "embedded"}));
+    assert!(!naming(&reply, "quiet room").is_empty(), "{reply}");
+    assert!(naming(&reply, &sung).is_empty(), "{sung}: {reply}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

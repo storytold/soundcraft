@@ -126,6 +126,23 @@ fn export_waits_for_a_track_when_only_selected_tracks_are_wanted() {
     assert!(matches!(h.state().dialogs.open, Some(Dialog::AafExport(_))));
 }
 
+/// The reasons can run to hundreds of names; the file name and the buttons stay in the window all the same.
+#[test]
+fn a_long_refusal_leaves_the_field_and_the_buttons_in_view() {
+    let dir = scratch("long");
+    let mut h = harness(&dir.join("Song.aaf"), false);
+    let long = |what: &str| (0..60).map(|n| format!("{what} number {n} from the long evening session")).collect::<Vec<_>>().join(", ");
+    let Some(Dialog::AafExport(form)) = &mut h.state_mut().dialogs.open else { panic!("no export form") };
+    form.error = Some(format!("nothing to export ({}; {})", long("Recording"), long("Instrument track")));
+    h.set_size(vec2(1280.0, 720.0));
+    h.run_steps(4);
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+    for (role, label) in [(Role::TextInput, "File"), (Role::Button, "Export"), (Role::Button, "Cancel")] {
+        let rect = h.get_by_role_and_label(role, label).rect();
+        assert!(window.contains_rect(rect), "{label} is outside the window: {rect:?}");
+    }
+}
+
 #[test]
 fn a_failed_export_keeps_the_form_open_and_says_why() {
     let dir = scratch("failed");

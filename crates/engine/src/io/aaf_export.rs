@@ -11,7 +11,7 @@ use craft_audio::{AudioBuffer, BitDepth, BwfInfo, EncodeFormat, EncodeOptions};
 use serde_json::{Value, json};
 use soundcraft_interchange::aaf_export::{Export, Media, build_with_frames, note, write};
 use soundcraft_mix::{solo_mutes, source_frames, source_span, streamed};
-use soundcraft_model::{BitDepthSetting, Session, TrackId, TrackKind};
+use soundcraft_model::{BitDepthSetting, Session, TrackId};
 use std::path::{Path, PathBuf};
 
 // Budget for the PCM retained by the source, writer, compound streams and final
@@ -177,11 +177,7 @@ pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &V
         return Err(bad(format!("nothing to export: no audio clips or markers on the chosen tracks{why}")));
     }
     // The mixer decides what a solo silences: AAF has no solo, so those tracks are heard there.
-    let silenced = session
-        .tracks
-        .iter()
-        .filter(|t| t.kind == TrackKind::Audio && !t.inactive && only.is_none_or(|ids| ids.contains(&t.id)) && solo_mutes(session, t))
-        .map(|t| t.name.as_str());
+    let silenced = session.tracks.iter().filter(|t| export.heard.contains(&t.id) && solo_mutes(session, t)).map(|t| t.name.as_str());
     export.notes.extend(note("Solo was left out: these tracks are silent here and heard in the AAF", silenced));
     let bits = bits_param(session, p, &mut export.notes)?;
     let id = export_id();
