@@ -1,7 +1,8 @@
 //! Escape closes the topmost floating tool window, one per press, unless a menu, a text field, a drag, a dialog,
 //! Preferences or Search takes it. Every such window calls [`window`] after its `show`: one that doesn't would let
-//! Escape close a window behind it.
+//! Escape close a window behind it. [`enter`] learns from the same calls which window just opened.
 
+use super::enter;
 use crate::SoundApp;
 use egui::{Context, Id, InnerResponse, LayerId};
 
@@ -33,6 +34,7 @@ pub(crate) fn begin(app: &SoundApp, ctx: &Context) {
     let repeat = last.held && !ctx.input(|i| i.raw.events.iter().any(pressed_anew));
     let taken = last.busy || last.dragging || repeat || ctx.dragged_id().is_some() || crate::framework::overlay_open(app, ctx);
     let target = if !taken && crate::framework::escape_pressed(ctx) { topmost(ctx, &last.layers) } else { None };
+    enter::begin(ctx);
     ctx.data_mut(|d| d.insert_temp(state_id(), State { target, ..State::default() }));
 }
 
@@ -40,6 +42,7 @@ pub(crate) fn begin(app: &SoundApp, ctx: &Context) {
 pub(crate) fn window<R>(ctx: &Context, shown: &Option<InnerResponse<R>>, open: &mut bool) {
     let Some(shown) = shown else { return };
     let layer = shown.response.layer_id;
+    crate::widgets::show_title_button_focus(ctx, &shown.response);
     ctx.data_mut(|d| {
         let state = d.get_temp_mut_or_default::<State>(state_id());
         if state.target == Some(layer) {
@@ -59,6 +62,7 @@ pub(crate) fn end(ctx: &Context) {
         let state = d.get_temp_mut_or_default::<State>(state_id());
         (state.busy, state.dragging, state.held) = (busy, dragging, held);
     });
+    enter::end(ctx, ctx.data(|d| d.get_temp::<State>(state_id())).unwrap_or_default().layers);
 }
 
 /// A drag was cancelled between two passes, so the next Escape is not its own.

@@ -298,6 +298,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.end_row();
                     }
                 });
+                crate::widgets::reveal_focus(ui);
             });
         });
         super::escape::window(ctx, &shown, &mut open);
@@ -568,6 +569,7 @@ fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32, r
         Some(rect) => field.show_at(ui, rect),
         None => field.show(ui),
     };
+    crate::widgets::show_part_focus(ui, out.response.rect);
     let edges =
         Edges { began: out.edit.events.began(), committed: matches!(out.edit.events.ended(), Some(craft_behavior::EditEvent::Commit { .. })) };
     if out.edit.escaped {

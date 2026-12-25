@@ -33,6 +33,7 @@ mod edit_menu;
 mod edit_modes;
 mod edit_window_headers;
 mod empty_session_hint;
+mod enter_floating;
 mod event_list;
 mod export_clips_prompt;
 mod floating_escape;

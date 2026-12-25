@@ -1636,16 +1636,12 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                             for (_, n, on) in members.iter_mut() {
                                 crate::widgets::checkbox(ui, on, n.as_str());
                             }
+                            crate::widgets::reveal_focus(ui);
                         });
                         group_attribute_boxes(ui, attributes);
                         group_attribute_presets(app, ui, attributes);
-                        // egui doesn't scroll to a control Tab moves the focus to: bring one of the
-                        // form's into view, so Space never toggles a box the user can't see.
-                        let ctx = ui.ctx().clone();
-                        let gained = ctx.memory(|m| m.focused().filter(|id| !m.had_focus_last_frame(*id)));
-                        if let Some(rect) = gained.and_then(|id| ctx.read_response(id)).map(|r| r.rect).filter(|r| ui.min_rect().contains(r.center())) {
-                            ui.scroll_to_rect(rect, None);
-                        }
+                        // So Space never toggles a box the user can't see.
+                        crate::widgets::reveal_focus(ui);
                     });
                     let any = members.iter().any(|m| m.2);
                     // Both commands reject an empty group, so don't offer an OK that can only fail.
@@ -1712,6 +1708,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         });
     hold_focus(ctx, &d, shown.as_ref().map(|r| &r.response));
     app.dialogs.floating_layer = shown.filter(|_| d.floats()).map(|r| r.response.layer_id);
+    if let Some(layer) = app.dialogs.floating_layer {
+        crate::panels::enter::floating_dialog(ctx, layer);
+    }
     // Strip Silence keeps the values it shows, however it closes: Escape, Cancel or one of its actions.
     match &d {
         Dialog::StripSilence { threshold, min_ms, pre_ms, post_ms } => {
@@ -2165,7 +2164,7 @@ pub(crate) fn focus_is_on_layer(ctx: &egui::Context, layer: egui::LayerId) -> bo
 
 /// `focus_is_on_layer` for a dialog's window: also true while a list one of its controls opened is up. The list is a
 /// layer of its own above the window, and keeps the focus until it closes.
-fn focus_is_in_dialog(ctx: &egui::Context, window: egui::LayerId) -> bool {
+pub(crate) fn focus_is_in_dialog(ctx: &egui::Context, window: egui::LayerId) -> bool {
     egui::Popup::is_any_open(ctx) || focus_is_on_layer(ctx, window)
 }
 

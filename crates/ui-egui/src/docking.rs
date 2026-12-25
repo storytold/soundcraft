@@ -895,7 +895,9 @@ impl DockPanels<Panel> for Panels<'_> {
         let shortcuts_run = ui.ctx().viewport_id() == egui::ViewportId::ROOT;
         let held = self.app.docks.view_focus(self.edit).kept_tab && ui.input(|input| input.key_down(egui::Key::Tab));
         let keeps = |app: &crate::SoundApp, shift| shortcuts_run && (held || crate::shortcuts::tab_has_work(app, shift));
-        let keeps_tab = |app: &crate::SoundApp| (keeps(app, false), keeps(app, true));
+        // So does the Tab that goes into a window that just opened.
+        let entering = shortcuts_run && crate::panels::enter::offered(ui.ctx());
+        let keeps_tab = |app: &crate::SoundApp| (entering || keeps(app, false), keeps(app, true));
         // Declared before the widgets drawn over it, for its place in Tab order, and again after this pass's input has
         // changed what Tab has to do.
         crate::framework::host_canvas(ui.ctx(), id, keeps_tab(self.app));

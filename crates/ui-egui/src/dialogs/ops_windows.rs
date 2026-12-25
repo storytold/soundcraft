@@ -646,6 +646,7 @@ fn midi_track_offsets(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.end_row();
                     }
                 });
+                crate::widgets::reveal_focus(ui);
             });
         });
     crate::panels::escape_window(ctx, &shown, &mut open);

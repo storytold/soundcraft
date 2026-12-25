@@ -416,7 +416,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // the keys a focused control acts on itself (see `kept_by_focus`). Tab with Ctrl, Alt or
         // Cmd moves the edit cursor between clip boundaries, as it does with no window open.
         let focus_tab = key == Key::Tab && !(mods.command || mods.ctrl || mods.alt);
-        if floating && (matches!(key, Key::Enter | Key::Escape) || focus_tab || (focused && kept_by_focus(key, mods, typing))) {
+        // Right after a key opened a tool window, Tab goes into it.
+        let entered = focus_tab && !mods.shift && !repeat && !focused && root && crate::panels::enter::enter(ctx);
+        if floating && !entered && (matches!(key, Key::Enter | Key::Escape) || focus_tab || (focused && kept_by_focus(key, mods, typing))) {
             may_edit |= starts_edit;
             kept.push((key, mods));
             continue;
@@ -436,7 +438,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             let key = bracket_typing_plus(key, physical, mods, mac).unwrap_or(named);
             repeating_command(key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
         } else {
-            dispatch(app, press, mac, windows)
+            entered || dispatch(app, press, mac, windows)
         };
         // The focused control keeps the focus, but not a key that ran a shortcut: it must not act
         // on it too (Space must not also press a focused button). A key no shortcut uses stays

@@ -949,6 +949,7 @@ fn sidebar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens) {
                 chosen = Some(side);
             }
         }
+        crate::widgets::reveal_focus(ui);
     });
     if let Some(side) = chosen {
         app.plugin_browser.side = side;

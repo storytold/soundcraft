@@ -880,14 +880,20 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 .max_height(body_height)
                 .min_scrolled_height(body_height)
                 .auto_shrink([false, false])
-                .show(ui, |ui| agents_page(app, ui));
+                .show(ui, |ui| {
+                    agents_page(app, ui);
+                    crate::widgets::reveal_focus(ui);
+                });
         } else if window_height < PREFERENCES_WINDOW_HEIGHT || page == PreferencesPage::Operation {
             egui::ScrollArea::vertical()
                 .id_salt("preferences_body")
                 .max_height(body_height)
                 .min_scrolled_height(body_height)
                 .auto_shrink([false, false])
-                .show(ui, |ui| page_body(app, ui, page, &search, show_unavailable, &mut draft));
+                .show(ui, |ui| {
+                    page_body(app, ui, page, &search, show_unavailable, &mut draft);
+                    crate::widgets::reveal_focus(ui);
+                });
         } else {
             page_body(app, ui, page, &search, show_unavailable, &mut draft);
         }
@@ -897,15 +903,33 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         ui.separator();
         ui.horizontal(|ui| {
             ui.add_space(ui.available_width() - 176.0);
-            if ui.add_sized([80.0, 24.0], egui::Button::new(crate::localization::text("Cancel"))).clicked() {
+            let cancel = ui.add_sized([80.0, 24.0], egui::Button::new(crate::localization::text("Cancel")));
+            if cancel.clicked() {
                 action = Some(Action::Cancel);
             }
-            if ui.add_sized([80.0, 24.0], egui::Button::new(crate::localization::text("OK")).fill(Tokens::current().accent_dark)).clicked() {
+            let ok = ui.add_sized([80.0, 24.0], egui::Button::new(crate::localization::text("OK")).fill(Tokens::current().accent_dark));
+            // The default button has the focus until the user moves it, so Enter applies as it does without a focus. A
+            // key still held from opening the window answers nothing.
+            if !crate::dialogs::focus_is_in_dialog(ui.ctx(), ui.layer_id()) {
+                ok.request_focus();
+            }
+            if ok.has_focus() {
+                // The runtime stops Tab at a window's last control (storytold/craft-libs#3721), so OK keeps the key and
+                // goes round to the first setting itself, or back to Cancel.
+                ui.memory_mut(|m| m.set_focus_lock_filter(ok.id, egui::EventFilter { tab: true, ..Default::default() }));
+                if !ok.gained_focus() && ui.input(|i| i.key_pressed(Key::Tab)) {
+                    let next = if ui.input(|i| i.modifiers.shift) { cancel.id } else { egui::Id::unique("preferences_search") };
+                    ui.memory_mut(|m| m.request_focus(next));
+                }
+            }
+            if ok.clicked() && !crate::dialogs::only_key_repeats(ui) {
                 action = Some(Action::Apply);
             }
         });
     });
     if let Some(shown) = shown {
+        crate::dialogs::modal(ctx, &shown.response, egui::accesskit::Role::Dialog);
+        crate::widgets::show_title_button_focus(ctx, &shown.response);
         let rect = shown.response.rect;
         if rect.min.x.is_finite() && rect.min.y.is_finite() {
             app.ui.preferences_window_pos = Some([rect.min.x, rect.min.y]);
