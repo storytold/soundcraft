@@ -20,6 +20,7 @@ mod osc;
 pub mod pan;
 mod params;
 pub mod pitch_detect;
+pub mod plugin_activity;
 pub mod plugins;
 pub mod spectrum;
 mod util;
@@ -282,6 +283,12 @@ pub trait Plugin: Send {
     /// Called before `prepare`; plugins are realtime until told otherwise.
     fn set_offline(&mut self, _offline: bool) {}
     fn reset(&mut self);
+    /// Called instead of `reset` before the first block after some that went past the plugin (a
+    /// bypass): what it holds of the sound is old. A compressor or gate keeps the gain it holds, so
+    /// it does not come back wide open.
+    fn resume(&mut self) {
+        self.reset();
+    }
     /// Sets a parameter (clamped into range; NaN becomes the default).
     /// Returns `false` if the ID is unknown or the setter refuses the target.
     /// Acceptance does not mean later processing has consumed the target.
@@ -321,6 +328,11 @@ pub trait Plugin: Send {
     /// so it may allocate, block and re-activate the plugin, and it may change what `latency()`
     /// reports; callers read `latency()` again afterwards.
     fn idle(&mut self) {}
+    /// How many times [`Plugin::idle`] has restarted the plugin (CLAP) and left it running; a
+    /// restart that failed does not count. It starts anew each time.
+    fn restarts(&self) -> usize {
+        0
+    }
     /// How long the output keeps ringing after the input stops, in samples.
     fn tail_samples(&self) -> usize {
         0

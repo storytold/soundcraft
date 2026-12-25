@@ -735,7 +735,11 @@ mod tests {
         // The player is up to date; a change that leaves every state generation as it is follows.
         app.last_rev = app.engine.revision;
         app.last_gen_count = app.engine.state_generation_count();
-        app.run("track.change_width", json!({"tracks": [t], "format": "mono"})).unwrap();
+        // A new audio track is mono, so this is a real width change: it moves the revision, not the generations.
+        assert_eq!(app.engine.session().track(soundcraft_model::TrackId(t)).unwrap().format, soundcraft_model::ChannelFormat::Mono);
+        app.run("track.change_width", json!({"tracks": [t], "format": "stereo"})).unwrap();
+        assert_ne!(app.last_rev, app.engine.revision, "the width change reached the document");
+        assert_eq!(app.last_gen_count, app.engine.state_generation_count());
         app.run("window.plugin", json!({"track": t, "slot": 0})).unwrap();
         assert!(app.plugin_window_role((soundcraft_model::TrackId(t), 0)).is_some());
         assert!(!open[0].load(std::sync::atomic::Ordering::Relaxed), "the editor of the instance the player is about to replace stays closed");

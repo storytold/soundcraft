@@ -409,6 +409,16 @@ impl Player {
         self
     }
 
+    /// Input width at the selected rate without opening a recording stream: the width the
+    /// recorder would open, for the routing menus.
+    pub fn input_channels(&self, cfg: &AudioConfig) -> usize {
+        devices::candidates(cfg, false)
+            .0
+            .into_iter()
+            .find_map(|device| record::input_config(&device, cfg).ok())
+            .map_or(0, |config| usize::from(config.channels()))
+    }
+
     /// How much of each device callback's time the render takes, and how many were late
     /// (dropouts). Not measured without a device.
     pub fn audio_load(&self) -> AudioLoad {
