@@ -365,7 +365,9 @@ fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
     let at_insertion = p.get("start_ticks").is_none();
     let start = if at_insertion {
         // Also a Record still waiting in this pass: it starts the take before this write is done.
-        if e.transport.recording || e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Record)) {
+        if e.transport.recording
+            || e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Record | crate::TransportRequest::RecordInto(_)))
+        {
             return Err(bad(CMD, "can't write at the insertion point while recording: stop recording first, or pass start_ticks"));
         }
         // Check the sample position first: rounding to ticks can pull a point just outside an

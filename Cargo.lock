@@ -6708,6 +6708,7 @@ name = "soundcraft-clap-host"
 version = "0.21.0"
 dependencies = [
  "clap-sys",
+ "craft-atomic",
  "libc",
  "libloading 0.9.0",
  "log",
@@ -6921,6 +6922,7 @@ dependencies = [
 name = "soundcraft-vst3-host"
 version = "0.21.0"
 dependencies = [
+ "craft-atomic",
  "libc",
  "libloading 0.9.0",
  "log",

@@ -44,6 +44,11 @@ pub struct OpsState {
     pub quant_swing: f64,
     pub transpose: i64,
     pub velocity_add: i64,
+    /// Change Duration: which way ("scale", "set" or "legato"), and the value of each.
+    pub duration_mode: String,
+    pub duration_scale: f64,
+    pub duration_note: String,
+    pub duration_gap: i64,
     pub rtp_velocity: i64,
     pub rtp_transpose: i64,
     pub rtp_duration: f64,
@@ -89,6 +94,10 @@ impl Default for OpsState {
             quant_swing: 0.0,
             transpose: 12,
             velocity_add: 10,
+            duration_mode: "scale".into(),
+            duration_scale: 50.0,
+            duration_note: "1/16".into(),
+            duration_gap: 0,
             rtp_velocity: 0,
             rtp_transpose: 0,
             rtp_duration: 100.0,
@@ -279,7 +288,7 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
             }
         }
     }
-    egui::Window::new(crate::localization::text("Beat Analysis"))
+    let shown = egui::Window::new(crate::localization::text("Beat Analysis"))
         .id(egui::Id::unique("Beat Analysis"))
         .open(&mut open)
         .default_size(vec2(360.0, 220.0))
@@ -320,6 +329,7 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.label(egui::RichText::new(clip(s, 300)).small());
             }
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_beat_detective = open;
 }
 
@@ -345,7 +355,7 @@ fn tempo_ops(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    egui::Window::new(crate::localization::text("Tempo Operations"))
+    let shown = egui::Window::new(crate::localization::text("Tempo Operations"))
         .id(egui::Id::unique("Tempo Operations"))
         .open(&mut open)
         .default_size(vec2(360.0, 200.0))
@@ -377,6 +387,7 @@ fn tempo_ops(app: &mut SoundApp, ctx: &egui::Context) {
                 result_line(ui, &r);
             }
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_tempo_ops = open;
 }
 
@@ -387,7 +398,7 @@ fn time_ops(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    egui::Window::new(crate::localization::text("Time Operations"))
+    let shown = egui::Window::new(crate::localization::text("Time Operations"))
         .id(egui::Id::unique("Time Operations"))
         .open(&mut open)
         .default_size(vec2(360.0, 200.0))
@@ -433,7 +444,23 @@ fn time_ops(app: &mut SoundApp, ctx: &egui::Context) {
                 result_line(ui, &r);
             }
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_time_ops = open;
+}
+
+/// The ways Change Duration sets the lengths, each with its name in the window.
+const DURATION_MODES: [(&str, &str); 3] = [("scale", "scale"), ("set", "set length"), ("legato", "extend to next note")];
+
+/// The lengths Change Duration sets, in ticks (960 per quarter note).
+const NOTE_LENGTHS: [(&str, i64); 7] = [("1/1", 3840), ("1/2", 1920), ("1/4", 960), ("1/8", 480), ("1/8t", 320), ("1/16", 240), ("1/32", 120)];
+
+/// The parameters of `event.change_duration` for what the window shows.
+fn duration_params(ops: &OpsState) -> Value {
+    match ops.duration_mode.as_str() {
+        "set" => json!({"set": NOTE_LENGTHS.iter().find(|(note, _)| *note == ops.duration_note).map_or(240, |(_, ticks)| *ticks)}),
+        "legato" => json!({"legato": ops.duration_gap}),
+        _ => json!({"scale": ops.duration_scale / 100.0}),
+    }
 }
 
 fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
@@ -441,7 +468,7 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    egui::Window::new(crate::localization::text("MIDI Operations"))
+    let shown = egui::Window::new(crate::localization::text("MIDI Operations"))
         .id(egui::Id::unique("MIDI Operations"))
         .open(&mut open)
         .default_size(vec2(360.0, 220.0))
@@ -449,7 +476,7 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
             egui::ComboBox::from_label(crate::localization::text("Operation")).selected_text(crate::localization::text(&app.ops.midi_op)).show_ui(
                 ui,
                 |ui| {
-                    for c in ["quantize", "transpose", "change velocity", "flatten performance", "restore performance"] {
+                    for c in ["quantize", "transpose", "change velocity", "change duration", "flatten performance", "restore performance"] {
                         ui.selectable_value(&mut app.ops.midi_op, c.to_string(), crate::localization::text(c));
                     }
                 },
@@ -470,6 +497,35 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
                 "change velocity" => {
                     ui.add(egui::Slider::new(&mut app.ops.velocity_add, -127..=127).text(crate::localization::text("Add")));
                 }
+                "change duration" => {
+                    let current = DURATION_MODES.iter().find(|(mode, _)| *mode == app.ops.duration_mode).unwrap_or(&DURATION_MODES[0]).1;
+                    egui::ComboBox::from_label(crate::localization::text("Change")).selected_text(crate::localization::text(current)).show_ui(
+                        ui,
+                        |ui| {
+                            for (mode, label) in DURATION_MODES {
+                                ui.selectable_value(&mut app.ops.duration_mode, mode.to_string(), crate::localization::text(label));
+                            }
+                        },
+                    );
+                    match app.ops.duration_mode.as_str() {
+                        "set" => {
+                            egui::ComboBox::from_label(crate::localization::text("Length")).selected_text(app.ops.duration_note.clone()).show_ui(
+                                ui,
+                                |ui| {
+                                    for (note, _) in NOTE_LENGTHS {
+                                        ui.selectable_value(&mut app.ops.duration_note, note.to_string(), note);
+                                    }
+                                },
+                            );
+                        }
+                        "legato" => {
+                            ui.add(egui::Slider::new(&mut app.ops.duration_gap, 0..=480).text(crate::localization::text("Gap (ticks)")));
+                        }
+                        _ => {
+                            ui.add(egui::Slider::new(&mut app.ops.duration_scale, 10.0..=400.0).text(crate::localization::text("Length %")));
+                        }
+                    }
+                }
                 _ => {}
             }
             ui.label(egui::RichText::new(crate::localization::text("Applies to the selected MIDI clips (or those under the selection).")).small());
@@ -479,12 +535,14 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
                         .run("event.quantize", json!({"grid": app.ops.quant_grid, "strength": app.ops.quant_strength, "swing": app.ops.quant_swing})),
                     "transpose" => app.run("event.transpose", json!({"semitones": app.ops.transpose})),
                     "change velocity" => app.run("event.change_velocity", json!({"add": app.ops.velocity_add})),
+                    "change duration" => app.run("event.change_duration", duration_params(&app.ops)),
                     "flatten performance" => app.run("event.flatten_performance", json!({})),
                     _ => app.run("event.restore_performance", json!({})),
                 };
                 result_line(ui, &r);
             }
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_midi_ops = open;
 }
 
@@ -495,7 +553,7 @@ fn rtp(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let targets = app.engine.target_tracks();
     sync_rtp_form(&mut app.ops, app.engine.session(), targets, ctx.dragged_id().is_some());
-    egui::Window::new(crate::localization::text("MIDI Real-Time Properties"))
+    let shown = egui::Window::new(crate::localization::text("MIDI Real-Time Properties"))
         .id(egui::Id::unique("MIDI Real-Time Properties"))
         .open(&mut open)
         .default_size(vec2(340.0, 200.0))
@@ -525,6 +583,7 @@ fn rtp(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             });
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_rtp = open;
 }
 
@@ -552,7 +611,7 @@ fn midi_track_offsets(app: &mut SoundApp, ctx: &egui::Context) {
     if app.ops.offset_drag.is_some_and(|(track, _)| rows.iter().all(|(id, ..)| *id != track)) {
         app.ops.forget_offset_drag();
     }
-    egui::Window::new(crate::localization::text("MIDI Track Offsets"))
+    let shown = egui::Window::new(crate::localization::text("MIDI Track Offsets"))
         .id(egui::Id::unique("MIDI Track Offsets"))
         .open(&mut open)
         .default_size(vec2(400.0, 260.0))
@@ -589,6 +648,7 @@ fn midi_track_offsets(app: &mut SoundApp, ctx: &egui::Context) {
                 });
             });
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_midi_offsets = open;
 }
 
@@ -723,6 +783,40 @@ mod tests {
         }
         assert_eq!(clip("short".to_string(), 160), "short");
         assert_eq!(clip("é".repeat(160), 160), "é".repeat(160));
+    }
+
+    /// The menu item and its shortcut open the window on Change Duration, and only Apply changes the notes.
+    #[test]
+    fn change_duration_asks_before_it_changes_the_notes() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"kind": "instrument"})).unwrap();
+        let t = app.engine.session().tracks.last().unwrap().id;
+        let notes = json!([{"pitch": 60, "start_ticks": 0, "length_ticks": 200}, {"pitch": 62, "start_ticks": 960, "length_ticks": 200}]);
+        app.run("event.retrospective_record", json!({"track": t.0, "notes": notes})).unwrap();
+        let clip = app.engine.session().track(t).unwrap().clips()[0].clone();
+        app.run("edit.select", json!({"tracks": [t.0], "start": clip.start, "end": clip.end(), "clips": [clip.id.0]})).unwrap();
+        let first_length = |app: &SoundApp| match &app.engine.session().track(t).unwrap().clips()[0].content {
+            soundcraft_model::ClipContent::Midi { sequence } => sequence.notes[0].length,
+            _ => panic!("a MIDI clip"),
+        };
+        let path = "Event > MIDI Operations > Change Duration...";
+        let id = crate::menus::command_for_path(path, &crate::menus::ui_aliases()).unwrap();
+        crate::menus::invoke_menu(&mut app, &id, path);
+        assert!(std::mem::take(&mut app.ui.show_midi_ops), "from the menu");
+        assert!(crate::menus::invoke_shortcut_dialog(&mut app, &id) && app.ui.show_midi_ops, "from its shortcut");
+        assert_eq!(first_length(&app), 200, "nothing changes before Apply");
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .build_ui_state(|ui, app: &mut SoundApp| midi_ops(app, ui.ctx()), app);
+        for (mode, length) in [("scale", 100), ("set", 480), ("legato", 950)] {
+            let ops = &mut h.state_mut().ops;
+            (ops.duration_mode, ops.duration_scale, ops.duration_note, ops.duration_gap) = (mode.into(), 50.0, "1/8".into(), 10);
+            h.run_steps(2);
+            h.get_by_label("Apply").click();
+            h.run_steps(2);
+            assert_eq!(first_length(h.state()), length, "{mode}");
+        }
     }
 
     #[test]
