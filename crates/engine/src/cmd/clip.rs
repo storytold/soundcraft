@@ -7,6 +7,8 @@ use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 
 pub fn specs() -> Vec<CommandSpec> {
+    // macOS reserves Cmd+, for Settings; keep the existing chord on other platforms.
+    let sync_key = (!cfg!(target_os = "macos")).then_some("Cmd+,");
     vec![
         cmd!("clip.edit_lock", "Edit Lock/Unlock", ["Clip"], Some("Cmd+L"), "{clips?}", has_selection, |e, p| flag(
             e,
@@ -119,7 +121,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({}))
         }),
-        cmd!("clip.identify_sync_point", "Identify Sync Point", ["Clip"], Some("Cmd+,"), "{clip?, at?}", has_selection, |e, p| {
+        cmd!("clip.identify_sync_point", "Identify Sync Point", ["Clip"], sync_key, "{clip?, at?}", has_selection, |e, p| {
             let at = position_param(e, "clip.identify_sync_point", p, "at")?.unwrap_or(e.session().edit.selection.start);
             let ids = clip_ids_param(e, p);
             let s = e.session_mut();

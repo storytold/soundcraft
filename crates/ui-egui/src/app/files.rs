@@ -280,7 +280,7 @@ impl SoundApp {
                             name = left.name
                         ),
                         PlanKept::NotListed => crate::localized_format!(
-                            "A take recorded into a folder that is no longer in the Media Folders list stays on disk: save your work, add that folder back to the Media Folders list in Preferences, then recover “{name}” again to place it.",
+                            "A take recorded into a folder that is no longer in the Media Folders list stays on disk: save your work, add that folder back to the Media Folders list in Settings, then recover “{name}” again to place it.",
                             name = left.name
                         ),
                         PlanKept::Away => crate::localized_format!(

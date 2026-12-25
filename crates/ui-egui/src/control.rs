@@ -102,7 +102,7 @@ fn agent_refuses(method: &str, p: &Value, scope: &AgentScope) -> Result<(), Stri
         let reason = match id.as_str() {
             "ui.set" => "can change UI paths outside the agent's folder confinement; only the person may set UI state",
             "ui.shortcut" => "changes what the person's keys do; only the person can change them, in Setup › Keyboard Shortcuts",
-            _ => "changes what agents may do; only the person can change it, in Preferences › AI Agents",
+            _ => "changes what agents may do; only the person can change it, in Settings › AI Agents",
         };
         return Err(format!("`{id}` {reason}"));
     }

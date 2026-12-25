@@ -154,8 +154,8 @@ fn tab_passes_what_only_the_pointer_works() {
 
     soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "setup.preferences", "Setup > Preferences...");
     h.run_steps(4);
-    assert!(h.query_by_role_and_label(Role::Window, "SoundCraft Preferences").is_some());
-    assert!(!silent_stop_at(&h, pos2(2.0, 998.0)), "behind Preferences");
+    assert!(h.query_by_role_and_label(Role::Window, "Settings").is_some());
+    assert!(!silent_stop_at(&h, pos2(2.0, 998.0)), "behind Settings");
 
     let mut h = harness();
     h.state_mut().run("window.mix", json!({"value": true})).unwrap();

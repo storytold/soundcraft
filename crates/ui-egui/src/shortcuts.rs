@@ -277,6 +277,7 @@ pub(crate) fn tab_has_work(app: &SoundApp, shift: bool) -> bool {
 /// A press that depends on where the piano roll is waits for [`run_after_panels`], in the main window's pass only: a
 /// pass of another viewport (the separate Video window) runs its presses at once, and leaves the main window's waiting.
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
+    crate::keymap::set_platform(ctx.os().is_mac());
     crate::keymap::sync(&app.ui.shortcuts);
     let root = ctx.viewport_id() == egui::ViewportId::ROOT;
     // Left by a pass that ended before its panels: too old to run. Another viewport's pass runs in between and
@@ -743,11 +744,13 @@ fn selected_part(app: &SoundApp, clip: ClipId) -> Option<(TrackId, Range)> {
 }
 
 fn ui_command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
-    crate::menus::UI_COMMANDS
-        .iter()
-        .filter(|c| keeps_default(c.0))
-        .find(|c| c.3.and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac)))
-        .map(|c| c.0)
+    crate::keymap::on_platform(mac, || {
+        crate::menus::UI_COMMANDS
+            .iter()
+            .filter(|c| keeps_default(c.0))
+            .find(|c| crate::keymap::platform_default(c.0, c.3, mac).and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac)))
+            .map(|c| c.0)
+    })
 }
 
 /// Whether these keys were the default of a command the person changed (`keymap::released`).
@@ -879,11 +882,15 @@ fn repeating_command(key: Key, mods: Modifiers, mac: bool) -> Option<(&'static s
 }
 
 fn command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
-    soundcraft_engine::command_specs()
-        .iter()
-        .filter(|c| keeps_default(c.id))
-        .find(|c| c.shortcut.and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac)))
-        .map(|c| c.id)
+    crate::keymap::on_platform(mac, || {
+        soundcraft_engine::command_specs()
+            .iter()
+            .filter(|c| keeps_default(c.id))
+            .find(|c| {
+                crate::keymap::platform_default(c.id, c.shortcut, mac).and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac))
+            })
+            .map(|c| c.id)
+    })
 }
 
 /// Keys with context-dependent meaning. Returns true when handled. A key that only runs a command which also has a
@@ -1715,6 +1722,59 @@ mod tests {
     }
 
     #[test]
+    fn comma_follows_the_runtime_platform_and_rebindings() {
+        use crate::keymap::{Rebinds, on_platform, sync};
+        for mac in [true, false] {
+            on_platform(mac, || {
+                let mut shortcuts = Rebinds::default();
+                let mods = if mac { MAC_CMD } else { PC_CTRL };
+                sync(&shortcuts);
+                assert_eq!(command_for(Key::Comma, mods, mac), Some(if mac { "setup.preferences" } else { "clip.identify_sync_point" }));
+                shortcuts.set("setup.preferences", Some("Cmd+Alt+F9")).unwrap();
+                sync(&shortcuts);
+                assert_ne!(command_for(Key::Comma, mods, mac), Some("setup.preferences"));
+                shortcuts.set("setup.preferences", None).unwrap();
+                sync(&shortcuts);
+                assert_ne!(command_for(Key::Comma, mods, mac), Some("setup.preferences"));
+                shortcuts.reset(Some("setup.preferences"));
+                sync(&shortcuts);
+                assert_eq!(command_for(Key::Comma, mods, mac), Some(if mac { "setup.preferences" } else { "clip.identify_sync_point" }));
+                sync(&Rebinds::default());
+            });
+        }
+    }
+
+    #[test]
+    fn clearing_settings_in_the_shortcuts_dialog_releases_the_key() {
+        use super::{Press, dispatch};
+        use crate::keymap::{Rebinds, on_platform, sync};
+        on_platform(true, || {
+            let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+            let mut shortcuts = Rebinds::default();
+            let press = Press { key: Key::Comma, physical: Some(Key::Comma), mods: MAC_CMD };
+            sync(&shortcuts);
+            assert!(dispatch(&mut app, press, true, false));
+            assert!(app.ui.show_preferences);
+            app.ui.show_preferences = false;
+
+            let mut dialog = shortcuts.shared(true);
+            dialog.clear(&"setup.preferences".into());
+            shortcuts.follow(&dialog);
+            sync(&shortcuts);
+            assert_eq!(shortcuts.shortcut_of("setup.preferences"), None);
+            assert!(!dispatch(&mut app, press, true, false));
+            assert!(!app.ui.show_preferences);
+
+            dialog.reset(&"setup.preferences".into());
+            shortcuts.follow(&dialog);
+            sync(&shortcuts);
+            assert!(dispatch(&mut app, press, true, false));
+            assert!(app.ui.show_preferences);
+            sync(&Rebinds::default());
+        });
+    }
+
+    #[test]
     fn cmd_and_ctrl_stay_apart_on_macos() {
         assert!(mods_match(want("Cmd+S"), MAC_CMD, true));
         assert!(!mods_match(want("Cmd+S"), Modifiers::CTRL, true));
@@ -1845,17 +1905,13 @@ mod tests {
         };
         // Whether the command with this id has a shortcut without Ctrl, the Mac Control key.
         let without_ctrl = |id: &str| {
-            let shortcut = soundcraft_engine::command_specs()
-                .iter()
-                .find(|c| c.id == id)
-                .and_then(|c| c.shortcut)
-                .or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3));
+            let shortcut = crate::keymap::default_for(id, false);
             shortcut.and_then(parse).is_some_and(|(m, _)| !m.ctrl)
         };
         for mac in [true, false] {
             let shown = |shortcut: &&str| !shortcut_label(shortcut, mac).is_empty();
             for command in soundcraft_engine::command_specs() {
-                let Some(shortcut) = command.shortcut else { continue };
+                let Some(shortcut) = crate::keymap::default_for(command.id, mac) else { continue };
                 let Some((want, key)) = parse(shortcut).filter(|keys| *keys != (Modifiers::NONE, Key::Space)) else { continue };
                 let modifiers = held(want, mac);
                 if !shown(&shortcut) {
@@ -1892,8 +1948,8 @@ mod tests {
                     assert_eq!(app.engine.journal.back().map(|(id, _)| id.as_str()), Some(command.id), "{shortcut:?}, mac: {mac}");
                 }
             }
-            for (id, _, _, shortcut) in crate::menus::UI_COMMANDS {
-                let Some(shortcut) = shortcut.filter(|s| *s != "Cmd+=") else { continue };
+            for (id, _, _, _) in crate::menus::UI_COMMANDS {
+                let Some(shortcut) = crate::keymap::default_for(id, mac).filter(|s| *s != "Cmd+=") else { continue };
                 let Some((want, key)) = parse(shortcut) else { continue };
                 let modifiers = held(want, mac);
                 let found = command_for(key, modifiers, mac).or_else(|| ui_command_for(key, modifiers, mac));

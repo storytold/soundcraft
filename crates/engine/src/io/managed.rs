@@ -688,7 +688,7 @@ pub struct Refreshed {
 impl Refresh {
     pub fn new(e: &Engine) -> Result<Self> {
         if !e.media_catalog.enabled {
-            return Err(error("turn on the Media Catalog in Preferences first"));
+            return Err(error("turn on the Media Catalog in Settings first"));
         }
         e.media_catalog.validate_search()?;
         let s = e.session();

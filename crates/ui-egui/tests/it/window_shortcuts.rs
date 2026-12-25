@@ -43,6 +43,50 @@ fn cmd_ctrl_equals_opens_the_score_editor_on_a_mac() {
 }
 
 #[test]
+fn cmd_comma_opens_settings_on_a_mac() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let ctx = egui::Context::default();
+    ctx.set_os(OperatingSystem::Mac);
+    app.engine.transport.playing = true;
+    press(&ctx, &mut app, Key::Comma, MAC_CMD);
+    assert!(!app.ui.show_preferences, "Settings is unavailable during playback");
+    app.engine.transport.playing = false;
+    press(&ctx, &mut app, Key::Comma, Modifiers::CTRL);
+    assert!(!app.ui.show_preferences, "Control+Comma is distinct from Command+Comma");
+    press(&ctx, &mut app, Key::Comma, MAC_CMD);
+    assert!(app.ui.show_preferences);
+}
+
+#[test]
+fn settings_shortcut_can_be_reassigned_cleared_and_reset() {
+    use serde_json::json;
+
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let ctx = egui::Context::default();
+    ctx.set_os(OperatingSystem::Mac);
+    press(&ctx, &mut app, Key::Comma, MAC_CMD);
+    assert!(app.ui.show_preferences);
+    app.ui.show_preferences = false;
+
+    app.run("ui.shortcut", json!({"command": "setup.preferences", "shortcut": "Cmd+Alt+F9"})).unwrap();
+    press(&ctx, &mut app, Key::Comma, MAC_CMD);
+    assert!(!app.ui.show_preferences, "the old shortcut was released");
+    let keys = Modifiers { alt: true, ..MAC_CMD };
+    press(&ctx, &mut app, Key::F9, keys);
+    assert!(app.ui.show_preferences, "the assigned shortcut opens Settings once");
+    app.ui.show_preferences = false;
+
+    app.run("ui.shortcut", json!({"command": "setup.preferences", "shortcut": null})).unwrap();
+    press(&ctx, &mut app, Key::Comma, MAC_CMD);
+    assert!(!app.ui.show_preferences, "clearing does not restore the default shortcut");
+    press(&ctx, &mut app, Key::F9, keys);
+    assert!(!app.ui.show_preferences, "the cleared shortcut does not open Settings");
+    app.run("ui.shortcut", json!({"command": "setup.preferences", "reset": true})).unwrap();
+    press(&ctx, &mut app, Key::Comma, MAC_CMD);
+    assert!(app.ui.show_preferences, "reset restores the platform default");
+}
+
+#[test]
 fn command_m_inverts_selected_clips_once_per_press() {
     use serde_json::json;
 

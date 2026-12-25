@@ -257,6 +257,9 @@ const DEFERRED_LABELS: &[&str] = &["AudioSuite > Pitch Shift > Pitch Shift Legac
 
 /// Display names come from our processor registry; paths remain legacy automation keys.
 fn display_menu_label(path: &str, fallback: &str) -> String {
+    if path == "Setup > Preferences..." {
+        return SETTINGS_MENU_LABEL.into();
+    }
     if DEFERRED_LABELS.contains(&path) {
         return fallback.to_string();
     }
@@ -376,6 +379,17 @@ fn add_insert_sections(roots: &mut [MenuNode]) {
     }
 }
 
+pub const SETTINGS_MENU_LABEL: &str = "Settings...";
+
+/// On macOS Settings belongs to the application menu, outside the catalog tree.
+pub fn menu_tree(mac: bool) -> Vec<MenuNode> {
+    let mut roots = tree();
+    if mac && let Some(setup) = roots.iter_mut().find(|node| node.path == "Setup") {
+        setup.children.retain(|node| node.path != "Setup > Preferences...");
+    }
+    roots
+}
+
 pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
     let t = crate::theme::Tokens::current();
     let menu_entries_enabled = !app.ui.show_preferences;
@@ -389,7 +403,15 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                         if ui.button(crate::localization::text("About SoundCraft")).clicked() {
                             app.ui.show_about = true;
                         }
-                        if ui.add_enabled(preferences_enabled, egui::Button::new(crate::localization::text("Preferences..."))).clicked() {
+                        if ui.ctx().os().is_mac()
+                            && ui
+                                .add_enabled(
+                                    preferences_enabled,
+                                    egui::Button::new(crate::localization::text(SETTINGS_MENU_LABEL))
+                                        .shortcut_text(crate::keymap::shown("setup.preferences", true)),
+                                )
+                                .clicked()
+                        {
                             let _ = app.run("setup.preferences", json!({"value": true}));
                         }
                         // Nightly has no in-app updater: ArtCraft Launcher installs and updates it.
@@ -409,7 +431,7 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                     });
                 });
                 let extra = ui_aliases();
-                for root in tree() {
+                for root in menu_tree(ui.ctx().os().is_mac()) {
                     ui.menu_button(crate::localization::text(&root.label), |ui| {
                         scrolling(ui, |ui| {
                             ui.add_enabled_ui(menu_entries_enabled, |ui| {
@@ -525,8 +547,8 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     let (enabled, checked) = item_state(app, &n.path, id.as_deref());
     let label = live_label(app, id.as_deref()).unwrap_or_else(|| crate::localization::text(&n.label).to_string());
     let label = if checked { format!("✔ {label}") } else { label };
-    let shortcut = id.as_deref().and_then(shortcut_for).unwrap_or_default();
-    let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(&shortcut, ui.ctx().os().is_mac()));
+    let shortcut = id.as_deref().map(|id| crate::keymap::shown(id, ui.ctx().os().is_mac())).unwrap_or_default();
+    let btn = egui::Button::new(label).shortcut_text(shortcut);
     let response = ui.add_enabled(enabled, btn);
     let response = if says_not_available_yet(&n.path, id.as_deref()) {
         response.on_disabled_hover_text(crate::localization::text("Not available yet."))
@@ -793,14 +815,14 @@ fn agent_settings(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     // Agent folders in force: an agent's request, or input it queued (clicks through Preferences).
     // The agent settings choose those folders, so only the person changes them.
     if p.as_object().is_some_and(|p| !p.is_empty()) && soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local()) {
-        return Err("the agent settings choose the folders agents may use; only the person can change them, in Preferences › AI Agents".into());
+        return Err("the agent settings choose the folders agents may use; only the person can change them, in Settings › AI Agents".into());
     }
     // Who lets agents in is the person's own choice: never a control request (any program that can
     // read the `--control` token could send it) nor the input one queued (a click on the page).
     let consent = ["connectAgents", "allowAgentControl"].iter().any(|key| p.get(key).is_some());
     if consent && (app.remote_request || crate::control::gesture_pending(app)) {
         return Err(
-            "'Let AI agents use this window' and 'Allow Agent Control' let agents in; only the person can change them, in Preferences › AI Agents"
+            "'Let AI agents use this window' and 'Allow Agent Control' let agents in; only the person can change them, in Settings › AI Agents"
                 .into(),
         );
     }
@@ -1025,6 +1047,12 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     // A command that waits for the take is greyed out in its menu; its shortcut has the engine refuse it with the
     // reason, and never reaches a dialog or the save question, which would stop the take.
     if refuse_while_recording(app, id).is_some() {
+        return true;
+    }
+    if id == "setup.preferences" {
+        if preferences_menu_enabled(app) {
+            let _ = app.run(id, json!({"value": true}));
+        }
         return true;
     }
     (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || menu_only(app, id) || crate::dialogs::ask_to_save(app, id, &json!({}))
@@ -1478,6 +1506,23 @@ pub fn parity() -> Value {
 mod tests {
     use super::*;
     use crate::{Services, SoundApp};
+
+    #[test]
+    fn settings_menu_follows_the_platform() {
+        let aliases = ui_aliases();
+        for mac in [true, false] {
+            let roots = menu_tree(mac);
+            let setup = roots.iter().find(|node| node.path == "Setup").unwrap();
+            let settings: Vec<_> =
+                setup.children.iter().filter(|node| command_for_path(&node.path, &aliases).as_deref() == Some("setup.preferences")).collect();
+            if mac {
+                assert!(settings.is_empty(), "the application menu already opens Settings");
+            } else {
+                assert_eq!(settings.len(), 1, "Setup must keep Settings reachable");
+                assert_eq!(settings[0].label, "Settings...");
+            }
+        }
+    }
 
     /// Options › Solo Mode ticks the solo mode and the latch choice in effect, and picking one of
     /// them leaves the other alone. AFL, PFL and Momentary aren't available, so they are disabled.

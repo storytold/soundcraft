@@ -88,7 +88,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             session_setup
         ),
-        cmd!(noundo "setup.preferences", "Preferences...", ["Setup"], None, "{}", always, |e, _| Ok(json!({"edit": e.session().edit.clone()}))),
+        cmd!(noundo "setup.preferences", "Settings...", ["Setup"], if cfg!(target_os = "macos") { Some("Cmd+,") } else { None }, "{}", always, |e, _| Ok(json!({"edit": e.session().edit.clone()}))),
         cmd!(noundo "setup.reset_edit_state", "Reset Edit Settings", [], None, "{}", always, |e, _| {
             let s = e.session_mut();
             // `flags` and `values` also hold the session's content: clip effects, track offsets, the

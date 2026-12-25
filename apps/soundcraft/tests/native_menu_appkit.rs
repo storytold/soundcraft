@@ -144,7 +144,7 @@ fn main() {
     fn check_bar(bar: &NSMenu) -> usize {
         let aliases = menus::ui_aliases();
         let mut shown = 0;
-        for (i, root) in menus::tree().iter().enumerate() {
+        for (i, root) in menus::menu_tree(true).iter().enumerate() {
             let item = bar.itemAtIndex(i as isize + 1).expect("a menu per root");
             check(&item.submenu().expect("a submenu"), root, &aliases, &mut shown);
         }
@@ -540,6 +540,35 @@ fn main() {
         };
         let press = |chars: &str, code: u16, flags| bar.performKeyEquivalent(&dequeue(nsapp, &key_down(chars, code, flags, false)));
         let (cmd, alt) = (NSEventModifierFlags::Command, NSEventModifierFlags::Option);
+        // Settings must lose its AppKit equivalent when cleared and regain it only on reset.
+        let app_menu = bar.itemAtIndex(0).and_then(|item| item.submenu()).expect("the application menu");
+        let settings = || {
+            (0..app_menu.numberOfItems())
+                .filter_map(|i| app_menu.itemAtIndex(i))
+                .find(|item| item.title().to_string() == "Settings...")
+                .expect("Settings in the application menu")
+        };
+        assert_eq!(settings().keyEquivalent().to_string(), ",");
+        assert!(press(",", 43, cmd), "⌘, opens Settings");
+        frame(app, menu);
+        assert!(app.ui.show_preferences);
+        app.ui.show_preferences = false;
+        settle(app, menu);
+        give(app, "setup.preferences", None);
+        settle(app, menu);
+        assert!(settings().keyEquivalent().to_string().is_empty());
+        assert!(!press(",", 43, cmd), "AppKit no longer takes ⌘,");
+        frame(app, menu);
+        assert!(!app.ui.show_preferences);
+        app.run("ui.shortcut", json!({"command": "setup.preferences", "reset": true})).expect("the default");
+        settle(app, menu);
+        assert_eq!(settings().keyEquivalent().to_string(), ",");
+        assert!(press(",", 43, cmd), "⌘, is Settings' key equivalent again");
+        frame(app, menu);
+        assert!(app.ui.show_preferences);
+        app.ui.show_preferences = false;
+        settle(app, menu);
+
         let before = check_bar(&bar);
 
         // ⌘1 goes from Window › Transport to Setup › Keyboard Shortcuts, which has none by default.
