@@ -465,6 +465,30 @@ fn reveal_here(request: Option<Option<egui::ViewportId>>, here: Option<egui::Vie
     }
 }
 
+/// Whether `panel` shows in the main window's layout: open, and not behind another tab. The layout may not have been
+/// drawn since a panel was opened or closed (in the other window, or by a command earlier in this input pass), so the
+/// panel sync the next draw starts with is applied to a copy first: it restores every panel the marks ask for, and a
+/// restored panel may take the front of a tab group. A panel in a collapsed (iconic) column shows only in the flyout
+/// the user opens over it, which the layout does not record: the group's active tab there counts as showing, and
+/// the caller finds out from its own drawing whether the flyout is open.
+pub(crate) fn in_front(app: &crate::SoundApp, panel: Panel) -> bool {
+    let edit = app.ui.window == crate::MainWindow::Edit;
+    let workspace = if edit { &app.ui.docking } else { &app.ui.mix_docking };
+    let mut workspace = workspace.clone();
+    if sync(&mut workspace, app, edit, None).is_err() {
+        return false;
+    }
+    let layout = workspace.layout();
+    match layout.panel_state(&panel) {
+        PanelState::Front => true,
+        PanelState::Open => {
+            layout.opens_in_flyout(&panel)
+                && layout.place(&panel).and_then(|place| layout.group(&place)).is_some_and(|group| group.active_panel() == Some(&panel))
+        }
+        _ => false,
+    }
+}
+
 /// Whether `edit`'s layout is on screen: both are with Mix in its own window, else only the main window's.
 fn layout_shown(app: &crate::SoundApp, edit: bool) -> bool {
     app.ui.mix_separate || (app.ui.window == crate::MainWindow::Edit) == edit

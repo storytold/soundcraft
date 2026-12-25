@@ -1,5 +1,5 @@
 use super::modifiers::{self, BypassClick, BypassDrag, OPEN_EXTRA_WINDOW};
-use super::plugin_menu::{instrument_menu, plugin_info, plugin_menu, plugin_menu_with_search, quick_menu_many_tracks_hint};
+use super::plugin_menu::{hosts_instrument, instrument_menu, plugin_info, plugin_menu, plugin_menu_with_search, quick_menu_many_tracks_hint};
 use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
 use egui::Pos2;
 use soundcraft_model::{INSERT_SLOTS, TrackId};
@@ -12,8 +12,11 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let (id, slot) = (track.id, soundcraft_mix::INSTRUMENT_SLOT);
     let ins = track.instrument.as_ref();
     let resp = ui.interact(r, ui.scope_id().with(("instrument", id.0)), super::insert_drag::sense(ins.is_some()));
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Instrument for {}", track.name)));
     let shown = ins.map(shown_name);
+    // A filled slot's name starts with the plugin name it shows.
+    let whose = crate::localized_format!("Instrument for {}", track.name);
+    let name = shown.as_ref().map_or_else(|| whose.clone(), |(name, _)| format!("{name}, {whose}"));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
     match shown {
         Some((name, color)) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, name, color, None),
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
@@ -38,10 +41,45 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     } else {
         resp.clone()
     };
-    let popup = if used { egui::Popup::context_menu(&menu_resp) } else { egui::Popup::menu(&menu_resp) };
+    // A used slot's click opens its instrument's window, so its menu is a right-click away; from the keyboard,
+    // Shift+F10 or the Menu key opens that menu under the slot instead of at the pointer.
+    let by_key_id = resp.id.with("menu-by-key");
+    let key_open = used
+        && resp.has_focus()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10) || i.consume_key(egui::Modifiers::NONE, egui::Key::Menu));
+    if key_open {
+        ui.ctx().data_mut(|d| d.insert_temp(by_key_id, true));
+    }
+    let by_key = ui.ctx().data(|d| d.get_temp::<bool>(by_key_id)).unwrap_or(false);
+    let popup = if by_key {
+        egui::Popup::menu(&menu_resp).open_memory(key_open.then_some(egui::SetOpenCommand::Bool(true)))
+    } else if used {
+        egui::Popup::context_menu(&menu_resp)
+    } else {
+        egui::Popup::menu(&menu_resp)
+    };
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    if popup.show(|ui| instrument_menu(app, ui, id)).is_some() {
+    // Read before the menu runs, which may take the key.
+    let escape = by_key && ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let escape_id = resp.id.with("menu-by-key-escape");
+    if escape {
+        ui.ctx().data_mut(|d| d.insert_temp(escape_id, true));
+    }
+    let shown = popup.show(|ui| instrument_menu(app, ui, id));
+    if shown.is_some() {
         app.ui.plugin_window_focus.menu_slot = Some(((id, slot), resp.id));
+    }
+    if by_key && shown.is_none() {
+        // Escape gives the keyboard back to the slot, so its keys work again; a click elsewhere keeps
+        // the focus where it went.
+        let escaped = ui.ctx().data_mut(|d| d.remove_temp::<bool>(escape_id)).unwrap_or(false);
+        if escaped {
+            resp.request_focus();
+        }
+        ui.ctx().data_mut(|d| d.remove_temp::<bool>(by_key_id));
+    } else if !escape {
+        // An Escape the menu kept open (it cleared the search) counts no longer.
+        ui.ctx().data_mut(|d| d.remove_temp::<bool>(escape_id));
     }
     crate::sampler_window::drop_target(app, ui.ctx(), ui.layer_id(), r, id);
     crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Instrument(id));
@@ -217,9 +255,10 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     // Built only when asked for: the description while an accessibility client listens, the tooltip
     // on hover. Every strip draws ten of these slots each pass.
     let mac = ui.ctx().os().is_mac();
-    let _ = ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(quick_menu_many_tracks_hint(mac)));
+    let instruments = hosts_instrument(app, id);
+    let _ = ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(quick_menu_many_tracks_hint(mac, instruments)));
     let menu_resp = resp.clone().on_hover_ui(|ui| {
-        let many = quick_menu_many_tracks_hint(mac);
+        let many = quick_menu_many_tracks_hint(mac, instruments);
         let tip = match &ins {
             None => crate::localized_format!("Click to choose a plugin. Right-click for the quick menu. {many}", many = many),
             Some(_) => slot_tip(name, mac, &many),
@@ -290,37 +329,6 @@ fn dot_list(app: &mut SoundApp, ui: &mut Ui, id: soundcraft_model::TrackId, slot
 /// or bypassed, in either theme (the accent doesn't on the dark theme's grey and blue faces).
 fn dot_focus_colour(t: &Tokens) -> Color32 {
     t.text
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// WCAG contrast ratio between two colours (1 = identical, 21 = black on white).
-    fn contrast(a: Color32, b: Color32) -> f32 {
-        let lum = |c: Color32| {
-            let lin = |v: u8| {
-                let v = f32::from(v) / 255.0;
-                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-        };
-        let (hi, lo) = (lum(a).max(lum(b)), lum(a).min(lum(b)));
-        (hi + 0.05) / (lo + 0.05)
-    }
-
-    /// A focus indicator needs 3:1 against what it is drawn on: every face of a used slot,
-    /// active or bypassed, in both themes.
-    #[test]
-    fn the_dots_focus_ring_stands_out_on_every_used_slot_face() {
-        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
-            let ring = dot_focus_colour(&t);
-            for face in t.slot_face.iter().chain(&t.slot_bypassed) {
-                let ratio = contrast(ring, *face);
-                assert!(ratio >= 3.0, "{name}: focus ring {ring:?} on {face:?} is only {ratio:.2}:1");
-            }
-        }
-    }
 }
 
 /// The tooltip of a used insert slot: every way to open it, change it and bypass it, and inserting
@@ -400,11 +408,10 @@ const _: () = assert!(INSERT_SLOTS <= u32::BITS as usize, "widen the gesture's s
 /// The start of the undo key of a mouse bypass gesture.
 const GESTURE_KEY: &str = "insert_bypass:";
 
-/// Whether a mouse bypass gesture holds the engine's undo merge. The gesture ends it itself at its
-/// release; the main window's idle pointer must not, since a gesture in the separate Mix window
+/// Whether a mouse bypass gesture or a surround panner holds the engine's undo merge. Each ends it itself; the main window's idle pointer must not, since a gesture in the separate Mix window
 /// has a pointer of its own.
 pub(crate) fn gesture_holds_merge(engine: &soundcraft_engine::Engine) -> bool {
-    engine.merge_key().is_some_and(|k| k.starts_with(GESTURE_KEY))
+    engine.merge_key().is_some_and(|k| k.starts_with(GESTURE_KEY) || k.starts_with(super::PANNER_KEY))
 }
 
 /// Each viewport (the main window, the separate Mix window) runs its own gesture.
@@ -682,5 +689,36 @@ fn run_bypass_click(app: &mut SoundApp, ctx: &egui::Context, track: TrackId, slo
     if let Ok(r) = app.run("mix.insert_bypass", params) {
         app.ui.status = crate::localized_format!("Insert bypass: {} bypassed, {} active", r["bypassed"], r["active"]);
         announce(ctx, &app.ui.status);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG contrast ratio between two colours (1 = identical, 21 = black on white).
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let lum = |c: Color32| {
+            let lin = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        };
+        let (hi, lo) = (lum(a).max(lum(b)), lum(a).min(lum(b)));
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// A focus indicator needs 3:1 against what it is drawn on: every face of a used slot,
+    /// active or bypassed, in both themes.
+    #[test]
+    fn the_dots_focus_ring_stands_out_on_every_used_slot_face() {
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let ring = dot_focus_colour(&t);
+            for face in t.slot_face.iter().chain(&t.slot_bypassed) {
+                let ratio = contrast(ring, *face);
+                assert!(ratio >= 3.0, "{name}: focus ring {ring:?} on {face:?} is only {ratio:.2}:1");
+            }
+        }
     }
 }
