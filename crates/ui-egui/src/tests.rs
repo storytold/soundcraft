@@ -4877,3 +4877,97 @@ fn an_instruments_knob_turned_away_and_back_right_after_undo_counts() {
         assert_eq!(held(&app), at(back), "a frame without a report in between: {pause}");
     }
 }
+
+/// A knob turned in an instrument's window after a control in SoundCraft's window was used that still has the keyboard,
+/// a text box say, is a step of its own. The values an instrument moves along with a knob in its panel are not.
+#[test]
+fn an_instruments_turn_leaves_the_step_of_a_control_with_the_keyboard() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.advance_test_clock(std::time::Duration::ZERO);
+    let (keys, param) = keys_with_a_value(&mut app);
+    let held = |app: &SoundApp| app.engine.session().track(keys).unwrap().instrument.as_ref().unwrap().params[param.id];
+    let turn = |app: &mut SoundApp| {
+        let value = param.min + (param.max - param.min) * 0.4;
+        app.store_editor_changes(vec![(keys, soundcraft_mix::INSTRUMENT_SLOT, param.id.into(), value)], Vec::new());
+        app.take_waiting_edits();
+    };
+    app.wants_keyboard = true;
+    app.store_track_comments(keys, "Soft");
+    turn(&mut app);
+    assert_ne!(held(&app), param.min);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!((held(&app), app.engine.session().track(keys).unwrap().comments.as_str()), (param.min, "Soft"));
+
+    app.advance_test_clock(std::time::Duration::from_secs(1));
+    let steps = app.engine.undo_history().len();
+    let other = &soundcraft_dsp::plugin_info(&app.engine.session().track(keys).unwrap().instrument.as_ref().unwrap().plugin).unwrap().params[1];
+    let set = json!({"track": keys.0, "slot": "instrument", "param": other.id, "value": other.max});
+    app.engine.execute_merged("mix.insert_param", &set, &format!("instrument_param:{}:{}", keys.0, other.id)).unwrap();
+    turn(&mut app);
+    assert_ne!(held(&app), param.min);
+    assert_eq!(app.engine.undo_history().len(), steps + 1, "the panel's knob and what moved with it");
+}
+
+/// A press in the separate Mix window ends a turn in a plugin's window as one in the main window does. With a track in
+/// Touch what is dragged there would otherwise join the turn's step.
+#[test]
+fn a_press_in_the_separate_mix_window_ends_a_turn_in_a_plugins() {
+    use egui::{Event, Modifiers, PointerButton, RawInput, Rect, pos2, vec2};
+    use std::cell::Cell;
+    thread_local! {
+        static PRESSED: Cell<bool> = const { Cell::new(false) };
+    }
+    fn render_mix(ctx: &egui::Context, viewport: egui::ImmediateViewport<'_>) {
+        let button = Event::PointerButton { pos: pos2(1.0, 1.0), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+        let raw = RawInput {
+            viewport_id: viewport.ids.this,
+            viewports: [(viewport.ids.this, egui::ViewportInfo::default())].into_iter().collect(),
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 720.0))),
+            events: if PRESSED.get() { vec![button] } else { Vec::new() },
+            ..Default::default()
+        };
+        ctx.run_ui(raw, viewport.viewport_ui_cb).textures_delta.clear();
+    }
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    ctx.set_embed_viewports(false);
+    egui::Context::set_immediate_viewport_renderer(render_mix);
+    for (pressed, steps) in [(false, 1), (true, 2)] {
+        let (mut app, kick, _) = kick_ride("touch");
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "gain"})).unwrap();
+        app.advance_test_clock(std::time::Duration::ZERO);
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 2);
+        let before = app.engine.undo_history().len();
+        gain_report(&mut app, kick, -6.0);
+        PRESSED.set(pressed);
+        ctx.run_ui(RawInput::default(), |ui| crate::mix_window::show_separate(&mut app, ui.ctx())).textures_delta.clear();
+        app.engine.execute_merged("mix.pan", &json!({"track": snare.0, "pan": 0.5}), "pan").unwrap();
+        assert_eq!(app.engine.undo_history().len(), before + steps, "pressed: {pressed}");
+    }
+}
+
+/// Picking a step in the Undo History window goes back to that step, also with a full history and an edit in a plugin's
+/// window that wasn't stored yet, which is one more step.
+#[test]
+fn picking_a_step_of_a_full_undo_history_takes_a_waiting_edit_into_account() {
+    use egui_kittest::kittest::Queryable;
+    let (mut app, kick, _) = linked_gain_pair();
+    for name in ["One", "Two", "Three", "Four"] {
+        app.run("track.rename", json!({"track": kick.0, "name": name})).unwrap();
+    }
+    app.engine.set_history_limit(4);
+    let mut waiting = Some(vec![(kick, 1, "gain".into(), -6.0)]);
+    app.editor_poll_fixture = Some(Box::new(move |_| (waiting.take().unwrap_or_default(), Vec::new(), Vec::new())));
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(crate::framework::install_headless)
+        .with_size(egui::vec2(400.0, 400.0))
+        .build_ui_state(|ui, app: &mut SoundApp| crate::panels::undo_history(app, ui), app);
+    h.run_steps(2);
+    h.get_by_label_contains("2  ").click();
+    h.run_steps(2);
+    let app = h.state();
+    assert_eq!((app.engine.session().track(kick).unwrap().name.as_str(), app.engine.undo_history().len()), ("Two", 2));
+    assert_eq!(app.engine.history_limit, 4);
+}

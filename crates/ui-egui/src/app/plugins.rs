@@ -271,6 +271,12 @@ impl SoundApp {
     /// As [`Self::execute_in_gesture`], for values of `t`'s instrument turned in its own window, `param` one of them.
     /// They belong to that turn, unless a gesture in SoundCraft's own window is going on.
     fn store_instrument_turn(&mut self, id: &str, params: &Value, t: TrackId, param: &str) -> bool {
+        // A step open only because a control has the keyboard has nothing to do with it. The instrument's own panel does:
+        // turning a knob there can move other values, which are part of that step.
+        let own_panel = format!("instrument_param:{}:", t.0);
+        if !self.pointer_down && self.engine.merge_key().is_some_and(|key| !key.starts_with(&own_panel)) {
+            self.end_idle_merge();
+        }
         if self.engine.merge_key().is_some() && !self.plugin_turn.as_ref().is_some_and(|turn| turn.in_window && self.holds_step(turn)) {
             return self.execute_in_gesture(id, params);
         }
@@ -699,7 +705,7 @@ impl SoundApp {
         }
     }
 
-    /// The pointer was pressed in SoundCraft's own window: a turn in a plugin's window is over, and what is dragged now is
+    /// The pointer was pressed in one of SoundCraft's own windows: a turn in a plugin's window is over, and what is dragged now is
     /// a step of its own. While a track may write automation both would have the same merge key.
     pub(crate) fn end_plugin_turn(&mut self) {
         if let Some(turn) = self.plugin_turn.take_if(|turn| turn.in_window)

@@ -71,6 +71,10 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         if std::mem::take(&mut app.focus_mix) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        // As the main window does for a press of its own, which it sees also when Mix is shown inside it.
+        if ui.ctx().viewport_id() == id && ui.input(|i| i.pointer.any_pressed()) {
+            app.end_plugin_turn();
+        }
         show(app, ui);
         // Embedded Mix shares the root pass and its floating controls. Only a native Mix
         // viewport has its own accessibility tree and needs to flush here.
