@@ -2837,6 +2837,35 @@ fn an_audio_file_dropped_on_a_lane_lands_on_that_track_at_the_pointer() {
     assert_eq!(clips.iter().map(|c| c.start).collect::<Vec<_>>(), vec![land.at]);
 }
 
+/// Several files released together over an audio track's lane: the first goes on that track, the others each make a
+/// track, and all start at the pointer.
+#[test]
+fn several_files_dropped_on_a_lane_go_on_that_track_and_on_new_ones() {
+    use crate::edit_window::file_drop::landing;
+    let (ctx, mut app, audio) = drop_app();
+    let files = ["several-a.wav", "several-b.wav", "several-c.wav"].map(drop_tone);
+    let p = drop_lane_point(&app, audio);
+    let land = landing(&app, p, false).unwrap();
+    let files = files.each_ref().map(std::path::PathBuf::as_path);
+    drop_frame(&mut app, &ctx, Some(p), &files, &[]);
+    drop_frame(&mut app, &ctx, Some(p), &[], &files);
+    assert!(app.take_dropped_files().is_empty(), "none is left to the shell");
+    drop_settle(&mut app, &ctx);
+    let s = app.engine.session();
+    let placed: Vec<_> = s.tracks.iter().flat_map(|t| t.clips().iter().map(move |c| (t.id == audio, c.name.as_str(), c.start))).collect();
+    let at = land.at;
+    assert_eq!(placed, [(true, "several-a", at), (false, "several-b", at), (false, "several-c", at)]);
+    assert_eq!(s.tracks.len(), 4, "FX, Verb and one more for each of the other two");
+
+    // The next drop starts over: its first file goes on the track again.
+    let next = [drop_tone("several-d.wav"), drop_tone("several-e.wav")];
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&next[0], &next[1]]);
+    drop_settle(&mut app, &ctx);
+    let on_track: Vec<_> = app.engine.session().track(audio).unwrap().clips().iter().map(|c| c.name.clone()).collect();
+    assert_eq!(on_track, ["several-d"], "at the same place it takes that of the one before");
+    assert_eq!(app.engine.session().tracks.len(), 5);
+}
+
 /// Released below the last track, the file makes its own track and still lands at the pointer;
 /// released over a track that takes no audio, it is left to the shell as before.
 #[test]
