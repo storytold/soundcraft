@@ -6748,6 +6748,32 @@ fn the_nudge_keys_move_the_focused_marker() {
     assert_eq!(h.state().engine.session().edit.selection, selection, "the selection stays");
 }
 
+/// A held key nudges the focused marker once, however often it repeats, and a scripted press of the
+/// same key meanwhile still counts.
+#[test]
+fn a_scripted_press_nudges_the_focused_marker_while_the_key_is_held() {
+    let (mut h, _) = marker_harness();
+    marker_control(&h, "Verse").focus();
+    h.run_steps(2);
+    let undo = h.state().engine.undo_history().len();
+    let held = egui::Event::Key { key: egui::Key::Equals, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    for _ in 0..3 {
+        h.event(held.clone());
+        h.step();
+    }
+    assert_eq!(h.state().engine.undo_history().len(), undo + 1, "the key's repeats don't count");
+    // What the control channel's presses go through, which this harness has no frame hook for.
+    let app = h.state_mut();
+    app.synthetic.push(held.clone());
+    let mut input = egui::RawInput::default();
+    app.raw_input_hook(&egui::Context::default(), &mut input);
+    for event in input.events {
+        h.event(event);
+    }
+    h.step();
+    assert_eq!(h.state().engine.undo_history().len(), undo + 2);
+}
+
 /// Undo with other keys works from a focused marker by those keys, and no longer by the old ones.
 #[test]
 fn undo_moved_to_other_keys_works_from_a_focused_marker() {
