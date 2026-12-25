@@ -96,7 +96,7 @@ fn typing_goes_on_after_an_enter_that_matched_nothing() {
 #[test]
 fn another_session_closes_the_window() {
     let mut h = dialog();
-    h.state_mut().run("session.new", json!({"name": "Other"})).unwrap();
+    h.state_mut().run("session.new", json!({"name": "Other", "replace": true})).unwrap();
     h.run_steps(2);
     assert!(h.state().dialogs.open.is_none(), "it still lists the tracks of the session before");
 }

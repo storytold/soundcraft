@@ -186,7 +186,7 @@ fn a_new_session_drops_the_scroll_an_offscreen_window_has_waiting() {
     h.state_mut().ui.window = MainWindow::Edit;
     h.run_steps(4);
     h.state_mut().run("view.scroll_into_view", json!({"track": "T08"})).unwrap();
-    h.state_mut().run("session.new", json!({"name": "Other"})).unwrap();
+    h.state_mut().run("session.new", json!({"name": "Other", "replace": true})).unwrap();
     for i in 1..=20 {
         h.state_mut().run("track.new", json!({"name": format!("N{i:02}")})).unwrap();
     }
