@@ -392,6 +392,9 @@ pub struct Repainter {
 /// When the paint that is still waiting was asked for, in ms since the first one, plus one; 0 for none.
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
+/// Whether a paint may start now, see [`Repainter::allow`].
+static ALLOWED: AtomicBool = AtomicBool::new(false);
+
 impl Repainter {
     /// Main thread only (`None` elsewhere). The hidden window stays until the process ends.
     pub fn new(target: isize) -> Option<Repainter> {
@@ -419,6 +422,14 @@ impl Repainter {
         Some(Repainter { own, target })
     }
 
+    /// Whether a paint that was asked for may start, from now on (at first it may not). Turn it off while a frame runs
+    /// and before the app ends: a plugin that hands out messages until none is left would be painted in there, where no
+    /// frame can start. The app's event loop answers that with another paint, and so on without end. A paint that was
+    /// asked for before and is still waiting then does nothing.
+    pub fn allow(on: bool) {
+        ALLOWED.store(on, Ordering::Relaxed);
+    }
+
     /// Any thread. One paint waits at a time: a main thread that was busy for long doesn't paint for
     /// each time it was asked. After a second it is asked again, in case a plugin threw the message away.
     pub fn ask(&self) {
@@ -428,7 +439,10 @@ impl Repainter {
         if asked != 0 && now.saturating_sub(asked) < 1000 {
             return;
         }
-        ASKED.store(now, Ordering::Relaxed);
+        // Another thread that asked in the meantime has posted it.
+        if ASKED.compare_exchange(asked, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
         // SAFETY: posting takes any window handle and fails for one that is gone; no pointers are passed.
         if unsafe { PostMessageW(self.own as HWND, WM_APP, 0, self.target) } == 0 {
             ASKED.store(0, Ordering::Relaxed);
@@ -438,7 +452,7 @@ impl Repainter {
 
 unsafe extern "system" fn repaint_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_APP {
-        if ASKED.swap(0, Ordering::Relaxed) != 0 {
+        if ASKED.swap(0, Ordering::Relaxed) != 0 && ALLOWED.load(Ordering::Relaxed) {
             // SAFETY: `RedrawWindow` accepts any value and fails when it names no window; no pointers are passed.
             unsafe { RedrawWindow(lparam as HWND, std::ptr::null(), std::ptr::null_mut(), RDW_INTERNALPAINT | RDW_UPDATENOW) };
         }
@@ -750,7 +764,21 @@ mod tests {
                 // SAFETY: as above; false means nothing is left to paint.
                 let painted = || unsafe { GetUpdateRect(h, std::ptr::null_mut(), 0) } == 0;
                 let painter = Repainter::new(h as isize).expect("main thread");
-                std::thread::spawn(move || painter.ask()).join().expect("ask");
+                let ask = move || std::thread::spawn(move || painter.ask()).join().expect("ask");
+                // As while the app ends: a plugin hands out all that waits, and the paint asked for before doesn't start.
+                Repainter::allow(true);
+                ask();
+                Repainter::allow(false);
+                // SAFETY: as above; the paint Windows sends by itself is left where it is.
+                unsafe {
+                    let mut msg = std::mem::zeroed();
+                    while PeekMessageW(&mut msg, painter.own as HWND, 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                assert!(!painted(), "painted while no paint may start");
+                Repainter::allow(true);
+                ask();
                 // A plugin that looks for messages sent by other threads, in the middle of its own work,
                 // must not find itself inside a frame of SoundCraft.
                 // SAFETY: as above; only looks, and takes nothing out.

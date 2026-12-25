@@ -59,6 +59,15 @@ fn set_title(ctx: &egui::Context, title: String) {
     }
 }
 
+/// Whether a frame may be sent for from now on: not while one runs, nor once the app ends.
+#[cfg(windows)]
+fn watch(overdue: Option<&overdue::Overdue>, on: bool) {
+    if let Some(overdue) = overdue {
+        soundcraft_vst3_host::Repainter::allow(on);
+        overdue.watch(on);
+    }
+}
+
 /// While a plugin window is open, a frame that doesn't come by itself is sent for (see [`overdue`]).
 #[cfg(windows)]
 fn watch_for_overdue_frames(app: &SoundApp, overdue: &mut Option<overdue::Overdue>, ctx: &egui::Context, frame: &eframe::Frame) {
@@ -76,9 +85,7 @@ fn watch_for_overdue_frames(app: &SoundApp, overdue: &mut Option<overdue::Overdu
             painter.ask();
         });
     }
-    if let Some(overdue) = overdue {
-        overdue.watch(open);
-    }
+    watch(overdue.as_ref(), open);
 }
 
 /// Tells the Video window where the connected monitors are, when it wants to know: only the real window can say.
@@ -107,9 +114,7 @@ impl eframe::App for App {
             menu.process(&mut self.0);
         }
         #[cfg(windows)]
-        if let Some(overdue) = &self.3 {
-            overdue.watch(false);
-        }
+        watch(self.3.as_ref(), false);
         hand_over_monitors(&mut self.0, frame);
         self.0.guarded(|app| app.logic(ctx));
         #[cfg(target_os = "macos")]
@@ -169,9 +174,7 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(windows)]
-        if let Some(overdue) = &self.3 {
-            overdue.watch(false);
-        }
+        watch(self.3.as_ref(), false);
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
         self.0.guarded(|app| app.ui(ui));
         #[cfg(target_os = "macos")]
@@ -182,6 +185,8 @@ impl eframe::App for App {
         watch_for_overdue_frames(&self.0, &mut self.3, ui.ctx(), frame);
     }
     fn on_exit(&mut self) {
+        #[cfg(windows)]
+        watch(self.3.as_ref(), false);
         if let Some(mut bounce) = self.0.bounce.take()
             && let Err(error) = bounce.wait_for_publication()
         {
