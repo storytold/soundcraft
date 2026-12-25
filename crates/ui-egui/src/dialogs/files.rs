@@ -1,24 +1,35 @@
 use super::{Dialog, SoundApp, Value, json};
 
 /// When `id` would close a session with unsaved changes, ask first; true when the question is
-/// open instead. A take in progress is stopped first, so it counts as a change.
+/// open instead. During a pass there is nothing to ask: `id` is refused, and the take goes on.
 pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
+    ask_before_replacing(app, id, params, false)
+}
+
+/// [`ask_to_save`], also asking about a session without unsaved changes when a plugin holds an
+/// edit the session couldn't take (`unread`).
+pub(crate) fn ask_before_replacing(app: &mut SoundApp, id: &str, params: &Value, unread: bool) -> bool {
     if !matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit" | OPEN_PENDING)
         || soundcraft_engine::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_err())
     {
         return false;
     }
-    if app.engine.transport.recording {
-        app.stop_play_unasked();
+    // Refused while another session is being opened: the command says so, there is nothing to ask.
+    if id != "app.quit" && (app.opening.busy() || (app.remote_request && app.opening.pending())) {
+        return false;
     }
-    if !app.engine.is_dirty() {
+    // Refused during a pass, by the command or by who asks: the question would end the take.
+    if app.engine.transport.recording {
+        return false;
+    }
+    if !unread && !app.engine.is_dirty() {
         return false;
     }
     app.dialogs.set(Dialog::SaveChanges { then: (id.into(), params.clone()) });
     true
 }
 
-/// Runs `id`, unless it asks to save first (`ask_to_save`).
+/// Runs `id`, unless it asks to save first (`ask_to_save`) or waits for the take being recorded.
 pub fn run_or_ask(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
     // The in-window application menu uses this path rather than invoke_menu.
     if id == "app.quit" && crate::bounce::defer_close(app) {
@@ -27,10 +38,13 @@ pub fn run_or_ask(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
     if let Some(result) = crate::bounce::publication_command(app, id) {
         return result;
     }
+    if let Some(why) = crate::menus::refuse_while_recording(app, id) {
+        return Err(why);
+    }
     if ask_to_save(app, id, &params) {
         return Ok(Value::Null);
     }
-    app.run(id, params)
+    crate::opening::run(app, id, params)
 }
 
 /// A path the engine needs as text (its commands take `"path": string`) that is not valid Unicode.
@@ -53,8 +67,11 @@ pub fn unicode(path: &std::path::Path) -> Result<&str, NotUnicode> {
 
 /// Opens a dropped, picked or command-line file by its extension: a session opens (asking to save
 /// first), an AAF or OMF opens the Session Data window, MIDI imports, and anything else imports as audio, decoded in the background so a long
-/// file doesn't freeze the window (#597). A name that is not valid Unicode goes on the status line.
+/// file doesn't freeze the window (#597). While a session is being opened, the file waits for it. A name that is not valid Unicode goes on the status line.
 pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
+    if app.opening.hold(path) {
+        return;
+    }
     let p = match unicode(path) {
         Ok(p) => p,
         Err(e) => {
@@ -95,11 +112,15 @@ pub fn open_session_bytes(app: &mut SoundApp, name: String, bytes: Vec<u8>) {
     }
 }
 
-/// Open the session bytes read by the browser after the save prompt, stopping transport first. A successful open
-/// marks the document replaced so pending captures cancel and reports any missing media.
+/// Open the session bytes read by the browser after the save prompt, stopping transport first. During a pass it is
+/// refused, as Open Session is, and the take goes on. A successful open marks the document replaced so pending captures
+/// cancel and reports any missing media.
 pub(super) fn open_pending_session(app: &mut SoundApp) {
     let Some((name, bytes)) = app.dialogs.pending_session.take() else { return };
     if crate::bounce::refuses_session_switch(app) {
+        return;
+    }
+    if crate::menus::refuse_while_recording(app, "session.open").is_some() {
         return;
     }
     let _ = app.run("transport.stop", json!({}));
@@ -131,15 +152,15 @@ pub(crate) fn opened(name: &str, missing: usize, take_note: Option<String>) -> S
     }
 }
 
-/// A path prompt for any command whose parameters start with a required `path` or `dir` (plus
-/// Print Score, whose path is optional), with a default file name from the command.
+/// A path prompt for any command whose parameters start with a required `path` or `dir` (plus Print
+/// Score and Session Info as Text, whose path is optional), with a default file name from the command.
 pub fn takes_path(id: &str) -> bool {
     path_key(id).is_some()
 }
 
 fn path_key(id: &str) -> Option<&'static str> {
     let spec = soundcraft_engine::command_specs().iter().find(|c| c.id == id)?;
-    if spec.params.starts_with("{path?") && id != "file.print_score" {
+    if spec.params.starts_with("{path?") && !matches!(id, "file.print_score" | "file.export_session_text") {
         None
     } else if spec.params.starts_with("{path") {
         Some("path")

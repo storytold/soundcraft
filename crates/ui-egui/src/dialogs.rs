@@ -21,6 +21,7 @@ mod strip_silence;
 #[cfg(test)]
 use audiosuite::SPEED_RAMP_CHOICES;
 use audiosuite::audiosuite_window;
+pub(crate) use files::ask_before_replacing;
 pub(crate) use files::opened;
 pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, run_or_ask, takes_path, unicode};
 use files::{OPEN_PENDING, default_dir, open_pending_session, path_dialog, templates_folder};
@@ -603,6 +604,19 @@ impl Dialogs {
         true
     }
 
+    /// Whether the save that is asked for is the one before quitting.
+    pub(crate) fn saves_to_quit(&self) -> bool {
+        self.after_save.as_ref().is_some_and(|(id, _)| id == "app.quit")
+    }
+
+    /// Closes the question about saving that `id` waits for, and lets go of `id`.
+    pub(crate) fn drop_question(&mut self, id: &str) {
+        if matches!(&self.open, Some(Dialog::SaveChanges { then }) if then.0 == id) {
+            self.open = None;
+        }
+        self.after_save.take_if(|(then, _)| then == id);
+    }
+
     /// Open the dialog for a command; false when it opens none: the command has no dialog, or nothing to show in it, or
     /// must wait for the take being recorded (running it then says why). A pending Save-then-continue action is then left
     /// in place.
@@ -971,6 +985,7 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
             | "session.save_copy"
             | "session.save_template"
             | "file.export_selected_tracks_as_session"
+            | "file.export_session_text"
             | "file.export_sibelius"
             | "file.print_score"
             | "file.export_clip_groups"
@@ -1074,10 +1089,6 @@ fn strip_silence_form(
 
 /// Puts what a dialog's command did on the status line, where its result says more than "done".
 fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
-    let names = |key: &str| {
-        let names = v[key].as_array().map(|m| m.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-        (!names.is_empty()).then_some(names)
-    };
     if cmd == "file.export_clips" {
         let dir = v["dir"].as_str().unwrap_or_default();
         app.ui.say(if v["clipped"].as_u64().unwrap_or(0) == 0 {
@@ -1090,20 +1101,12 @@ fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
                 v["clipped"]
             )
         });
-    } else if let Some(names) = names("incomplete_samples") {
-        // A preset saved without its sampler's audio says so, rather than look complete.
-        app.ui.say(crate::localized_format!("Saved without the sampler's sample, which has no audio in this session: {}", names));
-    } else if v["unverified_sample"] == true {
-        // A preset older than its sample's description can't say which audio it was.
-        app.ui.say(
-            crate::localization::text(
-                "This preset was saved before presets recorded their sample, so the Sampler loads without it: load the sample again",
-            )
-            .to_string(),
-        );
-    } else if let Some(names) = names("missing_samples") {
-        // A preset whose sampler sample isn't in this session says which to load again.
-        app.ui.say(crate::localized_format!("The sampler's sample isn't in this session: load {} again", names));
+    } else if (v["incomplete_samples"].is_array() || v["missing_samples"].is_array())
+        && let Some(warning) = v["warning"].as_str()
+    {
+        // A track preset saved or loaded without audio one of its plugins plays (the Sampler's
+        // sample, an IR Reverb's impulse response) says which, rather than look complete.
+        app.ui.say(crate::localization::error_text(warning));
     }
 }
 
@@ -1645,6 +1648,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.dialogs.pending_session = None;
         ctx.memory_mut(|m| m.data.remove::<bool>(egui::Id::unique("dlg_cancel")));
     }
+    cancel_opening_for_quit(app, &d, action.is_some());
     if let Some(strip) = rename_from
         && keep
     {
@@ -1690,12 +1694,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     if saving && crate::bounce::publishing(app) && app.dialogs.after_save.take().is_some() {
         app.ui.say(crate::localization::text("Wait for the bounce to finish publishing: nothing was saved and the session stays open").to_owned());
     }
-    if saving
-        && let Some((then, params)) = app.dialogs.after_save.take()
-        && !app.engine.is_dirty()
-        && let Err(e) = run_then(app, &then, params)
-    {
-        app.ui.status = crate::localization::error_text(&e);
+    if saving {
+        run_after_save(app);
     }
     if keep {
         app.dialogs.open = Some(d);
@@ -1704,6 +1704,27 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         ctx.memory_mut(|m| m.data.remove::<String>(attribute_preset_outcome_key()));
     }
     setup_forms::close_stale(app);
+}
+
+/// Quitting without saving: the session still being read isn't opened. (Save can still be backed out of.)
+fn cancel_opening_for_quit(app: &mut SoundApp, d: &Dialog, answered: bool) {
+    if answered && matches!(d, Dialog::SaveChanges { then } if then.0 == "app.quit") {
+        crate::opening::cancel(app);
+    }
+}
+
+/// Carries on with what waited on a save, once the save worked.
+fn run_after_save(app: &mut SoundApp) {
+    if let Some((then, params)) = app.dialogs.after_save.take()
+        && !app.engine.is_dirty()
+    {
+        if then == "app.quit" {
+            crate::opening::cancel(app);
+        }
+        if let Err(e) = run_then(app, &then, params, true) {
+            app.ui.status = crate::localization::error_text(&e);
+        }
+    }
 }
 
 /// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open.
@@ -1718,7 +1739,7 @@ fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -
         crate::import::start_video(app, params);
         return d.floats();
     }
-    match run_then(app, cmd, params) {
+    match run_then(app, cmd, params, matches!(d, Dialog::SaveChanges { .. })) {
         Ok(v) => report(app, cmd, &v),
         Err(e) => {
             app.ui.status = crate::localization::error_text(&e);
@@ -1746,8 +1767,8 @@ fn number_params(cmd: &str, key: &str, value: f64) -> Value {
     if key == "by_seconds" { json!({"by": {"seconds": value}}) } else { json!({key: value}) }
 }
 
-/// Runs a dialog's command, or what `SaveChanges` carries on with.
-fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, String> {
+/// Runs a dialog's command, or what `SaveChanges` carries on with (`answering`).
+fn run_then(app: &mut SoundApp, cmd: &str, params: Value, answering: bool) -> Result<Value, String> {
     if cmd == OPEN_PENDING {
         open_pending_session(app);
         return Ok(Value::Null);
@@ -1758,7 +1779,7 @@ fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, Strin
         app.bounce_close_decided = true;
         return Ok(Value::Null);
     }
-    app.run(cmd, params)
+    if answering { crate::opening::answer(app, cmd, params) } else { crate::opening::run(app, cmd, params) }
 }
 
 /// Cancel/OK row; returns true when OK was pressed (or Enter).
@@ -2404,7 +2425,7 @@ mod tests {
             assert!(app.bounce.is_some() && std::time::Instant::now() < deadline, "{}", app.ui.status);
             crate::bounce::step(&mut app, &ctx);
         }
-        assert!(run_then(&mut app, "app.quit", json!({})).is_ok());
+        assert!(run_then(&mut app, "app.quit", json!({}), false).is_ok());
         assert!(!app.quit_requested, "the quit waits for the write");
         let mut closed = false;
         while app.bounce.is_some() {
@@ -3323,6 +3344,32 @@ mod tests {
         assert!(app.engine.session().tracks.is_empty(), "then the track");
     }
 
+    /// The track's right-click menu greys out Delete and the other Track commands that wait for
+    /// the take, as the Track menu does, so Delete asks nothing it can't do; a command that keeps
+    /// the track stays available, and after Stop Delete comes back.
+    #[test]
+    fn the_track_menu_greys_out_what_waits_for_the_take() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        let keys = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(0.0);
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+        app.handle_transport(0.5);
+        let enabled = |app: &SoundApp, cmd: &str| crate::edit_window::track_menu_item_enabled(app, cmd, &[keys.0]);
+        for cmd in ["track.delete", "track.split_into_mono", "track.move_to_new_folder"] {
+            assert!(!enabled(&app, cmd), "{cmd}: greyed out during the pass");
+        }
+        assert!(enabled(&app, "track.hide"), "a command that keeps the track stays available");
+        assert!(app.engine.transport.recording);
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert!(enabled(&app, "track.delete"), "Delete comes back after Stop");
+    }
+
     /// A menu command that waits for the take, picked where its greyed-out item is not checked
     /// (Search, or `ui.menu.invoke` from the control port), is refused as its shortcut is: New
     /// Session and Open Session reach no save question, which would stop the take, and Track ›
@@ -3375,6 +3422,55 @@ mod tests {
         app.engine.transport.recording = false;
         assert!(open_or_refuse(&mut app, "track.new"));
         assert_eq!(app.dialogs.open_name(), Some("new_tracks"));
+    }
+
+    /// What leaves the session while a take is recording is refused with the reason, also without unsaved changes:
+    /// Quit in the window's own menu, closing the window, a dropped session file and one the browser read. No question
+    /// opens and the window stays. After Stop, Quit asks about the take (#3786).
+    #[test]
+    fn leaving_the_session_during_a_pass_is_refused_and_the_take_goes_on() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let close_window = |app: &mut SoundApp| {
+            let mut raw = egui::RawInput::default();
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            let mut out = ctx.run_ui(raw, |ui| app.close_path(ui.ctx()));
+            out.textures_delta.clear();
+            out.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::CancelClose)
+        };
+        for modified in [true, false] {
+            let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+            app.run("mix.record_arm", json!({"value": true})).unwrap();
+            let bytes = serde_json::to_vec(app.engine.session()).unwrap();
+            app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+            if !modified {
+                app.engine.mark_clean();
+            }
+            app.run("transport.record", json!({})).unwrap();
+            app.handle_transport(0.0);
+            app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+            app.handle_transport(0.5);
+            assert_eq!(app.engine.is_dirty(), modified);
+            for way in ["quit", "close", "drop", "browser"] {
+                app.ui.status.clear();
+                match way {
+                    "quit" => assert!(run_or_ask(&mut app, "app.quit", json!({})).is_err()),
+                    "close" => assert!(close_window(&mut app), "the window stays open"),
+                    "drop" => open_path(&mut app, std::path::Path::new("Other.scraft")),
+                    _ => open_session_bytes(&mut app, "Other.scraft".into(), bytes.clone()),
+                }
+                assert!(app.engine.transport.recording, "{way}: the take goes on");
+                assert!(app.dialogs.open.is_none() && !app.quit_requested && !app.opening.pending(), "{way}");
+                assert!(app.ui.status.contains("stop recording first"), "{way}: {}", app.ui.status);
+            }
+            app.run("transport.stop", json!({})).unwrap();
+            app.handle_transport(0.0);
+            assert_eq!(app.engine.session().tracks[0].clips().len(), 1, "the take is placed at Stop");
+            assert!(close_window(&mut app), "held open by the question");
+            assert!(matches!(app.dialogs.open, Some(Dialog::SaveChanges { .. })));
+        }
     }
 
     /// A shortcut for a command that waits for the take (New Session, Open Session, New Tracks) is
