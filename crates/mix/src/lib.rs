@@ -550,7 +550,8 @@ impl MixEngine {
             s.align_pre.clear();
             s.out_extra.clear();
             s.out_kept.clear();
-            s.send_extra.iter_mut().chain(&mut s.send_kept).for_each(strip::DelayLine::clear);
+            s.send_extra.iter_mut().for_each(strip::DelayLine::clear);
+            s.send_kept.iter_mut().for_each(strip::AheadLine::clear);
             s.lfe.reset();
             for fx in s.clip_fx.values_mut() {
                 fx.reset();
@@ -596,7 +597,7 @@ impl MixEngine {
     /// replay it. Only those tracks: the rest keep their state. No allocation.
     pub fn forget_live_input(&mut self) {
         for s in self.strips.values_mut().filter(|s| s.listening) {
-            s.forget_delay();
+            s.forget_all_delay();
             // The LFE low-pass heard that input too, and would ring it out when monitoring starts again.
             s.lfe.reset();
             s.listening = false;
@@ -778,7 +779,7 @@ impl MixEngine {
             // so can delay compensation and a send's pre-fader switch. A track that is left out of
             // the blocks forgets what it played before.
             if !is_live(t) {
-                strip.forget_delay();
+                strip.forget_all_delay();
             } else {
                 strip.align.reserve(ch);
                 strip.pre.resize_with(ch, || Vec::with_capacity(mb));
@@ -1164,14 +1165,9 @@ impl MixEngine {
                 st.align_pre.clear();
             }
             // A monitored input does not wait on a named output path or beside an aux return either,
-            // but for the master inserts where it also plays on the main mix (`kept_wait`).
-            // Only a track that may hear its input keeps part of its wait; any other waits whole, so
-            // a change in its routing never moves what its lines hold.
+            // but for what lines it up with its own copy on the main mix (`kept_wait`); its outputs
+            // and sends do that in `route_strip_feeds`.
             st.on_main = if strip::may_hear_input(s, t) { self.on_main.get(*i).copied().flatten() } else { None };
-            let wait = self.route_wait(s, t, &t.mixer.output);
-            let kept = self.kept_wait(s, t, st.on_main, &t.mixer.output);
-            st.out_kept.set(kept, ch);
-            st.out_extra.set(if skip { 0 } else { wait - kept }, ch);
             if skip {
                 // What it played was heard without waiting: once it waits again, it starts from
                 // silence rather than play that a second time.
@@ -1213,11 +1209,6 @@ impl MixEngine {
             st.align.process(&mut st.buf, frames);
             st.send_post_age = st.send_post_age.delayed(st.align.len);
             st.out_extra.set(self.route_wait(s, t, &t.mixer.output), ch);
-            // An aux never hears an input: nothing is kept (a track made an aux drops what it kept;
-            // its line already has these channels, so this takes no memory).
-            if st.out_kept.len > 0 {
-                st.out_kept.set(0, ch);
-            }
             self.route_strip(s, t, &mut st, blk);
             self.strips.insert(t.id, st);
         }
@@ -1456,26 +1447,53 @@ impl MixEngine {
         // rest of the block at the lined-up time.
         let heard = if strip.heard_whole_block() { 0..0 } else { strip.heard.start.min(frames)..strip.heard.end.min(frames) };
         let spans = [(0..heard.start, false), (heard.clone(), true), (heard.end..frames, false)];
-        self.route_sends(s, t, strip, blk, &spans);
-        let out_delay = match &t.mixer.output {
-            Route::Main | Route::Bus(_) | Route::Hardware(_) => strip.out_extra.len + strip.out_kept.len,
-            _ => 0,
+        // A track that may hear its input goes through its written-ahead lines, which a change of
+        // its waits or of what it hears never makes play anything twice; any other through the
+        // plain ones. Switching hands over what they hold.
+        let hears = strip::may_hear_input(s, t);
+        self.route_sends(s, t, strip, blk, &spans, hears);
+        let routed = matches!(t.mixer.output, Route::Main | Route::Bus(_) | Route::Hardware(_));
+        let (wait, kept) = if routed {
+            (self.route_wait(s, t, &t.mixer.output), if hears { self.kept_wait(s, t, strip.on_main, &t.mixer.output) } else { 0 })
+        } else {
+            (0, 0)
         };
-        // The input frames of a split block pass `out_extra` as they are, and `out_kept` as the rest.
-        let src: &[Vec<f32>] = match &t.mixer.output {
-            Route::Main | Route::Bus(_) | Route::Hardware(_) if out_delay > 0 => {
+        if hears != strip.hears {
+            if hears {
+                strip.out_kept.take_from(&mut strip.out_extra);
+            } else {
+                strip.out_kept.hand_to(&mut strip.out_extra, wait);
+            }
+        }
+        strip.hears = hears;
+        let whole = strip.heard_whole_block();
+        // How long the frames outside the input wait (all of a block heard whole wait as the input),
+        // and the input frames.
+        let (out_delay, live_delay) = match (routed, hears) {
+            (false, _) => (0, 0),
+            (true, true) => (if whole { kept } else { wait }, kept),
+            (true, false) => (if whole { 0 } else { wait }, 0),
+        };
+        let src: &[Vec<f32>] = match (routed, hears) {
+            (true, true) if wait > 0 || kept > 0 || !strip.out_kept.is_empty() => {
                 fill_from(&mut strip.outbuf, &strip.buf, frames);
-                strip.out_extra.process_around(&mut strip.outbuf, frames, strip.heard.clone());
-                strip.out_kept.process(&mut strip.outbuf, frames);
+                strip.out_kept.process(&mut strip.outbuf, frames, strip.heard.clone(), wait, kept);
                 &strip.outbuf
             }
-            Route::Main | Route::Bus(_) | Route::Hardware(_) => {
-                // No delay: this only takes the block in, and forgets its input frames.
-                strip.out_extra.process_around(&mut strip.buf, frames, strip.heard.clone());
-                strip.out_kept.process(&mut strip.buf, frames);
-                &strip.buf
+            (true, true) => &strip.buf,
+            (true, false) => {
+                strip.out_extra.set(out_delay, strip.buf.len());
+                if out_delay > 0 {
+                    fill_from(&mut strip.outbuf, &strip.buf, frames);
+                    strip.out_extra.process_around(&mut strip.outbuf, frames, strip.heard.clone());
+                    &strip.outbuf
+                } else {
+                    // No delay: this only takes the block in, and forgets its input frames.
+                    strip.out_extra.process_around(&mut strip.buf, frames, strip.heard.clone());
+                    &strip.buf
+                }
             }
-            _ => {
+            (false, _) => {
                 strip.out_extra.clear();
                 strip.out_kept.clear();
                 &strip.buf
@@ -1495,8 +1513,8 @@ impl MixEngine {
             dst_age.include(strip.send_post_age.delayed(out_delay + skipped));
         }
         let lined_up = blk.clock(strip.send_post_age.delayed(out_delay));
-        // The input frames of a split block passed the alignment and `out_extra`, not `out_kept`.
-        let heard_clock = blk.clock(strip.send_post_age.sooner(strip.align.len).delayed(strip.out_kept.len));
+        // The input frames of a split block skipped the alignment and waited what they keep.
+        let heard_clock = blk.clock(strip.send_post_age.sooner(strip.align.len).delayed(live_delay));
         for (span, live) in nonempty(&spans) {
             let clock = if live { heard_clock } else { lined_up };
             let mut start = span.start;
@@ -1513,7 +1531,7 @@ impl MixEngine {
                         // A strip is silent from the block that muted it to the block that unmuted it,
                         // and its output that many frames later as its alignment delays are long: the
                         // feed follows it.
-                        let delay = if live { strip.out_kept.len } else { strip.align.len + out_delay };
+                        let delay = if live { live_delay } else { strip.align.len + out_delay };
                         let automated = muted_at(delay);
                         if strip.lfe.mutes.any() || automated.is_some() {
                             let mutes = &strip.lfe.mutes;
@@ -1534,7 +1552,7 @@ impl MixEngine {
 
     /// The strip's sends, for [`MixEngine::route_strip_feeds`]: each of the block's `spans` is
     /// read at its own time (`true` for the input frames of a block a punch edge splits).
-    fn route_sends(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block, spans: &[(std::ops::Range<usize>, bool); 3]) {
+    fn route_sends(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block, spans: &[(std::ops::Range<usize>, bool); 3], hears: bool) {
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
@@ -1547,29 +1565,47 @@ impl MixEngine {
         let frames = blk.frames;
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             let Some(snd) = snd else {
-                strip.send_extra.get_mut(i).into_iter().chain(strip.send_kept.get_mut(i)).for_each(strip::DelayLine::clear);
+                strip.send_extra.get_mut(i).into_iter().for_each(strip::DelayLine::clear);
+                strip.send_kept.get_mut(i).into_iter().for_each(strip::AheadLine::clear);
                 continue;
             };
             // A send to the main mix or an output path waits as a track output there does, so it
             // stays in step with the aux returns and master inserts that reach those channels. An
-            // input heard without a wait does not wait here either, but for the master inserts where
-            // it also plays on the main mix (`kept`, see `kept_wait`). The lines are fed while the send is
+            // input heard without a wait does not wait here either, but for what lines it up with its
+            // own copy on the main mix (`kept`, see `kept_wait`). The lines are fed while the send is
             // silent too, so they never play out older audio. The copy goes through `outbuf`, which
             // the track output below refills.
             let (wait, kept) = match &snd.target {
                 Route::Main | Route::Hardware(_) => {
-                    let kept = self.kept_wait(s, t, strip.on_main, &snd.target);
-                    (if strip.heard_whole_block() { 0 } else { self.route_wait(s, t, &snd.target) - kept }, kept)
+                    (self.route_wait(s, t, &snd.target), if hears { self.kept_wait(s, t, strip.on_main, &snd.target) } else { 0 })
                 }
                 _ => (0, 0),
             };
+            let whole = strip.heard_whole_block();
             // A monitored input did not wait, but the aux on its bus goes by the tracks that did. A
             // split block is already lined up by its age.
             let skipped = if strip.heard_whole_block() { self.track_latency.saturating_sub(strip.latency) } else { 0 };
             let tap = if snd.pre_fader { &mut strip.pre } else { &mut strip.buf };
             let heard = strip.heard.clone();
             let lines = strip.send_extra.get_mut(i).zip(strip.send_kept.get_mut(i));
-            let delayed = lines.is_some_and(|lines| delay_send(lines, (wait, kept), tap, &mut strip.outbuf, frames, heard));
+            let delayed = lines.is_some_and(|(line, ahead)| {
+                if hears != strip.hears {
+                    if hears {
+                        ahead.take_from(line);
+                    } else {
+                        ahead.hand_to(line, wait);
+                    }
+                }
+                if hears {
+                    if wait == 0 && kept == 0 && ahead.is_empty() {
+                        return false;
+                    }
+                    fill_from(&mut strip.outbuf, tap, frames);
+                    ahead.process(&mut strip.outbuf, frames, heard, wait, kept);
+                    return true;
+                }
+                delay_send(line, if whole { 0 } else { wait }, tap, &mut strip.outbuf, frames, heard)
+            });
             // Mute, a muted VCA master and solo-in-place silence what comes after the fader: a
             // pre-fader send taps the signal before them and keeps sending.
             if strip.muted && !snd.pre_fader {
@@ -1578,8 +1614,14 @@ impl MixEngine {
             let tap: &[Vec<f32>] = if delayed { &strip.outbuf } else { tap };
             let age = if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age };
             let aligned_by = if snd.pre_fader { strip.align_pre.len } else { strip.align.len };
-            let (wait, kept) = if delayed { (wait, kept) } else { (0, 0) };
-            let waited = age.delayed(wait + kept);
+            // How long the frames outside the input wait (all of a block heard whole wait as the
+            // input), and the input frames.
+            let (wait, kept) = match (delayed, hears) {
+                (false, _) => (0, 0),
+                (true, true) => (if whole { kept } else { wait }, kept),
+                (true, false) => (wait, 0),
+            };
+            let waited = age.delayed(wait);
             // A send goes to a bus or to an output path, in that path's width.
             let Some((dst, dst_fmt, mut dst_age)) = destination(s, &snd.target, &mut self.main, self.main_fmt, &mut self.busses, &mut self.physical)
             else {
@@ -1631,7 +1673,7 @@ impl MixEngine {
                         apply_gain_span(moving.as_slice(), clock, span.clone(), SEND_LEVEL_MAX_DB, &mut feed.buf);
                         // A pre-fader send taps the strip before the mute and keeps sending.
                         if !snd.pre_fader
-                            && let Some(muted) = muted_at(if live { kept } else { strip.align.len + wait + kept })
+                            && let Some(muted) = muted_at(if live { kept } else { strip.align.len + wait })
                         {
                             feed.gate(span.clone(), muted);
                         }
@@ -1728,27 +1770,23 @@ fn fill_from(dst: &mut Vec<Vec<f32>>, src: &[Vec<f32>], frames: usize) {
     }
 }
 
-/// Take a send's block `tap` into its two lines: the first delays it by `wait`, but for the frames
-/// `heard` (live input), which pass it as they are and are not kept there; the second then delays
-/// all of it by `kept`. With a delay, the delayed copy is in `out` and the answer is true.
+/// Take a send's block `tap` into its `line`. With a `wait`, the delayed copy is in `out` and the
+/// answer is true. The frames `heard`, live input, are neither delayed nor kept.
 fn delay_send(
-    (line, kept_line): (&mut strip::DelayLine, &mut strip::DelayLine),
-    (wait, kept): (usize, usize),
+    line: &mut strip::DelayLine,
+    wait: usize,
     tap: &mut [Vec<f32>],
     out: &mut Vec<Vec<f32>>,
     frames: usize,
     heard: std::ops::Range<usize>,
 ) -> bool {
     line.set(wait, tap.len());
-    kept_line.set(kept, tap.len());
-    if line.len == 0 && kept_line.len == 0 {
+    if wait == 0 {
         line.process_around(tap, frames, heard);
-        kept_line.process(tap, frames);
         return false;
     }
     fill_from(out, tap, frames);
     line.process_around(out, frames, heard);
-    kept_line.process(out, frames);
     true
 }
 

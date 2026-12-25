@@ -6555,6 +6555,100 @@ fn zz_adv_a_playing_tracks_routing_change_leaves_its_cue_whole() {
     }
 }
 
+/// Changes in the middle of playback to a track on the main mix and on a cue that shares its first
+/// channel (look-ahead 240 on the master; a subgroup with look-ahead 240): (a) armed, or the
+/// option to hear armed tracks switched on; (b) armed, its way to the main mix changes; (c) input
+/// monitoring switched on; (d) switched off while it hears; (e) heard, its send to the subgroup
+/// unmuted and muted again. Every clip and input impulse carries its own level, so one heard twice
+/// on the cue or on the main mix is a repeat: none may be.
+#[test]
+fn zz_adv_transitions_never_repeat_on_a_cue_sharing_the_main_mix() {
+    let changes: [(&str, fn(&mut Session, TrackId)); 7] = [
+        ("a: armed", |s, t| s.track_mut(t).unwrap().mixer.record_arm = true),
+        ("a: option on", |s, _| s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true)),
+        ("b: main send unmuted", |s, t| s.track_mut(t).unwrap().mixer.sends[1].as_mut().unwrap().mute = false),
+        ("b: output to the subgroup", |s, t| s.track_mut(t).unwrap().mixer.output = Route::Bus(BusId(2))),
+        ("c: monitor on", |s, t| s.track_mut(t).unwrap().mixer.input_monitor = true),
+        ("d: monitor off", |s, t| s.track_mut(t).unwrap().mixer.input_monitor = false),
+        ("e: subgroup send toggled", |s, t| {
+            let send = s.track_mut(t).unwrap().mixer.sends[2].as_mut().unwrap();
+            send.mute = !send.mute;
+        }),
+    ];
+    for (name, change) in changes {
+        let mut s = Session::default();
+        s.edit.click = false;
+        s.edit.delay_compensation = true;
+        s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+        let group = s.add_bus("Group", ChannelFormat::Mono);
+        assert_eq!(group, BusId(2));
+        let g = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Sub"));
+        let a = &mut s.track_mut(g).unwrap().mixer;
+        (a.input, a.output, a.inserts[0]) = (Route::Bus(group), Route::Main, Some(lookahead()));
+        let n = 16 * 512;
+        // Clip impulses every 67 frames, input impulses every 61, each at its own level.
+        let mut clip = vec![0.0f32; n];
+        for (k, at) in (30..n).step_by(67).enumerate() {
+            clip[at] = 0.0013 + 0.002 * k as f32;
+        }
+        s.pool.insert(SourceId(950), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![clip] })));
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let cid = s.new_clip_id();
+        let open = |to: Route| soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(to) };
+        let tr = s.track_mut(t).unwrap();
+        tr.playlist_mut().unwrap().clips.push(Clip::audio(cid, "i", SourceId(950), 0, 0, n as i64));
+        tr.mixer.input = Route::Hardware("In 1".into());
+        // (e) reaches the main mix only through the subgroup (both ways at once are two copies there,
+        // a documented limit).
+        tr.mixer.output = if name.starts_with("b") || name.starts_with("e") { Route::None } else { Route::Main };
+        tr.mixer.sends[0] = Some(open(Route::Hardware("Cue".into())));
+        tr.mixer.sends[1] = name.starts_with("b: main").then(|| soundcraft_model::SendSlot { mute: true, ..open(Route::Main) });
+        tr.mixer.sends[2] = name.starts_with("e").then(|| soundcraft_model::SendSlot { mute: true, ..open(Route::Bus(group)) });
+        if name.starts_with("e") {
+            // Unmuted from the start: muted at the first change, unmuted at the second.
+            tr.mixer.sends[2].as_mut().unwrap().mute = false;
+        }
+        match &name[..1] {
+            "a" if name.contains("option") => tr.mixer.record_arm = true,
+            "a" => s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true),
+            "b" => {
+                tr.mixer.record_arm = true;
+                s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+            }
+            "d" | "e" => tr.mixer.input_monitor = true,
+            _ => {}
+        }
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_hardware_channels(4);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let (mut main, mut cue) = (Vec::new(), Vec::new());
+        for pos in (0..n).step_by(512) {
+            // Changes inside the run, twice for the toggles: at blocks 5 and 10.
+            if pos == 5 * 512 || (pos == 10 * 512 && name.starts_with("e")) {
+                change(&mut s, t);
+            }
+            let mut input = vec![0.0f32; 512];
+            for (k, at) in (0..n).step_by(61).enumerate().filter(|(_, at)| (pos..pos + 512).contains(at)) {
+                input[at - pos] = 0.001 * (k + 1) as f32 * 2.0;
+            }
+            eng.input = vec![input];
+            eng.clear_hardware_output(512);
+            eng.render(&s, pos as i64, 512, &mut out);
+            main.extend_from_slice(&out[0][..512]);
+            cue.extend_from_slice(&eng.hardware_output()[0][..512]);
+        }
+        for (what, ch) in [("cue", &cue), ("main mix", &main)] {
+            let mut levels: Vec<(f32, usize)> = impulse_at(ch).into_iter().map(|i| (ch[i].abs(), i)).collect();
+            levels.sort_by(|x, y| x.0.total_cmp(&y.0));
+            for pair in levels.windows(2) {
+                assert!(pair[1].0 - pair[0].0 > 1e-4, "{name}: on the {what}, one impulse at {} and again at {}", pair[0].1, pair[1].1);
+            }
+        }
+    }
+}
+
 /// The monitored input's exemption is its own: a track playing back during the same pass still
 /// waits for the latent track (#1766 review).
 #[test]

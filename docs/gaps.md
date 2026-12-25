@@ -89,6 +89,10 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   there, it is a comb: while monitoring, route the track only through the subgroup. Delay
   compensation counts one aux level, so through two auxes in a row playback is late as well, and
   a cue on the main mix's channels lines up only one aux level deep.
+  Switching monitoring or arming, or changing a heard track's way to the main mix, during playback
+  never plays anything twice on such a path: its delay lines are written ahead, so a change only
+  moves where new frames go. A longer wait leaves that much silence; a shorter one drops that much
+  of what was waiting (input heard just before the change, or the clip at a punch-in, as before).
   Options › Low Latency Monitoring (p.785, hardware-mixer monitoring) is still a stored flag.
 - **Done (2026-10-25):** Window › System Usage shows the audio callback's load (render time over
   buffer duration, average and peak) and counts late callbacks (dropouts) and the
