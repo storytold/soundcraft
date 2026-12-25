@@ -380,6 +380,7 @@ impl SoundApp {
                     "track.group_suspend_all" => self.announce_group_suspension(),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
                     "edit.fades_create" => self.report_fades(&v),
+                    "track.split_into_mono" => self.report_split(&v),
                     _ => {}
                 }
                 if id == "track.clear_clip_indicators" {
@@ -441,6 +442,15 @@ impl SoundApp {
             && let Some(p) = params.as_object_mut()
         {
             p.entry("width_px").or_insert(serde_json::json!(x1 - x0));
+        }
+    }
+
+    /// Says that Split into Mono left the track's plug-ins out of the new tracks, which can change how they sound.
+    fn report_split(&mut self, v: &Value) {
+        match v["plugins_left_out"].as_u64().unwrap_or(0) {
+            0 => {}
+            1 => self.ui.say(crate::localized_format!("Split into mono tracks without its plug-in, which stays on the original track")),
+            n => self.ui.say(crate::localized_format!("Split into mono tracks without the {n} plug-ins, which stay on the original track", n = n)),
         }
     }
 
