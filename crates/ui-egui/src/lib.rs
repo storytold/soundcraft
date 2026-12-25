@@ -890,6 +890,9 @@ pub struct SoundApp {
     /// Plugins whose edit left their editor but whose state the session doesn't hold: the plugin gave
     /// none, or the session couldn't store it. Opening another session asks about them (see `opening`).
     editor_states_unread: Vec<(TrackId, usize)>,
+    /// The states width changes stored in each plugin slot, oldest first, each with the one it replaced (see
+    /// `update_player_session`).
+    replaced_states: std::collections::BTreeMap<(TrackId, usize), Vec<(Vec<u8>, Option<Vec<u8>>)>>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
     /// Source controls updated by the panel since the last editor poll.
