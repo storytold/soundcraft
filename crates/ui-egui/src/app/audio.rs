@@ -352,10 +352,12 @@ impl SignalWatch {
         [self.shown.take(), self.take_note.take(), self.quiet_shown.take()]
     }
 
-    /// A recording starts: which of its inputs is silent is measured anew.
+    /// A recording starts: which of its inputs is silent is measured anew, and an open input that
+    /// is silent as a whole is said again, also when a take before it said so.
     pub(super) fn new_take(&mut self) {
         self.quiet.clear();
         self.quiet_shown = None;
+        self.said = self.said.map(|_| false);
     }
 }
 
@@ -488,7 +490,7 @@ impl SoundApp {
                 here.rate
             );
         }
-        // Said once per open, and once more when a recording starts on it.
+        // Said once per open, and once more in each take recorded from it.
         if self.signal.said == Some(true) || (self.signal.said == Some(false) && !recording) {
             return;
         }
@@ -555,7 +557,8 @@ impl SoundApp {
 /// sample in the placed clips `ids` is exactly zero, though the take around them was not (a
 /// punch keeps its range, not the pre- and post-roll). `inputs` are each track's take's device
 /// channels, file channel `k` being input `k` (see `Recorder::take_inputs`); channels past the
-/// device's `channels` (a track with no input) are left out, as they record silence by design.
+/// device's `channels` (a track with no input) are left out, as they record silence by design, and so
+/// are inputs that no placed clip holds, as when their take couldn't be read.
 pub(super) fn silent_where_kept(
     s: &soundcraft_model::Session,
     ids: &[soundcraft_model::ClipId],
@@ -576,12 +579,10 @@ pub(super) fn silent_where_kept(
         let from = usize::try_from(*offset).unwrap_or(0);
         let to = from.saturating_add(usize::try_from(clip.length).unwrap_or(0));
         for (samples, &input) in audio.buffer.channels.iter().zip(recorded).filter(|(_, input)| **input < channels) {
-            // A long take plays from its file and the pool holds none of its samples, which says nothing about its signal:
-            // only `whole_take`, from the take writer, can name it.
-            if samples.is_empty() {
-                continue;
-            }
-            let heard = samples.get(from.min(samples.len())..to.min(samples.len())).unwrap_or_default().iter().any(|x| x.to_bits() << 1 != 0);
+            // A long take plays from its file and the pool holds none of its samples, so there may be a signal in it: only
+            // `whole_take`, from the take writer, can name its input, not another clip of the same take that is silent.
+            let range = from.min(samples.len())..to.min(samples.len());
+            let heard = samples.is_empty() || samples.get(range).unwrap_or_default().iter().any(|x| x.to_bits() << 1 != 0);
             match kept.iter_mut().find(|(c, _)| *c == input) {
                 Some((_, any)) => *any |= heard,
                 None => kept.push((input, heard)),
@@ -589,6 +590,7 @@ pub(super) fn silent_where_kept(
         }
     }
     let mut silent = whole_take;
+    silent.retain(|input| kept.iter().any(|(c, _)| c == input));
     silent.extend(kept.into_iter().filter(|(_, heard)| !heard).map(|(c, _)| c));
     silent.sort_unstable();
     silent.dedup();
@@ -1010,6 +1012,13 @@ mod signal_tests {
         app.engine.transport.recording = true;
         app.watch_signal();
         assert!(app.ui.status.starts_with(&format!("Recording: “{DEV}” delivers only silence at {}", khz(dead))), "{}", app.ui.status);
+        // And once more in the next take from the same open input.
+        app.ui.status = "Recorded".into();
+        app.watch_signal();
+        assert_eq!(app.ui.status, "Recorded");
+        app.signal.new_take();
+        app.watch_signal();
+        assert!(app.ui.status.starts_with("Recording: "), "{}", app.ui.status);
         app.engine.transport.recording = false;
         // The signal comes (the interface was set to the rate): the silence status goes.
         noise(app.recorder.as_ref().unwrap());
@@ -1019,19 +1028,31 @@ mod signal_tests {
         assert_eq!(app.signal.heard, Some(OpenInput { system: app.ui.audio.system.clone(), device: DEV.into(), rate: dead }));
     }
 
-    /// A long take plays from its file, so the session holds none of its samples. That says nothing about its signal.
+    /// A long take plays from its file, so the session holds none of its samples. That says nothing about its signal, also
+    /// next to a silent clip of the same take. What the take writer found silent is named when a clip of it was placed.
     #[test]
-    fn a_take_that_plays_from_its_file_is_not_called_silent() {
-        for (samples, named) in [(vec![0.0; 100], vec![4]), (Vec::new(), vec![])] {
+    fn a_take_that_plays_from_its_file_is_named_only_by_the_take_writer() {
+        let (silent, from_file) = (vec![0.0; 100], Vec::new());
+        for (clips, whole_take, named) in [
+            (vec![&silent], vec![], vec![4]),
+            (vec![&from_file], vec![], vec![]),
+            (vec![&from_file, &silent], vec![], vec![]),
+            (vec![&from_file], vec![4], vec![4]),
+            (vec![&silent], vec![2, 4], vec![4]),
+        ] {
             let mut s = soundcraft_model::Session::default();
             let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
-            let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![samples] };
-            let source = soundcraft_model::SourceId(902);
-            s.pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(audio)));
-            let clip = s.new_clip_id();
-            let take = soundcraft_model::Clip::audio(clip, "Take", source, 0, 0, 100);
-            s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(take);
-            assert_eq!(super::silent_where_kept(&s, &[clip], &[(track, vec![4])], 12, Vec::new()), named);
+            let mut ids = Vec::new();
+            for (samples, id) in clips.into_iter().zip(902..) {
+                let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![samples.clone()] };
+                let source = soundcraft_model::SourceId(id);
+                s.pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(audio)));
+                let clip = s.new_clip_id();
+                let take = soundcraft_model::Clip::audio(clip, "Take", source, 0, 0, 100);
+                s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(take);
+                ids.push(clip);
+            }
+            assert_eq!(super::silent_where_kept(&s, &ids, &[(track, vec![4])], 12, whole_take), named);
         }
     }
 
