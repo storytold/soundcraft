@@ -135,6 +135,16 @@ pub(crate) fn clip_at_rate(c: &mut Clip, from: u32, s: &Session) -> Samples {
     end
 }
 
+/// Move the start edge of `c` to `at`, as [`Clip::trim_start_to`] does, but keep the clip gain points that this leaves
+/// before the clip, as an end trim keeps those past its end: pulling the edge back out brings them back.
+pub(crate) fn trim_start(c: &mut Clip, at: Samples) {
+    let was = c.start;
+    let points = std::mem::take(&mut c.gain_env);
+    c.trim_start_to(at);
+    let by = c.start.saturating_sub(was);
+    c.gain_env = points.into_iter().map(|(at, db)| (at.saturating_sub(by), db)).collect();
+}
+
 /// Split `clip` at absolute position `at` (strictly inside). Returns (left, right) where right gets `new_id`.
 pub fn split_clip(clip: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) -> Option<(Clip, Clip)> {
     if at <= clip.start || at >= clip.end() {
@@ -144,7 +154,7 @@ pub fn split_clip(clip: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) -> O
     let mut right = clip.clone();
     right.id = new_id;
     left.trim_end_to(at);
-    right.trim_start_to(at);
+    trim_start(&mut right, at);
     left.fade_out = Fade::default();
     right.fade_in = Fade::default();
     if let (ClipContent::Midi { sequence: ls }, ClipContent::Midi { sequence: rs }) = (&mut left.content, &mut right.content) {
@@ -481,7 +491,7 @@ pub fn copy_range(s: &Session, track: TrackId, range: Range) -> Vec<Clip> {
         let mut part = c.clone();
         if isect.start > part.start {
             let old = part.start;
-            part.trim_start_to(isect.start);
+            trim_start(&mut part, isect.start);
             rebase_midi_start(&mut part, old, t);
             part.fade_in = Fade::default();
         }
@@ -913,7 +923,7 @@ pub fn trim_to(s: &mut Session, track: TrackId, range: Range) -> usize {
             && i != c.range()
         {
             let old = c.start;
-            c.trim_start_to(i.start);
+            trim_start(c, i.start);
             rebase_midi_start(c, old, tc);
             c.trim_end_to(i.end);
             n += 1;
@@ -935,7 +945,7 @@ pub fn trim_start_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
         }
         if c.range().contains(at) && at > c.start {
             let old = c.start;
-            c.trim_start_to(at);
+            trim_start(c, at);
             rebase_midi_start(c, old, tc);
             n += 1;
         }
@@ -1797,7 +1807,8 @@ pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option
     let t = TimeCtx::of(s);
     let mut c = old.clone();
     if let Some(at) = start {
-        c.trim_start_to(at.max(file(&c).map_or(lo, |(f, _)| lo.max(f))));
+        let at = at.max(file(&c).map_or(lo, |(f, _)| lo.max(f)));
+        trim_start(&mut c, at);
         rebase_midi_start(&mut c, old.start, t);
         if shuffle {
             c.start = old.start;
@@ -1892,7 +1903,7 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
                 .rev()
                 .find(|&e| {
                     let mut t = b.clone();
-                    t.trim_start_to(b.start - e);
+                    trim_start(&mut t, b.start - e);
                     inside(&t, &b)
                 })
                 .unwrap_or(0);
@@ -1913,7 +1924,7 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
             }
             if let Some(cb) = pl.clips.get_mut(i + 1) {
                 let old = cb.start;
-                cb.trim_start_to(old - ext_b);
+                trim_start(cb, old - ext_b);
                 cb.fade_in = Fade { len: len.min(cb.length), shape, curvature: 0.0 };
             }
             out.made += 1;
@@ -1957,7 +1968,7 @@ pub fn delete_fades(s: &mut Session, track: TrackId, range: Range) -> usize {
                 a.trim_end_to(mid);
             }
             if let Some(b) = pl.clips.get_mut(i + 1) {
-                b.trim_start_to(mid);
+                trim_start(b, mid);
             }
         }
     }

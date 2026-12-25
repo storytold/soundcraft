@@ -26,6 +26,9 @@ const ALLOWED_ITEM_OVERRIDES: &[(&str, &str, &str)] = &[
     ("crates/vst3-host/tests/common/mod.rs", "fn", "set_fixture_echo_memory"),
     ("crates/vst3-host/tests/common/mod.rs", "fn", "set_fixture_one_copy"),
     ("crates/vst3-host/tests/common/mod.rs", "fn", "take_fixture_calls"),
+    ("crates/vst3-host/tests/common/mod.rs", "fn", "set_fixture_messages"),
+    ("crates/vst3-host/tests/common/mod.rs", "fn", "take_fixture_messages"),
+    ("crates/vst3-host/tests/editor_main_thread.rs", "fn", "a_plugin_that_goes_leaves_no_message_behind"),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

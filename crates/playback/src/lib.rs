@@ -71,8 +71,8 @@ use callback::{STALL, copy_meter_snapshot};
 #[cfg(not(target_arch = "wasm32"))]
 use callback::{guarded_block, stalled};
 #[cfg(test)]
-use stream::pick_output_config;
-use stream::{Opened, Output, ReturnedOnDrop, build_output, first_started, open_device, running_buffer, start_stream};
+use stream::{NoneWorked, first_open, pick_output_config};
+use stream::{Opened, Output, ReturnedOnDrop, build_output, first_started, first_working, output_config, running_buffer, start_stream};
 
 /// Meter values for the UI: the highest peak (and gain reduction) of every block rendered since
 /// the UI last took them with [`Player::take_meters`]. The audio thread renders blocks faster than
@@ -1184,48 +1184,68 @@ impl LivePlugins for PlayerLive {
 }
 
 /// Open the output device `cfg` chooses for `session`, trying the requested buffer size before the
-/// device default, and start its stream.
+/// device default, and start its stream. When the system default device cannot open or start, the
+/// fallback outputs are tried (see [`devices::fallback_devices`]).
 fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
     let want = session.sample_rate.hz();
     let want_ch = u16::try_from(main_channels(session)).unwrap_or(2);
-    let (device, config, format, name, buffer_range, host_name) = match open_device(want, want_ch, cfg) {
+    let shared = Shared::new();
+    // The audio system every candidate is found on. It does not depend on the device's own id.
+    let host_name = devices::host(cfg).id().name();
+    let (candidates, is_default, expected) = devices::candidates(cfg, true);
+    let opened = first_working(
+        candidates,
+        |device| {
+            output_config(device, want, want_ch, cfg).inspect_err(|e| {
+                log::warn!("cannot open audio output {}: {e}", devices::device_name(device).unwrap_or_default());
+            })
+        },
+        |device, (config, format, ..)| {
+            // The chosen buffer size first; if the device refuses it, its default.
+            let mut attempts = vec![*config];
+            if config.buffer_size != cpal::BufferSize::Default {
+                attempts.push(cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..*config });
+            }
+            first_started(
+                attempts,
+                |config: &cpal::StreamConfig| -> Result<Opened, cpal::Error> {
+                    let rate = config.sample_rate;
+                    let channels = usize::from(config.channels);
+                    let (tx, rx) = channel();
+                    let (gtx, grx) = channel();
+                    let (back, returned) = channel();
+                    let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), Arc::clone(session), f64::from(rate), gtx), back);
+                    let fault = Arc::new(Fault::default());
+                    let load = Arc::new(load::LoadMeter::new(Some(host_name)));
+                    let out = Output { channels, rate: f64::from(rate), fault: &fault, shared: &shared, load: &load };
+                    let stream = match format {
+                        cpal::SampleFormat::I32 => build_output::<i32>(device, *config, state, &out),
+                        cpal::SampleFormat::I16 => build_output::<i16>(device, *config, state, &out),
+                        _ => build_output::<f32>(device, *config, state, &out),
+                    }?;
+                    Ok(Opened { stream, tx, grx, fault, load, returned })
+                },
+                |opened| start_stream(&opened.stream),
+            )
+        },
+    );
+    let (i, device, (_, format, name, buffer_range), (config, opened)) = match opened {
         Ok(found) => found,
-        Err(e) => {
-            log::warn!("no audio output: {e}; using a silent clock");
+        Err(none) => {
+            if let Some(e) = &none.first_error {
+                log::warn!("no audio output: {e}");
+            }
+            if none.configured {
+                log::warn!("no usable audio stream; using a silent clock");
+                return Tried::NoStream;
+            }
+            log::warn!("no output device could be set up; using a silent clock");
             return Tried::NoDevice;
         }
     };
-    let shared = Shared::new();
-    // The chosen buffer size first; if the device refuses it, its default.
-    let mut attempts = vec![config];
-    if config.buffer_size != cpal::BufferSize::Default {
-        attempts.push(cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config });
+    if i >= expected && is_default {
+        log::warn!("the default audio output did not open; playing through {name} instead");
     }
-    let opened = first_started(
-        attempts,
-        |config: &cpal::StreamConfig| -> Result<Opened, cpal::Error> {
-            let rate = config.sample_rate;
-            let channels = usize::from(config.channels);
-            let (tx, rx) = channel();
-            let (gtx, grx) = channel();
-            let (back, returned) = channel();
-            let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), Arc::clone(session), f64::from(rate), gtx), back);
-            let fault = Arc::new(Fault::default());
-            let load = Arc::new(load::LoadMeter::new(Some(host_name)));
-            let out = Output { channels, rate: f64::from(rate), fault: &fault, shared: &shared, load: &load };
-            let stream = match format {
-                cpal::SampleFormat::I32 => build_output::<i32>(&device, *config, state, &out),
-                cpal::SampleFormat::I16 => build_output::<i16>(&device, *config, state, &out),
-                _ => build_output::<f32>(&device, *config, state, &out),
-            }?;
-            Ok(Opened { stream, tx, grx, fault, load, returned })
-        },
-        |opened| start_stream(&opened.stream),
-    );
-    let Some((config, opened)) = opened else {
-        log::warn!("no usable audio stream; using a silent clock");
-        return Tried::NoStream;
-    };
     let running = running_buffer(&opened.stream);
     log::info!(
         "audio device: {name} @ {} Hz, {} ch, {format}, buffer {}{}",

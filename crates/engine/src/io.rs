@@ -3682,6 +3682,27 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
     .map_err(|error| EngineError::Io(error.to_string()))
 }
 
+/// The zero-based input channel the take of `t` starts at: the one its hardware input route names, else 0.
+fn input_start(t: &soundcraft_model::Track) -> usize {
+    match &t.mixer.input {
+        soundcraft_model::Route::Hardware(h) => crate::no_input::hardware_input_start(h).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// The first record-enabled audio track whose input channels do not all exist on a device with
+/// `input_channels` ([`plan_takes`] would wrap them into its range), with its name and the number
+/// of input channels it needs ("In 3" on a mono track needs 3). A track with no input records
+/// silence and needs none.
+pub fn track_beyond_input(e: &Engine, input_channels: usize) -> Option<(String, usize)> {
+    e.session()
+        .tracks
+        .iter()
+        .filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive && t.mixer.input != soundcraft_model::Route::None)
+        .map(|t| (t.name.clone(), input_start(t).saturating_add(t.channels())))
+        .find(|(_, needed)| *needed > input_channels)
+}
+
 /// The record-enabled audio tracks, each with the input channels it records (those its input
 /// route names, "In 3" → 2, wrapped to the device's `input_channels`; with no input,
 /// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
@@ -3702,10 +3723,7 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     let mut chosen: Vec<String> = Vec::new();
     let mut plan = Vec::new();
     for t in s.tracks.iter().filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive) {
-        let first = match &t.mixer.input {
-            soundcraft_model::Route::Hardware(h) => crate::no_input::hardware_input_start(h).unwrap_or(0),
-            _ => 0,
-        };
+        let first = input_start(t);
         let inputs = if t.mixer.input == soundcraft_model::Route::None {
             vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
         } else {
