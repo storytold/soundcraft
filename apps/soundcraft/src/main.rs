@@ -546,7 +546,7 @@ fn main() -> eframe::Result {
         app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
         app.dialogs.template_dir = env.config_dir.as_ref().map(|d| d.join("Templates"));
         app.extra.ui_scale = prefs.ui_scale;
-        app.ui = prefs;
+        app.set_ui_state(prefs);
         // The Nightly window has no control server: no inherited port, no stable token file.
         if let Some(port) = control_port.filter(|_| !launch_profile::current().is_nightly()) {
             let rx = control_server::start(port, cc.egui_ctx.clone(), env.config_dir.as_deref());

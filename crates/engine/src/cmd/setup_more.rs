@@ -3,7 +3,7 @@
 use super::{CommandSpec, always, bad, command_specs, i64_or, str_param, track_param, tracks_param};
 
 use super::more_util::{midi_settings_of_copy, set_text, store_value, text, text_value, toggle_flag, unused, values_with_prefix};
-use crate::{Engine, EngineError, Result, cmd};
+use crate::{Engine, EngineError, Result, SrcQuality, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{BusId, ChannelFormat, ClipContent, OutputPath, Route, Session, SourceId, TrackId, TrackKind};
 use soundcraft_time::Timecode;
@@ -66,6 +66,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{device?: output name, buffer_size?: 16..=8192 or null, delay_compensation?: bool} — device and buffer as setup.hardware (applied only in the desktop app, or via ui.audio_device); delay_compensation is applied here too. Headless returns applied: false and does not invent a buffer",
             always,
             |e, p| engine_settings(e, p, "setup.playback_engine")
+        ),
+        cmd!(
+            noundo "setup.src_quality",
+            "Sample Rate Conversion Quality",
+            [],
+            None,
+            "{quality?: low|medium|good|better|best} — how audio at another sample rate is converted to the session's as it comes in (import, session open, sampler load, recorded take); returns {quality}. This computer's setting, not saved in the session; the desktop app sets it from Preferences › Processing, and a new engine starts at better",
+            always,
+            src_quality
         ),
         cmd!(noundo "setup.disk_allocation", "Disk Allocation...", ["Setup"], None, "{path?, track?} — the record folder for the session, or for one track", always, disk_allocation),
         cmd!(noundo "setup.disk_cache", "Disk Cache", [], None, "{limit_mb?: 128..=65536, or null for the default} — the most memory all files played from disk may keep together; kept for the app, not the session. Returns limit_mb, used_mb and, after a change, saved", always, crate::disk_cache::command),
@@ -144,6 +153,16 @@ pub fn specs() -> Vec<CommandSpec> {
             import_session_data
         ),
     ]
+}
+
+/// `setup.src_quality`: sets the engine's conversion quality, or reads it back. The document is
+/// not touched, so the session is not modified and there is nothing to undo.
+fn src_quality(e: &mut Engine, p: &Value) -> Result<Value> {
+    if let Some(v) = p.get("quality") {
+        let q = v.as_str().and_then(SrcQuality::parse).ok_or_else(|| bad("setup.src_quality", "`quality` is low, medium, good, better or best"))?;
+        e.set_src_quality(q);
+    }
+    Ok(json!({"quality": e.src_quality().id()}))
 }
 
 fn prepare_dpe(e: &mut Engine, p: &Value) -> Result<Value> {

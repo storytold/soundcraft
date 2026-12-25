@@ -80,7 +80,7 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     // As for a sampler's sample: a track preset finds the same file by this in a session at another rate.
     let own = super::track_more::file_identity(&buf.channels, buf.sample_rate);
-    let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), MAX_IMPULSE_VALUES)
+    let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), e.src_quality(), MAX_IMPULSE_VALUES)
         .map_err(|r| EngineError::Io(format!("{name}: {}", r.message("too long for an impulse response (two minutes of 192 kHz stereo at most)"))))?;
     let channels = buf.num_channels();
     let s = e.session_mut();

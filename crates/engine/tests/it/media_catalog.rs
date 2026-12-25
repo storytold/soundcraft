@@ -339,7 +339,8 @@ fn an_import_into_a_media_folder_that_fails_leaves_nothing_there() {
         assert_eq!(*e.session_arc(), *before, "{params}");
     }
     // Audio the app prepared off the UI thread, and then didn't place.
-    let prepared = soundcraft_engine::io::decode_into(good.to_str().unwrap(), 48_000, &e.media_catalog, &media).unwrap();
+    let prepared =
+        soundcraft_engine::io::decode_into(good.to_str().unwrap(), 48_000, soundcraft_engine::SrcQuality::Better, &e.media_catalog, &media).unwrap();
     e.offer_import(prepared);
     e.drop_offered_imports();
     assert_eq!(recordings(&media), Vec::<String>::new());
@@ -627,7 +628,7 @@ fn nothing_goes_into_the_folder_a_drive_that_is_away_left_behind() {
         let refused = io::record_folder(&e).unwrap_err().to_string();
         assert!(refused.contains(&media.display().to_string()), "{refused}");
         assert!(e.execute("file.import_audio", &json!({"path": good, "media_folder": media})).is_err());
-        assert!(io::decode_into(good.to_str().unwrap(), 48_000, &e.media_catalog, &media).is_err());
+        assert!(io::decode_into(good.to_str().unwrap(), 48_000, soundcraft_engine::SrcQuality::Better, &e.media_catalog, &media).is_err());
         assert!(fs::read_dir(&media).unwrap().next().is_none());
         assert_eq!(run(&mut e, "media.refresh", json!({}))["offline_folders"], json!([media]));
     }

@@ -299,7 +299,7 @@ mod tests {
         let path = movie.to_string_lossy().into_owned();
         let mut e = Engine::default();
         let rate = e.session().sample_rate.hz();
-        let prepared = crate::io::prepare_movie(&path, rate).unwrap();
+        let prepared = crate::io::prepare_movie(&path, rate, crate::SrcQuality::Better).unwrap();
         assert!(!prepared.is_empty());
         // What is on disk now is no movie, at the length and time of the one that was read: only the offer can
         // import a picture.
@@ -358,7 +358,7 @@ mod tests {
         let (read, named_now) = (movie("read.mp4", 30), movie("named-now.mp4", 60));
         let mut e = Engine::default();
         let rate = e.session().sample_rate.hz();
-        e.offer_movie(crate::io::prepare_movie(&read, rate).unwrap());
+        e.offer_movie(crate::io::prepare_movie(&read, rate, crate::SrcQuality::Better).unwrap());
         let err = e.execute("file.import_video", &json!({"path": named_now})).unwrap_err().to_string();
         assert!(err.contains("changed while it was being imported"), "{err}");
         assert!(e.session().videos.is_empty() && e.session().tracks.is_empty(), "the other movie was read in the command");

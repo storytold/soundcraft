@@ -7,6 +7,7 @@ use super::{
     Arc, AudioBuffer, Clip, Engine, EngineError, FileFormat, OsStr, Path, PathBuf, Range, Samples, Session, SourceAudio, TrackId, probe_file,
     read_file,
 };
+use crate::SrcQuality;
 
 /// A recording's plan, made when it starts: each record-enabled track's take file, where the
 /// capture starts on the timeline, the loop length they split into when loop recording, and the
@@ -313,7 +314,7 @@ fn add_recording_in(
     // A take placed while the transport runs on (a punch-out) is decoded into memory: opening a
     // stream registers it under the lock the audio thread reads every stream through, and a
     // buffer it can't take that lock for plays silence. Once stopped, a long take streams.
-    let stream = !e.transport.playing;
+    let load = TakeLoad { quality: e.src_quality(), stream: !e.transport.playing };
     let mut tracks: Vec<(TrackId, Vec<PathBuf>)> = Vec::new();
     for (tid, path) in takes {
         match tracks.iter_mut().find(|(t, _)| *t == tid) {
@@ -325,7 +326,7 @@ fn add_recording_in(
     // one, each file's length is read from its header first; a file is loaded once the take is
     // laid out and it holds a kept span, one file at a time, so a punch on a take of several files
     // loads no more than the files it keeps. A file long enough to stream, at the session's rate,
-    // plays from disk when `stream` allows ([`load_take`]); any other is decoded into memory.
+    // plays from disk when `load.stream` allows ([`load_take`]); any other is decoded into memory.
     let every_file_placed = pass.is_none() && punch.is_none();
     let mut out = Vec::new();
     let mut unused = Vec::new();
@@ -363,7 +364,11 @@ fn add_recording_in(
             // Without a link, the file as it is now: a capture recovery finds already published
             // is under its published name, not the capture's.
             let path = link.as_ref().map_or_else(|| take_file(&path).0, |l| PathBuf::from(&l.path));
-            let read = if every_file_placed { read_take_file(&path, hz, stream && in_place) } else { measure_take_file(&path, hz) };
+            let read = if every_file_placed {
+                read_take_file(&path, hz, TakeLoad { stream: load.stream && in_place, ..load })
+            } else {
+                measure_take_file(&path, hz)
+            };
             // Where the files after an unreadable one go depends on its length: the take ends there.
             match read {
                 Ok(file) => {
@@ -377,7 +382,7 @@ fn add_recording_in(
             }
         }
         let all_read = files.len() == count;
-        let (clips, skipped, placing) = place_take(e.session_mut(), tid, files, start, pass, punch, stream);
+        let (clips, skipped, placing) = place_take(e.session_mut(), tid, files, start, pass, punch, load);
         let failed = !problems.is_empty() || !placing.is_empty();
         if managed && failed && linked && (pass.is_none() || clips.is_empty()) {
             retry.push(tid);
@@ -424,13 +429,22 @@ fn take_name(path: &Path) -> String {
     path.file_stem().and_then(OsStr::to_str).unwrap_or("Take").to_owned()
 }
 
-/// A take file's audio at the session's rate `hz`, and whether it was recorded at another rate.
-fn decode_take(path: &Path, hz: u32) -> Result<(AudioBuffer, bool), EngineError> {
+/// How a take's files are loaded: converted at `quality` when recorded at another rate, and played
+/// from disk when `stream` allows ([`load_take`]).
+#[derive(Clone, Copy)]
+struct TakeLoad {
+    quality: SrcQuality,
+    stream: bool,
+}
+
+/// A take file's audio at the session's rate `hz` (converted at `quality`), and whether it was
+/// recorded at another rate.
+fn decode_take(path: &Path, hz: u32, quality: SrcQuality) -> Result<(AudioBuffer, bool), EngineError> {
     let bytes = read_file(path)?;
     let (_, mut buf) = craft_audio::decode(&bytes, None).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
     let resampled = buf.sample_rate != hz && buf.sample_rate > 0;
     if resampled {
-        buf.channels = soundcraft_dsp::offline::resample(&buf.channels, buf.sample_rate, hz);
+        buf.channels = soundcraft_dsp::offline::resample_with(&buf.channels, buf.sample_rate, hz, quality);
         buf.sample_rate = hz;
     }
     Ok((buf, resampled))
@@ -440,17 +454,17 @@ fn decode_take(path: &Path, hz: u32) -> Result<(AudioBuffer, bool), EngineError>
 /// A file at the session's rate that holds enough to stream (a PCM WAV or AIFF, as a saved
 /// session's long files are opened) plays from disk, so a long take is not held in memory once
 /// it is placed; any other is decoded whole, converted to `hz` when it was recorded at another
-/// rate. Without `stream` every file is decoded.
-fn load_take(path: &Path, hz: u32, stream: bool) -> Result<(Arc<SourceAudio>, bool), EngineError> {
+/// rate (at `load.quality`). Without `load.stream` every file is decoded.
+fn load_take(path: &Path, hz: u32, load: TakeLoad) -> Result<(Arc<SourceAudio>, bool), EngineError> {
     injected_read_failure(path)?;
     // (a file that can't be streamed, or opened, is decoded: that reports what is wrong with it)
-    if stream
+    if load.stream
         && crate::file_access::check_read(path).is_ok()
         && let Ok(Some(audio)) = super::session::stream_file(path, hz, None)
     {
         return Ok((audio, false));
     }
-    let (buf, resampled) = decode_take(path, hz)?;
+    let (buf, resampled) = decode_take(path, hz, load.quality)?;
     Ok((Arc::new(SourceAudio::new(buf)), resampled))
 }
 
@@ -498,8 +512,8 @@ fn injected_publish_refusal() -> Result<(), EngineError> {
 }
 
 /// A take file loaded ([`load_take`]), at the session's rate `hz`.
-fn read_take_file(path: &Path, hz: u32, stream: bool) -> Result<TakeFile, EngineError> {
-    let (audio, resampled) = load_take(path, hz, stream)?;
+fn read_take_file(path: &Path, hz: u32, load: TakeLoad) -> Result<TakeFile, EngineError> {
+    let (audio, resampled) = load_take(path, hz, load)?;
     let len = i64::try_from(soundcraft_mix::source_frames(&audio)).unwrap_or(0);
     Ok(TakeFile { path: path.to_path_buf(), len, unsaved: resampled, audio: Some(audio), name: take_name(path), link: None, placed: false })
 }
@@ -526,7 +540,7 @@ fn place_take(
     start: Samples,
     pass: Option<Samples>,
     punch: Option<Range>,
-    stream: bool,
+    load: TakeLoad,
 ) -> (Vec<soundcraft_model::ClipId>, Vec<PathBuf>, Vec<(PathBuf, String)>) {
     let mut problems = Vec::new();
     // A track deleted while it recorded gets nothing: none of its files is placed from.
@@ -564,7 +578,7 @@ fn place_take(
         }
         let read = match file.audio {
             Some(audio) => Ok(audio),
-            None => load_take(&file.path, hz, stream && !file.unsaved).map(|(audio, _)| audio),
+            None => load_take(&file.path, hz, TakeLoad { stream: load.stream && !file.unsaved, ..load }).map(|(audio, _)| audio),
         };
         let audio = match read {
             Ok(audio) => audio,
@@ -1338,7 +1352,15 @@ mod record_tests {
         let measured = |f: &PathBuf| measure_take_file(f, 48_000).unwrap();
         let mut take: Vec<_> = files.iter().map(measured).collect();
         std::fs::remove_file(&files[2]).unwrap();
-        let (clips, _, problems) = place_take(e.session_mut(), vox, std::mem::take(&mut take), 0, None, Some(Range::new(100, 500)), true);
+        let (clips, _, problems) = place_take(
+            e.session_mut(),
+            vox,
+            std::mem::take(&mut take),
+            0,
+            None,
+            Some(Range::new(100, 500)),
+            TakeLoad { quality: SrcQuality::Better, stream: true },
+        );
         assert_eq!((clips.len(), problems), (2, Vec::new()), "the third file is outside the punch: never read");
         assert_eq!(heard(&e, vox), [vec![0.1, 0.2]]);
 
@@ -1347,7 +1369,8 @@ mod record_tests {
         write_take_of(&files[2], 300, 0.3);
         let take: Vec<_> = files.iter().map(measured).collect();
         std::fs::remove_file(&files[1]).unwrap();
-        let (clips, _, problems) = place_take(e.session_mut(), vox, take, 0, None, Some(Range::new(100, 800)), true);
+        let (clips, _, problems) =
+            place_take(e.session_mut(), vox, take, 0, None, Some(Range::new(100, 800)), TakeLoad { quality: SrcQuality::Better, stream: true });
         assert_eq!(clips.len(), 1, "the take ends at the file that can't be decoded");
         assert!(problems.len() == 1 && problems[0].0 == files[1] && problems[0].1.contains("Vox_01-2.wav"), "{problems:?}");
         assert_eq!(heard(&e, vox), [vec![0.1]]);

@@ -30,6 +30,8 @@ mod record;
 mod render;
 mod session;
 mod strip;
+#[cfg(test)]
+mod tests_src_quality;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
@@ -630,7 +632,7 @@ pub(crate) fn write_path(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Res
 /// only when the file has neither a readable picture nor audio.
 pub fn import_video_bytes(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Samples) -> Result<Value> {
     let rate = e.session().sample_rate.hz();
-    place_movie(e, path, prepare_movie_bytes(path, bytes, rate), at)
+    place_movie(e, path, prepare_movie_bytes(path, bytes, rate, e.src_quality()), at)
 }
 
 /// Place a movie prepared for this session's rate ([`prepare_movie`]) as [`import_video_bytes`] does.

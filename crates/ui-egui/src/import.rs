@@ -427,6 +427,8 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
         app.imports.spawned += 1;
     }
     let rate = app.engine.session().sample_rate.hz();
+    // Taken now: the worker converts at the quality set when the import started.
+    let quality = app.engine.src_quality();
     let session = app.engine.session_serial();
     // A file too long to hold in memory is converted into the session's media folder (#675).
     // When that folder can't be made, a file that fits in memory still imports; one that doesn't
@@ -465,15 +467,15 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
                 Kind::Audio => {
                     #[cfg(any(unix, windows))]
                     let decoded = match &media_folder {
-                        Some(folder) => soundcraft_engine::io::decode_into(&path, rate, &folders, folder),
-                        None if link => soundcraft_engine::io::decode_link(&path, rate, &folders),
-                        None => soundcraft_engine::io::decode_import_into(&path, rate, large.as_ref()),
+                        Some(folder) => soundcraft_engine::io::decode_into(&path, rate, quality, &folders, folder),
+                        None if link => soundcraft_engine::io::decode_link(&path, rate, quality, &folders),
+                        None => soundcraft_engine::io::decode_import_into(&path, rate, quality, large.as_ref()),
                     };
                     #[cfg(not(any(unix, windows)))]
-                    let decoded = soundcraft_engine::io::decode_import_into(&path, rate, large.as_ref());
+                    let decoded = soundcraft_engine::io::decode_import_into(&path, rate, quality, large.as_ref());
                     decoded.map(|d| Ready::Audio(Box::new(d)))
                 }
-                Kind::Movie => soundcraft_engine::io::prepare_movie(&path, rate).map(|m| Ready::Movie(Box::new(m))),
+                Kind::Movie => soundcraft_engine::io::prepare_movie(&path, rate, quality).map(|m| Ready::Movie(Box::new(m))),
             };
             ready.map_err(|e| e.to_string())
         });
@@ -738,7 +740,7 @@ mod tests {
         start(&mut app, json!({"path": tone_wav("after-cancel.wav")}));
         step(&mut app, &ctx);
         assert_eq!(app.imports.spawned, 0, "the next file waits for the cancelled decode to end");
-        tx.send(soundcraft_engine::io::decode_import(&wav, rate).map_err(|e| e.to_string())).unwrap();
+        tx.send(soundcraft_engine::io::decode_import(&wav, rate, soundcraft_engine::SrcQuality::Better).map_err(|e| e.to_string())).unwrap();
         settle(&mut app, &ctx);
         let s = app.engine.session();
         assert_eq!(s.sources.len(), 1, "only the file imported after the cancel");
@@ -758,11 +760,11 @@ mod tests {
         let (first, second) = (tone_wav("order-first.wav"), tone_wav("order-second.wav"));
         let (tx, rx) = std::sync::mpsc::channel();
         place(&mut app, json!({"path": first, "at": 480, "track": track.0, "new_tracks": false}), Prepared::Decoding { rate, rx });
-        let ready = soundcraft_engine::io::decode_import(&second, rate).unwrap();
+        let ready = soundcraft_engine::io::decode_import(&second, rate, soundcraft_engine::SrcQuality::Better).unwrap();
         place(&mut app, json!({"path": second, "at": 48_000, "track": track.0, "new_tracks": false}), Prepared::Ready(Box::new(ready)));
         assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "the later drop is not placed ahead of the earlier one");
         assert_eq!(app.imports.queue.len(), 1);
-        tx.send(soundcraft_engine::io::decode_import(&first, rate).map_err(|e| e.to_string())).unwrap();
+        tx.send(soundcraft_engine::io::decode_import(&first, rate, soundcraft_engine::SrcQuality::Better).map_err(|e| e.to_string())).unwrap();
         settle(&mut app, &ctx);
         assert_eq!(app.imports.spawned, 0, "neither file was read again");
         let starts = |app: &SoundApp| app.engine.session().track(track).unwrap().clips().iter().map(|c| c.start).collect::<Vec<_>>();
@@ -994,7 +996,7 @@ mod tests {
         start_video(&mut app, json!({"path": movie("before-drop.mp4", soundcraft_video::synth::h264_mp4(30, 10).unwrap())}));
         step(&mut app, &ctx);
         let wav = tone_wav("behind-movie.wav");
-        let ready = soundcraft_engine::io::decode_import(&wav, rate).unwrap();
+        let ready = soundcraft_engine::io::decode_import(&wav, rate, soundcraft_engine::SrcQuality::Better).unwrap();
         place(&mut app, json!({"path": wav, "at": 480, "track": track.0, "new_tracks": false}), Prepared::Ready(Box::new(ready)));
         let starts = |app: &SoundApp| app.engine.session().track(track).unwrap().clips().iter().map(|c| c.start).collect::<Vec<_>>();
         assert!(starts(&app).is_empty(), "the drop is not placed ahead of the movie");
@@ -1067,7 +1069,7 @@ mod tests {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         let mp4 = movie("changed.mp4", soundcraft_video::synth::h264_mp4(30, 10).unwrap());
         let rate = app.engine.session().sample_rate.hz();
-        let read = soundcraft_engine::io::prepare_movie(&mp4, rate).unwrap();
+        let read = soundcraft_engine::io::prepare_movie(&mp4, rate, soundcraft_engine::SrcQuality::Better).unwrap();
         std::fs::write(&mp4, soundcraft_video::synth::h264_mp4(60, 10).unwrap()).unwrap();
         let hand_over = |app: &mut SoundApp, tries: u8| {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -1120,7 +1122,7 @@ mod tests {
         std::os::unix::fs::symlink(&first, &link).unwrap();
         let path = link.to_string_lossy().into_owned();
         let rate = app.engine.session().sample_rate.hz();
-        let read = soundcraft_engine::io::prepare_movie(&path, rate).unwrap();
+        let read = soundcraft_engine::io::prepare_movie(&path, rate, soundcraft_engine::SrcQuality::Better).unwrap();
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&second, &link).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
