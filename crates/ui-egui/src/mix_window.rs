@@ -234,7 +234,7 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
                 }
             }
             let rest = Rect::from_min_max(pos2(ui.cursor().min.x, ui.clip_rect().min.y), ui.clip_rect().max);
-            if rest.width() > 4.0 && ui.interact(rest, ui.scope_id().with("past_strips"), Sense::click()).double_clicked() {
+            if rest.width() > 4.0 && ui.interact(rest, ui.scope_id().with("past_strips"), Sense::CLICK).double_clicked() {
                 let _ = crate::dialogs::open_or_refuse(app, "track.new");
             }
             drawn

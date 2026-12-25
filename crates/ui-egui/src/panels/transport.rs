@@ -44,7 +44,13 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                     {
                         egui::Tooltip::for_widget(&resp).show(|ui| ui.label(why));
                     }
-                    if resp.clicked() {
+                    // Rewind and Fast Forward act once when let go, even after a long hold.
+                    let acts = if matches!(cmd, "transport.rewind" | "transport.fast_forward") {
+                        crate::widgets::acts_on_release(&resp)
+                    } else {
+                        resp.clicked()
+                    };
+                    if acts {
                         let _ = app.run(cmd, json!({}));
                     }
                 }
