@@ -30,6 +30,8 @@ pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{free_bus_name, input_name, output_name, route_popup};
 #[cfg(test)]
 use sends::dragged_send_db;
+#[cfg(test)]
+pub(crate) use sends::move_send_fader;
 pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
 pub(crate) use sends::{announce_send_pre_fader_changes, send_slot, send_window, sync_rename_draft};
 pub(crate) use slots::{finish_bypass_gesture, full_name, gesture_holds_merge, insert_slot, instrument_slot, shown_name};
@@ -1347,8 +1349,103 @@ fn displayed_volume_db(track: &Track, position: i64, overrides_automation: bool)
     track.mixer.volume_db
 }
 
+/// Controls set by hand while stopped, each with the undo step that first did so: Undo of that step releases the control
+/// to its automation again, and Redo of it takes the hold up again.
+pub(crate) struct StoppedLevels<K>(std::collections::HashMap<K, StoppedLevel>);
+
+struct StoppedLevel {
+    /// None when it was set to the level it had, which makes no step: no Undo takes that back.
+    step: Option<u64>,
+    held: bool,
+}
+
+impl<K> Default for StoppedLevels<K> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+impl<K: Eq + std::hash::Hash> StoppedLevels<K> {
+    pub(crate) fn contains(&self, key: &K) -> bool {
+        self.0.get(key).is_some_and(|l| l.held)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Holds a control at its stored level after a move that made `step` (see [`step_since`]).
+    fn hold(&mut self, key: K, step: Option<u64>) {
+        if !self.contains(&key) {
+            self.0.insert(key, StoppedLevel { step, held: true });
+        }
+    }
+
+    /// After an Undo or a Redo of `step`.
+    fn follow_history(&mut self, step: u64, undone: bool) {
+        for level in self.0.values_mut().filter(|l| l.step == Some(step)) {
+            level.held = !undone;
+        }
+    }
+}
+
+/// The undo step of a move made on `before`, or None if it changed nothing.
+fn step_since(app: &SoundApp, before: &std::sync::Arc<soundcraft_model::Session>) -> Option<u64> {
+    app.engine.undo_step().filter(|_| !std::sync::Arc::ptr_eq(before, &app.engine.session_arc()))
+}
+
+/// Undo of a move made while stopped gives the faders and sends it moved back to their automation. The next move then
+/// starts from the level their curves play, also when the button is still held.
+pub(crate) fn follow_stopped_levels(app: &mut SoundApp, undone: bool) {
+    if app.is_playing() {
+        return;
+    }
+    if let Some(step) = if undone { app.engine.redo_step() } else { app.engine.undo_step() } {
+        app.stopped_volume_overrides.follow_history(step, undone);
+        app.stopped_send_overrides.follow_history(step, undone);
+    }
+    app.carried.clear();
+}
+
 fn fader_is_grabbed(app: &SoundApp, id: TrackId) -> bool {
-    matches!(app.gesture, Some(crate::Gesture::Fader { track, .. }) if track == id)
+    let Some(crate::Gesture::Fader { track, .. }) = app.gesture else { return false };
+    track == id || carried_members(app, track, None).any(|t| t.id == id)
+}
+
+/// The tracks in `lead`'s mix group whose faders (or, with `send`, whose sends in that slot) are written along when its
+/// own is ridden.
+fn ridden_members(app: &SoundApp, lead: TrackId, send: Option<usize>) -> impl Iterator<Item = &Track> {
+    use soundcraft_model::AutomationMode as M;
+    let s = app.engine.session();
+    soundcraft_engine::cmd::group_members(s, lead, send)
+        .into_iter()
+        .filter_map(|id| s.track(id))
+        .filter(|t| matches!(t.mixer.automation_mode, M::Touch | M::Latch | M::TouchLatch))
+}
+
+/// Which control of a member is ridden: its fader, or the send now in the slot.
+fn control_instance(app: &SoundApp, id: TrackId, send: Option<usize>) -> u64 {
+    send.map_or(0, |slot| app.engine.send_generation(id, slot))
+}
+
+/// Whether the held control's moves already carry this member along.
+fn carries(app: &SoundApp, id: TrackId, send: Option<usize>) -> bool {
+    app.carried.get(&id) == Some(&control_instance(app, id, send))
+}
+
+/// The [`ridden_members`] that a move of the held control has carried along: they are held with it. For a send, only
+/// while the send in the slot is still the held one: with it removed or replaced, the ride it began carries nobody.
+pub(crate) fn carried_members(app: &SoundApp, lead: TrackId, send: Option<usize>) -> impl Iterator<Item = &Track> {
+    let lead_held = send.is_none_or(|slot| {
+        let has_send = app.engine.session().track(lead).and_then(|t| t.mixer.sends.get(slot)).is_some_and(Option::is_some);
+        has_send && carries(app, lead, send)
+    });
+    ridden_members(app, lead, send).filter(move |t| lead_held && carries(app, t.id, send))
 }
 
 /// Latch keeps writing after mouse-up, so it must keep the fader on its manual value for the
@@ -1367,9 +1464,25 @@ pub(crate) fn mixer_display_volume_db(app: &SoundApp, track: &Track, id: TrackId
     )
 }
 
-/// Sample the displayed level before grabbing the fader switches it to its stored value.
+/// Sample the displayed level before grabbing the fader switches it to its stored value. The members of its group whose
+/// automation is written along move from the level they show too, also before Play: the fader may still be held then.
 pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, db: f32) {
-    commit_volume(app, id, db);
+    if !matches!(app.gesture, Some(crate::Gesture::Fader { track, .. }) if track == id) {
+        app.carried.clear();
+    }
+    let (members, levels): (Vec<_>, Vec<_>) = ridden_members(app, id, None)
+        .map(|t| (t.id, json!({"track": t.id.0, "db": mixer_display_volume_db(app, t, t.id).clamp(-144.0, 12.0)})))
+        .unzip();
+    let before = app.engine.session_arc();
+    if commit_volume_with(app, id, db, levels) {
+        app.carried = members.iter().map(|t| (*t, control_instance(app, *t, None))).collect();
+        if !app.is_playing() {
+            let step = step_since(app, &before);
+            for t in members {
+                app.stopped_volume_overrides.hold(t, step);
+            }
+        }
+    }
     app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
 }
 
@@ -1379,12 +1492,21 @@ pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, d
 /// the target: a repeated reset on a playing Read track, whose fader goes back to the ride, then
 /// leaves the rest of the group where it is.
 pub(crate) fn commit_volume(app: &mut SoundApp, id: TrackId, db: f32) {
-    let Some(track) = app.engine.session().track(id) else { return };
+    commit_volume_with(app, id, db, Vec::new());
+}
+
+/// Returns whether the move went through.
+fn commit_volume_with(app: &mut SoundApp, id: TrackId, db: f32, group_levels: Vec<serde_json::Value>) -> bool {
+    let before = app.engine.session_arc();
+    let Some(track) = before.track(id) else { return false };
     let from = if track.mixer.volume_db == db { track.mixer.volume_db } else { mixer_display_volume_db(app, track, id) };
-    let params = json!({"track": id.0, "db": db, "group_from_db": from});
-    if app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0)).is_ok() && !app.is_playing() {
-        app.stopped_volume_overrides.insert(id);
+    let params = json!({"track": id.0, "db": db, "group_from_db": from, "group_levels": group_levels});
+    let moved = app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0)).is_ok();
+    if moved && !app.is_playing() {
+        let step = step_since(app, &before);
+        app.stopped_volume_overrides.hold(id, step);
     }
+    moved
 }
 
 /// Volume readout, kind label and name plate.
@@ -1812,6 +1934,80 @@ mod tests {
         let track = app.engine.session().track(id).unwrap();
         assert_eq!(mixer_display_volume_db(&app, track, id), -6.0, "Read automation takes over when playback begins");
         assert_eq!(track.mixer.volume_db, -9.0, "playback must not overwrite the stored manual level");
+    }
+
+    /// Undo goes back to the level set by hand before the move, also when that is the one stored all along.
+    #[test]
+    fn undo_keeps_a_level_set_by_hand_before_the_move_it_takes_back() {
+        for start in [0.0, -9.0] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+            let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vocal"));
+            let track = app.engine.session_mut().track_mut(id).unwrap();
+            track.mixer.automation_mode = AutomationMode::Read;
+            track.lane_mut(&AutoParam::Volume).set_point(0, -20.0);
+            let shown = |app: &crate::SoundApp| mixer_display_volume_db(app, app.engine.session().track(id).unwrap(), id);
+            for db in [start, 0.0, -5.0] {
+                super::commit_volume(&mut app, id, db);
+                app.engine.end_merge();
+            }
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(shown(&app), 0.0, "set by hand after {start}");
+            app.run("edit.redo", json!({})).unwrap();
+            assert_eq!(shown(&app), -5.0);
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(shown(&app), 0.0, "again after Redo");
+            super::commit_volume(&mut app, id, -8.0);
+            app.engine.end_merge();
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(shown(&app), 0.0, "a second move undone too");
+            app.run("mix.volume", json!({"tracks": [id.0], "db": -3.0})).unwrap();
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(shown(&app), 0.0, "a change not made on the fader undone");
+            if start != 0.0 {
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(shown(&app), start);
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(shown(&app), -20.0, "nothing set by hand is left: the curve");
+                for db in [start, 0.0] {
+                    super::commit_volume(&mut app, id, db);
+                    app.engine.end_merge();
+                }
+                for _ in 0..2 {
+                    app.run("edit.undo", json!({})).unwrap();
+                }
+                assert_eq!(shown(&app), -20.0, "also when the last move ended on the stored level");
+            }
+        }
+    }
+
+    /// A group move leaves a member that was set by hand before it held there when it is taken back, also one set to the
+    /// level it had, which no Undo takes back.
+    #[test]
+    fn undo_of_a_group_move_keeps_a_member_set_by_hand() {
+        for by_hand in [0.0, -6.0] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+            let [lead, member] = ["Lead", "Member"].map(|name| {
+                let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some(name));
+                let track = app.engine.session_mut().track_mut(id).unwrap();
+                track.mixer.automation_mode = AutomationMode::Read;
+                track.lane_mut(&AutoParam::Volume).set_point(0, -20.0);
+                id
+            });
+            app.run("track.group", json!({"tracks": [lead.0, member.0]})).unwrap();
+            let stored = |app: &crate::SoundApp| app.engine.session().track(member).unwrap().mixer.volume_db;
+            let shown = |app: &crate::SoundApp| mixer_display_volume_db(app, app.engine.session().track(member).unwrap(), member);
+            super::commit_volume(&mut app, member, by_hand);
+            app.engine.end_merge();
+            assert_eq!(shown(&app), by_hand);
+            for db in [-4.0, -9.0] {
+                super::move_track_fader(&mut app, lead, 0.0, db);
+                app.gesture = None;
+                app.engine.end_merge();
+                assert_ne!(stored(&app), by_hand, "the member follows the lead");
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!((stored(&app), shown(&app)), (by_hand, by_hand));
+            }
+        }
     }
 
     #[test]

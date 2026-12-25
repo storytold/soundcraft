@@ -19,7 +19,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Volume",
             [],
             None,
-            "{tracks?, db: -144..12 | delta_db, group_from_db?: displayed level for one absolute target}",
+            "{tracks?, db: -144..12 | delta_db, group_from_db?: displayed level for one absolute target, group_levels?: [{track, db: the level a member of its group moves from}] (one target only)}",
             has_selection,
             volume
         ),
@@ -208,7 +208,15 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({}))
         }),
-        cmd!("mix.send_level", "Send Level", [], None, "{track?, slot, db?, pan?, mute?, pre_fader?}", has_selection, send_level),
+        cmd!(
+            "mix.send_level",
+            "Send Level",
+            [],
+            None,
+            "{track?, slot, db?, pan?, mute?, pre_fader?, group_levels?: [{track, db: the level a linked send moves from}]}",
+            has_selection,
+            send_level
+        ),
         cmd!(
             "mix.new_bus",
             "New Bus",
@@ -408,6 +416,14 @@ pub(crate) fn attributes_param(p: &Value, cmd: &str) -> Result<Option<Vec<String
     Ok(Some(GROUP_ATTRIBUTES.iter().filter(|a| names.contains(&a.id)).map(|a| a.id.to_string()).collect()))
 }
 
+/// The other tracks that follow `t`'s volume (`send: None`) or the level of its send in a slot through a mix group.
+pub fn group_members(s: &Session, t: TrackId, send: Option<usize>) -> Vec<TrackId> {
+    let attr = send.map_or_else(|| "volume".to_string(), |slot| slot_attribute("send", slot, "level"));
+    let mut ids = grouped_ids(s, t, &attr);
+    ids.retain(|id| *id != t);
+    ids
+}
+
 /// `t` plus the members of its active mix groups that share `attr`.
 fn grouped_ids(s: &Session, t: TrackId, attr: &str) -> Vec<TrackId> {
     let mut ids = vec![t];
@@ -550,12 +566,36 @@ fn group_origin(p: &Value, count: usize, absolute: bool) -> Result<Option<f32>> 
     Ok(Some(db as f32))
 }
 
+// A member that plays its automation can stand at a different level from its stored fader too: a move that is
+// going to be written starts from the level that plays.
+fn group_levels(e: &Engine, p: &Value, cmd: &str) -> Result<Vec<(TrackId, f32)>> {
+    let list = match p.get("group_levels") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err(bad(cmd, "`group_levels` must be an array of {track, db}")),
+    };
+    let mut levels = Vec::with_capacity(list.len());
+    for level in list {
+        let track = super::track_param(e, cmd, level, "track")?;
+        let db = level.get("db").and_then(Value::as_f64).filter(|v| (-144.0..=12.0).contains(v));
+        let (Some(track), Some(db)) = (track, db) else {
+            return Err(bad(cmd, "`group_levels` takes {track, db}, with `db` in -144..12"));
+        };
+        levels.push((track, db as f32));
+    }
+    Ok(levels)
+}
+
 fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "mix.volume", p)?;
     let abs = p.get("db").and_then(Value::as_f64);
     let delta = p.get("delta_db").and_then(Value::as_f64);
     if abs.is_none() && delta.is_none() {
         return Err(bad("mix.volume", "`db` or `delta_db` required"));
+    }
+    let levels = group_levels(e, p, "mix.volume")?;
+    if !levels.is_empty() && tracks.len() != 1 {
+        return Err(bad("mix.volume", "`group_levels` requires one target"));
     }
     let from = group_origin(p, tracks.len(), abs.is_some())?;
     let s = e.session_mut();
@@ -568,6 +608,14 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         db.clamp(-144.0, 12.0)
     };
+    if let [target] = tracks.as_slice() {
+        let members = grouped_ids(s, *target, "volume");
+        for (id, db) in levels.into_iter().filter(|(id, _)| id != target && members.contains(id)) {
+            if let Some(tr) = s.track_mut(id) {
+                tr.mixer.volume_db = db;
+            }
+        }
+    }
     // Each target moves its group siblings by its own move, so offsets inside a group are kept.
     // A track moves once: a target already moved as an earlier target's sibling keeps that move,
     // but its own siblings in other groups still follow it ({A, B} and {B, C}: targets A and B
@@ -2166,6 +2214,7 @@ pub fn send_level_target(e: &Engine, p: &Value) -> Result<(TrackId, usize)> {
 
 fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = send_level_target(e, p)?;
+    let levels = group_levels(e, p, "mix.send_level")?;
     let s = e.session_mut();
     let sl = s
         .track_mut(t)
@@ -2190,6 +2239,14 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     // Linked send level and pan move the siblings' sends in the same slot by the same amount, as
     // linked faders do; linked send mute takes the same state. Empty sibling slots stay empty.
     let (dl, dp) = (out.level_db - old_level, out.pan - old_pan);
+    let members = group_members(s, t, Some(slot));
+    // Without a level of its own the call moves none of the others either.
+    let moves = p.get("db").and_then(Value::as_f64).is_some();
+    for (id, db) in levels.into_iter().filter(|(id, _)| moves && members.contains(id)) {
+        if let Some(Some(x)) = s.track_mut(id).and_then(|tr| tr.mixer.sends.get_mut(slot)) {
+            x.level_db = db;
+        }
+    }
     if dl != 0.0 {
         set_siblings(s, t, &slot_attribute("send", slot, "level"), |tr| {
             if let Some(Some(x)) = tr.mixer.sends.get_mut(slot) {

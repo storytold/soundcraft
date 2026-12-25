@@ -416,6 +416,7 @@ impl SoundApp {
                 {
                     self.queue_restored_send_pre_fader(&before);
                     self.announce_restored_group_suspension(&before);
+                    crate::mix_window::follow_stopped_levels(self, result == "undone");
                 }
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {
