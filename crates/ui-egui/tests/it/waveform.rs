@@ -195,6 +195,16 @@ fn apart(a: &[Shape], b: &[Shape]) -> f32 {
     sum / n as f32
 }
 
+/// The first and last half point each channel's band is drawn in, or `None` for a band with nothing in it.
+fn extent(shapes: &[Shape]) -> [Option<(usize, usize)>; 2] {
+    let bins = silhouette(shapes);
+    [&bins[..801], &bins[801..]].map(|band| {
+        let mut drawn = band.iter().enumerate().filter(|(_, b)| b.0 <= b.1).map(|(at, _)| at);
+        let first = drawn.next()?;
+        Some((first, drawn.next_back().unwrap_or(first)))
+    })
+}
+
 /// Zoomed in, a take played from disk (as every long take is once its session is opened again)
 /// looks as it did when it was imported and still in memory, across the parts it is read in.
 #[test]
@@ -266,6 +276,15 @@ fn a_stretched_clip_draws_what_it_plays() {
                 for (from, got) in
                     [("memory", frame(&ctx, s.pool.get(source).unwrap(), &clip, view)), ("disk", settled(&ctx, &disk, &clip, view)[1].clone())]
                 {
+                    // Each channel is drawn over the same stretch of the view, within a column.
+                    let (ends_got, ends_want) = (extent(&got), extent(&want));
+                    for (band, (g, w)) in ends_got.into_iter().zip(ends_want).enumerate() {
+                        let near = |a: usize, b: usize| a.abs_diff(b) <= 2;
+                        assert!(
+                            matches!((g, w), (None, None)) || matches!((g, w), (Some(g), Some(w)) if near(g.0, w.0) && near(g.1, w.1)),
+                            "stretch {stretch}, zoom {zoom} at {scroll}, {flag:?}, from {from}: channel {band} is drawn over {g:?} half points, not {w:?}"
+                        );
+                    }
                     let off = apart(&got, &want);
                     assert!(off < 1.0, "stretch {stretch}, zoom {zoom} at {scroll}, {flag:?}, from {from}: {off} points off on average");
                 }
