@@ -218,12 +218,16 @@ const DIALOG_COMMANDS: &[&str] = &[
     "edit.fades_create",
     "setup.session",
     "setup.midi_input_filter",
+    "setup.current_timecode",
+    "setup.current_feet_frames",
+    "setup.video_sync_offset",
     "event.quantize",
     "event.transpose",
     "edit.strip_silence",
     "clip.auto_rename",
     "clip.rename",
     "clip.loop",
+    "clip.elastic_properties",
 ];
 
 /// Shared menu hierarchy for egui and native desktop hosts.
@@ -631,6 +635,8 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
         match id {
             Some("setup.preferences") => preferences_menu_enabled(app),
             Some(CLIP_GAIN_DIALOG_COMMAND) => crate::dialogs::selected_audio_clip(&app.engine).is_some(),
+            // Chosen with nothing selected it says "Select an audio clip." (see `menu_only`), as with some other clips selected.
+            Some(i @ "clip.elastic_properties") => !app.engine.blocked_while_recording(i),
             Some(i)
                 if i.starts_with("window.")
                     || i.starts_with("view.mix_section")
@@ -951,6 +957,10 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         "event.tempo_scale" => open_tempo_op(app, "scale"),
         "event.tempo_stretch" => open_tempo_op(app, "stretch"),
         "track.playlist_delete_unused" => crate::dialogs::delete_playlists::say_none(app),
+        // Shows what the command returns in the Session Info window.
+        "file.get_info" => app.ui.show_session_info = true,
+        // Its dialog had no clip to show, and without one the command would reset the clips.
+        "clip.elastic_properties" => app.ui.say(app.ui.language.text("Select an audio clip.").to_owned()),
         // The amount is chosen in the MIDI Operations window.
         "event.change_velocity" => {
             app.ops.midi_op = "change velocity".into();

@@ -82,6 +82,22 @@ fn a_drag_sets_the_offset_once_when_it_is_let_go() {
     assert!(offset(&h, synth) > 0.0);
 }
 
+#[test]
+fn a_drag_whose_finger_the_system_takes_back_sets_no_offset() {
+    use egui::TouchPhase::{Cancel, End, Move, Start};
+    let (mut h, synth, _) = window();
+    let from = h.get_by_label("Offset in samples: Synth").rect().center();
+    let [to, below] = [egui::vec2(60.0, 0.0), egui::vec2(60.0, 300.0)].map(|by| from + by);
+    for (phase, pos) in [(Start, from), (Move, to), (Move, to), (Cancel, to), (Start, below), (End, below)] {
+        super::midi_panel::finger(&mut h, phase, pos);
+        assert_eq!(offset(&h, synth), 0.0, "{phase:?}");
+    }
+    for (phase, pos) in [(Start, from), (Move, to), (Move, to), (End, to)] {
+        super::midi_panel::finger(&mut h, phase, pos);
+    }
+    assert_ne!(offset(&h, synth), 0.0, "a finger that is lifted sets it");
+}
+
 /// Presses the mouse on Synth's field and drags it `x` points to the right, without letting go.
 fn drag_synth(h: &mut App<'_>, x: f32) -> egui::Pos2 {
     drag_field(h, "Synth", x)
