@@ -232,10 +232,16 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
 /// have them. The UI crate checks that it registers each one.
 pub const WINDOW_ONLY: &[&str] = &["window.plugin", "window.plugin_close", "window.plugin_keep"];
 
-/// Whether `id` is one of [`WINDOW_ONLY`]. A caller without the window (the CLI, headless MCP)
-/// says so instead of calling it an unknown command; any other unknown id stays unknown.
+/// Commands that start playback or recording. This registry has them, but all they do is ask the open
+/// window's audio engine to start.
+const STARTS_TRANSPORT: &[&str] =
+    &["transport.play", "transport.toggle", "transport.record", "transport.half_speed", "transport.play_selection", "edit.play_timeline"];
+
+/// Whether `id` does nothing without the open window: one of [`WINDOW_ONLY`], or a command that starts
+/// playback or recording. A caller without the window (the CLI, headless MCP) says so instead of calling
+/// it an unknown command or answering as if it had played; any other unknown id stays unknown.
 pub fn needs_window(id: &str) -> bool {
-    WINDOW_ONLY.contains(&id)
+    WINDOW_ONLY.contains(&id) || STARTS_TRANSPORT.contains(&id)
 }
 
 // ---- enablement --------------------------------------------------------------------------

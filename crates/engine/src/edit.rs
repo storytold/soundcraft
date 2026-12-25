@@ -676,91 +676,14 @@ fn take_automation(
     out
 }
 
-/// [`move_clips`] to other tracks at the same time; with Automation Follows Edit the clips' automation
-/// goes with them and replaces what the destination had there, except under a locked clip: that clip
-/// stays, so its automation does too, on the track it leaves as well as the one it lands on. A lane that the
-/// destination can't take (see `leave_out`) stays on the track the clip leaves, and the destination keeps what it has
-/// of that lane. What stays behind like that also stays where another moving clip lands on it, unless that clip brings
-/// points for the same lane. Returns how many clips moved, and how many automation lanes didn't come along.
+/// [`move_clips`] to other tracks at the same time. No clip changes its time, so there is nothing for Shuffle to ripple,
+/// and with Automation Follows Edit the curves go along the same way in every Edit mode: the clips' automation replaces
+/// what the destination had there, except under a locked clip, which stays with its curve on either track. A lane that the
+/// destination can't take (see `refused_lanes`) stays on the track the clip leaves, and the destination keeps what it has
+/// of that lane. Returns how many clips moved, and how many automation lanes didn't come along.
 pub fn move_clips_across(s: &mut Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> (usize, usize) {
-    // Outside Shuffle `move_clips` carries the curves itself, and has to read them before they change.
-    if follows_moves(s) {
-        return move_clips_counted(s, ids, 0, dest);
-    }
-    let moving: Vec<(TrackId, Samples, Samples)> =
-        ids.iter().filter_map(|id| s.find_clip(*id)).filter(|(_, c)| !locked(c)).map(|(t, c)| (t, c.start, c.end())).collect();
-    let mut left_out = LeftOut::new();
-    // The points that stay on a track their clip leaves, at their own times.
-    let mut behind: Vec<(TrackId, AutoParam, AutomationPoint)> = Vec::new();
-    // All of it is taken before any is put down: a track can be left by one clip and reached by another.
-    // What a locked clip on the source track covers stays, as that clip does.
-    let points: Vec<_> = moving
-        .iter()
-        .map(|(t, start, end)| {
-            let to = lands(dest, *t);
-            // Nothing is looked up unless automation follows, and a clip that stays on its track keeps what is there.
-            let stay = if to != *t && s.edit.automation_follows_edit { refused_lanes(s, (*t, to)) } else { HashSet::new() };
-            let mut taken = Vec::new();
-            for span in spans_off_locked_clips(s, *t, *start, *end) {
-                taken.extend(take_automation(s, *t, span, *start, &stay));
-            }
-            if to != *t {
-                let kept = taken.iter().filter(|(param, _)| stay.contains(param));
-                behind.extend(kept.map(|(param, p)| (*t, param.clone(), AutomationPoint { at: start.saturating_add(p.at), value: p.value })));
-                leave_out(s, (*t, to), &mut taken, &mut left_out);
-            }
-            (to, *start, *end, taken, stay)
-        })
-        .collect();
-    let free: Vec<_> = points.iter().map(|(to, start, end, ..)| spans_off_locked_clips(s, *to, *start, *end)).collect();
-    for ((to, _, _, _, stay), free) in points.iter().zip(&free) {
-        for (a, b) in free {
-            take_automation(s, *to, (*a, *b), *a, stay);
-        }
-    }
-    let n = move_clips(s, ids, 0, dest);
-    let landing: Vec<_> = points
-        .into_iter()
-        .zip(&free)
-        .map(|((to, start, end, points, _), free)| {
-            let lands: Vec<_> =
-                points.into_iter().filter(|(_, p)| free.iter().any(|(a, b)| (*a..*b).contains(&start.saturating_add(p.at)))).collect();
-            (to, start, end, lands)
-        })
-        .collect();
-    // Clearing for a clip that lands can have taken what another left behind there: it goes back.
-    let brought: Vec<HashSet<&AutoParam>> = landing.iter().map(|(.., points)| points.iter().map(|(param, _)| param).collect()).collect();
-    for (t, param, p) in behind {
-        let replaced =
-            landing.iter().zip(&brought).any(|((to, start, end, _), params)| *to == t && (*start..*end).contains(&p.at) && params.contains(&param));
-        if !replaced && let Some(track) = s.track_mut(t) {
-            track.lane_mut(&param).set_point(p.at, p.value);
-        }
-    }
-    for (to, start, _, points) in &landing {
-        put_automation(s, *to, *start, points);
-    }
-    (n, left_out.len())
-}
-
-/// The parts of `[start, end)` on a track that no locked clip covers, in order.
-fn spans_off_locked_clips(s: &Session, track: TrackId, start: Samples, end: Samples) -> Vec<(Samples, Samples)> {
-    let mut held: Vec<_> = s.track(track).map(|t| t.clips()).unwrap_or_default().iter().filter(|c| locked(c)).map(|c| (c.start, c.end())).collect();
-    held.sort_unstable();
-    let mut out = Vec::new();
-    let mut from = start;
-    for (a, b) in held {
-        if a > from {
-            out.push((from, a.min(end)));
-        }
-        from = from.max(b);
-        if from >= end {
-            return out;
-        }
-    }
-    out.push((from, end));
-    out.retain(|(a, b)| a < b);
-    out
+    let follow = s.edit.automation_follows_edit;
+    move_clips_with(s, ids, 0, dest, follow)
 }
 
 fn put_automation(s: &mut Session, track: TrackId, origin: Samples, points: &[(AutoParam, AutomationPoint)]) {
@@ -1300,8 +1223,9 @@ fn join_gain_env(l: &mut Clip, r: &Clip) {
     let (end_db, start_db) = (l.env_db_at(last), r.env_db_at(0));
     l.gain_env.retain(|&(at, _)| at < cut);
     l.gain_env.extend(r.gain_env.iter().filter(|&&(at, _)| at >= 0).map(|&(at, db)| (at.saturating_add(seam), db)));
-    // Pin both sides of the seam where the joined points would interpolate across it.
-    for (at, db) in [(seam, start_db), (last, end_db)] {
+    // Pin both sides of the seam where the joined points would interpolate across it. A point on one side can change
+    // the level on the other, so the first side is looked at again.
+    for (at, db) in [(last, end_db), (seam, start_db), (last, end_db)] {
         if (l.env_db_at(at) - db).abs() > 1e-4 {
             let i = l.gain_env.partition_point(|&(t, _)| t < at);
             l.gain_env.insert(i, (at, db));

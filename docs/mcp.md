@@ -124,9 +124,11 @@ works across the suite) keep the agent to the folders you give it:
   without that audio and lists it under `missing`.
   `media.configure` takes only Media Folders inside a read root, and its `record_to` inside a write
   root. `session.templates` lists only a folder inside a read root. `track.save_preset` writes, and
-  may also read a sampler sample's file to record its identity at the file's own rate; where that
-  file is outside the read roots, the preset is saved without it, and finds its sample only in a
-  session at the rate it was saved at.
+  may also read the file of a sampler's sample or an IR Reverb's impulse response to record its
+  identity at the file's own rate. An identity SoundCraft already has for that audio is recorded
+  without reading the file again, wherever the file is. Where it would have to read a file outside
+  the read roots, the preset is saved without the identity, and finds that audio only in a session
+  at the rate it was saved at.
 - Every file a command writes must lie inside a **write root**: `save_session`, `session.save`,
   `session.save_as`, `session.save_copy`, `session.save_template`, `bounce_mix` and
   `file.bounce_mix`, `file.bounce_stems`, `file.export_clips`, `file.export_midi`,
@@ -225,6 +227,8 @@ positions, counted from the start of the session, whatever `at` is; only the cli
 ## Conventions
 
 - Programmatic calls never open dialogs; empty params act on the current selection.
+- Headless, nothing plays or records: `transport.play`, `transport.record` and the other commands that
+  start either fail and say they need the open window. `bounce_mix` renders without it.
 - Positions: samples, `{"seconds": x}`, or `"bars_beats:5|1|000"`-style strings.
 - Tracks by name or id; clips by id.
 - Use `mix.plugin_params` through `execute` to discover parameter ids and metadata for an insert or instrument, including hosted plugins without an editor.

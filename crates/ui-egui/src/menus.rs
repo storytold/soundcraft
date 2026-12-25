@@ -903,6 +903,12 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     let _ = crate::dialogs::run_or_ask(app, id, params);
 }
 
+/// The Time Operations window on `op`: nothing changes until Apply is pressed.
+fn open_time_op(app: &mut SoundApp, op: &str) {
+    app.ops.time_op = op.into();
+    app.ui.show_time_ops = true;
+}
+
 /// What a menu item does that [`SoundApp::run`] cannot do for it, for a shortcut the person gave its command as well.
 /// Returns true when handled.
 fn menu_only(app: &mut SoundApp, id: &str) -> bool {
@@ -910,6 +916,10 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         CLIP_GAIN_DIALOG_COMMAND => {
             let _ = invoke_clip_gain_dialog(app);
         }
+        // Where the song starts, or how much time to insert, is chosen in the Time Operations window. A selection
+        // already says how much, so Insert Time takes that.
+        "event.move_song_start" => open_time_op(app, "move song start"),
+        "event.insert_time" if app.engine.session().edit.selection.is_empty() => open_time_op(app, "insert"),
         // These ids only exist to open a dialog from the menu. Programmatic `app.run` refuses them.
         "ui.new_tracks_dialog" => {
             let _ = app.dialogs.open_for_command(&app.engine, "track.new");
@@ -917,12 +927,30 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         "ui.bounce_dialog" => {
             let _ = app.dialogs.open_for_command(&app.engine, "file.bounce_mix");
         }
+        // The tempo is chosen in the Tempo Operations window.
+        "event.tempo_constant" => open_tempo_op(app, "constant"),
+        "event.tempo_linear" => open_tempo_op(app, "linear"),
+        "event.tempo_parabolic" => open_tempo_op(app, "parabolic"),
+        "event.tempo_s_curve" => open_tempo_op(app, "s-curve"),
+        "event.tempo_scale" => open_tempo_op(app, "scale"),
+        "event.tempo_stretch" => open_tempo_op(app, "stretch"),
         "track.playlist_delete_unused" => crate::dialogs::delete_playlists::say_none(app),
+        // The amount is chosen in the MIDI Operations window.
+        "event.change_velocity" => {
+            app.ops.midi_op = "change velocity".into();
+            app.ui.show_midi_ops = true;
+        }
         // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
         "view.zoom_toggle" => crate::edit_window::zoom_toggle_to_track_area(app),
         _ => return false,
     }
     true
+}
+
+/// The Tempo Operations window on `curve`: nothing changes until Apply is pressed.
+fn open_tempo_op(app: &mut SoundApp, curve: &str) {
+    app.ops.tempo_curve = curve.into();
+    app.ui.show_tempo_ops = true;
 }
 
 /// Keyboard shortcut for a dialog command, one that would close a modified session, or one only its menu item can do:
