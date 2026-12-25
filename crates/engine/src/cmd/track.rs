@@ -1398,8 +1398,29 @@ fn move_to_folder(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.move_to_new_folder", p)?;
     let name = str_param(p, "name").map(str::to_string);
     let s = e.session_mut();
+    // A folder keeps its own members, also when some of them are selected with it. Folders that hold each other, from a
+    // damaged session, are inside one another, so neither one carries the other: all the selected ones move.
+    let tracks: Vec<TrackId> =
+        tracks.iter().copied().filter(|track| !tracks.iter().any(|root| in_folder(s, *track, *root) && !in_folder(s, *root, *track))).collect();
     let first_idx = tracks.iter().filter_map(|t| s.track_index(*t)).min().unwrap_or(0);
-    let fid = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, Some(name.as_deref().unwrap_or("Folder")));
+    // Surround tracks keep their channels on the way through: the folder has their format, or the main output's when it
+    // differs between the tracks. The mix goes there anyway, while one of the others may lack a channel.
+    // A mono or stereo track with a surround pan plays in the main output's speakers, so it counts as one of those.
+    let main = s.main_format();
+    let mut formats =
+        tracks.iter().filter_map(|t| s.track(*t)).map(|t| if t.format.channels() <= 2 && t.mixer.surround.is_some() { main } else { t.format });
+    let first = formats.next().unwrap_or(ChannelFormat::Stereo);
+    let (mut same, mut wide) = (true, first.channels() > 2);
+    for f in formats {
+        same &= f == first;
+        wide |= f.channels() > 2;
+    }
+    let format = match (wide, same) {
+        (false, _) => ChannelFormat::Stereo,
+        (true, true) => first,
+        (true, false) => main,
+    };
+    let fid = s.add_track(TrackKind::Folder, format, Some(name.as_deref().unwrap_or("Folder")));
     // Place the folder above its first member.
     if let Some(i) = s.track_index(fid) {
         let f = s.tracks.remove(i);
@@ -1408,14 +1429,15 @@ fn move_to_folder(e: &mut Engine, p: &Value) -> Result<Value> {
     // A routing folder sums its members through its own bus.
     let fname = s.track(fid).map(|x| x.name.clone()).unwrap_or_else(|| "Folder".into());
     let bus_name = unique_folder_bus_name(s, &format!("{fname} Bus"), None);
-    let bus = s.add_bus(&bus_name, ChannelFormat::Stereo);
+    let bus = s.add_bus(&bus_name, format);
     if let Some(f) = s.track_mut(fid) {
         f.mixer.input = Route::Bus(bus);
     }
     for t in &tracks {
+        let old_bus = s.track(*t).and_then(|track| track.folder).and_then(|parent| folder_bus(s, parent));
         if let Some(tr) = s.track_mut(*t) {
             tr.folder = Some(fid);
-            if tr.mixer.output == Route::Main {
+            if tr.mixer.output == Route::Main || Some(&tr.mixer.output) == old_bus.as_ref() {
                 tr.mixer.output = Route::Bus(bus);
             }
         }
