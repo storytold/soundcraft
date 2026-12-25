@@ -8,6 +8,16 @@ pub(super) fn install_live_plugins(engine: &mut Engine, player: &Player) {
 }
 
 impl SoundApp {
+    /// How many channels the audio input has, for the input menus; 0 when that isn't known.
+    pub(crate) fn available_input_channels(&self) -> usize {
+        if let Some(recorder) = &self.recorder {
+            return recorder.channels;
+        }
+        // Not while the output device has not answered: the audio system may be stuck, and this
+        // asks it on the UI thread (#2222).
+        self.player.as_ref().filter(|player| !player.output_pending()).map_or(0, |player| player.input_channels(&self.ui.audio))
+    }
+
     /// Whether the meters are live: while playing, and while monitored inputs are heard (input-monitored
     /// tracks, and armed ones with Options > Monitor Input on Record-Enabled Tracks).
     pub(crate) fn meters_live(&self) -> bool {
