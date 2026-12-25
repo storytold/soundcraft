@@ -218,8 +218,8 @@ pub fn stream_cache_limit() -> u64 {
     BUDGET.limit.load(Ordering::Relaxed)
 }
 
-/// The memory they keep now, in bytes. It passes the limit only while the blocks that play at
-/// this moment need more.
+/// The memory they keep now, in bytes. It passes the limit only while the blocks that play or
+/// are bounced at this moment need more.
 pub fn stream_cache_used() -> u64 {
     BUDGET.used.load(Ordering::Relaxed)
 }

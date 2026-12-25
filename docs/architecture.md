@@ -66,7 +66,12 @@ while recordings are written to disk as they record, a long take going on in a n
 Files played from disk (`crates/mix/src/stream.rs`) share one memory limit for the whole app, 1 GB
 unless `setup.disk_cache` or *Setup › Playback Engine* says otherwise. When it is full, blocks
 nothing plays go first, then the read-ahead furthest from playing. The block a clip plays and the
-next one are always read, even over the limit. The waveform overviews are not counted.
+next one are always read, even over the limit, for the clips that get one of a source's eight
+playback-hint slots (up to eight clips of one source that play or start in a mixer block, those playing first): a
+further clip reads ahead only as far as other clips' blocks happen to be cached, and may be silent
+whatever the limit. A bounce reads the block it renders from in the same way, so the memory in use
+can pass the limit by the blocks being played or bounced at that moment. The waveform overviews are
+not counted.
 
 `soundcraft-video` holds our own H.264, ProRes and Motion JPEG decoders and the ISO-BMFF demuxer
 for the video track. Hosted plugins (`clap-host`, `vst3-host`, `au-host`) are scanned, created and
