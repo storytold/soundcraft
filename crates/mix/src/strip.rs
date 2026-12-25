@@ -776,6 +776,51 @@ pub(crate) fn warm_up_instrument(s: &Session, t: &Track, strip: &mut Strip, pos:
     true
 }
 
+/// Runs each active hosted insert that the session moves a knob of on `frames` of silence, with the
+/// values in effect at `pos` and the transport stopped, and resets it. A plugin comes back from its
+/// saved state with its knobs where they were when it was saved, which after playing is where the
+/// automation left them. Many glide from there to the first value they get, so the start of a bounce
+/// would depend on where playback stopped. Built-in plugins don't come back from a state. True when a
+/// latency changed. Allocates.
+pub(crate) fn settle_inserts(s: &Session, t: &Track, strip: &mut Strip, pos: Samples, frames: usize, max_block: usize) -> bool {
+    let mut changed = false;
+    for (i, ins) in t.mixer.inserts.iter().enumerate() {
+        let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
+        if !ins.active || ins.bypass || slot.failed || !is_third_party(&slot.id) || !moves_knobs(t, ins, i, slot) {
+            continue;
+        }
+        let before = slot.plugin.latency();
+        slot.plugin.set_transport(&transport_at(s, pos, false, false));
+        let mut silence = vec![vec![0.0f32; max_block]; slot.ch.max(1)];
+        let mut left = frames;
+        while left > 0 && max_block > 0 {
+            let n = left.min(max_block);
+            for c in &mut silence {
+                c.fill(0.0);
+            }
+            // Every block: a plugin with more knobs than its queue holds takes them in turns.
+            apply_params(slot, ins, t, i, pos);
+            slot.plugin.process(&mut silence, n);
+            // Some plugins pass a new value on through the main thread.
+            slot.plugin.idle();
+            left -= n;
+        }
+        slot.plugin.reset();
+        changed |= slot.plugin.latency() != before;
+    }
+    changed
+}
+
+/// Whether the session moves a knob of insert `i` of `t`: a lane drives one, or the insert
+/// stores another value than the plugin came back with.
+fn moves_knobs(t: &Track, ins: &soundcraft_model::Insert, i: usize, slot: &PluginSlot) -> bool {
+    let driven =
+        |l: &soundcraft_model::AutomationLane| !l.points.is_empty() && matches!(l.param, AutoParam::Plugin { slot, .. } if usize::from(slot) == i);
+    // A value takes a rounding trip through the plugin's own range.
+    let moved = |(id, value): (&String, &f32)| slot.plugin.param(id).is_some_and(|now| (now - value).abs() > 1e-4 * value.abs().max(1.0));
+    (t.mixer.automation_mode.reads() && t.automation.iter().any(driven)) || ins.params.iter().any(moved)
+}
+
 /// The loudest sample of the first `frames` of `buf`.
 pub(crate) fn loudest(buf: &[Vec<f32>], frames: usize) -> f32 {
     buf.iter().flat_map(|c| c.iter().take(frames)).fold(0.0f32, |m, x| m.max(x.abs()))
