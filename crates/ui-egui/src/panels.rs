@@ -10,6 +10,7 @@ mod about;
 mod cleanq_editor;
 mod clips;
 mod color_palette;
+pub(crate) mod enter;
 mod eq_graph;
 mod eq_panel;
 pub(crate) mod escape;

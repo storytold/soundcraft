@@ -276,14 +276,16 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                                 }
                             }
                         });
+                        crate::widgets::reveal_focus(ui);
                     });
                     ui.separator();
                     let warnings=preview.as_ref().and_then(|p|p["warnings"].as_array());
-                    ui.collapsing(format!("Compatibility and media report ({} notices)",warnings.map_or(0,Vec::len)),|ui|{
+                    let report=ui.collapsing(format!("Compatibility and media report ({} notices)",warnings.map_or(0,Vec::len)),|ui|{
                         ScrollArea::vertical().id_salt("aaf_warnings").max_height(130.0).show(ui,|ui|{
                             if let Some(warnings)=warnings {for w in warnings{ui.small(w.as_str().unwrap_or(""));}}
                         });
                     });
+                    crate::widgets::show_focus(ui.painter(),report.header_response.rect,&report.header_response);
                     ui.label(format!("{} tracks selected",state.selected.iter().filter(|x|**x).count()));
                     if let Some(n)=preview.as_ref().and_then(|p|p["markers"].as_u64()).filter(|n|*n>0) {
                         ui.checkbox(&mut state.markers,crate::localized_format!("Import markers ({n})",n=n));

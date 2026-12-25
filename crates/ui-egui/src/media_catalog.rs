@@ -289,7 +289,7 @@ pub(crate) fn panel(app: &mut SoundApp, ui: &mut egui::Ui, needle: &str) {
         0 => text("Linked Media").to_owned(),
         n => crate::localized_format!("Linked Media ({n} offline)", n = n),
     };
-    egui::CollapsingHeader::new(title).id_salt("clips_linked_media").show(ui, |ui| {
+    let list = egui::CollapsingHeader::new(title).id_salt("clips_linked_media").show(ui, |ui| {
         if app.media.scanning() {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new());
@@ -357,6 +357,7 @@ pub(crate) fn panel(app: &mut SoundApp, ui: &mut egui::Ui, needle: &str) {
             }
         }
     });
+    crate::widgets::show_focus(ui.painter(), list.header_response.rect, &list.header_response);
 }
 
 fn source_row(app: &SoundApp, ui: &mut egui::Ui, index: usize) {

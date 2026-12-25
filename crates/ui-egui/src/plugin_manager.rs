@@ -749,6 +749,7 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                         order = crate::localization::text(order)
                     );
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &spoken));
+                    crate::widgets::show_focus(ui.painter(), resp.rect, &resp);
                     if resp.clicked() {
                         asks.push(Ask::Sort(c));
                     }

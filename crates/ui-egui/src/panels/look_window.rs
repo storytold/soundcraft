@@ -96,7 +96,10 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui) {
         sidebar(app, ui, section);
     });
     egui::CentralPanel::default().show(ui, |ui| {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| section_body(app, ui, &SECTIONS[section]));
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            section_body(app, ui, &SECTIONS[section]);
+            crate::widgets::reveal_focus(ui);
+        });
     });
 }
 

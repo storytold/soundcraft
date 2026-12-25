@@ -163,3 +163,58 @@ fn every_control_tab_reaches_in_the_mix_window_shows_the_focus() {
     let mut h = harness(MainWindow::Mix);
     assert_shown(&mut h, &[("Solo for Kick", 40, 60)]);
 }
+
+#[test]
+fn a_window_shows_each_control_tab_reaches_in_view_and_with_the_focus() {
+    let _turn = PALETTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Taller than its window (the channel strip), with links (About), with sorting headings (the Plug-in Manager).
+    let mut app = harness(MainWindow::Mix);
+    let track = app.state().engine.session().tracks[1].id.0;
+    app.state_mut().run("mix.insert", json!({"track": track, "slot": 4, "plugin": "channel_strip"})).unwrap();
+    app.state_mut().run("window.plugin", json!({"track": track, "slot": 4})).unwrap();
+    app.run_steps(6);
+    check_window(&mut app, "Gate Thresh", 30);
+    app.state_mut().run("ui.theme", json!({"mode": "light"})).unwrap();
+    app.run_steps(3);
+    check_window(&mut app, "Gate Thresh", 6);
+    app.state_mut().run("ui.theme", json!({"mode": "dark"})).unwrap();
+    for (command, start, least) in [("window.about", "getartcraft.com/apps/soundcraft", 2), ("window.plugins", "Name, not sorted", 20)] {
+        let mut app = harness(MainWindow::Mix);
+        app.state_mut().run(command, json!({})).unwrap();
+        app.run_steps(6);
+        check_window(&mut app, start, least);
+    }
+}
+
+/// Tabs through the window the control called `start` is in: every control has to be in view and look focused.
+fn check_window(h: &mut Harness<'_, SoundApp>, start: &str, least: usize) {
+    h.query_all_by_label(start).next().unwrap_or_else(|| panic!("no {start}")).focus();
+    h.run_steps(2);
+    let (mut been, mut hidden) = (std::collections::HashSet::new(), Vec::new());
+    let layer = |h: &Harness<'_, SoundApp>, id| h.ctx.read_response(id).map(|r| r.layer_id);
+    let window = focused(h).and_then(|(id, ..)| layer(h, id));
+    while been.len() < least {
+        let Some((id, _, name)) = focused(h) else { panic!("the focus is lost after {} controls", been.len()) };
+        if !been.insert(id) || layer(h, id) != window {
+            break;
+        }
+        // The scrolling is animated.
+        h.run_steps(20);
+        // egui's title strip is a stop that does nothing and has no name.
+        if !name.ends_with("None") {
+            let seen = h.ctx.read_response(id).map(|r| r.interact_rect).filter(Rect::is_positive);
+            let with = seen.map(|r| painted(h, r));
+            h.ctx.memory_mut(|m| m.surrender_focus(id));
+            h.run_steps(2);
+            if !seen.zip(with).is_some_and(|(r, with)| stands_out(&with, &painted(h, r), r)) {
+                hidden.push(name);
+            }
+            h.ctx.memory_mut(|m| m.request_focus(id));
+            h.run_steps(1);
+        }
+        h.key_press(Key::Tab);
+        h.run_steps(2);
+    }
+    assert!(been.len() >= least, "Tab from {start} only went through {} controls", been.len());
+    assert!(hidden.is_empty(), "these don't show the focus: {hidden:#?}");
+}

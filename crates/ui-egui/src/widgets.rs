@@ -520,6 +520,45 @@ pub(crate) fn show_focus(p: &Painter, r: Rect, resp: &Response) {
     p.rect_stroke(r.shrink(1.0), 0.0, Stroke::new(1.0, inner), StrokeKind::Inside);
 }
 
+/// [`show_focus`] for a slider or value field that a library draws in `area`: it marks its handle alone, or a thin line.
+pub(crate) fn show_part_focus(ui: &egui::Ui, area: Rect) {
+    let part = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id));
+    if let Some(part) = part.filter(|part| part.layer_id == ui.layer_id() && area.expand(1.0).contains_rect(part.rect)) {
+        // A field can sit between two pixels, where the frame would blur.
+        show_focus(ui.painter(), egui::emath::GuiRounding::round_to_pixels(part.rect, ui.pixels_per_point()), &part);
+    }
+}
+
+/// [`show_focus`] for the buttons egui draws in a window's title strip (Close, Hide), which only change shade.
+pub(crate) fn show_title_button_focus(ctx: &egui::Context, window: &Response) {
+    let read = |id| ctx.read_response(id);
+    let Some(strip) = read(window.layer_id.id.with("__title_click")) else { return };
+    let Some(button) = ctx.memory(|m| m.focused()).and_then(read) else { return };
+    if button.layer_id == window.layer_id && button.id != strip.id && strip.rect.y_range().contains(button.rect.center().y) {
+        show_focus(&ctx.layer_painter(window.layer_id), button.rect.expand(2.0), &button);
+    }
+}
+
+/// Scrolls the control the keyboard just reached into view. egui doesn't, so call it at the end of a scroll area's
+/// contents. A press with the pointer scrolls nothing: the control is under it, and would be pulled away from a drag.
+pub(crate) fn reveal_focus(ui: &egui::Ui) {
+    let ctx = ui.ctx();
+    if ctx.input(|i| i.pointer.any_pressed()) {
+        return;
+    }
+    let gained = ctx.memory(|m| m.focused().filter(|id| !m.had_focus_last_frame(*id))).and_then(|id| ctx.read_response(id));
+    if let Some(control) = gained.filter(|r| r.layer_id == ui.layer_id() && ui.min_rect().contains(r.rect.center())) {
+        ui.scroll_to_rect(control.rect, None);
+    }
+}
+
+/// A web link that shows the keyboard focus. egui's own only underlines, as under the pointer.
+pub(crate) fn link(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>, url: impl ToString) -> Response {
+    let resp = ui.hyperlink_to(text, url);
+    show_focus(ui.painter(), resp.rect.expand(2.0), &resp);
+    resp
+}
+
 /// The dB scale of a [`meter`] drawn in `r`, its numbers ending at `x`.
 pub fn meter_scale(p: &Painter, r: Rect, x: f32) {
     let t = Tokens::current();
@@ -833,6 +872,7 @@ impl<'a> FineSlider<'a> {
             slider = slider.drag_value_speed(speed);
         }
         let mut resp = ui.add(slider);
+        show_part_focus(ui, resp.rect);
         if curve.is_some() {
             ui.data_mut(|d| d.insert_temp(rail_id, resp.id));
             let shown = *value;

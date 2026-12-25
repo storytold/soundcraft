@@ -548,14 +548,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, i
         .min_scrolled_height(view.y)
         .show(ui, |ui| {
             editor(app, ui, tid, slot, ins);
-            // egui doesn't scroll to a control Tab moves the focus to: bring one of the editor's into view. A press with
-            // the pointer doesn't: the control is under it, and scrolling would pull it away from a drag.
-            let ctx = ui.ctx().clone();
-            let pressed = ctx.input(|i| i.pointer.any_pressed());
-            let gained = ctx.memory(|m| m.focused().filter(|id| !pressed && !m.had_focus_last_frame(*id)));
-            if let Some(rect) = gained.and_then(|id| ctx.read_response(id)).map(|r| r.rect).filter(|r| ui.min_rect().contains(r.center())) {
-                ui.scroll_to_rect(rect, None);
-            }
+            crate::widgets::reveal_focus(ui);
         });
 }
 

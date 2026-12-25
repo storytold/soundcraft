@@ -191,6 +191,7 @@ pub(super) fn interact(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor
     // The graph itself: a click on the ground clears the selection, a double click adds a bell there.
     let bg = ui.interact(cx.graph, ui.scope_id().with("cleanq-graph"), Sense::click());
     bg.widget_info(|| WidgetInfo::labeled(Role::Canvas, true, tr("Frequency response")));
+    crate::widgets::show_focus(ui.painter(), cx.graph, &bg);
     if std::mem::take(&mut st.focus_graph) {
         bg.request_focus();
     }

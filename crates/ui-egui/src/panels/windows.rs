@@ -319,6 +319,7 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.end_row();
                 }
             });
+            crate::widgets::reveal_focus(ui);
         });
     });
     app.ui.show_event_list = open;
@@ -1365,6 +1366,7 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                 ui.end_row();
             }
         });
+        crate::widgets::reveal_focus(ui);
     });
 }
 
@@ -1514,6 +1516,7 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 let _ = app.engine.execute_merged("clip.effects_set", &json!({"clips": [cid.0], "params": {"gain": g}}), &gesture);
             }
+            crate::widgets::reveal_focus(ui);
         });
     });
     app.ui.show_clip_effects = open;
