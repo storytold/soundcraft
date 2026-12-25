@@ -239,11 +239,6 @@ impl HostWindow {
         }
     }
 
-    /// Reaches the main thread from any thread.
-    pub fn poster(&self) -> Option<Poster> {
-        main_poster()
-    }
-
     pub fn close(self) {
         if let Some(w) = self.get() {
             w.setDelegate(None);
@@ -254,8 +249,7 @@ impl HostWindow {
             // SAFETY: balances the retain taken in `new`; nothing uses the pointer after this.
             if let Some(w) = unsafe { Retained::from_raw(self.window) } {
                 // Released when the autorelease pool drains, as the delegate below: `close` may
-                // run inside one of this window's delegate calls (an instance dropped from a
-                // nested loop in `adjust_size` is torn down when that call returns).
+                // run inside one of this window's delegate calls (from a plugin's nested loop).
                 let _ = Retained::autorelease_ptr(w);
             }
             // SAFETY: null, or balances the retain taken in `set_sizer`; the window no longer
@@ -267,51 +261,6 @@ impl HostWindow {
             }
         }
     }
-}
-
-/// Work for the main thread, from [`Poster::post`].
-pub type MainJob = Box<dyn FnOnce() + Send>;
-
-/// Runs work on the main thread, from any thread: for an instance dropped elsewhere with its
-/// editor open.
-pub struct Poster;
-
-/// Reaches the main thread with no window to go through (the main queue needs none): for a
-/// floating editor.
-pub fn main_poster() -> Option<Poster> {
-    Some(Poster)
-}
-
-impl Poster {
-    /// Queues `job` on the main queue, which runs it on the main thread from the run loop.
-    pub fn post(self, job: MainJob) -> Result<(), MainJob> {
-        let context = Box::into_raw(Box::new(job)).cast::<c_void>();
-        // SAFETY: the main queue is a static of libSystem; `run_boxed` takes the box back
-        // exactly once, on the main thread.
-        unsafe { dispatch_async_f(&raw const _dispatch_main_q, context, run_boxed) };
-        Ok(())
-    }
-}
-
-// libdispatch (part of libSystem): the main queue runs its work on the main thread, from the app's
-// run loop.
-#[repr(C)]
-struct DispatchQueue {
-    _opaque: [u8; 0],
-}
-
-unsafe extern "C" {
-    /// The main queue (`dispatch_get_main_queue()` is a macro for its address).
-    static _dispatch_main_q: DispatchQueue;
-    fn dispatch_async_f(queue: *const DispatchQueue, context: *mut c_void, work: unsafe extern "C" fn(*mut c_void));
-}
-
-/// Runs on the main queue: the job `Poster::post` boxed, in its own autorelease pool (what it
-/// closes is autoreleased).
-unsafe extern "C" fn run_boxed(context: *mut c_void) {
-    // SAFETY: `context` is the `Box<MainJob>` `Poster::post` leaked for exactly this call.
-    let job = unsafe { Box::from_raw(context.cast::<MainJob>()) };
-    objc2::rc::autoreleasepool(|_| job());
 }
 
 /// Resizes a host window's content (`window` from [`HostWindow::raw`]); main thread only.

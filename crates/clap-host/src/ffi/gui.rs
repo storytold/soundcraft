@@ -74,18 +74,6 @@ pub(super) struct GuiInner {
 /// Every such call happens under this lock, and the instance clears `alive` (destroying any GUI)
 /// under the same lock before it destroys the plugin, so a handle can never call into a destroyed
 /// plugin.
-/// What an instance's drop leaves for later when `kill` cannot destroy the GUI at once: the rest
-/// of its teardown (GUI, then plugin), which runs
-pub(super) enum Defer {
-    /// on this (main) thread, once the resize negotiation it is inside returns;
-    Negotiation(Arc<GuiSizer>),
-    /// on the main thread, which owns the GUI (the instance was dropped on another thread);
-    MainThread(hostwin::Poster),
-    /// never: the main thread can't be reached (X11, or a floating GUI on Windows), so
-    /// the plugin is leaked with its GUI rather than destroyed under it.
-    Leak,
-}
-
 pub(crate) struct GuiLink {
     pub(super) inner: Mutex<GuiInner>,
     pub(super) host: Arc<HostState>,
@@ -166,15 +154,16 @@ impl GuiLink {
             }
         }
         if g.created {
-            if let Some(show) = vt.show {
-                // SAFETY: live plugin with a created GUI; main thread (checked).
-                unsafe { show(g.plugin) };
+            if self.bring_forward(&mut g, vt) {
+                return if g.visible { Ok(()) } else { Err("the plugin could not show its editor".into()) };
             }
-            if let Some(w) = &g.window {
-                w.raise();
+            // The plugin declined to be hidden, so it can't be raised, and it can't be told whether
+            // it is on screen: a fresh editor is in front either way, and `show` is still called
+            // once on each.
+            GuiLink::close_gui(&mut g);
+            if g.closing {
+                return Err("the editor is still closing".into());
             }
-            g.visible = true;
-            return Ok(());
         }
         let api = window_api().ok_or_else(|| "plugin editors are not supported on this platform".to_string())?;
         let (Some(supported), Some(create)) = (vt.is_api_supported, vt.create) else { return Err("incomplete clap.gui extension".into()) };
@@ -212,8 +201,42 @@ impl GuiLink {
             GuiLink::destroy(&mut g);
             return Err("the plugin could not show its editor".into());
         }
+        self.host.gui_show.store(false, Ordering::Relaxed); // asked for from inside `show`
         g.visible = true;
         Ok(())
+    }
+
+    /// Shows a created editor that is hidden, or brings one that is on screen to the front. `show` is
+    /// never called twice in a row: some plugins start their editor's thread in it, and then crash when
+    /// the editor closes because only one of the two is stopped. A floating window belongs to the
+    /// plugin, so hiding it first is the only way to raise it. Returns `false`, having done nothing
+    /// more, when a floating editor declined to be hidden: it may be on screen, or it may have hidden
+    /// itself and have nothing left to hide, and `show` would be a second call in the first case.
+    /// Main thread only.
+    fn bring_forward(&self, g: &mut GuiInner, vt: clap_plugin_gui) -> bool {
+        if g.visible
+            && g.window.is_none()
+            && let Some(hide) = vt.hide
+        {
+            // SAFETY: live plugin with a created GUI; main thread.
+            if !unsafe { hide(g.plugin) } {
+                return false;
+            }
+            g.visible = false;
+        }
+        if !g.visible {
+            g.visible = match vt.show {
+                // SAFETY: as above.
+                Some(show) => unsafe { show(g.plugin) },
+                None => true,
+            };
+            // A request from inside `show` is met; kept, it would hide and show the editor at every idle.
+            self.host.gui_show.store(false, Ordering::Relaxed);
+        }
+        if let Some(w) = &g.window {
+            w.raise();
+        }
+        true
     }
 
     /// Embeds the editor in a host window of ours (plugins that offer no floating editor).
@@ -266,6 +289,7 @@ impl GuiLink {
             GuiLink::destroy(g);
             return Err("the plugin could not show its editor".into());
         }
+        self.host.gui_show.store(false, Ordering::Relaxed); // asked for from inside `show`
         // The window follows `can_resize`: a sizing border, with user resizes negotiated through
         // `adjust_size` and `set_size`.
         // SAFETY: live plugin with a created, parented GUI; main thread.
@@ -318,10 +342,12 @@ impl GuiLink {
         if let Some(s) = g.sizer.take() {
             s.set_target(None, false);
         }
+        // SAFETY: `gui` is null or the plugin's static extension vtable. While a GUI is `created` the
+        // plugin exists, also one that is no longer `alive` to its handles (`leave_for_main`).
         if g.created
-            && let Some(f) = GuiLink::vt(g).and_then(|v| v.destroy)
+            && let Some(f) = unsafe { g.gui.as_ref() }.and_then(|v| v.destroy)
         {
-            // SAFETY: live plugin with a created GUI; destroyed exactly once.
+            // SAFETY: the plugin exists and has a created GUI; destroyed exactly once.
             unsafe { f(g.plugin) };
         }
         g.created = false;
@@ -445,18 +471,16 @@ impl GuiLink {
                 self.host.gui_destroyed.store(false, Ordering::Relaxed);
                 GuiLink::close_gui(&mut g);
             } else if let Some(vt) = GuiLink::vt(&g) {
-                if self.host.gui_show.swap(false, Ordering::Relaxed)
-                    && let Some(f) = vt.show
-                {
-                    // SAFETY: live plugin with a created GUI, main thread.
-                    g.visible = unsafe { f(g.plugin) };
+                if self.host.gui_show.swap(false, Ordering::Relaxed) {
+                    // A plugin that declines to be hidden is left as it is: its request is not a click.
+                    self.bring_forward(&mut g, vt);
                 }
                 if self.host.gui_hide.swap(false, Ordering::Relaxed)
                     && let Some(f) = vt.hide
                 {
-                    // SAFETY: as above.
-                    unsafe { f(g.plugin) };
-                    g.visible = false;
+                    // SAFETY: as above. One that declines leaves the editor as it was: a hide
+                    // never puts an editor on screen, so an already hidden one stays hidden.
+                    g.visible &= !unsafe { f(g.plugin) };
                 }
             }
         }
@@ -520,56 +544,75 @@ impl GuiLink {
         (ok && value.is_finite()).then_some(value)
     }
 
-    /// Called by the instance before it destroys the plugin. Returns the sizer when this thread is
-    /// inside a call into the plugin negotiating a user resize (the instance dropped from a nested
-    /// event loop the plugin pumps in `adjust_size`): nothing may be destroyed until that call
-    /// returns, so the instance hands its teardown to the sizer, which calls `finish_kill` first.
-    pub(super) fn kill(&self) -> Option<Defer> {
+    /// The instance was dropped on another thread. Whether it must wait for the main thread to be
+    /// destroyed: it was made there, or has its GUI there. If so, its handles find it gone from now on.
+    pub(super) fn leave_for_main(&self, made_on_main: bool) -> bool {
         let mut g = self.lock();
-        if g.created
-            && on_main_thread()
-            && let Some(s) = g.sizer.clone().filter(|s| s.negotiating_here())
-        {
-            // Cut off from resizes now (applied when the call returns); handles refuse from here.
-            s.set_target(None, false);
-            g.visible = false;
+        let wait = made_on_main || g.created;
+        if wait {
             g.alive = false;
-            return Some(Defer::Negotiation(s));
+            g.closing = g.created;
+            if let Some(s) = &g.sizer {
+                s.revoke();
+            }
         }
-        if g.created && !on_main_thread() {
-            // `clap.gui` is main-thread only and the plugin must outlive its GUI, so the whole
-            // teardown goes to the main thread (or nowhere). Handles refuse from here. Nothing
-            // here waits for the sizer's lock: the main thread may hold it inside `adjust_size`
-            // and then wait for this one.
-            g.visible = false;
-            g.alive = false;
-            // Through the host window, or (macOS) straight to the main queue for a floating GUI.
-            let poster = g.window.as_ref().and_then(hostwin::HostWindow::poster).or_else(hostwin::main_poster);
-            return Some(poster.map_or(Defer::Leak, Defer::MainThread));
+        wait
+    }
+
+    /// The instance was dropped on the main thread. Whether it must wait all the same: it was let go of from inside
+    /// a call of its own (a plugin can run a nested event loop while it negotiates a user resize or destroys its
+    /// GUI), and nothing of it may be destroyed until that call returned.
+    pub(super) fn leave_if_busy(&self) -> bool {
+        let mut g = match self.inner.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(g)) => g.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return true,
+        };
+        let Some(s) = g.sizer.clone().filter(|s| s.negotiating_here()) else { return false };
+        // Its handles find it gone from now on, and the resize it is in tells it nothing more.
+        s.set_target(None, false);
+        g.alive = false;
+        g.closing = g.created;
+        true
+    }
+
+    /// Whether a call into the plugin is still going, so it can't be destroyed yet: this thread negotiates
+    /// a user resize with it, or its editor is in use (the plugin can run a nested event loop while its
+    /// GUI is destroyed, and that can get here: waiting for the lock would never end).
+    pub(super) fn busy(&self) -> bool {
+        match self.inner.try_lock() {
+            Ok(g) => g.sizer.as_ref().is_some_and(|s| s.negotiating_here()),
+            Err(std::sync::TryLockError::Poisoned(g)) => g.into_inner().sizer.as_ref().is_some_and(|s| s.negotiating_here()),
+            Err(std::sync::TryLockError::WouldBlock) => true,
         }
+    }
+
+    /// Called by the instance before it destroys the plugin.
+    pub(super) fn kill(&self) {
+        let mut g = self.lock();
+        let mut cut_off = None;
         if g.created {
-            GuiLink::destroy(&mut g);
+            if on_main_thread() {
+                GuiLink::destroy(&mut g);
+            } else {
+                log::warn!("clap: editor still open while its plugin is destroyed off the main thread");
+                g.created = false;
+                // Window calls are main-thread only: leave the host window rather than crash, but
+                // cut its resize handling off from the plugin.
+                g.window = None;
+                cut_off = g.sizer.take();
+            }
         }
         g.alive = false;
         #[cfg(all(unix, not(target_os = "macos")))]
         self.host.run_loop.clear();
-        None
-    }
-
-    /// The editor's sizer when this thread is inside a call into the plugin negotiating a user
-    /// resize (nothing may be destroyed until it returns).
-    pub(super) fn negotiating_sizer(&self) -> Option<Arc<GuiSizer>> {
-        self.lock().sizer.clone().filter(|s| s.negotiating_here())
-    }
-
-    /// The rest of a `kill` that had to wait (see there): destroys the GUI, then its window.
-    /// Main thread, plugin still alive (the instance's remains destroy it right after).
-    pub(super) fn finish_kill(&self) {
-        let mut g = self.lock();
-        // `vt` reads the plugin only while `alive`: the plugin is, until the caller destroys it.
-        g.alive = true;
-        GuiLink::destroy(&mut g);
-        g.alive = false;
+        drop(g);
+        // Not under the link's lock: a user resize on the main thread holds the sizer's lock while
+        // it calls the plugin, and a nested call into the link from there (`close`, `idle`) would
+        // wait for ours. This waits for that call to return; the plugin is destroyed after.
+        if let Some(s) = cut_off {
+            s.set_target(None, false);
+        }
     }
 
     /// Calls the plugin back for its ready descriptors and due timers (main thread, under the
@@ -653,8 +696,7 @@ mod tests {
     };
 
     /// The link the fake `adjust_size` below calls into from a nested event loop, the drop it
-    /// lets start, and the signal that the drop is done with the link (here it posts the teardown
-    /// and never waits for the sizer's lock).
+    /// lets start, and the signal that the drop has reached the sizer's lock.
     static KILLED_LINK: Mutex<Option<KilledLink>> = Mutex::new(None);
     type KilledLink = (Arc<GuiLink>, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
@@ -663,8 +705,7 @@ mod tests {
         if let Some((link, start, reached)) = killed {
             // A failure here (the test gave up) only shows as the test's own timeout.
             let _ = start.send(());
-            // The drop let go of the link's lock (it never waits for the sizer's, which this thread
-            // holds).
+            // The drop let go of the link's lock and waits for the sizer's, which this thread holds.
             let _ = reached.recv();
             link.close();
             let _ = link.idle();
@@ -674,10 +715,7 @@ mod tests {
 
     /// An instance dropped off the main thread while a user resize runs in the plugin, whose
     /// nested event loop calls into the editor link, finishes without either thread waiting on
-    /// the other for ever. The link only: the teardown the drop posts is run by
-    /// `a_posted_teardown_read_during_adjust_size_waits_for_it_to_return` (Windows). On macOS a
-    /// thread named "main" is not the main thread, so the nested calls return early there and
-    /// this proves nothing; it counts on Windows and Linux.
+    /// the other for ever.
     #[test]
     fn an_off_thread_drop_during_a_user_resize_does_not_deadlock() {
         use std::sync::mpsc::channel;
@@ -696,9 +734,9 @@ mod tests {
         }
         let (start_tx, start) = channel();
         let (reached_tx, reached) = channel();
-        // A drop that waits for the sizer's lock signals as it starts to; this one posts the
-        // teardown instead, so it signals once `kill` returns.
-        *sizer.on_wait.lock().unwrap_or_else(PoisonError::into_inner) = Some(reached_tx.clone());
+        // Only the drop's wait for the sizer's lock sends this: a drop that skips that wait leaves
+        // the resize waiting, and the test times out.
+        *sizer.on_wait.lock().unwrap_or_else(PoisonError::into_inner) = Some(reached_tx);
         *KILLED_LINK.lock().unwrap_or_else(PoisonError::into_inner) = Some((link.clone(), start_tx, reached));
         let (done_tx, done) = channel::<&str>();
         let resize_done = done_tx.clone();
@@ -713,12 +751,25 @@ mod tests {
         std::thread::spawn(move || {
             start.recv().unwrap();
             link.kill();
-            let _ = reached_tx.send(());
             done_tx.send("drop").unwrap();
         });
         let mut finished: Vec<&str> = (0..2).filter_map(|_| done.recv_timeout(Duration::from_secs(10)).ok()).collect();
         finished.sort_unstable();
-        assert_eq!(finished, vec!["drop", "resize"], "the drop and the resize deadlocked");
+        assert_eq!(finished, vec!["drop", "resize"], "the drop and the resize deadlocked, or the drop never waited for the sizer");
+    }
+
+    /// `gui.destroy` runs under the link's lock, and a nested event loop in it can ask whether the plugin may go.
+    #[test]
+    fn a_plugin_whose_editor_is_in_use_is_busy() {
+        let link = Arc::new(GuiLink::default());
+        assert!(!link.busy());
+        let (tx, answer) = std::sync::mpsc::channel();
+        let held = link.lock();
+        let asked = link.clone();
+        std::thread::spawn(move || tx.send(asked.busy()));
+        assert_eq!(answer.recv_timeout(std::time::Duration::from_secs(10)), Ok(true), "it doesn't wait for the lock");
+        drop(held);
+        assert!(!link.busy());
     }
 
     #[test]
@@ -753,5 +804,34 @@ mod tests {
             .expect("spawn")
             .join()
             .expect("test thread");
+    }
+
+    static LET_GO: Mutex<Option<Arc<GuiLink>>> = Mutex::new(None);
+    static ADJUSTS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Another thread lets go of the plugin while it is in here.
+    unsafe extern "C" fn adjust_while_let_go(_p: *const clap_plugin, _w: *mut u32, _h: *mut u32) -> bool {
+        ADJUSTS.fetch_add(1, Ordering::Relaxed);
+        if let Some(link) = LET_GO.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let other = Arc::clone(&link);
+            let waits = std::thread::spawn(move || other.leave_for_main(true)).join();
+            assert!(waits.is_ok_and(|w| w) && link.busy(), "it can't be destroyed in here");
+        }
+        true
+    }
+
+    /// A plugin let go while it negotiates a user resize waits until that call returned, and takes no resize after it.
+    #[test]
+    fn a_plugin_let_go_during_a_user_resize_waits_and_takes_no_more() {
+        let plugin = std::ptr::NonNull::<clap_plugin>::dangling().as_ptr().cast_const();
+        let link = Arc::new(GuiLink::default());
+        let sizer = Arc::new(GuiSizer::new(400, 300));
+        sizer.set_target(Some(SizeTarget { plugin, adjust_size: Some(adjust_while_let_go), set_size: Some(accept_size) }), true);
+        link.lock().sizer = Some(Arc::clone(&sizer));
+        *LET_GO.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&link));
+        sizer.user_resized(500.0, 350.0, |_, _| {});
+        assert!(!link.busy(), "the next pass takes it");
+        sizer.user_resized(600.0, 450.0, |_, _| {});
+        assert_eq!(ADJUSTS.load(Ordering::Relaxed), 1, "a resize still reaches it");
     }
 }

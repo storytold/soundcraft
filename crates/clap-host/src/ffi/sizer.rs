@@ -29,9 +29,6 @@ pub(crate) struct GuiSizer {
     applying: AtomicU32,
     /// The size last given to the plugin (`width << 32 | height`), to skip repeated `set_size`.
     last: AtomicU64,
-    /// Teardown that had to wait for the call under `with_target` to return (the instance was
-    /// dropped from inside it): run right after that call, on the same thread.
-    after: Mutex<Option<Teardown>>,
     /// The plugin's host state: a `request_resize` echoed from a user resize's `set_size` is
     /// dropped there (see `HostState::tell_size`).
     #[cfg(any(windows, target_os = "macos", test))]
@@ -40,9 +37,6 @@ pub(crate) struct GuiSizer {
     #[cfg(test)]
     pub(super) on_wait: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
-
-/// Work left for the end of a resize negotiation (see [`GuiSizer::after_negotiation`]).
-pub(super) type Teardown = Box<dyn FnOnce() + Send>;
 
 /// The plugin and the two `clap.gui` calls a user resize needs (only where user resizes are
 /// negotiated: see [`GuiSizer`]).
@@ -86,7 +80,6 @@ impl GuiSizer {
             resizable: AtomicBool::new(false),
             applying: AtomicU32::new(0),
             last: AtomicU64::new(0),
-            after: Mutex::new(None),
             #[cfg(any(windows, target_os = "macos", test))]
             host: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -123,13 +116,6 @@ impl GuiSizer {
         if let Some(t) = self.pending().take() {
             *g = t;
         }
-        drop(g);
-        // The instance was dropped from inside `f`: its teardown runs now that the plugin's call
-        // returned (and with the target lock released, as that teardown takes the target away).
-        let after = self.after.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(t) = after {
-            t();
-        }
         out
     }
 
@@ -156,14 +142,10 @@ impl GuiSizer {
         *self.target.lock().unwrap_or_else(PoisonError::into_inner) = target;
     }
 
-    /// Runs `teardown` once this thread's call into the plugin under `with_target` has returned;
-    /// at once when no such call is running here.
-    pub(super) fn after_negotiation(&self, teardown: Teardown) {
-        if self.negotiating_here() {
-            *self.after.lock().unwrap_or_else(PoisonError::into_inner) = Some(teardown);
-        } else {
-            teardown();
-        }
+    /// Stops user resizes from being negotiated, without waiting for a call into the plugin to
+    /// return. The target stays until [`GuiSizer::set_target`] takes it away.
+    pub(super) fn revoke(&self) {
+        self.resizable.store(false, Ordering::Relaxed);
     }
 
     /// Whether this thread is inside a call into the plugin negotiating a user resize.

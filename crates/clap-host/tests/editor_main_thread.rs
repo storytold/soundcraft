@@ -18,30 +18,25 @@ fn block(p: &mut Box<dyn Plugin>) -> Vec<Vec<f32>> {
     io
 }
 
-/// The warnings logged, to tell which way the host went.
-static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// How many fixture plugins were destroyed (the fixture says so through the host's log).
-static DESTROYED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// What the host and the fixture logged, to tell which way they went.
+static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-struct Warnings;
+fn logged(part: &str) -> bool {
+    LOG.lock().unwrap().iter().any(|l| l.contains(part))
+}
 
-impl log::Log for Warnings {
+struct Logger;
+
+impl log::Log for Logger {
     fn enabled(&self, m: &log::Metadata) -> bool {
         m.level() <= log::Level::Debug
     }
     fn log(&self, r: &log::Record) {
-        let text = r.args().to_string();
-        if text == "clap plugin: fixture destroyed" {
-            DESTROYED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        } else if r.level() <= log::Level::Warn {
-            WARNINGS.lock().unwrap().push(text);
+        if self.enabled(r.metadata()) {
+            LOG.lock().unwrap().push(r.args().to_string());
         }
     }
     fn flush(&self) {}
-}
-
-fn destroyed() -> usize {
-    DESTROYED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 fn main() {
@@ -50,7 +45,7 @@ fn main() {
         println!("editor_main_thread: test");
         return;
     }
-    log::set_logger(&Warnings).expect("logger");
+    log::set_logger(&Logger).expect("logger");
     log::set_max_level(log::LevelFilter::Debug);
     common::fixture_dir();
     #[cfg(target_os = "macos")]
@@ -94,6 +89,19 @@ fn main() {
     assert_eq!(ed.idle(), vec![("7".to_string(), 0.25)]);
     assert!((ed.param("7").unwrap_or(-1.0) - 0.25).abs() < 1e-6, "the live value follows the edit");
     assert!(ed.idle().is_empty(), "drained");
+    // The fixture asks to be shown from inside its own `show`, and edits the gain each time it is shown.
+    block(&mut p);
+    assert!(ed.idle().is_empty(), "shown once, not again at every idle");
+    // At full gain the fixture declines to be hidden, which could mean it is hidden already: the click
+    // gets a fresh editor, shown once (the fixture refuses a second `show` on the same one).
+    p.set_param("7", 2.0);
+    block(&mut p);
+    ed.open().expect("a fresh editor");
+    block(&mut p);
+    assert!(ed.is_open());
+    assert_eq!(ed.idle(), vec![("7".to_string(), 0.25)], "shown once on the fresh editor");
+    p.set_param("7", 0.25);
+    block(&mut p);
     ed.close();
     assert!(!ed.is_open());
     // Through the Plugin trait as well.
@@ -104,9 +112,8 @@ fn main() {
     // Dropping the instance with its editor open destroys the GUI first (the fixture asserts
     // that); the handle then refuses politely.
     ed.open().expect("reopen");
-    let before = destroyed();
     drop(p);
-    assert_eq!(destroyed(), before + 1, "the plugin was not destroyed");
+    assert!(logged("destroyed on its own thread"), "the plugin was not destroyed");
     assert!(!ed.is_open());
     assert_eq!(ed.param("7"), None, "the plugin is gone");
     assert_eq!(ed.value_from_text("3", "b"), None, "the plugin is gone");
@@ -115,41 +122,55 @@ fn main() {
     ed.close();
     #[cfg(windows)]
     a_dropped_plugin_leaves_no_message_behind();
-    // #901: a plugin dropped on another thread with its editor open (an audio callback dropped
-    // by the device's thread) does not destroy the editor there, clap.gui being main-thread only,
-    // nor the plugin under it (the fixture aborts if it is). On macOS the main queue takes the
-    // whole teardown (GUI, then plugin) to the main thread; elsewhere, with no host window to
-    // reach the main thread through (a floating editor), it warns and leaks both.
-    let mut p = soundcraft_clap_host::create(GAIN).expect("fixture");
-    p.prepare(48_000.0, 64, 2);
-    let mut ed = p.editor().expect("editor handle");
-    ed.open().expect("open on the main thread");
-    let before = destroyed();
-    std::thread::Builder::new().name("audio".into()).spawn(move || drop(p)).expect("spawn").join().expect("no panic");
-    assert_eq!(destroyed(), before, "the plugin was destroyed off the main thread");
-    let left = "clap: editor still open while its plugin is dropped off the main thread; leaking the plugin rather than destroying it under its GUI";
-    #[cfg(target_os = "macos")]
-    {
-        // The main queue runs when the run loop does; the fixture aborts if the plugin goes
-        // before its GUI.
-        objc_pool(|| {
-            objc2_foundation::NSRunLoop::currentRunLoop().runUntilDate(&objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.2));
-        });
-        assert!(!WARNINGS.lock().unwrap().iter().any(|w| w == left), "leaked: {:?}", WARNINGS.lock().unwrap());
-        // The teardown ran, not just went somewhere: the plugin is gone (its GUI first, or the
-        // fixture aborts).
-        assert_eq!(destroyed(), before + 1, "the teardown never ran on the main thread");
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        assert!(WARNINGS.lock().unwrap().iter().any(|w| w == left), "{:?}", WARNINGS.lock().unwrap());
-        assert_eq!(destroyed(), before, "a leaked plugin was destroyed");
-    }
-    assert!(!ed.is_open());
-    assert!(ed.open().is_err());
+    a_plugin_dropped_on_another_thread_goes_on_this_one();
     embedded();
     a_playing_plugin_gets_the_restart_it_asks_for();
     println!("editor_main_thread: ok");
+}
+
+/// #901, #902: another thread lets go of a plugin that has its editor open (the audio device's thread, of
+/// its callback). Its handles find it gone at once, but it waits for the main thread to destroy it
+/// and its editor: `clap.gui` and `destroy` are main-thread only, and stopping it can leave messages
+/// for it there. The fixture asserts that its GUI goes first.
+fn a_plugin_dropped_on_another_thread_goes_on_this_one() {
+    let drop_elsewhere = |open: bool| {
+        LOG.lock().unwrap().clear();
+        let mut p = soundcraft_clap_host::create(GAIN).expect("fixture");
+        p.prepare(48_000.0, 64, 2);
+        block(&mut p);
+        let mut ed = p.editor().expect("editor handle");
+        if open {
+            ed.open().expect("open on the main thread");
+        }
+        std::thread::Builder::new().name("audio".into()).spawn(move || drop(p)).expect("spawn").join().expect("no panic");
+        assert!(!ed.is_open());
+        assert_eq!(ed.param("7"), None, "the plugin is gone");
+        assert!(ed.idle().is_empty());
+        if !open {
+            // Asked with its GUI still there, the handle would close that itself, which is the release's job here.
+            assert!(ed.open().is_err());
+        }
+        assert!(!logged("destroyed on"), "it waits for the main thread: {:?}", LOG.lock().unwrap());
+        #[cfg(windows)]
+        hand_out_messages();
+    };
+    let gone_here = || {
+        assert!(logged("destroyed on its own thread"), "{:?}", LOG.lock().unwrap());
+        assert!(!logged("editor still open"), "{:?}", LOG.lock().unwrap());
+    };
+    for open in [true, false] {
+        drop_elsewhere(open);
+        std::thread::spawn(soundcraft_clap_host::release_dropped).join().expect("no panic");
+        assert!(!logged("destroyed on"), "only the main thread lets go of it");
+        soundcraft_clap_host::release_dropped();
+        gone_here();
+    }
+    // The app's exit leaves none behind.
+    drop_elsewhere(true);
+    soundcraft_clap_host::shutdown();
+    gone_here();
+    #[cfg(windows)]
+    hand_out_messages();
 }
 
 /// The plugin finds a new latency while the audio thread plays it, and asks for the restart that
@@ -305,17 +326,21 @@ fn embedded() {
         // Dropped off the main thread with the editor open (an audio callback dropped by the
         // device's thread): nothing is torn down there (clap.gui is main-thread only); the main
         // thread destroys the GUI, closes the window, then destroys the plugin (the fixture aborts
-        // if the plugin goes first). (Windows: unit tests in `ffi/instance.rs`.)
+        // if the plugin goes first).
+        LOG.lock().unwrap().clear();
+        let mut p = soundcraft_clap_host::create(EMBEDDED).expect("embedded fixture");
+        p.prepare(48_000.0, 64, 2);
+        let mut ed = p.editor().expect("editor handle");
+        ed.open().expect("embedded editor opens");
+        std::thread::Builder::new().name("audio".into()).spawn(move || drop(p)).expect("spawn").join().expect("no panic");
+        assert!(!ed.is_open());
+        assert!(!logged("destroyed on"), "it waits for the main thread: {:?}", LOG.lock().unwrap());
+        soundcraft_clap_host::release_dropped();
+        soundcraft_clap_host::release_dropped();
+        assert_eq!(LOG.lock().unwrap().iter().filter(|l| l.contains("destroyed on")).count(), 1, "destroyed once");
+        assert!(logged("destroyed on its own thread"), "{:?}", LOG.lock().unwrap());
         #[cfg(target_os = "macos")]
         {
-            let mut p = soundcraft_clap_host::create(EMBEDDED).expect("embedded fixture");
-            p.prepare(48_000.0, 64, 2);
-            let mut ed = p.editor().expect("editor handle");
-            ed.open().expect("embedded editor opens");
-            std::thread::Builder::new().name("audio".into()).spawn(move || drop(p)).expect("spawn").join().expect("no panic");
-            assert!(!ed.is_open());
-            // The main queue runs when the run loop does.
-            objc2_foundation::NSRunLoop::currentRunLoop().runUntilDate(&objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.2));
             assert!(!fixture_window_shown(), "the host window outlived an instance dropped off the main thread");
             // The fixture's height comes from its environment, so this part has a process of its own.
             let exe = std::env::current_exe().expect("test binary");
@@ -376,13 +401,18 @@ fn editor_text_before_any_edit(ed: &mut dyn soundcraft_dsp::PluginEditor) {
 /// process if a message arrives for an instance that is gone. A bounce makes, runs and drops one
 /// before anyone hands out messages.
 #[cfg(windows)]
-#[allow(unsafe_code)] // this thread's own message queue
 fn a_dropped_plugin_leaves_no_message_behind() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
     let _first = soundcraft_clap_host::create(GAIN).expect("fixture");
     let mut copy = soundcraft_clap_host::create(GAIN).expect("fixture");
     copy.prepare(48_000.0, 64, 2);
     drop(copy);
+    hand_out_messages();
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)] // this thread's own message queue
+fn hand_out_messages() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
     // SAFETY: `PeekMessageW`/`DispatchMessageW` on this thread's own queue; `msg` outlives both.
     unsafe {
         let mut msg: MSG = std::mem::zeroed();

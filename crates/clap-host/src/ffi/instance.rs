@@ -1,15 +1,16 @@
 use super::activation::{Setup, Turn};
 use super::bundle::Bundle;
 use super::events::{Event, RawEvent, ReadCursor, in_events_get, in_events_size, istream_read, out_events_try_push, transport_event};
-use super::gui::{Defer, GuiLink};
+use super::gui::GuiLink;
 use super::host::HostState;
 use super::{
-    Arc, CLAP_AUDIO_PORT_IS_MAIN, CLAP_PROCESS_ERROR, CStr, CString, ClapError, MAX_PARAMS, MAX_PORT_CHANNELS, MAX_PORTS, Ordering, Transport,
-    c_char, c_void, clap_audio_buffer, clap_audio_port_info, clap_host, clap_input_events, clap_istream, clap_note_port_info, clap_output_events,
-    clap_param_info, clap_plugin, clap_plugin_audio_ports, clap_plugin_latency, clap_plugin_note_ports, clap_plugin_params, clap_plugin_state,
-    clap_process, read_name,
+    Arc, CLAP_AUDIO_PORT_IS_MAIN, CLAP_PROCESS_ERROR, CStr, CString, ClapError, MAX_PARAMS, MAX_PORT_CHANNELS, MAX_PORTS, Mutex, Ordering,
+    PoisonError, Transport, c_char, c_void, clap_audio_buffer, clap_audio_port_info, clap_host, clap_input_events, clap_istream, clap_note_port_info,
+    clap_output_events, clap_param_info, clap_plugin, clap_plugin_audio_ports, clap_plugin_latency, clap_plugin_note_ports, clap_plugin_params,
+    clap_plugin_state, clap_process, read_name,
 };
 use super::{CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME, clap_plugin_render};
+use std::mem::ManuallyDrop;
 
 // ---- audio buffers -------------------------------------------------------------------------
 
@@ -161,51 +162,10 @@ pub(crate) struct Instance {
     pub(super) max_frames: usize,
     pub(super) created: bool,
     // Field order matters for drop: the plugin is destroyed in `Drop::drop` first; then the host
-    // struct and its state, then the bundle (which keeps the code mapped) go. (`None` once a
-    // teardown that had to wait took them: see `Remains`.)
-    pub(super) _host: Option<Box<clap_host>>,
+    // struct and its state, then the bundle (which keeps the code mapped) go.
+    pub(super) _host: Box<clap_host>,
     pub(super) state: Arc<HostState>,
     pub(super) _bundle: Arc<Bundle>,
-}
-
-/// What an instance dropped before its GUI could go leaves for its end (see `gui::Defer`): the
-/// plugin, its GUI link, and what the plugin may still call (the host struct and state) or run
-/// (the bundle).
-struct Remains {
-    plugin: *const clap_plugin,
-    gui: Arc<GuiLink>,
-    // Dropped after `finish` destroyed the plugin, in this order (as in `Instance`).
-    _host: Option<Box<clap_host>>,
-    state: Arc<HostState>,
-    _bundle: Arc<Bundle>,
-}
-
-// SAFETY: a `Remains` is run once, on the main thread (after the negotiation it was dropped in,
-// or posted there from the thread that dropped the instance), or leaked. Until then nothing calls
-// the plugin: the instance is gone and the GUI link refuses (`alive` is false).
-unsafe impl Send for Remains {}
-
-impl Remains {
-    /// The rest of `Instance::drop`: GUI, then processing and activation, then the plugin.
-    fn finish(self) {
-        // Posted from another thread, this can be read by a nested event loop the plugin pumps
-        // inside a resize call on this thread: wait for that call to return.
-        if let Some(sizer) = self.gui.negotiating_sizer() {
-            sizer.after_negotiation(Box::new(move || self.finish()));
-            return;
-        }
-        self.gui.finish_kill();
-        // SAFETY: `plugin` is the live instance taken from the dropped `Instance`, which this state belongs to.
-        unsafe { Turn::wait(&self.state).deactivate(self.plugin) };
-        // As in `Instance::drop`: stopping can make it post more.
-        #[cfg(windows)]
-        self._bundle.deliver_waiting_messages();
-        // SAFETY: as above (non-null, destroyed only here, below).
-        if let Some(f) = unsafe { *self.plugin }.destroy {
-            // SAFETY: valid instance, deactivated above; destroyed exactly once.
-            unsafe { f(self.plugin) };
-        }
-    }
 }
 
 // SAFETY: an `Instance` is used through `&mut self` only, so its own calls into the plugin are
@@ -516,6 +476,8 @@ impl Instance {
             }
         }
         self.out_params.clear();
+        // Counted once its reports can be read.
+        self.state.blocks.fetch_add(1, Ordering::Release);
         if status == CLAP_PROCESS_ERROR { Err(ClapError::Process("plugin reported a processing error".into())) } else { Ok(status) }
     }
 }
@@ -530,40 +492,74 @@ pub(crate) struct ProcessInput<'a> {
     pub transport: Option<&'a Transport>,
 }
 
+/// The plugin's [`Instance`]. Dropped on another thread, it waits for the main thread if it was made there or has its
+/// GUI there: CLAP destroys a plugin there, and what the plugin still has waiting there needs it alive. Otherwise it
+/// goes where it is dropped. An audio stream that ends late, say, lets go of its plugins on its own thread.
+///
+/// One dropped on the main thread from inside a call of its own (a plugin running a nested event loop in
+/// `adjust_size`, say) waits in the same place until that call returned.
+pub(crate) struct Hosted {
+    inst: ManuallyDrop<Instance>,
+    /// Made on the main thread.
+    made_on_main: bool,
+}
+
+/// Let go of on another thread or from inside a call of their own, until the main thread comes by
+/// ([`release_dropped`]).
+static DROPPED: Mutex<Vec<Instance>> = Mutex::new(Vec::new());
+
+fn dropped() -> std::sync::MutexGuard<'static, Vec<Instance>> {
+    DROPPED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Lets go of the plugins that wait for the main thread. Main thread only (no-op elsewhere).
+pub(crate) fn release_dropped() {
+    if super::gui::on_main_thread() {
+        // Not under the lock: a plugin may take its time.
+        let gone = std::mem::take(&mut *dropped());
+        // One whose own nested event loop got here goes the next time, once its call returned.
+        let (busy, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(|inst| inst.gui.busy());
+        dropped().extend(busy);
+        drop(gone);
+    }
+}
+
+impl Hosted {
+    pub fn new(inst: Instance) -> Hosted {
+        Hosted { inst: ManuallyDrop::new(inst), made_on_main: super::gui::on_main_thread() }
+    }
+}
+
+impl std::ops::Deref for Hosted {
+    type Target = Instance;
+    fn deref(&self) -> &Instance {
+        &self.inst
+    }
+}
+
+impl std::ops::DerefMut for Hosted {
+    fn deref_mut(&mut self) -> &mut Instance {
+        &mut self.inst
+    }
+}
+
+impl Drop for Hosted {
+    fn drop(&mut self) {
+        // SAFETY: taken once, here, and `self.inst` is not used again.
+        let inst = unsafe { ManuallyDrop::take(&mut self.inst) };
+        let waits = if super::gui::on_main_thread() { inst.gui.leave_if_busy() } else { inst.gui.leave_for_main(self.made_on_main) };
+        if waits {
+            dropped().push(inst);
+        } // else it goes here and now
+    }
+}
+
 impl Drop for Instance {
     fn drop(&mut self) {
         #[cfg(windows)]
         self._bundle.deliver_waiting_messages();
         // Editors first (CLAP: destroy the GUI before the plugin), and no handle may call in after.
-        if let Some(defer) = self.gui.kill() {
-            // Dropped from inside the plugin's `adjust_size` (a nested event loop), or off the
-            // main thread with the GUI alive: the GUI and then the plugin go later, on the main
-            // thread, so the plugin always outlives its GUI.
-            let remains = Remains {
-                plugin: self.plugin,
-                gui: self.gui.clone(),
-                _host: self._host.take(),
-                state: self.state.clone(),
-                _bundle: self._bundle.clone(),
-            };
-            self.created = false;
-            let job: Box<dyn FnOnce() + Send> = Box::new(move || remains.finish());
-            let leaked = match defer {
-                Defer::Negotiation(sizer) => {
-                    sizer.after_negotiation(job);
-                    None
-                }
-                Defer::MainThread(poster) => poster.post(job).err(),
-                Defer::Leak => Some(job),
-            };
-            if let Some(job) = leaked {
-                log::warn!(
-                    "clap: editor still open while its plugin is dropped off the main thread; leaking the plugin rather than destroying it under its GUI"
-                );
-                std::mem::forget(job);
-            }
-            return;
-        }
+        self.gui.kill();
         self.deactivate();
         // Stopping can make it post more; it is still whole here.
         #[cfg(windows)]
@@ -578,16 +574,15 @@ impl Drop for Instance {
     }
 }
 
+// Not on macOS: a unit test never runs on the process's main thread there (see the tests in `gui.rs`);
+// `tests/editor_main_thread.rs` does.
 #[cfg(test)]
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 mod tests {
     use super::super::clap_plugin_gui;
-    use super::super::hostwin::HostWindow;
     use super::super::sizer::{GuiSizer, SizeTarget};
     use super::*;
     use std::cell::RefCell;
-    use std::sync::{Mutex, PoisonError};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, IsWindow, MSG, PM_REMOVE, PeekMessageW};
 
     /// What the fake plugins saw, in order, with the thread each event happened on. The tests
     /// share it, so they run one at a time.
@@ -604,8 +599,8 @@ mod tests {
     }
 
     thread_local! {
-        /// The instance the plugin's `adjust_size` drops (from a "nested event loop").
-        static DROP_IN_ADJUST: RefCell<Option<Instance>> = const { RefCell::new(None) };
+        /// The instance the plugin drops from inside one of its calls (from a "nested event loop").
+        static DROP_INSIDE: RefCell<Option<Hosted>> = const { RefCell::new(None) };
     }
 
     unsafe extern "C" fn plugin_destroy(_p: *const clap_plugin) {
@@ -616,13 +611,25 @@ mod tests {
         event("gui destroyed");
     }
 
+    /// A nested event loop in the plugin: its instance is dropped, and the app's frame comes by.
+    fn nested_loop() {
+        drop(DROP_INSIDE.with(|d| d.borrow_mut().take()));
+        release_dropped();
+    }
+
     unsafe extern "C" fn dropping_adjust(_p: *const clap_plugin, _w: *mut u32, _h: *mut u32) -> bool {
-        drop(DROP_IN_ADJUST.with(|d| d.borrow_mut().take()));
+        nested_loop();
         event("adjust_size returned");
         true
     }
 
-    unsafe extern "C" fn accept_size(_p: *const clap_plugin, _w: u32, _h: u32) -> bool {
+    unsafe extern "C" fn dropping_gui_destroy(_p: *const clap_plugin) {
+        nested_loop();
+        event("gui destroyed");
+    }
+
+    unsafe extern "C" fn take_size(_p: *const clap_plugin, _w: u32, _h: u32) -> bool {
+        event("set_size");
         true
     }
 
@@ -636,7 +643,7 @@ mod tests {
         can_resize: None,
         get_resize_hints: None,
         adjust_size: Some(dropping_adjust),
-        set_size: Some(accept_size),
+        set_size: Some(take_size),
         set_parent: None,
         set_transient: None,
         suggest_title: None,
@@ -645,7 +652,7 @@ mod tests {
     };
 
     /// A real `Instance` of a fake plugin (leaked) with its GUI created, as `open` leaves it.
-    fn instance(window: Option<HostWindow>, sizer: Option<Arc<GuiSizer>>) -> Instance {
+    fn instance(gui: &'static clap_plugin_gui, sizer: Option<Arc<GuiSizer>>) -> Hosted {
         let plugin: *const clap_plugin = Box::leak(Box::new(clap_plugin {
             desc: std::ptr::null(),
             plugin_data: std::ptr::null_mut(),
@@ -660,6 +667,21 @@ mod tests {
             get_extension: None,
             on_main_thread: None,
         }));
+        let host = Box::new(clap_host {
+            clap_version: clap_sys::version::CLAP_VERSION,
+            host_data: std::ptr::null_mut(),
+            name: std::ptr::null(),
+            vendor: std::ptr::null(),
+            url: std::ptr::null(),
+            version: std::ptr::null(),
+            get_extension: None,
+            request_restart: None,
+            request_process: None,
+            request_callback: None,
+        });
+        if let Some(s) = &sizer {
+            s.set_target(Some(SizeTarget { plugin, adjust_size: gui.adjust_size, set_size: gui.set_size }), true);
+        }
         let inst = Instance {
             plugin,
             params: std::ptr::null(),
@@ -673,21 +695,20 @@ mod tests {
             out_params: Vec::new(),
             max_frames: 0,
             created: true,
-            _host: None,
+            _host: host,
             state: Arc::new(HostState::default()),
             _bundle: Bundle::stub(),
         };
         {
             let mut g = inst.gui.lock();
             g.plugin = plugin;
-            g.gui = &GUI;
+            g.gui = gui;
             g.alive = true;
             g.created = true;
             g.visible = true;
-            g.window = window;
             g.sizer = sizer;
         }
-        inst
+        Hosted::new(inst)
     }
 
     /// Runs `f` on a thread named "main" (what `on_main_thread` checks in tests), one test at a
@@ -698,109 +719,107 @@ mod tests {
         std::thread::Builder::new().name("main".into()).spawn(f).expect("spawn").join().expect("test thread");
     }
 
-    fn pump() {
-        // SAFETY: a zeroed `MSG` is a valid out-parameter.
-        let mut msg: MSG = unsafe { std::mem::zeroed() };
-        // SAFETY: reads and dispatches this thread's queued messages into a local.
-        while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
-            // SAFETY: a message just read for this thread.
-            unsafe { DispatchMessageW(&msg) };
-        }
+    /// Everything went on the main thread, and a later frame finds nothing left to destroy.
+    fn gone_once(want: &[&str]) {
+        release_dropped();
+        assert_eq!(events(), want);
+        let threads: Vec<String> = EVENTS.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|e| e.1.clone()).collect();
+        assert!(threads.iter().all(|t| t == "main"), "torn down on {threads:?}");
     }
 
-    /// An instance dropped from inside the plugin's `adjust_size` (a nested event loop) goes once
-    /// that call returns: its GUI, then the plugin.
+    /// An instance dropped on the main thread from inside the plugin's `adjust_size` (a nested event
+    /// loop) waits for that call to return, which then tells it nothing more: its GUI goes, then the
+    /// plugin, both once.
     #[test]
     fn an_instance_dropped_during_adjust_size_goes_after_it_returns() {
         on_main(|| {
             let sizer = Arc::new(GuiSizer::new(400, 300));
-            let inst = instance(None, Some(sizer.clone()));
-            let target = SizeTarget { plugin: inst.plugin, adjust_size: GUI.adjust_size, set_size: GUI.set_size };
-            sizer.set_target(Some(target), true);
+            let inst = instance(&GUI, Some(sizer.clone()));
             let link = inst.gui.clone();
-            DROP_IN_ADJUST.with(|d| *d.borrow_mut() = Some(inst));
-            sizer.user_resized(500.0, 350.0, |_, _| {});
-            assert_eq!(events(), ["adjust_size returned", "gui destroyed", "plugin destroyed"], "torn down under adjust_size");
+            DROP_INSIDE.with(|d| *d.borrow_mut() = Some(inst));
+            sizer.user_resized(500.0, 350.0, |_, _| panic!("the window is left to the teardown"));
+            assert_eq!(events(), ["adjust_size returned"], "torn down under adjust_size, or told a size after it");
             assert!(!link.is_open());
+            assert!(link.open("Editor").is_err(), "a dropped instance's editor reopened");
+            link.close();
+            assert_eq!(events(), ["adjust_size returned"], "a handle destroyed the GUI");
+            release_dropped();
+            gone_once(&["adjust_size returned", "gui destroyed", "plugin destroyed"]);
+        });
+    }
+
+    /// An instance dropped on the main thread while its editor closes, from a nested event loop in
+    /// `gui.destroy`: neither waits for itself, and the plugin goes after its GUI.
+    #[test]
+    fn an_instance_dropped_while_its_gui_is_destroyed_goes_after_it() {
+        static NESTING: clap_plugin_gui = clap_plugin_gui { destroy: Some(dropping_gui_destroy), ..GUI };
+        on_main(|| {
+            let inst = instance(&NESTING, None);
+            let link = inst.gui.clone();
+            DROP_INSIDE.with(|d| *d.borrow_mut() = Some(inst));
+            link.close();
+            assert_eq!(events(), ["gui destroyed"], "the plugin went under its GUI");
+            release_dropped();
+            gone_once(&["gui destroyed", "plugin destroyed"]);
             assert!(link.open("Editor").is_err(), "a dropped instance's editor reopened");
         });
     }
 
-    /// An instance dropped off the main thread with its embedded editor open destroys nothing
-    /// there: the main thread destroys the GUI, closes the window, then destroys the plugin.
+    /// An instance dropped off the main thread with its editor open destroys nothing there, and
+    /// neither does a handle: the next frame destroys the GUI, closes its window, then destroys the plugin.
     #[test]
     fn an_instance_dropped_off_the_main_thread_goes_on_the_main_thread() {
         on_main(|| {
-            let window = HostWindow::new("Editor", 200.0, 100.0).expect("window");
-            let h = window.raw();
-            let inst = instance(Some(window), None);
+            let inst = instance(&GUI, None);
+            #[cfg(windows)]
+            let window = {
+                let w = super::super::hostwin::HostWindow::new("Editor", 200.0, 100.0).expect("window");
+                let h = w.raw();
+                inst.gui.lock().window = Some(w);
+                h
+            };
             let link = inst.gui.clone();
             std::thread::Builder::new().name("audio".into()).spawn(move || drop(inst)).expect("spawn").join().expect("no panic");
-            assert!(events().is_empty(), "torn down off the main thread: {:?}", events());
             assert!(!link.is_open());
-            // A handle can't close (destroy) the GUI in between: the teardown does.
             link.close();
-            assert!(events().is_empty(), "a handle destroyed the GUI");
-            pump();
-            assert_eq!(events(), ["gui destroyed", "plugin destroyed"], "not torn down in order");
-            let threads: Vec<String> = EVENTS.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|e| e.1.clone()).collect();
-            assert!(threads.iter().all(|t| t == "main"), "torn down on {threads:?}");
+            assert!(events().is_empty(), "torn down too early: {:?}", events());
+            release_dropped();
+            gone_once(&["gui destroyed", "plugin destroyed"]);
+            #[cfg(windows)]
             // SAFETY: `IsWindow` accepts any value.
-            assert_eq!(unsafe { IsWindow(h) }, 0, "the host window outlived its instance");
+            assert_eq!(unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(window) }, 0, "the host window outlived its instance");
         });
     }
 
     /// The instance the plugin's `adjust_size` below hands to another thread to drop.
-    static DROP_OFF_THREAD_IN_ADJUST: Mutex<Option<Instance>> = Mutex::new(None);
+    static DROP_ELSEWHERE: Mutex<Option<Hosted>> = Mutex::new(None);
 
-    /// Has the instance dropped on another thread meanwhile, then calls into its editor link and
-    /// pumps this thread's messages, as a plugin running a nested message loop in `adjust_size`
-    /// does: that loop reads the teardown the drop posted.
-    unsafe extern "C" fn pumping_adjust(_p: *const clap_plugin, _w: *mut u32, _h: *mut u32) -> bool {
-        let inst = DROP_OFF_THREAD_IN_ADJUST.lock().unwrap_or_else(PoisonError::into_inner).take();
+    unsafe extern "C" fn adjust_dropped_elsewhere(_p: *const clap_plugin, _w: *mut u32, _h: *mut u32) -> bool {
+        let inst = DROP_ELSEWHERE.lock().unwrap_or_else(PoisonError::into_inner).take();
         let link = inst.as_ref().map(|i| i.gui.clone());
         // The drop must not wait for the sizer's lock, which this thread holds.
         std::thread::Builder::new().name("audio".into()).spawn(move || drop(inst)).expect("spawn").join().expect("no panic");
-        // Handles refuse once the drop began: neither waits for the drop nor destroys the GUI.
         if let Some(link) = link {
             link.close();
             let _ = link.idle();
         }
-        pump();
+        nested_loop();
         event("adjust_size returned");
         true
     }
 
-    static PUMPING_GUI: clap_plugin_gui = clap_plugin_gui { adjust_size: Some(pumping_adjust), ..GUI };
-
     /// An instance dropped off the main thread while the main thread is inside its plugin's
-    /// `adjust_size`: a nested message loop there calls into the editor and picks up the posted
-    /// teardown, which must still wait for the call to return (GUI, then plugin, after it).
+    /// `adjust_size`: a frame that runs in there must leave it alone until the call returned.
     #[test]
-    fn a_posted_teardown_read_during_adjust_size_waits_for_it_to_return() {
+    fn an_instance_dropped_elsewhere_during_adjust_size_waits_for_it_to_return() {
+        static PUMPING: clap_plugin_gui = clap_plugin_gui { adjust_size: Some(adjust_dropped_elsewhere), set_size: None, ..GUI };
         on_main(|| {
-            let window = HostWindow::new("Editor", 200.0, 100.0).expect("window");
             let sizer = Arc::new(GuiSizer::new(200, 100));
-            let inst = instance(Some(window), Some(sizer.clone()));
-            inst.gui.lock().gui = &PUMPING_GUI;
-            let target = SizeTarget { plugin: inst.plugin, adjust_size: PUMPING_GUI.adjust_size, set_size: PUMPING_GUI.set_size };
-            sizer.set_target(Some(target), true);
-            *DROP_OFF_THREAD_IN_ADJUST.lock().unwrap_or_else(PoisonError::into_inner) = Some(inst);
+            *DROP_ELSEWHERE.lock().unwrap_or_else(PoisonError::into_inner) = Some(instance(&PUMPING, Some(sizer.clone())));
             sizer.user_resized(300.0, 200.0, |_, _| {});
-            assert_eq!(events(), ["adjust_size returned", "gui destroyed", "plugin destroyed"], "torn down under adjust_size");
-        });
-    }
-
-    /// With no host window to reach the main thread through (a floating GUI on Windows; macOS
-    /// goes through the main queue instead), the plugin is leaked with its GUI rather than
-    /// destroyed under it.
-    #[test]
-    fn a_floating_editor_dropped_off_the_main_thread_is_leaked() {
-        on_main(|| {
-            let inst = instance(None, None);
-            std::thread::Builder::new().name("audio".into()).spawn(move || drop(inst)).expect("spawn").join().expect("no panic");
-            pump();
-            assert!(events().is_empty(), "destroyed: {:?}", events());
+            assert_eq!(events(), ["adjust_size returned"], "torn down under adjust_size");
+            release_dropped();
+            gone_once(&["adjust_size returned", "gui destroyed", "plugin destroyed"]);
         });
     }
 }

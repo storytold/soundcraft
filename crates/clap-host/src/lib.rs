@@ -171,8 +171,12 @@ mod api {
     pub fn mono_to_stereo(id: &str) -> bool {
         registry::mono_to_stereo(id)
     }
+    pub fn release_dropped() {
+        crate::ffi::release_dropped();
+    }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
+        crate::ffi::release_dropped();
     }
 }
 
@@ -244,6 +248,7 @@ mod api {
     pub fn mono_to_stereo(_id: &str) -> bool {
         false
     }
+    pub fn release_dropped() {}
     pub fn shutdown() {}
 }
 
@@ -430,6 +435,13 @@ pub fn mono_to_stereo(id: &str) -> bool {
 /// next launch reads again. Call it once, when the app quits; there is no way back.
 pub fn shutdown() {
     api::shutdown();
+}
+
+/// Lets go of the plugins that were dropped on another thread than the main thread that made them:
+/// CLAP wants that done there, so they wait for this. Call it on the main thread now and then (a
+/// no-op elsewhere); making a plugin there and [`shutdown`] do it too.
+pub fn release_dropped() {
+    api::release_dropped();
 }
 
 /// Whether this thread may ask a CLAP plugin to turn text into a value. The plugin's parser is
