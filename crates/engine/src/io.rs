@@ -3440,7 +3440,7 @@ fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> 
     crate::file_access::check_read(&backup).map_err(EngineError::Io)?;
     let record = std::fs::read(&backup).map_err(|err| failed(&err))?;
     let Some((dev, ino, old, new)) = decode_saving_copy(&record) else {
-        return Err(failed(&"not a copy this SoundCraft kept while saving; move it away to save again"));
+        return Err(failed(&"not a copy this Orion-Studio kept while saving; move it away to save again"));
     };
     let drop_copy = || {
         std::fs::remove_file(&backup).map_err(|err| failed(&err))?;

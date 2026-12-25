@@ -29,7 +29,7 @@ impl Rational {
         let d = i128::from(self.1);
         let v = (n + d / 2) / d;
         if v > i128::from(MAX_POSITION) {
-            return Err(invalid("time exceeds SoundCraft limit"));
+            return Err(invalid("time exceeds Orion-Studio limit"));
         }
         i64::try_from(v).map_err(|_| invalid("time overflow"))
     }
@@ -107,7 +107,7 @@ fn layout(channels: u16) -> Result<ChannelFormat> {
 }
 fn name(s: &str) -> Result<()> {
     if s.chars().count() > soundcraft_model::MAX_NAME_CHARS || s.is_empty() {
-        return Err(invalid("name empty or too long for SoundCraft"));
+        return Err(invalid("name empty or too long for Orion-Studio"));
     }
     Ok(())
 }

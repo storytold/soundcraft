@@ -142,7 +142,7 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
         if export.clicked()
             && commit_drafts(app, ui.ctx())
             && let Some(pick) = &app.services.pick_save
-            && let Some(path) = pick("ui.theme.export", std::path::Path::new("SoundCraft look.json"))
+            && let Some(path) = pick("ui.theme.export", std::path::Path::new("Orion-Studio look.json"))
         {
             let result = app.run("ui.theme.export", json!({"path": path.display().to_string()}));
             report(app, ui.ctx(), result, "Look exported");
@@ -304,7 +304,7 @@ fn color_row(app: &mut SoundApp, ui: &mut egui::Ui, t: &Tokens, mode: Mode, toke
         if app.ui.custom_look.color(mode, token).is_some() {
             ui.label(RichText::new(text("Custom")).font(regular(11.0)).color(own.text_dim));
             let reset = ui.scope_builder(egui::UiBuilder::new().scope_id(row.with("reset")), |ui| ui.button(text("Reset"))).inner;
-            let reset = reset.on_hover_text(text("Go back to SoundCraft's color"));
+            let reset = reset.on_hover_text(text("Go back to Orion-Studio's color"));
             // Every changed row has a Reset, so each one's name says which color it is for, after the word it shows.
             let reset_name = format!("{}, {swatch_name}", text("Reset"));
             reset.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), reset_name.as_str()));

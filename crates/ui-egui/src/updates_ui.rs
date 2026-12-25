@@ -10,6 +10,11 @@ use craft_update::stack_dialogs::{CheckChoice, UpdateCheckDialog};
 #[cfg(not(target_arch = "wasm32"))]
 use craft_update::updater::{Action, Status, Updater};
 
+/// Whether this project publishes releases the updater can install. Off in Orion-Studio: the
+/// updater's feed ([`crate::UPDATE_APP`]) is SoundCraft's, so an update would replace
+/// Orion-Studio with SoundCraft. Turn it on only once the feed is Orion-Studio's own.
+const OWN_RELEASE_FEED: bool = false;
+
 pub(crate) struct Runtime {
     /// Whether this launch may touch the suite updater at all: Nightly is installed, updated and
     /// removed by ArtCraft Launcher, so the check, its dialogs, the restart helper and the menu
@@ -37,7 +42,7 @@ impl Default for Runtime {
     fn default() -> Self {
         Self {
             // The launch identity is selected before any UI state exists (main.rs `prepare_launch`).
-            stable_services: crate::os_window::stable_services_allowed(),
+            stable_services: OWN_RELEASE_FEED && crate::os_window::stable_services_allowed(),
             #[cfg(not(target_arch = "wasm32"))]
             updater: Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")),
             #[cfg(not(target_arch = "wasm32"))]
@@ -259,6 +264,7 @@ mod tests {
 
         // The same frames on a Stable launch do reach the feed, so the assertions above are the gate.
         let mut stable = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        stable.set_update_services_for_test(true);
         let counted = asked.clone();
         stable.updates_rt.updater = Updater::new(&crate::UPDATE_APP, "0.20.1")
             .with_source(Arc::new(move || {
@@ -288,6 +294,7 @@ mod tests {
         std::fs::create_dir_all(&paths.data).unwrap();
         std::fs::write(paths.data.join("self-update-done.txt"), "v0.2.0").unwrap();
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.set_update_services_for_test(true);
         app.updates_rt.updater =
             Updater::new(&crate::UPDATE_APP, "0.2.0").with_source(Arc::new(|| Ok(None))).with_pins_path(dir.join("pins.json")).with_paths(paths);
         app.set_startup_update_check(true);

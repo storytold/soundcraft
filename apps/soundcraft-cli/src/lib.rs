@@ -72,7 +72,7 @@ pub fn run_with_scanner(args: &[OsString], out: &mut dyn Write, err: &mut dyn Wr
     // The Launcher's Nightly protocol belongs to the GUI alone. Refuse it here, with a usage error,
     // before the subcommand is parsed: `soundcraft-cli` never opens a profile root or a window.
     if let Some(flag) = launcher_protocol_flag(args) {
-        let _ = writeln!(err, "soundcraft-cli: {flag} belongs to SoundCraft Nightly; this is the command-line tool");
+        let _ = writeln!(err, "soundcraft-cli: {flag} belongs to Orion-Studio Nightly; this is the command-line tool");
         return 2;
     }
     // Help and the version (`help`, `-h`, `<subcommand> --help`, `-V`) come back as errors too.
@@ -169,7 +169,7 @@ mod launcher_protocol_tests {
             let code = run(args.iter().map(OsString::from), &mut out, &mut err);
             assert_eq!(code, 2, "{args:?}");
             let message = String::from_utf8_lossy(&err);
-            assert!(message.contains("SoundCraft Nightly"), "{args:?}: {message}");
+            assert!(message.contains("Orion-Studio Nightly"), "{args:?}: {message}");
         }
     }
 

@@ -75,7 +75,7 @@ impl Agents {
             scope_for,
             channel: None,
             scope: None,
-            default_folder: craft_control::agents::default_folder("SoundCraft"),
+            default_folder: craft_control::agents::default_folder("Orion-Studio"),
         }
     }
 
@@ -230,7 +230,7 @@ mod tests {
     fn agents(dir: &Path, switch: AgentSwitch, scope_for: ScopeFn) -> Agents {
         let mut settings = AgentSettings::default();
         settings.control_port = 0;
-        Agents::new(Some(dir.to_path_buf()), "SoundCraft test".into(), switch, false, settings, Box::new(|_, _| Ok(())), scope_for)
+        Agents::new(Some(dir.to_path_buf()), "Orion-Studio test".into(), switch, false, settings, Box::new(|_, _| Ok(())), scope_for)
             .with_default_folder(Some(dir.join("Agents")))
     }
 

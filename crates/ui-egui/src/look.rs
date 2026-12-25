@@ -321,7 +321,7 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
     Some(match id {
         "ui.theme.color" => concat!(
             "{token: \"surface.panel\"|…, color?: \"#rrggbb\"|\"#rrggbbaa\"|null, mode?: \"dark\"|\"light\"} — set one custom colour; ",
-            "null goes back to SoundCraft's, and without `color` it reads. ui.theme.colors lists the tokens. `mode` is the one ",
+            "null goes back to Orion-Studio's, and without `color` it reads. ui.theme.colors lists the tokens. `mode` is the one ",
             "on screen when left out. Reply: {token, mode, color, custom: bool, warnings: [{with, ratio, minimum}]}"
         ),
         "ui.theme.reset" => concat!(
@@ -393,7 +393,7 @@ fn set_color(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         let color = match value {
             Value::Null => None,
             Value::String(s) => Some(parse_color(s).ok_or_else(|| format!("`{s}` is not a colour; use #rrggbb"))?),
-            _ => return Err("`color` is a string such as \"#2b2d31\", or null to go back to SoundCraft's colour".into()),
+            _ => return Err("`color` is a string such as \"#2b2d31\", or null to go back to Orion-Studio's colour".into()),
         };
         if let Some(c) = color {
             pinned(&crate::theme::builtin_theme(), mode, token, c)?;
@@ -467,7 +467,7 @@ fn import(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     let mut bytes = Vec::new();
     // One byte past the limit, so the parser reports a file that is too large instead of reading all of it.
     file.take(format::MAX_THEME_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    let theme = format::parse(&bytes).map_err(|e| format!("{} is not a theme file SoundCraft can read: {e}", path.display()))?.theme;
+    let theme = format::parse(&bytes).map_err(|e| format!("{} is not a theme file Orion-Studio can read: {e}", path.display()))?.theme;
     let look = look_of(&theme);
     let taken = look.dark.len() + look.light.len();
     app.ui.custom_look = look;
@@ -528,11 +528,11 @@ mod tests {
         assert_ne!(builtin.0, ours);
         app.run("ui.theme.color", json!({"token": "surface.panel", "color": "#123456", "mode": "dark"})).unwrap();
         let (tokens, craft_ui, egui) = frame(&mut app);
-        assert_eq!(tokens, ours, "SoundCraft's painting must take the custom colour");
+        assert_eq!(tokens, ours, "Orion-Studio's painting must take the custom colour");
         assert_eq!(craft_ui, Some(to_rgba(ours)), "craft-ui's widgets must take it in the same frame");
         assert_eq!(egui, ours, "egui's own widgets must take it too");
         app.run("ui.theme.reset", json!({})).unwrap();
-        assert_eq!(frame(&mut app), builtin, "reset must bring back SoundCraft's colours everywhere");
+        assert_eq!(frame(&mut app), builtin, "reset must bring back Orion-Studio's colours everywhere");
     }
 
     #[test]
@@ -637,7 +637,7 @@ mod tests {
         let (builtin, _, builtin_shared) = frame(&mut app);
         let ours = Color32::from_rgb(0x12, 0x34, 0x56);
         assert_ne!(builtin, ours);
-        assert_eq!(builtin_shared, to_rgba(builtin), "before the change, craft-ui and SoundCraft agree");
+        assert_eq!(builtin_shared, to_rgba(builtin), "before the change, craft-ui and Orion-Studio agree");
         let params = json!({"id": "ui.theme.color", "params": {"token": "surface.panel", "color": "#123456", "mode": "dark"}});
         let (request, reply) = crate::control::ControlRequest::new("engine.execute", params);
         tx.send(request).unwrap();
@@ -661,7 +661,7 @@ mod tests {
         let _builtin = BuiltinAfter;
         let mut app = app();
         let first = app.run("ui.theme.color", json!({"token": "surface.panel", "color": "#202020", "mode": "dark"})).unwrap();
-        assert_eq!(first["warnings"], json!([]), "a dark panel under SoundCraft's light text reads well");
+        assert_eq!(first["warnings"], json!([]), "a dark panel under Orion-Studio's light text reads well");
         let second = app.run("ui.theme.color", json!({"token": "text.normal", "color": "#202020", "mode": "dark"})).unwrap();
         assert_eq!(second["custom"], true, "a hard-to-read pair is the user's call, not refused");
         let warnings = second["warnings"].as_array().unwrap();

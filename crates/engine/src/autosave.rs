@@ -901,10 +901,10 @@ fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, r
     }
     let folder = file.parent().and_then(|d| std::fs::canonicalize(d).ok());
     if !folder.is_some_and(|d| folders.contains(&d)) {
-        return Err(refuse("not in a folder SoundCraft records into"));
+        return Err(refuse("not in a folder Orion-Studio records into"));
     }
     // A WAV header holds no more channels than this: the plan is damaged.
-    let channels = u16::try_from(channels).map_err(|_| refuse("not a take SoundCraft recorded"))?;
+    let channels = u16::try_from(channels).map_err(|_| refuse("not a take Orion-Studio recorded"))?;
     let header = |frames| take_header(path, rate, channels, frames);
     let block = u64::from(channels.max(1)) * 4;
     let expected = header(0)?;
@@ -914,8 +914,8 @@ fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, r
     // away) says nothing about the file, so it stays a failure a later recovery may get past.
     match std::io::Read::read_exact(&mut f, &mut head) {
         Ok(()) if is_take_header(&head, block, header) => {}
-        Ok(()) => return Err(refuse("not a take SoundCraft recorded")),
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(refuse("not a take SoundCraft recorded")),
+        Ok(()) => return Err(refuse("not a take Orion-Studio recorded")),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(refuse("not a take Orion-Studio recorded")),
         Err(e) => return Err(e),
     }
     let audio = f.metadata()?.len().saturating_sub(expected.len() as u64);

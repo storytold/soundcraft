@@ -49,11 +49,11 @@ pub struct Headless {
 }
 
 /// What a `ui.*` method answers headless.
-const NEEDS_APP: &str = "needs the open SoundCraft window: open SoundCraft, let agents in (without the suite's AI-MCP \
+const NEEDS_APP: &str = "needs the open Orion-Studio window: open Orion-Studio, let agents in (without the suite's AI-MCP \
 flag, Let AI agents use this window and Allow Agent Control on Preferences › AI Agents; with it, the ArtCraft Launcher's \
 Settings › AI agents switch), then run plain `soundcraft-cli mcp`";
 /// The same for plain `mcp`'s headless session, which looked for the window and found none.
-const NO_WINDOW: &str = "needs the open SoundCraft window, and this session has none: open SoundCraft and let agents \
+const NO_WINDOW: &str = "needs the open Orion-Studio window, and this session has none: open Orion-Studio and let agents \
 in (without the suite's AI-MCP flag, Let AI agents use this window and Allow Agent Control on Preferences › AI Agents; \
 with it, the ArtCraft Launcher's Settings › AI agents switch), then restart the MCP session, or start `soundcraft-cli mcp --when-closed launch`";
 
@@ -149,9 +149,9 @@ pub enum RemoteError {
     /// The host name didn't resolve.
     #[error("{addr}: {source}")]
     Resolve { addr: String, source: io::Error },
-    #[error("cannot reach SoundCraft at {addr}: no addresses found")]
+    #[error("cannot reach Orion-Studio at {addr}: no addresses found")]
     NoAddress { addr: String },
-    #[error("cannot reach SoundCraft at {addr}: {source}")]
+    #[error("cannot reach Orion-Studio at {addr}: {source}")]
     Unreachable { addr: String, source: io::Error },
     /// Reading or writing the connection failed.
     #[error(transparent)]
@@ -173,7 +173,7 @@ pub enum RemoteError {
     #[error("the reply does not answer this request (its id is {got}, not {expected})")]
     OutOfStep { expected: u64, got: String },
     /// The request is longer than the agents channel accepts; it wasn't sent.
-    #[error("the request is larger than the {max} bytes the SoundCraft window accepts from agents; nothing was sent: split it into smaller calls")]
+    #[error("the request is larger than the {max} bytes the Orion-Studio window accepts from agents; nothing was sent: split it into smaller calls")]
     TooLarge { max: usize },
     /// The challenge sign-in failed, or there is no token to sign in with; the request wasn't sent.
     #[error("{0}")]
@@ -420,7 +420,7 @@ fn sign_in_with_any(mut conn: Connection, addr: &str, read_timeout: Duration, to
         }
     }
     let hint = if hint.is_empty() { String::new() } else { format!(". {hint}") };
-    Err(RemoteError::SignIn(format!("{addr} could not prove it holds SoundCraft's token; nothing was sent to it{hint}")))
+    Err(RemoteError::SignIn(format!("{addr} could not prove it holds Orion-Studio's token; nothing was sent to it{hint}")))
 }
 
 /// The challenge handshake on a fresh agents-channel connection: `auth.challenge` with our nonce,
@@ -443,7 +443,7 @@ fn sign_in(conn: &mut Connection, addr: &str, token: &str) -> Result<bool, Remot
     }
     let proof = security::handshake_proof(token, ProofRole::Client, &client_nonce, &server_nonce).map_err(failed)?;
     handshake_step(conn, security::AUTH_METHOD, json!({"proof": proof}))?
-        .map_err(|e| RemoteError::SignIn(format!("SoundCraft refused the token: {e}")))?;
+        .map_err(|e| RemoteError::SignIn(format!("Orion-Studio refused the token: {e}")))?;
     Ok(true)
 }
 
@@ -480,9 +480,9 @@ impl Backend for Remote {
     }
     fn describe(&self) -> String {
         if self.token.is_some() {
-            format!("the open SoundCraft window (agents channel at {})", self.addr)
+            format!("the open Orion-Studio window (agents channel at {})", self.addr)
         } else {
-            format!("SoundCraft app at {}", self.addr)
+            format!("Orion-Studio app at {}", self.addr)
         }
     }
 }
@@ -563,7 +563,7 @@ mod tests {
     fn headless_window_commands_say_they_need_the_window() {
         let mut h = Headless::new(Engine::default());
         let e = h.call("engine.execute", json!({"command": "window.plugin", "params": {"track": 1, "slot": 0}})).unwrap_err();
-        assert!(e.contains("needs the open SoundCraft window"), "{e}");
+        assert!(e.contains("needs the open Orion-Studio window"), "{e}");
         // A typo is not a window command: it stays an unknown command.
         let e = h.call("engine.execute", json!({"command": "window.plguin"})).unwrap_err();
         assert!(e.contains("unknown command"), "{e}");
@@ -574,7 +574,7 @@ mod tests {
         let mut r = Remote::new(&ControlTarget { host: Some("127.0.0.1".into()), port: 1 });
         let e = r.request("session.inspect", json!({})).unwrap_err();
         assert!(matches!(e, RemoteError::Unreachable { .. }), "{e:?}");
-        assert!(e.to_string().starts_with("cannot reach SoundCraft at 127.0.0.1:1: "), "{e}");
+        assert!(e.to_string().starts_with("cannot reach Orion-Studio at 127.0.0.1:1: "), "{e}");
     }
 
     #[test]

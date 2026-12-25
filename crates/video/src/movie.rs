@@ -187,7 +187,7 @@ pub(crate) fn check_matroska_sps(nal: &[u8]) -> Result<()> {
     let sps = crate::h264::params::Sps::parse(&rbsp).map_err(|error| VideoError::Container(error.to_string()))?;
     // The shared public capability check uses a lower default dimension cap than Movie's decoder.
     if u64::from(sps.width()) * u64::from(sps.height()) > MAX_PIXELS {
-        return Err(VideoError::Unsupported("Matroska H.264 picture dimensions exceed SoundCraft's decoder limit".into()));
+        return Err(VideoError::Unsupported("Matroska H.264 picture dimensions exceed Orion-Studio's decoder limit".into()));
     }
     if !sps.frame_mbs_only {
         return Err(VideoError::Unsupported("interlaced Matroska H.264 pictures are not supported".into()));
@@ -325,7 +325,7 @@ impl Movie {
             None => (Codec::Unsupported("the video track has no sample description".into()), "unknown", "unknown".into()),
         };
         if u64::from(width) * u64::from(height) > MAX_PIXELS {
-            return Err(VideoError::Unsupported(format!("{width}x{height} is larger than SoundCraft decodes")));
+            return Err(VideoError::Unsupported(format!("{width}x{height} is larger than Orion-Studio decodes")));
         }
         let info = MovieInfo {
             width,
@@ -361,7 +361,7 @@ impl Movie {
         let video = t.video.as_ref().ok_or_else(|| VideoError::Container("Matroska video track has no dimensions".into()))?;
         let (width, height) = (video.pixel_width, video.pixel_height);
         if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
-            return Err(VideoError::Unsupported(format!("{width}x{height} is outside SoundCraft's supported picture size")));
+            return Err(VideoError::Unsupported(format!("{width}x{height} is outside Orion-Studio's supported picture size")));
         }
         if video.crop != (0, 0, 0, 0) || video.display_rotation() != Some(0) || video.flag_interlaced == 1 {
             return Err(VideoError::Unsupported("Matroska crop, projection or interlaced pictures are not supported".into()));

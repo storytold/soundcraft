@@ -38,7 +38,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("file.import_audio.cancel", "Cancel Import", "", None),
     ("window.session_info", "Session Info", "", None),
     ("window.audio_health", "Session Audio Health", "", None),
-    ("window.about", "About SoundCraft", "", None),
+    ("window.about", "About Orion-Studio", "", None),
     ("window.close", "Close Window", "Window > Close Window", Some("Cmd+W")),
     ("window.hide_floating", "Hide All Floating Windows", "Window > Hide All Floating Windows", Some("Cmd+Ctrl+W")),
     ("window.plugin", "Show Plugin Window", "", None),
@@ -350,9 +350,9 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
         ui,
         |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button(crate::localization::text("SoundCraft"), |ui| {
+                ui.menu_button(crate::localization::text("Orion-Studio"), |ui| {
                     ui.add_enabled_ui(menu_entries_enabled, |ui| {
-                        if ui.button(crate::localization::text("About SoundCraft")).clicked() {
+                        if ui.button(crate::localization::text("About Orion-Studio")).clicked() {
                             app.ui.show_about = true;
                         }
                         if ui.add_enabled(preferences_enabled, egui::Button::new(crate::localization::text("Preferences..."))).clicked() {
@@ -767,7 +767,7 @@ fn agent_settings(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     }
     match app.agents_mut() {
         Some(agents) => agents.command(p),
-        None => Err("this window doesn't take agents: only a Stable SoundCraft window with preferences does".into()),
+        None => Err("this window doesn't take agents: only a Stable Orion-Studio window with preferences does".into()),
     }
 }
 
@@ -1059,7 +1059,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             // A Nightly launch has no in-app updater, so say where its updates come from instead of
             // reporting a check that will never run.
             if !app.update_services_allowed() {
-                let message = "SoundCraft Nightly is updated by ArtCraft Launcher; this build has no update check".to_owned();
+                let message = "Orion-Studio has no automatic update check; new versions are on its GitHub page".to_owned();
                 app.ui.say(message.clone());
                 return Some(Err(message));
             }
@@ -1456,13 +1456,15 @@ mod tests {
     #[test]
     fn a_nightly_launch_refuses_the_update_check_command() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-        // Stable, the tests' launch identity, still queues the check.
+        // Orion-Studio has no release feed of its own yet, so the check is refused by default.
+        assert!(app.run("app.checkForUpdates", json!({})).is_err());
+        app.set_update_services_for_test(true);
         assert!(app.run("app.checkForUpdates", json!({})).is_ok());
 
         app.set_update_services_for_test(false);
         let refused = app.run("app.checkForUpdates", json!({}));
         let message = refused.unwrap_err();
-        assert!(message.contains("ArtCraft Launcher"), "unexpected refusal: {message}");
+        assert!(message.contains("no automatic update check"), "unexpected refusal: {message}");
         assert_eq!(app.ui.status, message);
         assert!(app.run("help.checkForUpdates", json!({})).is_err());
     }

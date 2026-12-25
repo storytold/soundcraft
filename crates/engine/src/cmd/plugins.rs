@@ -248,7 +248,7 @@ fn set_format(e: &mut Engine, p: &Value) -> Result<Value> {
     const ID: &str = "plugins.set_format";
     let format = format_param(ID, p, &FORMATS)?;
     if !available(format) {
-        return Err(bad(ID, format!("{} plugins aren't available in this build of SoundCraft", format.id())));
+        return Err(bad(ID, format!("{} plugins aren't available in this build of Orion-Studio", format.id())));
     }
     let on = match p.get("on") {
         None | Some(Value::Null) => None,

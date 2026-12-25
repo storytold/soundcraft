@@ -62,9 +62,13 @@ fn the_app_says_the_device_has_not_answered_and_takes_it_up_when_it_does() {
 #[test]
 fn the_waiting_notice_follows_what_the_status_line_held_before_the_first_frame() {
     let (mut app, _answer) = app_waiting_for_its_output();
-    app.ui.status = "The previous SoundCraft Nightly session did not finish normally.".into();
+    app.ui.status = "The previous Orion-Studio Nightly session did not finish normally.".into();
     assert!(frames_until(&mut app, |app| app.ui.status.contains("has not answered yet")), "status: {}", app.ui.status);
-    assert!(app.ui.status.starts_with("The previous SoundCraft Nightly session did not finish normally. Audio output:"), "status: {}", app.ui.status);
+    assert!(
+        app.ui.status.starts_with("The previous Orion-Studio Nightly session did not finish normally. Audio output:"),
+        "status: {}",
+        app.ui.status
+    );
 }
 
 /// A player that starts waiting after the first frame, as after Reconnect or Apply, says so in place

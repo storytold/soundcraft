@@ -273,7 +273,7 @@ fn fill(bars: &[(i64, i64, u32, u32)], notes: &[(i64, i64, u8)]) -> Vec<Measure>
 /// (step, alter, octave) spelled with sharps.
 fn shared_setup(setup: &ScoreSetup) -> craft_score::ScoreSetup {
     craft_score::ScoreSetup {
-        software: "SoundCraft".into(),
+        software: "Orion-Studio".into(),
         title: setup.title.clone(),
         composer: setup.composer.clone(),
         bars_per_system: setup.bars_per_system,

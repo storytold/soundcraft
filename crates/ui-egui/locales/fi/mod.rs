@@ -14,7 +14,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "−∞" => "−∞",
         "⬆" => "⬆",
         "<factory default>" => "<tehdasasetus>",
-        "About SoundCraft" => "Tietoja SoundCraftista",
+        "About Orion-Studio" => "Tietoja Orion-Studiosta",
         "Add" => "Lisää",
         "Add a row below" => "Lisää rivi alle",
         "Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers." => {
@@ -23,7 +23,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "All" => "Kaikki",
         "All audio clips checked" => "Kaikki audioklipit tarkistettu",
         "All audio clips have loaded media within source bounds." => "Kaikkien audioklippien media on ladattu ja lähteen rajoissa.",
-        "An open-source digital audio workstation from the ArtCraft team." => "Avoimen lähdekoodin digitaalinen äänityöasema ArtCraft-tiimiltä.",
+        "An open-source digital audio workstation, based on SoundCraft by the ArtCraft team." => {
+            "Avoimen lähdekoodin digitaalinen äänityöasema, joka perustuu ArtCraft-tiimin SoundCraftiin."
+        }
         "Analyses the edit selection on the selected tracks." => "Analysoi valittujen raitojen editointivalinnan.",
         "Analyze" => "Analysoi",
         "Appearance" => "Ulkoasu",
@@ -244,7 +246,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Show track names" => "Näytä raitojen nimet",
         "Smart Tool (F6+F7 / F7+F8)" => "Älykäs työkalu (F6+F7 / F7+F8)",
         "Sort" => "Lajittele",
-        "SoundCraft" => "SoundCraft",
+        "Orion-Studio" => "Orion-Studio",
         "Spot to where it was recorded" => "Kohdista nauhoituskohtaan",
         "Start" => "Alku",
         "Start from the demo session" => "Aloita demosessiosta",
@@ -590,9 +592,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Lower Dock" => "Alatelakka",
         "MIDI" => "MIDI",
         "Audio" => "Audio",
-        "SoundCraft Session" => "SoundCraft-sessio",
-        "Loading SoundCraft…" => "Ladataan SoundCraftia…",
-        "SoundCraft failed to start: {}" => "SoundCraftin käynnistys epäonnistui: {}",
+        "Orion-Studio Session" => "Orion-Studio-sessio",
+        "Loading Orion-Studio…" => "Ladataan Orion-Studiota…",
+        "Orion-Studio failed to start: {}" => "Orion-Studion käynnistys epäonnistui: {}",
         "A browser with WebGPU or WebGL2 is required." => "Tarvitaan selain, joka tukee WebGPU:ta tai WebGL2:ta.",
         "Download failed: {}" => "Lataus epäonnistui: {}",
         "MIDI Beat Clock..." => "MIDI-tahtikello...",
@@ -1334,8 +1336,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Timecode rate" => "Aikakoodinopeus",
         "Triplet" => "Trioli",
         "Type" => "Tyyppi",
-        "Use Reconnect audio device in Setup › Playback Engine, or restart SoundCraft." => {
-            "Valitse Yhdistä äänilaite uudelleen kohdassa Määritykset › Toistomoottori tai käynnistä SoundCraft uudelleen."
+        "Use Reconnect audio device in Setup › Playback Engine, or restart Orion-Studio." => {
+            "Valitse Yhdistä äänilaite uudelleen kohdassa Määritykset › Toistomoottori tai käynnistä Orion-Studio uudelleen."
         }
         "Use Reconnect audio device in Setup › Playback Engine." => "Valitse Yhdistä äänilaite uudelleen kohdassa Määritykset › Toistomoottori.",
         "Whole note" => "Kokonuotti",
@@ -1601,11 +1603,11 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes." => {
             "“{name}” palautettiin, mutta {n} äänitiedosto(a) puuttuu. Tallenna se säilyttääksesi muutokset."
         }
-        "SoundCraft hit an internal error (see the log). Your changes were autosaved: save them, then restart SoundCraft." => {
-            "SoundCraftissa tapahtui sisäinen virhe (katso loki). Muutoksesi tallennettiin automaattisesti: tallenna ne ja käynnistä SoundCraft sitten uudelleen."
+        "Orion-Studio hit an internal error (see the log). Your changes were autosaved: save them, then restart Orion-Studio." => {
+            "Orion-Studiossa tapahtui sisäinen virhe (katso loki). Muutoksesi tallennettiin automaattisesti: tallenna ne ja käynnistä Orion-Studio sitten uudelleen."
         }
-        "SoundCraft hit an internal error (see the log). Restart SoundCraft to be safe." => {
-            "SoundCraftissa tapahtui sisäinen virhe (katso loki). Käynnistä SoundCraft varmuuden vuoksi uudelleen."
+        "Orion-Studio hit an internal error (see the log). Restart Orion-Studio to be safe." => {
+            "Orion-Studiossa tapahtui sisäinen virhe (katso loki). Käynnistä Orion-Studio varmuuden vuoksi uudelleen."
         }
         "Panel layout could not be restored: {error}" => "Paneelien asettelua ei voitu palauttaa: {error}",
         "Panel move was not applied: {error}" => "Paneelin siirtoa ei otettu käyttöön: {error}",
@@ -1620,7 +1622,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{name} send level" => "{name} lähetystaso",
         "Type to search preferences" => "Hae asetuksista kirjoittamalla",
         "{name} loaded into the sampler" => "{name} ladattiin sampleriin",
-        "SoundCraft Preferences" => "SoundCraftin asetukset",
+        "Orion-Studio Preferences" => "Orion-Studion asetukset",
         "This preference is not available yet." => "Tämä asetus ei ole vielä käytettävissä.",
         "Additional Empty Bars in the Score Editor" => "Lisätyhjät tahdit nuottieditorissa",
         "Add New Playlists" => "Lisää uusia soittolistoja",
@@ -2242,11 +2244,11 @@ error_templates! {
 "no track" => "ei raitaa",
 "not a MIDI clip" => "ei ole MIDI-klippi",
 "not a MIDI or instrument track" => "ei ole MIDI- tai soitinraita",
-"not a SoundCraft clip group file" => "ei ole SoundCraftin klippiryhmätiedosto",
+"not an Orion-Studio clip group file" => "ei ole Orion-Studion klippiryhmätiedosto",
 "not a clip group file: {why}" => "ei ole klippiryhmätiedosto: {why}",
 "not a regular file" => "ei ole tavallinen tiedosto",
-"not a take SoundCraft recorded" => "ei ole SoundCraftin nauhoittama otto",
-"not in a folder SoundCraft records into" => "ei ole kansiossa, johon SoundCraft nauhoittaa",
+"not a take Orion-Studio recorded" => "ei ole Orion-Studion nauhoittama otto",
+"not in a folder Orion-Studio records into" => "ei ole kansiossa, johon Orion-Studio nauhoittaa",
 "nothing to clear: pass `clips` or `sources`, or select them in the Clip List" => "ei mitään tyhjennettävää: anna `clips` tai `sources` tai valitse ne klippilistasta",
 "nothing to import" => "ei mitään tuotavaa",
 "nothing to move into that folder" => "ei mitään siirrettävää kyseiseen kansioon",
@@ -2330,7 +2332,7 @@ error_templates! {
 "{name}: file is too large to import" => "{name}: tiedosto on liian suuri tuotavaksi",
 "{name}: no audio" => "{name}: ei ääntä",
 "{name}: too long for a sample (ten minutes of 192 kHz stereo at most)" => "{name}: liian pitkä näytteeksi (enintään kymmenen minuuttia 192 kHz:n stereota)",
-"{path}: not a SoundCraft track preset" => "{path}: ei ole SoundCraftin raidan esiasetus",
+"{path}: not an Orion-Studio track preset" => "{path}: ei ole Orion-Studion raidan esiasetus",
 "{path}: not a regular file" => "{path}: ei ole tavallinen tiedosto",
 "{path}: too large to import" => "{path}: liian suuri tuotavaksi",
 "{name} (video): {why}" => "{name} (video): {why}",

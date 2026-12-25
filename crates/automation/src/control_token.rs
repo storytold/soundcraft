@@ -50,8 +50,8 @@ pub fn issue(settings: Option<&Path>, port: u16) -> Result<(PathBuf, String), St
 /// Where the app keeps its token, and how to name it to a client: the end of every message about
 /// a missing or refused control token. The CLI doesn't guess the app's folder (a portable app
 /// keeps it beside itself), so the person points at the file.
-pub const WHERE_THE_TOKEN_IS: &str = "SoundCraft prints the file it keeps its token in as SOUNDCRAFT_CONTROL_TOKEN_FILE=<path> when it starts \
-(in its settings folder, in SoundCraftData beside a portable app, or in the temp folder); \
+pub const WHERE_THE_TOKEN_IS: &str = "Orion-Studio prints the file it keeps its token in as SOUNDCRAFT_CONTROL_TOKEN_FILE=<path> when it starts \
+(in its settings folder, in OrionStudioData beside a portable app, or in the temp folder); \
 set SOUNDCRAFT_CONTROL_TOKEN_FILE to that file (soundcraft-cli app also takes it as --token-file)";
 
 /// What [`candidates`] found: the tokens to try, best first, and the errors of the token files
@@ -91,7 +91,7 @@ fn candidates_in(given: Option<PathBuf>, defaults: &[PathBuf], port: u16) -> Res
     }
     if tokens.is_empty() {
         let why = if errors.is_empty() { format!("no control token for port {port}") } else { errors.join("; ") };
-        return Err(format!("{why}: start SoundCraft with --control {port}. {WHERE_THE_TOKEN_IS}"));
+        return Err(format!("{why}: start Orion-Studio with --control {port}. {WHERE_THE_TOKEN_IS}"));
     }
     Ok(Candidates { tokens, unread: errors })
 }

@@ -30,7 +30,7 @@ use crate::{Backend, Headless, Remote};
 /// The id the ArtCraft Launcher's app list names SoundCraft by (its catalog id).
 pub const LAUNCHER_APP_ID: &str = "soundcraft";
 /// The app's name in messages and its default agent folder (`Documents/ArtCraft/Agents/SoundCraft`).
-pub const APP_NAME: &str = "SoundCraft";
+pub const APP_NAME: &str = "Orion-Studio";
 /// The desktop app's file name beside the CLI (without `.exe`).
 pub const APP_EXE: &str = "soundcraft";
 /// The agent settings in the settings folder: `{"controlPort", "readRoot", "writeRoot",

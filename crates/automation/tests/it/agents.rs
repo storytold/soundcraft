@@ -130,7 +130,7 @@ fn plain_mcp_works_in_the_window_the_connection_file_names() {
     let token = security::generate_token().unwrap();
     write_token(&dir.join(TOKEN_FILE), &token);
     let (port, seen) = fake_window(token, json!({"read_folder": "R", "write_folder": "W"}));
-    write_connection(&dir, &Connection::new(port, dir.join(TOKEN_FILE), "SoundCraft test")).unwrap();
+    write_connection(&dir, &Connection::new(port, dir.join(TOKEN_FILE), "Orion-Studio test")).unwrap();
     let mut server = live(&dir, yes, None);
     let (failed, text) = tool(&mut server, "inspect_session", json!({}));
     assert!(!failed, "{text}");

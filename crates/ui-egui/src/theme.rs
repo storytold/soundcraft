@@ -763,7 +763,7 @@ pub(crate) fn builtin_theme() -> ThemeDef {
     let light_status = status(&l);
     ThemeDef {
         id: ThemeId::parse("soundcraft").unwrap_or_else(|_| ThemeId::suite_default()),
-        name: "SoundCraft".to_owned(),
+        name: "Orion-Studio".to_owned(),
         version: 1,
         seeds: Seeds { neutral: to_rgba(d.panel_bg), accent: to_rgba(d.accent), status: status(&d) },
         mode_seeds: ModeSeeds {
@@ -1175,11 +1175,11 @@ mod tests {
             let t = Tokens::current();
             assert_eq!(is_light(), mode == ThemeMode::Light);
             for (what, painted) in [("checked", &checked), ("empty", &empty)] {
-                assert!(painted.contains(&t.text), "the {what} box's label must be SoundCraft's text ({mode:?}); painted {painted:?}");
+                assert!(painted.contains(&t.text), "the {what} box's label must be Orion-Studio's text ({mode:?}); painted {painted:?}");
             }
-            assert!(checked.contains(&t.accent), "the checked box must fill with SoundCraft's accent ({mode:?}); painted {checked:?}");
+            assert!(checked.contains(&t.accent), "the checked box must fill with Orion-Studio's accent ({mode:?}); painted {checked:?}");
             assert!(!checked.contains(&t.slot_bg), "the checked box must not show the empty well ({mode:?}); painted {checked:?}");
-            assert!(empty.contains(&t.slot_bg), "the empty box must show SoundCraft's well ({mode:?}); painted {empty:?}");
+            assert!(empty.contains(&t.slot_bg), "the empty box must show Orion-Studio's well ({mode:?}); painted {empty:?}");
             assert!(!empty.contains(&t.accent), "the empty box must not fill with the accent ({mode:?}); painted {empty:?}");
         }
     }
@@ -1227,7 +1227,7 @@ mod tests {
             // As `ui.theme` sets it: the next frame is the first that shows the new mode.
             app.ui.theme = to;
             let panel = frame(&mut app);
-            assert_eq!(panel, Some(to_rgba(Tokens::current().panel_bg)), "craft-ui's panel must switch with SoundCraft's ({from:?} to {to:?})");
+            assert_eq!(panel, Some(to_rgba(Tokens::current().panel_bg)), "craft-ui's panel must switch with Orion-Studio's ({from:?} to {to:?})");
             assert_eq!(is_light(), to == ThemeMode::Light);
         }
     }
@@ -1261,7 +1261,7 @@ mod tests {
             // The first frame whose input reports the new OS theme.
             let seen = frame(&mut app, to);
             let light = to == egui::Theme::Light;
-            assert_eq!(is_light(), light, "SoundCraft's palette must follow the OS ({from:?} to {to:?})");
+            assert_eq!(is_light(), light, "Orion-Studio's palette must follow the OS ({from:?} to {to:?})");
             let (shared, dark_mode) = seen.expect("the pass ran");
             assert_eq!(dark_mode, !light, "egui's own controls must follow the OS in that frame ({from:?} to {to:?})");
             assert_eq!(shared, to_rgba(Tokens::current().panel_bg), "craft-ui's panel must follow the OS in that frame ({from:?} to {to:?})");
@@ -1296,8 +1296,8 @@ mod tests {
             });
             output.textures_delta.clear();
             let (shared, dark_mode) = seen.expect("the pass ran");
-            assert_eq!(dark_mode, !is_light(), "frame {n}: egui's controls and SoundCraft's palette disagree");
-            assert_eq!(shared, to_rgba(Tokens::current().panel_bg), "frame {n}: craft-ui's panel and SoundCraft's palette disagree");
+            assert_eq!(dark_mode, !is_light(), "frame {n}: egui's controls and Orion-Studio's palette disagree");
+            assert_eq!(shared, to_rgba(Tokens::current().panel_bg), "frame {n}: craft-ui's panel and Orion-Studio's palette disagree");
         }
         assert!(reads.get() >= 2, "the desktop's setting was not read");
         crate::appearance::tests::set_desktop(None);

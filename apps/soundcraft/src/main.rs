@@ -201,7 +201,7 @@ fn open_dialog(name: &str, extensions: &[&str]) -> rfd::FileDialog {
 /// (`exts`, the caller's, for a plugin preset: they depend on the plugin's format).
 fn open_filter<'a>(purpose: &str, exts: &'a [&'a str]) -> (&'static str, &'a [&'a str]) {
     match purpose {
-        "session.open" | "session.new" | "file.import_session_data" => ("SoundCraft Session", &["scraft"]),
+        "session.open" | "session.new" | "file.import_session_data" => ("Orion-Studio Session", &["scraft"]),
         "file.import_aaf" => ("Session data (AAF, OMF)", &["aaf", "omf"]),
         "file.import_midi" => ("MIDI", &["mid", "midi", "smf"]),
         "file.import_video" => ("Video", &["mp4", "mov", "m4v", "mkv", "webm"]),
@@ -248,7 +248,7 @@ fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])>
         "file.export_clip_groups" => Some(("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION])),
         "track.save_preset" => None,
         "ui.theme.export" => Some(("Theme", &["json"])),
-        _ => Some(("SoundCraft Session", &["scraft"])),
+        _ => Some(("Orion-Studio Session", &["scraft"])),
     }
 }
 
@@ -271,9 +271,9 @@ fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control_port: Op
     let save_dir = dir.clone();
     let save: soundcraft_ui_egui::agents::SaveFn = Box::new(move |settings, connect_agents| match &save_dir {
         Some(dir) => cli::write_settings(dir, settings, connect_agents).map_err(|e| format!("couldn't save the agent settings: {e}")),
-        None => Err("SoundCraft has no settings folder, so the agent settings can't be saved".into()),
+        None => Err("Orion-Studio has no settings folder, so the agent settings can't be saved".into()),
     });
-    let app = format!("SoundCraft {}", env!("SOUNDCRAFT_BUILT_VERSION"));
+    let app = format!("Orion-Studio {}", env!("SOUNDCRAFT_BUILT_VERSION"));
     let scope_dir = dir.clone();
     let scope: soundcraft_ui_egui::agents::ScopeFn = Box::new(move |folders| agent_scope(folders, scope_dir.as_deref()));
     let agents = soundcraft_ui_egui::agents::Agents::new(dir, app, switch, connect_agents, settings, save, scope);
@@ -332,18 +332,18 @@ fn refusal_dialog(flavor: build_flavor::BuildFlavor, desktop_session: bool, maco
 /// desktop session: a Nightly build started from a file manager has no console to read. macOS keeps
 /// the console line, because a modal before its event loop never appears.
 fn report_launch_profile_error(error: &str) {
-    eprintln!("SoundCraft launch profile: {error}");
+    eprintln!("Orion-Studio launch profile: {error}");
     let desktop_session = cfg!(windows)
         || cfg!(target_os = "macos")
         || (cfg!(target_os = "linux") && ["DISPLAY", "WAYLAND_DISPLAY"].into_iter().any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty())));
     if refusal_dialog(build_flavor::COMPILED, desktop_session, cfg!(target_os = "macos")) {
         if let Err(error) = initialize_nightly_process_identity() {
-            eprintln!("SoundCraft launch profile: {error}");
+            eprintln!("Orion-Studio launch profile: {error}");
             return;
         }
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let _ = rfd::MessageDialog::new()
-            .set_title("SoundCraft Nightly")
+            .set_title("Orion-Studio Nightly")
             .set_description(error)
             .set_level(rfd::MessageLevel::Error)
             .set_buttons(rfd::MessageButtons::Ok)
@@ -360,7 +360,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     // process identity, IPC or any window, even in environments without HOME/LOCALAPPDATA.
     if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && build_flavor::version_query(&argv) {
         use std::io::Write as _;
-        let _ = writeln!(std::io::stdout(), "SoundCraft {}", build_flavor::version(build_flavor::COMPILED, env!("SOUNDCRAFT_BUILT_VERSION")));
+        let _ = writeln!(std::io::stdout(), "Orion-Studio {}", build_flavor::version(build_flavor::COMPILED, env!("SOUNDCRAFT_BUILT_VERSION")));
         return None;
     }
     let early = launch_profile::prepare(argv).unwrap_or_else(|error| {
@@ -371,7 +371,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     // `craft_nightly::prepare_launch` skips root validation and profile installation for version queries.
     if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && early.is_version_query() {
         use std::io::Write as _;
-        let _ = writeln!(std::io::stdout(), "SoundCraft {}", build_flavor::version(build_flavor::COMPILED, env!("SOUNDCRAFT_BUILT_VERSION")));
+        let _ = writeln!(std::io::stdout(), "Orion-Studio {}", build_flavor::version(build_flavor::COMPILED, env!("SOUNDCRAFT_BUILT_VERSION")));
         return None;
     }
     if let Err(error) = initialize_nightly_process_identity() {
@@ -418,7 +418,7 @@ fn main() -> eframe::Result {
     let env = Env::read();
     let (demo, no_audio, no_update_check, control_port) = (launch.demo, launch.no_audio, launch.no_update_check, launch.control_port);
     let files = launch.files;
-    log::info!("SoundCraft {}", soundcraft_automation::args::long_version());
+    log::info!("Orion-Studio {}", soundcraft_automation::args::long_version());
     // The log file lives in the settings directory; opened after the arguments, so `--version`
     // leaves no file behind. Records logged until now are written to it first. Runs without
     // preferences (agents' test runs) log to standard error only, so they don't rotate away the
@@ -557,10 +557,10 @@ fn main() -> eframe::Result {
         }
         if previous_nightly_unclean || session_health_warning {
             app.ui.status = if previous_nightly_unclean {
-                "The previous SoundCraft Nightly session did not finish normally. You can report a problem from About. No diagnostics have been sent."
+                "The previous Orion-Studio Nightly session did not finish normally. You can report a problem from About. No diagnostics have been sent."
                     .to_owned()
             } else {
-                "SoundCraft Nightly could not record session health in its private profile; abnormal-exit detection is unavailable.".to_owned()
+                "Orion-Studio Nightly could not record session health in its private profile; abnormal-exit detection is unavailable.".to_owned()
             };
             notice_shown_in_callback.store(previous_nightly_unclean, std::sync::atomic::Ordering::Relaxed);
         }
@@ -575,7 +575,7 @@ fn main() -> eframe::Result {
         if software_notice.get() {
             let _language = soundcraft_ui_egui::localization::enter(app.ui.language);
             let notice = soundcraft_ui_egui::localization::text(
-                "Windows is drawing SoundCraft on the CPU, which is slow and keeps the processor busy. Updating the graphics driver should fix this.",
+                "Windows is drawing Orion-Studio on the CPU, which is slow and keeps the processor busy. Updating the graphics driver should fix this.",
             );
             app.ui.status = if app.ui.status.is_empty() { notice.to_owned() } else { format!("{} {notice}", app.ui.status) };
         }
@@ -607,7 +607,7 @@ fn main() -> eframe::Result {
             options,
             Box::new(|cc| match create_app.borrow_mut().take() {
                 Some(create_app) => create_app(cc),
-                None => Err("SoundCraft's window was already created".into()),
+                None => Err("Orion-Studio's window was already created".into()),
             }),
         )
     };
@@ -691,9 +691,9 @@ mod tests {
             out.textures_delta.clear();
             out.viewport_output.values().flat_map(|v| &v.commands).filter(|c| matches!(c, egui::ViewportCommand::Title(_))).count()
         };
-        assert_eq!(titles("Song — SoundCraft"), 1);
-        assert_eq!(titles("Song — SoundCraft"), 0);
-        assert_eq!(titles("Song * — SoundCraft"), 1);
+        assert_eq!(titles("Song — Orion-Studio"), 1);
+        assert_eq!(titles("Song — Orion-Studio"), 0);
+        assert_eq!(titles("Song * — Orion-Studio"), 1);
     }
 
     /// The save dialog keeps the extension of the name its command suggests: a filter for other files would replace it.

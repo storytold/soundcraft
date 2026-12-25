@@ -176,11 +176,11 @@ impl SoundApp {
         let saved = self.engine.is_dirty() && self.write_autosave();
         self.ui.status = if saved {
             crate::localization::text(
-                "SoundCraft hit an internal error (see the log). Your changes were autosaved: save them, then restart SoundCraft.",
+                "Orion-Studio hit an internal error (see the log). Your changes were autosaved: save them, then restart Orion-Studio.",
             )
             .into()
         } else {
-            crate::localization::text("SoundCraft hit an internal error (see the log). Restart SoundCraft to be safe.").into()
+            crate::localization::text("Orion-Studio hit an internal error (see the log). Restart Orion-Studio to be safe.").into()
         };
     }
 
@@ -216,7 +216,7 @@ impl SoundApp {
                     use soundcraft_engine::autosave::PlanKept;
                     let kept = match why {
                         PlanKept::CatalogOff => crate::localized_format!(
-                            "A take recorded into a Media Folder stays on disk while the Media Catalog is off: save your work, turn the Media Catalog back on and restart SoundCraft, then recover “{name}” again to place it.",
+                            "A take recorded into a Media Folder stays on disk while the Media Catalog is off: save your work, turn the Media Catalog back on and restart Orion-Studio, then recover “{name}” again to place it.",
                             name = left.name
                         ),
                         PlanKept::NotListed => crate::localized_format!(
@@ -224,7 +224,7 @@ impl SoundApp {
                             name = left.name
                         ),
                         PlanKept::Away => crate::localized_format!(
-                            "A take recorded into a Media Folder that isn't connected stays on disk: save your work, reconnect that folder and restart SoundCraft, then recover “{name}” again to place it.",
+                            "A take recorded into a Media Folder that isn't connected stays on disk: save your work, reconnect that folder and restart Orion-Studio, then recover “{name}” again to place it.",
                             name = left.name
                         ),
                     };

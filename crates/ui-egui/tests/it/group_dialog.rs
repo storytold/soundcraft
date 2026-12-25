@@ -255,7 +255,7 @@ fn group_dialog_saves_and_loads_attribute_presets() {
     };
     let failure = announcing(LOAD_FAILURE);
     assert_eq!(failure.len(), 1, "the failure is announced once");
-    assert_eq!(announcing("preset version 2 is newer than this SoundCraft reads"), failure, "and its reason, in the same message");
+    assert_eq!(announcing("preset version 2 is newer than this Orion-Studio reads"), failure, "and its reason, in the same message");
 
     // Change the boxes, then pick the preset: it puts them back.
     h.get_by_role_and_label(Role::CheckBox, "Main pan").click();

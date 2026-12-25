@@ -248,7 +248,7 @@ fn plain_mcp_follows_the_launchers_switch() {
     )
     .unwrap();
     let cli_path = crate::common::soundcraft_cli_binary().to_string_lossy().into_owned();
-    let apps = serde_json::json!({"version": 1, "apps": [{"id": "soundcraft", "name": "SoundCraft", "command": cli_path, "args": ["mcp"]}]});
+    let apps = serde_json::json!({"version": 1, "apps": [{"id": "soundcraft", "name": "Orion-Studio", "command": cli_path, "args": ["mcp"]}]});
     std::fs::write(launcher.join("apps.json"), apps.to_string()).unwrap();
     let (settings_s, launcher_s) = (settings.to_str().unwrap(), launcher.to_str().unwrap());
     let env = |flags: &'static str| [("SOUNDCRAFT_CONFIG_DIR", settings_s), ("CRAFT_FLAGS", flags), ("CRAFT_MCP_DIR", launcher_s)];
@@ -321,7 +321,7 @@ fn plain_mcp_follows_the_apps_consent_without_the_flag() {
 fn mcp_options_for_the_window() {
     let (success, stderr, replies) = mcp_session(&["--connect", "127.0.0.1:1"], &[("inspect_session", serde_json::json!({}))]);
     assert!(success && stderr.contains("deprecated"), "{stderr}");
-    assert!(text(&replies[0]).contains("cannot reach SoundCraft"), "{}", text(&replies[0]));
+    assert!(text(&replies[0]).contains("cannot reach Orion-Studio"), "{}", text(&replies[0]));
     for (args, needle) in [
         (&["mcp", "--headless", "--when-closed", "launch"][..], "--headless"),
         (&["mcp", "--when-closed", "sometimes"][..], "launch, headless or error"),

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 /// Portable mode (#268): this file beside the executable keeps settings, autosaves, presets and
 /// logs in [`PORTABLE_DATA_DIR`] next to it instead of the user profile.
 pub const PORTABLE_MARKER: &str = "portable.txt";
-pub const PORTABLE_DATA_DIR: &str = "SoundCraftData";
+pub const PORTABLE_DATA_DIR: &str = "OrionStudioData";
 /// The variable that overrides the settings folder.
 pub const CONFIG_DIR_VAR: &str = "SOUNDCRAFT_CONFIG_DIR";
 
@@ -45,7 +45,7 @@ pub fn config_dir() -> Option<PathBuf> {
 /// `$SOUNDCRAFT_CONFIG_DIR` overrides the platform default and is the complete directory; no
 /// application-name suffix is appended. An explicitly empty value means no settings folder instead
 /// of a fallback to a personal profile (the documented exception to RFC-0012 rule 1.7). Otherwise
-/// `portable.txt` beside the executable (in `exe_dir`) selects `<exe dir>/SoundCraftData`, when
+/// `portable.txt` beside the executable (in `exe_dir`) selects `<exe dir>/OrionStudioData`, when
 /// that folder can be written (a read-only medium falls back to the platform default).
 pub fn config_dir_with(platform: Platform, env: impl Fn(&str) -> Option<OsString>, exe_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = env(CONFIG_DIR_VAR) {
@@ -59,11 +59,12 @@ pub fn config_dir_with(platform: Platform, env: impl Fn(&str) -> Option<OsString
         }
     }
     match platform {
-        Platform::Mac => env("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/SoundCraft")),
-        Platform::Windows => env("APPDATA").map(|a| PathBuf::from(a).join("SoundCraft")),
-        Platform::Other => {
-            env("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".config"))).map(|c| c.join("soundcraft"))
-        }
+        Platform::Mac => env("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/Orion-Studio")),
+        Platform::Windows => env("APPDATA").map(|a| PathBuf::from(a).join("Orion-Studio")),
+        Platform::Other => env("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|c| c.join("orion-studio")),
     }
 }
 

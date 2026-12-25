@@ -196,7 +196,7 @@ impl SoundApp {
         // starts: the recorder, MIDI, the transport, the autosave and the session stay as they are.
         if self.take_plan.is_some() {
             let why = crate::localization::text(
-                "Cannot record: the last take couldn't be read from its Media Folder and is still waiting to be placed. Reconnect the folder, then quit SoundCraft and open it again to recover that take before recording another.",
+                "Cannot record: the last take couldn't be read from its Media Folder and is still waiting to be placed. Reconnect the folder, then quit Orion-Studio and open it again to recover that take before recording another.",
             );
             self.ui.status = why.into();
             return;
@@ -392,7 +392,7 @@ impl SoundApp {
         if let Some(dir) = &self.fallback_take_dir {
             return Ok(dir.clone());
         }
-        let dir = soundcraft_engine::autosave::create_unique_folder(&std::env::temp_dir(), "SoundCraft")
+        let dir = soundcraft_engine::autosave::create_unique_folder(&std::env::temp_dir(), "Orion-Studio")
             .map_err(|e| format!("temporary take folder: {e}"))?;
         self.fallback_take_dir = Some(dir.clone());
         Ok(dir)

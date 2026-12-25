@@ -25,7 +25,7 @@ pub fn start() {
     wasm_bindgen_futures::spawn_local(async {
         let _language = localization::enter(browser_language());
         if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id(LOADING_ID)) {
-            el.set_text_content(Some(localization::text("Loading SoundCraft…")));
+            el.set_text_content(Some(localization::text("Loading Orion-Studio…")));
         }
         let Some(document) = web_sys::window().and_then(|w| w.document()) else {
             log::error!("no document");
@@ -62,7 +62,7 @@ pub fn start() {
                 Ok(()) => el.remove(),
                 Err(e) => el.set_text_content(Some(&format!(
                     "{} {}",
-                    localized_format!("SoundCraft failed to start: {}", format!("{e:?}")),
+                    localized_format!("Orion-Studio failed to start: {}", format!("{e:?}")),
                     localization::text("A browser with WebGPU or WebGL2 is required.")
                 ))),
             }
@@ -110,7 +110,7 @@ impl Purpose {
 
     fn filter(self) -> (String, Vec<&'static str>) {
         match self {
-            Self::Session => (localization::text("SoundCraft Session").to_owned(), SESSION_EXTS.to_vec()),
+            Self::Session => (localization::text("Orion-Studio Session").to_owned(), SESSION_EXTS.to_vec()),
             Self::Audio => (localization::text("Audio").to_owned(), craft_audio::DECODE_EXTENSIONS.to_vec()),
             Self::Midi => (localization::text("MIDI").to_owned(), MIDI_EXTS.to_vec()),
         }

@@ -261,7 +261,7 @@ impl PluginManager {
 
 /// Whether the CLAP and VST3 hosts can scan here: not in the web build, where they are stubs.
 const SCAN_AVAILABLE: bool = !cfg!(target_arch = "wasm32");
-const SCAN_UNAVAILABLE: &str = "Scanning for CLAP and VST3 plugins isn't available in this version of SoundCraft.";
+const SCAN_UNAVAILABLE: &str = "Scanning for CLAP and VST3 plugins isn't available in this version of Orion-Studio.";
 
 /// The search field's id.
 pub fn search_id() -> egui::Id {

@@ -89,7 +89,7 @@ fn restart_needed(r: &Registry, path: &Path, now: &Stamp, loaded: bool) -> Optio
     // Compared with the file as it was when its code was loaded: the last scan may have read a later copy.
     let (was, _) = r.loaded.get(path).or_else(|| r.files.get(path))?;
     (loaded && was != now).then(|| {
-        Vst3Error::Load(path.display().to_string(), "it changed since SoundCraft loaded it; restart SoundCraft to load the new version".into())
+        Vst3Error::Load(path.display().to_string(), "it changed since Orion-Studio loaded it; restart Orion-Studio to load the new version".into())
     })
 }
 

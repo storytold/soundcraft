@@ -25,26 +25,26 @@ mod tests {
     /// Stable's title is user-visible and must not change when the channel's name is substituted.
     #[test]
     fn stable_caption_is_unchanged_in_both_menu_bar_states() {
-        assert_eq!(os_title("SoundCraft", None), "SoundCraft");
-        assert_eq!(os_title("SoundCraft", Some("Song")), "Song \u{2014} SoundCraft");
-        assert_eq!(os_title_with_section("SoundCraft", None, "Edit"), "SoundCraft");
-        assert_eq!(os_title_with_section("SoundCraft", Some(("Song", false)), "Edit"), "Song \u{2014} SoundCraft \u{2014} Edit");
+        assert_eq!(os_title("Orion-Studio", None), "Orion-Studio");
+        assert_eq!(os_title("Orion-Studio", Some("Song")), "Song \u{2014} Orion-Studio");
+        assert_eq!(os_title_with_section("Orion-Studio", None, "Edit"), "Orion-Studio");
+        assert_eq!(os_title_with_section("Orion-Studio", Some(("Song", false)), "Edit"), "Song \u{2014} Orion-Studio \u{2014} Edit");
         // Stable marks unsaved changes between the name and the separator, never as a prefix.
-        assert_eq!(os_title_with_section("SoundCraft", Some(("Song", true)), "Mix"), "Song * \u{2014} SoundCraft \u{2014} Mix");
+        assert_eq!(os_title_with_section("Orion-Studio", Some(("Song", true)), "Mix"), "Song * \u{2014} Orion-Studio \u{2014} Mix");
     }
 
     #[test]
     fn nightly_native_caption_keeps_channel_across_document_dirty_and_menu_bar_states() {
-        let channel = "SoundCraft Nightly";
+        let channel = "Orion-Studio Nightly";
         assert_eq!(os_title(channel, None), channel);
-        assert_eq!(os_title(channel, Some("my session.scraft")), "my session.scraft \u{2014} SoundCraft Nightly");
+        assert_eq!(os_title(channel, Some("my session.scraft")), "my session.scraft \u{2014} Orion-Studio Nightly");
         assert_eq!(
             os_title_with_section(channel, Some(("my session.scraft", false)), "Edit"),
-            "my session.scraft \u{2014} SoundCraft Nightly \u{2014} Edit"
+            "my session.scraft \u{2014} Orion-Studio Nightly \u{2014} Edit"
         );
         for section in ["Edit", "Mix"] {
             let shown = os_title_with_section(channel, Some(("my session.scraft", true)), section);
-            assert_eq!(shown, format!("my session.scraft * \u{2014} SoundCraft Nightly \u{2014} {section}"));
+            assert_eq!(shown, format!("my session.scraft * \u{2014} Orion-Studio Nightly \u{2014} {section}"));
         }
     }
 }

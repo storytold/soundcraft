@@ -567,10 +567,10 @@ Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} �
 	+ Selection	+ 选区
 	0 dB	0 dB
 	<factory default>	<出厂默认>
-	About SoundCraft	关于 SoundCraft
+	About Orion-Studio	关于 Orion-Studio
 	Add	添加
 	All audio clips have loaded media within source bounds.	所有音频片段已加载的媒体都在源文件范围内。
-	An open-source digital audio workstation from the ArtCraft team.	ArtCraft 团队打造的开源数字音频工作站。
+	An open-source digital audio workstation, based on SoundCraft by the ArtCraft team.	开源数字音频工作站，基于 ArtCraft 团队的 SoundCraft。
 Beat Analysis	Analyses the captured range on the selected tracks.	分析所选轨道上捕获的范围。
 	Analyses the edit selection on the selected tracks.	分析所选轨道上的编辑选区。
 	Analyze	分析
@@ -735,9 +735,9 @@ Beat Analysis	Analyses the captured range on the selected tracks.	分析所选�
 	Show in the Mix window	在混音窗口中显示
 	Smart Tool (F6+F7 / F7+F8)	智能工具（F6+F7 / F7+F8）
 	Sort	排序
-	SoundCraft	SoundCraft
-	SoundCraft hit an internal error (see the log). Restart SoundCraft to be safe.	SoundCraft 遇到内部错误（详见日志）。为安全起见，请重新启动 SoundCraft。
-	SoundCraft hit an internal error (see the log). Your changes were autosaved: save them, then restart SoundCraft.	SoundCraft 遇到内部错误（详见日志）。你的更改已自动保存：请先保存，然后重新启动 SoundCraft。
+	Orion-Studio	Orion-Studio
+	Orion-Studio hit an internal error (see the log). Restart Orion-Studio to be safe.	Orion-Studio 遇到内部错误（详见日志）。为安全起见，请重新启动 Orion-Studio。
+	Orion-Studio hit an internal error (see the log). Your changes were autosaved: save them, then restart Orion-Studio.	Orion-Studio 遇到内部错误（详见日志）。你的更改已自动保存：请先保存，然后重新启动 Orion-Studio。
 	Speed	速度
 	Spot to where it was recorded	定位到录制位置
 	Start	开头
@@ -761,7 +761,7 @@ Beat Analysis	Analyses the captured range on the selected tracks.	分析所选�
 	Tracks	轨道
 	Transpose	移调
 	Use	使用
-	Use Reconnect audio device in Setup › Playback Engine, or restart SoundCraft.	请使用“设置 › 播放引擎”中的“重新连接音频设备”，或重新启动 SoundCraft。
+	Use Reconnect audio device in Setup › Playback Engine, or restart Orion-Studio.	请使用“设置 › 播放引擎”中的“重新连接音频设备”，或重新启动 Orion-Studio。
 	Use Reconnect audio device in Setup › Playback Engine.	请使用“设置 › 播放引擎”中的“重新连接音频设备”。
 	User presets need the desktop app.	用户预设需要桌面版。
 	Uses the edit selection.	使用编辑选区。
@@ -1259,7 +1259,7 @@ automation	trim	微调
 	Identify beat bars	识别节拍小节
 	Input trim (dB)	输入微调（dB）
 	Join us on Discord	加入我们的 Discord
-	Loading SoundCraft…	正在加载 SoundCraft…
+	Loading Orion-Studio…	正在加载 Orion-Studio…
 	Loop Length	循环长度
 	Loop Until End of Session or Next Clip	循环至会话结束或下一个片段
 	MIDI input	MIDI 输入
@@ -1289,8 +1289,8 @@ automation	trim	微调
 	Select a MIDI clip (or a MIDI track) to edit its notes.	选择一个 MIDI 片段（或 MIDI 轨道）以编辑其音符。
 	Send level	发送电平
 	Simplified Chinese	简体中文
-	SoundCraft Preferences	SoundCraft 首选项
-	SoundCraft Session	SoundCraft 会话
+	Orion-Studio Preferences	Orion-Studio 首选项
+	Orion-Studio Session	Orion-Studio 会话
 	Start tempo (BPM)	起始速度（BPM）
 	Surround pan: drag the puck · double-click: front centre · Alt-drag: divergence	环绕声像：拖动圆点 · 双击：正前方 · Alt 拖动：扩散
 	Tempo (BPM)	速度（BPM）
