@@ -61,8 +61,11 @@ snapshots through a channel).
 Device I/O today is the system's *default* output and *default* input device, opened as two
 separate cpal streams; the mix renders 512-sample blocks and resamples to the device rate when
 they differ. There is no device or buffer-size selection, no ASIO, and no MIDI device layer yet
-(see [`hardware-parity.md`](hardware-parity.md)). Sources are decoded whole into the `SourcePool`
-while recordings are written to disk as they record, a long take going on in a new file.
+(see [`hardware-parity.md`](hardware-parity.md)). Long PCM WAV and AIFF sources at the session's
+rate play from disk, a few blocks at a time in memory, and other long files are converted to one
+as they are imported; other sources (short ones, movie soundtracks, links to files that can't
+play as they are) are decoded whole into the `SourcePool`. Recordings are
+written to disk as they record, a long take going on in a new file.
 
 Files played from disk (`crates/mix/src/stream.rs`) share one memory limit for the whole app:
 about an eighth of the computer's memory (2 GB with 16 GB) unless `setup.disk_cache` or
