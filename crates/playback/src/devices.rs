@@ -32,6 +32,9 @@ pub struct AudioConfig {
     pub sample_rate: Option<u32>,
     /// Device buffer in frames.
     pub buffer_size: Option<u32>,
+    /// Further output devices, each with the hardware outputs it plays ([`crate::extra`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_outputs: Vec<crate::extra::ExtraOutput>,
 }
 
 /// One device as the settings window lists it.
@@ -469,6 +472,12 @@ pub(crate) fn candidates(cfg: &AudioConfig, output: bool) -> (impl Iterator<Item
     lazy_candidates(chosen, move || default, move |tried| fallback_devices(&host, tried, output))
 }
 
+/// The output device of `host` that the saved `name` means, and no other in its place.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn saved_output(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
+    find_saved(name, host.output_devices().ok()?, ident)
+}
+
 /// Why the device does not run at the chosen buffer size, when it does not. `running` is the
 /// size the open stream reports it runs at, when it reports one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -607,6 +616,7 @@ mod tests {
             input: None,
             sample_rate: Some(48_000),
             buffer_size: Some(256),
+            extra_outputs: vec![crate::extra::ExtraOutput { device: "Line 3-4".into(), first: 2, channels: 2 }],
         };
         let s = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<AudioConfig>(&s).unwrap(), c);

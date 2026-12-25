@@ -41,6 +41,7 @@ pub mod extra_windows;
 pub mod impulse_window;
 pub(crate) mod look_window;
 pub mod midi_editor;
+pub(crate) mod more_outputs;
 pub mod sampler_window;
 pub mod score_editor;
 pub mod video_window;

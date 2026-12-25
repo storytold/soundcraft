@@ -293,3 +293,78 @@ fn the_playback_engine_sets_the_memory_for_files_played_from_disk() {
     assert!(h.state().ui.status.contains("could not be saved"), "without a settings folder it says so: {}", h.state().ui.status);
     h.state_mut().run("setup.disk_cache", json!({"limit_mb": null})).unwrap();
 }
+
+/// Four stereo devices of one audio system, as Windows lists one interface with eight outputs.
+fn four_pairs(system: &str) -> std::sync::Arc<Vec<soundcraft_playback::devices::AudioSystem>> {
+    let pair = |name: &str| soundcraft_playback::devices::DeviceInfo {
+        name: name.into(),
+        id: name.into(),
+        is_default: name == "Line 1-2",
+        max_channels: 2,
+        sample_rates: vec![48_000],
+        rate_ranges: vec![(48_000, 48_000)],
+        buffer_min: None,
+        buffer_max: None,
+        server: false,
+    };
+    let outputs = ["Line 1-2", "Line 3-4", "Line 5-6", "Line 7-8"].map(pair).to_vec();
+    std::sync::Arc::new(vec![soundcraft_playback::devices::AudioSystem { name: system.into(), is_default: true, outputs, inputs: vec![] }])
+}
+
+/// The outputs each further device plays in the window's unapplied edits, from 0.
+fn drafted(h: &Harness<'_, SoundApp>) -> Vec<(String, u16)> {
+    type Draft = (soundcraft_playback::AudioConfig, soundcraft_playback::AudioConfig);
+    let draft: Option<Draft> = h.ctx.data(|d| d.get_temp(egui::Id::unique("audio_draft")));
+    draft.unwrap().1.extra_outputs.into_iter().map(|o| (o.device, o.first)).collect()
+}
+
+fn add_output(h: &mut Harness<'_, SoundApp>, device: &str) {
+    h.get_by_role_and_label(Role::ComboBox, "More outputs").click();
+    h.run_steps(2);
+    h.get_by_label(device).click();
+    h.run_steps(2);
+}
+
+#[test]
+fn a_further_output_device_keeps_its_outputs_when_another_is_removed() {
+    let mut h = playback_engine_harness(256);
+    // Not this computer's own systems: on Windows they include WASAPI.
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("audio_systems"), four_pairs("ASIO")));
+    h.run_steps(2);
+    assert!(h.query_by_label("More outputs").is_none(), "one device is a whole interface on this system");
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("audio_systems"), four_pairs("WASAPI")));
+    h.run_steps(2);
+    add_output(&mut h, "Line 3-4 (2 ch)");
+    add_output(&mut h, "Line 5-6 (2 ch)");
+    let named = |list: &[(&str, u16)]| list.iter().map(|(d, first)| (d.to_string(), *first)).collect::<Vec<_>>();
+    assert_eq!(drafted(&h), named(&[("Line 3-4", 2), ("Line 5-6", 4)]));
+
+    h.get_by_label("Remove Outputs 3–4: Line 3-4").click();
+    h.run_steps(2);
+    assert_eq!(drafted(&h), named(&[("Line 5-6", 4)]), "the other does not move to 3-4");
+
+    h.get_by_role_and_label(Role::ComboBox, "More outputs").click();
+    h.run_steps(2);
+    assert!(h.query_by_label("Line 1-2 (2 ch)").is_none(), "the main device is not offered again");
+    assert!(h.query_by_label("Line 5-6 (2 ch)").is_none(), "nor one that is in use");
+}
+
+#[test]
+fn further_outputs_are_chosen_by_command() {
+    let mut app = new_app();
+    let line = json!([{"device": "Line 3-4", "first": 2, "channels": 2}]);
+    let r = app.run("ui.audio_device", json!({"extra_outputs": line})).unwrap();
+    assert_eq!(r["config"]["extra_outputs"], line);
+    let kept = app.ui.audio.clone();
+    for bad in [
+        json!([{"device": "", "first": 2, "channels": 2}]),
+        json!([{"device": "X", "first": 2, "channels": 0}]),
+        json!([{"device": "X", "first": 1023, "channels": 2}]),
+        json!("X"),
+    ] {
+        assert!(app.run("ui.audio_device", json!({"extra_outputs": bad})).is_err(), "{bad}");
+        assert_eq!(app.ui.audio, kept);
+    }
+    app.run("ui.audio_device", json!({"extra_outputs": null})).unwrap();
+    assert!(app.ui.audio.extra_outputs.is_empty());
+}
