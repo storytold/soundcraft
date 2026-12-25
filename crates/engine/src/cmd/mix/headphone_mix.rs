@@ -5,6 +5,7 @@ use crate::cmd::track::output_path_route;
 use crate::cmd::{flag_param, tracks_required};
 use soundcraft_model::{AutoParam, AutomationMode, OutputPath, Route, SEND_SLOTS, SendSlot, Session, Track, TrackId, TrackKind};
 use soundcraft_time::Samples;
+use std::collections::HashMap;
 
 const CMD: &str = "mix.headphone_mix";
 
@@ -120,7 +121,8 @@ fn refusal(s: &Session, t: &Track, chosen: &[&Track], target: &Route) -> Option<
         return Some("it already plays on that output".into());
     }
     // Beside a submix that plays there, a send of its own would play it twice.
-    if let Some(submix) = submixes(s, t).into_iter().find(|x| x.mixer.output == *target || send_to(x, target).is_some()) {
+    let heard_through = |t: &Track| submixes(s, t).into_iter().find(|x| x.id != t.id && (x.mixer.output == *target || send_to(x, target).is_some()));
+    if let Some(submix) = heard_through(t) {
         return Some(format!("it is already heard there through {}", submix.name));
     }
     if send_to(t, target).is_some() {
@@ -128,13 +130,27 @@ fn refusal(s: &Session, t: &Track, chosen: &[&Track], target: &Route) -> Option<
     }
     // The same for a submix of tracks that have a send there, or get one now.
     let sends_there = |o: &Track| {
-        let gets_one = chosen.iter().any(|c| c.id == o.id) && o.mixer.sends.iter().any(Option::is_none);
-        has_sound(o) && !o.inactive && (gets_one || send_to(o, target).is_some())
+        let gets_one = || chosen.iter().any(|c| c.id == o.id) && o.mixer.sends.iter().any(Option::is_none) && heard_through(o).is_none();
+        has_sound(o) && !o.inactive && (send_to(o, target).is_some() || gets_one())
     };
-    s.tracks
-        .iter()
-        .find(|o| o.id != t.id && sends_there(o) && submixes(s, o).iter().any(|submix| submix.id == t.id))
-        .map(|o| format!("it carries {}, which has a send of its own", o.name))
+    feeders(s, t).into_iter().find(|o| o.id != t.id && sends_there(o)).map(|o| format!("it carries {}, which has a send of its own", o.name))
+}
+
+/// The tracks that play into `t`, straight or through other aux and folder tracks.
+fn feeders<'a>(s: &'a Session, t: &Track) -> Vec<&'a Track> {
+    let reads = |x: &Track| match x.mixer.input {
+        Route::Bus(bus) if matches!(x.kind, TrackKind::Aux | TrackKind::Folder) && !x.inactive => Some(bus),
+        _ => None,
+    };
+    let (mut found, mut busses, mut next) = (Vec::new(), Vec::from_iter(reads(t)), 0);
+    while let Some(bus) = busses.get(next).copied() {
+        for x in s.tracks.iter().filter(|x| x.mixer.output == Route::Bus(bus)) {
+            found.push(x);
+            busses.extend(reads(x).filter(|bus| !busses.contains(bus)));
+        }
+        next += 1;
+    }
+    found
 }
 
 /// The aux and folder tracks that `t`'s output plays into.
@@ -165,19 +181,44 @@ fn submixes<'a>(s: &'a Session, t: &Track) -> Vec<&'a Track> {
 
 /// The level at which `t` is heard in the main mix at `at`, and whether it is muted there.
 fn heard_at(s: &Session, t: &Track, at: Samples) -> (f32, bool) {
-    let heard = gain_to_main(s, t, at, false, &mut Vec::new());
+    let heard = gain_to_main(s, t, at, false, &mut HashMap::new());
     // A muted track's send keeps the level it has once it's unmuted.
-    let gain = heard.or_else(|| gain_to_main(s, t, at, true, &mut Vec::new())).unwrap_or(0.0);
-    ((20.0 * gain.max(1e-9).log10()).clamp(-144.0, 12.0), heard.is_none())
+    let gain = heard.or_else(|| gain_to_main(s, t, at, true, &mut HashMap::new())).unwrap_or(0.0);
+    ((20.0 * gain.abs().max(1e-9).log10()).clamp(-144.0, 12.0), heard.is_none())
 }
 
-/// The gain from `t`'s fader to the main mix at `at`: its own fader and its VCA master's, those of the submixes it runs
-/// through and of the Master faders. `None` when it is muted on every way there; `unmuted` passes over the mutes.
-/// `way` holds the tracks on the way, so busses in a circle end.
-fn gain_to_main(s: &Session, t: &Track, at: Samples, unmuted: bool, way: &mut Vec<TrackId>) -> Option<f32> {
-    if way.contains(&t.id) {
-        return None;
+/// The gain from `t`'s fader to the main mix at `at`, below 0 where submixes turn the polarity over: its own fader and its
+/// VCA master's, those of the submixes it runs through and of the Master faders. `None` when it is muted on every way
+/// there; `unmuted` passes over the mutes. `found` keeps each track's, so ways that meet again are followed once.
+fn gain_to_main(s: &Session, t: &Track, at: Samples, unmuted: bool, found: &mut HashMap<TrackId, Option<f32>>) -> Option<f32> {
+    if let Some(gain) = found.get(&t.id) {
+        return *gain;
     }
+    // Busses in a circle end here.
+    found.insert(t.id, None);
+    let own = own_gain(s, t, at, unmuted)?;
+    let rest = if t.mixer.output == Route::Main {
+        let masters = s.tracks.iter().filter(|m| m.kind == TrackKind::Master && !m.inactive);
+        Some(masters.map(|m| gain(fader_at(m, at))).product::<f32>())
+    } else {
+        let to_main = |x: &&Track| x.mixer.output == Route::Main || submixes(s, x).iter().any(|x| x.mixer.output == Route::Main);
+        let all: Vec<&Track> = readers(s, t).collect();
+        // A way that ends somewhere else counts only where none ends in the main mix.
+        let some = all.iter().any(to_main);
+        let mut ways = all.iter().filter(|x| !some || to_main(x)).filter_map(|x| {
+            // An aux read by its input trim: the send starts after the track's own.
+            let input = gain(x.mixer.trim_db) * if x.mixer.phase_invert { -1.0 } else { 1.0 };
+            Some(input * gain_to_main(s, x, at, unmuted, found)?)
+        });
+        if all.is_empty() { Some(1.0) } else { ways.next().map(|first| first + ways.sum::<f32>()) }
+    };
+    let gain = rest.map(|rest| own * rest);
+    found.insert(t.id, gain);
+    gain
+}
+
+/// The gain of `t`'s fader and its VCA master's at `at`. `None` when either is muted, unless `unmuted`.
+fn own_gain(s: &Session, t: &Track, at: Samples, unmuted: bool) -> Option<f32> {
     let vca = t.mixer.vca.and_then(|id| s.track(TrackId(id))).filter(|v| v.kind == TrackKind::Vca && !v.inactive);
     let muted = |t: &Track| t.mixer.mute || control_at(t, &AutoParam::Mute, 0.0, at) >= 0.5;
     if !unmuted && (muted(t) || vca.is_some_and(muted)) {
@@ -186,20 +227,7 @@ fn gain_to_main(s: &Session, t: &Track, at: Samples, unmuted: bool, way: &mut Ve
     let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
     let level = fader_at(t, at) + t.lane(&trim).map_or(0.0, |l| l.value_at(at, 0.0)) + vca.map_or(0.0, |vca| fader_at(vca, at));
     // The mixer plays a track no louder than this.
-    let own = gain(level.min(12.0));
-    if t.mixer.output == Route::Main {
-        let masters = s.tracks.iter().filter(|m| m.kind == TrackKind::Master && !m.inactive);
-        return Some(own * masters.map(|m| gain(fader_at(m, at))).product::<f32>());
-    }
-    if readers(s, t).next().is_none() {
-        return Some(own);
-    }
-    way.push(t.id);
-    // An aux read by its input trim: the send starts after the track's own.
-    let ways = readers(s, t).filter_map(|x| Some(gain(x.mixer.trim_db) * gain_to_main(s, x, at, unmuted, way)?));
-    let sum = ways.reduce(|a, b| a + b);
-    way.pop();
-    Some(own * sum?)
+    Some(gain(level.min(12.0)))
 }
 
 /// Where the mixer has `t`'s fader at `at`: a fader being written plays where it stands.
@@ -352,6 +380,66 @@ mod tests {
         e.execute("mix.solo", &json!({"tracks": ["Vox"], "value": true})).unwrap();
         start(&mut e);
         assert!(!send(&e, "Bass", 0).mute);
+    }
+
+    /// Vox on a bus that two aux tracks read, Dry and Side, which play in the main mix. Bass is muted.
+    fn side_by_side() -> Engine {
+        let mut e = song();
+        for name in ["Dry", "Side"] {
+            e.execute("track.new", &json!({"name": name, "kind": "aux"})).unwrap();
+        }
+        e.execute("track.route_to_track", &json!({"track": "Vox", "destination": "Dry"})).unwrap();
+        let (input, side) = (e.session().track_by_name("Dry").unwrap().mixer.input.clone(), id(&e, "Side"));
+        e.session_mut().track_mut(side).unwrap().mixer.input = input;
+        e.execute("mix.mute", &json!({"tracks": ["Bass"], "value": true})).unwrap();
+        e
+    }
+
+    /// A submix that plays somewhere else than in the main mix adds nothing to the level, and one with its polarity
+    /// turned over takes away.
+    #[test]
+    fn only_what_sounds_in_the_main_mix_sets_the_level() {
+        for (output, invert) in [("none", false), ("Singer Too", false), ("main", true)] {
+            let mut e = side_by_side();
+            e.execute("setup.io", &json!({"action": "create_output", "name": "Singer Too", "first_channel": 4})).unwrap();
+            let side = id(&e, "Side");
+            e.session_mut().track_mut(side).unwrap().mixer.volume_db = -6.0;
+            e.execute("track.output", &json!({"track": "Side", "output": output})).unwrap();
+            e.execute("mix.phase_invert", &json!({"tracks": ["Side"], "value": invert})).unwrap();
+            e.execute("mix.headphone_mix", &json!({"tracks": ["Vox"], "output": "Singer"})).unwrap();
+            let (main, phones) = heard(&e);
+            assert!(main[0] > 0.05 && close(main, phones), "{output} {invert}: {main:?} {phones:?}");
+        }
+    }
+
+    /// With one of two submixes of a track in the headphones already, the other joins beside it.
+    #[test]
+    fn a_submix_joins_beside_one_that_is_there() {
+        let mut e = side_by_side();
+        e.execute("mix.headphone_mix", &json!({"tracks": ["Dry"], "output": "Singer"})).unwrap();
+        let r = e.execute("mix.headphone_mix", &json!({"tracks": ["Vox", "Dry", "Side"], "output": "Singer"})).unwrap();
+        let (main, phones) = heard(&e);
+        assert!(close(main, phones), "{main:?} {phones:?} {r}");
+    }
+
+    /// Ways that part and meet again on every bus are followed once, not once for each way through.
+    #[test]
+    fn many_busses_with_two_submixes_each_take_no_time() {
+        let mut e = song();
+        for i in 0..40 {
+            let bus = e.execute("mix.new_bus", &json!({"name": format!("B{i}")})).map(|_| e.session().busses.last().unwrap().id).unwrap();
+            let before: Vec<TrackId> = e.session().tracks.iter().rev().take(if i == 0 { 0 } else { 2 }).map(|t| t.id).collect();
+            for t in before.into_iter().chain((i == 0).then(|| id(&e, "Vox"))) {
+                e.session_mut().track_mut(t).unwrap().mixer.output = Route::Bus(bus);
+            }
+            for side in ["L", "R"] {
+                e.execute("track.new", &json!({"name": format!("{side}{i}"), "kind": "aux"})).unwrap();
+                let mixer = &mut e.session_mut().tracks.last_mut().unwrap().mixer;
+                (mixer.input, mixer.volume_db) = (Route::Bus(bus), -6.0206);
+            }
+        }
+        e.execute("mix.headphone_mix", &json!({"tracks": ["Vox"], "output": "Singer"})).unwrap();
+        assert!(send(&e, "Vox", 0).level_db.abs() < 0.01, "{}", send(&e, "Vox", 0).level_db);
     }
 
     /// Done again with one track more, the levels set by hand stay. `reset` takes the main mix's again. One Undo each.
