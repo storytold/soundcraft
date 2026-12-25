@@ -655,6 +655,28 @@ fn the_selection_follows_notes_changed_through_the_control_channel() {
     assert_eq!(selected_notes(h.state(), clip), [(66, 500)]);
 }
 
+/// A lifted finger is reported as a release and, in the same input, a pointer that is gone.
+#[test]
+fn a_box_drawn_with_a_finger_selects_the_notes_in_it() {
+    let (mut h, clip) = midi_history_harness();
+    let rect = panel(&h.ctx);
+    let of = |h: &Harness<'_, SoundApp>, pitch: u8, start: f32| {
+        let x = rect.left() + 48.0 + start / 1920.0 * (rect.width() - 52.0);
+        pos2(x, rect.top() + 22.0 + f32::from(127 - pitch) * 9.0 - h.state().midi.scroll)
+    };
+    // Around the last two of the three notes.
+    let (from, to) = (of(&h, 68, 250.0), of(&h, 60, 700.0));
+    for event in [Event::PointerMoved(from), button(from, true), Event::PointerMoved(from.lerp(to, 0.5)), Event::PointerMoved(to)] {
+        h.event(event);
+    }
+    h.step();
+    assert!(h.state().midi.band.is_some(), "a box is drawn");
+    h.input_mut().events.extend([button(to, false), Event::PointerGone]);
+    h.step();
+    assert_eq!(selected_notes(h.state(), clip), [(62, 300), (66, 500)]);
+    assert!(h.state().midi.band.is_none(), "and it is gone");
+}
+
 /// Presses the velocity lane on the stem of the notes starting at `start` and drags 30 points up,
 /// leaving the button down. Returns where the pointer ended.
 fn drag_stem_up(h: &mut Harness<'_, SoundApp>, start: i64) -> Pos2 {

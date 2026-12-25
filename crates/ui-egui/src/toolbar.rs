@@ -2,7 +2,7 @@
 
 use crate::keymap::{given_away, tip, tip_of_keys, tip_with};
 use crate::theme::{Tokens, bold, mono, regular};
-use crate::widgets::{icon_button, key, key_fill};
+use crate::widgets::{acts_on_release, icon_button, key, key_fill};
 use crate::{SoundApp, icons};
 use egui::{Align2, Color32, CornerRadius, Painter, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -20,6 +20,9 @@ fn group(ui: &mut Ui, w: f32, h: f32, add: impl FnOnce(&mut Ui, Rect)) {
     add(&mut child, r);
 }
 
+/// Between the groups. Narrow: with wider gaps they do not fit a 13-inch MacBook's window (#2605).
+pub(crate) const GAP: f32 = 4.0;
+
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let full = ui.max_rect();
@@ -35,7 +38,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     use craft_ui::bars::{Bar, BarKind};
     use craft_ui::contract::ShowContainer as _;
     Bar::new(crate::localization::text("Edit toolbar"), BarKind::Tool).show(ui, |ui, _| {
-        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.spacing_mut().item_spacing.x = GAP;
         let start = ui.cursor().min.x;
         let mut quantize_width = 0.0;
         let mut quantize = |app: &mut SoundApp, ui: &mut Ui| {
@@ -57,8 +60,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         }
         tempo_meter(app, ui);
         output_meter(app, ui);
-        // The 8 behind the last group and 6 more: what the bar's padding at both ends takes.
-        now = ui.cursor().min.x - start - quantize_width + 6.0;
+        // Without the gap behind the last group, and with the 12 the bar's padding at both ends takes.
+        now = ui.cursor().min.x - start - quantize_width - GAP + 12.0;
     });
     if (now - others).abs() > 0.5 || !others.is_finite() {
         ui.data_mut(|d| d.insert_temp(others_id, now));
@@ -789,7 +792,10 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
                     ("ffwd", "transport.fast_forward", "Fast Forward"),
                     ("end", "transport.go_to_end", "Go to End (End)"),
                 ] {
-                    if icon_button(ui, vec2(38.0, 22.0), icon, false, &tip(name, cmd, mac)).clicked() {
+                    let resp = icon_button(ui, vec2(38.0, 22.0), icon, false, &tip(name, cmd, mac));
+                    // Rewind and Fast Forward act once when let go, even after a long hold.
+                    let acts = if matches!(cmd, "transport.rewind" | "transport.fast_forward") { acts_on_release(&resp) } else { resp.clicked() };
+                    if acts {
                         let _ = app.run(cmd, json!({}));
                     }
                 }

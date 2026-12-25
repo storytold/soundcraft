@@ -52,6 +52,10 @@ craft-update = { workspace = true }
 craft-automation = { workspace = true, features = ["agents", "ui"] }
 craft-control = { workspace = true, features = ["agents"] }
 
+[[test]]
+name = "plugin_reports"
+harness = false
+
 [dev-dependencies]
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
 tempfile = "3"

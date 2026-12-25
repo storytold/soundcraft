@@ -104,7 +104,7 @@ impl Shown {
 
 /// Whether the group fits beside the rest of the toolbar (`others` wide) in a window `width` wide.
 pub fn fits(ui: &Ui, others: f32, width: f32) -> bool {
-    others + group_width(ui) + ui.spacing().item_spacing.x <= width
+    others + group_width(ui) + crate::toolbar::GAP <= width
 }
 
 /// Whether the toolbar shows the group even where it doesn't fit: while Input Quantize is on or its menu is open.

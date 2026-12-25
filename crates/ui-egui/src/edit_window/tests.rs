@@ -427,6 +427,35 @@ fn a_file_time_stamp_at_the_end_of_the_range_draws() {
     harness_with(engine).run_steps(2);
 }
 
+/// The time stamp on a clip is the timecode in its file, wherever the session starts.
+#[test]
+fn a_clips_time_stamp_reads_the_timecode_in_its_file() {
+    use soundcraft_time::{FrameRate, Timecode};
+    let (mut h, ..) = trim_harness("slip", 48_000);
+    // Clip B plays its file from the start, clip A from one second in.
+    for (rate, start, b, a) in [
+        (FrameRate::Fps24, "01:00:00:00", "01:00:05:00", "01:00:06:00"),
+        // Recorded before the session's start.
+        (FrameRate::Fps24, "01:00:00:00", "00:59:50:00", "00:59:51:00"),
+        (FrameRate::Fps29_97Drop, "01:00:00;00", "01:01:00;02", "01:01:01;01"),
+    ] {
+        let s = h.state_mut().engine.session_mut();
+        let samples = |tc: &str| Timecode::parse(tc).unwrap().to_samples(rate, s.sample_rate);
+        (s.timecode_start, s.sources[0].time_reference) = (samples(start), samples(b) as u64);
+        s.frame_rate = rate;
+        for view in ["view.clip_time_original", "view.clip_time_user"] {
+            h.state_mut().engine.execute(view, &json!({})).unwrap();
+            h.run_steps(2);
+            let lane = row(&h, 0).with_min_x(timeline(&h).min.x);
+            let times = h.output().shapes.iter().filter_map(|c| match &c.shape {
+                Shape::Text(t) if t.galley.text().contains(':') && lane.contains(t.pos) => Some(t.galley.text()),
+                _ => None,
+            });
+            assert_eq!(times.collect::<Vec<_>>(), [a, b], "{view}, session from {start}");
+        }
+    }
+}
+
 fn smart_demo() -> Harness<'static, SoundApp> {
     let mut engine = soundcraft_engine::demo::demo_engine();
     engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
@@ -1088,6 +1117,52 @@ fn a_click_after_a_drag_does_not_move_its_end_in_a_slow_frame() {
     let press = |at| button(at, egui::PointerButton::Primary, true);
     let and_click = |at, to| [straight(at, to), vec![egui::Event::PointerMoved(at), press(at), release(at)]].concat();
     assert_eq!(dragged("a clip", and_click, true).tracks, dragged("a clip", straight, false).tracks);
+}
+
+/// A lifted finger is reported as a release and, in the same input, a pointer that is gone.
+#[test]
+fn a_file_dragged_from_the_clip_list_with_a_finger_lands_where_a_mouse_would_drop_it() {
+    let dropped = |lifted: &[egui::Event]| {
+        let mut h = smart_demo();
+        let (before, from) = (h.state().engine.session().tracks.clone(), h.get_by_label("Hats (1ch)").rect().center());
+        let to = timeline(&h).min + vec2(40.0, 20.0);
+        h.hover_at(from);
+        h.drag_at(from);
+        h.hover_at(from.lerp(to, 0.5));
+        h.hover_at(to);
+        h.step();
+        h.input_mut().events.extend([&[release(to)], lifted].concat());
+        h.run_steps(2);
+        let after = h.state().engine.session().tracks.clone();
+        assert_ne!(after, before, "it lands");
+        after
+    };
+    assert_eq!(dropped(&[egui::Event::PointerGone]), dropped(&[]));
+}
+
+#[test]
+fn the_output_and_send_windows_open_beside_a_finger_as_beside_a_mouse() {
+    let opened = |window: &str, control: &str, lifted: &[egui::Event]| {
+        let mut h = smart_demo();
+        for (command, params) in [
+            ("view.edit_io", json!({"value": true})),
+            ("view.edit_sends_ae", json!({"value": true})),
+            ("track.height", json!({"tracks": ["Snare"], "height": "medium"})),
+        ] {
+            h.state_mut().run(command, params).unwrap();
+        }
+        h.run_steps(3);
+        let at = h.get_by_label_contains(control).rect().center();
+        h.hover_at(at);
+        h.drag_at(at);
+        h.step();
+        h.input_mut().events.extend([&[release(at)], lifted].concat());
+        h.run_steps(2);
+        h.ctx.memory(|m| m.area_rect(egui::Id::unique(window))).expect(window).min - at
+    };
+    for (window, control) in [("output_window", "Output window for Snare"), ("send_window", "Send A level for Snare")] {
+        assert_eq!(opened(window, control, &[egui::Event::PointerGone]), opened(window, control, &[]), "{window}");
+    }
 }
 
 #[test]
@@ -4630,6 +4705,15 @@ fn a_trim_dragged_back_to_where_it_started_changes_nothing() {
     assert_eq!(h.state().engine.session().find_clip(a).unwrap().1, &old_a);
 }
 
+/// Whether a drag's white line stands at `x` in the first track's lane. The toolbar has white lines too, in its icons.
+fn marked_at(h: &Harness<SoundApp>, x: f32) -> bool {
+    let y = row(h, 0).center().y;
+    let is_mark = |[a, b]: &[Pos2; 2], stroke: &Stroke| {
+        stroke.color == Color32::WHITE && (a.x - x).abs() < 0.5 && (b.x - x).abs() < 0.5 && a.y.min(b.y) <= y && a.y.max(b.y) >= y
+    };
+    h.output().shapes.iter().any(|c| matches!(&c.shape, Shape::LineSegment { points, stroke } if is_mark(points, stroke)))
+}
+
 #[test]
 fn a_spot_mode_trim_drag_also_marks_the_dragged_position() {
     let (mut h, a, _) = trim_harness("spot", 96_000);
@@ -4639,13 +4723,7 @@ fn a_spot_mode_trim_drag_also_marks_the_dragged_position() {
     hold_drag(&mut h, from, from + vec2(80.0, 0.0));
     let Some(Gesture::TrimEnd { to, .. }) = h.state().gesture.clone() else { panic!("not trimming") };
     assert!(to > old_a.end());
-    let x = clip_x(&h, to);
-    let marked = h
-        .output()
-        .shapes
-        .iter()
-        .any(|c| matches!(&c.shape, Shape::LineSegment { points, stroke } if stroke.color == Color32::WHITE && (points[0].x - x).abs() < 0.5));
-    assert!(marked, "the line marks where the Spot dialog will open");
+    assert!(marked_at(&h, clip_x(&h, to)), "the line marks where the Spot dialog will open");
 }
 
 #[test]
@@ -4655,14 +4733,8 @@ fn a_spot_mode_trim_past_the_other_edge_marks_one_sample_in() {
     let from = pos2(clip_x(&h, old_a.end()) - 2.0, row(&h, 0).center().y);
     let to = pos2(clip_x(&h, old_a.start) - 40.0, from.y);
     hold_drag(&mut h, from, to);
-    let line_at = |x: f32| {
-        h.output()
-            .shapes
-            .iter()
-            .any(|c| matches!(&c.shape, Shape::LineSegment { points, stroke } if stroke.color == Color32::WHITE && (points[0].x - x).abs() < 0.5))
-    };
-    assert!(line_at(clip_x(&h, old_a.start + 1)), "the line stops a sample after the clip's start, where the dialog opens");
-    assert!(!line_at(to.x), "not at the pointer");
+    assert!(marked_at(&h, clip_x(&h, old_a.start + 1)), "the line stops a sample after the clip's start, where the dialog opens");
+    assert!(!marked_at(&h, to.x), "not at the pointer");
     h.drop_at(to);
     h.step();
     assert_eq!(h.state().engine.session().find_clip(a).unwrap().1, &old_a, "Spot mode waits for the dialog");
