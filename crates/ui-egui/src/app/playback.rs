@@ -5625,7 +5625,7 @@ mod tests {
                 app.run("edit.select", json!({"start": 48_000, "end": 96_000})).unwrap();
                 app.ui.record_offset = -142;
                 let track = app.engine.session().tracks[0].id;
-                app.begin_recording(vec![soundcraft_engine::io::Take { track, path: file.clone(), channels: 1 }]);
+                app.begin_recording(vec![soundcraft_engine::io::Take { track, path: file.clone(), channels: 1 }], None);
                 // The playhead is folded into the loop: just past its start.
                 app.engine.transport.position = 48_000 + into_round as i64;
                 app.stop_play();
@@ -6179,7 +6179,8 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
         });
         app.engine.transport.position = (frames as Samples).saturating_add(record_offset.min(0)).max(0);
-        app.complete_take(None, None, record_offset);
+        let end = TakeEnd { record_offset, ..app.take_end(None, false) };
+        app.complete_take(end);
         let lists = &app.engine.session().track(track).unwrap().playlists;
         let clips: Vec<_> = lists.iter().flat_map(|p| p.clips.iter().map(|c| (c.start, c.length))).collect();
         let kept = take.exists();
