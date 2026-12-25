@@ -67,6 +67,11 @@ pub(crate) fn enabled() -> bool {
     CONFIG.get().is_some()
 }
 
+/// An earlier run left its results on disk.
+pub(crate) fn has_cache() -> bool {
+    CONFIG.get().and_then(|c| c.cache.as_deref()).is_some_and(Path::exists)
+}
+
 /// Which helpers are running, and whether the app is quitting. A helper outlives the app that
 /// started it, and its [`TIMEOUT`] and kill run only in that app, so a quit stops them first.
 struct Gate {

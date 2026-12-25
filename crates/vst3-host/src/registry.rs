@@ -817,7 +817,7 @@ pub fn scan_in_background() -> crate::ScanState {
 /// ended without one. A scan that is running already goes first. `None`, with nothing started, without helper processes (see
 /// [`scan_in_background`]) or when no thread could be started.
 pub fn scan_reporting_in_background(all: bool) -> Option<Receiver<crate::ScanRead>> {
-    in_background(move || if all { reread_all(walk) } else { scan_reporting(false) })
+    in_background(move || if all { reread_all(crate::isolated::has_cache(), walk) } else { scan_reporting(false) })
 }
 
 /// [`rescan_file`] on the background thread, answered and refused as [`scan_reporting_in_background`] is.
@@ -826,9 +826,13 @@ pub fn rescan_file_in_background(path: PathBuf) -> Option<Receiver<Result<usize,
 }
 
 /// Reads every file again with the list there is still published: [`rescan`] takes it away first, and whoever then asks
-/// for a plugin waits for the whole scan.
-fn reread_all(walk_with: impl FnOnce(&[PathBuf], &[PathBuf]) -> Walk) -> crate::ScanRead {
+/// for a plugin waits for the whole scan. When nothing asked for a plugin in this run yet and the last run's results are
+/// `on_disk`, those are taken in first, so there is a list to keep.
+fn reread_all(on_disk: bool, walk_with: impl FnOnce(&[PathBuf], &[PathBuf]) -> Walk) -> crate::ScanRead {
     let mut r = wait_idle(lock());
+    if on_disk && r.scanned.is_none() {
+        r = ensure_scanned_idle(r);
+    }
     r.failed.clear();
     scan_into_with(r, false, true, walk_with).1
 }
@@ -1498,7 +1502,7 @@ mod tests {
         drop(r);
         let listed = || lock().scanned.as_ref().map(|l| l.iter().any(|d| d.id == "vst3:gone"));
         let mut during = None;
-        reread_all(|_, _| {
+        reread_all(false, |_, _| {
             during = listed();
             Walk::default()
         });
@@ -1508,6 +1512,28 @@ mod tests {
         drop(r);
         assert_eq!(during, Some(true), "listed while the scan runs");
         assert_eq!(after, Some(false), "and replaced once it is over");
+    }
+
+    /// Right after a start nothing is listed yet: what the last run left on disk is, before every file is read again.
+    /// Whoever asks for a plugin meanwhile would wait for the whole scan otherwise.
+    #[test]
+    fn reading_every_file_again_first_lists_what_the_last_run_left() {
+        let _guard = crate::registry_test_guard();
+        let mut r = lock();
+        let before = (r.files.clone(), r.failures.clone(), r.scanned.take(), std::mem::replace(&mut r.no_system_folders, true));
+        drop(r);
+        let mut during = [false; 2];
+        for on_disk in [false, true] {
+            lock().scanned = None;
+            reread_all(on_disk, |_, _| {
+                during[usize::from(on_disk)] = lock().scanned.is_some();
+                Walk::default()
+            });
+        }
+        let mut r = lock();
+        (r.files, r.failures, r.scanned, r.no_system_folders) = before;
+        drop(r);
+        assert_eq!(during, [false, true], "there is a list while the files are read when the disk has one");
     }
 
     /// A scan counts the files it took in, whether it read them or the helpers' cache answered for them.
