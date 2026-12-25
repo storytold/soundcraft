@@ -66,7 +66,8 @@ pub fn is_clap_path(p: &Path) -> bool {
 }
 
 /// Recursively collects `.clap` files and bundles under `dirs` (missing directories are skipped).
-/// A `.clap` directory is a bundle and is not descended into. The result is sorted and deduplicated.
+/// A `.clap` directory with `Contents/MacOS` is a bundle and is not descended into; any other one is a plain
+/// folder that shares its plugin's name, as Linux packages have. The result is sorted and deduplicated.
 pub fn find_bundles(dirs: &[PathBuf]) -> Vec<PathBuf> {
     find_bundles_within(dirs, |_| true)
 }
@@ -78,7 +79,7 @@ pub fn find_bundles_within(dirs: &[PathBuf], keep: impl Fn(&Path) -> bool) -> Ve
     let mut budget = MAX_ENTRIES;
     for d in dirs {
         if is_clap_path(d) && d.exists() {
-            out.push(d.clone());
+            collect(d.clone(), 0, &mut out, &mut budget, &keep);
         } else {
             walk(d, 0, &mut out, &mut budget, &keep);
         }
@@ -87,6 +88,48 @@ pub fn find_bundles_within(dirs: &[PathBuf], keep: impl Fn(&Path) -> bool) -> Ve
     out.dedup();
     out.truncate(MAX_BUNDLES);
     out
+}
+
+/// Adds the `.clap` at `p`: the ones inside when it is only a folder of that name, else `p` itself. A folder
+/// with nothing to load is added too, so that a scan can say what is wrong with it.
+fn collect(p: PathBuf, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize, keep: &dyn Fn(&Path) -> bool) {
+    let before = out.len();
+    if p.is_dir() && !p.join("Contents").join("MacOS").exists() && keep(&p) {
+        // Every entry listed here is charged to the scan's budget, however many resources a folder holds.
+        let listed: Vec<PathBuf> = std::fs::read_dir(&p).into_iter().flatten().flatten().take(*budget).map(|e| e.path()).collect();
+        *budget -= listed.len();
+        let inside: Vec<&PathBuf> = listed.iter().filter(|q| is_clap_path(q) && q.exists() && !links_back(q)).collect();
+        // Only a plugin file or a macOS bundle right there makes the folders next to it its own: samples, maybe a
+        // great many. An empty or refused `.clap` folder doesn't, so a plugin deeper down is still found.
+        if inside.iter().any(|q| q.is_file() || q.join("Contents").join("MacOS").exists()) {
+            for q in inside {
+                if out.len() >= MAX_BUNDLES {
+                    break;
+                }
+                // The depth limit stops the search, not the plugin right in its folder.
+                if depth <= MAX_DEPTH {
+                    collect(q.clone(), depth + 1, out, budget, keep);
+                } else {
+                    out.push(q.clone());
+                }
+            }
+        } else if depth <= MAX_DEPTH {
+            for q in listed {
+                if out.len() >= MAX_BUNDLES {
+                    break;
+                }
+                visit(q, depth, out, budget, keep);
+            }
+        }
+    }
+    if out.len() == before {
+        out.push(p);
+    }
+}
+
+/// `p` is a link to a folder it's in: everything there is found without it.
+fn links_back(p: &Path) -> bool {
+    p.is_symlink() && p.canonicalize().is_ok_and(|to| p.parent().is_some_and(|d| d.canonicalize().is_ok_and(|d| d.starts_with(to))))
 }
 
 fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize, keep: &dyn Fn(&Path) -> bool) {
@@ -99,14 +142,20 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize, ke
             return;
         }
         *budget -= 1;
-        let p = entry.path();
-        // `metadata` follows symlinks (plugins are often symlinked in); errors are skipped.
-        let Ok(md) = std::fs::metadata(&p) else { continue };
-        if is_clap_path(&p) {
-            out.push(p);
-        } else if md.is_dir() && !(entry.file_type().is_ok_and(|t| t.is_symlink()) && !keep(&p)) {
-            walk(&p, depth + 1, out, budget, keep);
+        visit(entry.path(), depth, out, budget, keep);
+    }
+}
+
+/// One entry `p` of a folder at `depth` (already charged to the budget): a `.clap` is collected, a folder walked.
+fn visit(p: PathBuf, depth: usize, out: &mut Vec<PathBuf>, budget: &mut usize, keep: &dyn Fn(&Path) -> bool) {
+    // `metadata` follows symlinks (plugins are often symlinked in); errors are skipped.
+    let Ok(md) = std::fs::metadata(&p) else { return };
+    if is_clap_path(&p) {
+        if !links_back(&p) {
+            collect(p, depth + 1, out, budget, keep);
         }
+    } else if md.is_dir() && !(p.is_symlink() && !keep(&p)) {
+        walk(&p, depth + 1, out, budget, keep);
     }
 }
 
@@ -213,6 +262,106 @@ mod tests {
         assert_eq!(bundle_executable(&d.join("c.clap")), Some(d.join("c.clap/Contents/MacOS/c")));
         assert_eq!(bundle_executable(&d.join("a.clap")), Some(d.join("a.clap")));
         assert_eq!(bundle_executable(&d.join("nope.clap")), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Linux packages put some plugins in a folder of the same name, with their resources next to them.
+    #[test]
+    fn a_plugin_in_a_folder_of_its_own_name_is_found() {
+        let d = tmp("own-folder");
+        std::fs::create_dir_all(d.join("Synth.clap/resources")).unwrap();
+        std::fs::write(d.join("Synth.clap/Synth.clap"), b"x").unwrap();
+        std::fs::create_dir_all(d.join("Broken.clap/Contents")).unwrap();
+        let inner = d.join("Synth.clap/Synth.clap");
+        assert_eq!(
+            find_bundles(std::slice::from_ref(&d)),
+            vec![d.join("Broken.clap"), inner.clone()],
+            "a folder with nothing to load is still reported"
+        );
+        assert_eq!(find_bundles(&[d.join("Synth.clap")]), vec![inner], "also when the folder itself is named");
+        assert_eq!(
+            find_bundles_within(std::slice::from_ref(&d), |p| !p.ends_with("Synth.clap")),
+            vec![d.join("Broken.clap"), d.join("Synth.clap")],
+            "a refused folder is listed, not opened"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A link to its own folder, or one above it, would otherwise lead to the same plugin under ever longer names.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_back_to_its_own_folder_is_not_followed() {
+        let d = tmp("own-folder-loop");
+        std::fs::create_dir_all(d.join("Synth.clap/more")).unwrap();
+        std::fs::write(d.join("Synth.clap/Synth.clap"), b"x").unwrap();
+        std::os::unix::fs::symlink(".", d.join("Synth.clap/again.clap")).unwrap();
+        std::os::unix::fs::symlink("../..", d.join("Synth.clap/more/up.clap")).unwrap();
+        assert_eq!(find_bundles(std::slice::from_ref(&d)), vec![d.join("Synth.clap/Synth.clap")]);
+        // Chosen as the folder to search, such a link is the only way there.
+        std::fs::remove_dir_all(d.join("Synth.clap/more")).unwrap();
+        let link = d.join("Synth.clap/again.clap");
+        assert_eq!(find_bundles(std::slice::from_ref(&link)), vec![link.join("Synth.clap")]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The deepest folders searched are treated like the others, and a plugin file at that depth is found too.
+    #[test]
+    fn a_plugin_in_a_folder_of_its_name_is_found_as_deep_as_the_scan_goes() {
+        for levels in [MAX_DEPTH - 1, MAX_DEPTH] {
+            let d = tmp(&format!("deepest-{levels}"));
+            let deep = (1..=levels).fold(d.clone(), |p, i| p.join(i.to_string())).join("Synth.clap");
+            std::fs::create_dir_all(&deep).unwrap();
+            std::fs::write(deep.join("Synth.clap"), b"x").unwrap();
+            assert_eq!(find_bundles(std::slice::from_ref(&d)), vec![deep.join("Synth.clap")], "{levels} folders down");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// A broken `.clap` folder in a folder of that name doesn't hide a plugin further down in it.
+    #[test]
+    fn an_empty_clap_folder_inside_one_does_not_hide_a_deeper_plugin() {
+        let d = tmp("empty-child");
+        std::fs::create_dir_all(d.join("Pack.clap/Broken.clap")).unwrap();
+        std::fs::create_dir_all(d.join("Pack.clap/vendor")).unwrap();
+        std::fs::write(d.join("Pack.clap/vendor/Real.clap"), b"x").unwrap();
+        assert_eq!(find_bundles(std::slice::from_ref(&d)), vec![d.join("Pack.clap/Broken.clap"), d.join("Pack.clap/vendor/Real.clap")]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The entries listed to look for the plugin in its folder count toward the scan's limit.
+    #[test]
+    fn listing_a_plugins_folder_uses_up_the_budget() {
+        let d = tmp("listing-budget");
+        std::fs::create_dir_all(d.join("Synth.clap/samples")).unwrap();
+        std::fs::write(d.join("Synth.clap/Synth.clap"), b"x").unwrap();
+        for i in 0..20 {
+            std::fs::write(d.join("Synth.clap").join(format!("{i}.wav")), b"x").unwrap();
+        }
+        let (mut out, mut budget) = (Vec::new(), 1000);
+        collect(d.join("Synth.clap"), 0, &mut out, &mut budget, &|_| true);
+        assert_eq!(out, [d.join("Synth.clap/Synth.clap")]);
+        assert!(budget <= 1000 - 22, "the folder's 22 entries are charged: {budget} left");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The entries one scan may visit are shared by all search folders.
+    #[test]
+    fn a_plugins_own_samples_leave_the_scan_room_for_other_plugins() {
+        let d = tmp("own-samples");
+        let samples = d.join("a/Sampler.clap/samples");
+        std::fs::create_dir_all(&samples).unwrap();
+        for i in 0..20 {
+            std::fs::write(samples.join(format!("{i}.wav")), b"x").unwrap();
+        }
+        std::fs::create_dir_all(d.join("b")).unwrap();
+        for file in ["a/Sampler.clap/Sampler.clap", "b/Synth.clap"] {
+            std::fs::write(d.join(file), b"x").unwrap();
+        }
+        let (mut out, mut budget) = (Vec::new(), 10);
+        for dir in ["a", "b"] {
+            walk(&d.join(dir), 0, &mut out, &mut budget, &|_| true);
+        }
+        assert_eq!(out, [d.join("a/Sampler.clap/Sampler.clap"), d.join("b/Synth.clap")]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

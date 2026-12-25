@@ -30,6 +30,7 @@ pub mod framework;
 pub mod icons;
 pub mod import;
 pub mod keymap;
+mod knob;
 pub mod localization;
 pub mod look;
 #[cfg(any(unix, windows))]
@@ -37,6 +38,7 @@ pub mod media_catalog;
 pub mod menus;
 pub mod mix_window;
 mod name_fit;
+pub mod opening;
 pub mod os_window;
 pub mod palette;
 pub mod panels;
@@ -522,10 +524,15 @@ pub enum Gesture {
         track: TrackId,
         points: Vec<(Samples, f32)>,
     },
+    /// `start` is the value the point was grabbed at. `slid` turns on once the pointer has moved sideways from
+    /// `anchor`; until then the point keeps its time.
     Breakpoint {
         track: TrackId,
         param: soundcraft_model::AutoParam,
         at: Samples,
+        start: f32,
+        anchor: egui::Pos2,
+        slid: bool,
     },
     /// `slid` turns on once the pointer has moved sideways from `anchor_x`; until then the point keeps its time.
     GainPoint {
@@ -594,12 +601,22 @@ struct TakeTail {
     /// `until` the tail waits for them at most (see `SoundApp::poll_take_tail`).
     frames: Option<u64>,
     bound: web_time::Instant,
+    end: TakeEnd,
+}
+
+/// How a record pass ended, as it was at that moment: a punch in its tail is finished on a later
+/// frame, when the transport may be elsewhere.
+struct TakeEnd {
     /// The MIDI pass the stop ended, and the loop the transport was playing round.
     midi_pass: Option<u64>,
     play_loop: Option<Range>,
     /// The record offset at the punch-out, which sized the tail: the take is placed by it, so a
     /// record offset changed during the tail cannot place the take earlier than its input covers.
     record_offset: Samples,
+    /// A jump ended the pass: the takes of a pass in a line are trimmed at `stopped_at` too.
+    cut: bool,
+    /// Where the transport was.
+    stopped_at: Samples,
 }
 
 pub struct SoundApp {
@@ -626,6 +643,12 @@ pub struct SoundApp {
     /// Punch range to trim the take to (pre/post-roll recordings), or the loop range the passes
     /// start at when loop recording.
     punch: Option<Range>,
+    /// The edit selection was moved during the record pass (a marker recall, Tab): Stop leaves
+    /// the insertion there instead of where the transport stopped.
+    selection_cued: bool,
+    /// The edit selection when the record pass started. One changed by the end of the pass (a
+    /// drag in the track area) counts as moved: Stop leaves it there too.
+    record_selection: Option<Range>,
     /// The punch range as it was before a Stop inside it ended `punch` there, for the MIDI take.
     midi_punch: Option<Range>,
     /// The transport jumped (PlayFrom, Locate) or started again (Play Edit, Half-Speed Playback)
@@ -636,6 +659,9 @@ pub struct SoundApp {
     /// Where the playing pass stops by itself: the end of its play range, `None` without one.
     play_end: Option<Samples>,
     recorder_failed: bool,
+    /// What the last Stop found wrong with a take's files, or met writing it (each as the status shows it, and the
+    /// words that say it), for the status of a stop the app makes on its own.
+    stop_note: Vec<(String, String)>,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
     /// Key presses of this pass that wait for the panels (`shortcuts::run_after_panels`).
@@ -667,6 +693,8 @@ pub struct SoundApp {
     /// a session replacement should clear. A later command error, an explicit status or a
     /// replacement resets it.
     document_command_status: Option<String>,
+    /// What the last save said about plugin settings it couldn't read, taken off the status line by one that reads them.
+    save_note: Option<String>,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.
@@ -723,6 +751,10 @@ pub struct SoundApp {
     host_modifiers: egui::Modifiers,
     /// Cancel that press before the next egui input pass, without a release click/drop.
     cancel_synthetic_pointer: bool,
+    /// The press that egui holds: where it went down, and the finger that did it.
+    held_press: Option<(egui::Pos2, Option<egui::TouchId>)>,
+    /// The input since the system took that finger back. It waits until egui holds nothing.
+    taken_back: Option<Vec<egui::Event>>,
     /// `ui.key` requests waiting for the framework's injected input to run.
     injected_acks: VecDeque<control::InjectedAck>,
     /// A key/text batch crossed its deadline after [`Self::raw_input_hook`] had already appended it
@@ -850,6 +882,8 @@ pub struct SoundApp {
     /// A take was still recording, or in its punch tail, when Quit was asked for: it stays in the
     /// autosave also when its tail ends, and the take is placed, before the window closes.
     take_at_quit: bool,
+    /// The quit came over the control channel, where nobody is asked to save: unsaved work stays in its autosave.
+    pub(crate) quit_keeps_work: bool,
     pub(crate) bounce_close_pending: bool,
     /// The held close was answered in Save Changes (Don't Save): it quits without asking again.
     pub(crate) bounce_close_decided: bool,
@@ -870,6 +904,9 @@ pub struct SoundApp {
     write_pass: WritePass,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
+    /// Plugins whose edit left their editor but whose state the session doesn't hold: the plugin gave
+    /// none, or the session couldn't store it. Opening another session asks about them (see `opening`).
+    editor_states_unread: Vec<(TrackId, usize)>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
     /// Source controls updated by the panel since the last editor poll.
@@ -907,6 +944,8 @@ pub struct SoundApp {
     pub bounce: Option<soundcraft_engine::io::Bounce>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    /// The session being read in the background, to open next.
+    pub opening: opening::Opening,
     #[cfg(any(unix, windows))]
     pub media: media_catalog::MediaCatalog,
     /// Test-only: owns the process-wide palette lock while this app exists, so frames painted
