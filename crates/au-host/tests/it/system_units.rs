@@ -46,6 +46,10 @@ fn run_tone(p: &mut dyn Plugin, freq: f32) -> f32 {
 #[test]
 fn scan_lists_apple_units() {
     let all = soundcraft_au_host::scan();
+    if std::env::var_os("SOUNDCRAFT_AU_APPLE_ONLY").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        assert!(!all.is_empty(), "the isolated scan found no built-in Audio Unit");
+        assert!(all.iter().all(|d| d.manufacturer == "appl"), "{all:?}");
+    }
     for d in &all {
         assert!(d.id.starts_with(soundcraft_au_host::ID_PREFIX), "{d:?}");
         assert_eq!(soundcraft_au_host::parse_id(&d.id).map(|(t, s, m)| soundcraft_au_host::format_id(t, s, m)), Some(d.id.clone()));
@@ -99,6 +103,40 @@ fn lowpass_attenuates_highs() {
     assert!(run_tone(p.as_mut(), 100.0).is_finite());
 }
 
+/// Ignored, not skipped: a green run must not claim AU text conversion was exercised.
+#[test]
+#[ignore = "no Apple Audio Unit converts parameter text (all 26 checked); run with --ignored against a unit that does"]
+fn parameter_text_round_trips_through_an_apple_unit() {
+    if !available(DELAY) {
+        return;
+    }
+    let mut p = soundcraft_au_host::create(DELAY).unwrap();
+    let candidates: Vec<_> = p.info().params.iter().map(|param| (param.id, param.default, param.min, param.max)).collect();
+    let Some((id, value, min, max, text)) =
+        candidates.into_iter().find_map(|(id, value, min, max)| p.value_text(id, value).map(|text| (id, value, min, max, text)))
+    else {
+        panic!("{DELAY} exposes no parameter string conversion");
+    };
+    assert!(!text.is_empty());
+    let parsed = p.value_from_text(id, &text).expect("value text parses");
+    let tolerance = (max - min).abs().max(1.0) * 1e-4;
+    assert!((parsed - value).abs() <= tolerance, "{value} -> {text:?} -> {parsed}");
+    assert_eq!(p.value_from_text(id, &"x".repeat(257)), None);
+    // The editor handle converts text on this thread; opening its view is main-thread only.
+    let mut ed = p.editor().expect("editor handle");
+    assert!(ed.open().is_err(), "test threads are not the main thread");
+    assert_eq!(ed.value_text(id, value).as_deref(), Some(text.as_str()));
+    let live = ed.value_from_text(id, &text).expect("editor parses");
+    assert!((live - value).abs() <= tolerance, "{value} -> {text:?} -> {live}");
+    let current = ed.param(id).expect("live value");
+    let stored = p.param(id).expect("stored value");
+    assert!((current - stored).abs() <= tolerance, "editor {current} stored {stored}");
+    drop(p);
+    assert_eq!(ed.param(id), None, "the unit is gone");
+    assert_eq!(ed.value_from_text(id, &text), None, "the unit is gone");
+    assert_eq!(ed.value_text(id, value), None, "the unit is gone");
+}
+
 #[test]
 fn state_reader_reads_while_another_thread_renders() {
     if !available(LOWPASS) {
@@ -126,6 +164,24 @@ fn state_reader_reads_while_another_thread_renders() {
     assert_eq!(reader.save_state(), None);
     assert!(q.load_state(&state));
     assert!((q.param(cutoff.id).unwrap() - 500.0).abs() < 1.0, "{:?}", q.param(cutoff.id));
+}
+
+/// The app drops a report that may be an old one, and shows the session's value instead, only when the editor can show
+/// it (#3042).
+#[test]
+fn an_editor_takes_the_values_of_the_host_and_says_so() {
+    if !available(DELAY) {
+        return;
+    }
+    let mut p = soundcraft_au_host::instantiate(DELAY).unwrap();
+    let mut editor = p.editor().expect("AUDelay has a view");
+    let mix = p.info().params.first().unwrap();
+    editor.set_param(mix.id, 25.0);
+    assert!(editor.idle().is_empty(), "a value of the host is not reported back as an edit");
+    let mut copy = soundcraft_au_host::create(DELAY).unwrap();
+    assert!(copy.load_state(&p.save_state().unwrap()));
+    assert_eq!(copy.param(mix.id), Some(25.0), "the unit has the value");
+    assert!(editor.shows_host_values());
 }
 
 #[test]

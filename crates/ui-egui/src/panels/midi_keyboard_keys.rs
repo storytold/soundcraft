@@ -66,7 +66,7 @@ pub(crate) fn active(app: &SoundApp) -> bool {
 
 /// Whether the computer keys play now: they are on, and no widget or dialog has the keyboard.
 pub(crate) fn listening(app: &SoundApp, ctx: &egui::Context) -> bool {
-    active(app) && !crate::framework::widget_has_keyboard(ctx) && !crate::shortcuts::dialog_open(app)
+    active(app) && !crate::framework::widget_has_keyboard(ctx) && !crate::shortcuts::shortcuts_held(app)
 }
 
 /// Whether the MIDI Keyboard window, while it is [`listening`], takes this key press instead of a

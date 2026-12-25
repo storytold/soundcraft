@@ -12,18 +12,38 @@
 import { createRequire } from 'node:module'
 import http from 'node:http'
 import { readFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import assert from 'node:assert/strict'
 
 const dir = process.argv[2]
 if (!dir) { console.error('usage: node page-api.mjs <site folder>'); process.exit(2) }
+const cwd = path.resolve(process.cwd())
+const tmp = path.resolve(os.tmpdir())
+const rootDir = path.resolve(cwd, dir)
+const inAllowedRoot =
+  rootDir === cwd ||
+  rootDir.startsWith(cwd + path.sep) ||
+  rootDir === tmp ||
+  rootDir.startsWith(tmp + path.sep)
+if (!inAllowedRoot) {
+  console.error('site folder must be inside the current working directory or system temp directory')
+  process.exit(2)
+}
+const rootPrefix = rootDir.endsWith(path.sep) ? rootDir : rootDir + path.sep
 const require = createRequire(path.join(process.cwd(), 'noop.js'))
 const { chromium } = (() => { try { return require('playwright') } catch { return require('@playwright/test') } })()
 
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.png': 'image/png' }
 const server = http.createServer(async (req, res) => {
   const route = decodeURIComponent(req.url.split('?')[0])
-  const file = path.join(dir, route === '/' ? 'index.html' : route)
+  const relPath = (route === '/' ? 'index.html' : route).replace(/^\/+/, '')
+  const file = path.resolve(rootDir, relPath)
+  if (!file.startsWith(rootPrefix)) {
+    res.writeHead(403)
+    res.end()
+    return
+  }
   try {
     const body = await readFile(file)
     res.writeHead(200, { 'content-type': types[path.extname(file)] || 'application/octet-stream' })
@@ -42,7 +62,7 @@ try {
   await page.locator('canvas').first().waitFor({ timeout: 180_000 })
   await page.waitForFunction(() => window.soundcraft && typeof window.soundcraft.request === 'function', null, { timeout: 180_000 })
 
-  const names = await page.evaluate(() => Object.keys(window.soundcraft).sort())
+  const names = await page.evaluate(() => Object.keys(window.soundcraft).sort((a, b) => a.localeCompare(b)))
   for (const f of ['request', 'execute', 'commands', 'docInspect', 'uiInspect', 'screenshot']) {
     assert(names.includes(f), `window.soundcraft.${f} is installed (found: ${names.join(' ')})`)
   }

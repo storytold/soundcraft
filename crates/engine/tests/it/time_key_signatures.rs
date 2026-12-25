@@ -30,12 +30,31 @@ fn insert_time_moves_key_signatures() {
     assert_eq!(keys(&engine), original);
 }
 
+/// The music behind the cut keeps its key, also when the change to it was cut out.
 #[test]
-fn cut_time_removes_and_moves_key_signatures() {
+fn cut_time_moves_key_signatures_and_keeps_the_key_after_the_cut() {
+    let (c, d, e_major) = ("C major", "D major", "E major");
+    for (start, end, expected) in [
+        (20, 60_000, vec![k(10, c), k(20, d), k(40_020, e_major)]),
+        // From the start of the session, where nothing before the cut has a key.
+        (0, 60_000, vec![k(0, d), k(40_000, e_major)]),
+        // Every change is cut out.
+        (0, 120_000, vec![k(0, e_major)]),
+        // The next change lands on the cut.
+        (20, 100_000, vec![k(10, c), k(20, e_major)]),
+        // No change is cut out.
+        (20, 40_000, vec![k(10, c), k(8_020, d), k(60_020, e_major)]),
+    ] {
+        let mut engine = engine_with_keys();
+        let original = keys(&engine);
+        engine.execute("event.cut_time", &json!({"start": start, "end": end})).unwrap();
+        assert_eq!(keys(&engine), expected, "{start} to {end} cut");
+        engine.undo();
+        assert_eq!(keys(&engine), original);
+    }
+    // Cutting out a passage in another key leaves no change where the keys on both sides are the same.
     let mut engine = engine_with_keys();
-    let original = keys(&engine);
-    engine.execute("event.cut_time", &json!({"start": 20, "end": 60000})).unwrap();
-    assert_eq!(keys(&engine), vec![k(10, "C major"), k(40020, "E major")]);
-    engine.undo();
-    assert_eq!(keys(&engine), original);
+    engine.session_mut().key_signatures = [(10, c), (48_000, d), (50_000, c)].map(|(at, key)| (at, key.to_string())).to_vec();
+    engine.execute("event.cut_time", &json!({"start": 20, "end": 60_000})).unwrap();
+    assert_eq!(keys(&engine), vec![k(10, c)]);
 }
