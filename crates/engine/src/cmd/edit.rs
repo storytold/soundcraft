@@ -193,7 +193,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Strip Silence",
             ["Edit"],
             Some("Cmd+U"),
-            "{threshold_db?: -48, min_length_ms?: 50, pad_before_ms?: 5, pad_after_ms?: 20, mode?: strip|extract|separate, name?, number?: 1, zeros?: 0, suffix?} (strip removes the silence; extract removes the audio and keeps the silence; separate separates the clips at the edges of the silence and does not remove any; with a name, the clips left in the selection are named name, zeros, a number counting up from number, suffix)",
+            "{threshold_db?: -48, min_length_ms?: 50, pad_before_ms?: 5, pad_after_ms?: 20, mode?: strip|extract|separate, name?, number?: 1, zeros?: 0, suffix?} (strip removes the silence; extract removes the audio and keeps the silence; separate separates the clips at the edges of the silence and does not remove any; with a name, the clips left in the selection are named name, zeros, a number counting up from number, suffix; MIDI clips and time- or edit-locked clips stay whole)",
             has_range,
             strip_silence
         ),
@@ -731,6 +731,8 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let mut at = range.start;
     let mut n = 0;
+    // Per track, where the clips placed so far end: the gap up to the next one is cleared too.
+    let mut ends: Vec<Option<Samples>> = vec![None; tracks.len()];
     while at < range.end && n < 10_000 {
         for (i, t) in tracks.iter().enumerate() {
             if let Some(clips) = cb.tracks.get(i) {
@@ -745,6 +747,12 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
                         c
                     })
                     .collect();
+                if let Some(first) = trimmed.iter().map(|c| at + c.start).min() {
+                    if let Some(end) = ends[i].filter(|end| *end < first) {
+                        ops::clear_range(s, *t, soundcraft_time::Range::new(end, first), false);
+                    }
+                    ends[i] = trimmed.iter().map(|c| at + c.end()).max();
+                }
                 let ids = ops::paste(s, *t, at, &trimmed, (range.end - at).min(len), false).unwrap_or_default();
                 cb.give_effects(s, &trimmed, &ids);
             }
@@ -752,6 +760,15 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
         at += len;
         n += 1;
     }
+    // The pause after the last clip, up to the end of what was filled.
+    let filled = at.min(range.end);
+    for (t, end) in tracks.iter().zip(ends) {
+        if let Some(end) = end.filter(|end| *end < filled) {
+            ops::clear_range(s, *t, soundcraft_time::Range::new(end, filled), false);
+        }
+    }
+    // The pasted spans and the cleared pauses can remove selected clips.
+    retain_existing_clip_selection(s);
     e.clipboard = cb;
     Ok(json!({"repeats": n}))
 }
@@ -1022,7 +1039,7 @@ fn trim_to_file(e: &mut Engine, p: &Value, start: bool, end: bool) -> Result<Val
         {
             let (file_start, file_end) = file_span(c, frames);
             if start {
-                c.trim_start_to(file_start.max(lo));
+                ops::trim_start(c, file_start.max(lo));
             }
             if end {
                 c.trim_end_to(file_end.min(hi));
@@ -1076,7 +1093,7 @@ fn trim_to_fill(e: &mut Engine, p: &Value, cmd: &str, start: bool, end: bool) ->
 fn fill_edges(c: &mut Clip, frames: Samples, (lo, hi): (Samples, Samples), r: soundcraft_time::Range, start: bool, end: bool) {
     let (file_start, file_end) = file_span(c, frames);
     if start {
-        c.trim_start_to(r.start.max(file_start).max(lo));
+        ops::trim_start(c, r.start.max(file_start).max(lo));
     }
     if end {
         c.trim_end_to(r.end.min(file_end).min(hi));
@@ -1398,7 +1415,7 @@ fn nudge_range(e: &mut Engine, range: soundcraft_time::Range, step: Samples) -> 
 }
 
 /// Same-track placement at the existing start is a no-op; quantization is a separate command.
-fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
+pub(super) fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = clip_ids_param(e, p);
     if ids.is_empty() {
         return Err(bad("edit.move_clips", "no clips"));
