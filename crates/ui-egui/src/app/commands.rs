@@ -30,12 +30,31 @@ impl SoundApp {
         });
     }
 
+    /// Say on the status line, and through its live region, what a take gave the main playlist, which has neither the
+    /// pointer nor the focus.
+    fn announce_promotion(&mut self, v: &Value) {
+        self.ui.say(match v["clips"].as_array().map_or(0, Vec::len) {
+            0 => crate::localization::text("No clip there: the main playlist stays as it is").to_owned(),
+            1 => crate::localized_format!("Copied 1 clip to the main playlist"),
+            n => crate::localized_format!("Copied {n} clips to the main playlist", n = n),
+        });
+    }
+
     /// Say on the status line, and through its live region, that a paste left automation out. A
     /// paste that left nothing out says nothing.
     fn announce_paste(&mut self, v: &Value) {
         if let Some(left) = left_out_automation(v) {
             self.ui.say(left);
         }
+    }
+
+    fn announce_block_trim(&mut self, v: &Value) {
+        self.ui.status = match v["trimmed"].as_u64().unwrap_or(0) {
+            0 => return,
+            1 => crate::localized_format!("Trimmed 1 clip"),
+            n => crate::localized_format!("Trimmed {n} clips", n = n),
+        };
+        self.ui.announce_status();
     }
 
     /// Keeps the Fretboard's fingerings in step with a note command that succeeded: an added note
@@ -154,6 +173,14 @@ impl SoundApp {
         }
     }
 
+    /// After a command that would have replaced the session (`replacing`) failed: the open session stays, and so does
+    /// the take `waiting` to be placed in it.
+    fn keep_waiting_take(&mut self, replacing: bool, waiting: Option<soundcraft_engine::io::Recording>) {
+        if replacing {
+            self.take_plan = waiting;
+        }
+    }
+
     /// Puts a command's error on the status line, where screen readers hear it, and keeps its text when a session
     /// replacement should clear it.
     pub(crate) fn show_command_error(&mut self, id: &str, e: &soundcraft_engine::EngineError) {
@@ -206,9 +233,15 @@ impl SoundApp {
         // its editor that the next poll would have stored, then its state. A plugin whose
         // state can't be read now would carry older settings, so it isn't moved; nor is one
         // dropped on it, as Undo would bring it back with those older settings.
+        let before = if widens || id.ends_with(".insert_transfer") {
+            self.plugin_states_in(&self.engine.plugin_slots_moved(id, params))
+        } else {
+            Default::default()
+        };
         self.editor_poll_due = true;
         self.apply_editor_edits();
         let failed = self.capture_plugin_states_checked();
+        self.keep_replaced_states(before);
         if self.engine.plugin_slots_moved(id, params).iter().any(|k| failed.contains(k)) {
             let why = if widens {
                 "couldn't read the current settings of the track's plugins, so nothing was inserted"
@@ -256,6 +289,30 @@ impl SoundApp {
         result
     }
 
+    /// Stores the live state of the plugins the command `id` copies, replaces, removes or makes again: a copy is made
+    /// from the stored state, and Undo brings a plugin back with it. Refuses a width change whose plugins' state can't
+    /// be read or stored, as those made for the new width would go back to older settings.
+    fn store_taken_plugin_states(&mut self, id: &str, params: &Value) -> Result<(), String> {
+        // An edit made in a plugin's editor that the next poll would commit becomes the newest step, which is the one
+        // Undo takes back: settle it before the slots are chosen, or they would be those of another step.
+        if id == "edit.undo" {
+            self.editor_poll_due = true;
+            self.apply_editor_edits();
+        }
+        let slots = self.engine.plugin_slots_taken(id, params);
+        let rewidens = matches!(id, "track.change_width" | "setup.main_format");
+        let before = if rewidens { self.plugin_states_in(&slots) } else { Default::default() };
+        let unstored = self.capture_plugin_states_of(&slots, rewidens);
+        // Also when the change is refused below: what was stored is then what the next try finds.
+        self.keep_replaced_states(before);
+        if rewidens && !unstored.is_empty() {
+            let why = "couldn't store the plugins' current settings, so the width wasn't changed";
+            self.ui.say(crate::localization::text(why).to_string());
+            return Err(why.to_string());
+        }
+        Ok(())
+    }
+
     fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         // Every direct control command takes this path. Do not let one adopt media or open
@@ -301,16 +358,15 @@ impl SoundApp {
             self.apply_editor_edits();
             unread = self.capture_plugin_states_checked();
         } else {
-            // A copy is made from the stored state, and Undo brings a replaced or removed plugin
-            // back with it.
-            let slots = self.engine.plugin_slots_taken(id, &params);
-            self.capture_plugin_states_of(&slots);
+            self.store_taken_plugin_states(id, &params)?;
         }
         let mut params = params;
         if id == "view.zoom_toggle" {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
+        // The plan of a take still waiting to be placed: it goes with the open session, so it stays when that one does.
+        let waiting_take = replacing.then(|| self.take_plan.clone()).flatten();
         let (keep_take, take_note) = replacing.then(|| self.preserve_unplaced_take()).transpose()?.unwrap_or_default();
         let pre_fader_before = self.changed_send_pre_fader(id, &params);
         let history_result = match id {
@@ -336,7 +392,7 @@ impl SoundApp {
         );
         // A send moved or copied onto a used slot can change that slot's pre/post: announce it as
         // Undo and Redo of the same move do.
-        let transfer_before = (id == "mix.send_transfer").then(|| self.engine.session_arc());
+        let transfer_before = ["mix.send_transfer", "mix.headphone_mix"].contains(&id).then(|| self.engine.session_arc());
         // The MIDI Editor's selection and gestures name notes by index. Whatever the command is
         // and wherever it came from (a menu, a shortcut, another client), the editor has to
         // follow the notes if the command changes them (#2836).
@@ -360,6 +416,7 @@ impl SoundApp {
                 {
                     self.queue_restored_send_pre_fader(&before);
                     self.announce_restored_group_suspension(&before);
+                    crate::mix_window::follow_stopped_levels(self, result == "undone");
                 }
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {
@@ -416,8 +473,10 @@ impl SoundApp {
                 bounce::explain_what_is_missing(self, &v);
                 self.report_settings_not_saved(id, &unread, &mut v);
                 match id {
-                    "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
+                    "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" | "edit.move_block" => self.announce_clip_move(&v),
+                    "edit.trim_block" => self.announce_block_trim(&v),
                     "edit.paste" => self.announce_paste(&v),
+                    "track.playlist_promote" => self.announce_promotion(&v),
                     "file.send_to_sibelius" => self.report_sent_score(&v),
                     "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
@@ -427,6 +486,7 @@ impl SoundApp {
                     "mix.record_arm" => self.report_record_safe(&v),
                     "mix.record_safe" => self.report_record_safe_switch(&v),
                     "track.split_into_mono" => self.report_split(&v),
+                    "mix.headphone_mix" => self.report_headphone_mix(&params, &mut v),
                     _ => {}
                 }
                 if id == "track.clear_clip_indicators" {
@@ -436,6 +496,7 @@ impl SoundApp {
                 Ok(v)
             }
             Err(e) => {
+                self.keep_waiting_take(replacing, waiting_take);
                 self.show_command_error(id, &e);
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
@@ -522,6 +583,30 @@ impl SoundApp {
             1 => self.ui.say(crate::localized_format!("Split into mono tracks without its plug-in, which stays on the original track")),
             n => self.ui.say(crate::localized_format!("Split into mono tracks without the {n} plug-ins, which stay on the original track", n = n)),
         }
+    }
+
+    /// Says how many tracks a headphone mix has now, and which of the chosen ones it doesn't have and why. An
+    /// output the device in use doesn't have plays nothing for now: the status line and the result (`available`) say so.
+    fn report_headphone_mix(&mut self, params: &Value, v: &mut Value) {
+        let output = params.get("output").and_then(Value::as_str).unwrap_or_default().trim();
+        let count = v["sends"].as_array().map_or(0, Vec::len);
+        let mut status = if count == 1 {
+            crate::localized_format!("Headphone mix on {output}: 1 track", output = output)
+        } else {
+            crate::localized_format!("Headphone mix on {output}: {count} tracks", output = output, count = count)
+        };
+        let available = crate::mix_window::output_available(self, output);
+        v["available"] = available.into();
+        if !available {
+            status = format!("{status}. {}", crate::localized_format!("{output} isn't available right now", output = output));
+        }
+        let left_out: Vec<String> = (v["left_out"].as_array().into_iter().flatten())
+            .map(|l| format!("{} ({})", l["name"].as_str().unwrap_or_default(), crate::localization::text(l["why"].as_str().unwrap_or_default())))
+            .collect();
+        if !left_out.is_empty() {
+            status = format!("{status}. {}", crate::localized_format!("Left out: {tracks}", tracks = left_out.join(", ")));
+        }
+        self.ui.say(status);
     }
 
     /// Says when Create Fades made a crossfade shorter than the selection, or left a boundary

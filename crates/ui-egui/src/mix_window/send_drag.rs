@@ -59,11 +59,11 @@ pub(crate) fn drop_send(app: &mut SoundApp, from: SendDrag, to: SendDrag, copy: 
     app.run_quietly("mix.send_transfer", params)?;
     let track = app.engine.session().track(to.track).map(|t| t.name.clone()).unwrap_or_default();
     let place = crate::localized_format!("{track} · Send {letter}", track = track, letter = letter(to.slot));
-    app.ui.status = if copy {
+    app.ui.say(if copy {
         crate::localized_format!("Copied the send to {place}", place = place)
     } else {
         crate::localized_format!("Moved the send to {place}", place = place)
-    };
+    });
     if !copy && app.ui.send_window == Some((from.track, from.slot)) {
         app.ui.send_window = Some((to.track, to.slot));
     }

@@ -165,7 +165,7 @@ fn a_deleted_spill_a_strip_asked_for_and_another_session_show_every_strip() {
     run(&mut h, "track.delete", json!({"tracks": ["Verb"]}));
     assert_eq!(strips(&h), ["Bass", "Drums", "Keys", "Kick", "Low", "Main", "Snare"]);
     run(&mut h, "view.mix_find", json!({"text": "kick"}));
-    run(&mut h, "session.new", json!({}));
+    run(&mut h, "session.new", json!({"replace": true}));
     run(&mut h, "track.new", json!({"name": "Guitar"}));
     assert_eq!(strips(&h), ["Guitar"]);
 }
@@ -223,7 +223,7 @@ fn a_track_just_made_is_shown() {
 #[test]
 fn the_first_track_of_an_empty_session_is_shown_though_a_search_is_on() {
     let mut h = mix();
-    run(&mut h, "session.new", json!({}));
+    run(&mut h, "session.new", json!({"replace": true}));
     run(&mut h, "view.mix_find", json!({"text": "kick"}));
     run(&mut h, "track.new", json!({"name": "Guitar"}));
     assert_eq!(strips(&h), ["Guitar"]);

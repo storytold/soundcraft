@@ -2019,6 +2019,8 @@ mod tests {
             })
             .with_size(egui::vec2(560.0, 600.0))
             .build_ui_state(|ui, app: &mut crate::SoundApp| super::show(app, ui), app);
+        // Installed plugins can push a line out of view, where it has no node: search for the one measured below.
+        h.state_mut().plugin_browser.search = "Drum Synth".into();
         h.state_mut().plugin_browser.scan = super::PluginScanStatus { running: true, done: 3, total: 10, ..Default::default() };
         h.run_steps(2);
         let progress = crate::mix_window::scanning_text(3, 10);
