@@ -56,7 +56,9 @@ impl SoundApp {
         }
         self.last_autosave = Some(std::time::Instant::now());
         self.capture_plugin_states();
-        self.autosave_to(&dir);
+        // Not waited for: writing a big session, or to a slow disk, would stop the window that long.
+        // `autosave_changes` reports a failure.
+        self.queue_autosave(dir);
     }
 
     /// Autosave a modified session within a second of every change, also while recording. The
@@ -134,7 +136,7 @@ impl SoundApp {
             return Ok((true, None));
         }
         let message = crate::localization::text("Could not preserve the unplaced recording. The session was not changed.").to_owned();
-        self.ui.status = message.clone();
+        self.ui.say(message.clone());
         Err(message)
     }
 
@@ -184,19 +186,36 @@ impl SoundApp {
         };
     }
 
-    /// Replace the open session with unsaved work an earlier run left behind.
+    /// Replace the open session with unsaved work an earlier run left behind. Unsaved changes in the
+    /// open one go to its autosave first; when they can't be written there, nothing is replaced.
     pub fn recover(&mut self, left: &soundcraft_engine::autosave::Leftover) {
         if self.engine.transport.recording {
             self.ui.status = crate::localization::text("Stop recording before recovering other work.").into();
+            self.offer_again(left);
             return;
         }
-        let Ok((keep_current_take, take_note)) = self.preserve_unplaced_take() else { return };
-        if !keep_current_take {
+        let Ok((mut keep_current, take_note)) = self.preserve_unplaced_take() else {
+            self.offer_again(left);
+            return;
+        };
+        if !keep_current && self.autosave_dir.is_some() && self.has_unsaved_changes() {
+            self.capture_plugin_states();
+            if !self.write_autosave() {
+                self.ui.status = crate::localization::text(
+                    "Couldn't keep the open session's unsaved changes, so nothing was recovered. Save the open session, then recover again.",
+                )
+                .into();
+                self.offer_again(left);
+                return;
+            }
+            keep_current = true;
+        }
+        if !keep_current {
             self.close_autosave();
         }
         match soundcraft_engine::autosave::recover_with_status(&mut self.engine, left) {
             Ok((missing, keep_plan)) => {
-                if keep_current_take {
+                if keep_current {
                     self.release_autosave(true);
                 }
                 self.document_replaced();
@@ -249,7 +268,16 @@ impl SoundApp {
                     status = format!("{status} {note}");
                 }
                 self.ui.status = status;
+                // The autosave is still there: it can be tried again without a restart.
+                self.offer_again(left);
             }
+        }
+    }
+
+    /// Puts `left` back on the list it was taken off to be recovered, when nothing was recovered.
+    fn offer_again(&mut self, left: &soundcraft_engine::autosave::Leftover) {
+        if !self.leftovers.contains(left) {
+            self.leftovers.insert(0, left.clone());
         }
     }
 
@@ -293,5 +321,61 @@ mod tests {
         app.autosaver.as_ref().unwrap().flush().unwrap();
         assert!(app.latest_autosave().is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn work_to_recover_is_offered_again_when_an_unplaced_recording_can_not_be_kept() {
+        use soundcraft_engine::{autosave, io};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Autosave");
+        let edited = |folder: &std::path::Path| {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = Some(folder.to_path_buf());
+            app.run("track.new", serde_json::json!({"count": 1, "format": "mono", "name": "Vox"})).unwrap();
+            app
+        };
+        edited(&root).close_autosave();
+        let left = autosave::leftovers(&root);
+        let blocked = dir.path().join("a file, not a folder");
+        std::fs::write(&blocked, b"x").unwrap();
+        let mut app = edited(&blocked);
+        let take = io::Take { track: app.engine.session().tracks[0].id, path: "Vox_01.wav".into(), channels: 1 };
+        app.take_plan = Some(io::Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![take] });
+        app.recover(&left[0]);
+        assert!(app.take_plan.is_some(), "{}", app.ui.status);
+        assert_eq!(app.leftovers, left);
+        // Nor while a recording runs.
+        app.leftovers.clear();
+        app.engine.transport.recording = true;
+        app.recover(&left[0]);
+        assert_eq!(app.leftovers, left);
+    }
+
+    /// An autosave that can't be read just now stays on offer, and Recover works once it can be read again.
+    #[test]
+    fn work_that_could_not_be_recovered_is_offered_again() {
+        use soundcraft_engine::autosave;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Autosave");
+        let app = || {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = Some(root.clone());
+            app
+        };
+        let mut before = app();
+        before.run("track.new", serde_json::json!({"count": 1, "format": "mono", "name": "Vox"})).unwrap();
+        before.close_autosave();
+        let left = autosave::leftovers(&root);
+        let session = before.latest_autosave().unwrap();
+        let away = dir.path().join("away.scraft");
+        std::fs::rename(&session, &away).unwrap();
+        let mut app = app();
+        app.recover(&left[0]);
+        assert!(app.engine.session().tracks.is_empty(), "{}", app.ui.status);
+        assert_eq!(app.leftovers, left);
+        std::fs::rename(&away, &session).unwrap();
+        app.leftovers.clear();
+        app.recover(&left[0]);
+        assert_eq!(app.engine.session().tracks[0].name, "Vox", "{}", app.ui.status);
     }
 }

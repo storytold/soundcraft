@@ -187,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Route to Track",
             [],
             None,
-            "{track?, destination: track, slot?: 0..9|a..j (a send; the output when omitted), level_db?: new send level} (through the destination's input bus, or a new bus named after it)",
+            "{track?, tracks?: [track] (each goes there), destination: track, slot?: 0..9|a..j (a send; the output when omitted), level_db?: new send level} (through the destination's input bus, or a new bus named after it)",
             has_selection,
             route_to_track::route_to_track
         ),
