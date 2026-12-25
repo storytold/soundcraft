@@ -188,12 +188,16 @@ fn eq_magnitude_at_center_matches_gain() {
 #[test]
 fn eq_switches_and_choices_apply_to_a_running_eq() {
     // (plugin, settings, the one switch or choice changed while running, test tone)
-    let cases: [(&str, &[(&str, f32)], (&str, f32), f32); 7] = [
+    let cases: [(&str, &[(&str, f32)], (&str, f32), f32); 11] = [
         ("eq_7band", &[("hpf_freq", 2000.0), ("hpf_slope", 3.0)], ("hpf_on", 1.0), 1000.0),
         ("eq_7band", &[("hpf_freq", 2000.0), ("hpf_slope", 3.0), ("hpf_on", 1.0)], ("hpf_on", 0.0), 1000.0),
         ("eq_7band", &[("hpf_freq", 2000.0), ("hpf_slope", 0.0), ("hpf_on", 1.0)], ("hpf_slope", 3.0), 1000.0),
         ("eq_7band", &[("lpf_freq", 2000.0), ("lpf_slope", 3.0)], ("lpf_on", 1.0), 4000.0),
         ("eq_7band", &[("lpf_freq", 2000.0), ("lpf_slope", 0.0), ("lpf_on", 1.0)], ("lpf_slope", 3.0), 4000.0),
+        ("eq_7band", &[("hpf_freq", 1000.0), ("hpf_on", 1.0)], ("hpf_type", 1.0), 1000.0),
+        ("eq_7band", &[("lpf_freq", 1000.0), ("lpf_on", 1.0)], ("lpf_type", 1.0), 1000.0),
+        ("eq_7band", &[("low_shelf_freq", 500.0), ("low_shelf_gain", 12.0)], ("low_shelf_type", 1.0), 50.0),
+        ("eq_7band", &[("high_shelf_freq", 2000.0), ("high_shelf_gain", 12.0)], ("high_shelf_type", 1.0), 15_000.0),
         ("eq_1band", &[("freq", 1000.0)], ("type", 4.0), 10_000.0),
         ("channel_strip", &[("hpf_freq", 2000.0)], ("hpf_on", 1.0), 1000.0),
     ];
@@ -221,6 +225,118 @@ fn eq_switches_and_choices_apply_to_a_running_eq() {
         }
     }
     assert!(stale.is_empty(), "{stale:#?}");
+}
+
+#[test]
+fn a_band_of_the_7_band_eq_switched_off_leaves_the_sound_alone() {
+    let Some(soundcraft_dsp::PluginView::Eq(view)) = soundcraft_dsp::plugin_info("eq_7band").unwrap().view() else { panic!("an equalizer") };
+    let freqs = [60.0, 250.0, 1000.0, 4000.0, 12_000.0];
+    for band in view.bands {
+        let on = band.on.expect("every band has a switch");
+        let mut set = vec![(band.freq, 1000.0), (on, 1.0)];
+        set.extend(band.gain.map(|gain| (gain, 12.0)));
+        let moved = |set: &[(&str, f32)]| soundcraft_dsp::eq7_response(set, &freqs, SR).iter().any(|db| db.abs() > 1.0);
+        assert!(moved(&set), "{} acts while it is on", band.label);
+        set.push((on, 0.0));
+        assert!(!moved(&set), "{} acts while it is off", band.label);
+    }
+}
+
+/// The largest bend of `x` from one sample to the next: a click bends it far more than a low tone does.
+fn sharpest_bend(x: &[f32]) -> f32 {
+    x.windows(3).map(|w| (w[0] - 2.0 * w[1] + w[2]).abs()).fold(0.0, f32::max)
+}
+
+#[test]
+fn the_7_band_eqs_band_switches_and_types_do_not_click() {
+    let boosts = [("low_shelf_gain", 12.0), ("mid_freq", 200.0), ("mid_gain", 12.0), ("high_shelf_freq", 4000.0), ("high_shelf_gain", 12.0)];
+    let cuts = [("hpf_on", 1.0), ("hpf_slope", 3.0), ("lpf_on", 1.0), ("lpf_freq", 5000.0), ("lpf_slope", 3.0)];
+    let bands_off = [("low_shelf_on", 0.0), ("mid_on", 0.0), ("high_shelf_on", 0.0)];
+    let bells = [("low_shelf_type", 1.0), ("high_shelf_type", 1.0)];
+    let notches = [("hpf_type", 1.0), ("lpf_type", 1.0)];
+    let cases: [(&[(&str, f32)], &[(&str, f32)]); 6] = [
+        (&boosts, &bands_off[..1]),
+        (&boosts, &bands_off[1..2]),
+        (&boosts, &bands_off[2..]),
+        (&boosts, &bands_off),
+        (&boosts, &bells),
+        (&cuts, &notches),
+    ];
+    for (settings, switches) in cases {
+        let mut p = create("eq_7band").unwrap();
+        p.prepare(SR, BLOCK, 1);
+        for &(id, v) in settings {
+            p.set_param(id, v);
+        }
+        p.reset();
+        // One tone in three parts, cut at its crest: as it was, switched, and switched back.
+        let tone = sine(200.0, 0.25, 72_180);
+        let mut parts = tone.chunks(24_060).map(|part| [part.to_vec()]);
+        let mut heard = run(p.as_mut(), &parts.next().unwrap())[0][12_000..].to_vec();
+        let steady = sharpest_bend(&heard);
+        for back in [false, true] {
+            for &(id, v) in switches {
+                p.set_param(id, if back { 1.0 - v } else { v });
+            }
+            // With the last two samples before the switch, so a step right at it counts.
+            heard.drain(..heard.len() - 2);
+            heard.extend(&run(p.as_mut(), &parts.next().unwrap())[0]);
+            let bend = sharpest_bend(&heard);
+            assert!(bend < steady + 0.02, "{switches:?} back {back}: {bend} against {steady}");
+        }
+    }
+}
+
+/// A switch set while another one's fade is under way fades too, and acts in the end.
+#[test]
+fn a_7_band_eq_switch_during_anothers_fade_does_not_click() {
+    let boosts = [("low_shelf_gain", 12.0), ("mid_freq", 200.0), ("mid_gain", 12.0)];
+    let off = |p: &mut dyn Plugin, id| assert!(p.set_param(id, 0.0));
+    let boosted = || {
+        let mut p = create("eq_7band").unwrap();
+        p.prepare(SR, BLOCK, 1);
+        for (id, v) in boosts {
+            p.set_param(id, v);
+        }
+        p.reset();
+        p
+    };
+    let tone = sine(200.0, 0.25, 48_000);
+    for apart in [60, 480, 912] {
+        let mut p = boosted();
+        let mut heard = run(p.as_mut(), &[tone[..24_060].to_vec()])[0][12_000..].to_vec();
+        let steady = sharpest_bend(&heard);
+        off(p.as_mut(), "low_shelf_on");
+        heard.extend(&run(p.as_mut(), &[tone[24_060..24_060 + apart].to_vec()])[0]);
+        off(p.as_mut(), "mid_on");
+        heard.extend(&run(p.as_mut(), &[tone[24_060 + apart..].to_vec()])[0]);
+        let bend = sharpest_bend(&heard);
+        assert!(bend < steady + 0.02, "{apart} samples apart: {bend} against {steady}");
+        let last = heard.iter().zip(&tone[12_000..]).skip(heard.len() - 4_800);
+        assert!(last.fold(0.0f32, |most, (y, x)| most.max((y - x).abs())) < 1e-3, "{apart} samples apart: both bands are off in the end");
+    }
+    // A reset leaves nothing waiting.
+    let mut p = boosted();
+    off(p.as_mut(), "low_shelf_on");
+    run(p.as_mut(), &[tone[..480].to_vec()]);
+    off(p.as_mut(), "mid_on");
+    p.reset();
+    let out = run(p.as_mut(), std::slice::from_ref(&tone));
+    assert!(out[0].iter().zip(&tone).all(|(y, x)| (y - x).abs() < 1e-3));
+}
+
+#[test]
+fn phase_invert_flips_the_signal_and_glides_there() {
+    let x = [vec![0.5; 9600]];
+    let mut p = prepared("eq_7band");
+    let upright = run(p.as_mut(), &x);
+    p.set_param("invert", 1.0);
+    let turning = run(p.as_mut(), &x);
+    // From the last upright sample on, so a step right at the switch counts.
+    let heard = [&upright[0][9599..], &turning[0]].concat();
+    assert!(heard.windows(2).all(|w| (w[1] - w[0]).abs() < 0.05), "a click");
+    let (a, b) = (upright[0][9599], turning[0][9599]);
+    assert!((a + b).abs() < 1e-3 && a > 0.4, "{a} became {b}");
 }
 
 #[test]
