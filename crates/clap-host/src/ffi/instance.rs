@@ -476,6 +476,8 @@ impl Instance {
             }
         }
         self.out_params.clear();
+        // Counted once its reports can be read.
+        self.state.blocks.fetch_add(1, Ordering::Release);
         if status == CLAP_PROCESS_ERROR { Err(ClapError::Process("plugin reported a processing error".into())) } else { Ok(status) }
     }
 }

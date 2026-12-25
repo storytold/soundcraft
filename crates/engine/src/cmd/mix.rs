@@ -1,10 +1,10 @@
 //! Mixer, insert, send and automation commands.
 use super::{
-    CommandSpec, always, bad, bool_or, f32_or, has_range, has_selection, has_tracks, i64_or, param_id, position_param, range_param, str_param,
-    track_param, tracks_required, validate_automation_target,
+    CommandSpec, always, bad, bool_or, f32_or, has_range, has_selection, has_tracks, i64_or, param_id, position_param, position_param_raw,
+    range_param, str_param, track_param, tracks_required, validate_automation_target,
 };
 
-use crate::{Engine, EngineError, Result, cmd};
+use crate::{Engine, EngineError, Result, cmd, record_safe as safe};
 use serde_json::{Value, json};
 use soundcraft_model::{AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId, TrackPlugins};
 
@@ -61,11 +61,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Record Enable",
             [],
             Some("Shift+R"),
-            "{tracks?, value?: bool, follow_groups?: true} — follow_groups: false changes only the listed tracks",
+            "{tracks?, value?: bool, follow_groups?: true} — follow_groups: false changes only the listed tracks. Tracks in Record Safe are left out and listed as `record_safe`; when all of `tracks` that can record are, the call is refused, unless `value` is false",
             has_selection,
-            |e, p| toggle_runtime(e, p, "mix.record_arm", "record", |tr, v| if tr.kind.has_playlist() {
-                tr.mixer.record_arm = v
-            }, |tr| tr.mixer.record_arm)
+            record_arm
+        ),
+        cmd!(
+            "mix.record_safe",
+            "Record Safe",
+            [],
+            None,
+            "{tracks?, value?: bool} — a track in Record Safe can't be record-enabled; one that is leaves record",
+            has_selection,
+            record_safe
         ),
         cmd!(
             noundo "mix.input_monitor",
@@ -227,6 +234,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             set_point
         ),
+        cmd!("automation.remove_point", "Remove Automation Breakpoint", [], None, "{track?, param, at}", has_selection, remove_point),
         cmd!(
             "automation.write_range",
             "Write Automation",
@@ -434,6 +442,68 @@ fn toggle(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut Session, TrackId, b
     let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(|t| s.track(*t).is_some_and(get)));
     for t in &tracks {
         set(s, *t, v);
+    }
+    Ok(json!({"value": v}))
+}
+
+/// Record-enable tracks and their group siblings, except those in Record Safe.
+fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "mix.record_arm";
+    let mut tracks = tracks_required(e, CMD, p)?;
+    // `"false"` read as the default would change tracks the caller meant to leave out.
+    let follow_groups = p.get("follow_groups").is_none() || super::flag_param(p, CMD, "follow_groups")?;
+    let s = e.session();
+    let value = match p.get("value") {
+        None => None,
+        Some(_) => Some(super::flag_param(p, CMD, "value")?),
+    };
+    let recordable: Vec<_> = tracks.iter().filter_map(|t| s.track(*t)).filter(|tr| tr.kind.has_playlist()).collect();
+    if value != Some(false) && !recordable.is_empty() && recordable.iter().all(|tr| safe::is_on(s, tr.id)) {
+        return Err(EngineError::Disabled(CMD.into(), safe::REFUSAL.into()));
+    }
+    // A track that can't be armed (a safe one, a bus) has no say in which way the others switch.
+    let v = value.unwrap_or_else(|| recordable.is_empty() || recordable.iter().any(|tr| !tr.mixer.record_arm && !safe::is_on(s, tr.id)));
+    if follow_groups {
+        for t in tracks.clone() {
+            // A safe track that is not armed doesn't arm its group either.
+            if !v || !safe::is_on(s, t) {
+                tracks.extend(grouped_ids(s, t, "record"));
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    tracks.retain(|t| seen.insert(*t) && s.track(*t).is_some_and(|tr| tr.kind.has_playlist()));
+    let (kept_out, change): (Vec<_>, Vec<_>) = tracks.into_iter().partition(|t| v && safe::is_on(s, *t));
+    let s = e.runtime_session_mut();
+    for t in change {
+        if let Some(tr) = s.track_mut(t) {
+            tr.mixer.record_arm = v;
+        }
+    }
+    Ok(json!({"value": v, "record_safe": kept_out}))
+}
+
+/// Put tracks in Record Safe or release them. A take being recorded goes on: what a pass records
+/// is settled when it starts.
+fn record_safe(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "mix.record_safe";
+    let mut tracks = tracks_required(e, CMD, p)?;
+    let value = match p.get("value") {
+        None => None,
+        Some(_) => Some(super::flag_param(p, CMD, "value")?),
+    };
+    let s = e.session();
+    tracks.retain(|t| s.track(*t).is_some_and(|tr| tr.kind.has_playlist()));
+    if tracks.is_empty() {
+        return Err(bad(CMD, "only tracks that record can be in Record Safe"));
+    }
+    let v = value.unwrap_or_else(|| !tracks.iter().all(|t| safe::is_on(s, *t)));
+    tracks.retain(|t| safe::is_on(s, *t) != v);
+    if !tracks.is_empty() {
+        let s = e.session_mut();
+        for t in &tracks {
+            safe::set(s, *t, v);
+        }
     }
     Ok(json!({"value": v}))
 }
@@ -2279,6 +2349,39 @@ fn clear_lane(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"removed": n}))
+}
+
+fn remove_point(e: &mut Engine, p: &Value) -> Result<Value> {
+    let tracks = tracks_required(e, "automation.remove_point", p)?;
+    let cmd = "automation.remove_point";
+    let parsed = parsed_lane(p, cmd)?;
+    let at = position_param_raw(e, cmd, p, "at")?.ok_or_else(|| bad(cmd, "`at` required"))?;
+    let mut matching_lanes = Vec::new();
+    for id in tracks {
+        let tr = e.session().track(id).ok_or_else(|| bad(cmd, "no track"))?;
+        let param = match resolve_automation_lane(tr, &parsed, cmd) {
+            Err(_) if tr.lane(&parsed).is_some() => parsed.clone(),
+            resolved => resolved?,
+        };
+        if tr.lane(&param).is_some_and(|lane| lane.points.iter().any(|point| point.at == at)) {
+            matching_lanes.push((id, param));
+        }
+    }
+    if matching_lanes.is_empty() {
+        return Ok(json!({"removed": 0, "at": at}));
+    }
+    let mut removed = 0;
+    let s = e.session_mut();
+    for (id, param) in matching_lanes {
+        if let Some(track) = s.track_mut(id)
+            && let Some(lane) = track.automation.iter_mut().find(|lane| lane.param == param)
+        {
+            let before = lane.points.len();
+            lane.points.retain(|point| point.at != at);
+            removed += before - lane.points.len();
+        }
+    }
+    Ok(json!({"removed": removed, "at": at}))
 }
 
 fn thin(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
