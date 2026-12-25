@@ -405,8 +405,10 @@ struct Lane<'a> {
 /// The merge key of a lane drag: one undo step. Writes that do not belong to the drag (a plugin editor's, say) stay out of it.
 pub(crate) const VELOCITY_GESTURE: &str = "step_velocity";
 
-/// Which lane a drag started on: clip, row and page. A change of any of them ends the drag's memory.
-type Gesture = (u64, u8, i64);
+/// Which lane a drag started on: clip, row, page, and the grid's mapping of notes to steps (where step 0 starts, how many
+/// steps there are). A change of any of them ends the drag's memory, so a meter or tempo edit, or a move of the clip, that
+/// puts other notes in the columns does not leave the drag writing the notes of the old ones.
+type Gesture = (u64, u8, i64, i64, i64);
 
 /// What a lane drag keeps between frames.
 #[derive(Clone, Default)]
@@ -504,7 +506,7 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
     let last_key = Id::unique("step_grid_lane_last");
     let at = |i: i64| l.first_step + i;
     let mut shown: HashMap<i64, u8> = (0..l.count).filter_map(|i| Some((at(i), *on.get(&(l.pitch, at(i)))?))).collect();
-    let gesture = (l.clip, l.pitch, l.first_step);
+    let gesture = (l.clip, l.pitch, l.first_step, l.origin, l.steps);
     // egui presses a widget with any button. The release frame still carries the drag's last position.
     let (down, released) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
     // A press here is a drag at once: before egui has told a drag from a click, a release that also moved the
@@ -521,9 +523,9 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
             app.engine.end_merge();
         }
         let held = ui.ctx().data(|d| d.get_temp::<LaneDrag>(last_key));
-        // A drag belongs to the clip, row and page it was pressed on. When one of them changes under a held pointer
-        // (a key moves the row or page, a command picks another clip), it ends for good, also if the old target comes
-        // back. A primary press elsewhere starts none: the lane still answers it while another button is held on it.
+        // A drag belongs to the clip, row, page and step mapping it was pressed on. When one of them changes under a held
+        // pointer (a key moves the row or page, a command picks another clip or changes the meter), it ends for good, also
+        // if the old target comes back. A primary press elsewhere starts none: the lane still answers it while another button is held on it.
         let live = if pressed { resp.interact_rect.contains(pos) } else { held.as_ref().is_some_and(|d| d.gesture == Some(gesture)) };
         if !live {
             if app.engine.merge_key() == Some(VELOCITY_GESTURE) {

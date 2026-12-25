@@ -672,6 +672,29 @@ fn a_held_drag_does_not_change_another_note_once_its_own_has_moved() {
     pointer_at(&mut h, 1, 0.3, Some(false));
 }
 
+/// An edit from outside that changes which note belongs to a column ends a held drag: it writes nothing more.
+#[test]
+fn a_held_drag_ends_when_the_clip_moves_and_other_notes_fall_in_its_columns() {
+    let mut h = lane_harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    // Off the grid: the first lies in step 5 and the second in step 6, until the clip starts a little late.
+    for start in [1000, 1320] {
+        h.state_mut().engine.execute("midi.note_add", &json!({"clip": clip.0, "pitch": 36, "start_ticks": start, "length_ticks": 120})).unwrap();
+    }
+    h.run_steps(2);
+    pointer_at(&mut h, 6, 0.3, Some(true));
+    // The clip now starts 110 ticks late, so step 1 starts before it and each step starts 110 ticks later than the note
+    // it held: the second note is in step 7, the first in step 6.
+    let e = &mut h.state_mut().engine;
+    let at = e.session().tempo.tick_to_samples(110, e.session().sample_rate);
+    e.session_mut().find_clip_mut(clip).unwrap().start = at;
+    h.run_steps(3);
+    let before = velocities(&h);
+    pointer_at(&mut h, 6, 0.9, None);
+    pointer_at(&mut h, 6, 0.9, Some(false));
+    assert_eq!(velocities(&h), before, "the drag left the notes of the new columns alone");
+}
+
 /// Pointer events that all arrive in one frame.
 fn one_frame(h: &mut Harness<'_, SoundApp>, button: egui::PointerButton, events: &[(egui::Pos2, Option<bool>)]) {
     for &(pos, pressed) in events {
