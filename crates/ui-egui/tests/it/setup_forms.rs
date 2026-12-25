@@ -593,6 +593,31 @@ fn a_timecode_the_rate_does_not_have_keeps_the_form_open_with_the_reason() {
     }
 }
 
+/// Another dialog or another session in the place of a form whose value was refused takes the reason off the status line;
+/// what something else has said since stays.
+#[test]
+fn a_refusal_goes_with_the_form_another_dialog_replaces() {
+    let replaced = |by: fn(&mut SoundApp), said: Option<&str>| {
+        let mut h = position_form(0, 0, |_| {});
+        type_over(&mut h, "01000000");
+        press(&mut h, Key::Enter);
+        assert!(h.state().ui.status.contains("HH:MM:SS:FF"), "says what to type: {}", h.state().ui.status);
+        if let Some(said) = said {
+            h.state_mut().ui.status = said.into();
+        }
+        by(h.state_mut());
+        h.run_steps(3);
+        (h.state().dialogs.open_name(), h.state().ui.status.clone())
+    };
+    let another_form: fn(&mut SoundApp) = |app| menus::invoke_menu(app, POSITION_FORMS[1].0, POSITION_FORMS[1].1);
+    let new_tracks: fn(&mut SoundApp) = |app| menus::invoke_menu(app, "ui.new_tracks_dialog", "Track > New...");
+    let new_session: fn(&mut SoundApp) = |app| drop(app.run("session.new", json!({})).unwrap());
+    assert_eq!(replaced(another_form, None), (Some("current_feet_frames"), String::new()));
+    assert_eq!(replaced(new_tracks, None), (Some("new_tracks"), String::new()));
+    assert_eq!(replaced(new_session, None), (None, String::new()));
+    assert_eq!(replaced(new_tracks, Some("Saved")), (Some("new_tracks"), "Saved".into()));
+}
+
 #[test]
 fn current_feet_frames_position_sets_what_the_insertion_point_reads() {
     let mut h = position_form(1, 480_000, |_| {});

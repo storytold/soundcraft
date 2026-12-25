@@ -85,7 +85,7 @@ fn template_preview_row(listed: std::sync::Arc<Vec<Value>>) -> Param {
 
 /// The form open on the dialog host: its host id, its command (the key it was opened with) and which of that command's
 /// dialogs it is ([`instance`]).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Hosted(DialogId, &'static str, u64);
 
 /// Whether the hosted form has closed on the host, set by the form itself the moment a client answers it.
@@ -570,6 +570,11 @@ pub(crate) fn release_turned_down(app: &mut SoundApp, ctx: &egui::Context) {
 /// dialogs are drawn, so an answer a host client gave between passes (`cancel_by_id`) closes the form rather than
 /// letting it reopen. A New Session that would drop unsaved changes asks to save them first, as before.
 pub(crate) fn finish(app: &mut SoundApp) {
+    apply_answer(app);
+    forget_refusal(app);
+}
+
+fn apply_answer(app: &mut SoundApp) {
     take_closed(app);
     let Some(Hosted(id, key, n)) = app.dialogs.hosted else { return };
     // The answer is for the form that was shown: a form set in its place since (another one, or the same one opened
@@ -601,9 +606,6 @@ pub(crate) fn finish(app: &mut SoundApp) {
         return;
     }
     let Some(mut d) = app.dialogs.open.take_if(|d| answered(d)) else { return };
-    if let Dialog::Position(p) = &d {
-        p.clear_refusal(&mut app.ui.status);
-    }
     let Some(DialogResult::Ok(result)) = answer else { return };
     if let Dialog::MidiInputFilter { opened, .. } = &d
         && *opened != super::midi_filter_selection(app.engine.session())
@@ -698,32 +700,39 @@ fn answer_position(app: &mut SoundApp, id: DialogId, fields: &DialogFields) {
     let Some(Dialog::Position(p)) = app.dialogs.open.as_mut() else { return };
     p.store(fields);
     if let Some((cmd, params)) = p.action()
-        && let Err(e) = super::run_then(app, &cmd, params)
+        && let Err(e) = super::run_then(app, &cmd, params, false)
     {
         if let Some(form) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id) {
             form.answer_ok(Err(crate::mix_window::drop_notice::reason(&e).into()));
         }
         // The line under the row is not a live region; the status line, where `run` put the error, is.
         app.ui.announce_status();
-        if let Some(Dialog::Position(p)) = app.dialogs.open.as_mut() {
-            p.refused(&app.ui.status);
-        }
+        app.dialogs.refused = app.dialogs.hosted.map(|form| (form, app.ui.status.clone()));
         return;
     }
-    if let Some(Dialog::Position(p)) = app.dialogs.open.take() {
-        p.clear_refusal(&mut app.ui.status);
-    }
+    app.dialogs.open = None;
     app.dialogs.hosted = None;
     close(app, id);
 }
 
 /// Closes the hosted setup form once the open dialog is no longer a setup form: it closed, or another took its place.
 pub(super) fn close_stale(app: &mut SoundApp) {
-    if app.dialogs.open.as_ref().is_some_and(handles) {
-        return;
-    }
-    if let Some(Hosted(id, ..)) = app.dialogs.hosted.take() {
+    if !app.dialogs.open.as_ref().is_some_and(handles)
+        && let Some(Hosted(id, ..)) = app.dialogs.hosted.take()
+    {
         close(app, id);
+    }
+    forget_refusal(app);
+}
+
+/// Takes the reason a position form's value was refused off the status line once that form is gone: it closed, or another
+/// dialog took its place. Something else on the status line by then stays.
+fn forget_refusal(app: &mut SoundApp) {
+    let hosted = app.dialogs.hosted;
+    if let Some((_, reason)) = app.dialogs.refused.take_if(|(form, _)| hosted != Some(*form))
+        && app.ui.status == reason
+    {
+        app.ui.status.clear();
     }
 }
 

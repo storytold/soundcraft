@@ -41,8 +41,6 @@ pub struct PositionForm {
     opened: FieldValue,
     /// The document it opened for.
     document_epoch: u64,
-    /// What the status line says about a value the command refused.
-    refusal: Option<String>,
 }
 
 /// The form for command `id`, filled in from `s`, the document of `document_epoch`: the reading at the insertion point, or
@@ -61,7 +59,7 @@ pub(super) fn open(s: &Session, id: &str, document_epoch: u64) -> Option<Dialog>
             FieldValue::Number((frames * shown).round() / shown)
         }
     };
-    Some(Dialog::Position(PositionForm { form, opened: value.clone(), value, document_epoch, refusal: None }))
+    Some(Dialog::Position(PositionForm { form, opened: value.clone(), value, document_epoch }))
 }
 
 /// The timecode `text` names, None when it names none. Zero with a minus is zero.
@@ -122,23 +120,6 @@ impl PositionForm {
                     value.clone_from(edited);
                 }
             }
-        }
-    }
-
-    /// Keeps what the status line says about the value the command just refused.
-    pub(super) fn refused(&mut self, status: &str) {
-        self.refusal = Some(status.to_owned());
-    }
-
-    /// Takes over the refusal of `open`, the same form, which stays as it is when opened again.
-    pub(super) fn keep_refusal(&mut self, open: &Self) {
-        self.refusal.clone_from(&open.refusal);
-    }
-
-    /// Clears the refusal off the status line as the form closes, unless something else is there by now.
-    pub(super) fn clear_refusal(&self, status: &mut String) {
-        if self.refusal.as_ref() == Some(status) {
-            status.clear();
         }
     }
 
