@@ -161,6 +161,13 @@ impl NativeMenu {
             {
                 entry.item.set_text(label);
             }
+            // A check row's label follows the interface language, which can change while the app runs.
+            if let Some((_, source)) = menus::WINDOW_TOGGLES.iter().find(|(toggle, _)| Some(*toggle) == entry.command.as_deref()) {
+                let label = app.ui.language.text(source);
+                if entry.item.text() != label {
+                    entry.item.set_text(label);
+                }
+            }
             if enabled != entry.enabled {
                 entry.item.set_enabled(enabled);
                 entry.enabled = enabled;
