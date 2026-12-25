@@ -6,6 +6,7 @@ use super::sends::{Readout, editable_readout, parse_db, parse_pan};
 use super::{
     SoundApp, Tokens, TrackId, TrackKind, db_text, fader, json, mixer_display_volume_db, pan_knob, pan_text, pos2, surround_panned, text_toggle, vec2,
 };
+use crate::controls::EditorUi as _;
 
 /// Open the Output window on `track`, or close it when it already shows that track.
 pub(crate) fn toggle_output_window(app: &mut SoundApp, track: TrackId) {
@@ -39,7 +40,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.set_width(150.0);
             ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new(route_name(app, &track.mixer.output)).color(t.counter_text));
+                ui.caption(egui::RichText::new(route_name(app, &track.mixer.output)).color(t.counter_text));
                 if track.kind != TrackKind::Master {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;

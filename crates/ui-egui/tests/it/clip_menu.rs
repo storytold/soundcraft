@@ -68,11 +68,12 @@ fn open_kick_menu(h: &mut Harness<'_, SoundApp>) {
     }
 }
 
-/// The open menu's `item`: its name (its label, followed by its shortcut if it shows one) and its centre.
-fn menu_item(h: &Harness<'_, SoundApp>, item: &str) -> (String, Pos2) {
+/// The open menu's shortcut and centre. The shortcut has its own accessibility property.
+fn menu_item(h: &Harness<'_, SoundApp>, item: &str) -> (Option<String>, Pos2) {
     // Ask the newly laid-out menu where the item is instead of pinning coordinates that change with egui's item metrics.
     h.query_all_by_label_contains(item)
-        .find_map(|n| n.accesskit_node().label().filter(|l| l.starts_with(item)).map(|l| (l.to_string(), n.rect().center())))
+        .find(|n| n.accesskit_node().label().as_deref() == Some(item))
+        .map(|n| (n.accesskit_node().data().keyboard_shortcut().map(str::to_owned), n.rect().center()))
         .unwrap_or_else(|| panic!("no clip menu item named {item}"))
 }
 
@@ -222,7 +223,7 @@ fn separate_in_the_clip_menu_splits_the_clip_at_the_insertion_point() {
 /// clips, which it removes by id while the shortcut clears their span, other material in it included.
 #[test]
 fn clip_menu_shows_a_shortcut_only_where_it_does_the_same() {
-    let shows = |h: &Harness<'_, SoundApp>, item: &str| menu_item(h, item).0 != item;
+    let shows = |h: &Harness<'_, SoundApp>, item: &str| menu_item(h, item).0.is_some_and(|key| !key.is_empty());
     let menu_after = |select: &dyn Fn(&mut Harness<'_, SoundApp>)| {
         let mut h = demo();
         select(&mut h);

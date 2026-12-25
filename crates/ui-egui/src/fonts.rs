@@ -313,6 +313,11 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
     if let Some(symbols) = load(SYMBOLS, "", None, system_fonts) {
         add_fallback(&mut fonts, "system-symbols", symbols);
     }
+    // Some Linux defaults lack the sort arrows used in the plug-in list.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if system_fonts && let Some(symbols) = load_from_fontconfig(":charset=25b2 25bc", None, Some(0x25b2)) {
+        add_fallback(&mut fonts, "system-symbols", symbols);
+    }
     fonts
 }
 

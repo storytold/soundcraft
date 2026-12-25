@@ -112,9 +112,8 @@ fn check_activation(h: &mut Harness<SoundApp>, selected: &[TrackId], context_tra
     open_activation_menu(h, context_track);
     assert_eq!(h.state().engine.session().edit.selected_tracks.as_slice(), selected);
     if context_track.is_none() {
-        // Track menu buttons include the shortcut text atom in their accessible name, even when empty.
-        let menu_label = format!("{label} ");
-        h.get_by_role_and_label(Role::Button, &menu_label).click();
+        // The menu exposes its shortcut separately from the accessible name.
+        h.get_by_role_and_label(Role::MenuItem, label).click();
     } else {
         h.get_by_label(label).click();
     }

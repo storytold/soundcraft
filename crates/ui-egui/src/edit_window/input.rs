@@ -7,6 +7,7 @@ use super::{
     Align2, AutoParam, Clip, ClipContent, ClipId, Color32, Dialog, EditMode, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Sense,
     Session, SoundApp, Spot, Stroke, StrokeKind, Tokens, Tool, Track, TrackId, Ui, json, ops, pos2, regular, vec2,
 };
+use crate::controls::EditorUi as _;
 
 // ---- interaction -----------------------------------------------------------------------------
 
@@ -665,13 +666,13 @@ pub(super) fn new_midi_clip(app: &mut SoundApp, s: &Session, track: TrackId, fro
 
 fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
     let Some(c) = clip else {
-        if ui.button(crate::localization::text("Paste")).clicked() {
+        if ui.action(crate::localization::text("Paste")).clicked() {
             let _ = app.run("edit.paste", json!({}));
         }
         return;
     };
     if crate::dialogs::audio_clip(app.engine.session(), c).is_some()
-        && ui.button(crate::localization::text(crate::menus::CLIP_GAIN_DIALOG_LABEL)).clicked()
+        && ui.action(crate::localization::text(crate::menus::CLIP_GAIN_DIALOG_LABEL)).clicked()
     {
         app.dialogs.open_clip_gain(app.engine.session(), c);
         ui.close();
@@ -701,14 +702,14 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
     // when it would change something there.
     let edits = clip_edit_items(app.engine.session(), c);
     if !edits.is_empty() {
-        ui.separator();
+        ui.rule();
         for (label, cmd) in edits {
             if menu_button(ui, label, cmd, true) {
                 let _ = app.run(cmd, json!({}));
             }
         }
     }
-    ui.separator();
+    ui.rule();
     // Rename's shortcut renames the first of those clips.
     if menu_button(ui, "Rename...", "clip.rename", shortcut_clips.first() == Some(&c)) {
         let name = app.engine.session().find_clip(c).map(|(_, x)| x.name.clone()).unwrap_or_default();
@@ -738,7 +739,7 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
 /// `cmd` does, it shows that shortcut as the menu bar does; otherwise it shows none, so the menu promises nothing the
 /// keys would not do.
 fn menu_button(ui: &mut Ui, label: &str, cmd: &str, same_as_shortcut: bool) -> bool {
-    let mut button = egui::Button::new(crate::localization::text(label));
+    let mut button = crate::controls::Action::new(crate::localization::text(label));
     let mac = ui.ctx().os().is_mac();
     let shortcut = crate::menus::shortcut_for(cmd).map(|s| crate::shortcuts::display_shortcut(&s, mac));
     // No empty shortcut text (no shortcut, or a Mac Control chord off a Mac): it would leave a trailing space in the

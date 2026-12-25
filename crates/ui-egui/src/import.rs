@@ -6,6 +6,7 @@
 //! its soundtrack decoded on the worker (`prepare_movie`, `Engine::offer_movie`), and `file.import_video` places.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use serde_json::Value;
 use soundcraft_engine::file_access;
 use soundcraft_engine::io::same_bounce_file;
@@ -615,10 +616,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     egui::Area::new(egui::Id::unique("audio_import_progress")).anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -40.0)).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new());
+                ui.busy();
                 let more = if waiting > 0 { format!(" ({waiting} more)") } else { String::new() };
-                ui.label(crate::localized_format!("Importing {name}{more}", name = name, more = more));
-                cancel = ui.button(crate::localization::text("Cancel")).clicked();
+                ui.caption(crate::localized_format!("Importing {name}{more}", name = name, more = more));
+                cancel = ui.action(crate::localization::text("Cancel")).clicked();
             });
         });
     });

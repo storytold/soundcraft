@@ -4,6 +4,7 @@
 //! ([`catalog::PLACEHOLDERS`]): they are never interactive and say so on hover, as the Preferences
 //! placeholders do.
 
+use crate::controls::EditorUi as _;
 use crate::{MainWindow, SoundApp};
 use serde_json::{Value, json};
 use soundcraft_engine::catalog;
@@ -368,24 +369,24 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button(crate::localization::text("SoundCraft"), |ui| {
                     ui.add_enabled_ui(menu_entries_enabled, |ui| {
-                        if ui.button(crate::localization::text("About SoundCraft")).clicked() {
+                        if ui.action(crate::localization::text("About SoundCraft")).clicked() {
                             app.ui.show_about = true;
                         }
-                        if ui.add_enabled(preferences_enabled, egui::Button::new(crate::localization::text("Preferences..."))).clicked() {
+                        if ui.add_enabled(preferences_enabled, crate::controls::Action::new(crate::localization::text("Preferences..."))).clicked() {
                             let _ = app.run("setup.preferences", json!({"value": true}));
                         }
                         // Nightly has no in-app updater: ArtCraft Launcher installs and updates it.
-                        if app.update_services_allowed() && ui.button(crate::localization::text("Check for Updates…")).clicked() {
+                        if app.update_services_allowed() && ui.action(crate::localization::text("Check for Updates…")).clicked() {
                             let _ = app.run("app.checkForUpdates", json!({}));
                         }
-                        if ui.button(crate::localization::text("Session Info")).clicked() {
+                        if ui.action(crate::localization::text("Session Info")).clicked() {
                             app.ui.show_session_info = true;
                         }
-                        if ui.button(crate::localization::text("Session Audio Health")).clicked() {
+                        if ui.action(crate::localization::text("Session Audio Health")).clicked() {
                             let _ = app.run("window.audio_health", json!({"value": true}));
                         }
-                        ui.separator();
-                        if ui.button(crate::localization::text("Quit")).clicked() {
+                        ui.rule();
+                        if ui.action(crate::localization::text("Quit")).clicked() {
                             let _ = crate::dialogs::run_or_ask(app, "app.quit", json!({}));
                         }
                     });
@@ -405,16 +406,15 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                                     }
                                 }
                                 if root.path == "AudioSuite" {
-                                    ui.separator();
-                                    ui.label(
+                                    ui.rule();
+                                    ui.caption(
                                         egui::RichText::new(crate::localization::text("Processes selected clips offline")).small().color(t.text_dim),
                                     );
                                 }
                                 if root.path == "Window" {
-                                    ui.separator();
+                                    ui.rule();
                                     let mut separate = app.ui.mix_separate;
-                                    if ui
-                                        .checkbox(&mut separate, crate::localization::text("Mix in Separate Window"))
+                                    if crate::widgets::checkbox(ui, &mut separate, crate::localization::text("Mix in Separate Window"))
                                         .on_hover_text(crate::localization::text("Show Edit and Mix at once, e.g. one per monitor"))
                                         .changed()
                                     {
@@ -423,8 +423,7 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                                     }
                                     let mut separate = app.ui.video_separate;
                                     if crate::video_window::separate_unsupported(app).is_none()
-                                        && ui
-                                            .checkbox(&mut separate, crate::localization::text("Video in Separate Window"))
+                                        && crate::widgets::checkbox(ui, &mut separate, crate::localization::text("Video in Separate Window"))
                                             .on_hover_text(crate::localization::text(
                                                 "Show the picture in its own window, e.g. full screen on a second monitor",
                                             ))
@@ -449,7 +448,7 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                     }
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(title).color(t.text_dim));
+                    ui.caption(egui::RichText::new(title).color(t.text_dim));
                 });
             });
         },
@@ -472,13 +471,13 @@ fn instrument_menu(app: &mut SoundApp, ui: &mut egui::Ui) {
             let held = app.engine.session().track(id).and_then(crate::mix_window::midi_instrument_insert_name);
             ui.menu_button(crate::localization::text("Instrument"), |ui| match held {
                 Some(name) => {
-                    ui.add_enabled(false, egui::Button::new(name));
+                    ui.add_enabled(false, crate::controls::Action::new(name));
                 }
                 None => crate::mix_window::instrument_menu(app, ui, id),
             });
         }
         None => {
-            ui.add_enabled(false, egui::Button::new(crate::localization::text("Instrument")))
+            ui.add_enabled(false, crate::controls::Action::new(crate::localization::text("Instrument")))
                 .on_disabled_hover_text(crate::localization::text("Select an instrument or MIDI track"));
         }
     }
@@ -508,7 +507,7 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     let label = live_label(app, id.as_deref()).unwrap_or_else(|| crate::localization::text(&n.label).to_string());
     let label = if checked { format!("✔ {label}") } else { label };
     let shortcut = id.as_deref().and_then(shortcut_for).unwrap_or_default();
-    let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(&shortcut, ui.ctx().os().is_mac()));
+    let btn = crate::controls::Action::new(label).shortcut_text(crate::shortcuts::display_shortcut(&shortcut, ui.ctx().os().is_mac()));
     let response = ui.add_enabled(enabled, btn);
     let response = if says_not_available_yet(&n.path, id.as_deref()) {
         response.on_disabled_hover_text(crate::localization::text("Not available yet."))

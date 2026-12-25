@@ -3,6 +3,7 @@
 //! pointer; Memory Locations lists every track marker with its track for the keyboard.
 use super::layout::{sample_at, x_of};
 use super::{Color32, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackKind, Ui, json, pos2, regular, rgb};
+use crate::controls::EditorUi as _;
 use egui::Pos2;
 use soundcraft_model::{MarkerId, MemoryLocation, TrackId};
 use std::collections::{HashMap, HashSet};
@@ -127,7 +128,7 @@ pub(super) fn marker_lane(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: 
         let lines: Vec<String> = b.markers.iter().map(|m| position_line(&s, m)).collect();
         resp.clone().on_hover_ui_at_pointer(|ui| {
             for line in &lines {
-                ui.label(line);
+                ui.caption(line);
             }
         });
     }
@@ -214,9 +215,14 @@ fn open_picker(ui: &Ui, id: egui::Id, b: &Band, lane: Rect) {
 /// A picker button whose visible label is `action` and whose accessible name also names its marker.
 fn picker_button(ui: &mut Ui, action: &str, m: &MemoryLocation) -> bool {
     let action = crate::localization::text(action);
-    let resp = ui.button(action);
+    let resp = ui.action(action);
     let name = format!("{action} #{} {}", m.number, m.name);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+    // The scroll target is the whole row, including rows outside the current clip.
+    ui.ctx().accesskit_node_builder(resp.id, |node| {
+        let r = resp.rect;
+        node.set_bounds(egui::accesskit::Rect::new(r.min.x.into(), r.min.y.into(), r.max.x.into(), r.max.y.into()));
+    });
     resp.clicked()
 }
 
@@ -245,7 +251,7 @@ fn show_picker(app: &mut SoundApp, ui: &Ui, s: &Session, bands: &[Band], id: egu
             egui::ScrollArea::vertical().max_height(PICKER_MAX_H).show(ui, |ui| {
                 egui::Grid::new(id.with("grid")).num_columns(4).show(ui, |ui| {
                     for m in live {
-                        ui.label(format!("#{} {}", m.number, position_line(s, m)));
+                        ui.caption(format!("#{} {}", m.number, position_line(s, m)));
                         if picker_button(ui, "Recall", m) {
                             let _ = app.run("markers.recall", json!({"number": m.number}));
                             ui.close();

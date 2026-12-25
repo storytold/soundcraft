@@ -1,5 +1,6 @@
 use super::modifiers::{ALL_TRACKS, SELECTED_TRACKS};
 use super::{Color32, Rect, SoundApp, TrackId, TrackKind, Ui, json, pos2, vec2};
+use crate::controls::EditorUi as _;
 
 /// An insert's menu: a search field that takes typing at once, then (until something is typed)
 /// Bypass, removal, moving and copying, and the plugins by category and format. On an instrument
@@ -31,20 +32,20 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
         return;
     }
     // The full browser, aimed at this slot: what is picked there goes here.
-    if ui.button(crate::localization::text("Plugin Browser…")).clicked() {
+    if ui.action(crate::localization::text("Plugin Browser…")).clicked() {
         app.plugin_browser.open_for(crate::plugin_browser::Target::Insert(id, slot));
         app.ui.show_plugin_browser = true;
         ui.close();
     }
     if occupied {
-        if ui.button(crate::localization::text("Bypass")).clicked() {
+        if ui.action(crate::localization::text("Bypass")).clicked() {
             run_pick(app, ui, "mix.insert_bypass", json!({"track": id.0, "slot": slot}));
         }
-        if ui.button(crate::localization::text("no insert")).clicked() {
+        if ui.action(crate::localization::text("no insert")).clicked() {
             run_pick(app, ui, "mix.insert_remove", json!({"track": id.0, "slot": slot}));
         }
         move_or_copy_menus(app, ui, id, slot);
-        ui.separator();
+        ui.rule();
     }
     if let Some(plugin) = favorites(ui, &marks, false) {
         pick_insert(app, ui, id, slot, &plugin);
@@ -54,7 +55,7 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
         ui.menu_button(crate::localization::text("Instruments"), |ui| {
             let mut picked = None;
             for p in soundcraft_dsp::plugins().iter().filter(|p| p.is_instrument && !marks.hidden(p.id)) {
-                if ui.button(p.name).clicked() {
+                if ui.action(p.name).clicked() {
                     picked = Some(p.id.to_string());
                 }
             }
@@ -75,7 +76,7 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
     for c in cats {
         ui.menu_button(format!("{c:?}"), |ui| {
             for p in soundcraft_dsp::plugins().iter().filter(|p| p.category == c && !p.is_instrument && !marks.hidden(p.id)) {
-                if ui.button(p.name).clicked() {
+                if ui.action(p.name).clicked() {
                     pick_insert(app, ui, id, slot, p.id);
                 }
             }
@@ -251,18 +252,18 @@ fn favorites(ui: &mut Ui, marks: &MenuMarks, instruments: bool) -> Option<String
         return None;
     }
     list.sort_by_cached_key(|(_, name)| name.to_lowercase());
-    ui.weak(crate::localization::text("Favorites"));
+    ui.caption(egui::RichText::new(crate::localization::text("Favorites")).weak());
     let mut picked = None;
     // At most a third of the screen: a long list scrolls in place, and the menus below it stay in reach.
     let max_h = (ui.ctx().content_rect().height() / 3.0).max(120.0);
     egui::ScrollArea::vertical().id_salt("favorites").max_height(max_h).show(ui, |ui| {
         for (id, name) in &list {
-            if ui.button(name).clicked() {
+            if ui.action(name).clicked() {
                 picked = Some(id.clone());
             }
         }
     });
-    ui.separator();
+    ui.rule();
     picked
 }
 
@@ -296,7 +297,7 @@ fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize)
                                 Some(p) => crate::localized_format!("Insert {letter}: {plugin}", letter = letter, plugin = p),
                                 None => crate::localized_format!("Insert {letter}", letter = letter),
                             };
-                            if ui.button(text).clicked() {
+                            if ui.action(text).clicked() {
                                 let to = crate::InsertDrag { track: *t, slot: k };
                                 // The refusal shows under the slot whose menu this is: the one moved to
                                 // may be in a section the Mix window hides.
@@ -330,9 +331,9 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     }
     let current = app.engine.session().track(id).and_then(|t| t.instrument.clone());
     if let Some(info) = current.as_ref().and_then(|i| plugin_info(&i.plugin)) {
-        ui.label(egui::RichText::new(info.name).strong());
+        ui.caption(egui::RichText::new(info.name).strong());
         if current.as_ref().is_some_and(|i| !soundcraft_mix::is_third_party(&i.plugin))
-            && ui.button(crate::localization::text("Edit Parameters…")).clicked()
+            && ui.action(crate::localization::text("Edit Parameters…")).clicked()
         {
             app.show_plugin_window((id, slot), false);
             ui.close();
@@ -341,28 +342,28 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             && p.has_editor(id, slot)
         {
             if p.editor_open(id, slot) {
-                if ui.button(crate::localization::text("Close Plugin Editor")).clicked() {
+                if ui.action(crate::localization::text("Close Plugin Editor")).clicked() {
                     p.close_editor(id, slot);
                     ui.close();
                 }
-            } else if ui.button(crate::localization::text("Open Plugin Editor")).clicked() {
+            } else if ui.action(crate::localization::text("Open Plugin Editor")).clicked() {
                 if let Err(e) = p.open_editor(id, slot) {
                     app.ui.status = format!("{}: {}", info.name, crate::localization::error_text(&e.to_string()));
                 }
                 ui.close();
             }
         }
-        ui.separator();
+        ui.rule();
     }
     // A set instrument can move even when its plugin's details aren't known on this system.
     if current.is_some() {
         super::instrument_drag::move_or_copy_menus(app, ui, id);
-        ui.separator();
+        ui.rule();
     }
     let mut picked = favorites(ui, &marks, true);
     ui.menu_button(crate::localization::text("Built-in"), |ui| {
         for p in soundcraft_dsp::plugins().iter().filter(|p| p.is_instrument && !marks.hidden(p.id)) {
-            if ui.button(p.name).clicked() {
+            if ui.action(p.name).clicked() {
                 picked = Some(p.id.to_string());
             }
         }
@@ -666,19 +667,19 @@ fn plugin_search_kinds(
         }
     });
     if n == 0 {
-        ui.weak(crate::localization::text("No matches"));
+        ui.caption(egui::RichText::new(crate::localization::text("No matches")).weak());
     }
     // A scan started here shows its plugins from the next frame: the menu's host lists notice it.
     // Only for a format switched on: one switched off isn't scanned.
     let clap = marks.hosts.clap.is_none() && marks.on("CLAP");
     let vst3 = marks.hosts.vst3.is_none() && marks.on("VST3");
     if clap || vst3 {
-        ui.separator();
+        ui.rule();
         // The note is on screen before the click. The click still closes this menu; reopening it
         // shows the progress or the list. The scan itself runs in the background, or, without
         // helper processes, on this thread after the note has been shown.
         if (clap && soundcraft_clap_host::scans_in_process()) || (vst3 && soundcraft_vst3_host::scans_in_process()) {
-            ui.label(in_process_scan_note());
+            ui.caption(in_process_scan_note());
         }
         ui.horizontal(|ui| {
             scan_button(
@@ -825,7 +826,7 @@ pub(super) fn menu_row(ui: &mut Ui, selected: bool, text: &str) -> bool {
 /// [`menu_row`] for a text with a style of its own.
 pub(super) fn styled_menu_row(ui: &mut Ui, selected: bool, text: egui::RichText) -> egui::Response {
     let text = if selected { text.color(Color32::WHITE) } else { text };
-    ui.add(egui::Button::selectable(selected, text).min_size(vec2(0.0, ui.spacing().interact_size.y)))
+    ui.add(crate::controls::Action::choice(selected, text).min_size(vec2(0.0, ui.spacing().interact_size.y)))
 }
 
 /// The CLAP, VST3 and (on macOS) Audio Units submenus, of effects or of instruments, from the menu's own lists;
@@ -895,7 +896,7 @@ fn hosted_menus(ui: &mut Ui, instruments: bool, marks: &MenuMarks) -> Option<Str
 
 /// A submenu's placeholder while that format's scan runs in the background; repaints until it ends.
 fn scanning_label(ui: &mut Ui, done: usize, total: usize) {
-    ui.label(scanning_text(done, total));
+    ui.caption(scanning_text(done, total));
     ui.ctx().request_repaint_after(SCAN_REFRESH);
 }
 
@@ -912,7 +913,7 @@ fn scan_now(ui: &mut Ui, blocks: bool, scan: &str) -> bool {
     if !blocks {
         return true;
     }
-    ui.label(in_process_scan_note());
+    ui.caption(in_process_scan_note());
     menu_row(ui, false, crate::localization::text(scan))
 }
 
@@ -924,11 +925,11 @@ fn scan_button(ui: &mut Ui, missing: bool, label: &str, running: bool, progress:
     }
     if running {
         let (done, total) = progress.unwrap_or((0, 0));
-        ui.label(scanning_text(done, total));
+        ui.caption(scanning_text(done, total));
         ui.ctx().request_repaint_after(SCAN_REFRESH);
         return;
     }
-    if ui.small_button(label).clicked() {
+    if ui.compact_action(label).clicked() {
         start();
     }
 }
@@ -946,7 +947,7 @@ pub(crate) fn scanning_text(done: usize, total: usize) -> String {
 /// within the screen so that every plugin stays reachable however many are installed.
 fn vendor_menus(ui: &mut Ui, mut list: Vec<&Hosted>, none: &str) -> Option<String> {
     if list.is_empty() {
-        ui.label(crate::localization::text(none));
+        ui.caption(crate::localization::text(none));
         return None;
     }
     list.sort_by_cached_key(|p| (p.vendor.to_lowercase(), p.name.to_lowercase()));
@@ -959,7 +960,7 @@ fn vendor_menus(ui: &mut Ui, mut list: Vec<&Hosted>, none: &str) -> Option<Strin
             ui.menu_button(if v.is_empty() { crate::localization::text("Unknown vendor") } else { v }, |ui| {
                 egui::ScrollArea::vertical().id_salt("plugins").max_height(max_h).show(ui, |ui| {
                     for p in list.iter().filter(|p| p.vendor == v) {
-                        if ui.button(&p.name).clicked() {
+                        if ui.action(&p.name).clicked() {
                             picked = Some(p.id.clone());
                         }
                     }

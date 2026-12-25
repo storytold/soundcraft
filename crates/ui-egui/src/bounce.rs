@@ -2,6 +2,7 @@
 //! bounce can be cancelled.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold};
 use serde_json::Value;
 
@@ -257,15 +258,15 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         } else {
             crate::localized_format!("Bouncing {name}", name = name)
         };
-        ui.label(egui::RichText::new(heading).font(bold(13.0)));
+        ui.caption(egui::RichText::new(heading).font(bold(13.0)));
         if publishing {
-            ui.spinner();
-            ui.label(crate::localization::text("Writing the finished file"));
+            ui.busy();
+            ui.caption(crate::localization::text("Writing the finished file"));
         } else {
-            ui.add(egui::ProgressBar::new(job.progress()));
+            ui.progress(job.progress());
             ui.horizontal(|ui| {
-                cancel |= ui.button(crate::localization::text("Cancel")).clicked();
-                ui.label(egui::RichText::new(format!("{:.0}%", job.progress() * 100.0)).color(Tokens::current().text_dim));
+                cancel |= ui.action(crate::localization::text("Cancel")).clicked();
+                ui.caption(egui::RichText::new(format!("{:.0}%", job.progress() * 100.0)).color(Tokens::current().text_dim));
             });
         }
     });

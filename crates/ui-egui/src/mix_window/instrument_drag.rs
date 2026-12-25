@@ -9,6 +9,7 @@
 //! instrument's menu has the same moves (`Move to` and `Copy to`).
 
 use super::{SoundApp, Stroke, Tokens, TrackId, Ui, json};
+use crate::controls::EditorUi as _;
 use crate::{InsertDrag, InstrumentDrag};
 use egui::{Rect, Response, StrokeKind};
 use soundcraft_model::TrackKind;
@@ -116,7 +117,7 @@ pub(super) fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             ui.menu_button(label, |ui| {
                 super::scrolled_menu(ui, |ui| {
                     for (t, name) in targets(app.engine.session()) {
-                        let entry = ui.button(name.as_str());
+                        let entry = ui.action(name.as_str());
                         super::keep_in_view(&entry);
                         if entry.clicked() {
                             // The refusal shows under the instrument whose menu this is: the

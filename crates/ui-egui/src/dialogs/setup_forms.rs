@@ -6,6 +6,7 @@
 use super::value_forms::Outcome;
 use super::{Dialog, rename_forms};
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::Tokens;
 use craft_ui::contract::Bind;
 use craft_ui::dialog::{DialogId, DialogResult};
@@ -387,7 +388,7 @@ fn new_session_status_row() -> Param {
         let error = fields.text(ERROR).filter(|e| !e.is_empty() && fields.text(ERROR_FOR).map(|t| t.trim()) == Some(template));
         let what = new_session_status(error, !template.is_empty(), fields.bool("demo").unwrap_or(false));
         let colour = if error.is_some() { Tokens::current().text } else { Tokens::current().text_dim };
-        let said = ui.label(egui::RichText::new(&what).color(colour));
+        let said = ui.caption(egui::RichText::new(&what).color(colour));
         ui.ctx().accesskit_node_builder(said.id, |node| {
             node.set_role(egui::accesskit::Role::Status);
             node.set_label(what.as_str());
@@ -458,7 +459,7 @@ fn template_preview(ui: &mut egui::Ui, chosen: &str, listed: &[Value]) {
         meter = t["meter"].as_str().unwrap_or_default(),
         hz = t["sample_rate"].as_u64().unwrap_or_default()
     );
-    let said = ui.label(egui::RichText::new(&summary).strong());
+    let said = ui.caption(egui::RichText::new(&summary).strong());
     ui.ctx().accesskit_node_builder(said.id, |node| {
         node.set_role(egui::accesskit::Role::Status);
         node.set_label(summary.as_str());
@@ -466,15 +467,15 @@ fn template_preview(ui: &mut egui::Ui, chosen: &str, listed: &[Value]) {
     });
     egui::Grid::new("new_session_template_tracks").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
         for track in t["tracks"].as_array().map_or(&[][..], Vec::as_slice) {
-            ui.label(track["name"].as_str().unwrap_or_default());
+            ui.caption(track["name"].as_str().unwrap_or_default());
             let what = track["instrument"].as_str().or_else(|| track["kind"].as_str()).unwrap_or_default();
-            ui.label(dim(what.to_owned()));
+            ui.caption(dim(what.to_owned()));
             ui.end_row();
         }
     });
     let busses: Vec<&str> = t["busses"].as_array().map_or(&[][..], Vec::as_slice).iter().filter_map(Value::as_str).collect();
     if !busses.is_empty() {
-        ui.label(dim(crate::localized_format!("Busses: {names}", names = busses.join(" · "))));
+        ui.caption(dim(crate::localized_format!("Busses: {names}", names = busses.join(" · "))));
     }
 }
 

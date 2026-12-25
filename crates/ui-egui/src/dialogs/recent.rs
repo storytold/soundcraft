@@ -12,6 +12,7 @@
 //! seconds while the menu is open, because a session on a network share costs a round trip.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use serde_json::json;
 use std::ffi::OsStr;
 use std::path::Path;
@@ -94,7 +95,7 @@ impl SoundApp {
 pub fn menu(app: &mut SoundApp, ui: &mut egui::Ui) {
     ui.menu_button(crate::localization::text("Open Recent"), |ui| {
         if app.ui.recent_sessions.is_empty() {
-            ui.add_enabled(false, egui::Button::new(crate::localization::text("No Recent Sessions")));
+            ui.add_enabled(false, crate::controls::Action::new(crate::localization::text("No Recent Sessions")));
             return;
         }
         let exists = app.recent_exists();
@@ -103,15 +104,15 @@ pub fn menu(app: &mut SoundApp, ui: &mut egui::Ui) {
             let here = exists.get(i).copied().unwrap_or(true);
             let text = if here { label(path) } else { crate::localized_format!("{}  (missing)", label(path)) };
             let r = ui
-                .add_enabled(here, egui::Button::new(text))
+                .add_enabled(here, crate::controls::Action::new(text))
                 .on_hover_text(path.as_str())
                 .on_disabled_hover_text(crate::localized_format!("{path}\nnot found", path = path));
             if r.clicked() {
                 open = Some(path.clone());
             }
         }
-        ui.separator();
-        if ui.button(crate::localization::text("Clear Recent")).clicked() {
+        ui.rule();
+        if ui.action(crate::localization::text("Clear Recent")).clicked() {
             clear(app);
             ui.close();
         }

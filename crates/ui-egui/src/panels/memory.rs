@@ -1,4 +1,5 @@
 use super::{SoundApp, Ui, json, mono};
+use crate::controls::EditorUi as _;
 
 /// Id, number, name, location, length, kind and track of one memory location.
 type Row = (soundcraft_model::MarkerId, u32, String, String, String, String, String);
@@ -8,7 +9,7 @@ type Row = (soundcraft_model::MarkerId, u32, String, String, String, String, Str
 fn memory_location_row(app: &mut SoundApp, ui: &mut Ui, row: &Row) {
     let (id, n, name, loc, len, kind, track) = (row.0, row.1, row.2.as_str(), row.3.as_str(), row.4.as_str(), row.5.as_str(), row.6.as_str());
     // The recall button's name says which memory location it is, and the track a track marker is on.
-    let recall = ui.button(n.to_string());
+    let recall = ui.action(n.to_string());
     let a11y = if track.is_empty() { format!("{n} {name}") } else { format!("{n} {name}, {track}") };
     recall.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
     if recall.on_hover_text(crate::localization::text("Recall")).clicked() {
@@ -27,14 +28,14 @@ fn memory_location_row(app: &mut SoundApp, ui: &mut Ui, row: &Row) {
         // Drop the typed text even when it ended as it was, so a later rename shows here.
         ui.ctx().memory_mut(|m| m.data.remove::<String>(key));
     }
-    ui.label(egui::RichText::new(loc).font(mono(11.0)));
-    ui.label(egui::RichText::new(len).font(mono(11.0)));
-    ui.label(crate::localization::text(kind));
-    ui.label(track);
+    ui.caption(egui::RichText::new(loc).font(mono(11.0)));
+    ui.caption(egui::RichText::new(len).font(mono(11.0)));
+    ui.caption(crate::localization::text(kind));
+    ui.caption(track);
     ui.horizontal(|ui| {
         // Every field of the location, track markers included, from the keyboard.
         let label = crate::localization::text("Edit");
-        let edit = ui.button(label);
+        let edit = ui.action(label);
         let a11y = format!("{label} #{n} {name}");
         edit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
         if edit.clicked() {
@@ -53,10 +54,10 @@ fn memory_location_row(app: &mut SoundApp, ui: &mut Ui, row: &Row) {
 pub(crate) fn memory_locations(app: &mut SoundApp, ui: &mut Ui) {
     ui.horizontal(|ui| {
         // Both open the memory-location dialog; the location is added on its OK.
-        if ui.button(crate::localization::text("+ Marker")).clicked() {
+        if ui.action(crate::localization::text("+ Marker")).clicked() {
             app.dialogs.open_new_marker(&app.engine, soundcraft_model::MarkerKind::Marker, None, 1);
         }
-        if ui.button(crate::localization::text("+ Selection")).clicked() {
+        if ui.action(crate::localization::text("+ Selection")).clicked() {
             app.dialogs.open_new_marker(&app.engine, soundcraft_model::MarkerKind::Selection, None, 1);
         }
     });
@@ -84,7 +85,7 @@ pub(crate) fn memory_locations(app: &mut SoundApp, ui: &mut Ui) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         egui::Grid::new("mem_grid").striped(true).num_columns(7).show(ui, |ui| {
             for h in ["#", "Name", "Location", "Length", "Type", "Track", ""] {
-                ui.label(egui::RichText::new(crate::localization::text(h)).strong());
+                ui.caption(egui::RichText::new(crate::localization::text(h)).strong());
             }
             ui.end_row();
             for row in &rows {

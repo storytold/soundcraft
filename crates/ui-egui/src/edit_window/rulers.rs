@@ -4,6 +4,7 @@ use super::{
     Align2, Color32, GridValue, NoteValue, Range, Rect, Samples, Sense, Session, Shape, SoundApp, Stroke, TimeFormat, Tokens, Ui, bold,
     format_position, json, pos2, regular, rgb, vec2,
 };
+use crate::controls::EditorUi as _;
 use soundcraft_model::{MarkerKind, MemoryLocation};
 
 // ---- rulers ----------------------------------------------------------------------------------
@@ -1063,8 +1064,8 @@ fn marker_menu(app: &mut SoundApp, ui: &mut Ui, s: &Session, m: &MemoryLocation,
     // The focus follows only the keyboard: after a mouse click, Space must still play.
     let by_key = |resp: &egui::Response| !resp.clicked_by(egui::PointerButton::Primary);
     ui.set_max_width(160.0);
-    ui.add(egui::Label::new(egui::RichText::new(&m.name).strong()).truncate());
-    let go = ui.button(crate::localization::text("Go To"));
+    ui.add(crate::controls::Caption::new(egui::RichText::new(&m.name).strong()).truncate());
+    let go = ui.action(crate::localization::text("Go To"));
     if go.clicked() {
         if by_key(&go) {
             go_to_and_say(app, s, m);
@@ -1073,14 +1074,14 @@ fn marker_menu(app: &mut SoundApp, ui: &mut Ui, s: &Session, m: &MemoryLocation,
         }
         ui.close();
     }
-    let edit = ui.button(crate::localization::text("Edit…"));
+    let edit = ui.action(crate::localization::text("Edit…"));
     if edit.clicked() {
         if app.dialogs.open_edit_marker(&app.engine, m.id) && by_key(&edit) {
             app.dialogs.return_focus_to(control);
         }
         ui.close();
     }
-    let delete = ui.button(crate::localization::text("Delete"));
+    let delete = ui.action(crate::localization::text("Delete"));
     if delete.clicked() {
         if app.run("markers.delete", json!({"id": m.id.0})).is_ok() {
             app.ui.status = crate::localized_format!("Deleted {name}.", name = m.name);
@@ -1241,15 +1242,15 @@ pub(super) fn views_button(app: &mut SoundApp, ui: &mut Ui, rulers: Rect) {
     egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         let shown = edit_columns(app.engine.session());
         for (id, label, _, _) in COLUMNS {
-            if ui.add(egui::Button::new(label).selected(shown.iter().any(|c| c.0 == id))).clicked() {
+            if ui.add(crate::controls::Action::new(label).selected(shown.iter().any(|c| c.0 == id))).clicked() {
                 let _ = app.run(&format!("view.edit_{id}"), json!({}));
             }
         }
-        ui.separator();
-        if ui.button(crate::localization::text("All")).clicked() {
+        ui.rule();
+        if ui.action(crate::localization::text("All")).clicked() {
             let _ = app.run("view.edit_all", json!({}));
         }
-        if ui.button(crate::localization::text("Minimal")).clicked() {
+        if ui.action(crate::localization::text("Minimal")).clicked() {
             let _ = app.run("view.edit_minimal", json!({}));
         }
     });

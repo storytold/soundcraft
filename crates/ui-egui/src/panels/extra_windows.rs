@@ -3,6 +3,7 @@
 //! UI Customization, and auto-updating the active window configuration.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Color32, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
@@ -132,7 +133,7 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
         .default_size(vec2(380.0, 440.0))
         .resizable(true)
         .show(ctx, |ui| {
-            ui.label(egui::RichText::new(crate::localized_format!("Main output: {}", fmt.label())).font(regular(11.0)).color(t.text));
+            ui.caption(egui::RichText::new(crate::localized_format!("Main output: {}", fmt.label())).font(regular(11.0)).color(t.text));
             let side = ui.available_width().min(360.0);
             let (r, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
             let p = ui.painter_at(r);
@@ -159,11 +160,11 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
             }
             ui.add_space(4.0);
             if objects.is_empty() {
-                ui.label(
+                ui.caption(
                     egui::RichText::new(crate::localization::text("No object tracks. Object routing isn't available yet.")).small().color(t.text_dim),
                 );
             } else {
-                ui.label(egui::RichText::new(crate::localized_format!("{} object track(s)", objects.len())).small().color(t.text_dim));
+                ui.caption(egui::RichText::new(crate::localized_format!("{} object track(s)", objects.len())).small().color(t.text_dim));
             }
         });
     crate::panels::escape_window(ctx, &shown, &mut open);
@@ -242,7 +243,7 @@ fn loudness(app: &mut SoundApp, ctx: &egui::Context) {
                     ("Max momentary", l.max_momentary_lufs, "LUFS"),
                     ("True peak", l.true_peak_db, "dBTP"),
                 ] {
-                    ui.label(egui::RichText::new(crate::localization::text(label)).font(regular(11.0)).color(t.text_dim));
+                    ui.caption(egui::RichText::new(crate::localization::text(label)).font(regular(11.0)).color(t.text_dim));
                     // The number beside it says the same to a screen reader: the bar is decoration.
                     let (bar, _) = ui.allocate_exact_size(vec2(96.0, 8.0), Sense::hover());
                     ui.painter().rect_filled(bar, 2.0, t.counter_bg);
@@ -253,7 +254,7 @@ fn loudness(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.painter().rect_filled(lit, 2.0, t.accent);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let shown = ui.label(egui::RichText::new(value(db, unit)).font(bold(12.0)).color(t.text));
+                        let shown = ui.caption(egui::RichText::new(value(db, unit)).font(bold(12.0)).color(t.text));
                         // One name for the reading: its label, then the value ("Momentary: -23.0 LUFS").
                         shown.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, reading_name(label, db, unit)));
                     });
@@ -261,7 +262,7 @@ fn loudness(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             });
             ui.add_space(4.0);
-            reset = ui.button(crate::localization::text("Reset")).clicked();
+            reset = ui.action(crate::localization::text("Reset")).clicked();
         });
     crate::panels::escape_window(ctx, &shown, &mut open);
     if reset {

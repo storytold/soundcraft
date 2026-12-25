@@ -4,6 +4,7 @@
 //! Keyboard follows the WAI-ARIA grid pattern with one tab stop: arrows, Home/End and
 //! PageUp/PageDown move focus, Enter toggles a step. Space stays Play/Stop (see [`has_keyboard`]).
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Event, EventFilter, Id, Key, Modifiers, Rect, Role, Sense, Stroke, StrokeKind, WidgetInfo, pos2, vec2};
 use serde_json::{Value, json};
@@ -126,7 +127,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
     let g = match grid(app, &ctx, clip.0) {
         Ok(g) => g,
         Err(e) => {
-            ui.label(crate::localization::error_text(&e));
+            ui.caption(crate::localization::error_text(&e));
             return;
         }
     };
@@ -156,14 +157,14 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
 
     let before = page;
     ui.horizontal(|ui| {
-        let previous = ui.add_enabled(page > 0, egui::Button::new(crate::localization::text("Previous steps")));
+        let previous = ui.add_enabled(page > 0, crate::controls::Action::new(crate::localization::text("Previous steps")));
         if previous.clicked() {
             page -= 1;
         }
         let from = page * PAGE + 1;
         let to = ((page + 1) * PAGE).min(steps);
-        ui.label(crate::localized_format!("Steps {from}–{to} of {steps}", from = from, to = to, steps = steps));
-        let next = ui.add_enabled(page + 1 < pages, egui::Button::new(crate::localization::text("Next steps")));
+        ui.caption(crate::localized_format!("Steps {from}–{to} of {steps}", from = from, to = to, steps = steps));
+        let next = ui.add_enabled(page + 1 < pages, crate::controls::Action::new(crate::localization::text("Next steps")));
         if next.clicked() {
             page += 1;
         }
@@ -274,7 +275,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
     });
 
     ui.add_space(4.0);
-    ui.label(
+    ui.caption(
         egui::RichText::new(crate::localization::text("Arrow keys move, Enter turns a step on or off, plus and minus change its velocity.")).small(),
     );
 

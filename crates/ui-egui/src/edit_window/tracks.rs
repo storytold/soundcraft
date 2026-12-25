@@ -9,6 +9,7 @@ use super::{
     Align2, AutoParam, Clip, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops,
     pos2, regular, rgb, vec2,
 };
+use crate::controls::EditorUi as _;
 
 /// How see-through a clip drag draws the clips it carries, so the lane under them still shows.
 const MOVE_PREVIEW_OPACITY: f32 = 0.6;
@@ -630,7 +631,7 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     }
     opts.push("mute");
     for o in opts {
-        if ui.selectable_label(track.view == o, crate::localization::text(&view_label(o))).clicked() {
+        if ui.choice(track.view == o, crate::localization::text(&view_label(o))).clicked() {
             let _ = app.run("track.view", json!({"track": id, "view": o}));
         }
     }
@@ -644,7 +645,7 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
             egui::ScrollArea::vertical().id_salt((id, slot)).max_height(max_h).show(ui, |ui| {
                 for p in info.params.iter().filter(|p| p.automatable) {
                     let v = format!("plugin:{}:{}", (b'a' + slot as u8) as char, p.id);
-                    if ui.button(p.name).clicked() {
+                    if ui.action(p.name).clicked() {
                         let _ = app.run("track.view", json!({"track": id, "view": v}));
                     }
                 }
@@ -669,7 +670,7 @@ fn send_views(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
         ui.menu_button(crate::localized_format!("Send {letter}", letter = letter.to_ascii_uppercase()), |ui| {
             for (name, what, followed) in [("Level", "level", true), ("Pan", "pan", panned), ("Mute", "mute", gated)] {
                 let view = format!("send_{letter}_{what}");
-                if followed && ui.selectable_label(track.view == view, crate::localization::text(name)).clicked() {
+                if followed && ui.choice(track.view == view, crate::localization::text(name)).clicked() {
                     let _ = app.run("track.view", json!({"track": track.id.0, "view": view}));
                 }
             }
@@ -692,7 +693,7 @@ fn vca_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
     ui.menu_button(crate::localization::text("Assign to VCA"), |ui| {
         let none = (None, crate::localization::text("None").to_owned());
         for (vca, name) in std::iter::once(none).chain(vcas.into_iter().map(|(vca, name)| (Some(vca), name))) {
-            if ui.selectable_label(followers.iter().all(|(_, current)| *current == vca), name).clicked() {
+            if ui.choice(followers.iter().all(|(_, current)| *current == vca), name).clicked() {
                 let tracks: Vec<u64> = followers.iter().map(|(track, _)| *track).collect();
                 let _ = app.run("track.vca", json!({"tracks": tracks, "vca": vca}));
             }
@@ -735,7 +736,7 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
             label
         };
         let on = track_menu_item_enabled(app, cmd, &selection);
-        if ui.add_enabled(on, egui::Button::new(label)).clicked() {
+        if ui.add_enabled(on, crate::controls::Action::new(label)).clicked() {
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
                 app.dialogs.open_rename_track(id, &name);
@@ -765,26 +766,26 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
     if !folders.is_empty() {
         ui.menu_button(crate::localization::text("Move to Folder"), |ui| {
             for (folder, name) in &folders {
-                if ui.button(name).clicked() {
+                if ui.action(name).clicked() {
                     let _ = app.run("track.move_to_folder", json!({"tracks": selection, "folder": folder}));
                 }
             }
         });
     }
     if app.engine.session().track(id).is_some_and(|track| track.folder.is_some())
-        && ui.button(crate::localization::text("Remove from Folder")).clicked()
+        && ui.action(crate::localization::text("Remove from Folder")).clicked()
     {
         let _ = app.run("track.remove_from_folder", json!({"tracks": selection}));
     }
     vca_menu(app, ui, &selection);
     // Only the track clicked: the command has one target, and the selection stays as it is.
-    if ui.button(crate::localization::text("Scroll Into View")).clicked() {
+    if ui.action(crate::localization::text("Scroll Into View")).clicked() {
         let _ = app.run("view.scroll_into_view", json!({"track": id.0}));
     }
-    ui.separator();
+    ui.rule();
     ui.menu_button(crate::localization::text("Track Height"), |ui| {
         for h in TrackHeight::ALL {
-            if ui.button(crate::localization::text(h.label())).clicked() {
+            if ui.action(crate::localization::text(h.label())).clicked() {
                 let own: Vec<TrackId> = selection.iter().map(|&t| TrackId(t)).collect();
                 let tracks = height_targets(app.engine.session(), ui.input(|i| i.modifiers), &own);
                 let _ = app.run("track.height", json!({"tracks": tracks, "height": h.label()}));

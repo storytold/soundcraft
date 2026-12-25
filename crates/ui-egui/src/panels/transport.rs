@@ -1,4 +1,5 @@
 use super::{Align2, Rect, Sense, SoundApp, Tokens, json, mono, pos2, vec2};
+use crate::controls::EditorUi as _;
 
 pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
     // craft-ui's tool bar holds each row of buttons: the toolbar role and a name for assistive technology. It lies flat
@@ -42,7 +43,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                     if cmd == "transport.record"
                         && let Some(why) = app.record_hint()
                     {
-                        egui::Tooltip::for_widget(&resp).show(|ui| ui.label(why));
+                        egui::Tooltip::for_widget(&resp).show(|ui| ui.caption(why));
                     }
                     // Rewind and Fast Forward act once when let go, even after a long hold.
                     let acts = if matches!(cmd, "transport.rewind" | "transport.fast_forward") {
@@ -68,30 +69,30 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
             let s = app.engine.session();
             let fmt = |x: i64| s.format_position(x, s.edit.main_counter);
             if flags.contains("view.transport.counters") || expanded || flags.is_empty() {
-                ui.label(egui::RichText::new(fmt(app.engine.counter_position())).font(mono(20.0)).color(t.counter_text));
+                ui.caption(egui::RichText::new(fmt(app.engine.counter_position())).font(mono(20.0)).color(t.counter_text));
             }
             if expanded {
                 let e = s.edit.clone();
                 egui::Grid::new("tx_exp").num_columns(4).show(ui, |ui| {
-                    ui.label(crate::localization::text("Start"));
-                    ui.label(egui::RichText::new(fmt(e.selection.start)).font(mono(11.0)));
-                    ui.label(crate::localization::text("Pre-roll"));
-                    ui.label(
+                    ui.caption(crate::localization::text("Start"));
+                    ui.caption(egui::RichText::new(fmt(e.selection.start)).font(mono(11.0)));
+                    ui.caption(crate::localization::text("Pre-roll"));
+                    ui.caption(
                         egui::RichText::new(crate::localized_format!("{seconds:.2} s", seconds = s.sample_rate.seconds(e.pre_roll))).font(mono(11.0)),
                     );
                     ui.end_row();
-                    ui.label(crate::localization::text("End"));
-                    ui.label(egui::RichText::new(fmt(e.selection.end)).font(mono(11.0)));
-                    ui.label(crate::localization::text("Post-roll"));
-                    ui.label(
+                    ui.caption(crate::localization::text("End"));
+                    ui.caption(egui::RichText::new(fmt(e.selection.end)).font(mono(11.0)));
+                    ui.caption(crate::localization::text("Post-roll"));
+                    ui.caption(
                         egui::RichText::new(crate::localized_format!("{seconds:.2} s", seconds = s.sample_rate.seconds(e.post_roll)))
                             .font(mono(11.0)),
                     );
                     ui.end_row();
-                    ui.label(crate::localization::text("Length"));
+                    ui.caption(crate::localization::text("Length"));
                     let length =
                         soundcraft_time::format_length(e.selection.start, e.selection.len(), e.main_counter, s.sample_rate, &s.tempo, s.frame_rate);
-                    ui.label(egui::RichText::new(length).font(mono(11.0)));
+                    ui.caption(egui::RichText::new(length).font(mono(11.0)));
                     ui.end_row();
                 });
             }
@@ -108,7 +109,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                         ("Loop Rec", loop_rec, "options.loop_record"),
                         ("Pre/Post", prepost, "options.pre_post_roll"),
                     ] {
-                        if ui.selectable_label(on, crate::localization::text(label)).clicked() {
+                        if ui.choice(on, crate::localization::text(label)).clicked() {
                             let _ = app.run(cmd, json!({}));
                         }
                     }
@@ -116,7 +117,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                 let tick = app.engine.session().tempo.samples_to_ticks(app.position(), app.engine.session().sample_rate);
                 let bpm = app.engine.session().tempo.tempo_at_tick(tick);
                 let m = app.engine.session().tempo.meter_at_tick(tick);
-                ui.label(
+                ui.caption(
                     egui::RichText::new(crate::localized_format!("♩ = {bpm:.2}   {n}/{d}", bpm = bpm, n = m.numerator, d = m.denominator))
                         .font(mono(12.0))
                         .color(t.counter_text),

@@ -6,6 +6,7 @@ use super::Roll;
 use super::properties;
 use super::range::{self, RangeAction};
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::shortcuts::{Clip, mods_match, note_clipboard_chord};
 use egui::Ui;
 use serde_json::{Value, json};
@@ -278,7 +279,7 @@ pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid:
     }
     let shown = popup.at_position(at).show(|ui| {
         let mut item = |ui: &mut Ui, enabled: bool, label: &str, key: &str, action: Action| {
-            let mut button = egui::Button::new(label);
+            let mut button = crate::controls::Action::new(label);
             if !key.is_empty() {
                 let command = if ui.ctx().os() == egui::os::OperatingSystem::Mac { "⌘" } else { "Ctrl+" };
                 button = button.shortcut_text(format!("{command}{key}"));
@@ -293,12 +294,12 @@ pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid:
         item(ui, copied, crate::localization::text("Paste Here"), "V", Action::Paste(paste_tick(g, at.x)));
         item(ui, selected, crate::localization::text("Duplicate"), "D", Action::Duplicate);
         item(ui, selected, crate::localization::text("Delete"), "", Action::Delete);
-        ui.separator();
+        ui.rule();
         item(ui, selected, crate::localization::text("Split Here"), "E", Action::SplitAt(split_tick(g, at)));
         item(ui, selected, crate::localization::text("Split on Grid"), "", Action::SplitOnGrid);
         item(ui, selected, crate::localization::text("Join Notes"), "H", Action::Join);
         item(ui, selected, crate::localization::text("Fix Overlaps"), "", Action::FixOverlaps);
-        ui.separator();
+        ui.rule();
         ui.menu_button(crate::localization::text("Time Range"), |ui| {
             let here = Action::Range(RangeAction::Start(paste_tick(g, at.x)));
             item(ui, true, crate::localization::text("Start Range Here"), "", here);

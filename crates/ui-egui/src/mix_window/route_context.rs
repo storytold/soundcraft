@@ -2,6 +2,7 @@
 //! path the selector shows, and select or show the tracks using it. Each entry runs a command.
 
 use super::{SoundApp, TrackId, Ui, json};
+use crate::controls::EditorUi as _;
 use egui::{Key, Modifiers, Popup, PopupCloseBehavior, Pos2, SetOpenCommand};
 use soundcraft_engine::cmd::{PathRef, path_view};
 
@@ -136,7 +137,7 @@ fn mark_chosen(ui: &Ui, origin: egui::Id) {
 fn path_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, focus_first: bool, origin: egui::Id) {
     let paths = PathActions::of(app, id, input);
     let used = paths.path.is_some() && paths.users > 0;
-    let rename = ui.add_enabled(paths.rename.is_some(), egui::Button::new(crate::localization::text("Rename…")));
+    let rename = ui.add_enabled(paths.rename.is_some(), crate::controls::Action::new(crate::localization::text("Rename…")));
     // A disabled entry cannot take focus: the first enabled one does.
     if focus_first && paths.rename.is_some() {
         rename.request_focus();
@@ -148,7 +149,7 @@ fn path_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, focus_fi
         mark_chosen(ui, origin);
         ui.close();
     }
-    ui.separator();
+    ui.rule();
     let entries = [
         ("Select tracks using this path", "track.select_using_path", used),
         ("Show tracks using this path", "track.show_using_path", used && paths.show.0),
@@ -156,7 +157,7 @@ fn path_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, focus_fi
     ];
     let mut focus_next = focus_first && paths.rename.is_none();
     for (label, cmd, enabled) in entries {
-        let entry = ui.add_enabled(enabled, egui::Button::new(crate::localization::text(label)));
+        let entry = ui.add_enabled(enabled, crate::controls::Action::new(crate::localization::text(label)));
         if focus_next && enabled {
             entry.request_focus();
             focus_next = false;

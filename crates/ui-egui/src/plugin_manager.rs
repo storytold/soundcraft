@@ -8,6 +8,7 @@
 //! CLI and an agent can do the same. The list is read when the window opens and after a change, never every frame.
 
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Sense, Ui, vec2};
 use serde_json::{Value, json};
@@ -326,7 +327,7 @@ fn group<R>(ui: &mut Ui, t: &Tokens, title: &str, add: impl FnOnce(&mut Ui) -> R
         .show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-                ui.label(egui::RichText::new(crate::localization::text(title).to_uppercase()).font(bold(10.5)).color(t.text_dim));
+                ui.caption(egui::RichText::new(crate::localization::text(title).to_uppercase()).font(bold(10.5)).color(t.text_dim));
                 ui.horizontal(add).inner
             })
             .inner
@@ -537,14 +538,16 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
             }
         }
         let count = crate::localized_format!("{shown} of {total} plugins", shown = shown.len(), total = rows.len());
-        ui.label(egui::RichText::new(count).color(t.text_dim).font(regular(11.5)));
+        ui.caption(egui::RichText::new(count).color(t.text_dim).font(regular(11.5)));
     });
 
     // The live region: results and warnings are read out when they change.
-    let note = ui.label(egui::RichText::new(app.plugin_manager.note.as_str()).color(t.text_dim).font(regular(11.0)));
+    let note = ui.caption(egui::RichText::new(app.plugin_manager.note.as_str()).color(t.text_dim).font(regular(11.0)));
     ui.ctx().accesskit_node_builder(note.id, |node| node.set_live(egui::accesskit::Live::Polite));
     if !app.plugin_manager.saved {
-        ui.label(egui::RichText::new(crate::localization::text("Plugin settings are kept for this run only.")).color(t.text_dim).font(regular(11.0)));
+        ui.caption(
+            egui::RichText::new(crate::localization::text("Plugin settings are kept for this run only.")).color(t.text_dim).font(regular(11.0)),
+        );
     }
 
     let height = ui.available_height() - 30.0;
@@ -573,11 +576,12 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                 ui.set_width(ui.available_width());
                 let extra: Vec<(&str, &String)> = formats.iter().flat_map(|f| f.folders.iter().map(move |p| (f.format.as_str(), p))).collect();
                 if extra.is_empty() {
-                    ui.label(egui::RichText::new(crate::localization::text("Only the standard folders")).color(t.text_dim).font(regular(11.5)));
+                    ui.caption(egui::RichText::new(crate::localization::text("Only the standard folders")).color(t.text_dim).font(regular(11.5)));
                 }
                 for (format, path) in extra {
                     let folder = format!("{} · {path}", crate::localization::text(format_label(format)));
-                    let resp = ui.add(egui::Button::new(egui::RichText::new(format!("{folder}  ×")).font(regular(11.0)).color(t.text)).small());
+                    let resp =
+                        ui.add(crate::controls::Action::new(egui::RichText::new(format!("{folder}  ×")).font(regular(11.0)).color(t.text)).small());
                     // Named from its visible label, then what pressing it does.
                     let name = crate::localized_format!("{folder}, remove", folder = folder);
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
@@ -589,7 +593,7 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                     if app.services.pick_folder.is_some() {
                         for f in ["clap", "vst3"] {
                             let label = crate::localized_format!("{format} folder…", format = crate::localization::text(format_label(f)));
-                            if ui.button(label).clicked() {
+                            if ui.action(label).clicked() {
                                 asks.push(Ask::PickFolder(f.to_string()));
                                 ui.close();
                             }
@@ -597,12 +601,12 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                     } else {
                         let m = &mut app.plugin_manager;
                         let field =
-                            egui::TextEdit::singleline(&mut m.folder).hint_text(crate::localization::text("Folder to scan")).desired_width(260.0);
+                            crate::controls::Input::new(&mut m.folder).hint_text(crate::localization::text("Folder to scan")).desired_width(260.0);
                         crate::widgets::named_text_field(ui.add(field), crate::localization::text("Folder to scan"));
                         ui.horizontal(|ui| {
                             for f in ["clap", "vst3"] {
                                 let label = crate::localized_format!("Add for {format}", format = crate::localization::text(format_label(f)));
-                                if ui.add_enabled(!m.folder.trim().is_empty(), egui::Button::new(label)).clicked() {
+                                if ui.add_enabled(!m.folder.trim().is_empty(), crate::controls::Action::new(label)).clicked() {
                                     asks.push(Ask::AddFolder(f.to_string(), m.folder.trim().to_string()));
                                     ui.close();
                                 }
@@ -614,15 +618,16 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         });
         group(ui, t, "Scan", |ui| {
             if !SCAN_AVAILABLE {
-                ui.label(egui::RichText::new(crate::localization::text(SCAN_UNAVAILABLE)).color(t.text_dim).font(regular(11.0)));
+                ui.caption(egui::RichText::new(crate::localization::text(SCAN_UNAVAILABLE)).color(t.text_dim).font(regular(11.0)));
                 return;
             }
-            let primary = egui::Button::new(egui::RichText::new(crate::localization::text("Scan for new")).font(bold(12.0)).color(t.on_selection))
-                .fill(t.accent);
+            let primary =
+                crate::controls::Action::new(egui::RichText::new(crate::localization::text("Scan for new")).font(bold(12.0)).color(t.on_selection))
+                    .fill(t.accent);
             if ui.add(primary).on_hover_text(crate::localization::text("Read only plugin files that are new or changed")).clicked() {
                 asks.push(Ask::Scan(json!({"mode": "new"})));
             }
-            if ui.button(crate::localization::text("Rescan all")).on_hover_text(crate::localization::text("Read every plugin file again")).clicked() {
+            if ui.action(crate::localization::text("Rescan all")).on_hover_text(crate::localization::text("Read every plugin file again")).clicked() {
                 asks.push(Ask::Scan(json!({"mode": "all"})));
             }
         });
@@ -675,7 +680,7 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                         _ => "",
                     };
                     let label = format!("{}{arrow}", crate::localization::text(c.label()).to_uppercase());
-                    let resp = ui.add(egui::Button::new(egui::RichText::new(label).font(bold(10.5)).color(t.text_dim)).frame(false));
+                    let resp = ui.add(crate::controls::Action::new(egui::RichText::new(label).font(bold(10.5)).color(t.text_dim)).frame(false));
                     // Named from the column, as shown, then its order: pressing a header sorts by it.
                     let order = match (c == sort, descending) {
                         (true, false) => "sorted ascending",
@@ -694,7 +699,7 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                 });
             }
             header.col(|ui| {
-                ui.label(egui::RichText::new(crate::localization::text("Hide").to_uppercase()).font(bold(10.5)).color(t.text_dim));
+                ui.caption(egui::RichText::new(crate::localization::text("Hide").to_uppercase()).font(bold(10.5)).color(t.text_dim));
             });
             header.col(|_| {});
         })
@@ -704,25 +709,25 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                 let new = new_here.contains(&r.id) && r.status != "disabled";
                 let text = |s: &str| egui::RichText::new(s).font(regular(12.0)).color(t.text);
                 row.col(|ui| {
-                    ui.label(egui::RichText::new(crate::localization::text(format_label(&r.format))).font(bold(10.5)).color(t.text));
+                    ui.caption(egui::RichText::new(crate::localization::text(format_label(&r.format))).font(bold(10.5)).color(t.text));
                 });
                 row.col(|ui| {
-                    ui.label(text(&r.vendor));
+                    ui.caption(text(&r.vendor));
                 });
                 row.col(|ui| {
-                    ui.label(egui::RichText::new(&r.name).font(bold(12.0)).color(t.text)).on_hover_text(r.path.as_deref().unwrap_or_default());
+                    ui.caption(egui::RichText::new(&r.name).font(bold(12.0)).color(t.text)).on_hover_text(r.path.as_deref().unwrap_or_default());
                     if new {
-                        let badge = ui.label(
+                        let badge = ui.caption(
                             egui::RichText::new(crate::localization::text("NEW")).font(bold(9.5)).color(t.text_dark).background_color(t.meter_green),
                         );
                         badge.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, crate::localization::text("new")));
                     }
                 });
                 row.col(|ui| {
-                    ui.label(text(crate::localization::text(category_label(&r.category))));
+                    ui.caption(text(crate::localization::text(category_label(&r.category))));
                 });
                 row.col(|ui| {
-                    ui.label(text(&r.version));
+                    ui.caption(text(&r.version));
                 });
                 row.col(|ui| {
                     let (label, colour) = match r.status.as_str() {
@@ -732,9 +737,8 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                         _ if new => (crate::localization::text("New").to_string(), t.text),
                         _ => (crate::localization::text("Scanned").to_string(), t.text),
                     };
-                    let shown = egui::Label::new(egui::RichText::new(&label).font(regular(12.0)).color(colour));
-                    // (a label cut short would show its text in a second box of its own)
-                    ui.add(shown.show_tooltip_when_elided(false)).on_hover_text(&label);
+                    let shown = crate::controls::Caption::new(egui::RichText::new(&label).font(regular(12.0)).color(colour));
+                    ui.add(shown).on_hover_text(&label);
                 });
                 row.col(|ui| {
                     if r.is_failed() {
@@ -745,7 +749,7 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                     // Keyed by the plugin, not the row: a reread that moves rows never gives focus to another plugin's box.
                     // The id is set whole (not salted with the cell's, which carries the row number).
                     let id = egui::Id::unique(("soundcraft-plugin-manager-hide", &r.id));
-                    let resp = ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| ui.checkbox(&mut hidden, "")).inner;
+                    let resp = ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| crate::widgets::checkbox(ui, &mut hidden, "")).inner;
                     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, hidden, &name));
                     into_view(&resp);
                     if resp.changed() {
@@ -765,7 +769,7 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                     };
                     let name = crate::localized_format!("{action} {plugin}", action = crate::localization::text(label), plugin = r.name);
                     let id = egui::Id::unique(("soundcraft-plugin-manager-scan", &r.id));
-                    let resp = ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| ui.small_button(crate::localization::text(label))).inner;
+                    let resp = ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| ui.compact_action(crate::localization::text(label))).inner;
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
                     into_view(&resp);
                     if resp.clicked() {
