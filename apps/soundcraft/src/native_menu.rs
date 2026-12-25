@@ -16,7 +16,8 @@
 //! session. The items whose key the MIDI editor takes for its notes ([`shortcuts::midi_editor_takes_chord`]:
 //! ⌘C, ⌘X, ⌘V, ⌘D, ⌘E, ⌘H) stay enabled while it has notes for them, so that egui gets the key; a click on
 //! one still runs the session's command only when its own check passes. Copy also copies selected label
-//! text when the session has nothing to copy.
+//! text when the session has nothing to copy. While Preferences is open, the items whose key is ⌘1 to
+//! ⌘9 stay enabled too, so that its page switcher gets the key; a click on one does nothing there.
 //!
 //! Its unit tests are in `native_menu_tests.rs`: `tests/native_menu_appkit.rs` builds this file
 //! without libtest's harness, where test helpers here would be dead code.
@@ -452,6 +453,9 @@ impl NativeMenu {
             // The MIDI editor takes ⌘C, ⌘X, ⌘V, ⌘D, ⌘E and ⌘H for its notes, whatever the session's check
             // for the item says (Paste looks at the clips on the clipboard, not at copied notes).
             enabled |= entry.chord.is_some_and(|(modifiers, key)| shortcuts::midi_editor_takes_chord(app, key, modifiers, true));
+            // Preferences picks a page with ⌘1 to ⌘9: Window › Transport (⌘1) and the like are disabled
+            // while it is open, and AppKit would take those keys.
+            enabled |= entry.chord.is_some_and(|(modifiers, key)| soundcraft_ui_egui::preferences::takes_page_chord(app, key, modifiers, true));
             // Keyboard Shortcuts takes any key as a new shortcut, also that of an item disabled now.
             enabled |= app.ui.show_shortcuts && entry.chord.is_some();
             // (a click on it is ⌘C, so not once a person gave that to another command)
