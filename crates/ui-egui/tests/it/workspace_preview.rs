@@ -235,6 +235,44 @@ fn the_list_is_searched_and_sorted_by_what_the_files_say() {
     assert!(h.query_by_label("No file here has that in its name.").is_some());
 }
 
+/// Another file under the pointer at the second click of a double-click would be imported instead.
+#[test]
+fn the_list_stays_in_order_when_the_person_goes_on_after_a_script() {
+    use soundcraft_engine::file_access::{self, AutomationRoots};
+    let (mut h, dir) = workspace(4);
+    let short = craft_audio::AudioBuffer { sample_rate: 8_000, channels: vec![vec![0.0; 8_000]] };
+    let wav = craft_audio::encode(&short, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap();
+    std::fs::write(dir.path().join("Keys.wav"), wav).unwrap();
+    click(&mut h, Role::Button, "Length, not sorted");
+    let known = |h: &Harness<'_, SoundApp>, name: &str| {
+        h.get_by_role_and_label(Role::ListBoxOption, name).accesskit_node().description().is_some_and(|d| d.contains("8 k"))
+    };
+    let in_order = |h: &Harness<'_, SoundApp>| known(h, "Keys.wav") && known(h, "Bass.wav") && row_top(h, "Keys.wav") < row_top(h, "Bass.wav");
+    until(&mut h, in_order);
+    click(&mut h, Role::ListBoxOption, "Bass.wav");
+    until(&mut h, waveform_ready);
+    let agent = AutomationRoots::new(&[dir.path()], &[]).unwrap();
+    // The person's own script, an agent that may read this folder, and the script after the agent.
+    for (roots, reads_anew) in [(Some(AutomationRoots::local()), false), (agent, true), (Some(AutomationRoots::local()), false)] {
+        file_access::confine(roots.as_ref(), || h.state_mut().run("ui.set", serde_json::json!({"workspace_volume": -6.0}))).unwrap();
+        if reads_anew {
+            h.run_steps(1);
+            until(&mut h, |h| in_order(h) && waveform_ready(h));
+        }
+        for _ in 0..3 {
+            h.run_steps(1);
+            assert!(in_order(&h) && waveform_ready(&h), "after the script");
+        }
+        h.get_by_role_and_label(Role::ListBoxOption, "Keys.wav").click();
+        for _ in 0..3 {
+            h.run_steps(1);
+            assert!(in_order(&h), "after the person's click");
+        }
+        click(&mut h, Role::ListBoxOption, "Bass.wav");
+        until(&mut h, waveform_ready);
+    }
+}
+
 #[test]
 fn a_click_on_the_waveform_plays_from_there_and_the_keys_move_on() {
     let (mut h, _dir) = workspace(60);

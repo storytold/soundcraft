@@ -143,6 +143,15 @@ impl<T: FromFile> Reader<T> {
         other
     }
 
+    /// Reads on for someone who may read more, as `roots` say. What is known stays, but for the
+    /// files that could not be looked at before.
+    pub fn hand_over(&mut self, roots: &Roots) {
+        self.roots.clone_from(roots);
+        let mut s = self.shared.state();
+        s.known.retain(|_, (d, _)| d.stamp().is_some());
+        s.stamps.retain(|_, stamp| stamp.is_some());
+    }
+
     /// Gives up what is being read, until a folder is shown again.
     pub fn leave(&mut self) {
         self.show("", &None);

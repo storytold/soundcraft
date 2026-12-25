@@ -87,13 +87,27 @@ pub(super) fn window_id() -> egui::Id {
     egui::Id::unique("Workspace")
 }
 
-/// Notes what whoever acts now may read: what was read for another is dropped.
+/// Notes what whoever acts now may read. What was read for another is dropped, which puts the list
+/// out of its order for a moment, unless the newcomer may read all that the other could.
 fn adopt(w: &mut WorkspacePanel) {
     let roots = file_access::current();
-    if !same(&w.roots, &roots) {
-        w.roots = roots;
-        w.overview.leave();
+    let local = |r: &Roots| r.as_ref().is_some_and(|r| r.is_local());
+    // A script of the person's own (`--control`) reads for the person.
+    if same(&w.roots, &roots) || (local(&roots) && (w.roots.is_none() || local(&w.roots))) {
+        return;
     }
+    let before = std::mem::replace(&mut w.roots, roots);
+    let could_read = |path: &Path| before.as_ref().is_none_or(|r| r.check(path, file_access::Access::Read).is_ok());
+    let wider = w.roots.is_none() || local(&w.roots);
+    let dir = if w.dir.is_empty() { crate::dialogs::default_dir() } else { w.dir.clone() };
+    if wider && could_read(Path::new(&dir)) {
+        w.details.hand_over(&w.roots);
+        // (a link may lead out of the folder)
+        if w.selected.as_deref().is_none_or(could_read) {
+            return;
+        }
+    }
+    w.overview.leave();
 }
 
 /// Input on the window says who uses it, before it starts any reading: a scroll, a title or a key
@@ -213,7 +227,8 @@ fn choose(app: &mut SoundApp, path: &Path, is_dir: bool) {
     }
     stop(app);
     let w = &mut app.workspace;
-    (w.selected, w.folder, w.roots) = (Some(path.to_owned()), is_dir, file_access::current());
+    (w.selected, w.folder) = (Some(path.to_owned()), is_dir);
+    adopt(w);
     // Going through a folder downloads nothing: a file kept online is played by hand. The list may not know of
     // it yet, so the preview looks too.
     let online = app.workspace.details.get(path).is_some_and(|d| d.online());
