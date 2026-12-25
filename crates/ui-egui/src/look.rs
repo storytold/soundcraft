@@ -472,11 +472,17 @@ fn read_theme(path: &std::path::Path) -> Result<ThemeDef, String> {
 fn import(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     let path = path_param(p, "ui.theme.import")?;
     // An export that stopped partway over an old theme left it cut short, which never parses, and what it held beside
-    // it. A whole theme is read as it is.
-    let theme = read_theme(&path).or_else(|_| {
-        soundcraft_engine::io::recover_interrupted_save(&path).map_err(|e| e.to_string())?;
-        read_theme(&path)
-    })?;
+    // it. A whole theme is read as it is. If putting the old one back is refused (a file that may only be read), the
+    // error is still the one the file itself gave.
+    let theme = match read_theme(&path) {
+        Ok(theme) => theme,
+        Err(unread) => {
+            if soundcraft_engine::io::recover_interrupted_save(&path).is_err() {
+                return Err(unread);
+            }
+            read_theme(&path)?
+        }
+    };
     let look = look_of(&theme);
     let taken = look.dark.len() + look.light.len();
     app.ui.custom_look = look;

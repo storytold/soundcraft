@@ -145,8 +145,17 @@ pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: S
         serde_json::from_str(&text).map_err(|err| EngineError::BadParams(id.into(), format!("not a clip group file: {err}")))
     };
     // An export that stopped partway over an old group left it cut short, which never parses, and what it held beside
-    // it. A whole group is read as it is.
-    let mut file = read().or_else(|_| crate::io::recover_interrupted_save(path).and_then(|()| read()))?;
+    // it. A whole group is read as it is. If putting the old one back is refused (a file that may only be read), the
+    // error is still the one the file itself gave.
+    let mut file = match read() {
+        Ok(file) => file,
+        Err(unread) => {
+            if crate::io::recover_interrupted_save(path).is_err() {
+                return Err(unread);
+            }
+            read()?
+        }
+    };
     if file.format != FORMAT {
         return Err(EngineError::BadParams(id.into(), "not a SoundCraft clip group file".into()));
     }

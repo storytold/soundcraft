@@ -1234,6 +1234,44 @@ fn copy_new_bounce(source: &mut impl std::io::Read, path: &Path, len: u64) -> st
 mod bounce_publication_tests {
     use super::*;
 
+    /// An export that writes other files first learns beforehand what the in-place writer refuses:
+    /// a file it may not read, a copy beside it that is no copy of a save. Nothing is changed.
+    #[test]
+    fn the_in_place_check_refuses_what_the_writer_refuses_and_changes_nothing() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = dir.join("drums.scgrp");
+        std::fs::write(&path, "the old group").unwrap();
+        check_in_place_target(&path).unwrap();
+        let backup = saving_backup(&path);
+        // A copy that is whole is no reason to refuse; it stays for the save to settle.
+        let m = std::fs::metadata(&path).unwrap();
+        let record = encode_saving_copy(m.dev(), m.ino(), b"the old group", b"a new group");
+        std::fs::write(&backup, &record).unwrap();
+        check_in_place_target(&path).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), record);
+        // A file of the user's under that name, a folder, or a second name of the copy.
+        std::fs::write(&backup, "mine").unwrap();
+        assert!(check_in_place_target(&path).is_err());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"mine");
+        std::fs::remove_file(&backup).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        assert!(check_in_place_target(&path).is_err());
+        std::fs::remove_dir(&backup).unwrap();
+        std::fs::write(dir.join("other"), &record).unwrap();
+        std::fs::hard_link(dir.join("other"), &backup).unwrap();
+        assert!(check_in_place_target(&path).is_err());
+        std::fs::remove_file(&backup).unwrap();
+        // Written but not read: the writer opens the file for both.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        if std::fs::File::open(&path).is_err() {
+            assert!(check_in_place_target(&path).is_err());
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"the old group");
+    }
+
     #[test]
     fn fallback_only_for_unsupported_no_replace_operation() {
         use rustix::io::Errno;
@@ -2446,6 +2484,11 @@ pub(crate) fn check_export_target(path: &str) -> Result<()> {
     }
     let (path, replaced) = export_target(path)?;
     if replaced.is_some() {
+        // Where a file is replaced in place, what that refuses is checked: it needs the file open for
+        // reading and writing, and a copy an interrupted save left beside it to be a readable one.
+        #[cfg(all(unix, not(target_os = "linux")))]
+        check_in_place_target(&path)?;
+        #[cfg(not(all(unix, not(target_os = "linux"))))]
         Held::open(&path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
     }
     Ok(())
@@ -2881,6 +2924,38 @@ pub(crate) fn write_in_place(file: &Path, bytes: &[u8], write: impl Fn(&mut std:
     write_in_place_unread(file, bytes, write)
 }
 
+/// Opens `file` for [`write_in_place_unread`], which reads and writes it. As a file replaced whole
+/// is checked ([`Held`]): only this one regular file is written, never another name of it through
+/// a hard link (#1359).
+#[cfg(all(unix, any(test, not(target_os = "linux"))))]
+fn open_in_place(file: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt as _;
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(file)?;
+    let m = f.metadata()?;
+    if !m.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    if m.nlink() > 1 {
+        return Err(hard_link_export_error());
+    }
+    Ok(f)
+}
+
+/// Whether [`write_in_place_unread`] gets as far as writing `file`: what it refuses before it
+/// changes anything. Changes nothing, not even a copy an interrupted save left, which only a save
+/// puts back or removes.
+#[cfg(all(unix, any(test, not(target_os = "linux"))))]
+fn check_in_place_target(file: &Path) -> Result<()> {
+    open_in_place(file).map_err(|err| EngineError::Io(format!("{}: {err}", file.display())))?;
+    let backup = saving_backup(file);
+    if let Some(record) = saving_copy_record(&backup)?
+        && decode_saving_copy(&record).is_none()
+    {
+        return Err(EngineError::Io(format!("{}: {NOT_A_SAVING_COPY}", backup.display())));
+    }
+    Ok(())
+}
+
 /// [`write_in_place`] for a caller that only writes the file (an export): it need not be allowed
 /// to read it. The old contents are still read here to keep the copy, and go nowhere else.
 #[cfg(all(unix, any(test, not(target_os = "linux"))))]
@@ -2888,19 +2963,7 @@ fn write_in_place_unread(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs:
     use std::io::{Read as _, Seek as _, Write as _};
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", file.display()));
-    // As a file replaced whole is checked ([`Held`]): only this one regular file is written, never another
-    // name of it through a hard link (#1359).
-    let opened = std::fs::OpenOptions::new().read(true).write(true).open(file).and_then(|f| {
-        let m = f.metadata()?;
-        if !m.is_file() {
-            return Err(std::io::Error::other("not a regular file"));
-        }
-        if m.nlink() > 1 {
-            return Err(hard_link_export_error());
-        }
-        Ok(f)
-    });
-    let target = opened.map_err(|err| failed(&err))?;
+    let target = open_in_place(file).map_err(|err| failed(&err))?;
     // A save already writing this file is waited for by nobody: this one is refused. Where the file
     // system has no locks, the length set after the write still leaves no older bytes behind.
     if let Err(std::fs::TryLockError::WouldBlock) = target.try_lock() {
@@ -2925,8 +2988,9 @@ fn write_in_place_unread(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs:
         match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&name) {
             Ok(mut copy) => {
                 // The copy only takes the name a reopen looks for once it is whole and synced. A
-                // rename works on every file system a save can write to, unlike a hard link; any
-                // copy that was there was put back or dropped above.
+                // rename works on every file system a save can write to, unlike a hard link; a copy
+                // that was there was put back or dropped above, or belongs to a file that holds
+                // something else now, and this one takes its place.
                 let kept = copy.write_all(&record).and_then(|()| copy.sync_all()).and_then(|()| std::fs::rename(&name, &backup));
                 if kept.is_err() {
                     let _ = std::fs::remove_file(&name);
@@ -3075,6 +3139,29 @@ fn discard_saving_copy(_file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Why a file under a copy's name is refused when it is not a copy [`write_in_place`] kept.
+#[cfg(unix)]
+const NOT_A_SAVING_COPY: &str = "not a copy this SoundCraft kept while saving; move it away to save again";
+
+/// What is in the file `backup`, a copy's name: `None` when nothing is there. Refused, as a save is,
+/// when it is not a single regular file this user may read. Changes nothing.
+#[cfg(unix)]
+fn saving_copy_record(backup: &Path) -> Result<Option<Vec<u8>>> {
+    use std::os::unix::fs::MetadataExt as _;
+    let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", backup.display()));
+    let held = match std::fs::symlink_metadata(backup) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(failed(&err)),
+    };
+    // Only a plain file this save made is trusted, never a link planted under its name.
+    if !held.is_file() || held.nlink() > 1 {
+        return Err(failed(&"left by an interrupted save, but not a single regular file; move it away to save again"));
+    }
+    crate::file_access::check_read(backup).map_err(EngineError::Io)?;
+    std::fs::read(backup).map(Some).map_err(|err| failed(&err))
+}
+
 /// With `target`, the opened `file`, locked: if a copy [`write_in_place`] kept is beside it, and
 /// the file is still the one it was made for and holds the start of a version, writes the old
 /// contents back and syncs them. The copy is removed, but not after a refusal, nor beside a file
@@ -3085,19 +3172,9 @@ fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> 
     use std::os::unix::fs::MetadataExt as _;
     let backup = saving_backup(file);
     let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", backup.display()));
-    let held = match std::fs::symlink_metadata(&backup) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(failed(&err)),
-    };
-    // Only a plain file this save made is trusted, never a link planted under its name.
-    if !held.is_file() || held.nlink() > 1 {
-        return Err(failed(&"left by an interrupted save, but not a single regular file; move it away to save again"));
-    }
-    crate::file_access::check_read(&backup).map_err(EngineError::Io)?;
-    let record = std::fs::read(&backup).map_err(|err| failed(&err))?;
+    let Some(record) = saving_copy_record(&backup)? else { return Ok(()) };
     let Some((dev, ino, old, new)) = decode_saving_copy(&record) else {
-        return Err(failed(&"not a copy this SoundCraft kept while saving; move it away to save again"));
+        return Err(failed(&NOT_A_SAVING_COPY));
     };
     let drop_copy = || {
         std::fs::remove_file(&backup).map_err(|err| failed(&err))?;
