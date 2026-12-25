@@ -39,6 +39,8 @@ const RING: usize = 65_536;
 /// partitions are longer.
 const FADE: usize = 4096;
 const MAX_PREDELAY_MS: f32 = 250.0;
+/// Another pre-delay is reached with a crossfade of this many samples.
+const XFADE: usize = 256;
 /// A longer response is cut to this length.
 pub const MAX_IMPULSE_SECONDS: f32 = 30.0;
 /// In a session at a higher rate a response plays as loud as it does at this one.
@@ -205,6 +207,42 @@ fn steps_by(parts: usize, slots: usize, tick: usize) -> usize {
     if tick >= slots { parts + 1 } else { (parts * tick).div_ceil(slots.max(1)).min(parts) }
 }
 
+/// The pre-delay that sounds, in whole samples. It moves to another one with a crossfade: a jump
+/// would click, and a glide would bend the pitch of the reverb.
+#[derive(Default)]
+struct PreDelay {
+    /// `None` until something plays: a reverb starts at its pre-delay, whenever that was set.
+    now: Option<usize>,
+    /// Where the crossfade under way leads, and how many samples of it are left.
+    next: usize,
+    left: usize,
+}
+
+impl PreDelay {
+    /// Heads for `wanted`. A crossfade under way ends first: leading it elsewhere would click.
+    fn aim(&mut self, wanted: usize) {
+        let now = *self.now.get_or_insert(wanted);
+        if self.left == 0 && now != wanted {
+            (self.next, self.left) = (wanted, XFADE);
+        }
+    }
+
+    /// The longest pre-delay that sounds now.
+    fn longest(&self) -> usize {
+        self.now.unwrap_or(0).max(if self.left > 0 { self.next } else { 0 })
+    }
+
+    /// `n` samples have played, no more than were left of a crossfade under way.
+    fn advance(&mut self, n: usize) {
+        if self.left > 0 {
+            self.left = self.left.saturating_sub(n);
+            if self.left == 0 {
+                self.now = Some(self.next);
+            }
+        }
+    }
+}
+
 /// One channel's convolution with one channel of the response.
 #[derive(Default)]
 struct Lane {
@@ -231,6 +269,20 @@ impl Lane {
         }
         self.stages.iter_mut().for_each(Stage::clear);
         (self.at, self.pos, self.now, self.pre_at) = (0, 0, 0, 0);
+    }
+
+    /// Takes the reverb's next sample into the pre-delay.
+    fn push(&mut self, wet: f32) {
+        self.pre_at = (self.pre_at + 1) % self.pre.len().max(1);
+        if let Some(slot) = self.pre.get_mut(self.pre_at) {
+            *slot = wet;
+        }
+    }
+
+    /// The reverb as it was `delay` samples before the one taken last.
+    fn late(&self, delay: usize) -> f32 {
+        let len = self.pre.len().max(1);
+        self.pre.get((self.pre_at + len - delay.min(len - 1)) % len).copied().unwrap_or(0.0)
     }
 
     /// The short block is full: every stage takes it and does its share of work.
@@ -284,6 +336,7 @@ pub struct ConvolutionReverb {
     lanes: Vec<Lane>,
     /// One for each of [`STAGES`].
     transforms: Vec<Transform>,
+    pre: PreDelay,
     mix: Smoother,
     gain: Smoother,
     ramp: [(f32, f32); RAMP],
@@ -307,6 +360,7 @@ impl ConvolutionReverb {
             frames: 0,
             lanes: Vec::new(),
             transforms: STAGES.iter().map(|(size, ..)| Transform::new(&mut planner, *size)).collect(),
+            pre: PreDelay::default(),
             mix: Smoother::new(0.0),
             gain: Smoother::new(1.0),
             ramp: [(0.0, 0.0); RAMP],
@@ -401,6 +455,7 @@ impl ConvolutionReverb {
             });
         }
         self.lanes = lanes;
+        self.pre = PreDelay::default();
     }
 }
 
@@ -484,6 +539,7 @@ impl Plugin for ConvolutionReverb {
 
     fn reset(&mut self) {
         self.lanes.iter_mut().for_each(Lane::clear);
+        self.pre = PreDelay::default();
         self.mix.snap();
         self.gain.snap();
     }
@@ -503,17 +559,20 @@ impl Plugin for ConvolutionReverb {
             return;
         }
         let frames = frames_in(io, frames, ch);
-        let delay = self.pre_delay();
+        let wanted = self.pre_delay();
         let heard = self.heard();
         let mut done = 0;
         while done < frames {
-            let n = (frames - done).min(RAMP);
+            self.pre.aim(wanted);
+            let PreDelay { now, next, left } = self.pre;
+            let delay = now.unwrap_or(wanted);
+            let n = (frames - done).min(RAMP).min(if left > 0 { left } else { RAMP });
             for slot in self.ramp.iter_mut().take(n) {
                 *slot = (self.mix.next(), self.gain.next());
             }
             for (lane, buf) in self.lanes.iter_mut().zip(io.iter_mut()).take(ch) {
                 let Some(stretch) = buf.get_mut(done..done + n) else { continue };
-                for (x, (mix, gain)) in stretch.iter_mut().zip(self.ramp) {
+                for (i, (x, (mix, gain))) in stretch.iter_mut().zip(self.ramp).enumerate() {
                     let dry = if x.is_finite() { *x } else { 0.0 };
                     // The newest BLOCK samples, oldest first, against the head, last tap first.
                     for at in [lane.at, lane.at + BLOCK] {
@@ -535,21 +594,23 @@ impl Plugin for ConvolutionReverb {
                     if lane.pos == BLOCK {
                         lane.tick(&mut self.transforms, heard);
                     }
-                    let len = lane.pre.len().max(1);
-                    if let Some(slot) = lane.pre.get_mut(lane.pre_at) {
-                        *slot = wet;
+                    lane.push(wet);
+                    let mut wet = lane.late(delay);
+                    if left > 0 {
+                        let t = 1.0 - (left - i) as f32 / XFADE as f32;
+                        wet = wet * (1.0 - t) + lane.late(next) * t;
                     }
-                    let wet = lane.pre.get((lane.pre_at + len - delay.min(len - 1)) % len).copied().unwrap_or(0.0);
-                    lane.pre_at = (lane.pre_at + 1) % len;
                     *x = dry * (1.0 - mix) + wet * gain * mix;
                 }
             }
+            self.pre.advance(n);
             done += n;
         }
     }
 
     fn tail_samples(&self) -> usize {
-        if self.lanes.is_empty() { 0 } else { self.pre_delay() + self.played() }
+        // While the pre-delay moves, the ones on the way still sound.
+        if self.lanes.is_empty() { 0 } else { self.pre_delay().max(self.pre.longest()) + self.played() }
     }
 }
 
@@ -784,6 +845,61 @@ mod tests {
         assert!(rms(&y[..4096]) > 1e-3, "the part that is kept sounds");
         assert_eq!(rms(&y[2 * 4096 + 512..]), 0.0, "the part that is cut does not");
         assert!(r.tail_samples() <= 2 * 4096 + 512, "{}", r.tail_samples());
+    }
+
+    #[test]
+    fn a_pre_delay_that_moves_does_not_click() {
+        let tone: Vec<f32> = (0..96_000).map(|i| 0.5 * (std::f32::consts::TAU * 220.0 * i as f32 / 48_000.0).sin()).collect();
+        let steepest = |x: &[f32]| x.windows(2).fold(0.0_f32, |m, w| m.max((w[1] - w[0]).abs()));
+        // In one go to where the tone is half a wave further on, and a little at every block for a second.
+        for (step, block) in [(102.27, 512), (0.14, 64), (1.1, 512), (2.2, 1024)] {
+            let mut r = reverb(vec![vec![1.0]], 48_000.0, 1);
+            let (mut y, mut ms) = (Vec::new(), 0.0_f32);
+            for (i, x) in tone.chunks(block).enumerate() {
+                if i * block >= 24_000 {
+                    ms = (ms + step).min(102.27);
+                }
+                r.set_param("pre_delay", ms);
+                y.extend(run(&mut r, &[x.to_vec()], block).remove(0));
+            }
+            assert!(steepest(&y) < 2.0 * steepest(&tone), "steps of {step} ms: {} in a tone that moves by {}", steepest(&y), steepest(&tone));
+            let late = (ms * 48.0) as usize;
+            close(&y[84_000..], &tone[84_000 - late..96_000 - late], 1e-4);
+        }
+    }
+
+    /// Whichever way the pre-delay moves, and wherever its crossfades are, nothing sounds after the tail.
+    #[test]
+    fn the_tail_covers_a_pre_delay_that_moves() {
+        for steps in [&[10.0, 0.0][..], &[0.0, 10.0], &[0.0, 10.0, 0.0]] {
+            for wait in [1, 100, 255, 256, 257] {
+                let mut r = reverb(vec![vec![1.0]], 48_000.0, 1);
+                r.set_param("pre_delay", steps[0]);
+                run(&mut r, &[vec![1.0; 1024]], 512);
+                for ms in &steps[1..] {
+                    r.set_param("pre_delay", *ms);
+                    run(&mut r, &[vec![1.0; wait]], 512);
+                }
+                let tail = r.tail_samples();
+                let after = run(&mut r, &[vec![0.0; 4096]], 512).remove(0);
+                let last = after.iter().rposition(|v| *v != 0.0).map_or(0, |at| at + 1);
+                assert!(last <= tail, "{steps:?} ms, {wait} samples each: heard for {last}, tail {tail}");
+            }
+        }
+    }
+
+    /// The mixer sends the settings after the reset: a bounce that starts with a sound has its reverb where it belongs.
+    #[test]
+    fn a_pre_delay_set_before_anything_plays_is_there_at_once() {
+        let mut r = reverb(vec![vec![1.0]], 48_000.0, 1);
+        let mut x = vec![0.0; 1000];
+        x[0] = 1.0;
+        run(&mut r, std::slice::from_ref(&x), 512);
+        r.reset();
+        r.set_param("pre_delay", 10.0);
+        let mut want = vec![0.0; 1000];
+        want[480] = 1.0;
+        close(&run(&mut r, &[x], 512).remove(0), &want, 1e-4);
     }
 
     #[test]
