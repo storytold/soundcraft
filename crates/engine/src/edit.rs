@@ -256,8 +256,22 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
     pl.sort();
     s.auto_names = schemes;
     let count = pieces.len();
+    share_tempo(s, &pieces);
     crate::clip_effects::share(s, pieces);
     count
+}
+
+/// Gives each new piece, the second of a pair, the tempo that Conform to Tempo recorded for the clip it was cut from.
+/// Not for a warped clip: its audio was rendered at another speed, and only the clip itself can go back to the original.
+fn share_tempo(s: &mut Session, pieces: &[(ClipId, ClipId)]) {
+    for (clip, piece) in pieces {
+        if s.edit.values.contains_key(&format!("elastic.{}.src", clip.0)) {
+            continue;
+        }
+        if let Some(bpm) = s.edit.values.get(&format!("clip.bpm.{}", clip.0)).copied() {
+            s.edit.values.insert(format!("clip.bpm.{}", piece.0), bpm);
+        }
+    }
 }
 
 /// Split every audio clip on a track's active playlist at each of `points`, except time- or
@@ -314,6 +328,7 @@ fn split_at_points(s: &mut Session, track: TrackId, points: &[Samples], skip: im
     }
     pl.clips = out;
     pl.sort();
+    share_tempo(s, &pieces);
     crate::clip_effects::share(s, pieces);
     n_split
 }
@@ -634,7 +649,10 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
             }
         }
     }
-    merged.sort();
+    // Not `Sequence::sort`: notes that start together on one pitch keep their order, as in `cmd::midi::sort_tracked`.
+    merged.notes.sort_by_key(|n| (n.start, n.pitch));
+    merged.ctrls.sort_by_key(|c| c.tick);
+    merged.sysex.sort_by_key(|e| e.tick);
     let id = s.new_clip_id();
     place_clip(s, track, Clip::midi(id, name, range.start, range.len(), merged));
     true
@@ -1323,7 +1341,13 @@ fn heal_pair(
         return Err("looped");
     }
     // Pieces of one clip have the same Clip Effects, and so does the clip they are joined to.
-    if crate::ClipEffects::of(s, a.id) != crate::ClipEffects::of(s, b.id) || has_heal_metadata(s, a.id) || has_heal_metadata(s, b.id) {
+    // The same goes for the tempo that Conform to Tempo recorded.
+    let tempo = |c: &Clip| s.edit.values.get(&format!("clip.bpm.{}", c.id.0));
+    if crate::ClipEffects::of(s, a.id) != crate::ClipEffects::of(s, b.id)
+        || tempo(a) != tempo(b)
+        || has_heal_metadata(s, a.id)
+        || has_heal_metadata(s, b.id)
+    {
         return Err("clip_metadata");
     }
     Ok((length, parent))
@@ -1332,7 +1356,7 @@ fn heal_pair(
 fn has_heal_metadata(s: &Session, id: ClipId) -> bool {
     let has_prefix = |prefix: String| s.edit.values.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(&prefix));
     has_prefix(format!("elastic.{}.", id.0))
-        || ["pitch", "bpm", "len0"].iter().any(|key| s.edit.values.contains_key(&format!("clip.{key}.{}", id.0)))
+        || ["pitch", "len0"].iter().any(|key| s.edit.values.contains_key(&format!("clip.{key}.{}", id.0)))
         || s.midi_originals.contains_key(&id.0)
 }
 
@@ -2031,7 +2055,9 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
         let (Some(a), Some(b)) = (pl.clips.get(i).cloned(), pl.clips.get(i + 1).cloned()) else { continue };
         let boundary = a.end();
         if b.start == boundary && range.start < boundary && range.end > boundary {
-            let before = boundary - range.start.max(a.start);
+            // `b` keeps starting after `a`: clips with the same start have no order between them, and
+            // the crossfade could then be taken for its reverse.
+            let before = boundary - range.start.max(a.start + 1);
             let after = range.end.min(b.end()) - boundary;
             let a_handle = handles(&a).0;
             let b_handle = handles(&b).1;
@@ -2104,7 +2130,8 @@ pub fn delete_fades(s: &mut Session, track: TrackId, range: Range) -> usize {
         }
     }
     // Overlapping (crossfaded) neighbours in the range are trimmed back to the midpoint; other overlaps stay as they are.
-    pl.sort();
+    // Of two that start together, the one that ends first is the earlier one.
+    pl.clips.sort_by_key(|c| (c.start, c.end(), c.id.0));
     for i in 0..pl.clips.len().saturating_sub(1) {
         let (Some(a_end), Some(b_start)) = (pl.clips.get(i).map(Clip::end), pl.clips.get(i + 1).map(|c| c.start)) else { continue };
         let in_range = pl.clips.get(i).is_some_and(|a| touched.contains(&a.id)) || pl.clips.get(i + 1).is_some_and(|b| touched.contains(&b.id));
