@@ -319,6 +319,31 @@ fn pitch_shifter_moves_pitch() {
 }
 
 #[test]
+fn a_pitch_shifter_back_at_no_shift_plays_the_sound_as_it_was() {
+    let mut rng = 1u32;
+    let noise: Vec<f32> = (0..96_000)
+        .map(|_| {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (rng >> 16) as f32 / 65_536.0 - 0.5
+        })
+        .collect();
+    // Shifted for different times, so that the read heads stop in different places.
+    for shifted in [20, 31, 43] {
+        let mut p = prepared("pitch_shifter");
+        p.reset();
+        p.set_param("semitones", 2.0);
+        let first = shifted * BLOCK;
+        let mut out = run(p.as_mut(), &[noise[..first].to_vec()]).remove(0);
+        p.set_param("semitones", 0.0);
+        out.extend(run(p.as_mut(), &[noise[first..].to_vec()]).remove(0));
+        let late = p.latency();
+        assert!(out[72_000..96_000].iter().all(|s| s.is_finite()), "after {shifted} blocks: not a number in the output");
+        let off = (72_000..96_000).fold(0.0f32, |m, i| m.max((out[i] - noise[i - late]).abs()));
+        assert!(off < 1e-4, "after {shifted} blocks: {off} off");
+    }
+}
+
+#[test]
 fn reverb_has_tail_and_decays() {
     for id in ["room_reverb", "plate_reverb"] {
         let mut p = prepared(id);
@@ -335,6 +360,59 @@ fn reverb_has_tail_and_decays() {
         assert!(p.tail_samples() > 48_000);
         // Stereo decorrelation.
         assert!(out[0][2400..4800] != out[1][2400..4800]);
+    }
+}
+
+/// What `id` plays of a tone while `param` moves from 0 to its top in one go, at a block size.
+fn moved_at_once(id: &str, param: &str, block: usize) -> Vec<f32> {
+    let mut p = create(id).unwrap();
+    p.prepare(SR, block, 1);
+    p.set_param("mix", 100.0);
+    p.set_param(param, 0.0);
+    p.reset();
+    let tone = sine(220.0, 0.5, 48_000);
+    let mut out = Vec::new();
+    for (i, x) in tone.chunks(block).enumerate() {
+        if i * block == 24_576 {
+            p.set_param(param, 100.0);
+        }
+        let mut io = vec![x.to_vec()];
+        p.process(&mut io, x.len());
+        out.extend_from_slice(&io[0]);
+    }
+    out
+}
+
+#[test]
+fn a_reverb_size_that_moves_sounds_the_same_at_every_block_size() {
+    for id in ["room_reverb", "plate_reverb"] {
+        let (short, long) = (moved_at_once(id, "size", 64), moved_at_once(id, "size", 1024));
+        let apart = short.iter().zip(&long).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(apart < 1e-3 * peak(&short), "{id}: {apart} apart");
+    }
+}
+
+/// A bounce glides to the Size, Play starts at it. After the glide both are the same reverb.
+#[test]
+fn a_reverb_reaches_the_size_that_is_set() {
+    for id in ["room_reverb", "plate_reverb"] {
+        for rate in [48_000usize, 96_000, 192_000] {
+            let click = |glide: bool| {
+                let mut p = create(id).unwrap();
+                p.prepare(rate as f32, BLOCK, 2);
+                p.set_param("size", 100.0);
+                if !glide {
+                    p.reset();
+                }
+                // Nothing until the glide is over, then a click.
+                let mut x = vec![0.0; 6 * rate];
+                x[4 * rate] = 1.0;
+                run(p.as_mut(), &[x.clone(), x]).remove(0)
+            };
+            let (bounce, play) = (click(true), click(false));
+            let apart = bounce.iter().zip(&play).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(apart < 1e-3 * peak(&play[4 * rate + 100..]), "{id} at {rate} Hz: {apart} apart");
+        }
     }
 }
 
@@ -396,6 +474,38 @@ fn time_shift_delays() {
     x[10] = 1.0;
     let out = run(p.as_mut(), &[x]);
     assert_eq!(out[0][133], 1.0);
+}
+
+#[test]
+fn a_time_shift_tail_covers_a_delay_still_fading_in() {
+    let mut p = create("time_shift").unwrap();
+    p.prepare(SR, 64, 1);
+    p.set_param("delay_ms", 100.0);
+    let mut io = vec![vec![0.0f32; 64]];
+    p.process(&mut io, 64);
+    // The delay is back at zero before the crossfade to 100 ms has ended.
+    p.set_param("delay_ms", 0.0);
+    assert!(p.tail_samples() >= (100.0 * SR / 1000.0) as usize);
+}
+
+#[test]
+fn a_moving_time_shift_does_not_step() {
+    let mut p = create("time_shift").unwrap();
+    p.prepare(SR, 64, 1);
+    let tone = sine(100.0, 0.5, 48_000);
+    let mut out = Vec::new();
+    for (i, block) in tone.chunks(64).enumerate() {
+        // The delay grows for half a second, a little at every block.
+        p.set_param("delay_ms", 100.0 + i.min(375) as f32 * 0.5);
+        let mut io = vec![block.to_vec()];
+        p.process(&mut io, block.len());
+        out.extend_from_slice(&io[0]);
+    }
+    let steepest = |x: &[f32]| x.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+    assert!(steepest(&out[10_000..]) < 3.0 * steepest(&tone), "a step of {} in a tone that moves by {}", steepest(&out[10_000..]), steepest(&tone));
+    // It ends at the delay that was set last.
+    let delay = ((100.0 + 187.5) * SR / 1000.0) as usize;
+    assert!((40_000..48_000).all(|i| (out[i] - tone[i - delay]).abs() < 1e-6));
 }
 
 #[test]
