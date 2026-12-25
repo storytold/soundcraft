@@ -15,7 +15,9 @@ workspace = true
 asio = ["soundcraft-playback/asio"]
 
 [dependencies]
+soundcraft-dsp.workspace = true
 soundcraft-engine.workspace = true
+craft-atomic.workspace = true
 craft-audio.workspace = true
 craft-nightly.workspace = true
 soundcraft-ui-egui.workspace = true
@@ -31,11 +33,11 @@ log.workspace = true
 chrono.workspace = true
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))'.dependencies]
-winit = { version = "0.30", default-features = false, features = ["x11"] }
+winit = { version = "0.30", default-features = false, features = ["x11", "rwh_06"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Preserve X11 fallback while enabling font-free Wayland client-side controls.
-winit = { version = "0.30", default-features = false, features = ["x11", "wayland-csd-adwaita-notitle"] }
+winit = { version = "0.30", default-features = false, features = ["x11", "rwh_06", "wayland-csd-adwaita-notitle"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rfd.workspace = true
@@ -43,6 +45,10 @@ rfd.workspace = true
 craft-control = { workspace = true, features = ["agents"] }
 # The control channel's sign-in (the challenge handshake and its deadline).
 craft-automation.workspace = true
+
+[dev-dependencies]
+# The start-up check looks at the window's picture (examples/smoke.rs).
+image.workspace = true
 
 [build-dependencies]
 # Icon + VERSIONINFO for soundcraft.exe; build.rs only uses it when the target is Windows.
@@ -54,9 +60,19 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 pollster = "1"
 muda = { version = "0.21.2", default-features = false }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSEvent", "NSPasteboard", "NSResponder", "NSScreen"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
 
 [target.'cfg(windows)'.dependencies]
 craft-update = { workspace = true }
 # The Nightly flavor's explicit taskbar identity (process_identity.rs); stable sets none.
 winsafe = { version = "0.0.29", features = ["user", "shell"] }
+
+# tests/native_menu_appkit.rs: reads AppKit's menu bar back and sends it real key events.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSEvent", "NSGraphicsContext", "NSMenu", "NSMenuItem", "NSPasteboard", "NSResponder"] }
+
+[[test]]
+name = "native_menu_appkit"
+harness = false

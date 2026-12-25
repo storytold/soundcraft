@@ -30,20 +30,24 @@ pub fn start_pick(window: Arc<winit::window::Window>, ui: egui::Context) -> Star
         // rfd builds the panel and begins the sheet here, on the main thread (as it must).
         let dialog = rfd::AsyncFileDialog::new().set_parent(&*window);
         let path = |f: rfd::FileHandle| f.path().to_path_buf();
+        let open = |dialog: rfd::AsyncFileDialog, purpose: &str, exts: &[&str]| -> Answer {
+            let (name, exts) = crate::open_filter(purpose, exts);
+            let picked = dialog.add_filter(name, exts).pick_file();
+            Box::pin(async move { picked.await.map(path).into_iter().collect() })
+        };
         let answer: Answer = match pick {
-            Pick::Open(purpose) => {
-                let (name, exts) = crate::open_filter(&purpose);
-                let picked = dialog.add_filter(name, &exts).pick_file();
-                Box::pin(async move { picked.await.map(path).into_iter().collect() })
-            }
+            Pick::Open(purpose) => open(dialog, &purpose, &[]),
             Pick::OpenMany(purpose) => {
-                let (name, exts) = crate::open_filter(&purpose);
-                let picked = dialog.add_filter(name, &exts).pick_files();
+                let (name, exts) = crate::open_filter(&purpose, &[]);
+                let picked = dialog.add_filter(name, exts).pick_files();
                 Box::pin(async move { picked.await.unwrap_or_default().into_iter().map(path).collect() })
             }
             Pick::Save(purpose, start) => {
-                let (name, exts) = crate::save_filter(&purpose);
-                let mut dialog = dialog.add_filter(name, &exts);
+                // A track preset has no extension of its own, so its dialog has no filter.
+                let mut dialog = match crate::save_filter(&purpose) {
+                    Some((name, exts)) => dialog.add_filter(name, exts),
+                    None => dialog,
+                };
                 if let Some(dir) = start.parent().filter(|dir| dir.is_dir()) {
                     dialog = dialog.set_directory(dir);
                 }
