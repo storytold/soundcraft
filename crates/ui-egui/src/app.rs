@@ -49,7 +49,7 @@ impl SoundApp {
             record_heard_lag: 0,
             punch: None,
             recorder_failed: false,
-            stop_note: None,
+            stop_note: Vec::new(),
             output_wait_said: false,
             presses_after_panels: Vec::new(),
             before_first_frame: true,

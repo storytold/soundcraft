@@ -420,7 +420,7 @@ impl SoundApp {
     /// ([`Self::end_capture`], which returned `midi_pass`).
     fn finish_recording(&mut self, midi_pass: Option<u64>) {
         self.engine.transport.recording = false;
-        self.stop_note = None;
+        self.stop_note.clear();
         // The audio thread writes down what was played up to the stop; the clips wait for that.
         let plan = self.take_plan.take();
         self.punch = None;
@@ -493,8 +493,10 @@ impl SoundApp {
         if let Some(p) = midi_problem {
             self.ui.status = format!("{} ({p})", self.ui.status);
         }
-        let unread = placed.load_errors.first().map(|err| format!("({err})"));
-        self.stop_note = unread.into_iter().chain(unkept.clone()).reduce(|a, b| format!("{a} {b}"));
+        // Each with the words that tell it is in a status already.
+        let unread = placed.load_errors.first().map(|err| (format!("({err})"), err.clone()));
+        let failed = problem.as_ref().map(|p| (format!("({p})"), p.clone()));
+        self.stop_note = unread.into_iter().chain(failed).chain(unkept.clone().map(|note| (note.clone(), note))).collect();
         // Nor is one that isn't in the session whole (a loop take that wasn't placed is named already).
         if let Some(err) = placed.load_errors.first().filter(|err| !self.ui.status.contains(err.as_str())) {
             self.ui.status = format!("{} ({err})", self.ui.status);
@@ -1832,6 +1834,19 @@ mod tests {
         let status = stopped(true);
         assert!(status.starts_with("Recording stopped: writing the take hit an internal error"), "{status}");
         assert!(status.contains("Vox_01.wav"), "{status}");
+    }
+
+    /// A stop the app makes on its own (the output device failed) says what Stop found wrong, once: also a failure the
+    /// writer met that wasn't reported yet.
+    #[test]
+    fn an_automatic_stop_says_what_stop_found_once() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.stop_note = vec![("(a.wav: unreadable)".into(), "a.wav: unreadable".into()), ("(disk full)".into(), "disk full".into())];
+        let status = app.with_stop_note("Recording stopped: the device is gone. The take is kept up to there.".into());
+        assert_eq!(status, "Recording stopped: the device is gone. The take is kept up to there. (a.wav: unreadable) (disk full)");
+        app.stop_note = vec![("(disk full)".into(), "disk full".into())];
+        assert_eq!(app.with_stop_note("Recording stopped: disk full The take is kept.".into()), "Recording stopped: disk full The take is kept.");
+        assert!(app.stop_note.is_empty());
     }
 
     /// A take as long as the engine plays from disk (2^23 samples) does so once Stop places it,
