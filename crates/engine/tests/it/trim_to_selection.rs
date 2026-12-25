@@ -213,11 +213,12 @@ fn hidden_clip_gain_survives_a_paste_at_an_edge_and_a_duplicate_through_the_clip
         assert!(near(&gains(&e, id)[hidden.clone()], &level[hidden]), "paste: {:?}", gains(&e, id));
     }
 
-    // The selection leaves a piece at each side of the destination. Both keep what lies before their starts.
+    // The selection leaves a piece at each side of the destination. Both keep what lies before their starts, and the
+    // left one what lies past its end.
     let (mut e, ..) = build();
     e.execute("edit.trim_clip", &json!({"clip": id.0, "start": 400})).unwrap();
     e.execute("edit.duplicate", &json!({"tracks": [track.0], "start": 500, "end": 600})).unwrap();
-    assert!(near(&gains(&e, id)[..60], &level[..60]), "left piece: {:?}", gains(&e, id));
+    assert!(near(&gains(&e, id), &level), "left piece: {:?}", gains(&e, id));
     let right = e.session().track(track).unwrap().clips().iter().find(|c| c.start == 700).unwrap().id;
     assert!(near(&gains(&e, right), &level), "right piece: {:?}", gains(&e, right));
 }
@@ -285,4 +286,37 @@ fn hidden_clip_gain_keeps_the_volume_under_it_and_the_curve_at_a_converted_or_pa
     e.execute("edit.trim_clip", &json!({"clip": id.0, "end": 100})).unwrap();
     let c = e.session().find_clip(id).unwrap().1;
     assert!((c.env_db_at(75) + 9.0).abs() < 0.1, "{:?}", c.gain_env);
+}
+
+/// A copied range that reaches past the last clip it holds, or starts before the first, is a clipboard with a gap: the
+/// paste keeps the level of its nearest pasted point up to a trimmed edge, instead of sloping towards the hidden curve.
+#[test]
+fn a_paste_with_a_gap_in_the_clipboard_holds_its_level_up_to_a_trimmed_edge() {
+    // A clipboard of 100 samples: a clip at -12 dB, 20 long, from `start`, and nothing else.
+    let clipboard = |start| {
+        let mut other = one_clip(Vec::new(), 20).0;
+        let track = other.session().tracks[0].id;
+        let c = &mut other.session_mut().track_mut(track).unwrap().playlist_mut().unwrap().clips[0];
+        (c.start, c.gain_db) = (start, -12.0);
+        other.execute("edit.copy_clip_gain", &json!({"tracks": [track.0], "start": 0, "end": 100})).unwrap();
+        other.clipboard.clone()
+    };
+
+    // The end: its hidden curve runs from -6 dB at 50 to -12 dB at 100.
+    let (mut e, track, id) = one_clip(vec![(0, 0.0), (100, -12.0)], 100);
+    e.execute("edit.trim_clip", &json!({"clip": id.0, "end": 50})).unwrap();
+    e.clipboard = clipboard(20);
+    e.execute("edit.paste_clip_gain", &json!({"tracks": [track.0], "at": 0})).unwrap();
+    let c = e.session().find_clip(id).unwrap().1;
+    assert!((c.env_db_at(45) + 12.0).abs() < 0.1, "{:?}", c.gain_env);
+    assert!((c.env_db_at(75) + 9.0).abs() < 0.1, "the hidden curve stays: {:?}", c.gain_env);
+
+    // The start: the clip begins at 50, and the clipboard's first point lies 10 samples after it.
+    let (mut e, track, id) = one_clip(vec![(0, 0.0), (100, -12.0)], 100);
+    e.execute("edit.trim_clip", &json!({"clip": id.0, "start": 50})).unwrap();
+    e.clipboard = clipboard(60);
+    e.execute("edit.paste_clip_gain", &json!({"tracks": [track.0], "at": 0})).unwrap();
+    let c = e.session().find_clip(id).unwrap().1;
+    assert!((c.env_db_at(5) + 12.0).abs() < 0.1, "{:?}", c.gain_env);
+    assert!((c.env_db_at(-25) + 3.0).abs() < 0.2, "the hidden curve stays: {:?}", c.gain_env);
 }

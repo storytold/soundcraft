@@ -420,13 +420,13 @@ fn paste_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
             if b < c.length || hidden_after {
                 pts.push((b, clip_db(c, b)));
             }
-            // Where the clipboard runs past an edge that has points hidden beyond it, its curve is cut there: the
-            // pasted level at the last sample in sight is still the clipboard's, not a slope towards the anchor.
-            let rel_of = |o: Samples| at + o - c.start;
-            if hidden_before && a == 0 && env.iter().any(|&(o, _)| rel_of(o) < a) {
+            // A paste that reaches an edge with points hidden beyond it covers the last sample in sight there, so the
+            // pasted level at that sample is the clipboard's, also where its last point lies short of the edge: not
+            // a slope towards the anchor.
+            if hidden_before && a == 0 && !env.is_empty() {
                 pts.push((a, env_db(env, a - (at - c.start))));
             }
-            if hidden_after && b == c.length && env.iter().any(|&(o, _)| rel_of(o) >= b) {
+            if hidden_after && b == c.length && !env.is_empty() {
                 pts.push((b - 1, env_db(env, b - 1 - (at - c.start))));
             }
             for &(o, v) in env {
