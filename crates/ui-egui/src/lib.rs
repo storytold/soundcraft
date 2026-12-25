@@ -644,6 +644,9 @@ pub struct SoundApp {
     /// a session replacement should clear. A later command error, an explicit status or a
     /// replacement resets it.
     document_command_status: Option<String>,
+    /// The status text of the last Copy to Send that skipped tracks: a later copy that skips none clears the line only
+    /// while it still shows this, so an unrelated message stays.
+    copy_to_send_status: Option<String>,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.

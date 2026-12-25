@@ -65,6 +65,7 @@ impl SoundApp {
             take_plan: None,
             ui: UiState::default(),
             document_command_status: None,
+            copy_to_send_status: None,
             audio_health_report: None,
             services,
             native_menu_bar: false,

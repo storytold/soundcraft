@@ -62,7 +62,7 @@ fn video_only_consolidate_explains_the_zero_result_without_an_edit() {
 }
 
 /// The status line says how many of the tracks have no send for the volume's curve, and screen readers hear it. When all
-/// have one, it says nothing, not even what an earlier copy left out.
+/// have one, it says nothing, not even what an earlier copy left out, and leaves an unrelated message alone.
 #[test]
 fn copy_to_send_says_how_many_tracks_it_left_out() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -80,6 +80,11 @@ fn copy_to_send_says_how_many_tracks_it_left_out() {
             assert_eq!(app.ui.announcement, app.ui.status);
         }
     }
+
+    // A message that has nothing to do with the copy stays when no track is skipped.
+    app.ui.status = "Recording stopped: the disk is full".into();
+    let _ = app.run("automation.copy_to_send", json!({"tracks": ["Snare"]}));
+    assert_eq!(app.ui.status, "Recording stopped: the disk is full");
 }
 
 /// Opening a session, or going back to the saved one, says how many of its files are missing or cut off, if any are
