@@ -119,6 +119,12 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
             let dot = Rect::from_center_size(pos2(x + 10.0, r.center().y), vec2(8.0, 8.0));
             let dresp = ui.interact(dot.expand(3.0), ui.scope_id().with(("vis", id)), Sense::click());
             ui.painter().circle(dot.center(), 3.5, if shown { t.visible_dot } else { Color32::TRANSPARENT }, Stroke::new(1.0, t.text_dim));
+            dresp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), shown, crate::localized_format!("Show {name}", name = name))
+            });
+            if dresp.has_focus() {
+                crate::widgets::focus_ring(ui.painter(), dot.expand(1.0));
+            }
             if dresp.clicked() {
                 let _ = app.run("track.hide", json!({"tracks": [id], "hidden": shown}));
             }
@@ -159,9 +165,15 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
                 regular(11.5),
                 if shown { t.text } else { t.text_dim },
             );
-            if resp.clicked() {
+            if resp.has_focus() {
+                ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, t.text), egui::StrokeKind::Inside);
+            }
+            if resp.clicked() && !crate::widgets::context_menu_by_key(&resp) {
                 crate::edit_window::click_track(app, soundcraft_model::TrackId(id), ui.input(|i| i.modifiers), |s, t| !in_closed_folder(s, t));
             }
+            crate::widgets::context_menu(&resp, app.dialogs.open.is_none(), |ui| {
+                crate::batch_rename::context_menu(app, ui, TrackId(id), resp.id);
+            });
             track_reorder::begin(app, &resp, TrackId(id), view);
         }
         rows
