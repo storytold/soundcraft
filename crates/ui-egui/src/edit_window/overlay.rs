@@ -8,7 +8,7 @@ use soundcraft_model::MemoryLocation;
 
 /// The playback cursor is red only while recording; plain playback draws it in its own neutral
 /// grey, apart from the insertion colour of the edit cursor that stands beside it.
-pub(super) fn playhead_colour(t: &Tokens, recording: bool) -> Color32 {
+pub(crate) fn playhead_colour(t: &Tokens, recording: bool) -> Color32 {
     if recording { t.playhead } else { t.playback }
 }
 
@@ -122,6 +122,8 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
             hold: layout.follow_hold,
             pos,
         });
+        // Not under a held button: what it drags would land a page further on.
+        let follow_to = follow_to.filter(|_| layout.press_view.is_none());
         layout.follow_hold = hold;
         layout.last_scroll = cur;
         layout.last_follow_to = follow_to;

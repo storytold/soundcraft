@@ -9,6 +9,12 @@ pub(crate) struct PanSpec<'a> {
     pub(crate) surround: Option<&'a SurroundPan>,
 }
 
+/// Where the two channels of a mono instrument, which renders in stereo, go with its one panner at `pan`: in the middle
+/// it leaves them left and right, and towards a side it brings both there.
+pub fn mono_instrument_pan(pan: f32) -> [f32; 2] {
+    [(2.0 * pan - 1.0).max(-1.0), (2.0 * pan + 1.0).min(1.0)]
+}
+
 pub(crate) fn identity_matrix(n: usize) -> Matrix {
     let mut m = [[0.0; MAX_CHANNELS]; MAX_CHANNELS];
     for (i, row) in m.iter_mut().enumerate().take(n) {

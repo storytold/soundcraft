@@ -986,7 +986,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
     }
     Ok(Plan {
         schema_version: 1,
-        name: comp.string(PID_MOB_NAME).unwrap_or_else(|| options.default_name.to_string()),
+        name: comp.string(PID_MOB_NAME).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| options.default_name.to_string()),
         sample_rate: *sample_rate,
         timecode_start,
         frame_rate,
@@ -1122,7 +1122,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
     };
     Ok(Plan {
         schema_version: 1,
-        name: cut.name.unwrap_or_else(|| options.default_name.into()),
+        name: cut.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| options.default_name.into()),
         sample_rate,
         timecode_start,
         frame_rate,
