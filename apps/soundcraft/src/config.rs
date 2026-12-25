@@ -249,6 +249,22 @@ mod config_tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    #[test]
+    fn settings_cut_short_are_refused_and_preserved() {
+        let directory = std::env::temp_dir().join(format!("soundcraft-cut-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let path = directory.join("ui.json");
+        save_ui(&path, &soundcraft_ui_egui::UiState::default()).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        for n in (0..whole.len() - 1).step_by(whole.len() / 40) {
+            std::fs::write(&path, &whole[..n]).unwrap();
+            assert!(load_ui(&path).is_err(), "cut at {n}");
+            assert!(save_ui(&path, &soundcraft_ui_egui::UiState::default()).is_err(), "cut at {n}");
+            assert_eq!(std::fs::read(&path).unwrap(), &whole[..n], "what is left of the file is kept");
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     fn resolve(platform: Platform, vars: &[(&str, &str)]) -> Option<PathBuf> {
         config_dir_with(platform, |name| vars.iter().find_map(|(key, value)| (*key == name).then(|| OsString::from(value))), None, None)
     }

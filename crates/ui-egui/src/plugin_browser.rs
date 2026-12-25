@@ -1504,6 +1504,53 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_preset_of_a_built_in_plugin_loads_or_is_refused() {
+        let dir = std::env::temp_dir().join(format!("sc-browser-damaged-preset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let info = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument && p.params.len() > 2).unwrap();
+        let folder = dir.join(crate::preset_folder_name(info.id));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.preset_dir = Some(dir.clone());
+        let track = app.run("track.new", json!({"kind": "audio"})).unwrap();
+        let track = app.engine.session().tracks.last().map(|t| t.id).unwrap_or_else(|| panic!("no track: {track}"));
+        app.run("mix.insert", json!({"track": track.0, "slot": 0, "plugin": info.id})).unwrap();
+        let insert =
+            |app: &crate::SoundApp| serde_json::to_value(app.engine.session().track(track).unwrap().mixer.inserts[0].as_ref().unwrap()).unwrap();
+        let before = insert(&app);
+        let good: serde_json::Map<String, serde_json::Value> = info.params.iter().map(|p| (p.id.to_string(), json!(p.max))).collect();
+        let good = json!({"params": good});
+        let mut files: Vec<String> = Vec::new();
+        let text = good.to_string();
+        files.extend((0..text.len()).step_by(7).map(|n| text[..n].to_string()));
+        let refused_from_here = files.len();
+        for value in [json!(1e300), json!(-1e300), json!(null), json!("loud"), json!([])] {
+            for p in info.params {
+                let mut v = good.clone();
+                v["params"][p.id] = value.clone();
+                files.push(v.to_string());
+            }
+        }
+        for (i, text) in files.iter().enumerate() {
+            std::fs::write(folder.join("Hall.json"), text).unwrap();
+            let loaded = super::apply_preset(&mut app, info.id, track, 0, "Hall");
+            if i < refused_from_here {
+                assert!(loaded.is_err(), "a preset cut short is refused: {text}");
+                assert_eq!(insert(&app), before, "and leaves the plugin's settings alone");
+            } else if loaded.is_ok() {
+                let session = app.engine.session();
+                let insert = session.track(track).unwrap().mixer.inserts[0].as_ref().unwrap();
+                for p in info.params {
+                    if let Some(v) = insert.params.get(p.id) {
+                        assert!((p.min..=p.max).contains(v), "{} = {v} from {text}", p.id);
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_rename_onto_an_existing_preset_keeps_the_one_selected() {
         let dir = std::env::temp_dir().join(format!("sc-browser-rename-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

@@ -847,7 +847,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         .collapsible(false)
         .resizable(false)
         .fixed_size(vec2(PREFERENCES_WINDOW_WIDTH, window_height));
-    if let Some([x, y]) = app.ui.preferences_window_pos {
+    // A damaged settings file can hold a position so far out that egui's arithmetic makes it NaN, and the window
+    // could then not be seen or closed.
+    if let Some([x, y]) = app.ui.preferences_window_pos.filter(|pos| pos.iter().all(|v| v.abs() < 1.0e6)) {
         window = window.default_pos(egui::pos2(x, y));
     }
 
