@@ -377,6 +377,50 @@ fn inactive_tracks_are_left_out_and_muted_tracks_named() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Some programs find no audio by a path relative to the AAF. Moved together, SoundCraft still finds it by name.
+#[test]
+fn audio_files_are_named_by_full_path_and_found_after_a_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (dir.path().join("Old place"), dir.path().join("Nové místo"));
+    std::fs::create_dir(&old).unwrap();
+    let mut e = engine(ChannelFormat::Mono, &[(500, 1_000, 20)]);
+    let (_, document) = export(&mut e, &old.join("mix.aaf"), json!({"audio": "files"}));
+    let written = std::path::PathBuf::from(document.sources[0].path.as_ref().unwrap());
+    assert!(written.is_absolute() && written.is_file(), "{written:?}");
+    std::fs::rename(&old, &new).unwrap();
+    let preview = json!({"path": new.join("mix.aaf"), "media_dir": new.join("mix Audio Files")});
+    let preview = Engine::default().execute("file.preview_aaf", &preview).unwrap();
+    assert_eq!(preview["tracks"][0]["clips"], 1, "{preview}");
+}
+
+/// The AAF names the drive or the server it was exported to. Here neither is there: its audio is found beside it.
+#[test]
+fn an_aaf_from_a_windows_drive_or_a_network_folder_finds_its_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Größe #1 50%.aaf");
+    let mut e = engine(ChannelFormat::Mono, &[(500, 1_000, 20)]);
+    let (_, mut document) = export(&mut e, &path, json!({"audio": "files"}));
+    for folder in [r"C:\Musik", r"\\?\C:\Musik", r"\\server\folder", r"\\?\UNC\server\folder"] {
+        document.sources[0].path = Some(format!(r"{folder}\Größe #1 50% Audio Files\ramp.wav"));
+        let identity = craft_aaf::Identity { company: "", product: "", version: "", platform: "", product_id: [0; 16] };
+        let options = craft_aaf::aaf::WriteOptions { identity, small_sectors: false };
+        std::fs::write(&path, craft_aaf::aaf::write(&document, &options, &mut craft_aaf::Report::default()).unwrap()).unwrap();
+        let preview = Engine::default().execute("file.preview_aaf", &json!({"path": path, "media_dir": dir.path()})).unwrap();
+        assert_eq!(preview["tracks"][0]["clips"], 1, "{folder}: {preview}");
+    }
+}
+
+#[test]
+fn an_aaf_exported_through_a_parent_folder_opens_again() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("Session")).unwrap();
+    let mut e = engine(ChannelFormat::Mono, &[(500, 1_000, 20)]);
+    export(&mut e, &dir.path().join("Session/../mix.aaf"), json!({"audio": "files"}));
+    let preview = json!({"path": dir.path().join("mix.aaf"), "media_dir": dir.path().join("mix Audio Files")});
+    let preview = Engine::default().execute("file.preview_aaf", &preview).unwrap();
+    assert_eq!(preview["tracks"][0]["clips"], 1, "{preview}");
+}
+
 #[test]
 fn audio_files_keep_the_recording_time_stamp() {
     let dir = scratch("bwf");
@@ -589,7 +633,7 @@ fn long_aaf_stem_keeps_linked_media_reachable() {
 
 #[cfg(unix)]
 #[test]
-fn colon_in_aaf_name_does_not_make_the_wav_locator_a_url() {
+fn colon_in_aaf_name_keeps_linked_media_reachable() {
     let dir = tempfile::tempdir().unwrap();
     let mut e = engine(ChannelFormat::Mono, &[(500, 1_000, 20)]);
     let path = dir.path().join("mix:one.aaf");

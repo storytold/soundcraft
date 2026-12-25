@@ -584,7 +584,9 @@ fn rate(slot: &Obj) -> Result<Q> {
     Ok(r)
 }
 
-/// Local path from a NetworkLocator URL (`file:` or scheme-less), percent-decoded.
+/// Local path from a NetworkLocator URL (`file:` or scheme-less), percent-decoded. A file on a server
+/// (`file://server/share/a.wav`) gives its path without the server, which is never contacted: the file
+/// is then looked for by its name, like one from another computer's disk.
 fn locator_path(url: &str, base: &Path) -> Result<PathBuf> {
     let mut rest = url;
     let mut scheme = String::new();
@@ -603,7 +605,7 @@ fn locator_path(url: &str, base: &Path) -> Result<PathBuf> {
     }
     let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
-    if !matches!(scheme.as_str(), "" | "file") || !matches!(netloc, "" | "localhost") {
+    if !matches!(scheme.as_str(), "" | "file") || (scheme.is_empty() && !netloc.is_empty()) {
         return Err(fail(format!("Unsupported non-local locator: {url}")));
     }
     if !query.is_empty() || !fragment.is_empty() {
@@ -1218,9 +1220,15 @@ mod tests {
         assert_eq!(locator_path("file://localhost/x.wav", base).unwrap(), PathBuf::from("/x.wav"));
         assert_eq!(locator_path("rel%C3%A1.wav", base).unwrap(), PathBuf::from("/base/relá.wav"));
         assert!(locator_path("http://host/x.wav", base).is_err());
-        assert!(locator_path("file://server/x.wav", base).is_err());
+        assert!(locator_path("//server/x.wav", base).is_err());
         assert!(locator_path("file:///x.wav?y", base).is_err());
         assert!(locator_path("file:///x.wav#y", base).is_err());
+    }
+
+    #[test]
+    fn a_locator_on_a_server_keeps_only_its_path() {
+        let base = Path::new("/base");
+        assert_eq!(locator_path("file://server/Session%20Files/a.wav", base).unwrap(), PathBuf::from("/Session Files/a.wav"));
     }
 
     #[test]
@@ -1250,7 +1258,6 @@ mod tests {
             "file:///base/folder/",
             "",
             "smb://server/share/a.wav",
-            "file://evil.example/a.wav",
             "javascript:alert(1)",
         ] {
             assert!(locator_path(url, base).is_err(), "{url}");

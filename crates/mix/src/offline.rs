@@ -1,6 +1,7 @@
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::pan::itu_stereo_fold;
 use super::send_automation::SignalAge;
+use super::strip::strip_channels;
 use super::{AutoParam, BusId, ChannelFormat, MixEngine, Range, Route, Samples, Session, TrackId, main_channels};
 
 /// Ceiling on one in-memory offline render (samples summed over channels): 2^29 f32 = 2 GiB, about
@@ -129,8 +130,8 @@ impl RangeRender {
     /// while processing is delivered before the block that follows. True when that changed a
     /// latency.
     fn warm_up(&mut self, s: &Session) -> bool {
-        self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
-        self.eng.idle_plugins()
+        let changed = self.eng.warm_up_instruments(s, self.start, INSTRUMENT_WARM_UP_SECONDS, INSTRUMENT_SETTLE);
+        self.eng.idle_plugins() || changed
     }
 
     /// Renders one more block of the mix of `s` (the session given to [`RangeRender::new`]) and
@@ -151,8 +152,8 @@ impl RangeRender {
         let mut warm_up_changed_latency = false;
         if self.done == 0 {
             self.eng.ensure_synced(s);
-            self.eng.idle_plugins();
-            warm_up_changed_latency = self.warm_up(s);
+            warm_up_changed_latency = self.eng.idle_plugins();
+            warm_up_changed_latency |= self.warm_up(s);
         }
         self.render(s, self.start + self.done as i64, n);
         // Hosted plugins may only find their latency once they process, and apply it when they
@@ -294,13 +295,7 @@ fn render_selected_clips(s: &Session, track: TrackId, range: Range, only: Option
                 let mut done = grid;
                 while done < len {
                     let n = (len - done).min(CLIP_FX_BLOCK);
-                    for ch in &mut block {
-                        ch.fill(0.0);
-                    }
-                    if done < clip_end {
-                        render_clip(s, c, range.start.saturating_add(done as i64), n, &mut block, &mut scratch);
-                    }
-                    fx.process(&mut block, n);
+                    fx.render(s, c, range.start.saturating_add(done as i64), n, &mut block);
                     let mut peak = 0.0f32;
                     for (o, b) in out.iter_mut().zip(block.iter()) {
                         if let Some(dst) = o.get_mut(done..done + n) {
@@ -323,7 +318,7 @@ fn render_selected_clips(s: &Session, track: TrackId, range: Range, only: Option
 
 /// The audio of [`render_track_pre_fader`], and how it lies against the timeline.
 pub struct PreFader {
-    /// Planar, in the track's channel format.
+    /// Planar, in the format of the track's strip ([`super::strip_processing_format`]).
     pub audio: Vec<Vec<f32>>,
     /// `(from, by)`: from sample `from` of the audio on, it is `by` samples behind the timeline. The first is at 0 and
     /// each further one is a change of the delay of the instrument and inserts. With Delay Compensation off `by` is
@@ -351,8 +346,8 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreF
             late.push((Samples::try_from(before.saturating_sub(render.latency)).unwrap_or(Samples::MAX), by));
         }
     });
-    // Mono tracks: fold back to one channel (undo the centre pan law).
-    if s.track(track).is_some_and(|t| t.channels() == 1)
+    // Mono strips: fold back to one channel (undo the centre pan law).
+    if s.track(track).is_some_and(|t| strip_channels(t, 2) == 1)
         && let Some(l) = audio.first().cloned()
     {
         let g = std::f32::consts::SQRT_2;
