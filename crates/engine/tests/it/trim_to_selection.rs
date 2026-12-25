@@ -273,6 +273,16 @@ fn hidden_clip_gain_keeps_the_volume_under_it_and_the_curve_at_a_converted_or_pa
     e.execute("edit.trim_clip", &json!({"clip": id.0, "start": 0})).unwrap();
     assert!(near(&gains(&e, id)[..40], &level[..40]), "{:?}", gains(&e, id));
 
+    // The same from a selection that reaches the clip's end leaves the curve past it as it was.
+    let (mut e, track, id) = one_clip(vec![(0, -3.0), (200, -6.0), (600, 3.0), (1_000, -3.0)], 1_000);
+    let lane = e.session_mut().track_mut(track).unwrap().lane_mut(&soundcraft_model::AutoParam::Volume);
+    lane.set_point(0, -6.0);
+    lane.set_point(1_000, -6.0);
+    e.execute("edit.trim_clip", &json!({"clip": id.0, "end": 400})).unwrap();
+    e.execute("automation.volume_to_clip_gain", &json!({"track": track.0, "start": 0, "end": 400})).unwrap();
+    e.execute("edit.trim_clip", &json!({"clip": id.0, "end": 1_000})).unwrap();
+    assert!(near(&gains(&e, id)[40..], &level[40..]), "{:?}", gains(&e, id));
+
     // A paste longer than an end-trimmed clip still plays the clipboard's level up to the clip's end.
     let (mut e, track, id) = one_clip(vec![(0, 0.0), (100, -12.0)], 100);
     let mut other = one_clip(Vec::new(), 100).0;
