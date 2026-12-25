@@ -22,6 +22,20 @@ fn window_view(ins: &soundcraft_model::Insert) -> soundcraft_model::Insert {
     }
 }
 
+/// Where a plugin window that would stand at `window` goes instead if it covers the Insert Plugin panel there: beside the
+/// panel, so the search and the list stay in reach for the next plugin. Without room on either side, where it covers
+/// the least of it.
+fn clear_of_slot_panel(ctx: &egui::Context, window: egui::Rect) -> egui::Pos2 {
+    const GAP: f32 = 24.0;
+    let Some(panel) = crate::plugin_slot::shown_at(ctx).filter(|panel| panel.intersects(window)) else { return window.min };
+    let screen = ctx.content_rect();
+    let covered = |x: f32| ((x + window.width()).min(panel.right()) - x.max(panel.left())).max(0.0);
+    let left = (panel.left() - GAP - window.width()).max(screen.left());
+    let right = (panel.right() + GAP).min(screen.right() - window.width()).max(screen.left());
+    let x = [left, right].into_iter().fold(window.min.x, |best, x| if covered(x) < covered(best) { x } else { best });
+    egui::pos2(x, window.min.y)
+}
+
 /// Draw plugin windows for instrument and insert slots that still exist, removing closed ones from
 /// the list. Each window's title says its track, slot and whether it is the reusable or a kept
 /// window (#2242), and its first control switches that.
@@ -58,29 +72,45 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let role_name = crate::localization::text(if role == Role::Reusable { "reusable window" } else { "kept window" });
         let focus_into = app.ui.plugin_window_focus.into == Some(at);
         let mut open = true;
+        let width = match info.view() {
+            Some(soundcraft_dsp::PluginView::CleanQ) => super::cleanq_editor::SIZE.x + 20.0,
+            Some(_) => 560.0,
+            None => 340.0,
+        };
+        let eq = !instrument && ins.plugin == super::eq_panel::PLUGIN;
+        let size = if eq { super::eq_panel::WINDOW } else { egui::vec2(width, 300.0) };
+        let first = egui::Rect::from_min_size(egui::pos2(ctx.content_rect().width() - 380.0, 120.0), size);
         let mut window = egui::Window::new(format!("{place} · {} · {role_name}", info.name))
             .id(window_id(at))
             .open(&mut open)
-            .default_width(match info.view() {
-                Some(soundcraft_dsp::PluginView::CleanQ) => super::cleanq_editor::SIZE.x + 20.0,
-                Some(_) => 560.0,
-                None => 340.0,
-            })
-            .default_pos(egui::pos2(ctx.content_rect().width() - 380.0, 120.0));
+            .default_width(width)
+            .default_pos(clear_of_slot_panel(ctx, first));
         // EQ 7-Band has every control on show, so its window opens wide enough for them, and stays so when it takes the
         // place of a smaller one; a screen with less room scrolls them.
-        if !instrument && ins.plugin == super::eq_panel::PLUGIN {
+        if eq {
             let room = ctx.content_rect().size() - egui::vec2(24.0, 60.0);
             window = window.min_width(super::eq_panel::WINDOW.x.min(room.x)).default_height(super::eq_panel::WINDOW.y.min(room.y));
         }
-        // The reusable window now showing another plugin stays where it stood.
-        if let Some((new, old)) = app.ui.plugin_window_focus.replaced
-            && new == at
-        {
-            if let Some(r) = ctx.memory(|m| m.area_rect(window_id(old))) {
-                window = window.current_pos(r.min);
-            }
-            app.ui.plugin_window_focus.replaced = None;
+        // A window that just opened keeps clear of the Insert Plugin panel for its first passes, in which it grows to its
+        // contents. Later it stays where the user puts it. The reusable window now showing another plugin starts out
+        // where it stood.
+        const SETTLING_PASSES: u8 = 4;
+        let settling = window_id(at).with("settling");
+        let pass = ctx.cumulative_pass_nr();
+        let left = match ctx.data(|d| d.get_temp::<(u64, u8)>(settling)) {
+            Some((last, left)) if last + 1 >= pass => left,
+            _ => SETTLING_PASSES,
+        };
+        ctx.data_mut(|d| d.insert_temp(settling, (pass, left.saturating_sub(1))));
+        let replaced = app.ui.plugin_window_focus.replaced.take_if(|(new, _)| *new == at).map(|(_, old)| old);
+        let (own, stood) = ctx.memory(|m| (m.area_rect(window_id(at)), replaced.and_then(|old| m.area_rect(window_id(old)))));
+        let place_now = match stood {
+            Some(old) => Some(egui::Rect::from_min_size(old.min, own.map_or(size, |r| r.size()))),
+            None => own.filter(|_| left > 0),
+        };
+        if let Some(r) = place_now {
+            // A window that only its title bar drags keeps to where it stood, whatever `current_pos` says.
+            window = window.drag_area(egui::WindowDrag::Anywhere).current_pos(clear_of_slot_panel(ctx, r));
         }
         if focus_into {
             ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, window_id(at)));
