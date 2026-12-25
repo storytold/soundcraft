@@ -212,9 +212,10 @@ exactly only for stereo and 5.1.
 
 Mix in a window of its own (#635): `window.mix_separate {"value"?: bool}` opens or closes it. While it
 is open, `window.edit` brings the main window, which shows Edit, to the front, `window.mix` the Mix
-window, and `window.toggle_mix_edit` whichever of the two isn't in front; with one window they change
-what it shows. `window.toggle_mix_edit` answers which one it chose, `{"window": "Edit"}` or
-`{"window": "Mix"}`.
+window, and `window.toggle_mix_edit` whichever of the two isn't in front or on its way there; with one
+window they change what it shows. `window.toggle_mix_edit` answers which one it chose, `{"window": "Edit"}`
+or `{"window": "Mix"}`. The answer doesn't say that the window has come forward: the system may leave it
+where it is, as Wayland does.
 
 Plugin windows (#2242): `window.plugin {"track":"Vox","slot":"a"}` does what a click on a used
 insert does. It shows the plugin in the one reusable window, replacing the plugin it showed (the

@@ -224,6 +224,19 @@ fn cut_in_the_mix_window_takes_the_clips_selected_in_edit() {
     assert!(w.kick_clips().is_empty(), "{:?}", w.app.ui.status);
 }
 
+/// Notes selected in the MIDI editor take Cut in the main window. The editor never sees a key pressed in the Mix window.
+#[test]
+fn cut_in_the_mix_window_does_not_wait_for_the_midi_editor() {
+    let mut w = Windows::new();
+    w.app.run("window.midi_editor", json!({"value": true})).unwrap();
+    w.app.run("edit.select", json!({"tracks": ["Keys"], "start": 0, "end": 48_000 * 600})).unwrap();
+    w.frames(4);
+    w.app.midi.selected = vec![0, 1];
+    w.click(mix());
+    w.press(Modifiers::COMMAND, Key::X);
+    assert!(w.app.engine.session().track_by_name("Keys").unwrap().clips().is_empty(), "{:?}", w.app.ui.status);
+}
+
 #[test]
 fn a_text_field_in_the_separate_mix_window_keeps_its_keys() {
     let mut w = Windows::new();
@@ -268,6 +281,29 @@ fn a_modal_dialog_holds_the_keys_of_both_windows() {
     w.frames(4);
     w.press(Modifiers::NONE, Key::Space);
     assert!(w.app.is_playing(), "nothing is open any more");
+}
+
+/// This dialog is up by a flag of its own.
+#[test]
+fn keyboard_shortcuts_opened_from_mix_comes_forward() {
+    let mut w = Windows::new();
+    w.click(mix());
+    w.frames(3);
+    w.app.run("window.shortcuts", json!({"value": true})).unwrap();
+    w.frames(4);
+    assert_eq!(FRONT.get(), ViewportId::ROOT, "the main window shows it");
+}
+
+/// Another program comes to the front while the Mix/Edit key is down: egui then counts every key as released.
+#[test]
+fn a_mix_edit_key_held_into_another_program_stays_there() {
+    let mut w = Windows::new();
+    w.key(Modifiers::COMMAND, Key::Equals, true);
+    let elsewhere = ViewportId::from_hash_of("another program");
+    FRONT.set(elsewhere);
+    w.pass(vec![Event::WindowFocused(false)], Vec::new());
+    w.frames(4);
+    assert_eq!(FRONT.get(), elsewhere, "SoundCraft doesn't come back by itself");
 }
 
 /// The macOS menu bar runs its items before the windows draw, whichever window is in front.

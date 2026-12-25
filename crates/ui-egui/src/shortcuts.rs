@@ -1296,8 +1296,9 @@ fn edit_has_keys(app: &SoundApp) -> bool {
 /// window's Clear there (#1627).
 fn midi_editor_drawn(app: &SoundApp) -> bool {
     piano_roll_shown(app)
-        // The Mix window has no MIDI Editor, and leaves the rect as it was.
-        && (app.ui.mix_separate || app.ui.window == MainWindow::Edit)
+        // The Mix window has no MIDI Editor, and leaves the rect as it was. A key pressed in one of its own never
+        // reaches the editor.
+        && edit_has_keys(app)
         && midi_dock_drawn(app)
 }
 

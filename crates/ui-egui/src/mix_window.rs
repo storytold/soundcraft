@@ -113,7 +113,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// Whether one of the dialogs that open in the main window is up, also one that floats there.
 fn dialog_in_main(app: &SoundApp) -> bool {
-    app.dialogs.open.is_some() || app.ui.show_preferences || app.ui.show_search
+    app.dialogs.open.is_some() || app.ui.show_preferences || app.ui.show_search || app.ui.show_shortcuts
 }
 
 /// The Mix window's own native window, while Mix is in a separate window.
@@ -161,10 +161,13 @@ pub(crate) fn bring_forward(app: &mut SoundApp, window: crate::MainWindow) {
 }
 
 /// Gives the keyboard to the window [`bring_forward`] asked for, unless its key is still down. Called in the Mix
-/// window's pass.
+/// window's pass. Who leaves the window with the key down, for another program say, stays where they went.
 fn come_forward(app: &mut SoundApp, ctx: &egui::Context) {
     let key_up = |next: &mut Forward| !ctx.input_for(next.pressed_in, |i| next.keys.iter().any(|key| i.key_down(*key)));
     let Some(next) = app.forward.take_if(key_up) else { return };
+    if !next.keys.is_empty() && ctx.input_for(next.pressed_in, |i| i.viewport().focused) == Some(false) {
+        return;
+    }
     let to = if next.window == crate::MainWindow::Mix { ctx.viewport_id() } else { egui::ViewportId::ROOT };
     ctx.send_viewport_cmd_to(to, egui::ViewportCommand::Focus);
 }
