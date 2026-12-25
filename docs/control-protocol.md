@@ -153,6 +153,8 @@ The `setup.click_countoff` command accepts a `note_value` denominator of 1, 2, 4
 
 - Tracks: id (number) or name (`"Kick"`).
 - Clips: id (from `session.inspect`).
+- `tracks` and `clips` take a list, also for a single one (`["Kick"]`); `track` and `clip` take one. A value of another
+  type is refused, except `"selected"` and `"all"` as the `tracks` of `mix.insert` and `mix.insert_bypass`.
 - Positions: samples (`96000`), seconds (`{"seconds": 2.5}`), or a time string in any timebase,
   optionally prefixed: `"bars_beats:5|1|000"`, `"min_secs:0:12.500"`, `"timecode:00:00:10:00"`,
   `"samples:48000"`.

@@ -77,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn regroup(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "clip.regroup", p)?;
     if ids.len() < 2 {
         return Err(bad("clip.regroup", "select two or more clips"));
     }
@@ -194,7 +194,7 @@ fn unloop(e: &mut Engine, p: &Value) -> Result<Value> {
         Some("flatten") => false,
         Some(m) => return Err(bad(id, format!("unknown mode `{m}`"))),
     };
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, id, p)?;
     let s = e.session_mut();
     // All the loops are found before any is changed: what a loop is made of depends on the other clips of the track, and
     // taking the copies of one away must not change what another one is.
@@ -237,7 +237,7 @@ fn unloop(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn effects_set(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "clip.effects_set", p)?;
     let params = p.get("params").and_then(Value::as_object).ok_or_else(|| bad("clip.effects_set", "`params` must be an object of numbers"))?;
     let vals: Vec<(String, f64)> = params
         .iter()
@@ -257,7 +257,7 @@ fn effects_set(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn effects_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "clip.effects_bypass", p)?;
     if ids.is_empty() {
         return Err(bad("clip.effects_bypass", "select a clip"));
     }
@@ -271,7 +271,7 @@ fn effects_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn effects_render(e: &mut Engine, p: &Value) -> Result<Value> {
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "clip.effects_render", p)?;
     let mut n = 0;
     for id in &ids {
         if crate::io::render_clip_gain(e, "clip.effects_render", *id, true)? {
@@ -291,7 +291,7 @@ fn effects_render(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "clip.conform_to_tempo";
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, id, p)?;
     let given = p.get("source_bpm").and_then(Value::as_f64).filter(|b| b.is_finite());
     if let Some(b) = given
         && !(5.0..=1000.0).contains(&b)
@@ -328,7 +328,7 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn remove_pitch_shift(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "clip.remove_pitch_shift";
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, id, p)?;
     let s = e.session_mut();
     let mut n = 0;
     for cid in ids {

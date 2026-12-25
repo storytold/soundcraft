@@ -73,7 +73,7 @@ fn describe(s: &Session, t: RoomTone) -> Value {
 
 fn set(e: &mut Engine, p: &Value) -> Result<Value> {
     let explicit = p.get("clip").is_some() || p.get("clips").is_some();
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, SET, p)?;
     let s = e.session();
     let id = match ids.as_slice() {
         [id] => *id,

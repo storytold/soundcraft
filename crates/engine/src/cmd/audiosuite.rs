@@ -77,7 +77,7 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
             return generate(e, p, &name, &params, r);
         }
     }
-    let ids = clip_ids_param(e, p);
+    let ids = clip_ids_param(e, "audiosuite.process", p)?;
     if ids.is_empty() {
         return Err(bad("audiosuite.process", "select audio clips first"));
     }

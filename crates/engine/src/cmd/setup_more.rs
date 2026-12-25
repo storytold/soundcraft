@@ -1,6 +1,6 @@
 //! More Options toggles, the Setup menu (hardware, playback engine, I/O, timecode, click,
 //! shortcuts, MIDI setup) and File › Import › Session Data.
-use super::{CommandSpec, always, bad, command_specs, i64_or, str_param, track_param, tracks_param};
+use super::{CommandSpec, always, bad, command_specs, i64_or, list_param, not_a_list, str_param, track_param, tracks_param};
 
 use super::more_util::{midi_settings_of_copy, set_text, store_value, text, text_value, toggle_flag, unused, values_with_prefix};
 use crate::{Engine, EngineError, Result, cmd};
@@ -792,12 +792,12 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     let text_v = crate::io::read_session_text(&path)?;
     let mut other = Session::from_json(&text_v).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
     crate::no_input::upgrade_legacy_inputs(&mut other);
-    let names: Option<Vec<String>> =
-        p.get("tracks").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
-    let picked: Vec<soundcraft_model::Track> = match &names {
+    let names = list_param(p, id, "tracks", "track names")?;
+    let picked: Vec<soundcraft_model::Track> = match names {
         Some(ns) => {
             let mut v = Vec::new();
             for n in ns {
+                let n = n.as_str().ok_or_else(|| not_a_list(id, "tracks", "track names"))?;
                 v.push(other.track_by_name(n).cloned().ok_or_else(|| bad(id, format!("`{path}` has no track named `{n}`")))?);
             }
             v
@@ -1605,6 +1605,22 @@ mod tests {
         let mut again = Engine::default();
         assert_eq!(crate::io::open_session(&mut again, saved).unwrap(), Vec::<String>::new());
         assert!(again.session().pool.get(again.session().sources[0].id).is_some());
+    }
+
+    #[test]
+    fn import_session_data_refuses_tracks_that_are_no_list_of_names() {
+        let dir = std::env::temp_dir().join(format!("sc-import-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+        crate::io::save_session(&mut crate::demo::demo_engine(), &path).unwrap();
+        let mut e = Engine::default();
+        let before = e.session().clone();
+        for tracks in [json!("Kick"), json!(["Kick", 1])] {
+            let refused = e.execute("file.import_session_data", &json!({"path": path, "tracks": tracks})).unwrap_err();
+            assert!(refused.to_string().ends_with("`tracks` must be a list of track names"), "{tracks}: {refused}");
+            assert_eq!(*e.session(), before, "{tracks} brought other tracks");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

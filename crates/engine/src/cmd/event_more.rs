@@ -104,7 +104,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{clips?} — returns MIDI clips to their stored original performance",
             has_selection,
-            |e, p| performance(e, p, false)
+            |e, p| performance(e, "event.restore_performance", p, false)
         ),
         cmd!(
             "event.flatten_performance",
@@ -113,7 +113,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{clips?} — makes the current notes the performance that Restore returns to",
             has_selection,
-            |e, p| performance(e, p, true)
+            |e, p| performance(e, "event.flatten_performance", p, true)
         ),
         cmd!(noundo "event.midi_track_offsets", "MIDI Track Offsets", ["Event"], None, "{track?, offset?: samples|{seconds}} — sets (or lists) per-track MIDI playback offsets", always, midi_offsets),
         cmd!(noundo "event.midi_rtp", "MIDI Real-Time Properties", ["Event"], None, "{tracks?, velocity?: ±127, transpose?: ±127, duration?: % (100), delay?: ticks, clear?: bool} — 960 ticks per quarter note", always, midi_rtp),
@@ -327,12 +327,13 @@ fn change_tempos(s: &mut Session, id: &str, t0: i64, t1: i64, new: impl Fn(f64) 
     Ok(events.len())
 }
 
-fn midi_clip_ids(e: &Engine, p: &Value) -> Vec<(TrackId, ClipId)> {
+fn midi_clip_ids(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<(TrackId, ClipId)>> {
     let s = e.session();
-    clip_ids_param(e, p)
+    let ids = clip_ids_param(e, cmd, p)?;
+    Ok(ids
         .into_iter()
         .filter_map(|id| s.find_clip(id).filter(|(_, c)| matches!(c.content, ClipContent::Midi { .. })).map(|(t, _)| (t, id)))
-        .collect()
+        .collect())
 }
 
 fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -344,7 +345,7 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
         Some("split") => true,
         Some(a) => return Err(bad(id, format!("unknown action `{a}`"))),
     };
-    let clips = midi_clip_ids(e, p);
+    let clips = midi_clip_ids(e, id, p)?;
     if clips.is_empty() {
         return Err(bad(id, "select MIDI clips"));
     }
@@ -495,8 +496,8 @@ fn step_input(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clip": host, "notes": added, "next": end}))
 }
 
-fn performance(e: &mut Engine, p: &Value, flatten: bool) -> Result<Value> {
-    let clips = midi_clip_ids(e, p);
+fn performance(e: &mut Engine, cmd: &str, p: &Value, flatten: bool) -> Result<Value> {
+    let clips = midi_clip_ids(e, cmd, p)?;
     let s = e.session_mut();
     let mut n = 0;
     for (_, cid) in clips {

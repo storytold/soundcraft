@@ -208,7 +208,7 @@ fn selected_track_color(app: &SoundApp) -> Option<[u8; 3]> {
 /// `clip.color` skips it, so an empty list means nothing to colour.
 fn shift_clips(app: &SoundApp) -> Vec<ClipId> {
     let s = app.engine.session();
-    soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({})).into_iter().filter(|c| s.find_clip(*c).is_some()).collect()
+    app.engine.target_clips().into_iter().filter(|c| s.find_clip(*c).is_some()).collect()
 }
 
 /// The colour of what the palette colours now.
@@ -222,9 +222,7 @@ fn shown_color(app: &SoundApp, shift: bool) -> Option<[u8; 3]> {
     let s = app.engine.session();
     match app.ui.color_palette_target {
         // The list of Shift clips is built whole, but the clip lookups stop at the first one found.
-        PaletteTarget::Tracks if shift => {
-            soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({})).into_iter().find_map(|c| clip_color(app, c))
-        }
+        PaletteTarget::Tracks if shift => app.engine.target_clips().into_iter().find_map(|c| clip_color(app, c)),
         PaletteTarget::Tracks => selected_track_color(app),
         PaletteTarget::ClipsInTracks => clips_on_selected_tracks(app).next().and_then(|c| clip_color(app, c)),
         PaletteTarget::ClipsInClipList => s.edit.selected_clips.iter().find_map(|c| clip_color(app, *c)),
