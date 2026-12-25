@@ -934,7 +934,7 @@ struct Active {
 
 impl Active {
     fn of(look: crate::look::CustomLook) -> Self {
-        let theme = Arc::new(controls_follow_panel(crate::look::theme_with(builtin_theme(), &look)));
+        let theme = Arc::new(theme_in_force(&look));
         let (dark, dark_warnings) = resolve_palette(&theme, Mode::Dark);
         let (light, light_warnings) = resolve_palette(&theme, Mode::Light);
         let warnings = [crate::look::new_warnings(Mode::Dark, dark_warnings), crate::look::new_warnings(Mode::Light, light_warnings)];
@@ -1067,6 +1067,11 @@ fn steps_for(text: Color32, surface: Color32) -> Tokens {
     if is_light_under(text, surface) { Tokens::LIGHT } else { Tokens::DARK }
 }
 
+/// SoundCraft's theme with `look` applied, and the shades that follow it.
+pub(crate) fn theme_in_force(look: &crate::look::CustomLook) -> ThemeDef {
+    controls_follow_panel(crate::look::theme_with(builtin_theme(), look))
+}
+
 /// `theme` with buttons and text fields in a shade of a picked Panel colour. They are craft-theme tokens the
 /// customization window doesn't offer, so they are pinned here, where craft-ui's widgets get them too. A mode whose
 /// Panel colour is SoundCraft's own stays exactly as it is.
@@ -1080,12 +1085,18 @@ fn controls_follow_panel(mut theme: ThemeDef) -> ThemeDef {
         let step = |ours| beside(t.panel_bg, base.panel_bg, ours);
         let [button, hover] = readable([base.button, base.button_hi].map(step), t.text_dim, t.panel_bg, KEY_TOP);
         let [field] = readable([step(base.slot_bg)], t.text_dim, t.panel_bg, 0.0);
-        for (token, color) in [
+        let mut shades = vec![
             (ColorToken::SurfaceControl, button),
             (ColorToken::StateHover, hover),
             (ColorToken::SurfaceSunken, field),
             (ColorToken::LineControlEdge, step(base.button_border)),
-        ] {
+        ];
+        // A light panel in Dark, or a dark one in Light, needs the other mode's selected rows too, unless they are picked.
+        if t.row_selected == table.row_selected && base.row_selected != table.row_selected {
+            let [row] = readable([base.row_selected], t.text_dim, t.panel_bg, 0.0);
+            shades.push((ColorToken::StateSelected, row));
+        }
+        for (token, color) in shades {
             match crate::look::pinned(&theme, mode, token, color) {
                 Ok(next) => theme = next,
                 Err(e) => log::warn!("the shade for {} left out: {e}", token.path()),
@@ -1645,6 +1656,28 @@ mod tests {
                     assert!(ratio >= 4.5, "{name} in {mode:?}, {what}: {ink:?} on {on:?} is {ratio:.2}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_selected_row_reads_on_a_panel_made_for_the_other_mode() {
+        for (mode, own, other) in [(Mode::Dark, Tokens::DARK, Tokens::LIGHT), (Mode::Light, Tokens::LIGHT, Tokens::DARK)] {
+            let picks = [(ColorToken::SurfacePanel, other.panel_bg), (ColorToken::TextNormal, other.text), (ColorToken::TextMuted, other.text_dim)];
+            let (t, theme) = picked(mode, &picks);
+            for ink in [t.text, t.text_dim] {
+                let ratio = contrast_ratio(ink, t.row_selected);
+                assert!(ratio >= 4.5, "{mode:?}: {ink:?} on a selected row is {ratio:.2}");
+            }
+            assert_ne!(t.row_selected, t.panel_bg, "{mode:?}: a selected row still stands out");
+            let on_row = |w: &craft_theme::ContrastCheck| w.bg == ColorToken::StateSelected;
+            assert!(!resolve_palette(&theme, mode).1.iter().any(on_row), "{mode:?}: nothing left to warn about");
+
+            let mine = rgb([200, 40, 40]);
+            let (t, _) = picked(mode, &[picks[0], picks[1], picks[2], (ColorToken::StateSelected, mine)]);
+            assert_eq!(t.row_selected, mine, "{mode:?}: a picked row colour stays");
+            let near = Color32::from_rgb(own.panel_bg.r(), own.panel_bg.g() + 6, own.panel_bg.b());
+            let (t, _) = picked(mode, &[(ColorToken::SurfacePanel, near)]);
+            assert_eq!(t.row_selected, own.row_selected, "{mode:?}: a panel of the mode's own kind keeps its rows");
         }
     }
 

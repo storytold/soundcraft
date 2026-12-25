@@ -312,7 +312,7 @@ pub(crate) fn token_color(t: &crate::theme::Tokens, token: ColorToken) -> Option
 
 /// The colour `token` shows in `mode` with `look` in force.
 pub(crate) fn effective(look: &CustomLook, mode: Mode, token: ColorToken) -> Color32 {
-    look.color(mode, token).unwrap_or_else(|| to_color32(resolved(&crate::theme::builtin_theme(), mode).get(token)))
+    look.color(mode, token).unwrap_or_else(|| to_color32(resolved(&crate::theme::theme_in_force(look), mode).get(token)))
 }
 
 /// The parameters of the look commands and `window.ui_customization`, as `engine.commands` lists them; `None` for
@@ -360,7 +360,8 @@ pub fn command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, 
 
 fn colors(app: &SoundApp) -> Value {
     let look = &app.ui.custom_look;
-    let builtin = [resolved(&crate::theme::builtin_theme(), Mode::Dark), resolved(&crate::theme::builtin_theme(), Mode::Light)];
+    let theme = crate::theme::theme_in_force(look);
+    let shown = [resolved(&theme, Mode::Dark), resolved(&theme, Mode::Light)];
     let sections: Vec<Value> = SECTIONS
         .iter()
         .map(|s| {
@@ -368,7 +369,7 @@ fn colors(app: &SoundApp) -> Value {
                 .colors
                 .iter()
                 .map(|(token, label)| {
-                    let value = |mode: Mode, i: usize| hex(look.color(mode, *token).unwrap_or_else(|| to_color32(builtin[i].get(*token))));
+                    let value = |mode: Mode, i: usize| hex(look.color(mode, *token).unwrap_or_else(|| to_color32(shown[i].get(*token))));
                     json!({
                         "token": token.path(),
                         "label": label,
@@ -402,7 +403,7 @@ fn set_color(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     }
     let look = &app.ui.custom_look;
     // Not refused: a pair below its minimum is the user's call. Said, so an agent can tell the user too.
-    let theme = theme_with(crate::theme::builtin_theme(), look);
+    let theme = crate::theme::theme_in_force(look);
     let warnings = new_warnings(mode, failing_pairs(&resolve(&theme, mode)));
     let warnings: Vec<Value> = warnings_for(token, &warnings)
         .map(|(other, w)| json!({"with": other.path(), "ratio": (w.ratio * 100.0).round() / 100.0, "minimum": w.minimum}))
@@ -504,6 +505,24 @@ mod tests {
 
     fn app() -> SoundApp {
         SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default())
+    }
+
+    /// A selected row's shade follows a light panel in Dark; the commands name the shade on show, not SoundCraft's own.
+    #[test]
+    fn a_shade_that_follows_the_panel_is_the_one_reported() {
+        let mut app = app();
+        let read = json!({"token": "state.selected", "mode": "dark"});
+        let own = app.run("ui.theme.color", read.clone()).unwrap();
+        for (token, color) in [("surface.panel", "#f3e3c3"), ("text.normal", "#33220f"), ("text.muted", "#4a3a22")] {
+            app.run("ui.theme.color", json!({"token": token, "color": color, "mode": "dark"})).unwrap();
+        }
+        let followed = app.run("ui.theme.color", read).unwrap();
+        assert_ne!(followed["color"], own["color"]);
+        assert_eq!((&followed["custom"], &followed["warnings"]), (&json!(false), &json!([])), "{followed}");
+        let listed = app.run("ui.theme.colors", json!({})).unwrap();
+        let row =
+            listed["sections"].as_array().unwrap().iter().flat_map(|s| s["colors"].as_array().unwrap()).find(|c| c["token"] == "state.selected");
+        assert_eq!(row.unwrap()["dark"], followed["color"]);
     }
 
     #[test]
