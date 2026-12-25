@@ -1372,9 +1372,9 @@ pub(crate) fn hint_upcoming(s: &soundcraft_model::Session, clip: &soundcraft_mod
     }
 }
 
-/// Plays `audio` from its stream when it has one, and asks for read-ahead from `first` in the
+/// Plays `audio` from its stream when it has one, and asks for read-ahead from `first`, if given, in the
 /// hint round of the mixer block being rendered ([`StreamedAudio::hint`]).
-pub(crate) fn render_streamed(audio: &SourceAudio, each: impl FnOnce(&mut dyn FnMut(usize, i64) -> f32), first: i64) -> bool {
+pub(crate) fn render_streamed(audio: &SourceAudio, each: impl FnOnce(&mut dyn FnMut(usize, i64) -> f32), first: Option<i64>) -> bool {
     if !is_stub(audio) {
         return false;
     }
@@ -1399,7 +1399,9 @@ pub(crate) fn render_streamed(audio: &SourceAudio, each: impl FnOnce(&mut dyn Fn
     let Some(st) = streams.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), audio) && w.strong_count() > 0).map(|(_, s)| s) else {
         return false;
     };
-    st.hint(u64::try_from(first).unwrap_or(0), true);
+    if let Some(first) = first {
+        st.hint(u64::try_from(first).unwrap_or(0), true);
+    }
     let mut r = st.reader(true);
     each(&mut |ch, x| r.at(ch, x));
     true
@@ -2581,5 +2583,23 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// A clip about to start whose effects read it already asks like one that plays. Otherwise clips that start
+    /// later can keep its first block from being read in time.
+    #[test]
+    fn a_clip_its_effects_read_ahead_is_read_before_clips_that_start_later() {
+        let dir = Scratch::new("lookahead-first");
+        let (mut s, st) = shared_source(&dir, 40);
+        let later: Vec<(i64, i64)> = (0..HINTS as u64).map(|k| (5_000, block_offset(2 * k))).collect();
+        one_clip_tracks(&mut s, &later);
+        // Starts 88 samples after the first block of 512, and is read 480 samples ahead.
+        let soon = 30;
+        let t = one_clip_tracks(&mut s, &[(600, block_offset(soon))])[0];
+        let clip = s.track(t).unwrap().clips()[0].id.0;
+        s.edit.values.insert(format!("clip_fx.{clip}.comp.lookahead"), 10.0);
+        let hinted = Arc::clone(&st);
+        render_until(s, 0, move || hinted.wanted().contains(&soon));
+        assert!(st.wanted().contains(&soon), "{:?}", st.wanted());
     }
 }
