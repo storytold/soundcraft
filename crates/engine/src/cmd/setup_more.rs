@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Hardware...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null} — output device and buffer. Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device. Headless stores the request and returns applied: false; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
+            "{device?: output name, buffer_size?: 16..=8192 or null} — output device and buffer. Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, and `pending: true` while an output that has not answered yet may still be taken up. Headless stores the request and returns applied: false; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
             always,
             |e, p| engine_settings(e, p, "setup.hardware")
         ),
@@ -68,6 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |e, p| engine_settings(e, p, "setup.playback_engine")
         ),
         cmd!(noundo "setup.disk_allocation", "Disk Allocation...", ["Setup"], None, "{path?, track?} — the record folder for the session, or for one track", always, disk_allocation),
+        cmd!(noundo "setup.disk_cache", "Disk Cache", [], None, "{limit_mb?: 128..=65536, or null for the default} — the most memory all files played from disk may keep together; kept for the app, not the session. Returns limit_mb, used_mb and, after a change, saved", always, crate::disk_cache::command),
         cmd!(noundo "setup.peripherals", "Peripherals...", ["Setup"], None, "{settings?: {name: number|bool|string}} — control surface / sync device settings", always, peripherals),
         cmd!(
             "setup.io",
@@ -328,7 +329,10 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
     if action == "list" {
         return Ok(io_state(e.session()));
     }
-    let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(id, "`name` required"))?.to_string();
+    let requested_name = str_param(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| bad(id, "`name` required"))?;
+    let name = requested_name.trim().to_string();
+    let name =
+        if action == "rename_bus" { e.session().busses.iter().find(|b| b.name == requested_name).map_or(name, |b| b.name.clone()) } else { name };
     let new_name = str_param(p, "new_name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     let format = match str_param(p, "format") {
         Some(f) => ChannelFormat::from_id(f).ok_or_else(|| bad(id, format!("unknown format `{f}`")))?,
@@ -725,7 +729,13 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         for pl in &mut tr.playlists {
             crate::edit::drop_collapsed_at_rate(&mut pl.clips, from, sr);
             for c in &mut pl.clips {
-                c.id = s.new_clip_id();
+                let effects = crate::ClipEffects::of(&other, c.id);
+                let donor_clip = std::mem::replace(&mut c.id, s.new_clip_id());
+                // The performance that Restore Performance goes back to is kept beside the clip, by its number.
+                if let Some(played) = other.midi_originals.get(&donor_clip.0) {
+                    s.midi_originals.insert(c.id.0, played.clone());
+                }
+                effects.give(s, c.id);
                 if let ClipContent::Audio { source, .. } = &mut c.content
                     && let Some(n) = map.get(&source.0)
                 {
@@ -837,6 +847,37 @@ mod tests {
         assert_eq!(e.session().outputs.len(), 2);
         assert!(e.execute("setup.io", &json!({"action": "nope", "name": "x"})).is_err());
         assert!(e.can_undo());
+    }
+
+    #[test]
+    fn io_rename_bus_keeps_whitespace_identity_and_undo() {
+        let mut e = crate::demo::demo_engine();
+        let spaced = e.session().bus_by_name("Verb").unwrap().id;
+        e.execute("setup.io", &json!({"action": "create_bus", "name": "Delay"})).unwrap();
+        let unspaced = e.session().bus_by_name("Delay").unwrap().id;
+        {
+            let s = e.session_mut();
+            s.busses.iter_mut().find(|b| b.id == spaced).unwrap().name = " Verb ".into();
+            s.busses.iter_mut().find(|b| b.id == unspaced).unwrap().name = "Verb".into();
+        }
+
+        let err = e.execute("setup.io", &json!({"action": "rename_bus", "name": " Verb ", "new_name": "Verb"})).unwrap_err().to_string();
+        assert!(err.contains("a bus named `Verb` exists"));
+        assert_eq!(e.session().bus(spaced).unwrap().name, " Verb ");
+        assert_eq!(e.session().bus(unspaced).unwrap().name, "Verb");
+
+        e.execute("setup.io", &json!({"action": "rename_bus", "name": " Verb ", "new_name": "Hall"})).unwrap();
+        assert_eq!(e.session().bus(spaced).unwrap().name, "Hall");
+        assert_eq!(e.session().bus(unspaced).unwrap().name, "Verb");
+        assert!(e.undo());
+        assert_eq!(e.session().bus(spaced).unwrap().name, " Verb ");
+
+        // With no exact padded bus, a legacy padded request still falls back to the canonical name.
+        e.session_mut().busses.iter_mut().find(|b| b.id == spaced).unwrap().name = "Delay".into();
+        e.execute("setup.io", &json!({"action": "rename_bus", "name": " Verb ", "new_name": "Hall"})).unwrap();
+        assert_eq!(e.session().bus(unspaced).unwrap().name, "Hall");
+        assert!(e.undo());
+        assert_eq!(e.session().bus(unspaced).unwrap().name, "Verb");
     }
 
     #[test]

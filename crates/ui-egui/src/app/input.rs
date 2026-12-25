@@ -14,6 +14,9 @@ impl SoundApp {
         // copy appended last time before appending the still-pending batch again: otherwise a
         // single queued key press would arrive once per hidden tick and run N times on restore.
         self.remove_injected(raw);
+        if !self.synthetic_pointer_active {
+            crate::framework::hold_scripted_button(ctx, None);
+        }
         self.release_scripted_modifiers(ctx, &mut raw.events);
         self.host_keys_down = None;
         // An expired key/scroll batch was already stripped from the retained input above. A UI
@@ -77,8 +80,9 @@ impl SoundApp {
         }
         let mut injected = Vec::with_capacity(batch.len() * 2);
         for e in &batch {
-            if let egui::Event::PointerButton { pressed: true, modifiers, .. } = e {
+            if let egui::Event::PointerButton { pressed: true, modifiers, button, .. } = e {
                 self.synthetic_pointer_active = true;
+                crate::framework::hold_scripted_button(ctx, Some(*button));
                 self.synthetic_modifiers = Some(*modifiers).filter(egui::Modifiers::any);
             }
             if let egui::Event::PointerButton { pos, .. } | egui::Event::PointerMoved(pos) = e {
@@ -154,9 +158,10 @@ impl SoundApp {
         self.injected_events.clear();
     }
 
-    /// Load dropped audio into the IR Reverb window or the sampler track under the drop point;
-    /// leave everything else for the native/browser shell to open or import.
-    pub(super) fn route_dropped_files(&mut self) {
+    /// Load dropped audio into the IR Reverb window or the sampler track under the drop point, place
+    /// audio dropped on the Edit window's tracks where it was released, and leave everything else
+    /// for the native/browser shell to open or import.
+    pub(super) fn route_dropped_files(&mut self, ctx: &egui::Context, flip_snap: bool) {
         if self.pending_drops.is_empty() {
             return;
         }
@@ -164,7 +169,8 @@ impl SoundApp {
         for (file, pos) in std::mem::take(&mut self.pending_drops) {
             // As before, one dropped audio file goes to the window or track under the pointer;
             // the rest are left to the shell.
-            let claim = !claimed && sampler_window::is_audio_name(file.path());
+            // While a session is being opened, all of them are: they wait for it.
+            let claim = !claimed && !self.opening.pending() && sampler_window::is_audio_name(file.path());
             let sampler = self.drop_track_in_front(pos).filter(|_| claim);
             // A response is read from its path, so a browser's drop (bytes, no path) is the shell's.
             // Where an IR Reverb window and a sampler target are both under the pointer, the one
@@ -179,7 +185,11 @@ impl SoundApp {
                 continue;
             }
             let Some(track) = sampler else {
-                self.host_drops.push(file);
+                // Not `pos`: egui's last pointer position may be from before the drag.
+                let released = self.file_drops.release_point();
+                if !crate::edit_window::file_drop::take(self, ctx, file.path(), released, flip_snap) {
+                    self.host_drops.push(file);
+                }
                 continue;
             };
             claimed = true;

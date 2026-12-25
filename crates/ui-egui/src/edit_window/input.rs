@@ -129,7 +129,10 @@ struct LaneCtx<'a> {
 /// The lane's response, with its clip context menu and the drops it accepts.
 fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) -> egui::Response {
     let id = ui.scope_id().with(("lane", track.id.0));
-    let resp = ui.interact(lane, id, Sense::click_and_drag());
+    // The pointer only: every gesture starts at a place on the lane, so there is nothing for Tab to stop at.
+    let resp = ui.interact(lane, id, Sense::CLICK | Sense::DRAG);
+    // Audio files dragged in from outside land on the lane under the pointer.
+    app.file_drops.lane(track, lane);
     // The clip menu is attached before the early return below: once the menu is open the pointer
     // is over the popup, the lane has no hover position, and the rest of this function bails out.
     // The clip is remembered at the right-click so the menu keeps its target while it is used.
@@ -147,7 +150,7 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
     // Audio files dropped from the Clip List.
     if egui::DragAndDrop::has_payload_of_type::<crate::DragSource>(ui.ctx())
         && let Some(src) = resp.dnd_release_payload::<crate::DragSource>()
-        && let Some(p) = ui.ctx().pointer_latest_pos()
+        && let Some(p) = ui.ctx().pointer_interact_pos()
     {
         let s = app.engine.session();
         let at = drag_snap(s, sample_at(s, tl, p.x).max(0), ui.input(|i| i.modifiers.command));
@@ -474,7 +477,9 @@ fn gain_reset_release(ui: &Ui, lane_id: egui::Id, epoch: u64, icon_at: impl Fn(P
                     let plain_alt = modifiers.alt && !modifiers.shift && !modifiers.ctrl && !modifiers.command;
                     released = press.take().and_then(|(_, id)| (plain_alt && icon_at(*pos) == Some(id)).then_some(id));
                 }
-                egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
+                // A lifted finger is gone right after its release, which still counts.
+                egui::Event::PointerGone => press = None,
+                egui::Event::WindowFocused(false) => {
                     press = None;
                     released = None;
                 }
@@ -737,7 +742,7 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
 fn menu_button(ui: &mut Ui, label: &str, cmd: &str, same_as_shortcut: bool) -> bool {
     let mut button = egui::Button::new(crate::localization::text(label));
     let mac = ui.ctx().os().is_mac();
-    let shortcut = crate::menus::shortcut_for(cmd).map(|s| crate::shortcuts::display_shortcut(s, mac));
+    let shortcut = crate::menus::shortcut_for(cmd).map(|s| crate::shortcuts::display_shortcut(&s, mac));
     // No empty shortcut text (no shortcut, or a Mac Control chord off a Mac): it would leave a trailing space in the
     // item's accessible name.
     if same_as_shortcut && let Some(text) = shortcut.filter(|t| !t.is_empty()) {

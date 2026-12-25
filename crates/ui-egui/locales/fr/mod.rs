@@ -478,6 +478,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Hardware..." => "Matériel...",
         "Harmonic" => "Harmonique",
         "Heal Separation" => "Réparer la séparation",
+        "Groups resumed" => "Groupes réactivés",
+        "Groups suspended" => "Groupes suspendus",
         "HEAT" => "HEAT",
         "HF Damping" => "Amortissement HF",
         "HF Freq" => "Fréq HF",
@@ -947,8 +949,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "Recover" => "Récupérer",
         "Recover Unsaved Work" => "Récupérer le travail non enregistré",
-        "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes." => {
-            "« {name} » récupéré, mais {n} fichier(s) audio manquent. Enregistrez-le pour conserver les modifications."
+        "Recovered “{name}”, but {n} audio file(s) are missing or cut off. Save it to keep the changes." => {
+            "« {name} » récupéré, mais {n} fichier(s) audio manquent ou sont incomplets. Enregistrez-le pour conserver les modifications."
         }
         "Recovered “{name}”. Save it to keep the changes." => "« {name} » récupéré. Enregistrez-le pour conserver les modifications.",
         "Recti-Fi" => "Recti-Fi",
@@ -1224,6 +1226,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Surround pan: drag the puck · double-click: front centre · Alt-drag: divergence" => {
             "Pan surround : faites glisser le palet · double-clic : centre avant · Alt-glisser : divergence"
         }
+        "Suspend All Groups" => "Suspendre tous les groupes",
         "Sustain" => "Maintien",
         "Swing %" => "Swing %",
         "Sync Point" => "Point de synchro",

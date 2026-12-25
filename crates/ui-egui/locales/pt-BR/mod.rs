@@ -580,6 +580,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Glide to Current" => "Deslizar para o atual",
         "Group" => "Grupo",
         "Group..." => "Agrupar...",
+        "Groups resumed" => "Grupos retomados",
+        "Groups suspended" => "Grupos suspensos",
         "HEAT" => "HEAT",
         "Halve Edit" => "Reduzir edição pela metade",
         "Hardware..." => "Hardware...",
@@ -1386,6 +1388,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Reconnect it, then use Reconnect audio device in Setup › Playback Engine." => {
             "Reconecte-o e use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
         }
+        "Recording from “{name}”: the default audio input did not open." => "Gravando de “{name}”: a entrada de áudio padrão não abriu.",
         "Recording stopped: {cause} The take is kept up to there. {then}" => "Gravação interrompida: {cause} A gravação foi mantida até aqui. {then}",
         "Recording stopped: {what} The take is kept up to there. {then}" => "Gravação interrompida: {what} A gravação foi mantida até aqui. {then}",
         "Remove configuration" => "Remover configuração",
@@ -1701,8 +1704,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Loop-recorded {} take(s)" => "Gravadas em loop: {} tomada(s)",
         "Recorded {} clip(s)" => "{} clipe(s) gravado(s)",
         "Recovered “{name}”. Save it to keep the changes." => "Recuperada “{name}”. Salve para manter as alterações.",
-        "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes." => {
-            "Recuperada “{name}”, mas {n} arquivo(s) de áudio estão ausentes. Salve para manter as alterações."
+        "Recovered “{name}”, but {n} audio file(s) are missing or cut off. Save it to keep the changes." => {
+            "Recuperada “{name}”, mas {n} arquivo(s) de áudio estão ausentes ou incompletos. Salve para manter as alterações."
         }
         "SoundCraft hit an internal error (see the log). Your changes were autosaved: save them, then restart SoundCraft." => {
             "O SoundCraft encontrou um erro interno (consulte o registro). Suas alterações foram salvas automaticamente: salve-as e reinicie o SoundCraft."
@@ -1721,6 +1724,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{} volume" => "Volume de {}",
         "{name} · Send {letter}" => "{name} · Envio {letter}",
         "{name} send level" => "Nível de envio de {name}",
+        "Suspend All Groups" => "Suspender todos os grupos",
         "Type to search preferences" => "Digite para pesquisar as preferências",
         "{name} loaded into the sampler" => "{name} carregado no sampler",
         "SoundCraft Preferences" => "Preferências do SoundCraft",

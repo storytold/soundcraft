@@ -110,7 +110,7 @@ pub fn run(app: &mut SoundApp, action: &Action) {
             // since (its own instrument moved away) is refused too.
             || app.engine.session().track(*track).and_then(crate::mix_window::midi_instrument_insert).is_some())
     {
-        app.ui.status = text("The selected track changed: choose the instrument again").to_string();
+        app.ui.say(text("The selected track changed: choose the instrument again").to_string());
         return;
     }
     match action {
@@ -118,9 +118,9 @@ pub fn run(app: &mut SoundApp, action: &Action) {
         Action::ClearRecent => crate::recent::clear(app),
         Action::SetInstrument { track, plugin, .. } => crate::mix_window::pick_instrument(app, *track, plugin),
         Action::EditInstrument { track, .. } => {
-            let w = (*track, soundcraft_mix::INSTRUMENT_SLOT);
-            if !app.ui.plugin_windows.contains(&w) {
-                app.ui.plugin_windows.push(w);
+            let instrument = app.engine.session().track(*track).and_then(|t| t.instrument.as_ref());
+            if instrument.is_some_and(|i| can_edit_instrument(&i.plugin)) {
+                app.show_plugin_window((*track, soundcraft_mix::INSTRUMENT_SLOT), false);
             }
         }
         // The scan runs in helper processes while the window keeps drawing; the submenu shows how
@@ -178,6 +178,11 @@ fn before_scan(running: bool, progress: impl FnOnce() -> Option<(usize, usize)>,
     }
 }
 
+/// The native menu exposes parameter editing for built-in instruments only.
+fn can_edit_instrument(id: &str) -> bool {
+    !soundcraft_mix::is_third_party(id) && crate::mix_window::plugin_info(id).is_some()
+}
+
 /// Track › Instrument for the selected instrument track, or MIDI track: its instrument's name (and, for a
 /// built-in one, its parameters), then the built-in and hosted instruments, the current one
 /// checked. Disabled and empty with neither selected. For a MIDI track with no instrument of its own whose
@@ -197,7 +202,7 @@ fn instrument(app: &SoundApp) -> (bool, Vec<Entry>) {
         && let Some(info) = crate::mix_window::plugin_info(cur)
     {
         out.push(Entry::disabled(info.name));
-        if !soundcraft_mix::is_third_party(cur) {
+        if can_edit_instrument(cur) {
             out.push(Entry::item(text("Edit Parameters…"), Action::EditInstrument { document, track }));
         }
         out.push(Entry::Separator);
@@ -426,6 +431,31 @@ mod tests {
         app.advance_test_clock(std::time::Duration::from_secs(60));
         assert!(enabled(&mut app), "re-checked once the app clock has moved past the check's lifetime");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_parameters_refuses_a_track_that_now_has_a_hosted_instrument() {
+        let mut app = app();
+        let track = app.run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+        app.run("edit.select", json!({"tracks": [track]})).unwrap();
+        app.run("mix.instrument", json!({"track": track, "plugin": "sampler"})).unwrap();
+        let [_, Contents { entries, .. }] = submenus(&mut app);
+        let action = entries
+            .iter()
+            .find_map(|entry| match entry {
+                Entry::Item { action: Some(action @ Action::EditInstrument { .. }), .. } => Some(action.clone()),
+                _ => None,
+            })
+            .expect("built-in instrument has Edit Parameters");
+        let id = soundcraft_model::TrackId(track);
+        app.engine.session_mut().track_mut(id).unwrap().instrument.as_mut().unwrap().plugin = "clap:not.installed".into();
+        let windows = app.ui.plugin_windows.clone();
+        let reusable = app.ui.reusable_plugin_window;
+        let focus = app.ui.plugin_window_focus.into;
+        run(&mut app, &action);
+        assert_eq!(app.ui.plugin_windows, windows);
+        assert_eq!(app.ui.reusable_plugin_window, reusable);
+        assert_eq!(app.ui.plugin_window_focus.into, focus);
     }
 
     #[test]

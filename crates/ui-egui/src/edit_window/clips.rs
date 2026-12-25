@@ -3,8 +3,9 @@ use super::input::{clip_gain_icon, near_fade_midpoint};
 use super::layout::{sample_at, x_of};
 use super::{
     Align2, Clip, ClipContent, Color32, CornerRadius, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Session, Shape, SoundApp, Stroke,
-    StrokeKind, TimeFormat, Tokens, Tool, Track, bold, clip_colors, format_position, pos2, regular, vec2,
+    StrokeKind, TimeFormat, Tokens, Tool, Track, bold, clip_colors, pos2, regular, vec2,
 };
+use crate::spot::recorded_at;
 use crate::theme::selected_body_over;
 use soundcraft_time::{FrameRate, GridScale, SampleRate, Timecode};
 use std::borrow::Borrow;
@@ -661,10 +662,10 @@ fn draw_gain_line(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     let show_gain = s.edit.flag("view.clip.gain_line") && (!clip.gain_env.is_empty() || clip.gain_db.abs() > 0.01 || track.view == "clip_gain");
     if show_gain && body_r.height() > 12.0 {
         let pts = super::gain_line::line_points(s, tl, clip, body_r);
-        // Breakpoints a trim has left past the clip's edges stay in the envelope but draw nothing.
+        // A breakpoint near an edge draws no dot past it.
         let painter = painter.with_clip_rect(body_r.intersect(painter.clip_rect()));
         // Each part of the clip takes the ink that reads on its body.
-        for p in pts.iter().skip(1).take(clip.gain_env.len()) {
+        for p in pts.iter().skip(1).take(pts.len().saturating_sub(2)) {
             if g.covered.is_some_and(|(a, b)| (a..=b).contains(&p.x)) {
                 painter.circle_filled(*p, 3.5, MARK_HALO);
                 painter.circle_filled(*p, 2.5, MARK_CORE);
@@ -819,17 +820,8 @@ fn clip_time_text(s: &Session, clip: &Clip) -> Option<String> {
     if s.edit.flag("view.clip.time.current") {
         Some(s.format_position(clip.start, s.edit.main_counter))
     } else if s.edit.flag("view.clip.time.original") || s.edit.flag("view.clip.time.user") {
-        clip.source().and_then(|src| s.source(src)).map(|src| {
-            format_position(
-                i64::try_from(src.time_reference).unwrap_or(0).saturating_add(clip.source_offset()).saturating_sub(s.timecode_start),
-                TimeFormat::Timecode,
-                s.sample_rate,
-                &s.tempo,
-                s.frame_rate,
-                0,
-                0,
-            )
-        })
+        let src = clip.source().and_then(|id| s.source(id))?;
+        Some(s.format_position(recorded_at(s, src.time_reference).saturating_add(clip.source_offset()), TimeFormat::Timecode))
     } else {
         None
     }
