@@ -286,6 +286,7 @@ fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, std::sync::mpsc::
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -484,6 +485,7 @@ fn tone_session() -> (Arc<Shared>, AudioState, std::sync::mpsc::Sender<Cmd>) {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -694,6 +696,7 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     };
     let fault = Fault::default();
     let mut out = [0.5f32; 8];
@@ -759,6 +762,7 @@ fn audio_state_plays_and_stops_at_end() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -779,6 +783,7 @@ fn short_device_callbacks_render_short_mix_blocks() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -805,6 +810,7 @@ fn audio_output_state(format: soundcraft_model::ChannelFormat, channels: Vec<Vec
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -1054,6 +1060,7 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&s), 48_000.0, channel().0);
@@ -1089,6 +1096,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -1301,6 +1309,7 @@ fn the_audio_state_comes_back_even_when_the_callback_is_released_late_on_another
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let session = Arc::new(Session::new("t", soundcraft_time::SampleRate::new(48_000).unwrap()));
     let st = AudioState::new(channel().1, shared, session, 48_000.0, channel().0);
@@ -1327,6 +1336,7 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
             audition: Default::default(),
+            preview: Default::default(),
         })
     };
     let (tx, rx) = channel();
@@ -1381,6 +1391,7 @@ fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -1545,6 +1556,7 @@ fn the_silent_clock_hands_its_audio_state_back_when_stopped() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -1748,6 +1760,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -1779,6 +1792,7 @@ fn looping_wraps() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -1802,6 +1816,7 @@ fn playing_from_before_a_loop_reaches_its_end_then_stays_inside_it() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -1844,6 +1859,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
             audition: Default::default(),
+            preview: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1888,6 +1904,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
             audition: Default::default(),
+            preview: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1939,6 +1956,7 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1979,6 +1997,7 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -2024,6 +2043,7 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -2062,6 +2082,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -2098,6 +2119,7 @@ fn monitor_session(
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), f64::from(device_rate), channel().0);
@@ -2214,6 +2236,7 @@ fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::Mi
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), 48_000.0, channel().0);
@@ -2246,6 +2269,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -2537,6 +2561,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx2, rx) = channel();
     drop(tx);
@@ -2701,6 +2726,7 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -5030,6 +5056,7 @@ fn test_shared() -> Arc<Shared> {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     })
 }
 

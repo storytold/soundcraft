@@ -19,6 +19,8 @@ pub(crate) struct Fault {
     pub(crate) gone: AtomicBool,
     /// Blocks so far, to tell a device that stopped asking for audio.
     pub(crate) beats: std::sync::atomic::AtomicU64,
+    /// One more than `beats` was where the output was last found stalled; 0 if it never was.
+    pub(crate) stalled_at: std::sync::atomic::AtomicU64,
     /// The UI has been told.
     reported: AtomicBool,
     /// Underruns the device reported, callbacks that overran their buffer period, and the worst
@@ -266,6 +268,8 @@ pub(crate) struct AudioState {
     /// Auditions queued before this place were cancelled by a Play, Stop or Locate
     /// ([`Cmd::CutAuditions`]): they are dropped, whether already taken or still queued.
     audition_cut: usize,
+    /// Adds the file being listened to, after the session's mix.
+    preview: crate::preview::PreviewOut,
     /// For each port (by the place of its bit in `midi_lost`), the time up to which its losses
     /// were dealt with at their mark in the queue: the port's flag for the same loss, seen a
     /// callback later, is not a second loss.
@@ -411,6 +415,7 @@ impl AudioState {
             midi_lost: 0,
             audition_from: 0,
             audition_cut: 0,
+            preview: crate::preview::PreviewOut::default(),
             midi_loss_seen: [i64::MIN; 64],
             midi_flag_seen: [i64::MIN; 64],
             midi_speed: 1.0,
@@ -1202,6 +1207,12 @@ impl AudioState {
 
     /// Fill an interleaved device buffer.
     pub(crate) fn fill(&mut self, out: &mut [f32], channels: usize) {
+        self.fill_session(out, channels);
+        self.preview.mix(&self.shared.preview, out, channels);
+    }
+
+    /// The session's part of it: silence while nothing plays or is monitored.
+    fn fill_session(&mut self, out: &mut [f32], channels: usize) {
         let channels = channels.max(1);
         let callback_frames = out.len() / channels;
         // The speed is read once: the callback renders at the speed it keeps for the ages of
