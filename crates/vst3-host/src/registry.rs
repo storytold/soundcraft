@@ -328,8 +328,9 @@ impl Drop for ScanOwner {
 /// for it rather than starting a second one.
 fn ensure_scanned(r: MutexGuard<'static, Registry>) -> MutexGuard<'static, Registry> {
     let mut r = r;
-    if r.scanned.is_none() {
-        r = wait_idle(r);
+    // Until there is a list, not until no scan reads: Rescan all goes on with its second scan at once.
+    while r.scanning && r.scanned.is_none() {
+        r = scan_finished().wait(r).unwrap_or_else(PoisonError::into_inner);
     }
     if r.scanned.is_some() {
         return r;
@@ -1207,6 +1208,35 @@ mod tests {
         assert!(scan_running(), "the queued one is still to come");
         drop(BackgroundDone);
         assert!(!scan_running());
+    }
+
+    /// *Rescan all* publishes the list on disk and reads every file again without letting go in between: a plugin asked
+    /// for during the first scan comes with that list.
+    #[test]
+    fn a_list_is_handed_out_while_the_next_scan_reads() {
+        let _registry = crate::registry_test_guard();
+        let had = lock().scanned.take();
+        let (listed, list_done) = std::sync::mpsc::channel::<()>();
+        let (answered, answer) = std::sync::mpsc::channel();
+        let scans = std::thread::spawn(move || {
+            let (mut r, _) = unlocked(lock(), false, || list_done.recv().is_ok());
+            r.scanned = Some(Vec::new());
+            unlocked(r, false, || answer.recv_timeout(std::time::Duration::from_secs(10)).is_ok()).1
+        });
+        while !lock().scanning {
+            std::thread::yield_now();
+        }
+        let asks = std::thread::spawn(move || {
+            drop(ensure_scanned(lock()));
+            let _ = answered.send(());
+        });
+        // Long enough for the question to be waiting.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        listed.send(()).unwrap();
+        let in_time = scans.join().unwrap();
+        asks.join().unwrap();
+        lock().scanned = had;
+        assert!(in_time, "the question waited for the second scan");
     }
 
     #[test]

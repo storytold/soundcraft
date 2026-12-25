@@ -67,9 +67,9 @@ pub(crate) fn enabled() -> bool {
     CONFIG.get().is_some()
 }
 
-/// An earlier run left its results on disk.
+/// An earlier run left results on disk that this version can use.
 pub(crate) fn has_cache() -> bool {
-    CONFIG.get().and_then(|c| c.cache.as_deref()).is_some_and(Path::exists)
+    CONFIG.get().and_then(|c| c.cache.as_deref()).is_some_and(|p| !read_cache(p).is_empty())
 }
 
 /// Which helpers are running, and whether the app is quitting. A helper outlives the app that
