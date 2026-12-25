@@ -1421,6 +1421,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-audio-dsp"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
+
+[[package]]
 name = "craft-automation"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
@@ -6649,6 +6654,7 @@ version = "0.21.0"
 dependencies = [
  "chrono",
  "clap",
+ "craft-atomic",
  "craft-audio",
  "craft-automation",
  "craft-control",
@@ -6729,6 +6735,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_mangen",
+ "craft-atomic",
  "craft-audio",
  "log",
  "same-file",
@@ -6746,6 +6753,7 @@ dependencies = [
 name = "soundcraft-dsp"
 version = "0.21.0"
 dependencies = [
+ "craft-audio-dsp",
  "log",
  "proptest",
  "rustfft",
@@ -6872,11 +6880,13 @@ dependencies = [
 name = "soundcraft-ui-egui"
 version = "0.21.0"
 dependencies = [
+ "chrono",
  "craft-audio",
  "craft-automation",
  "craft-behavior",
  "craft-control",
  "craft-host",
+ "craft-i18n",
  "craft-keymap",
  "craft-menu",
  "craft-mime",
