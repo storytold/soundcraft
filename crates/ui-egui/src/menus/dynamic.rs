@@ -433,6 +433,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A recent session can't be opened during a pass: its entry is greyed out, and a pick from a menu one refresh
+    /// behind says why and leaves the take running. After Stop the same pick asks about the unsaved changes.
+    #[test]
+    fn a_recent_session_waits_for_the_take_being_recorded() {
+        let mut app = app();
+        let dir = std::env::temp_dir().join(format!("sc-recent-pass-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Other.scraft");
+        std::fs::write(&path, b"").unwrap();
+        app.run("track.new", json!({"kind": "audio"})).unwrap();
+        app.ui.recent_sessions = vec![path.to_string_lossy().into_owned()];
+        let entry = |app: &mut SoundApp| {
+            let [Contents { entries, .. }, _] = submenus(app);
+            entries
+                .into_iter()
+                .find_map(|e| match e {
+                    Entry::Item { action: Some(action @ Action::OpenRecent(_)), enabled, .. } => Some((action, enabled)),
+                    _ => None,
+                })
+                .expect("the session is listed")
+        };
+        let (action, enabled) = entry(&mut app);
+        assert!(enabled);
+        app.engine.transport.recording = true;
+        assert!(!entry(&mut app).1, "greyed out during the pass");
+        run(&mut app, &action);
+        assert!(app.engine.transport.recording, "the take goes on");
+        assert!(app.dialogs.open.is_none(), "no save question");
+        assert!(app.ui.status.contains("stop recording first"), "{}", app.ui.status);
+        app.engine.transport.recording = false;
+        assert!(entry(&mut app).1);
+        run(&mut app, &action);
+        assert!(app.dialogs.open.is_some(), "the save question");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn edit_parameters_refuses_a_track_that_now_has_a_hosted_instrument() {
         let mut app = app();
