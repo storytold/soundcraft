@@ -154,6 +154,16 @@ impl Switch {
         begins
     }
 
+    /// A fade is running, or `wanted` will start one: the sound of the way being left may still come.
+    pub(crate) fn pending(&self, wanted: usize) -> bool {
+        !self.fresh && (self.from != self.to || wanted != self.to)
+    }
+
+    /// How many samples a fade takes.
+    pub(crate) fn fade_samples(&self) -> usize {
+        (1.0 / self.step).ceil() as usize
+    }
+
     #[inline]
     pub(crate) fn fading(&self) -> bool {
         self.from != self.to
@@ -185,6 +195,14 @@ impl DelayLine {
 
     pub(crate) fn clear(&mut self) {
         self.buf.iter_mut().for_each(|x| *x = 0.0);
+    }
+
+    /// Takes over what `other` holds, without allocating. Lines of another size are left as they are.
+    pub(crate) fn copy_from(&mut self, other: &Self) {
+        if self.buf.len() == other.buf.len() {
+            self.buf.copy_from_slice(&other.buf);
+            self.pos = other.pos;
+        }
     }
 
     /// Largest delay (in samples) that `read` supports.

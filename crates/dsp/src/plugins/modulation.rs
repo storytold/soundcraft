@@ -545,9 +545,11 @@ pub struct RingMod {
     held: f32,
     hold_left: usize,
     effect: Switch,
-    /// The delay lines of the effect a switch is leaving. Between switches they take the input, so
-    /// the next effect starts on what came before it and not on silence.
+    /// Always the input alone, so the next effect starts on what came before it and not on silence,
+    /// and never on the edge where an effect's own feedback gave way to the input.
     spare: Vec<DelayLine>,
+    /// The delay lines of the effect a switch is leaving, until the fade ends.
+    leaving: Vec<DelayLine>,
     freq: Smoother,
     res: Smoother,
     depth: Smoother,
@@ -576,6 +578,7 @@ impl RingMod {
             hold_left: 0,
             effect: Switch::new(),
             spare: Vec::new(),
+            leaving: Vec::new(),
             freq: Smoother::new(440.0),
             res: Smoother::new(0.0),
             depth: Smoother::new(0.0),
@@ -613,6 +616,7 @@ impl Plugin for RingMod {
             })
             .collect();
         self.spare = self.lines.clone();
+        self.leaving = self.lines.clone();
         self.effect.prepare(self.sr);
         self.env_attack = time_coef(5.0, self.sr);
         self.env_release = time_coef(100.0, self.sr);
@@ -624,7 +628,7 @@ impl Plugin for RingMod {
     }
 
     fn reset(&mut self) {
-        self.lines.iter_mut().chain(&mut self.spare).for_each(DelayLine::clear);
+        self.lines.iter_mut().chain(&mut self.spare).chain(&mut self.leaving).for_each(DelayLine::clear);
         self.lfo.reset();
         self.rng = Rng::new(RING_SEED);
         self.carrier = 0.0;
@@ -649,7 +653,11 @@ impl Plugin for RingMod {
         let swing = ms_to_samples(RING_FM_SWING_MS, self.sr);
         for n in 0..frames {
             if self.effect.follow(effect) {
-                std::mem::swap(&mut self.lines, &mut self.spare);
+                // The effect that was playing fades out on its own lines; the new one starts on the input.
+                std::mem::swap(&mut self.lines, &mut self.leaving);
+                for (line, spare) in self.lines.iter_mut().zip(&self.spare) {
+                    line.copy_from(spare);
+                }
             }
             let switch = self.effect;
             let level = io.iter().take(ch).filter_map(|b| b.get(n)).filter(|x| x.is_finite()).fold(0.0f32, |m, x| m.max(x.abs()));
@@ -692,22 +700,26 @@ impl Plugin for RingMod {
                 _ => dry * carrier,
             };
             for c in 0..ch {
-                let (Some(buf), Some(line), Some(spare)) = (io.get_mut(c), self.lines.get_mut(c), self.spare.get_mut(c)) else { continue };
+                let (Some(buf), Some(line), Some(spare), Some(leaving)) =
+                    (io.get_mut(c), self.lines.get_mut(c), self.spare.get_mut(c), self.leaving.get_mut(c))
+                else {
+                    continue;
+                };
                 let Some(x) = buf.get_mut(n) else { continue };
                 let dry = if x.is_finite() { *x } else { 0.0 };
                 let mut wet = play(switch.to, switch.level, dry, line);
                 if switch.fading() {
-                    wet = switch.mix(play(switch.from, 1.0, dry, spare), wet);
-                } else {
-                    spare.push(dry);
+                    wet = switch.mix(play(switch.from, 1.0, dry, leaving), wet);
                 }
+                spare.push(dry);
                 *x = dry * (1.0 - mix) + wet * mix;
             }
         }
     }
 
     fn tail_samples(&self) -> usize {
-        match self.p.choice(0) {
+        let effect = self.p.choice(0);
+        let tail = match effect {
             1 => ms_to_samples(2.0 * RING_FM_SWING_MS, self.sr) as usize + 4,
             2 | 3 => {
                 // Time for the feedback to fall by 60 dB at the longest period the modulation reaches.
@@ -716,6 +728,8 @@ impl Plugin for RingMod {
                 (self.longest_period() * repeats) as usize
             }
             _ => 0,
-        }
+        };
+        // The effect being left still sounds until the fade is over.
+        if self.effect.pending(effect) { tail + self.effect.fade_samples() } else { tail }
     }
 }

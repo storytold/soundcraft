@@ -1090,11 +1090,18 @@ fn switches_do_not_click() {
         for [before, after] in [ends, [ends[1], ends[0]]] {
             let alone = |value: f32| steepest(&play(id, &[set, &[(param, value)]].concat(), None, 0)[4_800..]);
             let limit = 1.5 * alone(before).max(alone(after));
+            let start = play(id, &[set, &[(param, before)]].concat(), None, 0);
+            let target = play(id, &[set, &[(param, after)]].concat(), None, 0);
             // The switch comes at several points of the tone's cycle.
             for at in 200..208 {
                 let out = play(id, &[set, &[(param, before)]].concat(), Some((param, after)), at);
                 let step = steepest(&out[4_800..]);
                 assert!(step <= limit, "{id}: {param} from {before} to {after} steps by {step}, {limit} is smooth");
+                // The new setting does take over: the end of the render is the one of the setting alone.
+                let gap = |x: &[f32], y: &[f32]| x.iter().zip(y).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                let end = out.len() - 2_400..;
+                let (to_new, apart) = (gap(&out[end.clone()], &target[end.clone()]), gap(&start[end.clone()], &target[end]));
+                assert!(to_new < 0.1 * apart, "{id}: {param} from {before} to {after} ends {to_new} from the new setting, {apart} from the old");
             }
         }
     }
@@ -1123,4 +1130,51 @@ fn a_rectifier_switch_does_not_thump() {
         }
     }
     assert!(bump < 0.005, "the switch thumps by {bump}");
+}
+
+/// A second switch soon after the first leaves no step a delay later: the effect it brings in starts
+/// on the input and not on the edge where the one before it stopped feeding back.
+#[test]
+fn a_quick_second_ring_switch_does_not_click_a_delay_later() {
+    let mut p = create("ring_mod").unwrap();
+    p.prepare(SR, 64, 1);
+    for (param, value) in [("effect", 2.0), ("frequency", 20.0), ("resonance", 50.0), ("mod_depth", 0.0), ("mix", 100.0)] {
+        p.set_param(param, value);
+    }
+    p.reset();
+    let mut out = Vec::new();
+    // 20 Hz is a 50 ms delay: switch away, and back 20 ms after the first fade has ended.
+    for i in 0..300 {
+        if i == 100 {
+            p.set_param("effect", 3.0);
+        } else if i == 115 {
+            p.set_param("effect", 2.0);
+        }
+        let mut io = vec![vec![0.5f32; 64]];
+        p.process(&mut io, 64);
+        out.extend_from_slice(&io[0]);
+    }
+    // Everything after the second fade, which ends about 20 ms after the switch back.
+    let settled = &out[115 * 64 + 2_400..];
+    let step = settled.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+    assert!(step < 1e-3, "steps by {step} after the switches");
+}
+
+/// The tail covers the effect a switch is still fading out.
+#[test]
+fn ring_mod_tail_covers_a_switch_in_progress() {
+    let mut p = create("ring_mod").unwrap();
+    p.prepare(SR, 64, 1);
+    p.set_param("effect", 2.0);
+    p.reset();
+    p.process(&mut [vec![0.5f32; 64]], 64);
+    p.set_param("effect", 0.0);
+    // The switch has not begun, and then it is running: either way the resonator is still to be heard.
+    assert!(p.tail_samples() >= 480, "pending: {}", p.tail_samples());
+    p.process(&mut [vec![0.0f32; 64]], 64);
+    assert!(p.tail_samples() >= 480, "fading: {}", p.tail_samples());
+    for _ in 0..8 {
+        p.process(&mut [vec![0.0f32; 64]], 64);
+    }
+    assert_eq!(p.tail_samples(), 0);
 }
