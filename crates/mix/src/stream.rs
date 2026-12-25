@@ -218,12 +218,19 @@ pub fn stream_cache_default() -> u64 {
     *DEFAULT
 }
 
-/// The memory this computer has, in bytes, or what the container it runs in may use of it.
+/// The memory this computer has, in bytes, or what a Linux cgroup (a container, a systemd scope)
+/// lets the app use of it.
 fn installed_memory() -> Option<u64> {
-    use sysinfo::{MemoryRefreshKind, RefreshKind, System};
-    let system = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()));
+    use sysinfo::{MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
+    let mut system = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()));
     let total = system.total_memory();
-    let total = system.cgroup_limits().map(|c| c.total_memory).filter(|&c| c > 0).map_or(total, |c| c.min(total));
+    // The limits on the app's own cgroup and those above it, else the one at the root it sees,
+    // which is a container's when its own path can't be followed.
+    let own = sysinfo::get_current_pid().ok().and_then(|pid| {
+        system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), false, ProcessRefreshKind::nothing());
+        system.process(pid)?.cgroup_limits()
+    });
+    let total = own.or_else(|| system.cgroup_limits()).map(|c| c.total_memory).filter(|&c| c > 0).map_or(total, |c| c.min(total));
     (total > 0).then_some(total)
 }
 

@@ -65,7 +65,9 @@ while recordings are written to disk as they record, a long take going on in a n
 
 Files played from disk (`crates/mix/src/stream.rs`) share one memory limit for the whole app:
 about an eighth of the computer's memory (2 GB with 16 GB) unless `setup.disk_cache` or
-*Setup › Playback Engine* says otherwise. When it is full, blocks
+*Setup › Playback Engine* says otherwise. That starting size is one the menu offers, from 256 MB
+to 32 GB, goes by what a Linux cgroup (a container, a systemd scope or slice) lets the app use,
+and is 1 GB when the system doesn't say how much memory there is. When the limit is full, blocks
 nothing plays go first, then the read-ahead furthest from playing. The block a clip plays and the
 next one are always read, even over the limit, for up to eight clips of one file playing at once
 (a ninth at another place in the file is not followed, so its block may not be there). The
