@@ -167,12 +167,11 @@ impl Switch {
     }
 
     /// How many `follow` calls take a fade from `level` to its end. It adds the same f32 steps
-    /// `follow` adds, since their rounding can need one call more than `(1 - level) / step`.
+    /// `follow` adds, since their rounding can need more calls than `(1 - level) / step`.
     fn steps_from(&self, mut level: f32) -> usize {
-        // A bound so that a step too small to move the level cannot loop for ever.
-        let bound = (1.0 / self.step).ceil() as usize + 2;
         let mut n = 0;
-        while level < 1.0 && n < bound {
+        // The second test keeps a step that cannot move the level from looping for ever.
+        while level < 1.0 && level + self.step > level {
             level += self.step;
             n += 1;
         }

@@ -1131,6 +1131,8 @@ fn a_rectifier_switch_does_not_thump() {
         let mut io = vec![block.to_vec()];
         p.process(&mut io, block.len());
         for x in &io[0] {
+            // `f32::max` skips NaN, so the bump below needs finite samples to mean anything.
+            assert!(x.is_finite(), "non-finite sample in block {i}");
             a += (x - a) * k;
             b += (a - b) * k;
             bump = if i < 700 { 0.0 } else { bump.max(b.abs()) };
@@ -1163,6 +1165,8 @@ fn a_quick_second_ring_switch_does_not_click_a_delay_later() {
     }
     // Everything after the second fade, which ends about 20 ms after the switch back.
     let settled = &out[115 * 64 + 2_400..];
+    // `f32::max` skips NaN, so the step below needs finite samples to mean anything.
+    assert!(out.iter().all(|s| s.is_finite()), "the switches give non-finite samples");
     let step = settled.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
     assert!(step < 1e-3, "steps by {step} after the switches");
 }
@@ -1207,4 +1211,23 @@ fn ring_mod_tail_covers_two_switches_in_a_row() {
         left = p.tail_samples();
     }
     assert_eq!(p.tail_samples(), 0);
+}
+
+/// At a high sample rate the rounding of a fade's steps adds up: the tail still covers all of it.
+#[test]
+fn ring_mod_tail_covers_a_fade_at_a_high_sample_rate() {
+    let mut p = create("ring_mod").unwrap();
+    p.prepare(1_492_000.0, 64, 1);
+    p.set_param("effect", 2.0);
+    p.reset();
+    p.process(&mut [vec![0.5f32; 64]], 64);
+    p.set_param("effect", 0.0);
+    let tail = p.tail_samples();
+    let mut left = tail;
+    while left > 0 {
+        let n = left.min(64);
+        p.process(&mut [vec![0.0f32; n]], n);
+        left -= n;
+    }
+    assert_eq!(p.tail_samples(), 0, "the fade outlasts the tail of {tail}");
 }
