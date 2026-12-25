@@ -126,7 +126,7 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
             (tr.name.clone(), sp.x, sp.y, sp.z)
         })
         .collect();
-    egui::Window::new(egui::RichText::new(crate::localization::text("Renderer")).font(bold(13.0)))
+    let shown = egui::Window::new(egui::RichText::new(crate::localization::text("Renderer")).font(bold(13.0)))
         .id(egui::Id::unique("Renderer"))
         .open(&mut open)
         .default_size(vec2(380.0, 440.0))
@@ -166,6 +166,7 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.label(egui::RichText::new(crate::localized_format!("{} object track(s)", objects.len())).small().color(t.text_dim));
             }
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.extra.show_renderer = open;
 }
 
@@ -226,7 +227,7 @@ fn loudness(app: &mut SoundApp, ctx: &egui::Context) {
     let t = Tokens::current();
     let l = if app.player.is_some() { app.meter_snapshot.loudness } else { Loudness::default() };
     let mut reset = false;
-    egui::Window::new(egui::RichText::new(crate::localization::text("Loudness")).font(bold(13.0)))
+    let shown = egui::Window::new(egui::RichText::new(crate::localization::text("Loudness")).font(bold(13.0)))
         .id(egui::Id::unique("Loudness"))
         .open(&mut open)
         .default_size(vec2(300.0, 150.0))
@@ -262,6 +263,7 @@ fn loudness(app: &mut SoundApp, ctx: &egui::Context) {
             ui.add_space(4.0);
             reset = ui.button(crate::localization::text("Reset")).clicked();
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     if reset {
         // Through the registered command, like any other caller.
         let _ = app.run("meters.loudness_reset", json!({}));
