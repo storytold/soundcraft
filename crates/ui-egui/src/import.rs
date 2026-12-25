@@ -61,9 +61,9 @@ struct Queued {
     params: Value,
     roots: Option<Roots>,
     /// The document (`SoundApp::doc_epoch`) the import is for: the one a movie was chosen in, or the one a file was
-    /// aimed at a place in (a track it was dropped on). It is dropped rather than placed in a session opened
-    /// meanwhile, whose tracks can have the same ids. `None` goes to whichever session is open, as a picked audio
-    /// file always did.
+    /// aimed at a place in (a track it was dropped on) or waited for to open. It is dropped rather than placed in a
+    /// session opened meanwhile, whose tracks can have the same ids. `None` goes to whichever session is open, as a
+    /// picked audio file always did.
     doc: Option<u64>,
     /// The file's audio, when it was decoded already (while it hovered) but an earlier import was still running or
     /// waiting: it is placed in its turn, without reading the file again.
@@ -203,6 +203,18 @@ impl Imports {
             return true;
         }
         !self.queue.is_empty()
+    }
+
+    /// How many files wait their turn.
+    pub(crate) fn waiting(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Aims the files queued after the first `from` at the document `doc`.
+    pub(crate) fn aim_from(&mut self, from: usize, doc: u64) {
+        for job in self.queue.iter_mut().skip(from) {
+            job.doc = Some(doc);
+        }
     }
 
     /// Whether writing `destination` could meet an import: a file the running or a waiting one
@@ -360,6 +372,10 @@ fn place_ready(app: &mut SoundApp, job: Queued, decoded: soundcraft_engine::io::
 /// Starts the next import, and places a finished one. Called every frame from `logic`.
 pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     if app.bounce.is_some() {
+        return;
+    }
+    // What finishes now belongs to the session about to open, not the one it replaces.
+    if app.opening.pending() {
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]

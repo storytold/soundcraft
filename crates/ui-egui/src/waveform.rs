@@ -99,15 +99,54 @@ fn sample_spans(samples: &[f32], peaks: &Peaks, start: f64, cols: Columns, power
     }
 }
 
+/// Which frame of its file a clip plays at each timeline position.
+#[derive(Clone, Copy)]
+struct Timing {
+    /// Where the file's first frame would play.
+    origin: f64,
+    /// Timeline samples each frame plays for.
+    stretch: f64,
+}
+
+impl Timing {
+    fn of(clip: &Clip) -> Timing {
+        // As the mixer reads it: a ratio it can't play, or one this near to 1, plays as 1.
+        let stretched = clip.stretch.is_finite() && clip.stretch > 0.0 && (clip.stretch - 1.0).abs() >= 1e-9;
+        let stretch = if stretched { clip.stretch } else { 1.0 };
+        Timing { origin: clip.start as f64 - clip.source_offset() as f64 * stretch, stretch }
+    }
+
+    fn frame(self, pos: f64) -> f64 {
+        (pos - self.origin) / self.stretch
+    }
+
+    fn pos(self, frame: usize) -> f64 {
+        self.origin + frame as f64 * self.stretch
+    }
+
+    /// The grid's columns, in frames.
+    fn columns(self, g: &Grid) -> Columns {
+        Columns { count: g.cols, step: g.step / self.stretch, overlap: g.overlap() / self.stretch }
+    }
+
+    /// The frames from..to that the line at the sample level goes through: those on screen and one
+    /// past each edge.
+    fn on_screen(self, g: &Grid) -> (usize, usize) {
+        let first = self.frame(g.pos_at(g.vis.min.x)).floor().max(0.0) as usize;
+        let last = self.frame(g.pos_at(g.vis.max.x)).ceil() as usize;
+        (first.saturating_sub(1), last.saturating_add(2))
+    }
+}
+
 /// Draw audio played from disk: from the detail read for the part on screen where there is some,
 /// else from the overview.
 fn streamed(canvas: Canvas<'_>, clip: &Clip, st: &Arc<soundcraft_mix::StreamedAudio>, channels: usize, body: Rect, wave: Color32) {
     let Canvas { painter, s, tl } = canvas;
     let Some(g) = Grid::new(painter, s, tl, body) else { return };
-    let origin = clip.start.saturating_sub(clip.source_offset()) as f64;
+    let timing = Timing::of(clip);
     // A sample more each way, for the line at the sample level.
-    let (from, to) = (g.start() - origin - 1.0, g.start() + g.cols as f64 * g.step + g.overlap() - origin + 2.0);
-    let detail = detail::Detail::gather(painter.ctx(), st, g.spp, from, to);
+    let (from, to) = (timing.frame(g.start()) - 1.0, timing.frame(g.start() + g.cols as f64 * g.step + g.overlap()) + 2.0);
+    let detail = detail::Detail::gather(painter.ctx(), st, g.spp / timing.stretch, from, to);
     let overviews = st.overview().iter().zip(st.power());
     for (ch, ((ranges, power), band)) in overviews.zip(bands(body, channels.min(st.channels()).max(1))).enumerate() {
         let Some(g) = Grid::new(painter, s, tl, band) else { continue };
@@ -118,18 +157,18 @@ fn streamed(canvas: Canvas<'_>, clip: &Clip, st: &Arc<soundcraft_mix::StreamedAu
 
 fn streamed_channel(canvas: Canvas<'_>, clip: &Clip, g: &Grid, ch: usize, overview: Runs<'_>, detail: &detail::Detail, wave: Color32) {
     let show_power = canvas.s.edit.flag("waveform.power");
-    let origin = clip.start.saturating_sub(clip.source_offset()) as f64;
-    let start = g.start() - origin;
-    let line = g.step <= 1.0;
+    let timing = Timing::of(clip);
+    let (start, all) = (timing.frame(g.start()), timing.columns(g));
+    let line = all.step <= 1.0;
     let mut spans = Vec::with_capacity(g.cols);
     while spans.len() < g.cols {
         // The columns that start in one block are drawn from one chunk.
         let c = spans.len();
-        let a = start + c as f64 * g.step;
+        let a = start + c as f64 * all.step;
         let block = (a.max(0.0) / detail::BLOCK as f64) as u64;
         let end = (block + 1) as f64 * detail::BLOCK as f64;
-        let count = (((end - a) / g.step).ceil().max(1.0) as usize).min(g.cols - c);
-        let cols = Columns { count, step: g.step, overlap: g.overlap() };
+        let count = (((end - a) / all.step).ceil().max(1.0) as usize).min(g.cols - c);
+        let cols = Columns { count, ..all };
         match detail.block(block) {
             // Drawn as a line below.
             Some(chunk) if line && chunk.samples(ch).is_some() => spans.resize(c + count, None),
@@ -141,7 +180,7 @@ fn streamed_channel(canvas: Canvas<'_>, clip: &Clip, g: &Grid, ch: usize, overvi
         paint_spans(canvas, clip, g, &spans, wave);
     }
     if line {
-        let (first, last) = g.samples(origin);
+        let (first, last) = timing.on_screen(g);
         let mut points: Vec<(usize, f32)> = Vec::new();
         for block in first as u64 / detail::BLOCK..=last as u64 / detail::BLOCK {
             let from = (block * detail::BLOCK) as usize;
@@ -164,11 +203,11 @@ fn gain(s: &Session, clip: &Clip, pos: f64) -> f32 {
 
 /// Draw `points`, (sample, value) pairs in order, as a line.
 fn sample_line(canvas: Canvas<'_>, clip: &Clip, g: &Grid, points: impl IntoIterator<Item = (usize, f32)>, wave: Color32) {
-    let origin = clip.start.saturating_sub(clip.source_offset()) as f64;
+    let timing = Timing::of(clip);
     let points: Vec<_> = points
         .into_iter()
         .map(|(i, v)| {
-            let pos = origin + i as f64;
+            let pos = timing.pos(i);
             pos2(g.x_at(pos), g.cy - level(v * gain(canvas.s, clip, pos)) * g.half)
         })
         .collect();
@@ -207,14 +246,14 @@ fn channel(canvas: Canvas<'_>, clip: &Clip, audio: &SourceAudio, ch: usize, band
     let Canvas { painter, s, tl } = canvas;
     let (Some(samples), Some(peaks)) = (audio.channel(ch), audio.peaks.get(ch)) else { return };
     let Some(g) = Grid::new(painter, s, tl, band) else { return };
-    let origin = clip.start.saturating_sub(clip.source_offset()) as f64;
-    if g.step <= 1.0 {
-        let (from, to) = g.samples(origin);
+    let timing = Timing::of(clip);
+    let cols = timing.columns(&g);
+    if cols.step <= 1.0 {
+        let (from, to) = timing.on_screen(&g);
         sample_line(canvas, clip, &g, samples.get(from..samples.len().min(to)).unwrap_or_default().iter().zip(from..).map(|(&v, i)| (i, v)), wave);
         return;
     }
-    let cols = Columns { count: g.cols, step: g.step, overlap: g.overlap() };
-    paint_spans(canvas, clip, &g, &sample_spans(samples, peaks, g.start() - origin, cols, s.edit.flag("waveform.power")), wave);
+    paint_spans(canvas, clip, &g, &sample_spans(samples, peaks, timing.frame(g.start()), cols, s.edit.flag("waveform.power")), wave);
 }
 
 /// Draw a take while it records across `body`, one band per channel: `blocks` holds each channel's
@@ -292,14 +331,6 @@ impl Grid {
 
     fn x_at(&self, pos: f64) -> f32 {
         self.tl_x + ((pos - self.scroll) / self.spp) as f32
-    }
-
-    /// The samples from..to that the line at the sample level goes through, for audio whose first
-    /// sample is at timeline position `origin`: those on screen and one past each edge.
-    fn samples(&self, origin: f64) -> (usize, usize) {
-        let first = (self.pos_at(self.vis.min.x) - origin).floor().max(0.0) as usize;
-        let last = (self.pos_at(self.vis.max.x) - origin).ceil() as usize;
-        (first.saturating_sub(1), last.saturating_add(2))
     }
 
     /// How far each column's window reaches into its neighbours': a column is `step` apart but sums
