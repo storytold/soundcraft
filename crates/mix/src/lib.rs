@@ -249,6 +249,9 @@ pub struct MixEngine {
     main_outputs: Vec<usize>,
     /// Scratch space for the two closures above.
     overlaps: Overlaps,
+    /// Per track (by index): whether it plays on the main mix, directly or through busses and
+    /// auxes ([`MixEngine::find_on_main`]). Sized by `sync`, so filling it takes no memory.
+    on_main: Vec<bool>,
     /// Latency of the master faders' inserts.
     master_latency: usize,
     aux_latency: usize,
@@ -376,6 +379,7 @@ impl MixEngine {
             aux_fed_outputs: Vec::new(),
             main_outputs: Vec::new(),
             overlaps: Overlaps::default(),
+            on_main: Vec::new(),
             master_latency: 0,
             aux_latency: 0,
             input: Vec::new(),
@@ -699,6 +703,7 @@ impl MixEngine {
     /// call outside the realtime thread when the document changes, or let `render` do it.
     pub fn sync(&mut self, s: &Session) {
         self.start_values = true;
+        self.on_main.resize(s.tracks.len(), false);
         let mb = self.max_block;
         let main_ch = main_channels(s);
         let fmt = s.main_format();
@@ -1132,6 +1137,9 @@ impl MixEngine {
             // waits as well.
             close_overlaps(s, main_first, self.device_channels, &mut self.aux_fed_outputs, &mut self.overlaps);
         }
+        if pdc && lmax_m > 0 && !self.main_outputs.is_empty() {
+            self.find_on_main(s);
+        }
         // A monitored input is heard as soon as its own inserts let it, not lined up with the
         // slowest track: delay compensation is suspended on record-enabled, TrackInput and
         // punched-in tracks automatically, with no option, so a latent plugin elsewhere does not
@@ -1156,8 +1164,9 @@ impl MixEngine {
             }
             // A monitored input does not wait on a named output path or beside an aux return either,
             // but for the master inserts where it also plays on the main mix (`kept_wait`).
+            st.on_main = self.on_main.get(*i).copied().unwrap_or(false);
             let wait = self.route_wait(s, t, &t.mixer.output);
-            let kept = self.kept_wait(s, t, &t.mixer.output);
+            let kept = self.kept_wait(s, t, st.on_main, &t.mixer.output);
             st.out_kept.set(kept, ch);
             st.out_extra.set(if skip { 0 } else { wait - kept }, ch);
             if skip {
@@ -1345,20 +1354,51 @@ impl MixEngine {
 
     /// The part of [`MixEngine::route_wait`] that live input heard at once keeps on `route`: the
     /// master part on a path that shares the main mix's channels, when the track also plays on the
-    /// main mix. Its copy there goes through the master inserts, which it cannot skip, so the path's
-    /// copy waits for them as well and the input is heard once on those channels. The rest only
-    /// lines it up with other tracks and with aux returns, which a monitored input does not wait
-    /// for: the return of an aux it feeds comes later by that aux's latency, as extra pre-delay. The
-    /// same for a track that plays its clips, so its lines do not jump at a punch edge.
-    fn kept_wait(&self, s: &Session, t: &Track, route: &Route) -> usize {
-        let (_, master) = self.wait_parts(s, t, route);
-        let on_main = |to: &Route| match to {
+    /// main mix (`on_main`, directly or through a subgroup). Its copy there goes through the master
+    /// inserts, which it cannot skip, so the path's copy waits for them as well and the input is
+    /// heard once on those channels. The rest only lines it up with other tracks and with aux
+    /// returns, which a monitored input does not wait for: the return of an aux it feeds comes
+    /// later by that aux's latency, as extra pre-delay. The same for a track that plays its clips,
+    /// so its lines do not jump at a punch edge.
+    fn kept_wait(&self, s: &Session, t: &Track, on_main: bool, route: &Route) -> usize {
+        if on_main && !is_aux(t) { self.wait_parts(s, t, route).1 } else { 0 }
+    }
+
+    /// Fill `on_main`: whether each track plays on the main mix, by its output or an audible send
+    /// (not one muted or at the silent floor by its static controls), or through a bus to a live
+    /// aux that does. Passes until nothing changes, so a chain of subgroups is followed; no
+    /// allocation.
+    fn find_on_main(&mut self, s: &Session) {
+        let on_main = |r: &Route| match r {
             Route::Main => true,
             Route::Hardware(name) => output_index(s, name) == Some(0),
             _ => false,
         };
-        let mut direct = std::iter::once(&t.mixer.output).chain(t.mixer.sends.iter().flatten().map(|x| &x.target));
-        if master > 0 && direct.any(on_main) { master } else { 0 }
+        let mut flags = std::mem::take(&mut self.on_main);
+        for (flag, t) in flags.iter_mut().zip(&s.tracks) {
+            *flag = is_live(t) && audible_routes(t).any(on_main);
+        }
+        loop {
+            let mut changed = false;
+            for i in 0..flags.len().min(s.tracks.len()) {
+                let Some(t) = s.tracks.get(i).filter(|t| is_live(t)) else { continue };
+                if flags.get(i).copied().unwrap_or(true) {
+                    continue;
+                }
+                let feeds_main = audible_routes(t).any(|r| {
+                    let Route::Bus(b) = r else { return false };
+                    s.tracks.iter().zip(&flags).any(|(a, &main)| main && is_aux(a) && a.mixer.input == Route::Bus(*b))
+                });
+                if feeds_main && let Some(flag) = flags.get_mut(i) {
+                    *flag = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.on_main = flags;
     }
 
     /// Send, meter and pan a processed strip into the busses, the main mix and the output paths.
@@ -1496,7 +1536,7 @@ impl MixEngine {
             // the track output below refills.
             let (wait, kept) = match &snd.target {
                 Route::Main | Route::Hardware(_) => {
-                    let kept = self.kept_wait(s, t, &snd.target);
+                    let kept = self.kept_wait(s, t, strip.on_main, &snd.target);
                     (if strip.heard_whole_block() { 0 } else { self.route_wait(s, t, &snd.target) - kept }, kept)
                 }
                 _ => (0, 0),
@@ -1767,6 +1807,18 @@ impl Overlaps {
             run = next;
         }
     }
+}
+
+/// Where track `t` plays: its output, and each send not silenced by its static controls (muted,
+/// or at the silent floor with no level automation read).
+fn audible_routes(t: &Track) -> impl Iterator<Item = &Route> {
+    let sends = t.mixer.sends.iter().enumerate().filter_map(move |(i, snd)| {
+        let snd = snd.as_ref()?;
+        let automated =
+            t.mixer.automation_mode.reads() && t.lane(&AutoParam::SendLevel(u8::try_from(i).unwrap_or(0))).is_some_and(|l| !l.points.is_empty());
+        (!snd.mute && (automated || snd.level_db > soundcraft_dsp::MIN_DB)).then_some(&snd.target)
+    });
+    std::iter::once(&t.mixer.output).chain(sends)
 }
 
 fn is_aux(t: &Track) -> bool {

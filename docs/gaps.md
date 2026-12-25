@@ -82,7 +82,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   p.1504), so a latent plugin on another track no longer delays what the performer hears (#1754).
   On macOS with an RME UFX at 256 frames and a 71-sample plugin elsewhere: 950 → 879 samples.
   On a path that shares the main mix's channels, the input still waits for the master inserts
-  when it also plays on the main mix, so it is heard once there. Known limit: the return of an
+  when it also plays on the main mix (directly or through a subgroup), so it is heard once there. Known limit: the return of an
   aux the monitored input feeds (a reverb, say) is not waited for, so it comes later than the dry
   input by that aux's latency, like extra pre-delay on the effect.
   Options › Low Latency Monitoring (p.785, hardware-mixer monitoring) is still a stored flag.

@@ -6315,6 +6315,58 @@ fn adv_monitored_input_on_main_and_overlapping_cue_heard_once() {
     }
 }
 
+/// A monitored track routed to a subgroup (a bus to an aux without latency, onto the main mix) and
+/// sent to a mono cue on the main mix's first channel, with a look-ahead on the master fader: its
+/// copy on the main mix goes through the master inserts, so the cue's waits for them too and the
+/// input is heard once on that channel. Also for a punch inside blocks.
+#[test]
+fn zz_adv_subgroup_on_main_and_overlapping_cue_heard_once() {
+    for (punch, impulses) in adv_cases() {
+        let mut s = Session::default();
+        s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+        let bus = s.add_bus("Vox Bus", ChannelFormat::Mono);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Vox"));
+        let a = &mut s.track_mut(aux).unwrap().mixer;
+        (a.input, a.output) = (Route::Bus(bus), Route::Main);
+        let (t, mut eng) = adv_listening_track(&mut s, Route::Bus(bus), punch);
+        let send = soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Hardware("Cue".into())) };
+        s.track_mut(t).unwrap().mixer.sends[0] = Some(send);
+        let (main, physical) = adv_render(&s, &mut eng, impulses);
+        let want: Vec<usize> = impulses.iter().map(|at| at + 240).collect();
+        assert_eq!(impulse_at(&main), want, "punch {punch:?}: the master look-ahead delays the subgroup on the main mix");
+        assert_eq!(impulse_at(&physical[0]), want, "punch {punch:?}: the cue on channel 0 lines up with the main mix");
+    }
+}
+
+/// A monitored track that only sends to a cue on the main mix's first channel, its send to the
+/// main mix muted (or at the silent floor): nothing of it is on the main mix, so the cue does not
+/// wait for the master inserts.
+#[test]
+fn zz_adv_muted_main_send_cue_waits_anyway() {
+    for silenced in ["mute", "floor"] {
+        for (punch, impulses) in adv_cases() {
+            let mut s = Session::default();
+            s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+            let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+            s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+            let (t, mut eng) = adv_listening_track(&mut s, Route::None, punch);
+            let m = &mut s.track_mut(t).unwrap().mixer;
+            m.sends[0] = Some(soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Hardware("Cue".into())) });
+            let mut main_send = soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Main) };
+            match silenced {
+                "mute" => main_send.mute = true,
+                _ => main_send.level_db = f32::NEG_INFINITY,
+            }
+            m.sends[1] = Some(main_send);
+            let (main, physical) = adv_render(&s, &mut eng, impulses);
+            assert_eq!(impulse_at(&main), Vec::<usize>::new(), "{silenced}, punch {punch:?}: the main mix is silent");
+            assert_eq!(impulse_at(&physical[0]), impulses.to_vec(), "{silenced}, punch {punch:?}: the cue plays the input at once");
+        }
+    }
+}
+
 /// The monitored input's exemption is its own: a track playing back during the same pass still
 /// waits for the latent track (#1766 review).
 #[test]
