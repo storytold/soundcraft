@@ -6,7 +6,8 @@
 //! - `engine.execute {command, params}` (alias `command`): run any command programmatically (no dialogs)
 //! - `engine.commands {filter?}`, `engine.parity`, `session.inspect {detail?}`, `ui.inspect`
 //! - `ui.menu.list`, `ui.menu.invoke {path: "Track > New..." | id}` (menu-style: may open dialogs)
-//! - `ui.click {x,y,button?,count?,mods?}`, `ui.move {x,y}`, `ui.drag {x,y,to_x,to_y,steps?}`
+//! - `ui.click {x,y,button?,count?,cmd?,shift?,alt?,ctrl?}`, `ui.move {x,y}`
+//! - `ui.drag {x,y,to_x,to_y,steps?,cmd?,shift?,alt?,ctrl?}`
 //! - `ui.scroll {x,y,dx?,dy?,unit?,steps?,mods?}` (trackpad swipe or wheel), `ui.zoom {x,y,factor,steps?}` (pinch)
 //! - `ui.key {key, cmd?, shift?, alt?, ctrl?}`, `ui.text {text}`
 //! - `ui.screenshot {path?}` (PNG; base64 when no path), `ui.set {...UiState fields}` (person-only)
@@ -25,6 +26,7 @@
 
 use crate::SoundApp;
 use crate::capture::CaptureSlot;
+pub use craft_automation::control::{Dispatch, expired_error};
 use craft_ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use soundcraft_engine::file_access::{self, AutomationRoots};
@@ -39,6 +41,9 @@ pub struct ControlRequest {
     /// An agent's request through the shared agent link (`crate::agents`): what it may
     /// do. `None` for the person's own channel (`--control`).
     pub agent: Option<Arc<AgentScope>>,
+    /// Shared with the sender: [`drain`] starts the request through it, unless the sender gave up
+    /// on the reply first.
+    pub dispatch: Dispatch,
 }
 
 /// What an agent's requests may do in the open window: the files they, and the input they queue
@@ -54,18 +59,19 @@ pub struct AgentScope {
 pub const AGENT_FOLDERS_METHOD: &str = "agent.folders";
 
 /// UI commands an agent's request may not run. `ui.set` patches fields that later drive file
-/// reads outside the command's folder checks; `ui.agent_settings` controls the agent folders.
-const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings", "ui.set"];
+/// reads outside the command's folder checks; `ui.agent_settings` controls the agent folders; what
+/// `ui.shortcut` changes, the person's next key press runs with their own rights.
+const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings", "ui.set", "ui.shortcut"];
 
 impl ControlRequest {
     pub fn new(method: impl Into<String>, params: Value) -> (Self, Receiver<Value>) {
         let (tx, rx) = channel();
-        (ControlRequest { method: method.into(), params, reply: tx, agent: None }, rx)
+        (ControlRequest { method: method.into(), params, reply: tx, agent: None, dispatch: Dispatch::default() }, rx)
     }
 
     /// An agent's request answered on `reply`, which may do what `scope` allows.
     pub fn for_agent(method: String, params: Value, reply: Sender<Value>, scope: Arc<AgentScope>) -> Self {
-        ControlRequest { method, params, reply, agent: Some(scope) }
+        ControlRequest { method, params, reply, agent: Some(scope), dispatch: Dispatch::default() }
     }
 }
 
@@ -93,10 +99,10 @@ fn agent_refuses(method: &str, p: &Value, scope: &AgentScope) -> Result<(), Stri
         _ => None,
     };
     if let Some(id) = command.filter(|id| NOT_FOR_AGENTS.contains(&id.as_str())) {
-        let reason = if id == "ui.set" {
-            "can change UI paths outside the agent's folder confinement; only the person may set UI state"
-        } else {
-            "changes what agents may do; only the person can change it, in Preferences › AI Agents"
+        let reason = match id.as_str() {
+            "ui.set" => "can change UI paths outside the agent's folder confinement; only the person may set UI state",
+            "ui.shortcut" => "changes what the person's keys do; only the person can change them, in Setup › Keyboard Shortcuts",
+            _ => "changes what agents may do; only the person can change it, in Preferences › AI Agents",
         };
         return Err(format!("`{id}` {reason}"));
     }
@@ -469,8 +475,9 @@ fn err(e: impl std::fmt::Display) -> Value {
     json!({"ok": false, "error": e.to_string()})
 }
 
-/// Run at most 65 queued control requests on the UI thread, stopping while a scripted gesture is undelivered so later
-/// requests observe its result. A panicking handler still gets one error reply.
+/// Run at most 65 queued control requests on the UI thread, stopping while a scripted gesture is undelivered, or a
+/// take is about to end, so later requests observe its result. A request its sender gave up on is dropped without
+/// running. A panicking handler still gets one error reply.
 pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
     // The launcher's switch and the agent settings: the agents channel starts, moves or stops.
     #[cfg(not(target_arch = "wasm32"))]
@@ -485,6 +492,12 @@ pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
         if gesture_pending(app) {
             break;
         }
+        // A Stop, or whatever else ends the take, runs after the drain. What follows it waits for the next frame, so a
+        // command that waits for the take to end is not refused.
+        if app.engine.take_is_ending() {
+            ctx.request_repaint();
+            break;
+        }
         let req = match rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             Some(req) => req,
             None => match next_agent_request(app) {
@@ -493,7 +506,10 @@ pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
             },
         };
         n += 1;
-        run_request(app, ctx, &req);
+        // A sender that gave up while the request waited was told it did not run.
+        if req.dispatch.start() {
+            run_request(app, ctx, &req);
+        }
         if n > 64 {
             break;
         }
@@ -525,7 +541,10 @@ pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &Control
     // A handler that panics must not take the receiver with it: the UI pass catches the panic
     // one level up, and a dead control channel afterwards would be a second failure.
     app.remote_request = true;
+    // No UI pass comes between queued requests: check the Send window's rename draft around each one.
+    crate::mix_window::sync_rename_draft(app, ctx);
     let outcome = file_access::confine(roots.as_ref(), || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(app, ctx, req))));
+    crate::mix_window::sync_rename_draft(app, ctx);
     app.remote_request = false;
     if agent_roots.is_some() && gesture_pending(app) {
         app.agent_input_roots = agent_roots;
@@ -566,6 +585,11 @@ fn mods(p: &Value) -> egui::Modifiers {
     }
 }
 
+/// macOS turns a Ctrl press into a secondary one: sent as primary, its delivery would never be recognised.
+fn primary_with(ctx: &egui::Context, m: egui::Modifiers) -> egui::PointerButton {
+    if ctx.os().is_mac() && m.ctrl && !m.alt && !m.command { egui::PointerButton::Secondary } else { egui::PointerButton::Primary }
+}
+
 /// List engine commands plus UI commands, applying the same case-insensitive id/label filter to both.
 fn command_list(app: &mut SoundApp, p: &Value) -> Value {
     let mut list = match app.engine.execute("engine.commands", p) {
@@ -578,7 +602,8 @@ fn command_list(app: &mut SoundApp, p: &Value) -> Value {
         |id: &str, label: &str| filter.as_deref().is_none_or(|f| id.to_ascii_lowercase().contains(f) || label.to_ascii_lowercase().contains(f));
     if let Some(arr) = list.as_array_mut() {
         for (id, label, path, sc) in crate::menus::UI_COMMANDS.iter().filter(|c| matches(c.0, c.1)) {
-            arr.push(json!({"id": id, "label": label, "menu": path, "shortcut": sc, "enabled": true, "params": crate::plugin_windows::params_doc(id).unwrap_or("{}")}));
+            let params = crate::plugin_windows::params_doc(id).or_else(|| crate::look::params_doc(id)).unwrap_or("{}");
+            arr.push(json!({"id": id, "label": label, "menu": path, "shortcut": sc, "enabled": true, "params": params}));
         }
     }
     ok(list)
@@ -603,7 +628,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "engine.execute" | "command" => {
             let id = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("");
             let params = p.get("params").cloned().unwrap_or(json!({}));
-            match app.run(id, params) {
+            match app.run(id, params.clone()) {
+                Ok(v) if id == "app.quit" => ok(quit_unasked(app, &params, v)),
                 Ok(v) => ok(v),
                 Err(e) => err(e),
             }
@@ -616,9 +642,37 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "audio.health" => match &app.player {
             Some(player) => {
                 let h = if p.get("reset").and_then(Value::as_bool) == Some(true) { player.take_health() } else { player.health() };
+                // Whether the input delivered a signal since it opened ("waiting", "heard", "silent"), its
+                // callbacks and frames since then (never reset), and, while a take records, each recorded
+                // input with how long it has delivered only exact zeros.
+                let input = app.recorder.as_ref().map(|r| {
+                    // One reading of the recorder gives both lists, so `silent_inputs` is always the
+                    // subset of `recorded` at `SILENT_AFTER` or more, even as the callback runs on.
+                    let silence = r.input_silence();
+                    let recorded: Vec<_> = silence
+                        .iter()
+                        .map(|(channel, silent)| json!({"input": format!("In {}", channel + 1), "silent_ms": silent.as_millis() as u64}))
+                        .collect();
+                    let silent_inputs: Vec<_> = silence
+                        .iter()
+                        .filter(|(_, silent)| *silent >= soundcraft_playback::record::SILENT_AFTER)
+                        .map(|(channel, _)| format!("In {}", channel + 1))
+                        .collect();
+                    json!({
+                        "signal": r.signal().name(),
+                        "callbacks": r.input_callbacks(),
+                        "frames": r.input_frames(),
+                        "channels": r.channels,
+                        "recorded": recorded,
+                        "silent_inputs": silent_inputs,
+                    })
+                });
                 ok(json!({
                     "device": player.device_name,
                     "silent": player.silent,
+                    // The device has not answered yet; the silent clock runs until it does.
+                    "pending": player.output_pending(),
+                    "input": input,
                     "sample_rate": player.device_rate,
                     // On the device default, the size the open stream runs at.
                     "buffer_frames": player.device_buffer.or(player.device_buffer_running),
@@ -631,6 +685,12 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "ui.inspect" => {
             let mut v = app.inspect(ctx);
             v["edit_layout"] = json!(app.edit_layout);
+            // Where a drive is mounted can be outside the folders an agent may read.
+            if req.agent.is_some()
+                && let Some(settings) = v.pointer_mut("/ui/media_catalog").and_then(Value::as_object_mut)
+            {
+                settings.remove("mounts");
+            }
             ok(v)
         }
         "ui.menu.list" => ok(json!(
@@ -644,11 +704,20 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             let id = p
                 .get("id")
                 .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
                 .map(str::to_string)
                 .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
                 Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
+                // Refused while a take records: the caller is told, not given the receipt of a dispatch.
+                Some(id) if let Some(why) = crate::menus::refuse_while_recording(app, &id) => err(why),
                 Some(id) => {
+                    if let Some(result) = crate::bounce::publication_command(app, &id) {
+                        return Some(match result {
+                            Ok(v) => ok(v),
+                            Err(e) => err(e),
+                        });
+                    }
                     if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
                         if let Err(message) = crate::menus::invoke_clip_gain_dialog(app) {
                             return Some(err(message));
@@ -658,7 +727,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                     }
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
                 }
-                None => err(format!("menu item `{path}` is not implemented yet")),
+                None => err(crate::menus::unavailable("", path).unwrap_or_else(|| format!("menu item `{path}` is not implemented yet"))),
             }
         }
         "ui.set" => match app.run("ui.set", p.clone()) {
@@ -672,7 +741,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "ui.click" => {
             let button = match p.get("button").and_then(Value::as_str) {
                 Some("right") | Some("secondary") => egui::PointerButton::Secondary,
-                _ => egui::PointerButton::Primary,
+                _ => primary_with(ctx, mods(p)),
             };
             let m = mods(p);
             let count = p.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 3);
@@ -686,15 +755,13 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "ui.drag" => {
             let (a, b) = (pos, egui::pos2(f("to_x"), f("to_y")));
             let m = mods(p);
-            let mut events = vec![
-                egui::Event::PointerMoved(a),
-                egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: m },
-            ];
+            let button = primary_with(ctx, m);
+            let mut events = vec![egui::Event::PointerMoved(a), egui::Event::PointerButton { pos: a, button, pressed: true, modifiers: m }];
             for i in 1..=steps {
                 let k = i as f32 / steps as f32;
                 events.push(egui::Event::PointerMoved(a + (b - a) * k));
             }
-            events.push(egui::Event::PointerButton { pos: b, button: egui::PointerButton::Primary, pressed: false, modifiers: m });
+            events.push(egui::Event::PointerButton { pos: b, button, pressed: false, modifiers: m });
             return queue_reply(app, req, events, json!({}));
         }
         "ui.scroll" => {
@@ -747,11 +814,31 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             Err(e) => err(e),
         },
         "app.quit" => {
-            app.quit_requested = true;
-            ok(json!({}))
+            // The caller receives a terminal refusal, not an accepted quit that may never
+            // close the window. It can inspect the publication and retry explicitly.
+            if crate::bounce::refuse_during_publication(app) {
+                err(app.ui.status.clone())
+            } else {
+                app.quit_requested = true;
+                ok(quit_unasked(app, p, json!({})))
+            }
         }
         other => err(format!("unknown method `{other}`")),
     })
+}
+
+/// What a quit sent by a request leaves behind. Nobody was asked to save, so unsaved work stays in its
+/// autosave for the next launch, unless the request says to `discard` it. Adds to `reply` whether there
+/// is any to keep. The quit itself is asked for by the caller, or by the command that ran.
+fn quit_unasked(app: &mut SoundApp, params: &Value, mut reply: Value) -> Value {
+    let discard = params.get("discard").and_then(Value::as_bool) == Some(true);
+    app.quit_keeps_work = !discard;
+    // A take stays whatever the request says (`close_autosave`).
+    let take = app.engine.transport.recording || app.take_plan.is_some();
+    let keep = take || (!discard && app.has_unsaved_changes());
+    // Written now, so `true` is only said of work that is on disk.
+    reply["unsaved_work_kept"] = json!(keep && app.write_autosave());
+    reply
 }
 
 /// Admit a `ui.screenshot` request with a checked byte reservation.
@@ -760,6 +847,11 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
 /// failure. Admission is rejected before a capture is issued when the queue, the per-image bound or
 /// the aggregate bound would be exceeded; a rejected request writes no file.
 fn admit(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Result<(), String> {
+    // A file-backed screenshot is another writer; a memory-only screenshot remains available
+    // during the publication modal for status inspection.
+    if req.params.get("path").and_then(Value::as_str).is_some() && crate::bounce::refuse_during_publication(app) {
+        return Err(app.ui.status.clone());
+    }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     if app.pending_shots.len() >= MAX_PENDING_SHOTS {
         return Err("screenshot queue full".into());
@@ -950,6 +1042,16 @@ pub fn drain_screenshots(app: &mut SoundApp, ctx: &egui::Context) {
         }
         if let Some(ImageProblem::Malformed(why)) = problem {
             shot.fail(why);
+            continue;
+        }
+        // Only a file the publication is writing is held off: the frame is captured and can't be
+        // taken again, so one bound for any other file is written.
+        // The comparison runs outside the client's folders: inside them a path beyond its read
+        // folders counts as the same file, which would hold off its capture whatever the path.
+        let meets_publication =
+            shot.path.as_deref().is_some_and(|p| file_access::unconfined(|| crate::bounce::publishing_to(app, std::path::Path::new(p))));
+        if meets_publication {
+            shot.fail("Wait for the bounce to finish publishing");
             continue;
         }
         let reply = file_access::confine(shot.roots.as_ref(), || encode(&image, shot.path.as_deref(), shot.token));

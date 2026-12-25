@@ -580,6 +580,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Glide to Current" => "Deslizar para o atual",
         "Group" => "Grupo",
         "Group..." => "Agrupar...",
+        "Groups resumed" => "Grupos retomados",
+        "Groups suspended" => "Grupos suspensos",
         "HEAT" => "HEAT",
         "Halve Edit" => "Reduzir edição pela metade",
         "Hardware..." => "Hardware...",
@@ -1386,6 +1388,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Reconnect it, then use Reconnect audio device in Setup › Playback Engine." => {
             "Reconecte-o e use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
         }
+        "Recording from “{name}”: the default audio input did not open." => "Gravando de “{name}”: a entrada de áudio padrão não abriu.",
         "Recording stopped: {cause} The take is kept up to there. {then}" => "Gravação interrompida: {cause} A gravação foi mantida até aqui. {then}",
         "Recording stopped: {what} The take is kept up to there. {then}" => "Gravação interrompida: {what} A gravação foi mantida até aqui. {then}",
         "Remove configuration" => "Remover configuração",
@@ -1642,6 +1645,14 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "All devices" => "Todos os dispositivos",
         "No MIDI input device found" => "Nenhum dispositivo de entrada MIDI encontrado",
         "{name} (not connected)" => "{name} (não conectado)",
+        "MIDI input {name} was disconnected. Notes held on it were released." => {
+            "A entrada MIDI {name} foi desconectada. As notas mantidas nela foram liberadas."
+        }
+        "MIDI inputs {names} were disconnected. Notes held on them were released." => {
+            "As entradas MIDI {names} foram desconectadas. As notas mantidas nelas foram liberadas."
+        }
+        "MIDI input {name} is connected again." => "A entrada MIDI {name} está conectada novamente.",
+        "MIDI inputs {names} are connected again." => "As entradas MIDI {names} estão conectadas novamente.",
         "Click to add a MIDI clip to {name} at the insertion point." => "Clique para adicionar um clipe MIDI a {name} no ponto de inserção.",
         "Could not open {path}: {e}" => "Não foi possível abrir {path}: {e}",
         "Couldn't recover “{name}”: {e}" => "Não foi possível recuperar “{name}”: {e}",
@@ -1701,8 +1712,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Loop-recorded {} take(s)" => "Gravadas em loop: {} tomada(s)",
         "Recorded {} clip(s)" => "{} clipe(s) gravado(s)",
         "Recovered “{name}”. Save it to keep the changes." => "Recuperada “{name}”. Salve para manter as alterações.",
-        "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes." => {
-            "Recuperada “{name}”, mas {n} arquivo(s) de áudio estão ausentes. Salve para manter as alterações."
+        "Recovered “{name}”, but {n} audio file(s) are missing or cut off. Save it to keep the changes." => {
+            "Recuperada “{name}”, mas {n} arquivo(s) de áudio estão ausentes ou incompletos. Salve para manter as alterações."
         }
         "SoundCraft hit an internal error (see the log). Your changes were autosaved: save them, then restart SoundCraft." => {
             "O SoundCraft encontrou um erro interno (consulte o registro). Suas alterações foram salvas automaticamente: salve-as e reinicie o SoundCraft."
@@ -1721,6 +1732,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{} volume" => "Volume de {}",
         "{name} · Send {letter}" => "{name} · Envio {letter}",
         "{name} send level" => "Nível de envio de {name}",
+        "Suspend All Groups" => "Suspender todos os grupos",
         "Type to search preferences" => "Digite para pesquisar as preferências",
         "{name} loaded into the sampler" => "{name} carregado no sampler",
         "SoundCraft Preferences" => "Preferências do SoundCraft",
@@ -1859,6 +1871,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "French" => "Francês",
         "Spanish" => "Espanhol",
         "Simplified Chinese" => "Chinês simplificado",
+        "Finnish" => "Finlandês",
         "key:Space" => "Espaço",
         "key:Up" => "Cima",
         "key:Down" => "Baixo",
@@ -1884,6 +1897,15 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Fit to Window" => "Ajustar à janela",
         "Follow Session Settings" => "Seguir as configurações da sessão",
         "Function Tool Tips" => "Dicas de função das ferramentas",
+        "Show unavailable settings" => "Mostrar configurações indisponíveis",
+        "Choose the app's light or dark appearance, or follow the system setting." => {
+            "Escolha a aparência clara ou escura do aplicativo ou siga a configuração do sistema."
+        }
+        "Reduce optional animation and decoration during playback or all the time." => {
+            "Reduza animações e enfeites opcionais durante a reprodução ou o tempo todo."
+        }
+        "Set how many recent edits can be undone." => "Defina quantas edições recentes podem ser desfeitas.",
+        "Choose the starting level for new sends in the Mix window." => "Escolha o nível inicial dos novos envios na janela Mix.",
         "Gain Reduction Meter Type" => "Tipo de medidor de redução de ganho",
         "General Color" => "Cor geral",
         "Global MIDI Playback Offset" => "Deslocamento global da reprodução MIDI",
@@ -2275,7 +2297,8 @@ error_templates! {
     "`{name}` has no parameter(s): {list}" => "`{name}` não tem o(s) parâmetro(s): {list}",
     "`{name}` is not a Video track" => "`{name}` não é uma pista de vídeo",
     "`{name}` is not a built-in instrument" => "`{name}` não é um instrumento interno",
-    "`{name}` is used by {n} clip{plural} on the timeline; pass `with_clips: true` to remove them too" => "`{name}` é usado por {n} clipe{plural} na linha do tempo; passe `with_clips: true` para removê-los também",
+    "`{name}` is used by 1 clip on the timeline; pass `with_clips: true` to remove it too" => "`{name}` é usado por 1 clipe na linha do tempo; passe `with_clips: true` para removê-lo também",
+    "`{name}` is used by {n} clips on the timeline; pass `with_clips: true` to remove them too" => "`{name}` é usado por {n} clipes na linha do tempo; passe `with_clips: true` para removê-los também",
     "a bus named `{name}` exists" => "já existe um bus chamado `{name}`",
     "a group named `{name}` already exists" => "já existe um grupo chamado `{name}`",
     "a group needs at least one track" => "um grupo precisa de pelo menos uma pista",
@@ -2364,7 +2387,7 @@ error_templates! {
     "score too large: over {n} bytes" => "partitura grande demais: mais de {n} bytes",
     "select MIDI clips" => "selecione clipes MIDI",
     "select a MIDI or instrument track" => "selecione uma pista MIDI ou de instrumento",
-    "select a VCA master" => "selecione um VCA master",
+    "select an active VCA master" => "selecione um VCA master ativo",
     "select a clip" => "selecione um clipe",
     "select a clip in the Clip List, or pass `clips`" => "selecione um clipe na Lista de clipes ou informe `clips`",
     "select a range on the timeline" => "selecione um intervalo na linha do tempo",

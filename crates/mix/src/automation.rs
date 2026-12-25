@@ -1,4 +1,6 @@
-use super::{AutoParam, Samples, Session, TICKS_PER_QUARTER, Track, Transport, db_to_gain};
+use super::pan::mono_instrument_pan;
+use super::send_automation::Clock;
+use super::{AutoParam, BusId, Range, Route, Samples, Session, TICKS_PER_QUARTER, Track, Transport, db_to_gain};
 use soundcraft_dsp::MIN_DB;
 use soundcraft_model::AutomationLane;
 
@@ -29,40 +31,74 @@ pub(crate) fn transport_at(s: &Session, pos: Samples, playing: bool, recording: 
 pub(crate) enum Level<'a> {
     Fixed(f32),
     Lane(&'a AutomationLane, f32),
-    /// A straight line in dB from `start` at sample `from` to `end` at sample `to`, then `end`.
+    /// A straight line in dB over the block, from `start` at its first frame to `end` at its frame `last`.
     Ramp {
-        from: Samples,
-        to: Samples,
+        last: usize,
         start: f32,
         end: f32,
     },
 }
 
 impl Level<'_> {
-    fn at(&self, pos: Samples) -> f32 {
+    /// The level at the block's `frame`, which is at `pos`.
+    fn at(&self, frame: usize, pos: Samples) -> f32 {
         match self {
             Level::Fixed(v) => *v,
             Level::Lane(l, default) => l.value_at(pos, *default),
-            Level::Ramp { from, to, start, end } => {
-                if pos <= *from || to <= from {
+            Level::Ramp { last, start, end } => {
+                if frame == 0 {
                     *start
-                } else if pos >= *to {
+                } else if frame >= *last {
                     *end
                 } else {
-                    *start + (*end - *start) * (pos.saturating_sub(*from) as f64 / to.saturating_sub(*from) as f64) as f32
+                    *start + (*end - *start) * (frame as f64 / *last as f64) as f32
                 }
             }
         }
     }
 
-    /// The lane's first breakpoint after `pos`. Up to it, the level is linear in time.
+    /// The first frame after `pos` where the level may stop being linear in time: the lane's next
+    /// breakpoint. The lane holds its first value up to its first breakpoint's frame, and reads that
+    /// value there even when a second breakpoint shares the timestamp, so the frame after the first
+    /// breakpoint also starts a new stretch.
     fn next_point(&self, pos: Samples) -> Option<Samples> {
         match self {
-            Level::Fixed(_) => None,
-            Level::Lane(l, _) => l.points.get(l.points.partition_point(|p| p.at <= pos)).map(|p| p.at),
-            Level::Ramp { to, .. } => (*to > pos).then_some(*to),
+            Level::Fixed(_) | Level::Ramp { .. } => None,
+            Level::Lane(l, _) => {
+                let first = l.points.first()?;
+                if pos <= first.at {
+                    // Nothing follows the last frame there is.
+                    return first.at.checked_add(1);
+                }
+                l.points.get(l.points.partition_point(|p| p.at <= pos)).map(|p| p.at)
+            }
         }
     }
+}
+
+/// What the faders that act on a strip, its own and its VCA master's, left its level at when a block ended.
+#[derive(Clone, Copy)]
+pub(crate) struct FaderEnd {
+    /// The level of each in dB. `None` while automation drives it.
+    set: [Option<f32>; 2],
+    /// The level of both together on the frame after the block, had nobody moved them.
+    next: f32,
+}
+
+/// What goes on top of `faders` in the block of `frames` that `clock` reads. When a static fader moved since the
+/// previous block (a fader drag during playback), the level doesn't step at the block boundary: it goes on from what the
+/// faders stood at before the move, linearly in dB, and is back at the faders at the end of this one. A fresh strip
+/// (every offline bounce) has no previous level and renders as before.
+pub(crate) fn fader_ramp(before: &mut Option<FaderEnd>, faders: [Level<'_>; 2], clock: Clock, frames: usize) -> Level<'static> {
+    // An empty block renders nothing, so it must not consume a pending ramp.
+    let Some(last) = frames.checked_sub(1) else { return Level::Fixed(0.0) };
+    let db = |frame: usize| faders.iter().map(|l| l.at(frame, clock.at(frame))).sum::<f32>();
+    let set = faders.map(|l| if let Level::Fixed(db) = l { Some(db) } else { None });
+    let Some(end) = before.replace(FaderEnd { set, next: db(frames) }) else { return Level::Fixed(0.0) };
+    let moved = end.set.iter().zip(&set).any(|(was, is)| was.is_some() && is.is_some() && was != is);
+    let start = end.next - db(0);
+    // A one-frame block has no room for a ramp, so the new level applies at once.
+    if moved && last > 0 && start.is_finite() { Level::Ramp { last, start, end: 0.0 } } else { Level::Fixed(0.0) }
 }
 
 /// A track's volume: its automation lane when the mode reads it, else the fader.
@@ -77,21 +113,42 @@ pub(crate) fn volume_level(t: &Track) -> Level<'_> {
     Level::Fixed(t.mixer.volume_db)
 }
 
-/// Calls `f(i, j, d0, d1)` for each stretch `i..=j` of the block at `pos` over which the sum of
+/// A track's trim automation: an offset on top of its volume.
+pub(crate) fn trim_level(t: &Track) -> Level<'_> {
+    t.automation
+        .iter()
+        .find(|l| matches!(&l.param, AutoParam::Plugin { slot: u8::MAX, param } if param == "trim"))
+        .filter(|l| !l.points.is_empty())
+        .map_or(Level::Fixed(0.0), |l| Level::Lane(l, 0.0))
+}
+
+/// Whether the sum of `levels` is above silence anywhere in `range`. Lanes are linear between their
+/// points and flat outside them, so the sum is highest at a point of one of them or an end of the range.
+pub(crate) fn ever_opens(levels: &[Level<'_>], range: Range) -> bool {
+    let points = levels.iter().flat_map(|l| if let Level::Lane(l, _) = l { l.points.as_slice() } else { &[] });
+    let open = |at: Samples| soundcraft_dsp::db_to_gain(levels.iter().map(|l| l.at(0, at)).sum()) > 0.0;
+    let last = range.end.saturating_sub(1).max(range.start);
+    open(range.start) || open(last) || points.map(|p| p.at).filter(|at| range.start < *at && *at < last).any(open)
+}
+
+/// Calls `f(i, j, d0, d1)` for each stretch `i..=j` of the block that `clock` reads over which the sum of
 /// `levels` is linear in dB, with its values at `i` and `j`. Lanes are linear between breakpoints,
-/// so a stretch ends at the next breakpoint or at the block's last frame.
-fn for_each_segment(levels: &[Level<'_>], pos: Samples, frames: usize, mut f: impl FnMut(usize, usize, f32, f32)) {
-    let db = |at: Samples| levels.iter().map(|l| l.at(at)).sum::<f32>();
+/// so a stretch ends at the frame before the next breakpoint (see [`Level::next_point`]), or at the
+/// block's last frame. The breakpoint's frame starts the next stretch: two breakpoints at one
+/// timestamp make the lane jump there, and the frames before it hold the earlier value instead of
+/// ramping to the later one. That holds at the lane's first timestamp too. Only the frames in
+/// `span` are visited.
+fn for_each_segment(levels: &[Level<'_>], clock: Clock, span: std::ops::Range<usize>, mut f: impl FnMut(usize, usize, f32, f32)) {
+    let db = |i: usize| levels.iter().map(|l| l.at(i, clock.at(i))).sum::<f32>();
+    let frames = span.end;
     let last = frames.saturating_sub(1);
-    let mut i = 0usize;
+    // Up to this frame the clock stands still.
+    let start = clock.frame(Samples::MIN);
+    let mut i = span.start;
     while i < frames {
-        let at = pos.saturating_add(i as i64);
-        let j = levels
-            .iter()
-            .filter_map(|l| l.next_point(at))
-            .min()
-            .map_or(last, |k| usize::try_from(k.saturating_sub(pos)).map_or(last, |j| j.min(last)));
-        f(i, j, db(at), db(pos.saturating_add(j as i64)));
+        let next = if i < start { Some(start) } else { levels.iter().filter_map(|l| l.next_point(clock.at(i))).min().map(|k| clock.frame(k)) };
+        let j = next.map_or(last, |next| next.saturating_sub(1).clamp(i, last));
+        f(i, j, db(i), db(j));
         i = j + 1;
     }
 }
@@ -159,10 +216,18 @@ fn gain(db: f32, max_db: f32) -> f32 {
     if db.is_nan() { 0.0 } else { db_to_gain(db.min(max_db)) }
 }
 
-/// Fader gain over the block at `pos`, read at every frame: multiplies `buf`'s channels by the
+/// Fader gain over the block that `clock` reads, at every frame: multiplies `buf`'s channels by the
 /// gain of the sum of `levels` (dB, at most `max_db`).
-pub(crate) fn apply_gain(levels: &[Level<'_>], pos: Samples, frames: usize, max_db: f32, buf: &mut [Vec<f32>]) {
-    for_each_segment(levels, pos, frames, |i, j, d0, d1| {
+pub(crate) fn apply_gain(levels: &[Level<'_>], clock: Clock, frames: usize, max_db: f32, buf: &mut [Vec<f32>]) {
+    apply_gain_span(levels, clock, 0..frames, max_db, buf);
+}
+
+/// [`apply_gain`] over the frames in `span` only.
+pub(crate) fn apply_gain_span(levels: &[Level<'_>], clock: Clock, span: std::ops::Range<usize>, max_db: f32, buf: &mut [Vec<f32>]) {
+    if levels.is_empty() {
+        return;
+    }
+    for_each_segment(levels, clock, span, |i, j, d0, d1| {
         for c in buf.iter_mut() {
             if let Some(x) = c.get_mut(i..=j) {
                 scale(x, d0, d1, max_db);
@@ -171,9 +236,9 @@ pub(crate) fn apply_gain(levels: &[Level<'_>], pos: Samples, frames: usize, max_
     });
 }
 
-/// [`apply_gain`] from `src` into `dst`.
-pub(crate) fn copy_with_gain(levels: &[Level<'_>], pos: Samples, frames: usize, max_db: f32, src: &[Vec<f32>], dst: &mut [Vec<f32>]) {
-    for_each_segment(levels, pos, frames, |i, j, d0, d1| {
+/// [`apply_gain_span`] from `src` into `dst`.
+pub(crate) fn copy_with_gain(levels: &[Level<'_>], clock: Clock, span: std::ops::Range<usize>, max_db: f32, src: &[Vec<f32>], dst: &mut [Vec<f32>]) {
+    for_each_segment(levels, clock, span, |i, j, d0, d1| {
         for (d, s) in dst.iter_mut().zip(src) {
             if let (Some(d), Some(s)) = (d.get_mut(i..=j), s.get(i..=j)) {
                 d.copy_from_slice(s);
@@ -183,7 +248,7 @@ pub(crate) fn copy_with_gain(levels: &[Level<'_>], pos: Samples, frames: usize, 
     });
 }
 
-pub(crate) fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
+fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
     let base = t.mixer.pan.get(idx).copied().unwrap_or(if idx == 0 { 0.0 } else { 1.0 });
     if t.mixer.automation_mode.reads()
         && let Some(l) = t.lane(&AutoParam::Pan(u8::try_from(idx).unwrap_or(0)))
@@ -194,29 +259,106 @@ pub(crate) fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
     base
 }
 
+/// Where the two channels of the track's strip go at `pos`.
+pub(crate) fn pan_pair(t: &Track, strip_channels: usize, pos: Samples) -> [f32; 2] {
+    let pan = pan_at(t, 0, pos);
+    if strip_channels == 2 && t.channels() == 1 {
+        return mono_instrument_pan(pan);
+    }
+    [pan, pan_at(t, 1, pos)]
+}
+
 /// Pan automation is read on a grid of [`PAN_STEP`] timeline samples rather than once per block,
 /// so playback (callback-sized blocks) and bounces (1024-frame blocks) pan identically.
 const PAN_STEP: Samples = 64;
 
-/// The position to read the pan at for the frames from `start` of the block at `pos`, and the end
+/// The position to read the pan at for the frames from `start` of the block that `clock` reads, and the end
 /// of the frames that share it. Without pan automation the whole block shares one pan.
-pub(crate) fn pan_segment(t: &Track, pos: Samples, start: usize, frames: usize) -> (Samples, usize) {
+pub(crate) fn pan_segment(t: &Track, clock: Clock, start: usize, frames: usize) -> (Samples, usize) {
     let automated = t.mixer.automation_mode.reads() && t.automation.iter().any(|l| matches!(l.param, AutoParam::Pan(_)) && !l.points.is_empty());
+    let here = clock.at(start);
     if !automated {
-        return (pos, frames);
+        return (here, frames);
     }
-    let here = pos.saturating_add(start as i64);
+    // Up to this frame the clock stands still, so all of them share the pan.
+    let still = clock.frame(Samples::MIN);
+    if start < still {
+        return (here, still.min(frames));
+    }
     let at = here.div_euclid(PAN_STEP).saturating_mul(PAN_STEP);
     let left = usize::try_from(at.saturating_add(PAN_STEP).saturating_sub(here)).unwrap_or(1).max(1);
-    (at, start.saturating_add(left).min(frames))
+    // Playback need not start on the grid.
+    (at.max(clock.start), start.saturating_add(left).min(frames))
+}
+
+/// The bus that the send in slot `i` goes to and the level of its fader, when it is the fader that sets the level.
+pub(crate) fn send_fader(t: &Track, i: usize) -> Option<(BusId, f32)> {
+    let send = t.mixer.sends.get(i)?.as_ref()?;
+    let Route::Bus(bus) = send.target else { return None };
+    send_lane(t, i).is_none().then_some((bus, send.level_db))
+}
+
+/// What goes on top of the level of a send whose fader moved to `now` since the previous block, when it was at `before`
+/// ([`send_fader`]): as on a track ([`fader_ramp`]), the level goes from there to the new one over this block. A send that
+/// wasn't in its slot then, or that went to another bus, starts at its own level.
+pub(crate) fn send_ramp(before: &mut Option<(BusId, f32)>, now: Option<(BusId, f32)>, frames: usize) -> Option<Level<'static>> {
+    // An empty block renders nothing, so it must not consume a pending ramp.
+    let last = frames.checked_sub(1)?;
+    let ((from, was), (to, is)) = std::mem::replace(before, now).zip(now)?;
+    let start = was - is;
+    // A one-frame block has no room for a ramp, so the new level applies at once.
+    (from == to && start != 0.0 && start.is_finite() && last > 0).then_some(Level::Ramp { last, start, end: 0.0 })
+}
+
+/// The gain of a send for the frames `span` of the block that `clock` reads. A level that moves within them, by automation or
+/// by the `ramp` of its fader, comes along instead, for [`with_level`]: the gain is 1 then.
+pub(crate) fn send_gain<'a>(
+    t: &'a Track,
+    i: usize,
+    base: f32,
+    ramp: Option<Level<'a>>,
+    clock: Clock,
+    span: std::ops::Range<usize>,
+) -> (f32, Option<[Level<'a>; 2]>) {
+    let first = span.start;
+    let moving = ramp.map(|ramp| [Level::Fixed(base), ramp]).or_else(|| Some([send_level_ramp(t, i, clock, span)?, Level::Fixed(0.0)]));
+    if moving.is_some() { (1.0, moving) } else { (db_to_gain(send_level(t, i, base, clock.at(first))), None) }
+}
+
+/// What a send taps, with a level that moves within the frames `span` on a copy of them in `buf`.
+pub(crate) fn with_level<'a>(
+    level: Option<[Level<'_>; 2]>,
+    clock: Clock,
+    span: std::ops::Range<usize>,
+    tap: &'a [Vec<f32>],
+    buf: &'a mut [Vec<f32>],
+) -> &'a [Vec<f32>] {
+    let Some(level) = level else { return tap };
+    copy_with_gain(&level, clock, span, crate::SEND_LEVEL_MAX_DB, tap, buf);
+    buf.get(..tap.len()).unwrap_or_default()
+}
+
+/// The automation that sets the level of the send in slot `i`, when the track reads it and there is some.
+fn send_lane(t: &Track, i: usize) -> Option<&AutomationLane> {
+    t.lane(&AutoParam::SendLevel(u8::try_from(i).unwrap_or(0))).filter(|lane| t.mixer.automation_mode.reads() && !lane.points.is_empty())
+}
+
+/// The automation of a send's level, when it moves within the frames `span` of the block that `clock` reads. Otherwise
+/// [`send_level`] holds for all of them.
+fn send_level_ramp(t: &Track, i: usize, clock: Clock, span: std::ops::Range<usize>) -> Option<Level<'_>> {
+    let lane = send_lane(t, i)?;
+    let level = Level::Lane(lane, 0.0);
+    let (first, last) = (clock.at(span.start), clock.at(span.end.saturating_sub(1).max(span.start)));
+    let (from, to) = (lane.points.partition_point(|p| p.at <= first), lane.points.partition_point(|p| p.at <= last));
+    // The level as [`send_level`] holds it: a lane below the silent floor or above the fader's top
+    // is one gain, wherever it goes there.
+    let held_at = |db: f32| db.clamp(soundcraft_dsp::MIN_DB, crate::SEND_LEVEL_MAX_DB);
+    let start = held_at(level.at(0, first));
+    // A recorded fader leaves many breakpoints on one value.
+    let held = lane.points.get(from..to).unwrap_or_default().iter().all(|p| held_at(p.value) == start);
+    (!held || held_at(level.at(0, last)) != start).then_some(level)
 }
 
 pub(crate) fn send_level(t: &Track, i: usize, base: f32, pos: Samples) -> f32 {
-    if t.mixer.automation_mode.reads()
-        && let Some(l) = t.lane(&AutoParam::SendLevel(u8::try_from(i).unwrap_or(0)))
-        && !l.points.is_empty()
-    {
-        return l.value_at(pos, base).clamp(soundcraft_dsp::MIN_DB, crate::SEND_LEVEL_MAX_DB);
-    }
-    base
+    send_lane(t, i).map_or(base, |l| l.value_at(pos, base).clamp(soundcraft_dsp::MIN_DB, crate::SEND_LEVEL_MAX_DB))
 }

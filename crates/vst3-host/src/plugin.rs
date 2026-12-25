@@ -1,8 +1,11 @@
 //! `Vst3Plugin`: a loaded VST3 instance behind the safe `soundcraft_dsp::Plugin` trait.
 
 use crate::Vst3Error;
-use crate::ffi::{AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Instance, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND, ProcessInput};
-use soundcraft_dsp::{Plugin, PluginEditor, PluginInfo, Transport, Unit};
+use crate::ffi::{
+    AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Hosted, Instance, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND, ProcessInput,
+};
+use soundcraft_dsp::plugin_activity::{Action, note};
+use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport, Unit};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,7 +32,7 @@ enum Mapping {
 /// A hosted VST3 plugin. Parameter ids are VST3 `ParamID`s as decimal strings ("0", "17", …);
 /// values are plain (display) values with their names and ranges in `info().params`.
 pub struct Vst3Plugin {
-    inst: Instance,
+    inst: Hosted,
     info: &'static PluginInfo,
     /// VST3 id of each `info.params` entry (same order).
     ids: Vec<u32>,
@@ -37,18 +40,26 @@ pub struct Vst3Plugin {
     units: Vec<String>,
     maps: Vec<Mapping>,
     values: Vec<f32>,
-    /// Normalized values waiting for the next block (coalesced per id; bounded).
-    pending: Vec<(u32, f64)>,
+    /// Values waiting for the next block: (param id, normalized value, call order). Coalesced per
+    /// id; bounded.
+    pending: Vec<(u32, f64, u64)>,
     /// Host-set normalized values the controller has not seen yet (same order as `ids`; the bits
     /// of an `f64`, or [`SYNCED`]). `set_param` may run on the audio thread, so it never calls the
     /// controller; the state reader, which already does, hands them over first.
     unsynced: Arc<[AtomicU64]>,
+    /// The call order of each parameter's last host write (same order as `ids`; 0 before any), so
+    /// a resend of the values keeps its place among the controller points queued meanwhile.
+    written: Vec<u64>,
     /// Pending notes, kept sorted by time. Never grows past `EVENT_CAP`.
     notes: Vec<NoteEvent>,
     /// The parameter each MIDI controller drives (see `Instance::midi_mapping`).
     midi_map: Vec<Option<u32>>,
-    /// Controller points for the next block: (time, param id, normalized value). Bounded.
-    controls: Vec<(u32, u32, f64)>,
+    /// Controller points for the next block: (time, param id, normalized value, call order).
+    /// Bounded.
+    controls: Vec<(u32, u32, f64, u64)>,
+    /// How many host values and controller messages came in: their call order, so the later of the
+    /// two wins at one sample.
+    calls: u64,
     inputs: BusBuffers,
     outputs: BusBuffers,
     has_input: bool,
@@ -94,9 +105,11 @@ impl Vst3Plugin {
             values: Vec::with_capacity(ids.len()),
             pending: Vec::with_capacity(ids.len().min(PARAM_QUEUE_CAP)),
             unsynced: ids.iter().map(|_| AtomicU64::new(SYNCED)).collect(),
+            written: vec![0; ids.len()],
             notes: Vec::with_capacity(EVENT_CAP),
             midi_map: Vec::new(),
             controls: Vec::with_capacity(EVENT_CAP),
+            calls: 0,
             inputs: BusBuffers::new(&[], 0),
             outputs: BusBuffers::new(&[], 0),
             has_input: false,
@@ -112,7 +125,7 @@ impl Vst3Plugin {
             ids,
             units,
             maps,
-            inst,
+            inst: Hosted::new(inst),
         };
         let values: Vec<f32> = (0..p.ids.len())
             .map(|i| {
@@ -121,6 +134,7 @@ impl Vst3Plugin {
             })
             .collect();
         p.values = values;
+        p.inst.size_param_queues(p.ids.len());
         p
     }
 
@@ -201,20 +215,34 @@ impl Vst3Plugin {
             }
         }
         self.pending.clear();
+        // A controller point queued before the load would overwrite the loaded value.
+        self.controls.clear();
+        // The loaded state is the latest write of every value.
+        let order = self.next_call();
+        self.written.fill(order);
         for u in self.unsynced.iter() {
             u.store(SYNCED, Ordering::Relaxed);
         }
     }
 
     /// Queues every parameter value for the next block, so a re-activated plugin matches the
-    /// session even when it reset its parameters while activating.
+    /// session even when it reset its parameters while activating. Each keeps the call order of
+    /// its last write, so a controller point that came in after that write still wins at a shared
+    /// sample.
     fn requeue_all_values(&mut self) {
         self.pending.clear();
         for i in 0..self.ids.len().min(PARAM_QUEUE_CAP) {
             if let (Some(&id), Some(n)) = (self.ids.get(i), self.values.get(i).and_then(|&v| self.normalized_from_plain(i, v))) {
-                self.pending.push((id, n));
+                let order = self.written.get(i).copied().unwrap_or(0);
+                self.pending.push((id, n, order));
             }
         }
+    }
+
+    /// The order of a host value or controller message that comes in now.
+    fn next_call(&mut self) -> u64 {
+        self.calls = self.calls.wrapping_add(1);
+        self.calls
     }
 
     /// Inserts keeping the queue time-sorted; drops the event when the queue is full (never
@@ -290,9 +318,18 @@ fn keep_releases(notes: &mut Vec<NoteEvent>) {
     }
 }
 
-/// Copy `n` frames from `start` of the host buffers into the plugin's input `port` (mono sources
-/// fill every port channel).
+/// Copy `n` frames from `start` of the host buffers into the plugin's input `port` (a mono source
+/// fills every port channel; a mono port takes the average of the first two).
 fn feed_input(inputs: &mut BusBuffers, port: usize, io: &[Vec<f32>], ch: usize, (start, n): (usize, usize)) {
+    if ch >= 2 && inputs.channels(port) == 1 {
+        let side = |c: usize| io.get(c).and_then(|s| s.get(start..start + n));
+        if let (Some(l), Some(r), Some(dst)) = (side(0), side(1), inputs.channel_mut(port, 0).and_then(|d| d.get_mut(..n))) {
+            for ((d, a), b) in dst.iter_mut().zip(l).zip(r) {
+                *d = 0.5 * (a + b);
+            }
+        }
+        return;
+    }
     for c in 0..inputs.channels(port) {
         let src = io.get(c.min(ch - 1)).and_then(|s| s.get(start..start + n));
         if let (Some(src), Some(dst)) = (src, inputs.channel_mut(port, c).and_then(|d| d.get_mut(..n))) {
@@ -319,12 +356,26 @@ fn read_output(outputs: &BusBuffers, port: usize, io: &mut [Vec<f32>], ch: usize
     }
 }
 
+/// The process callback drains this queue. A bad mapping is not backpressure.
+fn queue_param(pending: &mut Vec<(u32, f64, u64)>, id: u32, normalized: Option<f64>, order: u64) -> ParamAdmission {
+    let Some(n) = normalized.filter(|v| v.is_finite()) else { return ParamAdmission::Rejected };
+    if let Some((_, queued, written)) = pending.iter_mut().find(|(pid, ..)| *pid == id) {
+        (*queued, *written) = (n, order);
+    } else if pending.len() < pending.capacity() {
+        pending.push((id, n, order));
+    } else {
+        return ParamAdmission::Retry;
+    }
+    ParamAdmission::Accepted
+}
+
 impl Plugin for Vst3Plugin {
     fn info(&self) -> &'static PluginInfo {
         self.info
     }
 
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize) {
+        let _activity = note(crate::FORMAT, self.info.name, Action::SetUp);
         let sr = if sample_rate.is_finite() && sample_rate > 0.0 { f64::from(sample_rate) } else { 48_000.0 };
         let mb = max_block.clamp(1, MAX_BLOCK);
         self.channels = channels.clamp(1, MAX_CHANNELS);
@@ -368,22 +419,29 @@ impl Plugin for Vst3Plugin {
     }
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
-        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return false };
-        let (Some(pi), Some(&vid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
+        self.admit_param(id, value) == ParamAdmission::Accepted
+    }
+
+    fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
+        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return ParamAdmission::Rejected };
+        let (Some(pi), Some(&vid)) = (self.info.params.get(i), self.ids.get(i)) else { return ParamAdmission::Rejected };
         let v = pi.clamp(value);
-        if let Some(slot) = self.values.get_mut(i) {
-            *slot = v;
+        let normalized = self.normalized_from_plain(i, v);
+        let order = self.calls.wrapping_add(1);
+        let admission = queue_param(&mut self.pending, vid, normalized, order);
+        if admission == ParamAdmission::Accepted {
+            self.calls = order;
+            if let Some(w) = self.written.get_mut(i) {
+                *w = order;
+            }
+            if let Some(slot) = self.values.get_mut(i) {
+                *slot = v;
+            }
+            if let (Some(u), Some(n)) = (self.unsynced.get(i), normalized) {
+                u.store(n.to_bits(), Ordering::Relaxed);
+            }
         }
-        let Some(n) = self.normalized_from_plain(i, v) else { return true };
-        if let Some(u) = self.unsynced.get(i) {
-            u.store(n.to_bits(), Ordering::Relaxed);
-        }
-        if let Some(e) = self.pending.iter_mut().find(|(pid, _)| *pid == vid) {
-            e.1 = n;
-        } else if self.pending.len() < self.pending.capacity() {
-            self.pending.push((vid, n));
-        }
-        true
+        admission
     }
 
     fn param(&self, id: &str) -> Option<f32> {
@@ -482,6 +540,12 @@ impl Plugin for Vst3Plugin {
     }
 
     fn idle(&mut self) {
+        // Offline render blocks have no UI idle: deliver the conn proxy queues here (#1358).
+        // `deliver_conn` runs the delivery on the main thread only — `IConnectionPoint::notify`
+        // is a UI-thread call — so an offline render must be driven there.
+        if let Some(link) = self.inst.editor() {
+            link.deliver_conn();
+        }
         // A new latency is announced with `restartComponent(kLatencyChanged)`, which some plugins
         // send from a timer of their own, long after they started using it (LSP): ask instead.
         if self.inst.is_active() {
@@ -536,7 +600,8 @@ impl Plugin for Vst3Plugin {
         if let Some(&Some(id)) = self.midi_map.get(ctrl)
             && self.controls.len() < self.controls.capacity()
         {
-            self.controls.push((time, id, value));
+            let order = self.next_call();
+            self.controls.push((time, id, value, order));
         }
     }
 
@@ -549,6 +614,7 @@ impl Plugin for Vst3Plugin {
     }
 
     fn load_state(&mut self, data: &[u8]) -> bool {
+        let _activity = note(crate::FORMAT, self.info.name, Action::RestoreState);
         let ok = self.inst.load_state(data);
         if ok {
             self.refresh_values();
@@ -557,6 +623,7 @@ impl Plugin for Vst3Plugin {
     }
 
     fn open_editor(&mut self) -> Result<(), String> {
+        let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
         self.inst.editor().ok_or_else(|| "this plugin has no editor".to_string())?.open(self.info.name)
     }
 
@@ -582,7 +649,9 @@ impl Plugin for Vst3Plugin {
 
     fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
         let (link, ids, unsynced) = (self.inst.state_link(), self.ids.clone(), Arc::clone(&self.unsynced));
+        let name = self.info.name;
         Some(Box::new(move || {
+            let _activity = note(crate::FORMAT, name, Action::SaveState);
             // A parameter only the controller stores (no processor state) would otherwise be
             // saved with the controller's stale value.
             for (&id, u) in ids.iter().zip(unsynced.iter()) {
@@ -640,6 +709,7 @@ impl PluginEditor for Vst3Editor {
     fn open(&mut self) -> Result<(), String> {
         // Edits reported before the editor opened (e.g. during setup) are stale.
         let _ = self.host.take_edits();
+        let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
         self.link.open(self.info.name)
     }
 
@@ -649,6 +719,14 @@ impl PluginEditor for Vst3Editor {
 
     fn is_open(&self) -> bool {
         self.link.is_open()
+    }
+
+    fn set_aside(&mut self, aside: bool) {
+        self.link.set_aside(aside);
+    }
+
+    fn service_window(&mut self) {
+        self.link.service_window();
     }
 
     fn idle(&mut self) -> Vec<(String, f32)> {
@@ -714,6 +792,26 @@ impl PluginEditor for Vst3Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalized_targets_distinguish_an_invalid_mapping_from_a_full_queue() {
+        let mut queue = Vec::with_capacity(PARAM_QUEUE_CAP);
+        for id in 0..queue.capacity() as u32 {
+            assert_eq!(queue_param(&mut queue, id, Some(0.25), 1), ParamAdmission::Accepted);
+        }
+        let next = queue.capacity() as u32;
+        assert_eq!(queue_param(&mut queue, next, None, 2), ParamAdmission::Rejected);
+        assert_eq!(queue_param(&mut queue, 0, Some(f64::NAN), 3), ParamAdmission::Rejected);
+        assert!(queue.contains(&(0, 0.25, 1)), "a malformed target must not overwrite valid queued data");
+        assert_eq!(queue_param(&mut queue, next, Some(0.5), 4), ParamAdmission::Retry);
+        assert_eq!(queue_param(&mut queue, 0, Some(0.75), 5), ParamAdmission::Accepted);
+        assert!(queue.contains(&(0, 0.75, 5)), "same-ID targets coalesce at capacity");
+        assert_eq!(queue.len(), queue.capacity());
+
+        queue.clear();
+        assert_eq!(queue_param(&mut queue, next, Some(0.5), 4), ParamAdmission::Accepted);
+        assert_eq!(queue, [(next, 0.5, 4)]);
+    }
 
     /// A queue full of releases still has room to release every held key after a reset.
     #[test]

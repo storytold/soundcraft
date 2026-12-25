@@ -1,6 +1,6 @@
 # Send pan and mute automation
 
-Last reviewed: 2026-10-14. Last updated: 2026-10-14.
+Last reviewed: 2026-10-14. Last updated: 2026-12-25.
 
 Bus sends read supported `SendPan` and `SendMute` automation during mixing. Pan automation
 covers mono sources sent to ordinary stereo buses. Mute automation gates ordinary bus routes
@@ -42,8 +42,34 @@ Bus age metadata is rebuilt with each block and introduces no new dynamic collec
 known contribution ages retain a shared source clock. A sum of differently delayed contributors
 has no single source age; mixed or overflowing age metadata retains the earlier render-position
 clock for these send readers. This preserves the existing mixed-routing policy and does not
-claim complete graph delay compensation. Empty bus inputs use zero upstream age. When delay
-compensation is off, a known path still accounts for its actual processor delay.
+claim complete graph delay compensation. A send that is muted, or whose level is at the bottom,
+puts nothing into its bus. One that its mute lane holds shut still counts with its age, so that
+the curves stay where they are when it opens and shuts, but the Aux doesn't keep that age. The same
+goes for a post-fader send or a direct output of a track whose own mute lane silences the track for a
+whole block. While
+nothing goes into the bus of an Aux, or while the Aux has no input, it keeps the upstream age of
+what went in last, which it may still be playing. Where such an Aux plays into a
+bus that gets other sound, too, only the age of the other sound counts. Sound that a processor
+on it makes by itself is read with that age, too. The age is zero until something goes in, and
+again after a stop or a locate and while the Aux is inactive: what a processor still holds then
+takes the values at the new position. When delay compensation is off, a known path still
+accounts for its actual processor delay.
+
+No reader goes back past the position the transport was last moved to. Sound from before a seek
+or a loop's jump that a processor still holds takes the values at the new position. While the
+transport is stopped, the sound is the live input, and the lanes are read at the playhead for
+the whole block.
+
+Fader and send levels written during playback are stored by the same clock (`StripMeter::late`),
+so a move comes back with the sound it was applied to.
+
+## Moving the fader
+
+A send's fader that is moved during playback gets to its new level over the next block, linearly
+in dB, as the track's fader does. It starts at its own level in the first block after the transport
+was moved, and when it wasn't in its slot, went to another bus or was on an inactive track in the
+block before. A move made while the send is muted isn't heard later. With automation of its level,
+the send follows the curve alone.
 
 ## Routing compatibility
 
@@ -55,8 +81,9 @@ A supported mute lane can override the static send mute, including unmuting it. 
 sends, track mute and the existing solo/VCA suppression still take precedence. Pre-fader sends
 tap the signal before the track's mute, so those do not silence them: only the send's own mute
 and its lane do. Pre-fader sends use the existing
-pre-fader buffer, post-fader sends use the existing processed buffer, and send level keeps its
-current reader and timing policy.
+pre-fader buffer, and post-fader sends use the existing processed buffer. The automation of the
+send level is read at every sample too, like the automation of the track's volume, and shares the
+clock of the send's pan and mute.
 
 Mute gating preserves the ordinary matrix for mono folds, stereo and supported surround widths.
 Ambisonic routes and non-bus sends keep their existing handling. Main outputs, master processing,
@@ -87,5 +114,8 @@ This contribution is limited to these send readers and bus-routing branches.
 
 ## Revision history
 
+- 2026-12-22: The automation of the send level is read at every sample.
 - 2026-10-14: Document supported bus-send automation, fallback, stereo compatibility and callback-work limits.
 - 2026-10-14: Account for the actual delayed send tap and known upstream bus ages; retain mixed-age timing limits.
+- 2026-12-23: Send level reads at the time of the sound it is applied to, as the send's pan and mute do. Readers stop at the last jump.
+- 2026-12-24: While stopped, every lane keeps its value at the playhead for the whole block.

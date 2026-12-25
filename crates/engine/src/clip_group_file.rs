@@ -8,9 +8,9 @@ use crate::{Engine, EngineError, Result};
 use craft_audio::EncodeOptions;
 use serde::{Deserialize, Serialize};
 use soundcraft_model::FileFormat;
-use soundcraft_model::{Clip, ClipContent, ClipId, SourceId, TrackId};
-use soundcraft_time::Samples;
-use std::collections::BTreeMap;
+use soundcraft_model::{Clip, ClipContent, ClipId, Session, SourceId, TrackId, TrackKind};
+use soundcraft_time::{MAX_POSITION, Range, Samples};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const EXTENSION: &str = "scgrp";
@@ -28,17 +28,192 @@ struct GroupFile {
     lanes: Vec<Vec<Clip>>,
     /// Source id (as written) → audio file path relative to the group file.
     audio: BTreeMap<u64, String>,
+    /// Clip id (as written) → what the session keeps beside the clip. Files from before this have none.
+    #[serde(default)]
+    beside: BTreeMap<u64, Beside>,
+}
+
+/// What a session keeps beside a clip, by its id, and the beats that a MIDI clip covers.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Beside {
+    /// The Clip Effects, by the name of the setting.
+    #[serde(default)]
+    effects: BTreeMap<String, f64>,
+    #[serde(default)]
+    effects_bypassed: bool,
+    /// The performance that Restore Performance goes back to.
+    #[serde(default)]
+    performance: Option<soundcraft_midi::Sequence>,
+    /// The beats that a MIDI clip covers. Its notes count ticks, so at another tempo it needs another length to hold them.
+    #[serde(default)]
+    ticks: Option<Beats>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct Beats {
+    /// Where the clip starts and ends, in ticks from the start of the group.
+    start: f64,
+    end: f64,
+    /// Its events before this tick are heard. They count from the whole tick nearest its start, so this can be a part of a
+    /// tick more or less than its length.
+    heard: f64,
+}
+
+impl Beats {
+    fn of(s: &Session, c: &Clip, origin: Samples) -> Beats {
+        let tick = |at| s.tempo.samples_to_ticks_f(at, s.sample_rate);
+        let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+        let mut heard = tick(c.end()) - base as f64;
+        // A tick falls between samples and plays on the nearest one, so the end can be just past a tick that isn't heard, or
+        // just before one that is. At a slower tempo that would grow to whole samples.
+        let near = heard.round();
+        let plays = s.tempo.tick_to_samples(base.saturating_add(near as i64), s.sample_rate) < c.end();
+        if plays && heard <= near {
+            heard = near + 0.001;
+        } else if !plays && heard > near {
+            heard = near;
+        }
+        Beats { start: tick(c.start) - tick(origin), end: tick(c.end()) - tick(origin), heard }
+    }
+
+    /// From a file, so any number can be there.
+    fn is_sound(&self) -> bool {
+        self.start >= 0.0 && self.start < self.end && self.end <= MAX_POSITION as f64 && (self.heard - (self.end - self.start)).abs() <= 1.0
+    }
+}
+
+impl Beside {
+    /// What `s` keeps beside `c`, which is in a group that starts at `origin`.
+    fn of(s: &Session, c: &Clip, origin: Samples) -> Beside {
+        let prefix = format!("clip_fx.{}.", c.id.0);
+        let effects = s.edit.values.range(prefix.clone()..).map_while(|(key, value)| Some((key.strip_prefix(&prefix)?.to_string(), *value)));
+        Beside {
+            effects: effects.collect(),
+            effects_bypassed: s.edit.flag(&format!("clip_fx.bypass.{}", c.id.0)),
+            performance: s.midi_originals.get(&c.id.0).cloned(),
+            ticks: matches!(c.content, ClipContent::Midi { .. }).then(|| Beats::of(s, c, origin)),
+        }
+    }
+
+    /// Puts it beside `c` in `s`.
+    fn give(self, s: &mut Session, c: &Clip) {
+        let clip = c.id;
+        // From a file, so it gets the bounds that `clip.effects_set` puts on a value, and only the settings that the mixer
+        // reads, which it visits at every block that plays the clip.
+        let known = effect_settings();
+        let usable = self.effects.into_iter().filter(|(setting, value)| value.is_finite() && known.contains(setting));
+        let capped = |setting: &str, value: f64| match setting {
+            "gain" => value.clamp(f64::from(soundcraft_dsp::MIN_DB), f64::from(soundcraft_mix::CLIP_FX_MAX_GAIN_DB)),
+            _ => value,
+        };
+        s.edit.values.extend(usable.map(|(setting, value)| (format!("clip_fx.{}.{setting}", clip.0), capped(&setting, value))));
+        if self.effects_bypassed {
+            s.edit.set_flag(&format!("clip_fx.bypass.{}", clip.0), true);
+        }
+        if let Some(sequence) = self.performance {
+            // From a file, so it gets the same bounds as the notes of a clip.
+            let mut held = Clip { content: ClipContent::Midi { sequence }, ..c.clone() };
+            held.sanitize();
+            if let ClipContent::Midi { sequence } = held.content {
+                s.midi_originals.insert(clip.0, sequence);
+            }
+        }
+    }
+}
+
+/// The settings of Clip Effects that the mixer reads: the gain, and the parameters of the EQ and the compressor.
+fn effect_settings() -> BTreeSet<String> {
+    let params = |module: &str, prefix: &'static str| {
+        soundcraft_dsp::plugin_info(module)
+            .into_iter()
+            .flat_map(|info| info.params.iter())
+            .map(move |p| format!("{prefix}{}", p.id))
+            .collect::<Vec<_>>()
+    };
+    let mut known: BTreeSet<String> = params("eq_7band", "eq.").into_iter().chain(params("compressor", "comp.")).collect();
+    known.insert("gain".into());
+    known
+}
+
+/// What limits a MIDI clip of a group that comes in at another tempo.
+#[derive(Clone, Copy)]
+enum Fit {
+    /// It goes to its beats. When the next clip `touches` its end, it still ends where that one starts.
+    Beats { touches: bool },
+    /// It keeps the time it starts at and grows no further than here, so it doesn't run into the next one.
+    Until(Samples),
+}
+
+/// Gives a MIDI clip of a group at `at` the length its `beats` have here, so the same events are heard, as far as `fit`
+/// lets it. Nothing moves at the same tempo. `delay` is the track's MIDI delay in ticks. Returns whether notes at its end
+/// are no longer heard.
+fn on_its_beats(c: &mut Clip, beats: Beats, at: Samples, fit: Fit, delay: i64, s: &Session) -> bool {
+    if !beats.is_sound() {
+        return false;
+    }
+    let origin = s.tempo.samples_to_ticks_f(at, s.sample_rate);
+    let place = |tick: f64| {
+        let whole = tick.floor();
+        let [before, after] = [0, 1].map(|n| s.tempo.tick_to_samples((whole as i64).saturating_add(n), s.sample_rate));
+        soundcraft_time::to_samples(before as f64 + (tick - whole) * after.saturating_sub(before) as f64)
+    };
+    let (start, on_beat, limit) = match fit {
+        Fit::Beats { touches } => {
+            let end = place(origin + beats.end);
+            (place(origin + beats.start), end, if touches { end } else { Samples::MAX })
+        }
+        Fit::Until(room) => (c.start, place(s.tempo.samples_to_ticks_f(c.start, s.sample_rate) + beats.end - beats.start), room),
+    };
+    // Rounding alone can make a sample of difference.
+    if start.abs_diff(c.start) <= 1 && on_beat.abs_diff(c.end()) <= 1 {
+        return false;
+    }
+    // Playback counts the events from here.
+    let base = s.tempo.samples_to_ticks(start, s.sample_rate);
+    let plays_at = |tick: i64| s.tempo.tick_to_samples(base.saturating_add(tick), s.sample_rate);
+    let whole = beats.heard.floor();
+    let [before, after] = [0, 1].map(|n| plays_at(whole as i64 + n));
+    // Rounded up, so a tick just before the end is still inside the clip.
+    let part = ((beats.heard - whole) * after.saturating_sub(before) as f64).ceil();
+    let exact = before.saturating_add(soundcraft_time::to_samples(part));
+    // On its beat, the end still touches the next clip, and the copies of a loop stay alike. That can be a part of a tick
+    // off from `exact`, which only matters to an event in between.
+    let ClipContent::Midi { sequence } = &c.content else { return false };
+    let mut events = sequence.notes.iter().map(|n| n.start).chain(sequence.ctrls.iter().map(|e| e.tick)).chain(sequence.sysex.iter().map(|e| e.tick));
+    let uncut = if events.any(|tick| (exact.min(on_beat)..exact.max(on_beat)).contains(&plays_at(soundcraft_mix::delayed_tick(tick, delay)))) {
+        exact
+    } else {
+        on_beat
+    };
+    let end = uncut.min(limit);
+    let was = c.length.max(1);
+    (c.start, c.length) = (start, end.saturating_sub(start).max(1));
+    let scale = c.length as f64 / was as f64;
+    let scaled = |x: Samples| soundcraft_time::to_samples(x as f64 * scale);
+    for x in [&mut c.fade_in.len, &mut c.fade_out.len, &mut c.sync_point] {
+        *x = scaled(*x);
+    }
+    let mut free = Samples::MIN;
+    for (x, _) in &mut c.gain_env {
+        *x = scaled(*x).max(free);
+        free = x.saturating_add(1);
+    }
+    let ClipContent::Midi { sequence } = &c.content else { return false };
+    // Even on its beats, a clip can give up a part of a tick to the one it touches.
+    sequence.notes.iter().any(|n| (end..uncut).contains(&plays_at(soundcraft_mix::delayed_tick(n.start, delay))))
 }
 
 /// Write the clips `ids` (grouped by track) to `path`. Returns the number of clips written.
 pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
     let p = with_extension(path);
     // First, so a refused group file leaves nothing behind and is refused whatever else is wrong.
-    crate::file_access::check_write(&p).map_err(EngineError::Io)?;
+    crate::io::check_export_target(&p.to_string_lossy())?;
     let s = e.session();
     let mut lanes: Vec<(usize, Vec<Clip>)> = Vec::new();
     for id in ids {
         let Some((t, c)) = s.find_clip(*id) else { continue };
+        // The group would come in without this clip.
+        crate::io::refuse_missing_clip(s, "file.export_clip_groups", c)?;
         let ti = s.tracks.iter().position(|x| x.id == t).unwrap_or(0);
         match lanes.iter_mut().find(|(i, _)| *i == ti) {
             Some((_, v)) => v.push(c.clone()),
@@ -53,32 +228,35 @@ pub fn export(e: &Engine, ids: &[ClipId], path: &str) -> Result<usize> {
     lanes.sort_by_key(|(i, _)| *i);
     let stem = p.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Clip Group").to_string();
     let audio_dir_name = format!("{} Audio", crate::io::sanitize_name(&stem));
-    let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
-    let mut audio = BTreeMap::new();
+    let audio_dir = p.with_file_name(&audio_dir_name);
+    let (mut audio, mut beside) = (BTreeMap::new(), BTreeMap::new());
     let mut out_lanes = Vec::new();
     for (_, v) in lanes {
         let mut lane = Vec::new();
         for mut c in v {
+            beside.insert(c.id.0, Beside::of(s, &c, start));
             c.start -= start;
             if let ClipContent::Audio { source, .. } = c.content
                 && let std::collections::btree_map::Entry::Vacant(slot) = audio.entry(source.0)
                 && let (Some(buf), Some(src)) = (s.pool.get(source), s.sources.iter().find(|x| x.id == source))
             {
-                let rel = format!("{audio_dir_name}/{}_{}.wav", crate::io::sanitize_name(&src.name), source.0);
-                crate::io::make_dir(dir.join(&audio_dir_name))?;
+                let stem = format!("{}_{}", crate::io::sanitize_name(&src.name), source.0);
+                crate::io::make_dir(&audio_dir)?;
                 let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
                 let buf = soundcraft_mix::whole(buf).map_err(EngineError::Io)?;
                 let bytes = craft_audio::encode(&buf.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
-                crate::io::write_path(dir.join(&rel), bytes)?;
-                slot.insert(rel);
+                // As a session's audio is saved, never over other audio: another group's can be here, from a session
+                // whose source has the same name and id.
+                let (name, _) = crate::io::store_wav(&audio_dir, &stem, &bytes, &|_| false, &mut |_, _| ())?;
+                slot.insert(format!("{audio_dir_name}/{name}"));
             }
             lane.push(c);
         }
         out_lanes.push(lane);
     }
-    let file = GroupFile { format: FORMAT.into(), version: 1, sample_rate: s.sample_rate.hz(), length: end - start, lanes: out_lanes, audio };
+    let file = GroupFile { format: FORMAT.into(), version: 1, sample_rate: s.sample_rate.hz(), length: end - start, lanes: out_lanes, audio, beside };
     let text = serde_json::to_string_pretty(&file).map_err(|err| EngineError::Io(err.to_string()))?;
-    crate::io::write_path(&p, text)?;
+    crate::io::write_file(&p.to_string_lossy(), text.as_bytes())?;
     Ok(n)
 }
 
@@ -123,26 +301,62 @@ fn decode_group_audio(
     Ok((decoded, file_of))
 }
 
-/// Import a clip group file at `at`, one lane per track starting at `first` (new audio tracks
-/// are made when the session runs out). Returns the ids of the placed clips.
-pub fn import(e: &mut Engine, path: &str, first: Option<TrackId>, at: Samples) -> Result<Vec<ClipId>> {
+/// Whether `lane` holds audio. A lane comes from one track, so its clips are of one kind.
+fn is_audio(lane: &[Clip]) -> bool {
+    lane.iter().any(|c| matches!(c.content, ClipContent::Audio { .. }))
+}
+
+/// Whether a track of this kind plays the clips of `lane`.
+fn plays(kind: TrackKind, lane: &[Clip]) -> bool {
+    if is_audio(lane) { kind == TrackKind::Audio } else { kind.is_midi() }
+}
+
+/// Import a clip group file at `at`: one lane per track, from the first of `tracks` that can play it down, past tracks
+/// that can't (new tracks are made when the session runs out). When none of `tracks` can play it, `named` ones are
+/// refused; otherwise it gets new tracks. Returns the ids of the placed clips, and how many of them had no room for all
+/// their notes at this tempo.
+pub fn import(e: &mut Engine, path: &str, tracks: &[TrackId], named: bool, at: Samples) -> Result<(Vec<ClipId>, usize)> {
     let id = "file.import_clip_groups";
-    let text = crate::io::read_text(path)?;
-    let file: GroupFile = serde_json::from_str(&text).map_err(|err| EngineError::BadParams(id.into(), format!("not a clip group file: {err}")))?;
+    let read = || -> Result<GroupFile> {
+        let text = crate::io::read_text(path)?;
+        serde_json::from_str(&text).map_err(|err| EngineError::BadParams(id.into(), format!("not a clip group file: {err}")))
+    };
+    // An export that stopped partway over an old group left it cut short, which never parses, and what it held beside
+    // it. A whole group is read as it is. If putting the old one back is refused (a file that may only be read), the
+    // error is still the one the file itself gave.
+    let mut file = match read() {
+        Ok(file) => file,
+        Err(unread) => {
+            if crate::io::recover_interrupted_save(path).is_err() {
+                return Err(unread);
+            }
+            read()?
+        }
+    };
     if file.format != FORMAT {
         return Err(EngineError::BadParams(id.into(), "not a SoundCraft clip group file".into()));
     }
-    if file.lanes.iter().map(|l| l.len().max(1)).sum::<usize>() > MAX_CLIPS || file.audio.len() > MAX_CLIPS {
+    if file.lanes.iter().map(|l| l.len().max(1)).sum::<usize>() > MAX_CLIPS || file.audio.len() > MAX_CLIPS || file.beside.len() > MAX_CLIPS {
         return Err(EngineError::BadParams(id.into(), "clip group file has too many clips".into()));
+    }
+    // Only audio and MIDI clips are imported, so a lane that has none takes no track.
+    file.lanes.retain(|lane| lane.iter().any(|c| !c.is_video()));
+    let s = e.session();
+    let top = file.lanes.first().map_or(&[][..], Vec::as_slice);
+    let first = tracks.iter().copied().find(|t| s.track(*t).is_some_and(|t| plays(t.kind, top)));
+    if named && first.is_none() && !tracks.is_empty() && !top.is_empty() {
+        let why = if is_audio(top) { "audio clips go on audio tracks" } else { "MIDI clips go on MIDI and instrument tracks" };
+        return Err(EngineError::BadParams(id.into(), why.into()));
     }
     let dir = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
     // Decode audio first so a bad file changes nothing, and each file once however many ids name it.
     let rate = e.session().sample_rate.hz();
     let (decoded, file_of) = decode_group_audio(&file.audio, &dir, rate, id)?;
-    let src_rate = f64::from(file.sample_rate.max(1));
+    // Nothing to place (video only, or no lanes): leave the session as it is, with no sources or tracks added.
+    if file.lanes.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
     let s = e.session_mut();
-    let ratio = f64::from(s.sample_rate.hz()) / src_rate;
-    let scale = |v: Samples| -> Samples { (v as f64 * ratio).round() as Samples };
     let sources: Vec<SourceId> = decoded
         .into_iter()
         .map(|(rel, buf)| {
@@ -151,65 +365,91 @@ pub fn import(e: &mut Engine, path: &str, first: Option<TrackId>, at: Samples) -
         })
         .collect();
     let map: BTreeMap<u64, SourceId> = file_of.into_iter().filter_map(|(old, n)| Some((old, *sources.get(n)?))).collect();
-    let start_idx = first.and_then(|t| s.tracks.iter().position(|x| x.id == t));
+    let below: Vec<_> = s.tracks.iter().skip_while(|t| Some(t.id) != first).map(|t| (t.id, t.kind)).collect();
+    // The first track a later lane may take. A lane that finds no track below gets a new one and
+    // leaves this where it was, so the next lane still searches the same free tracks.
+    let mut next = 0;
     let mut placed = Vec::new();
+    let mut shortened = 0;
     let group_id = s.alloc();
-    for (li, lane) in file.lanes.into_iter().enumerate() {
-        let audio_lane = lane.iter().any(|c| matches!(c.content, ClipContent::Audio { .. }));
-        let target = start_idx.and_then(|i| s.tracks.get(i + li)).map(|t| t.id);
-        let target = match target {
-            Some(t) => t,
+    // Audio keeps its time at another tempo, so the MIDI that came with it does too: what started together still does.
+    let with_audio = file.lanes.iter().any(|lane| is_audio(lane));
+    for lane in file.lanes {
+        let target = match below.iter().enumerate().skip(next).find(|(_, (_, kind))| plays(*kind, &lane)) {
+            Some((i, (t, _))) => {
+                next = i + 1;
+                *t
+            }
             None => {
                 let channels = lane
                     .iter()
-                    .find_map(|c| match c.content {
-                        ClipContent::Audio { source, .. } => map.get(&source.0).and_then(|n| s.pool.get(*n)).map(|a| a.buffer.num_channels()),
-                        _ => None,
-                    })
+                    .filter_map(|c| map.get(&c.source()?.0).and_then(|n| s.pool.get(*n)))
+                    .map(|a| a.buffer.num_channels())
+                    .max()
                     .unwrap_or(2);
-                let kind = if audio_lane { soundcraft_model::TrackKind::Audio } else { soundcraft_model::TrackKind::Midi };
-                let fmt = if channels == 1 { soundcraft_model::ChannelFormat::Mono } else { soundcraft_model::ChannelFormat::Stereo };
-                let t = s.add_track(kind, fmt, Some("Clip Group"));
+                let kind = if is_audio(&lane) { TrackKind::Audio } else { TrackKind::Midi };
+                let t = s.add_track(kind, crate::io::new_track_format(usize::from(channels)), Some("Clip Group"));
                 crate::no_input::assign_first_input(s, t)
             }
         };
+        let target_kind = s.track(target).map(|t| t.kind);
+        let delay = soundcraft_mix::rtp_delay(s, target);
+        let on_bars = !with_audio && s.track(target).is_some_and(|t| t.ticks_timebase);
+        let mut arrived = Vec::new();
         let mut prepared = Vec::new();
+        let mut replaced = Vec::new();
+        let mut lane = lane;
+        crate::edit::drop_collapsed_at_rate(&mut lane, file.sample_rate, s.sample_rate.hz());
         for mut c in lane {
-            if let ClipContent::Audio { source, offset } = &mut c.content {
+            if let ClipContent::Audio { source, .. } = &mut c.content {
+                // A lane comes from one track; in a file edited by hand it may mix kinds, and the track plays one.
+                if target_kind != Some(TrackKind::Audio) {
+                    continue;
+                }
                 let Some(n) = map.get(&source.0) else { continue };
                 *source = *n;
-                *offset = scale(*offset);
-            } else if !matches!(c.content, ClipContent::Midi { .. }) {
+            } else if !matches!(c.content, ClipContent::Midi { .. }) || !target_kind.is_some_and(TrackKind::is_midi) {
                 continue;
             }
+            let beside = file.beside.remove(&c.id.0).unwrap_or_default();
             c.id = s.new_clip_id();
-            c.start = at.saturating_add(scale(c.start.max(0)));
-            c.length = scale(c.length);
-            c.fade_in.len = scale(c.fade_in.len);
-            c.fade_out.len = scale(c.fade_out.len);
-            c.sync_point = scale(c.sync_point);
-            c.gain_env.iter_mut().for_each(|(at, _)| *at = scale(*at));
+            c.start = c.start.max(0);
+            let end = crate::edit::clip_at_rate(&mut c, file.sample_rate, s);
+            c.start = at.saturating_add(c.start);
+            arrived.push((c, at.saturating_add(end), beside));
+        }
+        let mut starts: Vec<Samples> = arrived.iter().map(|(c, ..)| c.start).collect();
+        starts.sort_unstable();
+        for (mut c, mut end, beside) in arrived {
+            if let Some(beats) = beside.ticks.filter(|_| !c.is_audio()) {
+                let next = starts.get(starts.partition_point(|start| *start < c.end())).copied().unwrap_or(Samples::MAX);
+                let fit = if on_bars { Fit::Beats { touches: next == c.end() } } else { Fit::Until(next) };
+                shortened += usize::from(on_its_beats(&mut c, beats, at, fit, delay, s));
+                end = c.end();
+            }
             c.group = Some(group_id);
             // The file does not hold the Auto Rename schemes of the session it came from.
             c.auto_name = None;
             c.sanitize();
+            beside.give(s, &c);
             placed.push(c.id);
+            replaced.push(Range::new(c.start, end.max(c.end())));
             prepared.push(c);
         }
         // Clear what was already on the track first, then add the whole lane at once, so clips of
         // the group that overlap each other (crossfades) keep their overlap.
-        for c in &prepared {
-            crate::edit::clear_range(s, target, c.range(), false);
+        for range in replaced {
+            crate::edit::clear_range(s, target, range, false);
         }
         if let Some(pl) = s.track_mut(target).and_then(|t| t.playlist_mut()) {
             pl.clips.extend(prepared);
             pl.sort();
         }
     }
-    Ok(placed)
+    Ok((placed, shortened))
 }
 
-fn with_extension(path: &str) -> PathBuf {
+pub(crate) fn with_extension(path: &str) -> PathBuf {
     let p = PathBuf::from(path);
     if p.extension().is_none() { p.with_extension(EXTENSION) } else { p }
 }
@@ -244,6 +484,185 @@ mod tests {
         e.undo();
         assert_eq!(e.session().tracks.len(), before);
         assert!(e.session().find_clip(soundcraft_model::ClipId(placed[0])).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A group file written straight over the old one would be lost when the write fails. Written the
+    /// way other exports are, one with a second name is refused, and what it holds stays.
+    #[test]
+    fn exporting_over_a_group_file_never_writes_into_the_old_one() {
+        let dir = std::env::temp_dir().join(format!("sc-grp-over-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, other_name) = (dir.join("drums.scgrp"), dir.join("kept.scgrp"));
+        std::fs::write(&path, "the old group").unwrap();
+        std::fs::hard_link(&path, &other_name).unwrap();
+        let mut e = crate::demo::demo_engine();
+        let clip = e.session().tracks.iter().flat_map(|t| t.clips()).next().unwrap().id.0;
+        let export = json!({"path": path, "clips": [clip], "replace": true});
+        assert!(e.execute("file.export_clip_groups", &export).is_err());
+        assert_eq!(std::fs::read_to_string(&other_name).unwrap(), "the old group");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "a refused export leaves no audio behind");
+        std::fs::remove_file(&other_name).unwrap();
+        e.execute("file.export_clip_groups", &export).unwrap();
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), "the old group");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Exports `clips` as a group: its folder and its path.
+    fn group(e: &mut crate::Engine, name: &str, clips: &[u64]) -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("sc-grp-{name}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("group.scgrp").to_string_lossy().to_string();
+        e.execute("file.export_clip_groups", &json!({"path": path, "clips": clips})).unwrap();
+        (dir, path)
+    }
+
+    /// Exports the first clip of each of `tracks` as a group: its folder and its path.
+    fn group_of(e: &mut crate::Engine, name: &str, tracks: &[&str]) -> (std::path::PathBuf, String) {
+        let clips: Vec<_> = tracks.iter().map(|t| e.session().track_by_name(t).unwrap().clips()[0].id.0).collect();
+        group(e, name, &clips)
+    }
+
+    /// The names of the tracks that the clips of an import are on.
+    fn tracks_of(e: &crate::Engine, imported: &serde_json::Value) -> Vec<String> {
+        let clips = imported["clips"].as_array().unwrap().iter().map(|c| soundcraft_model::ClipId(c.as_u64().unwrap()));
+        clips.map(|c| e.session().track(e.session().find_clip(c).unwrap().0).unwrap().name.clone()).collect()
+    }
+
+    #[test]
+    fn a_group_gets_new_tracks_when_the_selected_track_cannot_play_it() {
+        let mut e = crate::demo::demo_engine();
+        let (dir, path) = group_of(&mut e, "selected", &["Kick", "Snare"]);
+        let keys = e.session().track_by_name("Keys").unwrap().clone();
+        e.execute("edit.select", &json!({"tracks": [keys.id.0]})).unwrap();
+        let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
+        assert_eq!(tracks_of(&e, &r), ["Clip Group", "Clip Group 1"]);
+        assert_eq!(e.session().track(keys.id), Some(&keys));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_lanes_of_a_group_pass_over_tracks_that_cannot_play_them() {
+        let mut e = crate::demo::demo_engine();
+        let (dir, path) = group_of(&mut e, "between", &["Kick", "Snare"]);
+        e.execute("edit.select", &json!({"tracks": ["Kick"]})).unwrap();
+        e.execute("track.new", &json!({"name": "Between", "kind": "aux"})).unwrap();
+        let names: Vec<_> = e.session().tracks.iter().map(|t| t.name.as_str()).take(3).collect();
+        assert_eq!(names, ["Kick", "Between", "Snare"]);
+        let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0, "track": "Kick"})).unwrap();
+        assert_eq!(tracks_of(&e, &r), ["Kick", "Snare"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3409: a lane that finds no track below gets a new one, and the lanes after it still take
+    /// the free tracks that can play them.
+    #[test]
+    fn a_lane_with_no_track_below_leaves_the_free_tracks_to_the_next_lanes() {
+        let mut e = crate::demo::demo_engine();
+        let (dir, path) = group_of(&mut e, "unmatched", &["Kick", "Snare", "Keys"]);
+        // Lanes audio, MIDI, audio: the export orders them by track, so swap the last two.
+        let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        file["lanes"].as_array_mut().unwrap().swap(1, 2);
+        std::fs::write(&path, file.to_string()).unwrap();
+        // With no instrument or MIDI track left, the MIDI lane finds nothing below.
+        e.execute("track.delete", &json!({"tracks": ["Keys", "Lead"]})).unwrap();
+        assert!(e.session().tracks.iter().all(|t| !t.kind.is_midi()), "no track can play the MIDI lane");
+        let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0, "track": "Kick"})).unwrap();
+        assert_eq!(tracks_of(&e, &r), ["Kick", "Clip Group", "Snare"], "the last audio lane takes the next free audio track");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_group_is_refused_on_a_named_track_that_cannot_play_it() {
+        let mut e = crate::demo::demo_engine();
+        for (from, to, why) in [("Kick", "Keys", "audio clips go on audio tracks"), ("Keys", "Kick", "MIDI clips go on MIDI and instrument tracks")] {
+            let (dir, path) = group_of(&mut e, from, &[from]);
+            let before = e.session().clone();
+            let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0, "track": to}));
+            assert!(r.unwrap_err().to_string().contains(why));
+            assert_eq!(*e.session(), before);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_lane_of_video_clips_takes_no_track() {
+        let mut e = crate::demo::demo_engine();
+        let s = e.session_mut();
+        let movie = s.add_track(soundcraft_model::TrackKind::Video, soundcraft_model::ChannelFormat::Stereo, Some("Movie"));
+        let clip = s.new_clip_id();
+        crate::edit::place_clip(s, movie, soundcraft_model::Clip::video(clip, "movie", soundcraft_model::SourceId(1), 0, 0, 100));
+        // Above the audio tracks, so that its lane is the first.
+        let at = s.tracks.iter().position(|t| t.id == movie).unwrap();
+        s.tracks[..=at].rotate_right(1);
+        for (from, to) in [(&["Movie", "Kick"][..], &["Bass"][..]), (&["Movie"], &[])] {
+            let (dir, path) = group_of(&mut e, "movie", from);
+            let before = e.session().clone();
+            let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0, "track": "Bass"})).unwrap();
+            assert_eq!(tracks_of(&e, &r), to);
+            assert_eq!(e.session().tracks.len(), before.tracks.len());
+            // A group with nothing to place leaves the session as it was.
+            if to.is_empty() {
+                assert_eq!(e.session().sources.len(), before.sources.len());
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_group_with_nothing_to_place_changes_nothing() {
+        let mut e = crate::demo::demo_engine();
+        let s = e.session_mut();
+        let movie = s.add_track(soundcraft_model::TrackKind::Video, soundcraft_model::ChannelFormat::Stereo, Some("Movie"));
+        let clip = s.new_clip_id();
+        crate::edit::place_clip(s, movie, soundcraft_model::Clip::video(clip, "movie", soundcraft_model::SourceId(1), 0, 0, 100));
+        let (dir, path) = group_of(&mut e, "nothing", &["Movie"]);
+        // The file lists audio that no clip plays, as a file edited by hand may.
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 480]] };
+        std::fs::write(dir.join("k.wav"), craft_audio::encode(&audio, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        file["audio"] = json!({"1": "k.wav"});
+        std::fs::write(&path, file.to_string()).unwrap();
+        let (before, dirty, undo, selected) =
+            (e.session().clone(), e.is_dirty(), e.undo_label().map(str::to_string), e.session().edit.selected_clips.clone());
+        let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
+        assert!(r["clips"].as_array().unwrap().is_empty());
+        assert_eq!(*e.session(), before);
+        assert_eq!((e.is_dirty(), e.undo_label().map(str::to_string)), (dirty, undo));
+        assert_eq!(e.session().edit.selected_clips, selected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lane_that_mixes_audio_and_midi_places_only_what_the_track_plays() {
+        let mut e = crate::demo::demo_engine();
+        let (dir, path) = group_of(&mut e, "mixed", &["Kick"]);
+        let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let content = json!({"Midi": {"sequence": {"notes": [], "ctrls": []}}});
+        file["lanes"][0].as_array_mut().unwrap().push(json!({"id": 99, "name": "m", "start": 0, "length": 100, "content": content}));
+        std::fs::write(&path, file.to_string()).unwrap();
+        let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0, "track": "Bass"})).unwrap();
+        assert_eq!(tracks_of(&e, &r), ["Bass"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_track_is_as_wide_as_the_widest_clip_of_its_lane() {
+        let mut e = crate::Engine::default();
+        let s = e.session_mut();
+        let t = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Surround51, Some("Wide"));
+        let clips = [(0, 1), (100, 6), (200, 2)].map(|(start, channels)| {
+            let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 100]; channels] };
+            let source = crate::io::add_source(s, "a", audio, None, soundcraft_model::FileFormat::Wav);
+            let clip = s.new_clip_id();
+            crate::edit::place_clip(s, t, soundcraft_model::Clip::audio(clip, "a", source, 0, start, 100));
+            clip.0
+        });
+        let (dir, path) = group(&mut e, "wide", &clips);
+        e.execute("edit.select", &json!({"tracks": []})).unwrap();
+        let r = e.execute("file.import_clip_groups", &json!({"path": path, "at": 0})).unwrap();
+        assert_eq!(tracks_of(&e, &r), ["Clip Group"; 3]);
+        assert_eq!(e.session().track_by_name("Clip Group").unwrap().format, soundcraft_model::ChannelFormat::Surround51);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -411,6 +830,48 @@ mod tests {
         assert_eq!((c.length, c.fade_in.len, c.fade_out.len, c.sync_point), (20_000, 2000, 4000, 1000));
         assert_eq!(c.gain_env.iter().map(|&(at, _)| at).collect::<Vec<_>>(), vec![200, 8000]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Imports at 0 a group with one clip, which plays a 44.1 kHz file of 16 samples from `offset` to its end.
+    fn import_one(e: &mut crate::Engine, start: i64, offset: i64, params: serde_json::Value) {
+        let dir = std::env::temp_dir().join(format!("sc-grp-one-{start}-{offset}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = craft_audio::AudioBuffer { sample_rate: 44_100, channels: vec![vec![0.25; 16]] };
+        std::fs::write(dir.join("k.wav"), craft_audio::encode(&audio, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        let content = json!({"Audio": {"source": 1, "offset": offset}});
+        let clip = json!({"id": 1, "name": "k", "start": start, "length": 16 - offset, "content": content});
+        let audio = json!({"1": "k.wav"});
+        let file = json!({"format": "soundcraft.clipgroup", "version": 1, "sample_rate": 44_100, "length": 17, "lanes": [[clip]], "audio": audio});
+        let path = dir.join("k.scgrp");
+        std::fs::write(&path, file.to_string()).unwrap();
+        let mut params = params;
+        params["path"] = json!(path);
+        params["at"] = json!(0);
+        e.execute("file.import_clip_groups", &params).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The clip plays all 16 samples of its file from sample 1 on: with both ends rounded it would get 18 here, its file 17.
+    #[test]
+    fn a_clip_of_a_whole_file_fits_its_audio_at_another_sample_rate() {
+        let mut e = crate::Engine::default();
+        import_one(&mut e, 1, 0, json!({}));
+        assert_eq!(e.execute("session.audio_health", &json!({})).unwrap()["healthy"], true);
+    }
+
+    /// The clip takes the place of 11 samples here, and its file has only 10 for it.
+    #[test]
+    fn nothing_of_the_old_audio_is_left_at_the_end_of_an_imported_clip_at_another_sample_rate() {
+        let mut e = crate::Engine::default();
+        let s = e.session_mut();
+        let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("old"));
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 100]] };
+        let old = crate::io::add_source(s, "old", audio, None, soundcraft_model::FileFormat::Wav);
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "old", old, 0, 0, 100);
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+        import_one(&mut e, 0, 6, json!({"track": "old"}));
+        let clips = e.session().track(track).unwrap().clips();
+        assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(0, 10), (11, 100)]);
     }
 
     #[test]
