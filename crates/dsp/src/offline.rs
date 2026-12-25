@@ -5,6 +5,7 @@
 //! channel.
 
 use std::f64::consts::PI;
+use std::ops::Range;
 
 use rustfft::{FftPlanner, num_complex::Complex};
 
@@ -252,6 +253,13 @@ fn resample_ratio(ch: &[Vec<f32>], ratio: f64, out_len: usize) -> Vec<Vec<f32>> 
 /// Most kernel weights a [`Polyphase`] bank may hold (16 MiB of f32).
 const MAX_POLYPHASE_WEIGHTS: usize = 1 << 22;
 
+/// Output samples a [`Polyphase`] bank computes at once.
+const LANES: usize = 16;
+
+/// Most weights a bank may hold for computing [`LANES`] outputs at once (4 MiB of f32). Of the
+/// common rates, 192 to 44.1 kHz needs the most, about four fifths of it.
+const MAX_LANE_WEIGHTS: usize = 1 << 20;
+
 /// The windowed-sinc kernel of [`resample_channel`] precomputed for every phase of a rational
 /// rate change `from` → `to` (reduced to `step` / `phases`). Output sample `n` reads input time
 /// `n * step / phases`: whole part `i`, phase `p`. Its taps are input samples `i + first ..`, one
@@ -266,6 +274,11 @@ struct Polyphase {
     taps: usize,
     /// `phases * taps` weights, phase-major.
     weights: Vec<f32>,
+    /// The same weights laid out for [`LANES`] outputs in a row: for each run of outputs, `lane_taps`
+    /// input samples from the first output's first tap on, each with its weight in every output (0
+    /// where it is none of its taps). Empty when it would be too large.
+    lanes: Vec<[f32; LANES]>,
+    lane_taps: usize,
 }
 
 impl Polyphase {
@@ -289,29 +302,94 @@ impl Polyphase {
                 weights.push(if d.abs() <= hw { table.at(d) } else { 0.0 });
             }
         }
-        Some(Polyphase { phases, step, first, taps, weights })
+        let mut bank = Polyphase { phases, step, first, taps, weights, lanes: Vec::new(), lane_taps: 0 };
+        bank.lay_out_lanes();
+        Some(bank)
     }
 
-    fn run(&self, x: &[f32], out_len: usize) -> Vec<f32> {
-        let len = x.len() as i64;
-        let mut out = Vec::with_capacity(out_len);
-        for n in 0..out_len as u64 {
-            let Some(pos) = n.checked_mul(self.step) else { break };
-            let (i, p) = ((pos / self.phases) as i64, (pos % self.phases) as usize);
-            let w = self.weights.get(p * self.taps..(p + 1) * self.taps).unwrap_or_default();
-            let start = i + self.first;
-            let acc = match usize::try_from(start).ok().and_then(|s| x.get(s..s + self.taps)) {
-                // Inside the signal: a plain dot product.
-                Some(xs) => xs.iter().zip(w).fold(0.0f32, |a, (v, k)| a + v * k),
-                // At the edges, taps outside the signal are skipped, as `resample_channel` does.
-                None => (0..self.taps as i64)
-                    .filter(|k| (0..len).contains(&(start + k)))
-                    .fold(0.0f32, |a, k| a + x.get((start + k) as usize).copied().unwrap_or(0.0) * w.get(k as usize).copied().unwrap_or(0.0)),
-            };
-            out.push(acc);
+    /// Where output `n` reads: the input sample its first tap is at, and its weights.
+    fn taps_of(&self, n: u64) -> Option<(i64, &[f32])> {
+        let pos = n.checked_mul(self.step)?;
+        let p = usize::try_from(pos % self.phases).ok()? * self.taps;
+        Some((i64::try_from(pos / self.phases).ok()? + self.first, self.weights.get(p..p + self.taps)?))
+    }
+
+    /// Runs of [`LANES`] outputs until the phases repeat.
+    fn runs(&self) -> u64 {
+        self.phases / u64::from(gcd(self.phases as u32, LANES as u32))
+    }
+
+    fn lay_out_lanes(&mut self) {
+        let lanes = LANES as u64;
+        // The last output of a run starts at most this many samples after the first.
+        let shift = ((lanes - 1) * self.step).div_ceil(self.phases) as usize;
+        let (taps, runs) = (self.taps + shift, self.runs() as usize);
+        if runs.saturating_mul(taps).saturating_mul(LANES) > MAX_LANE_WEIGHTS {
+            return;
         }
-        out.resize(out_len, 0.0);
-        out
+        let mut laid = vec![[0.0; LANES]; runs * taps];
+        for (run, rows) in laid.chunks_exact_mut(taps).enumerate() {
+            let n = run as u64 * lanes;
+            let Some((from, _)) = self.taps_of(n) else { return };
+            for lane in 0..LANES {
+                let Some((start, weights)) = self.taps_of(n + lane as u64) else { return };
+                for (row, w) in rows.iter_mut().skip((start - from) as usize).zip(weights) {
+                    row[lane] = *w;
+                }
+            }
+        }
+        (self.lanes, self.lane_taps) = (laid, taps);
+    }
+
+    /// Output sample `n` of a signal of which `x` holds the samples from `base` on. Taps outside
+    /// `x` are skipped, as `resample_channel` does.
+    fn one(&self, x: &[f32], base: u64, n: u64) -> f32 {
+        let Some((start, w)) = self.taps_of(n) else { return 0.0 };
+        let held = start - i64::try_from(base).unwrap_or(i64::MAX);
+        match usize::try_from(held).ok().and_then(|s| x.get(s..s.checked_add(self.taps)?)) {
+            // Inside the signal: a plain dot product.
+            Some(xs) => xs.iter().zip(w).fold(0.0f32, |a, (v, k)| a + v * k),
+            None => {
+                let first = usize::try_from(held.saturating_neg()).unwrap_or(0);
+                let xs = x.get(usize::try_from(held).unwrap_or(0)..).unwrap_or_default();
+                w.iter().skip(first).zip(xs).fold(0.0f32, |a, (k, v)| a + v * k)
+            }
+        }
+    }
+
+    /// The [`LANES`] output samples from `n` on, a multiple of [`LANES`], when `x` (from sample
+    /// `base` on) holds all they read. Each is summed in the order [`one`](Self::one) does and the
+    /// weights added are 0, so it is the same sample to the bit.
+    fn run_of(&self, x: &[f32], base: u64, n: u64) -> Option<[f32; LANES]> {
+        let run = usize::try_from(n / LANES as u64 % self.runs()).ok()? * self.lane_taps;
+        let rows = self.lanes.get(run..run + self.lane_taps).filter(|r| !r.is_empty())?;
+        let from = usize::try_from(u64::try_from(self.taps_of(n)?.0).ok()?.checked_sub(base)?).ok()?;
+        let xs = x.get(from..from.checked_add(self.lane_taps)?)?;
+        let mut acc = [0.0f32; LANES];
+        for (v, row) in xs.iter().zip(rows) {
+            for (a, w) in acc.iter_mut().zip(row) {
+                *a += v * w;
+            }
+        }
+        // A sample that is no number, or infinite, would reach outputs it is no tap of.
+        acc.iter().all(|a| a.is_finite()).then_some(acc)
+    }
+
+    /// The output samples `out` of a signal of which `x` holds the samples from `base` on.
+    fn fill(&self, x: &[f32], base: u64, out: Range<u64>) -> Vec<f32> {
+        let mut done = Vec::with_capacity(usize::try_from(out.end.saturating_sub(out.start)).unwrap_or(0));
+        let mut n = out.start;
+        while n < out.end {
+            let whole = n.is_multiple_of(LANES as u64) && out.end - n >= LANES as u64;
+            if let Some(run) = whole.then(|| self.run_of(x, base, n)).flatten() {
+                done.extend_from_slice(&run);
+                n += LANES as u64;
+            } else {
+                done.push(self.one(x, base, n));
+                n += 1;
+            }
+        }
+        done
     }
 }
 
@@ -352,7 +430,7 @@ pub fn resample(ch: &[Vec<f32>], from: u32, to: u32) -> Vec<Vec<f32>> {
         .map(|c| {
             let out_len = resampled_len(c.len(), from, to);
             match &bank {
-                Some(b) => b.run(c, out_len),
+                Some(b) => b.fill(c, 0, 0..out_len as u64),
                 None => resample_channel(c, ratio, out_len, &table),
             }
         })
@@ -368,6 +446,53 @@ enum StreamKernel {
         table: SincTable,
         ratio: f64,
     },
+}
+
+impl StreamKernel {
+    fn new(from: u32, to: u32) -> StreamKernel {
+        if from == 0 || to == 0 || from == to {
+            return StreamKernel::Same;
+        }
+        let ratio = f64::from(to) / f64::from(from);
+        let cutoff = if ratio < 1.0 { ratio * 0.94 } else { 0.97 };
+        let table = SincTable::new(cutoff);
+        match Polyphase::new(from, to, &table) {
+            Some(bank) => StreamKernel::Bank(bank),
+            None => StreamKernel::Table { table, ratio },
+        }
+    }
+
+    /// The span of input output `n` reads: (first, last) absolute indices.
+    fn span(&self, n: u64) -> Option<(i64, i64)> {
+        match self {
+            StreamKernel::Same => None,
+            StreamKernel::Bank(b) => b.taps_of(n).map(|(first, w)| (first, first + w.len() as i64 - 1)),
+            StreamKernel::Table { table, ratio } => {
+                let t = n as f64 / ratio;
+                Some(((t - table.half_width).ceil().max(0.0) as i64, (t + table.half_width).floor() as i64))
+            }
+        }
+    }
+
+    /// The output samples `out` of a signal of which `x` holds the samples from `base` on, silence
+    /// outside them. Each sums its taps in the order [`resample`] does.
+    fn fill(&self, x: &[f32], base: u64, out: Range<u64>) -> Vec<f32> {
+        match self {
+            StreamKernel::Same => Vec::new(),
+            StreamKernel::Bank(b) => b.fill(x, base, out),
+            StreamKernel::Table { table, ratio } => {
+                let base = i64::try_from(base).unwrap_or(i64::MAX);
+                let end = base.saturating_add(x.len() as i64);
+                let one = |n: u64| {
+                    let (lo, hi) = self.span(n).unwrap_or((0, -1));
+                    let (t, lo) = (n as f64 / ratio, lo.max(base));
+                    let xs = x.get((lo - base) as usize..).unwrap_or_default();
+                    xs.iter().zip(lo..=hi.min(end - 1)).fold(0.0f32, |a, (v, j)| a + v * table.at(t - j as f64))
+                };
+                out.map(one).collect()
+            }
+        }
+    }
 }
 
 /// [`resample`] for audio that arrives in blocks, such as a long file decoded a block at a time:
@@ -388,18 +513,7 @@ pub struct StreamResampler {
 impl StreamResampler {
     /// Converts `channels` channels from `from` Hz to `to` Hz.
     pub fn new(channels: usize, from: u32, to: u32) -> StreamResampler {
-        let kernel = if from == 0 || to == 0 || from == to {
-            StreamKernel::Same
-        } else {
-            let ratio = f64::from(to) / f64::from(from);
-            let cutoff = if ratio < 1.0 { ratio * 0.94 } else { 0.97 };
-            let table = SincTable::new(cutoff);
-            match Polyphase::new(from, to, &table) {
-                Some(bank) => StreamKernel::Bank(bank),
-                None => StreamKernel::Table { table, ratio },
-            }
-        };
-        StreamResampler { from, to, kernel, buf: vec![Vec::new(); channels], base: 0, received: 0, next_out: 0 }
+        StreamResampler { from, to, kernel: StreamKernel::new(from, to), buf: vec![Vec::new(); channels], base: 0, received: 0, next_out: 0 }
     }
 
     /// Adds the next block of input (one slice per channel; a missing channel reads as silence,
@@ -431,50 +545,23 @@ impl StreamResampler {
         converted_len(self.received, self.from, self.to)
     }
 
-    /// The input sample at absolute index `j`; silence outside what arrived.
-    fn at(&self, c: usize, j: i64) -> f32 {
-        let Ok(j) = u64::try_from(j) else { return 0.0 };
-        if j < self.base || j >= self.received {
-            return 0.0;
-        }
-        usize::try_from(j - self.base).ok().and_then(|i| self.buf.get(c)?.get(i)).copied().unwrap_or(0.0)
-    }
-
-    /// The span of input output `n` reads: (first, last) absolute indices.
-    fn span(&self, n: u64) -> Option<(i64, i64)> {
-        match &self.kernel {
-            StreamKernel::Same => None,
-            StreamKernel::Bank(b) => {
-                let pos = n.checked_mul(b.step)?;
-                let i = i64::try_from(pos / b.phases).ok()?;
-                Some((i + b.first, i + b.first + b.taps as i64 - 1))
-            }
-            StreamKernel::Table { table, ratio } => {
-                let t = n as f64 / ratio;
-                Some(((t - table.half_width).ceil().max(0.0) as i64, (t + table.half_width).floor() as i64))
-            }
-        }
-    }
-
     fn produce(&mut self, last: bool) -> Vec<Vec<f32>> {
-        let channels = self.buf.len();
-        let mut out: Vec<Vec<f32>> = vec![Vec::new(); channels];
         // Never past the length a whole-buffer conversion of the input so far gives: that only
         // grows as input arrives, so output held back here comes with later input or at the end.
-        let end = self.total_out();
-        while self.next_out < end {
-            let n = self.next_out;
-            let Some((lo, hi)) = self.span(n) else { break };
-            if !last && hi >= i64::try_from(self.received).unwrap_or(i64::MAX) {
-                break;
+        let mut end = self.total_out().max(self.next_out);
+        if !last {
+            // Each output reads no less far than the one before it.
+            let received = i64::try_from(self.received).unwrap_or(i64::MAX);
+            let mut first = self.next_out;
+            while first < end {
+                let mid = first + (end - first) / 2;
+                if self.kernel.span(mid).is_some_and(|(_, hi)| hi < received) { first = mid + 1 } else { end = mid }
             }
-            for (c, o) in out.iter_mut().enumerate() {
-                o.push(self.output(c, n, lo, hi));
-            }
-            self.next_out += 1;
         }
+        let out = self.buf.iter().map(|x| self.kernel.fill(x, self.base, self.next_out..end)).collect();
+        self.next_out = end;
         // Drop the input no later output reads.
-        if let Some((lo, _)) = self.span(self.next_out) {
+        if let Some((lo, _)) = self.kernel.span(self.next_out) {
             let keep_from = u64::try_from(lo.max(0)).unwrap_or(0).min(self.received);
             if keep_from > self.base {
                 let drop = usize::try_from(keep_from - self.base).unwrap_or(usize::MAX);
@@ -485,23 +572,6 @@ impl StreamResampler {
             }
         }
         out
-    }
-
-    /// Output sample `n` of channel `c`, summing its taps in the order [`resample`] does.
-    fn output(&self, c: usize, n: u64, lo: i64, hi: i64) -> f32 {
-        match &self.kernel {
-            StreamKernel::Same => 0.0,
-            StreamKernel::Bank(b) => {
-                let p = usize::try_from(n.saturating_mul(b.step) % b.phases).unwrap_or(0);
-                let w = b.weights.get(p * b.taps..(p + 1) * b.taps).unwrap_or_default();
-                w.iter().enumerate().fold(0.0f32, |a, (k, wk)| a + self.at(c, lo + k as i64) * wk)
-            }
-            StreamKernel::Table { table, ratio } => {
-                let t = n as f64 / ratio;
-                let hi = hi.min(i64::try_from(self.received).unwrap_or(i64::MAX) - 1);
-                (lo..=hi).fold(0.0f32, |a, j| a + self.at(c, j) * table.at(t - j as f64))
-            }
-        }
     }
 }
 
@@ -1084,6 +1154,28 @@ mod tests {
         assert!(r.buf[0].len() < 2 * 4_096, "held {} samples", r.buf[0].len());
     }
 
+    #[test]
+    fn outputs_computed_together_are_the_ones_computed_alone() {
+        let mut x: Vec<f32> = (0..5_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 8) as f32 / 8_388_608.0 - 1.0).collect();
+        // What is no number, or infinite, reaches only the outputs that read it.
+        x[1_500] = f32::NAN;
+        x[3_000] = f32::INFINITY;
+        x[4_000] = f32::MAX;
+        for (from, to) in [(44_100, 48_000), (48_000, 44_100), (88_200, 48_000), (48_000, 192_000), (192_000, 48_000), (32_000, 44_100)] {
+            let StreamKernel::Bank(b) = StreamKernel::new(from, to) else { panic!("{from}->{to} has a bank") };
+            assert!(!b.lanes.is_empty(), "{from}->{to}");
+            for base in [0, 1, 777] {
+                let part = &x[base as usize..];
+                let out = 0..resampled_len(x.len(), from, to) as u64;
+                let runs = (0..out.end / LANES as u64).filter(|r| b.run_of(part, base, r * LANES as u64).is_some());
+                assert!(runs.count() > 0, "{from}->{to} from {base}: none computed together");
+                let together = b.fill(part, base, out.clone());
+                let alone = out.map(|n| b.one(part, base, n));
+                assert!(together.iter().map(|v| v.to_bits()).eq(alone.map(f32::to_bits)), "{from}->{to} from {base}");
+            }
+        }
+    }
+
     /// The polyphase bank gives what the per-tap kernel gives (it only moves where the weights
     /// are computed), at common rate pairs, both directions, and at the signal's edges.
     #[test]
@@ -1097,7 +1189,7 @@ mod tests {
             let table = SincTable::new(cutoff);
             let reference = resample_channel(&x, ratio, out_len, &table);
             let bank = Polyphase::new(from, to, &table).expect("small common ratio");
-            let fast = bank.run(&x, out_len);
+            let fast = bank.fill(&x, 0, 0..out_len as u64);
             assert_eq!(fast.len(), reference.len(), "{from}->{to}");
             let worst = fast.iter().zip(&reference).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(worst < 1e-5, "{from}->{to}: worst difference {worst}");
@@ -1107,7 +1199,7 @@ mod tests {
         let short = [0.5f32, -0.25, 0.75];
         let table = SincTable::new(0.97);
         let reference = resample_channel(&short, 48_000.0 / 44_100.0, 3, &table);
-        let fast = Polyphase::new(44_100, 48_000, &table).expect("bank").run(&short, 3);
+        let fast = Polyphase::new(44_100, 48_000, &table).expect("bank").fill(&short, 0, 0..3);
         assert!(fast.iter().zip(&reference).all(|(a, b)| (a - b).abs() < 1e-6), "{fast:?} {reference:?}");
         // Rates with no small common ratio fall back to the per-tap kernel.
         assert!(Polyphase::new(44_100, 96_001, &table).is_none());
