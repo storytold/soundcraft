@@ -1502,12 +1502,8 @@ fn moving_a_selection_to_a_playlist_leaves_a_locked_clip_only_in_the_main_playli
             };
             assert_eq!(playlist(&e, t, 0), main, "{ctx}: main playlist");
             let dest = if cmd == "edit.move_to_duplicate_playlist" {
-                // The duplicate starts as a copy of the whole main playlist, locked clips included.
-                if lock.is_some() {
-                    vec![(10_000, 10_000), (25_000, 3_000), (29_000, 5_000)]
-                } else {
-                    vec![(10_000, 10_000), (25_000, 3_000), (29_000, 1_000), (30_000, 4_000)]
-                }
+                // The duplicate is a copy of the whole main playlist, locked clips included, with no cut at the selection's end.
+                vec![(10_000, 10_000), (25_000, 3_000), (29_000, 5_000)]
             } else {
                 moved
             };
@@ -1951,6 +1947,38 @@ fn moving_to_the_next_track_keeps_the_automation_under_a_locked_clip() {
     assert_eq!(e.session().find_clip(ids[0]).unwrap().0, second);
     // 500 and 499 pin the curve where the locked clip begins.
     assert_eq!(points(&e, second), [0, 300, 499, 500, 600, 1200]);
+}
+
+/// #3196: a locked clip plays at the levels it had in every Edit mode, on the track the clips leave and on the one they
+/// land on, also when the points that shaped its curve lie outside it and go.
+#[test]
+fn moving_to_the_next_track_keeps_the_levels_at_a_locked_clip() {
+    for mode in ["shuffle", "slip", "grid", "grid_relative", "spot"] {
+        for locked_on_source in [false, true] {
+            let (mut e, first, ids) = long(mode, &[(0, 1000, 0), (2000, 1000, 0)]);
+            let second = new_track(&mut e);
+            let s = e.session_mut();
+            let lock = s.new_clip_id();
+            let mut clip = Clip::audio(lock, "locked", SourceId(7), 0, 500, 2000);
+            clip.edit_locked = true;
+            let at = if locked_on_source { first } else { second };
+            s.track_mut(at).and_then(|t| t.playlist_mut()).unwrap().clips.push(clip);
+            s.edit.automation_follows_edit = true;
+            for (t, points) in [(first, [(100, -3.0), (2900, -9.0)]), (second, [(200, 0.0), (2800, -12.0)])] {
+                let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume);
+                points.into_iter().for_each(|(at, value)| lane.set_point(at, value));
+            }
+            let level = |e: &Engine, t, at| e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().value_at(at, 0.0);
+            let under_lock = |e: &Engine| [500, 1500, 2499].map(|t| level(e, at, t));
+            let (held, moved) = (under_lock(&e), level(&e, first, 300));
+            run(&mut e, "edit.move_clips_down", json!({"clips": [ids[0].0, ids[1].0]}));
+            assert_eq!(e.session().find_clip(ids[0]).unwrap().0, second);
+            for (now, was) in under_lock(&e).into_iter().zip(held) {
+                assert!((now - was).abs() < 0.01, "{mode}, locked on source: {locked_on_source}: {now} dB was {was} dB");
+            }
+            assert!((level(&e, second, 300) - moved).abs() < 0.01, "{mode}: the moved clip keeps its own level");
+        }
+    }
 }
 
 /// #1623: only the track changes, also for a clip a paste put partly before the session's start.

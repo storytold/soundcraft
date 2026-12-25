@@ -185,7 +185,7 @@ fn fit(area: egui::Vec2, aspect: f32) -> egui::Vec2 {
 fn video(app: &mut SoundApp, ctx: &egui::Context) {
     let p = picture(app, ctx);
     let mut open = true;
-    egui::Window::new(crate::localization::text("Video"))
+    let shown = egui::Window::new(crate::localization::text("Video"))
         .id(egui::Id::unique("Video"))
         .open(&mut open)
         .default_size(vec2(480.0, 480.0 / p.aspect + 28.0))
@@ -194,6 +194,7 @@ fn video(app: &mut SoundApp, ctx: &egui::Context) {
             header(app, ui, &p);
             surface(app, ui, &p, Sense::hover());
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     if !open {
         set_shown(app, false);
     }
@@ -457,7 +458,7 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
     let pos = app.position();
     let mut open = true;
     let mut locate = None;
-    egui::Window::new(crate::localization::text("Video Universe"))
+    let shown = egui::Window::new(crate::localization::text("Video Universe"))
         .id(egui::Id::unique("Video Universe"))
         .open(&mut open)
         .default_size(vec2(640.0, 90.0))
@@ -519,6 +520,7 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
                 locate = Some((((p.x - r.min.x) / r.width()).clamp(0.0, 1.0) * end as f32) as i64);
             }
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     if let Some(at) = locate {
         let _ = app.run("transport.locate", json!({"at": at}));
         let _ = app.run("edit.select", json!({"start": at, "end": at}));
