@@ -127,3 +127,50 @@ fn a_level_over_the_top_refuses_and_changes_nothing() {
         refuses(&mut e, "track.coalesce_vca", vca, "Audio");
     }
 }
+
+/// The mixer plays no trim on a VCA Master or a Master, so it must not end up in their volume.
+#[test]
+fn trim_the_mixer_does_not_play_is_not_coalesced() {
+    for mode in [AutomationMode::Read, AutomationMode::Off] {
+        let (mut e, track, vca) = session(AutomationMode::Read, mode);
+        let master = e.session_mut().add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        e.session_mut().track_mut(master).unwrap().mixer.automation_mode = mode;
+        let write = json!({"tracks": [vca.0, master.0], "start": 0, "end": 4_096, "db": -6.0});
+        e.execute("track.trim_automation_write", &write).unwrap();
+        assert!(e.execute("track.coalesce_trim", &json!({"tracks": [vca.0, master.0]})).is_err());
+        e.execute("track.trim_automation_write", &json!({"tracks": [track.0], "start": 0, "end": 4_096, "db": -3.0})).unwrap();
+        let before = mix(&e);
+        assert!(before.iter().any(|x| x.abs() > 0.01), "the clip is heard");
+        e.execute("track.coalesce_trim", &json!({"tracks": [track.0, vca.0, master.0]})).unwrap();
+        let change = before.iter().zip(&mix(&e)).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(change < 1e-4, "{mode:?}: the level changes by {change}");
+    }
+}
+
+/// Volume automation stops at -144 dB. A fade that would go on below it, on the VCA without its fader's level or on a
+/// track with it, keeps its level above that.
+#[test]
+fn a_fade_to_silence_keeps_its_level() {
+    // On the VCA: off, with its fader up.
+    let (mut e, _, vca) = session(AutomationMode::Read, AutomationMode::Off);
+    let v = e.session_mut().track_mut(vca).unwrap();
+    v.mixer.volume_db = 12.0;
+    v.lane_mut(&AutoParam::Volume).set_point(0, -144.0);
+    v.lane_mut(&AutoParam::Volume).set_point(3_000, 0.0);
+    let mut before = Engine::new(e.session().clone());
+    e.execute("track.coalesce_vca", &json!({"tracks": [vca.0]})).unwrap();
+    for e in [&mut before, &mut e] {
+        e.session_mut().track_mut(vca).unwrap().mixer.automation_mode = AutomationMode::Read;
+    }
+    let change = mix(&before).iter().zip(&mix(&e)).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(change < 1e-4, "VCA's automation: the level changes by {change}");
+    // On the track, with the VCA's fader down.
+    let (mut e, track, vca) = session(AutomationMode::Read, AutomationMode::Off);
+    e.session_mut().track_mut(vca).unwrap().mixer.volume_db = -12.0;
+    let lane = e.session_mut().track_mut(track).unwrap().lane_mut(&AutoParam::Volume);
+    lane.points.clear();
+    lane.set_point(0, -144.0);
+    lane.set_point(3_000, 0.0);
+    let change = coalesce(&mut e, vca);
+    assert!(change < 1e-4, "track's automation: the level changes by {change}");
+}
