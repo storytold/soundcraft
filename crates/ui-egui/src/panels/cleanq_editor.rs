@@ -197,6 +197,20 @@ struct BandCurve {
     db: Vec<f32>,
 }
 
+/// A wheel run that began on a node and has not gone far enough to say whether it turns the Q or scrolls the view.
+#[derive(Clone, Copy)]
+struct Begun {
+    /// The band it began on: movement over another band does not add to it.
+    slot: usize,
+    /// Its movement so far, in notches.
+    way: Vec2,
+    /// The scrolling held back from the view meanwhile: given back when the run turns out to scroll or the wheel goes on
+    /// elsewhere, dropped when it turns this band's Q.
+    held: Vec2,
+    /// When it last moved.
+    at: f64,
+}
+
 /// Everything the editor holds that is not a parameter: the selection, the gestures in progress,
 /// the A/B snapshot and the curves. Kept per insert in egui's memory.
 #[derive(Clone)]
@@ -218,8 +232,11 @@ struct Editor {
     wheel_run: u64,
     /// Wheel movement short of a whole notch (a trackpad scrolls in small steps).
     wheel_rest: f32,
-    /// When the wheel last moved in a run that didn't begin on a node: such a run scrolls, and turns no Q.
+    /// When the wheel last moved in a run that didn't begin on a node, or went on beside the one it turned: such a run
+    /// scrolls, and turns no Q.
     scrolled: Option<f64>,
+    /// The wheel's movement on a node before its way is clear.
+    begun: Option<Begun>,
     /// The engine's count of inserts retaken as of last frame (see `Engine::inserts_retaken`).
     moves: u64,
     /// The newest parameter edit read as of last frame (see `Engine::insert_edits_since`).
@@ -248,6 +265,7 @@ impl Default for Editor {
             wheel_run: 0,
             wheel_rest: 0.0,
             scrolled: None,
+            begun: None,
             moves: 0,
             edits: 0,
             curves: Vec::new(),
@@ -530,9 +548,11 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize, i
         .min_scrolled_height(view.y)
         .show(ui, |ui| {
             editor(app, ui, tid, slot, ins);
-            // egui doesn't scroll to a control Tab moves the focus to: bring one of the editor's into view.
+            // egui doesn't scroll to a control Tab moves the focus to: bring one of the editor's into view. A press with
+            // the pointer doesn't: the control is under it, and scrolling would pull it away from a drag.
             let ctx = ui.ctx().clone();
-            let gained = ctx.memory(|m| m.focused().filter(|id| !m.had_focus_last_frame(*id)));
+            let pressed = ctx.input(|i| i.pointer.any_pressed());
+            let gained = ctx.memory(|m| m.focused().filter(|id| !pressed && !m.had_focus_last_frame(*id)));
             if let Some(rect) = gained.and_then(|id| ctx.read_response(id)).map(|r| r.rect).filter(|r| ui.min_rect().contains(r.center())) {
                 ui.scroll_to_rect(rect, None);
             }
