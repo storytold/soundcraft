@@ -661,16 +661,18 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                             kept.sysex.iter_mut().for_each(|x| x.tick = x.tick.saturating_add(earlier));
                         }
                     }
-                    // The tick where each part takes over. At the edge of a muted clip, a note that plays on it stays
-                    // in it: the nearest tick can play on the other side.
+                    // The tick where each part takes over. At the edge of a muted clip, or where the clip of the part
+                    // before ends, a note that plays on it stays in it: the nearest tick can play on the other side.
                     let mut starts: Vec<i64> = Vec::with_capacity(parts.len());
                     let mut after_muted = false;
+                    let mut before_end = None;
                     for &(owner, part) in &parts {
                         let muted = owner.is_some_and(|(_, muted)| muted);
-                        let edge = muted || after_muted;
+                        let edge = muted || after_muted || before_end == Some(part.start);
                         let tick = if edge { first_tick_from(&tempo, sr, part.start) } else { tempo.samples_to_ticks(part.start, sr) };
                         starts.push(starts.last().map_or(i64::MIN, |before| tick.max(*before)));
                         after_muted = muted;
+                        before_end = owner.and_then(|(id, _)| s.find_clip(id)).map(|(_, h)| h.end());
                     }
                     let held = held_past_parts(s, &parts, &starts, &mut pasted, paste_tick);
                     let mut beside = Vec::new();
@@ -712,6 +714,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                             continue;
                         }
                         part.id = s.new_clip_id();
+                        cb.give_effects(s, std::slice::from_ref(source), &[part.id]);
                         // Only locked clips can play here, and the new clip lies over them: there is nothing to clear.
                         if let Some(pl) = s.track_mut(*t).and_then(|tr| tr.playlist_mut()) {
                             pl.clips.push(part);

@@ -424,6 +424,31 @@ fn merge_midi_after_nested_clips_in_a_muted_one_stays_silent() {
     }
 }
 
+/// The clips Merge MIDI adds beside a muted clip carry the Clip Effects of the clip that was copied.
+#[test]
+fn merge_midi_beside_a_muted_clip_keeps_the_copied_clip_effects() {
+    let mut s = Session::default();
+    let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let note = |i| soundcraft_midi::Note { start: i * 960, length: 480, pitch: 60, velocity: 100, release_velocity: 64, channel: 0 };
+    let notes = soundcraft_midi::Sequence { notes: (0..12i64).map(note).collect(), ..Default::default() };
+    let id = s.new_clip_id();
+    ops::place_clip(&mut s, from, Clip::midi(id, "copied", 0, 288_000, notes));
+    s.edit.values.insert(format!("clip_fx.{}.gain", id.0), -6.0);
+    let mut muted = Clip::midi(s.new_clip_id(), "there", 96_000, 96_000, Default::default());
+    muted.muted = true;
+    let there = muted.id;
+    s.track_mut(onto).unwrap().playlist_mut().unwrap().clips.push(muted);
+    let mut e = Engine::new(s);
+    e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 288_000})).unwrap();
+    e.execute("edit.paste_merge_midi", &json!({"tracks": [onto.0], "at": 0})).unwrap();
+    let added: Vec<_> = e.session().track(onto).unwrap().clips().iter().filter(|c| c.id != there).map(|c| c.id).collect();
+    assert!(!added.is_empty(), "the notes beside the muted clip get clips of their own");
+    for clip in added {
+        assert_eq!(e.session().edit.values.get(&format!("clip_fx.{}.gain", clip.0)), Some(&-6.0), "clip {}", clip.0);
+    }
+}
+
 /// A copied note just before a muted clip is heard, also when the clip starts on no tick and the nearest is the note's.
 #[test]
 fn merge_midi_just_before_a_muted_clip_is_heard() {
