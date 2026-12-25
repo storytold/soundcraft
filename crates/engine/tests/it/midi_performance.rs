@@ -366,3 +366,15 @@ fn a_note_edited_since_goes_by_when_it_was_played() {
     restore(&mut e, &clips);
     assert_eq!(heard(&e, track), [(60, 20), (60, 1000)]);
 }
+
+#[test]
+fn trimming_a_closed_folder_keeps_the_performance_where_it_was_played() {
+    let (mut e, track, id) = quantized_take(&[(60, 20), (62, 1900), (64, 2900)]);
+    let folder = e.session_mut().add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Keys"));
+    let s = e.session_mut();
+    s.track_mut(track).unwrap().folder = Some(folder);
+    s.track_mut(folder).unwrap().folder_open = false;
+    e.execute("edit.trim_block", &json!({"track": folder, "at": at(0), "start": at(960)})).unwrap();
+    restore(&mut e, &[id]);
+    assert_eq!(heard(&e, track), [(62, 1900), (64, 2900)]);
+}

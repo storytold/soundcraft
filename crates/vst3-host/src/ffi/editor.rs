@@ -7,6 +7,7 @@ use super::{
     Arc, Class, ComPtr, ComWrapper, IComponentTrait, IEditControllerTrait, IPlugFrameTrait, IPlugViewTrait, Mutex, Ordering, PoisonError,
     STATE_MAGIC, c_void, ok, param_text_fits, read_c16, sb, sv, window, write_c16,
 };
+use soundcraft_dsp::plugin_activity::{Action, note};
 
 // ---- editor (IPlugView) --------------------------------------------------------------------
 
@@ -139,6 +140,8 @@ pub(super) struct EditorInner {
     /// The editor was closed while the view was inside a call negotiating a user resize: it is
     /// torn down once that call returns (by the next `idle`).
     pub(super) closing: bool,
+    /// The plugin's name, for the note that its view is being taken away.
+    pub(super) title: String,
 }
 
 /// The link between an instance and its editor and state handles. The instance may process on
@@ -216,7 +219,8 @@ impl EditorLink {
         }
         let platform = window::PLATFORM_TYPE.ok_or_else(|| "VST3 editors are not hosted on this platform yet".to_string())?;
         let mut g = self.lock();
-        if g.window.as_ref().is_some_and(|w| w.is_visible()) && !g.closing {
+        g.title = title.to_owned();
+        if g.window.as_ref().is_some_and(|w| w.is_open()) && !g.closing {
             if let Some(w) = &g.window {
                 w.raise();
             }
@@ -298,6 +302,7 @@ impl EditorLink {
     }
 
     fn teardown(g: &mut EditorInner) {
+        let _activity = g.view.is_some().then(|| note(crate::FORMAT, &g.title, Action::CloseWindow));
         g.closing = false;
         // No more user resizes reach the view once it is being removed.
         if let Some(f) = &g.frame {
@@ -370,7 +375,7 @@ impl EditorLink {
             return false;
         }
         match &g.window {
-            Some(w) if window::on_main_thread() => w.is_visible(),
+            Some(w) if window::on_main_thread() => w.is_open(),
             Some(_) => true,
             None => false,
         }
@@ -394,7 +399,7 @@ impl EditorLink {
         }
         self.deliver_conn();
         let mut g = self.lock();
-        if g.closing || g.window.as_ref().is_some_and(|w| !w.is_visible()) {
+        if g.closing || g.window.as_ref().is_some_and(|w| !w.is_open()) {
             EditorLink::close_view(&mut g);
         } else {
             // a timer-driven editor's WM_TIMERs and the paints they invalidate are starved while
@@ -516,6 +521,35 @@ impl EditorLink {
     /// behind keeps a later `idle` from delivering to dead plugin objects.
     pub(super) fn take_conn(&self) -> Option<(ComWrapper<ConnProxy>, ComWrapper<ConnProxy>)> {
         self.lock().conn.take()
+    }
+
+    /// The instance was dropped on another thread. Whether it must wait for the UI thread to be
+    /// terminated: it was made there, or has its editor there. If so, its handles find it gone from
+    /// now on.
+    pub(super) fn leave_for_main(&self, made_on_ui: bool) -> bool {
+        let mut g = self.lock();
+        let open = g.view.is_some() || g.window.is_some();
+        let wait = made_on_ui || open;
+        if wait {
+            g.component = None;
+            g.controller = None;
+            g.closing = open;
+            if let Some(f) = &g.frame {
+                f.sizer.revoke();
+            }
+        }
+        wait
+    }
+
+    /// Whether a call into the plugin is still going, so it can't be terminated yet: this thread negotiates
+    /// a resize with its view, or its editor is in use (the plugin can run a nested event loop while its
+    /// view is removed, and that can get here: waiting for the lock would never end).
+    pub(super) fn busy(&self) -> bool {
+        match self.inner.try_lock() {
+            Ok(g) => g.frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()),
+            Err(std::sync::TryLockError::Poisoned(g)) => g.into_inner().frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        }
     }
 
     /// Called by the instance before it terminates: closes the editor and cuts the handles off.
