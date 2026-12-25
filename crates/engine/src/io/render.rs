@@ -4,6 +4,9 @@ use super::midi::{MAX_MIDI_METERS, MAX_MIDI_TEMPOS, MAX_MIDI_TRACKS, import_midi
 use super::{AudioBuffer, Clip, ClipContent, Engine, EngineError, FileFormat, Range, Result, Samples, Session, TrackId, TrackKind};
 use soundcraft_model::{AutoParam, AutomationLane, AutomationPoint, Mixer};
 
+use soundcraft_model::SourceId;
+use std::collections::HashSet;
+
 /// Render one track and reject unreadable streamed media before replacing or exporting audio.
 pub(crate) fn render_track_checked(
     s: &Session,
@@ -49,6 +52,67 @@ pub(crate) fn note_failed_plugins(failed: &mut Vec<FailedPlugin>, s: &Session, s
     }
 }
 
+/// Audio that a render had to leave out because its file is missing: a clip's, or a plugin's sample.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MissingAudio {
+    pub audio: String,
+    pub track: String,
+    /// Tells two of the same name apart.
+    #[serde(skip)]
+    pub place: (TrackId, SourceId),
+}
+
+/// The missing audio of `s` that the tracks in `heard` would have played over `range`, each file once a track.
+pub(crate) fn missing_audio(s: &Session, heard: &HashSet<TrackId>, range: Range) -> Vec<MissingAudio> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for t in s.tracks.iter().filter(|t| heard.contains(&t.id)) {
+        // The track's notes sound its MIDI Track Offset later, so its MIDI clips are heard where that shifts them to.
+        let offset = soundcraft_mix::midi_offset(s, t);
+        let shifted = Range::new(range.start.saturating_sub(offset), range.end.saturating_sub(offset));
+        let plays = |c: &&Clip| !c.muted && c.range().overlaps(if matches!(c.content, ClipContent::Midi { .. }) { &shifted } else { &range });
+        // A plugin's sample is heard only while its track plays something; a track without a playlist is fed by others.
+        let sounding = !t.kind.has_playlist() || t.clips().iter().any(|c| plays(&c));
+        let samples = crate::track_plugins(t).filter(|plugin| sounding && plugin.active && !plugin.bypass).filter_map(|plugin| plugin.sample);
+        let clips = t.clips().iter().filter(plays).filter_map(Clip::source);
+        for source in clips.chain(samples).filter(|source| s.pool.get(*source).is_none()) {
+            let place = (t.id, source);
+            if seen.insert(place) {
+                let audio = s.source(source).map_or_else(|| format!("source {}", source.0), |x| x.name.clone());
+                out.push(MissingAudio { audio, track: t.name.clone(), place });
+            }
+        }
+    }
+    out
+}
+
+/// How many missing files a sentence names. A drive that isn't plugged in can hold hundreds.
+pub const NAMED_MISSING_AUDIO: usize = 3;
+
+/// Puts `missing` in a command's answer, by name and as a sentence in `warning` (after one already there).
+pub(crate) fn report_missing_audio(reply: &mut serde_json::Value, missing: &[MissingAudio]) {
+    let text = match missing {
+        [] => return,
+        [one] => format!("the audio file of {} on {} is missing, so this was rendered without it", one.audio, one.track),
+        many => {
+            let names: Vec<String> = many.iter().take(NAMED_MISSING_AUDIO).map(|m| format!("{} on {}", m.audio, m.track)).collect();
+            let more = many.len().saturating_sub(NAMED_MISSING_AUDIO);
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            format!("{} audio files are missing, so this was rendered without them: {}{more}", many.len(), names.join(", "))
+        }
+    };
+    add_warning(reply, text);
+    reply["missing_audio"] = serde_json::json!(missing);
+}
+
+/// Adds `text` to the `warning` of a command's answer, after one already there.
+fn add_warning(reply: &mut serde_json::Value, text: String) {
+    reply["warning"] = match reply["warning"].as_str() {
+        Some(other) => format!("{other}; {text}").into(),
+        None => text.into(),
+    };
+}
+
 /// Puts `failed` in a command's answer, by name and as a sentence in `warning` (after one already there).
 pub(crate) fn report_failed_plugins(reply: &mut serde_json::Value, failed: &[FailedPlugin]) {
     let name = |f: &FailedPlugin| match f.files.as_slice() {
@@ -63,10 +127,7 @@ pub(crate) fn report_failed_plugins(reply: &mut serde_json::Value, failed: &[Fai
             format!("{} plugins put out invalid audio, so the rest was rendered without them: {}", many.len(), names.join(", "))
         }
     };
-    reply["warning"] = match reply["warning"].as_str() {
-        Some(other) => format!("{other}; {text}").into(),
-        None => text.into(),
-    };
+    add_warning(reply, text);
     reply["failed_plugins"] = serde_json::json!(failed);
 }
 
@@ -80,7 +141,7 @@ pub(crate) fn refuse_missing_clip(s: &Session, cmd: &str, c: &Clip) -> Result<()
 }
 
 /// [`refuse_missing_clip`] for every clip of `track` heard in `range`.
-pub(crate) fn refuse_missing_audio(s: &Session, cmd: &str, track: TrackId, range: Range) -> Result<()> {
+fn refuse_missing_audio(s: &Session, cmd: &str, track: TrackId, range: Range) -> Result<()> {
     let clips = s.track(track).map_or(&[][..], |t| t.clips());
     clips.iter().filter(|c| !c.muted && c.range().overlaps(&range)).try_for_each(|c| refuse_missing_clip(s, cmd, c))
 }
@@ -253,6 +314,31 @@ fn move_curve(lane: &mut AutomationLane, moves: &[(Samples, Samples)]) {
     lane.points = moved;
 }
 
+/// The curves of the two panners of a stereo track that place its sound as `lane`, the curve of the one panner of a mono
+/// instrument, does.
+fn stereo_pan_lanes(lane: &AutomationLane) -> [AutomationLane; 2] {
+    let mut lanes = [0, 1].map(|side| AutomationLane { param: AutoParam::Pan(side), points: Vec::new(), ..*lane });
+    let mut add = |at: Samples, pan: f32| {
+        for (lane, value) in lanes.iter_mut().zip(soundcraft_mix::mono_instrument_pan(pan)) {
+            lane.points.push(AutomationPoint { at, value });
+        }
+    };
+    let mut last: Option<&AutomationPoint> = None;
+    for p in &lane.points {
+        // Of the two, one stands still on each side of the middle, so there is a corner where the one panner crosses it:
+        // between two samples, which both keep their values.
+        if let Some(from) = last.replace(p).filter(|from| from.value * p.value < 0.0) {
+            let share = f64::from(from.value) / (f64::from(from.value) - f64::from(p.value));
+            let at = from.at.saturating_add((p.at.saturating_sub(from.at) as f64 * share) as Samples);
+            for at in [at, at.saturating_add(1)].into_iter().filter(|at| from.at < *at && *at < p.at) {
+                add(at, lane.value_at(at, 0.0));
+            }
+        }
+        add(p.at, p.value);
+    }
+    lanes
+}
+
 /// Commit a track's inserts into a new audio track (Track › Commit). Plugins that drop out of the
 /// render are added to `failed`.
 pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) -> Result<Option<TrackId>> {
@@ -279,11 +365,13 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
     let too_long = || EngineError::BadParams("track.commit".into(), format!("`{}` is too long to commit within the offline render limit", tr.name));
     let end = end.checked_add(s.sample_rate.samples(2.0)).ok_or_else(too_long)?;
     let frames = usize::try_from(end).map_err(|_| too_long())?;
-    // The shared renderer uses a stereo main mix for mono, then folds it back to mono.
+    // The shared renderer uses a stereo main mix for a mono track, too, and may fold it back to mono.
     // Reject requests it would truncate before rendering or replacing the source track.
     if frames > soundcraft_mix::MAX_RENDER_SAMPLES / fmt.channels().max(2) {
         return Err(too_long());
     }
+    // An instrument plays in stereo on a mono track, too.
+    let fmt = soundcraft_mix::strip_processing_format(tr, fmt.channels());
     let range = Range::new(0, end);
     refuse_missing_audio(s, "track.commit", t, range)?;
     // An insert that is off or bypassed isn't heard, so its sample isn't needed.
@@ -304,12 +392,18 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
         return Err(EngineError::Io("track commit did not render the complete channel format and range".into()));
     }
     let name = format!("{}.cm", tr.name);
-    let (mixer, mut automation) = (tr.mixer.clone(), tr.automation.clone());
+    let (mut mixer, mut automation) = (tr.mixer.clone(), tr.automation.clone());
     automation.retain(|lane| !matches!(lane.param, AutoParam::Plugin { slot, .. } if slot != u8::MAX));
     // The mixer reads a curve where its sound comes from on the timeline (docs/send-automation.md). Where the clip is
     // late against the timeline it can't tell that any more, so the points go with the sound.
     for lane in &mut automation {
         move_curve(lane, &late);
+    }
+    if fmt.channels() > tr.channels() {
+        mixer.pan = soundcraft_mix::mono_instrument_pan(mixer.pan.first().copied().unwrap_or(0.0)).to_vec();
+        let pan = automation.iter().find(|lane| lane.param == AutoParam::Pan(0)).map(stereo_pan_lanes);
+        automation.retain(|lane| !matches!(lane.param, AutoParam::Pan(_)));
+        automation.extend(pan.into_iter().flatten());
     }
     let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
     let s = e.session_mut();

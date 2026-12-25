@@ -1,7 +1,10 @@
 //! `Vst3Plugin`: a loaded VST3 instance behind the safe `soundcraft_dsp::Plugin` trait.
 
 use crate::Vst3Error;
-use crate::ffi::{AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Instance, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND, ProcessInput};
+use crate::ffi::{
+    AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Hosted, Instance, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND, ProcessInput,
+};
+use soundcraft_dsp::plugin_activity::{Action, note};
 use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport, Unit};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,7 +32,7 @@ enum Mapping {
 /// A hosted VST3 plugin. Parameter ids are VST3 `ParamID`s as decimal strings ("0", "17", …);
 /// values are plain (display) values with their names and ranges in `info().params`.
 pub struct Vst3Plugin {
-    inst: Instance,
+    inst: Hosted,
     info: &'static PluginInfo,
     /// VST3 id of each `info.params` entry (same order).
     ids: Vec<u32>,
@@ -122,7 +125,7 @@ impl Vst3Plugin {
             ids,
             units,
             maps,
-            inst,
+            inst: Hosted::new(inst),
         };
         let values: Vec<f32> = (0..p.ids.len())
             .map(|i| {
@@ -372,6 +375,7 @@ impl Plugin for Vst3Plugin {
     }
 
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize) {
+        let _activity = note(crate::FORMAT, self.info.name, Action::SetUp);
         let sr = if sample_rate.is_finite() && sample_rate > 0.0 { f64::from(sample_rate) } else { 48_000.0 };
         let mb = max_block.clamp(1, MAX_BLOCK);
         self.channels = channels.clamp(1, MAX_CHANNELS);
@@ -610,6 +614,7 @@ impl Plugin for Vst3Plugin {
     }
 
     fn load_state(&mut self, data: &[u8]) -> bool {
+        let _activity = note(crate::FORMAT, self.info.name, Action::RestoreState);
         let ok = self.inst.load_state(data);
         if ok {
             self.refresh_values();
@@ -618,6 +623,7 @@ impl Plugin for Vst3Plugin {
     }
 
     fn open_editor(&mut self) -> Result<(), String> {
+        let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
         self.inst.editor().ok_or_else(|| "this plugin has no editor".to_string())?.open(self.info.name)
     }
 
@@ -643,7 +649,9 @@ impl Plugin for Vst3Plugin {
 
     fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
         let (link, ids, unsynced) = (self.inst.state_link(), self.ids.clone(), Arc::clone(&self.unsynced));
+        let name = self.info.name;
         Some(Box::new(move || {
+            let _activity = note(crate::FORMAT, name, Action::SaveState);
             // A parameter only the controller stores (no processor state) would otherwise be
             // saved with the controller's stale value.
             for (&id, u) in ids.iter().zip(unsynced.iter()) {
@@ -701,6 +709,7 @@ impl PluginEditor for Vst3Editor {
     fn open(&mut self) -> Result<(), String> {
         // Edits reported before the editor opened (e.g. during setup) are stale.
         let _ = self.host.take_edits();
+        let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
         self.link.open(self.info.name)
     }
 
