@@ -456,7 +456,7 @@ fn locators_that_try_to_leave_the_aaf_folder_are_refused() {
         "%2E%2E/%2E%2E/%2E%2E/secret1.wav",
         "file:///tmp/../etc/shadow000.wav",
         "http://evil.example/payload0.wav",
-        "file://server/share/payload0.wav",
+        "smb://server/share/payload00.wav",
         "Di%C3%A1logo%20%C3%A1%20%231.wa/",
         "Di%C3%A1logo%20%C3%A1%20%001.wav",
     ] {
@@ -529,6 +529,14 @@ fn a_locator_on_another_computer_is_relinked_by_its_file_name() {
         let missing = format!("Missing media: {}; ", std::fs::canonicalize(&f.dir).unwrap().join("aa.wav").display());
         assert!(warnings.iter().any(|w| w.starts_with(&missing)), "{url}: {warnings:?}");
     }
+}
+
+/// A `file:` locator that names a server is looked for in the media folder too, never on the server.
+#[test]
+fn a_locator_with_a_server_is_relinked_by_its_file_name() {
+    let f = AafFolder::new();
+    let preview = with_locator(&f, "file://serv/a/Diálogo á %231.wav").unwrap();
+    found_in_media_folder(&f, &preview);
 }
 
 /// A locator whose file name names no file on Windows (a device name) is reported as missing
