@@ -118,11 +118,10 @@ impl EditLayout {
     }
 
     /// Drops the press once no button is held any more: a drag goes on while any button is down, also one pressed
-    /// elsewhere. The frame of a release counts too: a click on a ruler moves the playhead only in the next one. A new
-    /// gesture and a window that lost its focus end the press: the release of a button may never reach the window.
+    /// elsewhere, and also after the window lost its focus. The frame of a release counts too: a click on a ruler moves
+    /// the playhead only in the next one. A new gesture ends the press.
     pub(crate) fn release_presses(&mut self, input: &egui::InputState) {
-        let lost_focus = !input.focused || input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)));
-        if lost_focus || !(input.pointer.any_down() || input.pointer.any_released()) || crate::app::starts_gesture(input) {
+        if !(input.pointer.any_down() || input.pointer.any_released()) || crate::app::starts_gesture(input) {
             self.press_view = None;
         }
     }
