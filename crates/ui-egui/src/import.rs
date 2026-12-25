@@ -70,6 +70,11 @@ struct Queued {
     ready: Option<Box<soundcraft_engine::io::DecodedImport>>,
     /// How often a movie was read again because its file changed while it was read.
     tries: u8,
+    /// A movie opened as a file ([`open_movie`]): when all there is to import from it is sound too long to hold in
+    /// memory, it is imported as an audio file, which is converted then.
+    opened: bool,
+    /// Why such a file has no picture, for the status line once its sound is imported.
+    no_picture: Option<String>,
 }
 
 /// How often a movie whose file changed while it was read is read again before the import gives up.
@@ -82,7 +87,8 @@ impl Queued {
     }
 
     fn new(app: &SoundApp, kind: Kind, params: Value) -> Self {
-        Self { kind, params, roots: file_access::current(), doc: (kind == Kind::Movie).then_some(app.doc_epoch), ready: None, tries: 0 }
+        let doc = (kind == Kind::Movie).then_some(app.doc_epoch);
+        Self { kind, params, roots: file_access::current(), doc, ready: None, tries: 0, opened: false, no_picture: None }
     }
 
     /// An audio file aimed at a place in the open document.
@@ -322,12 +328,14 @@ pub fn start_video(app: &mut SoundApp, params: Value) {
 
 /// [`start_video`] for a movie opened as a file ([`crate::dialogs::open_path`]) rather than chosen in the open
 /// session: as an opened audio file, it goes to whichever session is open when it is placed. A session file given
-/// after it on the command line, or dropped with it, gets it.
+/// after it on the command line, or dropped with it, gets it. A long recording saved under a movie's name imports as an
+/// audio file does, converted to one played from disk.
 pub(crate) fn open_movie(app: &mut SoundApp, params: Value) {
     let from = app.imports.waiting();
     start_video(app, params);
     if let Some(job) = app.imports.queue.get_mut(from) {
         job.doc = None;
+        job.opened = true;
     }
 }
 
@@ -543,6 +551,13 @@ fn finish(app: &mut SoundApp) {
         app.imports.queue.push_front(job);
         return;
     }
+    if job.opened
+        && let Ok(Ready::Movie(movie)) = &done
+        && let Some(why) = file_access::confine(job.roots.as_ref(), || movie.only_long_sound(job_path(&job)).map(str::to_owned))
+    {
+        app.imports.queue.push_front(Queued { kind: Kind::Audio, opened: false, no_picture: Some(why), ..job });
+        return;
+    }
     match done {
         Ok(Ready::Audio(decoded)) => app.engine.offer_import(*decoded),
         // With a movie handed over, the command places that one or none: it reads no file on this thread.
@@ -557,6 +572,8 @@ fn finish(app: &mut SoundApp) {
     if let Some(result) = file_access::confine(job.roots.as_ref(), || run_now(app, job.kind, job.params.clone())) {
         app.ui.status = if job.kind == Kind::Movie {
             movie_status(&name, &result)
+        } else if let Some(why) = &job.no_picture {
+            only_sound_status(&name, why)
         } else if linking {
             crate::localized_format!("Linked {name}", name = name)
         } else {
@@ -581,6 +598,11 @@ fn read_again(app: &mut SoundApp, mut job: Queued, name: &str) {
     } else {
         app.ui.say(crate::localized_format!("{name}: the file kept changing while it was read. Import it again when it is complete.", name = name));
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn job_path(job: &Queued) -> &std::path::Path {
+    std::path::Path::new(job.params.get("path").and_then(Value::as_str).unwrap_or_default())
 }
 
 fn file_name(path: &str) -> String {
@@ -608,7 +630,7 @@ fn run_now(app: &mut SoundApp, kind: Kind, params: Value) -> Option<Value> {
 /// says which part and why, instead of plainly "Imported". A movie that has no soundtrack to begin with is no problem.
 fn movie_status(name: &str, result: &Value) -> String {
     if let Some(why) = result.get("video_error").and_then(Value::as_str) {
-        return crate::localized_format!("{name}: only the sound was imported. The picture could not be used: {why}", name = name, why = why);
+        return only_sound_status(name, why);
     }
     let has_audio = result.pointer("/video/info/has_audio").and_then(Value::as_bool) == Some(true);
     match result.get("audio_error").and_then(Value::as_str) {
@@ -617,6 +639,11 @@ fn movie_status(name: &str, result: &Value) -> String {
         }
         _ => crate::localized_format!("Imported {name}", name = name),
     }
+}
+
+/// The status line for a movie whose picture could not be used, because of `why`.
+fn only_sound_status(name: &str, why: &str) -> String {
+    crate::localized_format!("{name}: only the sound was imported. The picture could not be used: {why}", name = name, why = why)
 }
 
 /// A small, non-blocking note while files import, with Cancel: the rest of the app stays usable.
@@ -1215,6 +1242,43 @@ mod tests {
         settle(&mut app, &ctx);
         assert_eq!(app.engine.session().tracks.len(), 2, "{}", app.ui.status);
         let _ = std::fs::remove_dir_all(&allowed);
+    }
+
+    /// Issue #2237: a recording of hours saved as .mp4 holds more sound than a movie import takes, and no picture. Opened
+    /// as a file it still comes in, as an audio file. Chosen in File › Import › Video it is refused, as before.
+    #[test]
+    fn an_opened_movie_file_with_only_long_sound_is_imported_as_audio() {
+        let ctx = egui::Context::default();
+        let tone: Vec<f32> = (0..9_600).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone.clone(), tone] };
+        let mut long = craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Flac)).unwrap();
+        // The header's 36-bit sample count, at byte 21 after "fLaC" and the block header: 12 hours.
+        assert_eq!(&long[..4], b"fLaC");
+        long[21] &= 0xF0;
+        long[22..26].copy_from_slice(&(12 * 3_600 * 48_000_u32).to_be_bytes());
+        let path = movie("long talk.mp4", long);
+
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        start_video(&mut app, json!({"path": path}));
+        settle(&mut app, &ctx);
+        assert!(app.engine.session().tracks.is_empty() && app.ui.status.contains("long talk.mp4"), "{}", app.ui.status);
+
+        open_movie(&mut app, json!({"path": path, "at": 4_800}));
+        let mut kinds = vec![];
+        for _ in 0..2_000 {
+            step(&mut app, &ctx);
+            kinds.extend(app.imports.running.as_ref().map(|r| r.job.kind));
+            if !app.imports.busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        kinds.dedup();
+        assert_eq!(kinds, [Kind::Movie, Kind::Audio], "{}", app.ui.status);
+        let s = app.engine.session();
+        assert_eq!(s.tracks.len(), 1, "{}", app.ui.status);
+        assert_eq!(s.tracks[0].clips()[0].start, 4_800);
+        assert!(app.ui.status.starts_with("long talk.mp4: only the sound was imported."), "{}", app.ui.status);
     }
 
     #[test]
