@@ -27,6 +27,7 @@ soundcraft-video.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+web-time.workspace = true
 log.workspace = true
 craft-docpath.workspace = true
 
@@ -37,6 +38,9 @@ craft-media = { workspace = true, features = ["mxf"] }
 blake3 = "1"
 same-file.workspace = true
 tempfile = "3"
+
+[target.'cfg(any(target_os = "macos", target_os = "freebsd"))'.dependencies]
+exacl = "0.13"
 
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "0.0.29", features = ["kernel"] }

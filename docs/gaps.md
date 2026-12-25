@@ -1,6 +1,6 @@
 # Where SoundCraft falls short of Pro Tools
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-25 · **Change:** minor (G-01: monitored inputs are kept out of delay compensation, as in Pro Tools; previously minor: G-01: Setup › I/O routes named output paths to hardware channels, sends go to output paths as well as busses, and I/O Setup's Default restores the default output paths; previously trivial: G-14: the tests run on Windows and macOS in CI; previously trivial: G-03: embedded AAF import now keeps gain lines, linear fades and markers; previously trivial: G-01: the open input says when it does not run at the chosen buffer; previously trivial: G-01: Window › System Usage also shows the dropouts the audio device reported (xruns); previously trivial: G-19: what of the shared craft-libs UI layer is done, and the hours left per phase; previously trivial: G-01: record-enable no longer forces input monitoring; Options > Monitor Input on Record-Enabled Tracks turns it back on, #42; previously minor: G-07: phase-1 mix-engine verification harness; previously minor: G-05: AU editors (#501); previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-01: latency reporting; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-25 · **Change:** minor (G-03: export selected audio tracks as AAF with linked or embedded audio; previously minor: G-01: monitored inputs are kept out of delay compensation, as in Pro Tools; previously minor: G-01: Setup › I/O routes named output paths to hardware channels, sends go to output paths as well as busses, and I/O Setup's Default restores the default output paths; previously trivial: G-14: the tests run on Windows and macOS in CI; previously trivial: G-03: embedded AAF import now keeps gain lines, linear fades and markers; previously trivial: G-01: the open input says when it does not run at the chosen buffer; previously trivial: G-01: Window › System Usage also shows the dropouts the audio device reported (xruns); previously trivial: G-19: what of the shared craft-libs UI layer is done, and the hours left per phase; previously trivial: G-01: record-enable no longer forces input monitoring; Options > Monitor Input on Record-Enabled Tracks turns it back on, #42; previously minor: G-07: phase-1 mix-engine verification harness; previously minor: G-05: AU editors (#501); previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-01: latency reporting; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every known shortfall, one entry each, ranked by how much it stops a Pro Tools user from doing
 real work in SoundCraft. This is the work list: pick from the top. Rows marked **alpha blocker**
@@ -17,7 +17,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 |---|---|---|---|---:|
 | G-01 | **Alpha blocker.** Output routing to named paths within the main mix's width on every system, and to every interface output on Core Audio only; no input mapping or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-02 | **Alpha blocker.** MIDI devices: virtual input tested; physical record/playback checks on current macOS and Windows builds remain. No output, clock or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 12–22 |
-| G-03 | **Alpha blocker.** Session exchange remains incomplete (AAF import of external WAV, linked MXF and embedded PCM; OMF import of embedded PCM; no AAF/OMF export or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
+| G-03 | **Alpha blocker.** Session exchange remains incomplete (AAF import of external WAV, linked MXF and embedded PCM; OMF import of embedded PCM; a first AAF export, not yet tried in another DAW; no OMF export or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |
 | G-05 | (Entitlement part: alpha blocker for the mix row) Third-party VST3s blocked in the signed macOS build | Ecosystem | [plugin-parity.md](plugin-parity.md) | 5–10 |
 | G-06 | Sources decoded whole into RAM (recording to disk is done: #84, #888) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
@@ -156,6 +156,30 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   mono/stereo PCM WAV media. It creates editable clips with source handles, relink and absolute or
   relative timecode mapping. The reader bounds cached property data to 128 MiB and rejects duplicate
   local references before expanding objects.
+- **Done (2026-12-08):** AAF export (`file.export_aaf`) of audio tracks, clips, clip gain, fades,
+  crossfades and markers, with mono audio as WAV files beside the AAF or embedded in it. It names
+  what did not carry over, by track, clip, group and marker (up to 50 names for each reason). Left
+  out without a note: track colours, heights, timebase, Elastic Audio setting, inputs, solo safe and
+  automation mode, and marker numbers and rulers. Disk-backed audio is read in spans. Encoding needs one complete
+  mono channel at a time. Both modes preserve whole unstretched sources, including handles.
+  Even a short edit can reach the 134,217,728-frame limit (about 46.6 minutes at 48 kHz,
+  23.3 at 96 kHz or 11.7 at 192 kHz). Time-stretched clips are rendered from only the part they
+  play, so the limit applies to that part. Splitting a clip does not shorten its source: both
+  pieces still use the whole recording. Use shorter recordings, or consolidate the clip first;
+  that renders the selected audio to a new file, so it loses its handles and its link to the
+  original recording.
+  Embedded PCM is limited to 512 MiB on desktop and 64 MiB in the browser to allow for writer
+  copies. This is not a limit on total memory. Choose an existing destination folder in either mode.
+  On Windows, export writes only new AAF files: replacing one is refused until another export can
+  be kept out while the file is swapped.
+  File access: on macOS, Linux and FreeBSD the AAF and its linked WAV files get the same
+  permissions. A new export is private to its owner, and replacing an AAF keeps that AAF's mode and
+  group for the new WAV files too. An audio folder that already exists keeps its own permissions; a
+  note says so when it lets fewer people in than the AAF. On Windows, export sets no permissions: the
+  AAF and a new audio folder inherit those of the destination folder, and the WAV files inherit
+  the audio folder's. With ordinary inherited permissions they agree; an audio folder that already
+  exists with permissions of its own passes those to the new WAV files, without a note.
+  Checked by reading the files back with craft-aaf. Third-party DAW verification remains open.
 - Embedded packed PCM turnovers can be previewed from disk and imported by track. The session
   copies each referenced source with all available handles, and brings in static clip gain, gain lines,
   transitions as fades (linear when the file names that curve, otherwise equal-power) and markers.
@@ -165,9 +189,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 - **Missing:** for AAFs with external media, clip gain, fades, transitions, markers and split channels
   (one channel of a stereo file); for embedded media, compressed essence, nested compositions with
   more than one edit or with gaps, and marker colors; transition curves other than linear and
-  equal-power, plugin and pan automation, mixed-rate AAF import, AAF export; OMF import of external media files and OMF export; opening or saving `.ptx`/`.ptf`; Media
+  equal-power, plugin and pan automation, mixed-rate AAF import, mixer settings and automation in AAF export; OMF import of external media files and OMF export; opening or saving `.ptx`/`.ptf`; Media
   Composer–compatible sessions (#40). Our session format is `.scraft` JSON.
-- **Impact:** a main-format requirement for beta. AAF support depends on media and edit types. Exporting a session back to editorial remains open.
+- **Impact:** a main-format requirement for beta. AAF support depends on media and edit types. Still open: OMF export, and checking AAF export in third-party DAWs.
 - **Estimate:** AAF/OMF import + export ≈ 50–90 h (FilmCraft already writes AAF/OMF; we can learn
   from it but not share code). `.ptx` is proprietary and undocumented: owner decision on whether
   black-box format study is in the clean-room rules; not included in the estimate.

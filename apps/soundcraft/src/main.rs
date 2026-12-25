@@ -260,6 +260,7 @@ fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])>
         "file.print_score" => Some(("SVG", &["svg"])),
         "file.export_session_text" => Some(("Text", &["txt"])),
         "file.export_clip_groups" => Some(("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION])),
+        "file.export_aaf" => Some(("AAF", &["aaf"])),
         "track.save_preset" => None,
         "ui.theme.export" => Some(("Theme", &["json"])),
         _ => Some(("SoundCraft Session", &["scraft"])),

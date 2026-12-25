@@ -12,6 +12,7 @@ use soundcraft_model::{BitDepthSetting, BusId, Clip, ClipContent, ClipId, GroupI
 use soundcraft_time::Samples;
 use std::sync::Arc;
 
+mod aaf_export;
 mod audiosuite;
 pub mod delete_playlists;
 mod files;
@@ -198,6 +199,8 @@ pub enum Dialog {
     SaveChanges {
         then: (String, Value),
     },
+    AafExport(aaf_export::AafExport),
+    AafExported(aaf_export::AafExported),
 }
 
 impl Dialog {
@@ -371,6 +374,8 @@ impl Dialogs {
             Dialog::DeleteTracks { .. } => "delete_tracks",
             Dialog::DeletePlaylists { .. } => "delete_unused_playlists",
             Dialog::PathPrompt { .. } => "path",
+            Dialog::AafExport(_) => "aaf_export",
+            Dialog::AafExported(_) => "aaf_exported",
             Dialog::Number { .. } => "number",
             Dialog::TempoChange { .. } => "tempo_change",
             Dialog::Spot(_) => "spot",
@@ -693,6 +698,7 @@ impl Dialogs {
                 return self.open_clear(e, ed.selected_clips.clone(), ed.selected_sources.clone());
             }
             "clip.unloop" => Dialog::Unloop { clips: unloop_clips },
+            "file.export_aaf" => Dialog::AafExport(aaf_export::AafExport::new(e, &home)),
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
             "track.playlist_delete_unused" => return self.open_delete_playlists(e, &e.target_tracks()),
             "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
@@ -1278,6 +1284,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::NewTracks(_) => "New Tracks",
         Dialog::NewSession { .. } => "New Session",
         Dialog::Bounce { .. } => "Bounce Mix",
+        Dialog::AafExport(_) | Dialog::AafExported(_) => "Export AAF",
         Dialog::ClipGain { .. } => "Clip Gain",
         Dialog::RenameTrack { .. } => "Rename Track",
         Dialog::RenameClip { .. } => "Rename Clip",
@@ -1549,6 +1556,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         }
                     });
                 }
+                Dialog::AafExport(form) => action = form.show(app, ui, enter),
+                Dialog::AafExported(done) => keep &= !done.show(ui, enter),
                 Dialog::PathPrompt { cmd, path, key, .. } => {
                     if let Some(c) = path_prompt_form(app, ui, cmd, path, key, enter) {
                         action = Some(c);
@@ -1741,7 +1750,12 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
-        keep = run_dialog_action(app, &mut d, &cmd, params);
+        keep = if cmd == "file.export_aaf" {
+            let result = run_then(app, &cmd, params, false);
+            aaf_export::finish(app, &mut d, result)
+        } else {
+            run_dialog_action(app, &mut d, &cmd, params)
+        };
     }
     // A publication began before the save: it is refused, so what waited on it is dropped. Say so.
     if saving && crate::bounce::publishing(app) && app.dialogs.after_save.take().is_some() {

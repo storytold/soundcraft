@@ -11,6 +11,464 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod aaf_export;
+mod aaf_output {
+    use super::{write_new_file, written_path};
+    use crate::{EngineError, Result};
+    #[cfg(unix)]
+    use std::path::Path;
+    use std::path::PathBuf;
+
+    fn bad(message: impl Into<String>) -> EngineError {
+        EngineError::Io(message.into())
+    }
+
+    pub(super) struct Destination {
+        pub(super) path: PathBuf,
+        #[cfg(unix)]
+        original: Option<(same_file::Handle, super::AafStamp)>,
+        /// Who may read the export: the AAF and every file it links to get this.
+        #[cfg(unix)]
+        pub(super) access: Access,
+    }
+
+    /// The access policy of one export: the AAF and its linked audio files share it, so the audio
+    /// is never more or less readable than the AAF that names it. A new export is private, like
+    /// any new file [`super::write_new_file`] makes. A replacement keeps the replaced AAF's
+    /// permission bits (it was perhaps shared on purpose), and its owner group, which
+    /// [`destination`] has already checked a new file in that folder gets.
+    #[cfg(unix)]
+    #[derive(Clone, Copy)]
+    pub(super) struct Access {
+        mode: u32,
+        gid: Option<u32>,
+    }
+
+    #[cfg(unix)]
+    impl Access {
+        fn new_export() -> Self {
+            Self { mode: super::PRIVATE_FILE_MODE, gid: None }
+        }
+
+        fn of(meta: &std::fs::Metadata) -> Self {
+            use std::os::unix::fs::MetadataExt;
+            Self { mode: meta.mode() & 0o777, gid: Some(meta.gid()) }
+        }
+
+        /// Give a file this export has just created, before anything is written to it, the
+        /// export's permission bits, whatever the umask, and the AAF's group. A file that cannot
+        /// have that group is refused: with another group, the same bits would let in other people.
+        pub(super) fn apply_to_file(self, file: &std::fs::File) -> std::io::Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+            self.give_group(file)?;
+            file.set_permissions(std::fs::Permissions::from_mode(self.mode))
+        }
+
+        /// The mode of the audio folder an export makes: whoever may read the files may also list
+        /// and enter it. Only the owner may add or remove files there, as a group or anyone allowed
+        /// to write the AAF still may not replace the audio it links.
+        pub(super) fn dir_mode(self) -> u32 {
+            let read = self.mode & 0o044;
+            0o700 | read | (read >> 2)
+        }
+
+        /// Whether the existing folder `dir` keeps out some of the people the AAF lets in: they
+        /// need to pass through it (not to list it) to open the files the AAF names. A member of
+        /// the folder's group gets its group bits only, even when everyone else gets more.
+        pub(super) fn dir_admits_fewer(self, dir: &Path) -> bool {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(dir).is_ok_and(|meta| {
+                let (wanted, granted) = (self.dir_mode(), meta.mode());
+                let others = granted & 0o001 != 0;
+                let group = if self.gid.is_none_or(|gid| gid == meta.gid()) { granted & 0o010 != 0 } else { others };
+                (wanted & 0o010 != 0 && !group) || (wanted & 0o001 != 0 && !others)
+            })
+        }
+
+        /// Settle the audio folder this export has just made with [`Self::dir_mode`] (which the
+        /// umask may have narrowed) and the AAF's group. It is changed through a handle that is
+        /// checked to be the entry at `dir`, so a link or a pipe put in its place is never
+        /// followed or waited on.
+        pub(super) fn apply_to_dir(self, dir: &Path) -> std::io::Result<()> {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+            let entry = std::fs::symlink_metadata(dir)?;
+            let folder = std::fs::OpenOptions::new().read(true).custom_flags(super::O_NONBLOCK).open(dir)?;
+            let opened = folder.metadata()?;
+            if !entry.is_dir() || !opened.is_dir() || (entry.dev(), entry.ino()) != (opened.dev(), opened.ino()) {
+                return Err(std::io::Error::other("the audio folder changed while it was being made"));
+            }
+            self.give_group(&folder)?;
+            if opened.mode() & 0o777 != self.dir_mode() {
+                folder.set_permissions(std::fs::Permissions::from_mode(self.dir_mode()))?;
+            }
+            Ok(())
+        }
+
+        fn give_group(self, file: &std::fs::File) -> std::io::Result<()> {
+            use std::os::unix::fs::MetadataExt;
+            if let Some(gid) = self.gid
+                && file.metadata()?.gid() != gid
+                && std::os::unix::fs::fchown(file, None, Some(gid)).is_err()
+            {
+                return Err(std::io::Error::other("cannot give it the AAF's group; choose another export folder"));
+            }
+            Ok(())
+        }
+
+        /// The access list a new file with this access gets in `folder` (the AAF's), which every
+        /// linked audio file must have too: a folder's inherited list must not let in, or keep
+        /// out, anyone the AAF does not.
+        pub(super) fn expected_acl(self, folder: &Path) -> std::io::Result<Acl> {
+            let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+            let probe = tempfile::NamedTempFile::new_in(folder)?;
+            self.apply_to_file(probe.as_file())?;
+            acl_of(probe.as_file(), probe.path())
+        }
+    }
+
+    /// A file's access control list, where this platform's can be read.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) type Acl = Option<Vec<u8>>;
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    pub(super) type Acl = Option<Vec<exacl::AclEntry>>;
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd"))))]
+    pub(super) type Acl = ();
+
+    #[cfg(unix)]
+    pub(super) fn acl_of(file: &std::fs::File, path: &Path) -> std::io::Result<Acl> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let _ = path;
+            let name = "system.posix_acl_access";
+            let size = match rustix::fs::fgetxattr(file, name, &mut [0u8; 0][..]) {
+                Err(rustix::io::Errno::NODATA | rustix::io::Errno::OPNOTSUPP) => return Ok(None),
+                Err(e) => return Err(e.into()),
+                Ok(size) => size,
+            };
+            let mut buf = vec![0u8; size];
+            let len = rustix::fs::fgetxattr(file, name, &mut buf[..])?;
+            buf.truncate(len);
+            Ok(Some(buf))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = file;
+            exacl::getfacl(path, None).map(Some)
+        }
+        #[cfg(target_os = "freebsd")]
+        {
+            let _ = file;
+            match exacl::getfacl(path, exacl::AclOption::ACCESS_ACL) {
+                Ok(entries) => Ok(Some(entries)),
+                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd")))]
+        {
+            let _ = (file, path);
+            Ok(())
+        }
+    }
+
+    // Resolve a link once, before writing any WAVs. A later retarget must not redirect the AAF.
+    pub(super) fn destination(path: &str, replace: bool) -> Result<Destination> {
+        crate::file_access::check_write(path).map_err(EngineError::Io)?;
+        // `written_path` checks the path it resolves; the path as named was checked above.
+        let path = if replace && !cfg!(target_arch = "wasm32") { written_path(path)? } else { PathBuf::from(path) };
+        // Windows has no lock that keeps another export out between the unchanged check and the
+        // swap, so one export could silently replace another's file. Until it has one, only new
+        // files are written there. Checked before any audio file is written.
+        #[cfg(windows)]
+        if replace && path.try_exists().map_err(|e| bad(e.to_string()))? {
+            return Err(bad(format!("{}: replacing an existing AAF is not available on Windows yet; choose a new file name", path.display())));
+        }
+        #[cfg(unix)]
+        let original = if replace && path.try_exists().map_err(|e| bad(e.to_string()))? {
+            if !std::fs::symlink_metadata(&path).map_err(|e| bad(e.to_string()))?.is_file() {
+                return Err(bad(format!("{}: not a regular file", path.display())));
+            }
+            let file = std::fs::OpenOptions::new().write(true).open(&path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+            // Serialize cooperating exporters from version capture through publication.
+            // A waiter must reopen the path after a rename, never reuse the old inode.
+            file.try_lock().map_err(|e| bad(format!("{}: cannot lock AAF for replacement ({e})", path.display())))?;
+            // Refuse a target that cannot be replaced now, not after a long export has been written.
+            check_replaceable(&path, &file).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+            let stamp = super::AafStamp::new(&file)?;
+            let access = Access::of(&file.metadata().map_err(|e| bad(e.to_string()))?);
+            Some((same_file::Handle::from_file(file).map_err(|e| bad(e.to_string()))?, stamp, access))
+        } else {
+            None
+        };
+        #[cfg(unix)]
+        let (original, access) = match original {
+            Some((handle, stamp, access)) => (Some((handle, stamp)), access),
+            None => (None, Access::new_export()),
+        };
+        Ok(Destination {
+            path,
+            #[cfg(unix)]
+            original,
+            #[cfg(unix)]
+            access,
+        })
+    }
+
+    pub(super) fn publish(destination: Destination, bytes: &[u8]) -> Result<()> {
+        let target = &destination.path;
+        #[cfg(unix)]
+        if let Some((original, stamp)) = destination.original {
+            use std::io::Write;
+            crate::file_access::check_write(target).map_err(EngineError::Io)?;
+            return stage_replacement(target, original, stamp, destination.access, |file| file.write_all(bytes))
+                .map_err(|e| bad(format!("{}: {e}", target.display())));
+        }
+        // Exclusive creation also protects a destination that appeared during encoding.
+        let path = target.to_str().ok_or_else(|| bad("the AAF path is not valid Unicode"))?;
+        // The export's access, as its audio files got it, whatever the umask.
+        #[cfg(unix)]
+        let prepare = |file: &std::fs::File| destination.access.apply_to_file(file);
+        #[cfg(not(unix))]
+        let prepare = |_: &std::fs::File| Ok(());
+        write_new_file(path, bytes, prepare)
+    }
+
+    // The checks that do not depend on the new bytes, run before any audio is written: the same
+    // ones `stage_replacement` makes, with a probe file in the folder standing in for its stage.
+    #[cfg(unix)]
+    fn check_replaceable(target: &Path, original: &std::fs::File) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(target)?;
+        if !meta.is_file() {
+            return Err(Error::other("not a regular file"));
+        }
+        if meta.permissions().readonly() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if original.metadata()?.nlink() > 1 {
+            return Err(super::hard_link_export_error());
+        }
+        let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let probe = tempfile::NamedTempFile::new_in(dir)?;
+        // FreeBSD reports the mode bits as ACL entries too: give the probe the target's mode
+        // first, as the stage gets before its final check, so only a real difference refuses.
+        #[cfg(target_os = "freebsd")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            probe.as_file().set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o777))?;
+        }
+        check_acl(target, probe.path())?;
+        check_owner(&meta, probe.as_file())
+    }
+
+    #[cfg(unix)]
+    fn check_owner(original: &std::fs::Metadata, staged: &std::fs::File) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let new = staged.metadata()?;
+        if (original.uid(), original.gid()) != (new.uid(), new.gid()) {
+            return Err(std::io::Error::other("cannot preserve AAF ownership; choose a new export path"));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn stage_replacement(
+        target: &Path,
+        original: same_file::Handle,
+        stamp: super::AafStamp,
+        access: Access,
+        write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(target)?;
+        if !meta.is_file() {
+            return Err(Error::other("not a regular file"));
+        }
+        // The linked audio already has the access the AAF had when the export began. An AAF whose
+        // permissions have changed since would no longer match its audio.
+        if (meta.mode() & 0o777, Some(meta.gid())) != (access.mode, access.gid) {
+            return Err(Error::other("AAF changed during export; choose a new path or try again"));
+        }
+        if meta.permissions().readonly() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if original.as_file().metadata()?.nlink() > 1 {
+            return Err(super::hard_link_export_error());
+        }
+        let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+        #[cfg(all(unix, not(target_os = "freebsd")))]
+        check_acl(target, staged.path())?;
+        write(staged.as_file_mut())?;
+        check_owner(&meta, staged.as_file())?;
+        access.apply_to_file(staged.as_file())?;
+        staged.as_file().sync_all()?;
+        let current = std::fs::symlink_metadata(target)?;
+        if !current.is_file()
+            || current.permissions() != meta.permissions()
+            || (current.mode() & 0o777, Some(current.gid())) != (access.mode, access.gid)
+            || same_file::Handle::from_path(target)? != original
+            || stamp.check_unchanged().is_err()
+        {
+            return Err(Error::other("AAF changed during export; choose a new path or try again"));
+        }
+        check_acl(target, staged.path())?;
+        staged.persist(target).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    // FreeBSD can return a nonempty ACL even for ordinary mode bits. Compare the
+    // ordered entries after setting the mode, without copying or discarding access rules.
+    #[cfg(target_os = "freebsd")]
+    fn check_acl(target: &Path, stage: &Path) -> std::io::Result<()> {
+        let read = |path: &Path| match exacl::getfacl(path, exacl::AclOption::ACCESS_ACL) {
+            Ok(entries) => Ok(Some(entries)),
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+            Err(e) => Err(e),
+        };
+        if read(target)? != read(stage)? {
+            return Err(std::io::Error::other("cannot preserve AAF access control list; choose a new export path"));
+        }
+        Ok(())
+    }
+
+    // Mode bits cannot represent a named user, deny entry or inherited ACL.
+    // Refuse both an existing ACL and one inherited by the temporary file.
+    #[cfg(all(unix, not(target_os = "freebsd")))]
+    fn check_acl(target: &Path, stage: &Path) -> std::io::Result<()> {
+        for path in [target, stage] {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let plain = match rustix::fs::getxattr_query(path, "system.posix_acl_access") {
+                Err(rustix::io::Errno::NODATA | rustix::io::Errno::OPNOTSUPP) => true,
+                Err(e) => return Err(e.into()),
+                Ok(_) => false,
+            };
+            #[cfg(target_os = "macos")]
+            let plain = exacl::getfacl(path, None)?.is_empty();
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+            let plain = {
+                let _ = path;
+                false
+            };
+            if !plain {
+                return Err(std::io::Error::other("cannot preserve AAF access control list; choose a new export path"));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, unix))]
+    mod tests {
+        use super::*;
+        use std::io::Write;
+
+        #[test]
+        fn aaf_export_two_writers_cannot_commit_the_same_version() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mix.aaf");
+            std::fs::write(&path, b"old").unwrap();
+            let name = path.to_str().unwrap();
+            let first = destination(name, true).unwrap();
+            assert!(destination(name, true).is_err());
+            publish(first, b"first").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"first");
+            publish(destination(name, true).unwrap(), b"second").unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), b"second");
+        }
+
+        #[test]
+        fn aaf_export_partial_write_keeps_previous_file_and_removes_stage() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("old.aaf");
+            std::fs::write(&target, b"good").unwrap();
+            let dest = destination(target.to_str().unwrap(), true).unwrap();
+            let (original, stamp) = dest.original.unwrap();
+            let err = stage_replacement(&target, original, stamp, dest.access, |file| {
+                file.write_all(b"partial")?;
+                Err(std::io::Error::other("simulated full disk"))
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), "simulated full disk");
+            assert_eq!(std::fs::read(&target).unwrap(), b"good");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn aaf_export_does_not_overwrite_an_intervening_save() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("project.aaf");
+            std::fs::write(&file, b"old").unwrap();
+            let dest = destination(file.to_str().unwrap(), true).unwrap();
+            std::fs::write(&file, b"later edit").unwrap();
+            assert!(publish(dest, b"export").is_err());
+            assert_eq!(std::fs::read(&file).unwrap(), b"later edit");
+        }
+
+        #[test]
+        fn aaf_export_refuses_an_aaf_whose_access_changed_after_its_audio_was_written() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("mix.aaf");
+            std::fs::write(&file, b"old").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let dest = destination(file.to_str().unwrap(), true).unwrap();
+            // Linked audio would have been given 0600 by now; a shared AAF would not match it.
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(publish(dest, b"export").is_err());
+            assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        }
+
+        #[test]
+        fn aaf_export_retargeted_link_does_not_redirect_publication() {
+            use std::os::unix::fs::symlink;
+            let dir = tempfile::tempdir().unwrap();
+            let first = dir.path().join("first.aaf");
+            let second = dir.path().join("second.aaf");
+            let link = dir.path().join("link.aaf");
+            std::fs::write(&first, b"old").unwrap();
+            std::fs::write(&second, b"other").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o640)).unwrap();
+            symlink(&first, &link).unwrap();
+            let resolved = destination(link.to_str().unwrap(), true).unwrap();
+            std::fs::remove_file(&link).unwrap();
+            symlink(&second, &link).unwrap();
+            publish(resolved, b"updated").unwrap();
+            assert_eq!(std::fs::metadata(&first).unwrap().permissions().mode() & 0o777, 0o640);
+            assert_eq!(std::fs::read(first).unwrap(), b"updated");
+            assert_eq!(std::fs::read(link).unwrap(), b"other");
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[test]
+        fn aaf_export_refuses_to_drop_access_acl() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("restricted.aaf");
+            std::fs::write(&file, b"old").unwrap();
+            #[cfg(target_os = "macos")]
+            exacl::setfacl(&[&file], &[exacl::AclEntry::deny_user("nobody", exacl::Perm::READ, None)], None).unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                // Linux POSIX ACL xattr v2: owner rw, named user r, group none, mask r, other none.
+                let mut acl = 2u32.to_le_bytes().to_vec();
+                for (tag, perm, id) in [(1u16, 6u16, u32::MAX), (2, 4, 65534), (4, 0, u32::MAX), (16, 4, u32::MAX), (32, 0, u32::MAX)] {
+                    acl.extend(tag.to_le_bytes());
+                    acl.extend(perm.to_le_bytes());
+                    acl.extend(id.to_le_bytes());
+                }
+                rustix::fs::setxattr(&file, "system.posix_acl_access", &acl, rustix::fs::XattrFlags::empty()).unwrap();
+            }
+            let err = destination(file.to_str().unwrap(), true).err().unwrap();
+            assert!(err.to_string().contains("access control list"), "{err}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"old");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+}
+
+pub(crate) use aaf_export::export_aaf;
 mod bundle;
 mod import;
 #[cfg(any(unix, windows))]
@@ -435,6 +893,51 @@ pub(crate) fn make_dir(dir: impl AsRef<Path>) -> Result<()> {
     let checked = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     crate::file_access::check_write(checked).map_err(EngineError::Io)?;
     std::fs::create_dir_all(dir).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))
+}
+
+/// Create only the export's own folder. Report creation for rollback and existing contents for the user.
+/// On unix the folder is made with `mode` (less what the umask takes away), so it never has more
+/// access than asked for, even for a moment.
+pub(crate) fn make_export_dir(dir: &str, mode: u32) -> Result<(bool, bool)> {
+    if cfg!(target_arch = "wasm32") {
+        return Ok((false, false));
+    }
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    let path = Path::new(dir);
+    #[cfg(unix)]
+    let builder = {
+        let mut builder = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, mode);
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = {
+        let _ = mode;
+        std::fs::DirBuilder::new()
+    };
+    match builder.create(path) {
+        Ok(()) => Ok((true, false)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {
+            Ok((false, std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())))
+        }
+        Err(e) => Err(EngineError::Io(format!("{dir}: {e}"))),
+    }
+}
+
+/// The full path of the export folder `dir`, without a `..` in it. Windows takes those out by itself; elsewhere the
+/// folder before one can be a link, so the disk is asked.
+pub(crate) fn full_export_dir(dir: &str) -> Option<PathBuf> {
+    let full = std::path::absolute(dir).ok()?;
+    if !full.components().any(|c| c == std::path::Component::ParentDir) {
+        return Some(full);
+    }
+    crate::file_access::check_write(&full).ok()?;
+    std::fs::canonicalize(full).ok()
+}
+
+/// Best-effort removal of a folder this process has just created, only while it is empty.
+fn remove_empty_dir(dir: &str) {
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// Create the folder `dir`, but not its parents, inside the automation write root when there is one.
@@ -1870,25 +2373,47 @@ pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str, opt
             written += 1;
             continue;
         }
-        // The name is taken by creating the file, so whatever entry already has it (a link
-        // to elsewhere included) is left alone rather than written through. An occupied name is
-        // taken whatever it is (a link whose target is outside the write root too): it is only
-        // looked at, never resolved, so the root check does not stop the search for a free name.
-        // The folder itself was checked above.
-        let (mut file, path) = loop {
-            let path = clip_file(dir, &stem, ext, &mut names, |p| std::fs::symlink_metadata(p).is_ok())?;
-            crate::file_access::check_write(&path).map_err(EngineError::Io)?;
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(f) => break (f, path),
-                // taken since it was looked at: `names` has it now, so the next name is tried
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(EngineError::Io(format!("{}: {err}", path.display()))),
-            }
-        };
+        let (mut file, path) = create_clip_file(dir, &stem, ext, &mut names, false)?;
         std::io::Write::write_all(&mut file, &bytes).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
         written += 1;
     }
     Ok((written, clipped))
+}
+
+/// Best-effort removal of files this process has just created, after a failed export.
+fn remove_created(files: &[PathBuf]) {
+    for file in files {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// Create the next free `<stem>.<ext>` in `dir`.
+/// A `private` file is created readable by its owner only (whatever the umask allows of that), for a
+/// caller that then gives it the access it should have before writing to it.
+fn create_clip_file(dir: &str, stem: &str, ext: &str, names: &mut ClipNames, private: bool) -> Result<(std::fs::File, PathBuf)> {
+    // The name is taken by creating the file, so whatever entry already has it (a link
+    // to elsewhere included) is left alone rather than written through. An occupied name is
+    // taken whatever it is (a link whose target is outside the write root too): it is only
+    // looked at, never resolved, so the root check does not stop the search for a free name.
+    // The folder itself was checked above.
+    loop {
+        let path = clip_file(dir, stem, ext, names, |p| std::fs::symlink_metadata(p).is_ok())?;
+        crate::file_access::check_write(&path).map_err(EngineError::Io)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, PRIVATE_FILE_MODE);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        match options.open(&path) {
+            Ok(f) => return Ok((f, path)),
+            // taken since it was looked at: `names` has it now, so the next name is tried
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(EngineError::Io(format!("{}: {err}", path.display()))),
+        }
+    }
 }
 
 /// The files an export has named so far, and for each name the suffix to try next, so a run of
@@ -2122,6 +2647,20 @@ fn replace_with(tmp: &Path, file: &Path, written: std::io::Result<()>) -> Result
         return Err(EngineError::Io(format!("{}: {err}", file.display())));
     }
     sync_dir(file.parent().unwrap_or(Path::new("")));
+    Ok(())
+}
+
+/// Persist export directory entries, including the parent entry for a newly created directory.
+#[cfg(unix)]
+fn sync_export_dir(dir: &Path, created: bool) -> Result<()> {
+    let sync = |path: &Path| {
+        crate::file_access::check_write(path).map_err(EngineError::Io)?;
+        std::fs::File::open(path).and_then(|d| d.sync_all()).map_err(|e| EngineError::Io(format!("{}: {e}", path.display())))
+    };
+    sync(dir)?;
+    if created {
+        sync(dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+    }
     Ok(())
 }
 
@@ -2384,6 +2923,7 @@ pub fn replaces(e: &Engine, command: &str, file: &Path) -> bool {
         | "file.send_to_sibelius"
         | "file.print_score"
         | "file.export_clip_groups"
+        | "file.export_aaf"
         | "track.save_preset" => file.is_file(),
         _ => false,
     }
@@ -2874,6 +3414,52 @@ pub fn set_deliver(h: DeliverHook) {
     let _ = DELIVER.set(h);
 }
 
+/// The file [`write_file`] writes for `path`, once the write roots allow it: an existing symlink
+/// is followed, and a dangling link is refused even without automation roots.
+pub(crate) fn written_path(path: &str) -> Result<PathBuf> {
+    let named = Path::new(path);
+    let (path, followed) = match std::fs::symlink_metadata(named) {
+        Ok(m) if m.file_type().is_symlink() => (std::fs::canonicalize(named).map_err(|err| EngineError::Io(format!("{path}: {err}")))?, true),
+        Ok(_) => (named.to_path_buf(), false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (named.to_path_buf(), false),
+        Err(err) => return Err(EngineError::Io(format!("{path}: {err}"))),
+    };
+    // A followed link's real path: on a mapped drive that names the share, which the local scope
+    // allows from here.
+    if followed {
+        crate::file_access::check_write_canonical(&path).map_err(EngineError::Io)?;
+    } else {
+        crate::file_access::check_write(&path).map_err(EngineError::Io)?;
+    }
+    Ok(path)
+}
+
+/// The permission bits [`write_new_file`] creates a file with: readable by its owner only.
+#[cfg(unix)]
+const PRIVATE_FILE_MODE: u32 = 0o600;
+
+/// Writes `bytes` to `path` only while nothing is there, so a file that appeared after the
+/// caller checked is never replaced. The browser has no files to protect: it delivers a download.
+/// `prepare` runs on the new file before anything is written to it.
+pub(crate) fn write_new_file(path: &str, bytes: &[u8], prepare: impl FnOnce(&std::fs::File) -> std::io::Result<()>) -> Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        return write_file(path, bytes);
+    }
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    let err = |err: std::io::Error| EngineError::Io(format!("{path}: {err}"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, PRIVATE_FILE_MODE);
+    let mut file = options.open(path).map_err(err)?;
+    if let Err(error) = prepare(&file).and_then(|()| std::io::Write::write_all(&mut file, bytes)).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err(error));
+    }
+    Ok(())
+}
+
 /// Delete the file at `path`, which must be inside the automation write root when there is one.
 /// Errors name the file.
 pub(crate) fn remove_file(path: &Path) -> Result<()> {
@@ -2927,21 +3513,7 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
         return deliver(name, bytes).map_err(EngineError::Io);
     }
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
-    // Follow existing symlinks, and refuse dangling links even without automation roots.
-    let named = Path::new(path);
-    let (path, followed) = match std::fs::symlink_metadata(named) {
-        Ok(m) if m.file_type().is_symlink() => (std::fs::canonicalize(named).map_err(|err| EngineError::Io(format!("{path}: {err}")))?, true),
-        Ok(_) => (named.to_path_buf(), false),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (named.to_path_buf(), false),
-        Err(err) => return Err(EngineError::Io(format!("{path}: {err}"))),
-    };
-    // A followed link's real path: on a mapped drive that names the share, which the local scope
-    // allows from here.
-    if followed {
-        crate::file_access::check_write_canonical(&path).map_err(EngineError::Io)?;
-    } else {
-        crate::file_access::check_write(&path).map_err(EngineError::Io)?;
-    }
+    let path = written_path(path)?;
     let metadata = match std::fs::metadata(&path) {
         Ok(m) if m.is_file() => Some(m),
         Ok(_) => return Err(EngineError::Io(format!("{}: not a regular file", path.display()))),
