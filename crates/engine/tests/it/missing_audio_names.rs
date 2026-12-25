@@ -3,6 +3,7 @@
 
 use craft_audio::AudioBuffer;
 use serde_json::json;
+#[cfg(unix)]
 use soundcraft_engine::file_access::{AutomationRoots, confine};
 use soundcraft_engine::{Engine, io};
 use soundcraft_model::{ChannelFormat, FileFormat, TrackKind};
