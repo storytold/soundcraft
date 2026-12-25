@@ -29,18 +29,18 @@ use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::*;
 use clap_sys::ext::audio_ports::*;
 use clap_sys::ext::gui::*;
-use clap_sys::ext::state::*;
-use clap_sys::stream::*;
 use clap_sys::ext::latency::*;
 use clap_sys::ext::log::*;
 use clap_sys::ext::note_ports::*;
 use clap_sys::ext::params::*;
 use clap_sys::ext::render::*;
+use clap_sys::ext::state::*;
 use clap_sys::factory::plugin_factory::*;
 use clap_sys::host::clap_host;
 use clap_sys::id::clap_id;
 use clap_sys::plugin::*;
 use clap_sys::process::*;
+use clap_sys::stream::*;
 use clap_sys::version::CLAP_VERSION;
 use std::ffi::{CStr, c_char, c_void};
 
@@ -140,6 +140,8 @@ struct Fx {
     gui_created: bool,
     /// The thread that created the GUI (the host's main thread).
     gui_thread: Option<std::thread::ThreadId>,
+    /// The thread that made it, which must also destroy it.
+    made_on: std::thread::ThreadId,
     gui_visible: bool,
     gui_edit_pending: bool,
     /// `clap.render` set the offline mode (wide fixtures only).
@@ -174,6 +176,11 @@ unsafe extern "C" fn destroy(p: *const clap_plugin) {
     // A host destroying the plugin off the GUI's thread can't destroy the GUI there (clap.gui is
     // main-thread only), so it may leave it; on the GUI's thread it must destroy it first.
     assert!(!f.gui_created || f.gui_thread != Some(std::thread::current().id()), "plugin destroyed with its GUI alive");
+    let here = if f.made_on == std::thread::current().id() { c"destroyed on its own thread" } else { c"destroyed on another thread" };
+    let log = unsafe { ((*f.host).get_extension.unwrap())(f.host, CLAP_EXT_LOG.as_ptr()) } as *const clap_host_log;
+    if let Some(l) = unsafe { log.as_ref() }.and_then(|l| l.log) {
+        unsafe { l(f.host, CLAP_LOG_INFO, here.as_ptr()) };
+    }
     let data = unsafe { (*p).plugin_data } as *mut Fx;
     drop(unsafe { Box::from_raw(data) });
     #[cfg(windows)]
@@ -251,9 +258,7 @@ fn apply(f: &mut Fx, h: &clap_event_header) {
 
 /// Fill every output channel with `fit` when all ports have the wide layout, else -1.0.
 unsafe fn fill_wide(pr: &clap_process, ports: u32, channels: u32, n: usize, fit: f32) {
-    let fits = |bufs: *const clap_audio_buffer, n: u32| {
-        n == ports && (0..n as usize).all(|i| unsafe { &*bufs.add(i) }.channel_count == channels)
-    };
+    let fits = |bufs: *const clap_audio_buffer, n: u32| n == ports && (0..n as usize).all(|i| unsafe { &*bufs.add(i) }.channel_count == channels);
     let ok = fits(pr.audio_inputs, pr.audio_inputs_count) && fits(pr.audio_outputs, pr.audio_outputs_count);
     if pr.audio_outputs_count > 0 {
         let out = unsafe { &*pr.audio_outputs };
@@ -747,6 +752,7 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         processing: false,
         gui_created: false,
         gui_thread: None,
+        made_on: std::thread::current().id(),
         gui_visible: false,
         gui_edit_pending: false,
         offline: false,
@@ -787,7 +793,20 @@ mod window {
     #[link(name = "user32")]
     unsafe extern "system" {
         #[rustfmt::skip]
-        fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: Handle, menu: Handle, instance: Handle, param: Handle) -> Handle;
+        fn CreateWindowExW(
+            ex: u32,
+            class: *const u16,
+            title: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: Handle,
+            menu: Handle,
+            instance: Handle,
+            param: Handle,
+        ) -> Handle;
         fn CallWindowProcW(old: isize, window: Handle, message: u32, w: usize, l: isize) -> isize;
         fn SetWindowLongPtrW(window: Handle, index: i32, value: isize) -> isize;
         fn PostMessageW(window: Handle, message: u32, w: usize, l: isize) -> i32;
