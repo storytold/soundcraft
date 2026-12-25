@@ -77,9 +77,6 @@ voice can play back a little after the click. Write down whether it sounds late.
 **Waits on [#2829](https://github.com/storytold/soundcraft/pull/2829)**: until then the new clip can sit
 a tiny bit early.
 
-If Record does nothing here, check that **Options › Punch Recording** is ticked.
-[#1912](https://github.com/storytold/soundcraft/pull/1912) makes this test need it.
-
 ## 4. Pre-roll and post-roll
 
 Turn on **Options › Pre/Post-Roll**. In a new session both are 2 seconds, which is one bar here. To see
