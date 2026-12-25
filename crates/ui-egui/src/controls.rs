@@ -150,24 +150,18 @@ pub struct Action {
     label: WidgetText,
     selected: Option<bool>,
     fill: Option<Color32>,
-    truncate: bool,
     minimum: Vec2,
     key: Option<WidgetText>,
     small: bool,
-
     frame: bool,
 }
 
 impl Action {
     pub fn new(label: impl Into<WidgetText>) -> Self {
-        Self { label: label.into(), selected: None, fill: None, truncate: false, minimum: Vec2::ZERO, key: None, small: false, frame: true }
+        Self { label: label.into(), selected: None, fill: None, minimum: Vec2::ZERO, key: None, small: false, frame: true }
     }
     pub fn choice(selected: bool, label: impl Into<WidgetText>) -> Self {
         Self { selected: Some(selected), ..Self::new(label) }
-    }
-    pub fn truncate(mut self) -> Self {
-        self.truncate = true;
-        self
     }
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = Some(selected);
@@ -220,7 +214,7 @@ impl Widget for Action {
                 ui.painter().layout_no_wrap(k.text().to_owned(), TextStyle::Button.resolve(ui.style()), ui.visuals().weak_text_color()).size().x
                     + 2. * ui.spacing().item_spacing.x;
         }
-        if self.truncate || ui.wrap_mode() == TextWrapMode::Truncate {
+        if ui.wrap_mode() == TextWrapMode::Truncate {
             size.x = size.x.min(ui.available_width());
         }
         let (auto, rect) = ui.allocate_space(size.max(self.minimum));
