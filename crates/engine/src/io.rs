@@ -1539,6 +1539,21 @@ mod bounce_publication_tests {
         std::fs::hard_link(dir.join("other"), &backup).unwrap();
         assert!(check_in_place_target(&path).is_err());
         std::fs::remove_file(&backup).unwrap();
+        // A copy that others may write is not the private one a save kept, unless they may write the file
+        // too, as on a volume that reports one mode for every file.
+        let mode = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(&path, 0o600);
+        std::fs::write(&backup, &record).unwrap();
+        for others in [0o620, 0o602] {
+            mode(&backup, others);
+            assert!(check_in_place_target(&path).is_err());
+            assert!(recover_interrupted_save(&path).is_err());
+        }
+        assert_eq!(std::fs::read(&backup).unwrap(), record);
+        mode(&path, 0o666);
+        mode(&backup, 0o666);
+        check_in_place_target(&path).unwrap();
+        std::fs::remove_file(&backup).unwrap();
         // Written but not read: the writer opens the file for both.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
         if std::fs::File::open(&path).is_err() {
@@ -1546,6 +1561,17 @@ mod bounce_publication_tests {
         }
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"the old group");
+    }
+
+    /// Asking beforehand whether a file can be replaced leaves it as it was, with nothing beside it.
+    #[test]
+    fn the_export_check_leaves_nothing_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("drums.scgrp");
+        std::fs::write(&path, "the old group").unwrap();
+        check_export_target(path.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"the old group");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -2922,7 +2948,7 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
 }
 
 /// Whether [`write_file`] could write to `path` now, for an export that writes other files first: refused here, it
-/// leaves none of them behind. Changes nothing.
+/// leaves none of them behind. Leaves `path` as it is, and nothing beside it.
 pub(crate) fn check_export_target(path: &str) -> Result<()> {
     if cfg!(target_arch = "wasm32") {
         return Ok(());
@@ -2930,47 +2956,26 @@ pub(crate) fn check_export_target(path: &str) -> Result<()> {
     let (path, replaced) = export_target(path)?;
     if replaced.is_some() {
         // Where a file is replaced in place, what that refuses is checked: it needs the file open for
-        // reading and writing, and a copy an interrupted save left beside it to be a readable one.
+        // reading and writing, and a copy an interrupted save left beside it to be one that save kept.
         #[cfg(all(unix, not(target_os = "linux")))]
         check_in_place_target(&path)?;
         #[cfg(not(all(unix, not(target_os = "linux"))))]
         let held = Held::open(&path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
-        // Linux puts a new file in its place, which must be able to take the old one's owner and group.
+        // Linux puts a new file in its place, which must be able to take what the old one has. That is tried
+        // on one, made as the writer makes its own and removed again: whether an owner, group or access list
+        // can be given depends on the folder and the volume as much as on the account.
         #[cfg(target_os = "linux")]
-        check_owner_and_group_kept(&path, &held.0)?;
+        {
+            let (tmp, new) = new_beside(&path)?;
+            let kept = keep_permissions(&new, &path, Some(&held));
+            drop(new);
+            let _ = std::fs::remove_file(&tmp);
+            kept.map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
+        }
         #[cfg(not(unix))]
         let _ = held;
     }
     Ok(())
-}
-
-/// Whether [`keep_permissions`] can give the new file that replaces `file` the owner and group of
-/// the old one, `held`, as it found it: what it refuses is refused here, before an export writes
-/// anything. The new file is made by the account SoundCraft runs as, with that account's group, or
-/// the folder's where the folder hands its group down. Only root gives a file to another account or
-/// group; any account may give its own file one of its groups. Changes nothing.
-#[cfg(target_os = "linux")]
-fn check_owner_and_group_kept(file: &Path, held: &std::fs::Metadata) -> Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
-    let refused = |why: &str| EngineError::Io(format!("{}: {why}", file.display()));
-    let user = rustix::process::geteuid();
-    if held.uid() != user.as_raw() && !user.is_root() {
-        return Err(refused(OWNER_NOT_KEPT));
-    }
-    if held.mode() & 0o070 == 0 || user.is_root() {
-        return Ok(());
-    }
-    let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let folder = std::fs::metadata(folder).map_err(|err| refused(&err.to_string()))?;
-    let made_with = if folder.mode() & 0o2000 != 0 { folder.gid() } else { rustix::process::getegid().as_raw() };
-    if held.gid() == made_with {
-        return Ok(());
-    }
-    let groups = rustix::process::getgroups().map_err(|err| refused(&std::io::Error::from(err).to_string()))?;
-    if groups.iter().any(|group| group.as_raw() == held.gid()) {
-        return Ok(());
-    }
-    Err(refused(GROUP_NOT_KEPT))
 }
 
 /// Why [`keep_permissions`] refuses to replace a file of another account.
@@ -3075,10 +3080,24 @@ fn replace_resolved(
     if replaced.is_none() {
         discard_saving_copy(file)?;
     }
+    let (tmp, mut f) = new_beside(file)?;
+    // If the old file's permissions can't be given to the new one, the old file is kept.
+    let kept = keep_permissions(&f, file, held.as_ref());
+    let written = kept.and_then(|()| write(&mut f, bytes)).and_then(|()| f.sync_all());
+    drop(f);
+    let written = written.and_then(|()| held.as_ref().map_or_else(|| still_free(file), |held| held.unchanged(file)));
+    swap_in(&tmp, file, written, replaced.is_some())?;
+    // The file a copy beside it guarded has just been replaced by another. The new file is in place, so a
+    // copy that can't be removed doesn't make this save a failure; a later save or load settles it.
+    let _ = discard_saving_copy(file);
+    Ok(())
+}
+
+/// Makes the file that is written beside `file` to take its place, under the first of [`temp_names`]
+/// nothing holds yet: an entry already there, even a link, is never opened or removed.
+fn new_beside(file: &Path) -> Result<(PathBuf, std::fs::File)> {
     for tmp in temp_names(file) {
         crate::file_access::check_write(&tmp).map_err(EngineError::Io)?;
-        // Only a name nothing holds yet is used; an entry already there, even a link, is never
-        // opened or removed. Only the file this save made is cleaned up.
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         // The file being replaced may be private: the new one starts private and only takes the
@@ -3089,21 +3108,11 @@ fn replace_resolved(
         // is written.
         #[cfg(windows)]
         std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
-        let mut f = match options.open(&tmp) {
-            Ok(f) => f,
-            Err(err) if matches!(err.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied) && tmp.exists() => continue,
+        match options.open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(err) if matches!(err.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied) && tmp.exists() => {}
             Err(err) => return Err(EngineError::Io(format!("{}: {err}", tmp.display()))),
-        };
-        // If the old file's permissions can't be given to the new one, the old file is kept.
-        let kept = keep_permissions(&f, file, held.as_ref());
-        let written = kept.and_then(|()| write(&mut f, bytes)).and_then(|()| f.sync_all());
-        drop(f);
-        let written = written.and_then(|()| held.as_ref().map_or_else(|| still_free(file), |held| held.unchanged(file)));
-        swap_in(&tmp, file, written, replaced.is_some())?;
-        // The file a copy beside it guarded has just been replaced by another. The new file is in place, so a
-        // copy that can't be removed doesn't make this save a failure; a later save or load settles it.
-        let _ = discard_saving_copy(file);
-        return Ok(());
+        }
     }
     Err(EngineError::Io(format!("{}: no free name to write the new file through", file.display())))
 }
@@ -3441,9 +3450,10 @@ fn open_in_place(file: &Path) -> std::io::Result<std::fs::File> {
 /// puts back or removes.
 #[cfg(all(unix, any(test, not(target_os = "linux"))))]
 fn check_in_place_target(file: &Path) -> Result<()> {
-    open_in_place(file).map_err(|err| EngineError::Io(format!("{}: {err}", file.display())))?;
+    let failed = |err: std::io::Error| EngineError::Io(format!("{}: {err}", file.display()));
+    let target = open_in_place(file).and_then(|f| f.metadata()).map_err(failed)?;
     let backup = saving_backup(file);
-    if let Some(record) = saving_copy_record(&backup)?
+    if let Some(record) = saving_copy_record(&backup, &target)?
         && decode_saving_copy(&record).is_none()
     {
         return Err(EngineError::Io(format!("{}: {NOT_A_SAVING_COPY}", backup.display())));
@@ -3638,11 +3648,12 @@ fn discard_saving_copy(_file: &Path) -> Result<()> {
 #[cfg(unix)]
 const NOT_A_SAVING_COPY: &str = "not a copy this SoundCraft kept while saving; move it away to save again";
 
-/// What is in the file `backup`, a copy's name: `None` when nothing is there. Refused, as a save is,
-/// when it is not a single regular file of the account SoundCraft runs as that this user may read.
-/// Changes nothing.
+/// What is in the file `backup`, the name of the copy kept for the file `target`: `None` when nothing
+/// is there. Refused, as a save is, when it is not a single regular file that this user may read, of
+/// the account SoundCraft runs as or of `target`'s owner, that no group or others may write unless
+/// they may write `target` too. Changes nothing.
 #[cfg(unix)]
-fn saving_copy_record(backup: &Path) -> Result<Option<Vec<u8>>> {
+fn saving_copy_record(backup: &Path, target: &std::fs::Metadata) -> Result<Option<Vec<u8>>> {
     use std::os::unix::fs::MetadataExt as _;
     let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", backup.display()));
     let held = match std::fs::symlink_metadata(backup) {
@@ -3654,9 +3665,14 @@ fn saving_copy_record(backup: &Path) -> Result<Option<Vec<u8>>> {
     if !held.is_file() || held.nlink() > 1 {
         return Err(failed(&"left by an interrupted save, but not a single regular file; move it away to save again"));
     }
-    // A save makes its copy as the account SoundCraft runs as; one of another account is not its copy.
-    if held.uid() != rustix::process::geteuid().as_raw() {
+    // A save makes its copy private, as the account SoundCraft runs as, so that nobody else chooses what is
+    // written back. The file's owner can write the file anyway, and some volumes report one owner and mode
+    // for every file, whoever made it.
+    if held.uid() != rustix::process::geteuid().as_raw() && held.uid() != target.uid() {
         return Err(failed(&"left by an interrupted save, but not by this account; move it away to save again"));
+    }
+    if held.mode() & !target.mode() & 0o022 != 0 || (held.mode() & 0o020 != 0 && held.gid() != target.gid()) {
+        return Err(failed(&"left by an interrupted save, but others may have changed it; move it away to save again"));
     }
     crate::file_access::check_read(backup).map_err(EngineError::Io)?;
     std::fs::read(backup).map(Some).map_err(|err| failed(&err))
@@ -3672,7 +3688,8 @@ fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> 
     use std::os::unix::fs::MetadataExt as _;
     let backup = saving_backup(file);
     let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", backup.display()));
-    let Some(record) = saving_copy_record(&backup)? else { return Ok(()) };
+    let now = target.metadata().map_err(|err| failed(&err))?;
+    let Some(record) = saving_copy_record(&backup, &now)? else { return Ok(()) };
     let Some((dev, ino, old, new)) = decode_saving_copy(&record) else {
         return Err(failed(&NOT_A_SAVING_COPY));
     };
@@ -3681,7 +3698,6 @@ fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> 
         sync_dir(file.parent().unwrap_or(Path::new("")));
         Ok(())
     };
-    let now = target.metadata().map_err(|err| failed(&err))?;
     // Since replaced by another file (deleted and saved again, or saved over by rename): the copy
     // guards nothing now.
     if (now.dev(), now.ino()) != (dev, ino) {
