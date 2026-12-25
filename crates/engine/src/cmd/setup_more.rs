@@ -655,13 +655,17 @@ fn midi_inputs(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Brings the groups of `other` that still link two or more of the tracks that came along (`here`: the new track of each
 /// donor id, every copy of it when a script picked a track more than once). A name or letter a group here already has
-/// gives way, as for a duplicate, and so does a letter that isn't a to z.
+/// gives way, as for a duplicate, and so does a letter that isn't a to z. One that has to move takes no letter another
+/// of them keeps.
 fn import_groups(s: &mut Session, other: &Session, came: impl Iterator<Item = (u64, TrackId)>) {
-    use super::track::{free_group_letter, groups_suspended, suspended_flag};
+    use super::track::{groups_suspended, suspended_flag};
     let mut here: std::collections::BTreeMap<u64, Vec<TrackId>> = Default::default();
     for (donor, id) in came {
         here.entry(donor).or_default().push(id);
     }
+    // Every group that keeps its letter claims it before any other group is given one.
+    let mut taken: std::collections::BTreeSet<char> = s.groups.iter().map(|g| g.letter).collect();
+    let mut coming = Vec::new();
     for group in &other.groups {
         let mut members: Vec<TrackId> = Vec::new();
         for track in group.members.iter().filter_map(|t| here.get(&t.0)).flatten() {
@@ -674,13 +678,11 @@ fn import_groups(s: &mut Session, other: &Session, came: impl Iterator<Item = (u
             continue;
         }
         // A damaged file can hold any character: kept, such letters would never run out.
-        let held = |groups: &[Group], c: char| groups.iter().any(|g| g.letter == c);
-        let free = if group.letter.is_ascii_lowercase() && !held(&s.groups, group.letter) {
-            Some(group.letter)
-        } else {
-            // One that has to move leaves the letters of the file's other groups to them, where it can.
-            ('a'..='z').find(|c| !held(&s.groups, *c) && !held(&other.groups, *c)).or_else(|| free_group_letter(s))
-        };
+        let kept = (group.letter.is_ascii_lowercase() && taken.insert(group.letter)).then_some(group.letter);
+        coming.push((group, members, kept));
+    }
+    for (group, members, kept) in coming {
+        let free = kept.or_else(|| ('a'..='z').find(|c| taken.insert(*c)));
         // Out of letters, a group shares the last one, as a new group does, and names may repeat too: looking for a free
         // one among any number of groups in a file could take minutes.
         let name = if free.is_some() && s.groups.iter().any(|g| g.name == group.name) {
@@ -1270,6 +1272,31 @@ mod tests {
         e.execute("file.import_session_data", &json!({"path": path})).unwrap();
         let groups: Vec<_> = e.session().groups.iter().map(|g| (g.name.as_str(), g.letter)).collect();
         assert_eq!(groups, [("Mine", 'a'), ("Drums", 'd'), ("Low", 'b'), ("Music", 'c')]);
+    }
+
+    /// Nor does it where the file uses every letter, whether its other groups come along or not.
+    #[test]
+    fn import_session_data_keeps_free_group_letters_of_a_file_that_uses_them_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = crate::demo::demo_engine();
+        donor.session_mut().groups.clear();
+        for c in 'a'..='z' {
+            let tracks = if c <= 'b' { ["Kick", "Snare"] } else { ["Keys", "Pad"] };
+            donor.execute("track.group", &json!({"name": c.to_string(), "tracks": tracks})).unwrap();
+        }
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"count": 2})).unwrap();
+        e.execute("track.group", &json!({"name": "Mine", "tracks": "all"})).unwrap();
+        let letters = |e: &Engine| e.session().groups.iter().map(|g| g.letter).collect::<String>();
+
+        e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Kick", "Snare"]})).unwrap();
+        assert_eq!(letters(&e), "acb");
+        e.execute("edit.undo", &json!({})).unwrap();
+        // All of them make one more group than there are letters: the one that has to move shares the last.
+        e.execute("file.import_session_data", &json!({"path": path})).unwrap();
+        assert_eq!(letters(&e), "azbcdefghijklmnopqrstuvwxyz");
     }
 
     /// A damaged file can hold any character as a group's letter: only a to z come in.
