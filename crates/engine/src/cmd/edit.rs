@@ -31,7 +31,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste",
             ["Edit"],
             Some("Cmd+V"),
-            "{tracks?, at?} → {pasted: clips, skipped_lanes: automation left out because the plugin on that track doesn't let the parameter be automated}",
+            "{tracks?, at?} → {pasted: clips, skipped_lanes: automation left out because the plugin on that track doesn't let the parameter be automated, or is switched off after a crash and has no automation for it yet}",
             has_clipboard,
             paste
         ),
@@ -556,7 +556,7 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         if cb.automation_only {
             for l in cb.automation.get(i).into_iter().flatten().filter(|l| !l.points.is_empty()) {
                 let Some(tr) = s.track_mut(*t) else { continue };
-                if super::not_automatable(tr, &l.param).is_some() {
+                if super::takes_no_automation(tr, &l.param) {
                     skipped_lanes += 1;
                     continue;
                 }
@@ -570,7 +570,7 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         let from = if curve { &cb.automation_curves } else { &cb.automation };
         if follow && let Some(lanes) = from.get(i) {
             for l in lanes.iter().filter(|l| !l.points.is_empty()) {
-                if s.track(*t).is_some_and(|tr| super::not_automatable(tr, &l.param).is_some()) {
+                if s.track(*t).is_some_and(|tr| super::takes_no_automation(tr, &l.param)) {
                     // A curve covers every lane with any breakpoint; only a lane with a breakpoint
                     // inside the copied range had automation to leave out.
                     let inside = cb.automation.get(i).is_some_and(|a| a.iter().any(|m| m.param == l.param && !m.points.is_empty()));

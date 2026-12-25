@@ -25,6 +25,7 @@ mod slots;
 
 pub(crate) use output::{output_window, toggle_output_window};
 pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
+pub(crate) use plugin_menu::{held_name, held_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{free_bus_name, input_name, output_available, output_name, route_popup};

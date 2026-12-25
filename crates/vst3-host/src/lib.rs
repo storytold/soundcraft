@@ -79,8 +79,7 @@ use std::sync::mpsc::Receiver;
 pub const ID_PREFIX: &str = "vst3:";
 
 /// The format's name in plugin activity notes.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) const FORMAT: &str = "VST3";
+pub const FORMAT: &str = "VST3";
 
 /// The factory class category of audio processors (the only classes SoundCraft lists).
 pub const AUDIO_MODULE_CLASS: &str = "Audio Module Class";
@@ -213,6 +212,9 @@ mod api {
     pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         registry::plugin_info(id)
     }
+    pub fn held_name(id: &str) -> Option<String> {
+        registry::held_name(id)
+    }
     pub fn mono_to_stereo(id: &str) -> bool {
         registry::mono_to_stereo(id)
     }
@@ -298,6 +300,9 @@ mod api {
         Err(Vst3Error::Unsupported)
     }
     pub fn plugin_info(_id: &str) -> Option<&'static PluginInfo> {
+        None
+    }
+    pub fn held_name(_id: &str) -> Option<String> {
         None
     }
     pub fn mono_to_stereo(_id: &str) -> bool {
@@ -533,6 +538,12 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
 /// to read its parameters; the result is cached (and leaked, see the crate docs).
 pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     api::plugin_info(id)
+}
+
+/// The name of this plugin while it is kept switched off because an earlier run ended inside it
+/// (`soundcraft_dsp::plugin_activity::hold`).
+pub fn held_name(id: &str) -> Option<String> {
+    api::held_name(id)
 }
 
 /// Whether a `vst3:<class id>` plugin turns a mono input into a stereo output. Learned with its

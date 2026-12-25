@@ -315,6 +315,14 @@ pub(crate) fn not_automatable<'a>(track: &soundcraft_model::Track, param: &'a so
     (!info.param(param)?.automatable).then_some((info.name, param.as_str()))
 }
 
+/// Whether automation of `param` that comes from another track can't go on `track`: the plug-in there marks the
+/// parameter as not automatable, or it is kept switched off and nothing is automated there yet. A lane holds its first
+/// and last value, so the new one would need the value the parameter stands at, which isn't known then.
+pub(crate) fn takes_no_automation(track: &soundcraft_model::Track, param: &soundcraft_model::AutoParam) -> bool {
+    let empty = || track.lane(param).is_none_or(|l| l.points.is_empty());
+    not_automatable(track, param).is_some() || (empty() && clap::held_lane(track, param).is_some())
+}
+
 pub fn f64_or(p: &Value, key: &str, d: f64) -> f64 {
     p.get(key).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(d)
 }

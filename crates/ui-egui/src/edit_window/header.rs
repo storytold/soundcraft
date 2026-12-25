@@ -518,10 +518,13 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
             crate::plugin_browser::drop_target(app, ui, &resp, target);
             if track.kind == TrackKind::Instrument {
                 let instrument = track.instrument.as_ref();
-                let name = instrument.map_or_else(|| crate::localization::text("no instrument"), crate::mix_window::shown_name);
+                let held = instrument.and_then(|i| crate::mix_window::held_name(&i.plugin));
+                let shown = held.as_deref().or_else(|| instrument.map(crate::mix_window::shown_name));
+                let name = shown.unwrap_or_else(|| crate::localization::text("no instrument"));
                 ui.painter().with_clip_rect(field).text(pos2(field.min.x + 5.0, field.center().y), Align2::LEFT_CENTER, name, bold(10.0), t.text);
                 let tip = crate::localization::text("Instrument");
-                let tip = instrument.map_or_else(|| tip.into(), |plugin| format!("{tip}: {}", crate::mix_window::full_name(plugin)));
+                let full = held.as_deref().or_else(|| instrument.map(crate::mix_window::full_name));
+                let tip = full.map_or_else(|| tip.into(), |name| format!("{tip}: {name}"));
                 egui::Popup::menu(&resp.on_hover_text(tip))
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| crate::mix_window::instrument_menu(app, ui, id));

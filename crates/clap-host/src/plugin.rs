@@ -475,6 +475,7 @@ impl Plugin for ClapPlugin {
             if !self.inst.state().callback.load(Ordering::Relaxed) {
                 break;
             }
+            let _activity = note(crate::FORMAT, self.info.name, Action::Callback);
             self.inst.service_callback();
         }
         if self.inst.state().restart.swap(false, Ordering::Relaxed) {
@@ -609,7 +610,7 @@ impl PluginEditor for ClapEditor {
 
     fn open(&mut self) -> Result<(), String> {
         // Edits reported before the editor opened are stale.
-        let _ = self.link.idle();
+        let _ = self.link.idle(self.info.name);
         let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
         self.link.open(self.info.name)
     }
@@ -631,7 +632,7 @@ impl PluginEditor for ClapEditor {
     }
 
     fn idle(&mut self) -> Vec<(String, f32)> {
-        let raw = self.link.idle();
+        let raw = self.link.idle(self.info.name);
         // What a plugin without an editor reports (a meter, say) is no edit of the user's.
         if !self.window {
             return Vec::new();

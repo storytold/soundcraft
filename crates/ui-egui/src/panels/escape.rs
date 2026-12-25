@@ -32,7 +32,7 @@ pub(crate) fn begin(app: &SoundApp, ctx: &Context) {
     let pressed_anew = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. });
     let repeat = last.held && !ctx.input(|i| i.raw.events.iter().any(pressed_anew));
     // The notice of a crash closes on Escape too, and is drawn after these windows.
-    let on_top = !app.plugin_crash_notices.is_empty() || crate::framework::overlay_open(app, ctx);
+    let on_top = crate::dialogs::plugin_crash::asking(app) || crate::framework::overlay_open(app, ctx);
     let taken = last.busy || last.dragging || repeat || ctx.dragged_id().is_some() || on_top;
     let target = if !taken && crate::framework::escape_pressed(ctx) { topmost(ctx, &last.layers) } else { None };
     ctx.data_mut(|d| d.insert_temp(state_id(), State { target, ..State::default() }));

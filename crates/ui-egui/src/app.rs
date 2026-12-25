@@ -87,6 +87,8 @@ impl SoundApp {
             autosaved_rev: 0,
             leftovers: Vec::new(),
             plugin_crash_notices: Vec::new(),
+            playback_crash: None,
+            playback_noted: (false, 0, 0),
             open_after_crash_notice: Vec::new(),
             panic_rev: 0,
             autosave_failure_heard: false,
@@ -167,6 +169,7 @@ impl SoundApp {
             held_auditions: Vec::new(),
             shown_plugin_windows: Vec::new(),
             last_gen_count: 0,
+            last_releases: soundcraft_dsp::plugin_activity::releases(),
             fonts_ready: false,
             fonts_installed: false,
             system_fonts: true,
@@ -408,8 +411,11 @@ impl SoundApp {
         self.watch_signal();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
+        self.note_playback(false);
         // A state given again unchanged moves only the generations, which the player must have too.
-        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
+        let releases = soundcraft_dsp::plugin_activity::releases();
+        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count || releases != self.last_releases {
+            self.last_releases = releases;
             self.update_player_session();
         }
         // After the player has the session as it is now: the plugin states a late output takes
@@ -581,6 +587,7 @@ impl SoundApp {
         if !self.native_menu_bar {
             menus::menu_bar(self, ui);
         }
+        plugin_crash::strip(self, ui);
         // Here and not in the Edit window, which isn't drawn while the Mix window is shown.
         crate::waveform::sweep(&ctx);
         // With the Mix window in its own native window, the main window keeps Edit.
@@ -604,7 +611,7 @@ impl SoundApp {
             mix_window::show_separate(self, &ctx);
         }
         let over_notice = self.dialogs.open.is_some() || self.ui.show_preferences || self.ui.show_search;
-        let window_open = self.dialogs.open.is_some() || self.ui.show_preferences || !self.plugin_crash_notices.is_empty();
+        let window_open = self.dialogs.open.is_some() || self.ui.show_preferences || plugin_crash::asking(self);
         panels::floating(self, &ctx);
         windows::show(self, &ctx);
         preferences::show(self, &ctx);

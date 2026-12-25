@@ -12,6 +12,7 @@ use crate::plugin_catalog::{self, Format, Kind, Known, Mark, PluginEntry, SetOut
 use crate::plugin_scan::{PluginScanResult, ScanMode};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_dsp::plugin_activity;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -119,24 +120,73 @@ pub fn specs() -> Vec<CommandSpec> {
             "Plugins Active At Last Crash",
             [],
             None,
-            "{} → {plugins: [{plugin, format, action: load|set_up|restore_state|save_state|open_window|close_window}]} — what plugins were being asked to do when an earlier run of the desktop app ended without quitting, found when this one started; empty after a normal exit, in the command-line tools, when the app runs without saved settings, and for a crash in between those actions, which is not noted: while a plugin was only processing audio, or while its window was open and being used; refused under automation roots, since an earlier run may have been on a session outside them",
+            "{} → {plugins: [{plugin, format, action: load|set_up|restore_state|save_state|open_window|close_window|callback, switched_off}], playing, all_switched_off} — what plugins were being asked to do when an earlier run of the desktop app ended without quitting, found when this one started; empty after a normal exit, in the command-line tools, when the app runs without saved settings, and for a crash in between those actions; playing is the name of the session whose audio ran through installed plugins then, null when none did (which plugin it was isn't known, and closing the app by force leaves it too); all_switched_off says that every installed plugin is kept off because of that; what is switched off isn't loaded in this run (plugins.load_again loads it); refused under automation roots, since an earlier run may have been on a session outside them",
             always,
             last_crash
         ),
+        cmd!(
+            query "plugins.load_again",
+            "Load Plugin Again After Crash",
+            [],
+            None,
+            "{plugin?, format?} (as plugins.last_crash gives them; both or neither) — loads a plugin that is switched off in this run because an earlier one ended inside it or during playback, or without them every plugin that is; the open session gets them back with their settings, and they may end the app again → {plugin, format}, or {all: true}; after a crash during playback the session's last one brings every other installed plugin back too, and the reply has both; an error when it isn't switched off; refused under automation roots, since it may end the app with unsaved work",
+            always,
+            |e, p| load_again(e, p)
+        ),
     ]
+}
+
+/// Whether the caller is an agent held to folders, not the person (whose own control channel only refuses network paths).
+fn held_to_folders() -> bool {
+    crate::file_access::current().is_some_and(|roots| !roots.is_local())
 }
 
 /// What plugins were active at an earlier run's crash. That run may have been on a session outside a caller's roots, so
 /// only a caller held to no folders (the person at the keyboard, or on their own `--control` channel) is told; the list
 /// is the whole profile's, not the open session's.
 fn last_crash(e: &mut Engine, _p: &Value) -> Result<Value> {
-    if crate::file_access::current().is_some_and(|roots| !roots.is_local()) {
+    if held_to_folders() {
         return Err(bad(
             "plugins.last_crash",
             "not available under automation roots: it tells what an earlier run was doing, which may have been on a session outside them",
         ));
     }
-    Ok(json!({"plugins": e.plugin_crashes}))
+    let one = |n: &plugin_activity::Note| {
+        let off = plugin_activity::is_held(&n.format, &n.plugin);
+        json!({"plugin": n.plugin, "format": n.format, "action": n.action, "switched_off": off})
+    };
+    Ok(json!({
+        "plugins": e.plugin_crashes.iter().map(one).collect::<Vec<_>>(),
+        "playing": e.crashed_playing,
+        "all_switched_off": plugin_activity::all_held()
+    }))
+}
+
+/// Loads a switched-off plugin again. It may end the app once more, with the person's unsaved work, so an agent held to
+/// folders can't.
+fn load_again(e: &Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "plugins.load_again";
+    if held_to_folders() {
+        return Err(bad(
+            CMD,
+            "not available under automation roots: a plugin that may have ended SoundCraft is only loaded again by the person, with Load It Anyway",
+        ));
+    }
+    if ["plugin", "format"].iter().all(|k| p.get(k).is_none_or(Value::is_null)) {
+        return if plugin_activity::release_all() { Ok(json!({"all": true})) } else { Err(bad(CMD, "no plugin is switched off")) };
+    }
+    let plugin = str_param(p, "plugin").ok_or_else(|| bad(CMD, "`plugin` required"))?;
+    let format = str_param(p, "format").ok_or_else(|| bad(CMD, "`format` required"))?;
+    if !plugin_activity::release(format, plugin) {
+        return Err(bad(CMD, format!("`{plugin}` ({format}) isn't switched off")));
+    }
+    // With the session's last one back, the plugins it doesn't use have no reason to stay off.
+    let all = !super::clap::holds_any(e.session()) && plugin_activity::end_hold_all();
+    let mut reply = json!({"plugin": plugin, "format": format});
+    if all {
+        reply["all"] = json!(true);
+    }
+    Ok(reply)
 }
 
 const FORMATS: [Format; 3] = [Format::Clap, Format::Vst3, Format::Au];
@@ -1822,7 +1872,7 @@ mod tests {
         let mut e =
             Engine { plugin_crashes: vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::Load }], ..Default::default() };
         let told = e.execute("plugins.last_crash", &json!({})).unwrap();
-        assert_eq!(told["plugins"], json!([{"plugin": "Bad Reverb", "format": "VST3", "action": "load"}]));
+        assert_eq!(told["plugins"], json!([{"plugin": "Bad Reverb", "format": "VST3", "action": "load", "switched_off": false}]));
         let own_channel = confine(Some(&AutomationRoots::local()), || e.execute("plugins.last_crash", &json!({})));
         assert_eq!(own_channel.unwrap(), told, "the person's own control channel is told too");
         // Also an agent nobody has given a folder yet.
@@ -1830,6 +1880,11 @@ mod tests {
             let refused = confine(Some(&held), || e.execute("plugins.last_crash", &json!({})));
             let why = refused.expect_err("an agent held to roots isn't told").to_string();
             assert!(why.contains("automation roots") && !why.contains("Bad Reverb"), "{why}");
+            for which in [json!({}), json!({"plugin": "Bad Reverb", "format": "VST3"})] {
+                let refused = confine(Some(&held), || e.execute("plugins.load_again", &which));
+                let why = refused.expect_err("an agent held to roots can't load it again").to_string();
+                assert!(why.contains("automation roots"), "{why}");
+            }
         }
         let _ = std::fs::remove_dir_all(&agent);
     }

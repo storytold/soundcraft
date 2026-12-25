@@ -135,7 +135,7 @@ impl SoundApp {
         let mut result = copy.execute(id, params).map_err(|error| error.to_string());
         match &mut result {
             Ok(reply) => {
-                crate::bounce::explain_what_is_missing(self, reply);
+                crate::bounce::explain_what_is_missing(self, id, reply);
                 self.report_settings_not_saved(id, &unread, reply);
             }
             Err(error) => {

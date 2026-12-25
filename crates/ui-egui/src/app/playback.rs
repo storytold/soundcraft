@@ -125,6 +125,7 @@ impl SoundApp {
         // An insert moved while auditioned and played in the same tick: the session carries the
         // auditions' new slots, as the paired update in `logic` does.
         let auditions = self.audition_changes();
+        self.note_playback(true);
         if let Some(p) = &self.player {
             p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
             // One round for both places: a second call would replace the first one's cues.

@@ -84,8 +84,9 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             );
             let missing: Vec<(&str, &str)> = done.missing_audio.iter().map(|m| (m.audio.as_str(), m.track.as_str())).collect();
             let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();
-            // First, so a narrow window doesn't cut it off.
-            [missing_audio(&missing), failed_plugins(&failed), Some(bounced)].into_iter().flatten().collect::<Vec<_>>().join(" ")
+            let off: Vec<&str> = done.left_out.iter().map(String::as_str).collect();
+            // What is missing comes first, so a narrow window doesn't cut it off.
+            [missing_audio(&missing), failed_plugins(&failed), switched_off(&off), Some(bounced)].into_iter().flatten().collect::<Vec<_>>().join(" ")
         }
         Err(e) => crate::localization::error_text(&e.to_string()),
     };
@@ -199,15 +200,36 @@ fn missing_audio(missing: &[(&str, &str)]) -> Option<String> {
     }
 }
 
-/// Puts what a command's `reply` says is missing from what it rendered on the status line.
-pub(crate) fn explain_what_is_missing(app: &mut SoundApp, reply: &Value) {
+/// The status line about plugins a render went without because they are switched off after a crash.
+fn switched_off(names: &[&str]) -> Option<String> {
+    (!names.is_empty()).then(|| crate::localized_format!("Rendered without {plugins}, switched off after a crash.", plugins = names.join(", ")))
+}
+
+/// The status line about the switched-off plugins that command `id` says it went without, or left alone.
+fn left_out(id: &str, reply: &Value) -> Option<String> {
+    let off: Vec<&str> = reply["left_out"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    match (id, off.as_slice()) {
+        (
+            "automation.write_to_all"
+            | "edit.automation_trim_to_all"
+            | "edit.automation_glide_to_all"
+            | "edit.automation_trim_to_current"
+            | "edit.automation_glide_to_current",
+            [_, ..],
+        ) => Some(crate::localized_format!("The automation of {plugins} stays as it is: switched off after a crash.", plugins = off.join(", "))),
+        (_, off) => switched_off(off),
+    }
+}
+
+/// Puts what `reply` says command `id` went without, or left alone, on the status line.
+pub(crate) fn explain_what_is_missing(app: &mut SoundApp, id: &str, reply: &Value) {
     let listed = |list: &str, name: &str| -> Vec<(&str, &str)> {
         let all = reply[list].as_array().into_iter().flatten();
         all.filter_map(|x| Some((x[name].as_str()?, x["track"].as_str()?))).collect()
     };
     let missing = missing_audio(&listed("missing_audio", "audio"));
     let failed = failed_plugins(&listed("failed_plugins", "plugin"));
-    let status: Vec<String> = [missing, failed].into_iter().flatten().collect();
+    let status: Vec<String> = [missing, failed, left_out(id, reply)].into_iter().flatten().collect();
     if !status.is_empty() {
         app.ui.say(status.join(" "));
     }
