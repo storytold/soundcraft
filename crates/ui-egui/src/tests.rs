@@ -3917,9 +3917,9 @@ fn assert_held_parameter_undo(app: &SoundApp, held: &[String], undo: usize, jour
 }
 
 /// Drags the Kick fader over eight frames, with Mix in the main window or in a native window of its own that may cover
-/// the main one, while a Touch pass plays or while stopped. Returns how many undo steps the drag made and how many
-/// volume points it wrote.
-fn drag_the_kick_fader(separate: bool, covered: bool, play: bool) -> (usize, usize) {
+/// the main one, while a Touch pass plays or while stopped. With `again` it is let go, grabbed again within one frame
+/// and dragged back. Returns how many undo steps that made and how many volume points it wrote.
+fn drag_the_kick_fader(separate: bool, covered: bool, play: bool, again: bool) -> (usize, usize) {
     use egui::{Event, Rect, ViewportId, ViewportInfo, pos2, vec2};
     use std::cell::{Cell, RefCell};
     // The renderer of the native window is a plain function: what it needs and what it finds go through here.
@@ -3999,9 +3999,17 @@ fn drag_the_kick_fader(separate: bool, covered: bool, play: bool) -> (usize, usi
     let start = KICK.get().expect("the Kick fader is on screen").center();
     let (steps, written) = (app.engine.undo_history().len(), points(&app));
     frame(&mut app, vec![Event::PointerMoved(start)]);
-    frame(&mut app, vec![Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame(&mut app, vec![button(start, true)]);
+    let at = |i: usize| start + vec2(0.0, 6.0 * i as f32);
     for i in 1..=8 {
-        frame(&mut app, vec![Event::PointerMoved(start + vec2(0.0, 6.0 * i as f32))]);
+        frame(&mut app, vec![Event::PointerMoved(at(i))]);
+    }
+    if again {
+        frame(&mut app, vec![button(at(8), false), button(at(8), true)]);
+        for i in (0..8).rev() {
+            frame(&mut app, vec![Event::PointerMoved(at(i))]);
+        }
     }
     (app.engine.undo_history().len() - steps, points(&app) - written)
 }
@@ -4012,10 +4020,11 @@ fn drag_the_kick_fader(separate: bool, covered: bool, play: bool) -> (usize, usi
 fn a_fader_dragged_in_the_separate_mix_window_is_one_undo_step_and_writes_touch() {
     for (separate, covered) in [(false, false), (true, false), (true, true)] {
         let what = format!("separate window: {separate}, covering the main one: {covered}");
-        let (steps, points) = drag_the_kick_fader(separate, covered, true);
+        let (steps, points) = drag_the_kick_fader(separate, covered, true, false);
         assert_eq!(steps, 1, "undo steps while playing, {what}");
         assert!(points > 0, "Touch writes the drag, {what}");
-        assert_eq!(drag_the_kick_fader(separate, covered, false), (1, 0), "(undo steps, points) while stopped, {what}");
+        assert_eq!(drag_the_kick_fader(separate, covered, false, false), (1, 0), "(undo steps, points) while stopped, {what}");
+        assert_eq!(drag_the_kick_fader(separate, covered, false, true), (2, 0), "the same for two drags in quick succession, {what}");
     }
 }
 

@@ -70,6 +70,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
             // The main window's pass saw only its own pointer. A fader held here is held too: it stays one undo
             // step and writes automation.
             app.pointer_down |= ui.ctx().input(|i| i.pointer.any_down());
+            app.end_step_at_new_gesture(ui.ctx());
         }
         if std::mem::take(&mut app.focus_mix) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
