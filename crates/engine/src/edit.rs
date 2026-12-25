@@ -2117,6 +2117,9 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
 /// Remove fades on clips touching `range`.
 pub fn delete_fades(s: &mut Session, track: TrackId, range: Range) -> usize {
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return 0 };
+    // Of two that start together, the one that ends first is the earlier one.
+    pl.clips.sort_by_key(|c| (c.start, c.end(), c.id.0));
+    let before: Vec<_> = pl.clips.iter().map(|c| (c.range(), c.fade_in.len, c.fade_out.len)).collect();
     let mut n = 0;
     let mut touched: HashSet<ClipId> = HashSet::new();
     for c in &mut pl.clips {
@@ -2130,17 +2133,29 @@ pub fn delete_fades(s: &mut Session, track: TrackId, range: Range) -> usize {
         }
     }
     // Overlapping (crossfaded) neighbours in the range are trimmed back to the midpoint; other overlaps stay as they are.
-    // Of two that start together, the one that ends first is the earlier one.
-    pl.clips.sort_by_key(|c| (c.start, c.end(), c.id.0));
-    for i in 0..pl.clips.len().saturating_sub(1) {
-        let (Some(a_end), Some(b_start)) = (pl.clips.get(i).map(Clip::end), pl.clips.get(i + 1).map(|c| c.start)) else { continue };
-        let in_range = pl.clips.get(i).is_some_and(|a| touched.contains(&a.id)) || pl.clips.get(i + 1).is_some_and(|b| touched.contains(&b.id));
-        if in_range && a_end > b_start {
-            let mid = b_start + (a_end - b_start) / 2;
-            if let Some(a) = pl.clips.get_mut(i) {
+    // A clip that lies inside another is no neighbour: both keep their length, and the outer one meets the next clip.
+    // Two that share a start or an end can still be a crossfade, which its fades tell: both span the overlap, give or take
+    // the rounding of another sample rate.
+    let crossfaded = |a: usize, b: usize| {
+        let (Some((a, _, fade_out)), Some((b, fade_in, _))) = (before.get(a), before.get(b)) else { return false };
+        *fade_out > 0 && *fade_in > 0 && fade_out.min(fade_in) + 2 >= a.end - b.start
+    };
+    let mut row: Vec<(usize, ClipId, Range)> = Vec::new();
+    for (i, clip) in pl.clips.iter().enumerate() {
+        let range = clip.range();
+        while row.pop_if(|(a, _, r)| r.start == range.start && r.end < range.end && !crossfaded(*a, i)).is_some() {}
+        if row.last().is_none_or(|(a, _, r)| range.end > r.end || (range.end == r.end && crossfaded(*a, i))) {
+            row.push((i, clip.id, range));
+        }
+    }
+    for pair in row.windows(2) {
+        let [(i, a_id, a), (next, b_id, b)] = pair else { continue };
+        if a.end > b.start && (touched.contains(a_id) || touched.contains(b_id)) {
+            let mid = b.start + (a.end - b.start) / 2;
+            if let Some(a) = pl.clips.get_mut(*i) {
                 a.trim_end_to(mid);
             }
-            if let Some(b) = pl.clips.get_mut(i + 1) {
+            if let Some(b) = pl.clips.get_mut(*next) {
                 trim_start(b, mid);
             }
         }
