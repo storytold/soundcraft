@@ -846,7 +846,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Recording stopped: {what} The take is kept up to there. {then}" => "录音已停止：{what} 已保留到此处的录音。{then}",
         "Recover" => "恢复",
         "Recover Unsaved Work" => "恢复未保存的工作",
-        "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes." => "已恢复“{name}”，但有 {n} 个音频文件缺失。请保存以保留更改。",
+        "Recovered “{name}”, but {n} audio file(s) are missing or cut off. Save it to keep the changes." => "已恢复“{name}”，但有 {n} 个音频文件缺失或不完整。请保存以保留更改。",
         "Recovered “{name}”. Save it to keep the changes." => "已恢复“{name}”。请保存以保留更改。",
         "Recti-Fi" => "Recti-Fi",
         "Rectified" => "整流",
