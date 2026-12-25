@@ -1,5 +1,6 @@
 //! Immutable, bounded arrangement duplication. General clipboard editing is independent.
 
+use crate::edit::keep_cut_crossfades;
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationLane, AutomationPoint, Clip, ClipContent, ClipId, EditMode, Session, TrackId};
@@ -212,8 +213,8 @@ fn check_clip(s: &Session, c: &Clip) -> Result<()> {
         || c.fade_out.len > c.length
         || !c.fade_out.curvature.is_finite()
         || !(-1.0..=1.0).contains(&c.fade_out.curvature)
-        // Points past the end stay where Separate or an end trim leaves them; a piece drops them.
-        || c.gain_env.iter().any(|(at, value)| *at < 0 || !value.is_finite())
+        // Points past either edge stay where Separate or a trim leaves them, and a piece keeps them too.
+        || c.gain_env.iter().any(|(_, value)| !value.is_finite())
         || c.gain_env.windows(2).any(|w| w.first().zip(w.get(1)).is_some_and(|(a, b)| a.0 >= b.0))
     {
         return Err(unsupported("clip has invalid timing or processing"));
@@ -258,7 +259,8 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
 }
 
 /// The part of `c` inside `range`, placed at `start`. Source offset, stretch and gain follow
-/// the trim; a fade at a cut edge is dropped. MIDI is assigned in the source before rebasing.
+/// the trim; a fade at a cut edge is dropped. Gain points before the piece's start and past its end stay, hidden.
+/// MIDI is assigned in the source before rebasing.
 fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Result<Clip> {
     if range.is_empty() || range.start < c.start || range.end > c.end() {
         return Err(unsupported("fragment lies outside its clip"));
@@ -266,7 +268,7 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Resu
     let mut out = c.clone();
     out.id = id;
     if range.start > out.start {
-        out.trim_start_to(range.start);
+        crate::edit::trim_start(&mut out, range.start);
         out.fade_in = soundcraft_model::Fade::default();
     }
     if range.end < out.end() {
@@ -274,15 +276,15 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Resu
         out.fade_out = soundcraft_model::Fade::default();
     }
     if !out.gain_env.is_empty() && (range.start > c.start || range.end < c.end()) {
-        // Keep the gain at both ends of the piece and drop the points the trim left outside it.
+        // Keep the gain at both ends of the piece. The points the trim left before and past the piece stay
+        // hidden, as Separate leaves them.
         let last = out.length.saturating_sub(1);
         let (first_db, last_db) = (out.env_db_at(0), out.env_db_at(last));
-        out.gain_env.retain(|&(at, _)| (0..out.length).contains(&at));
-        if out.gain_env.first().is_none_or(|&(at, _)| at != 0) {
-            out.gain_env.insert(0, (0, first_db));
-        }
-        if out.gain_env.last().is_none_or(|&(at, _)| at != last) {
-            out.gain_env.push((last, last_db));
+        for (at, db) in [(0, first_db), (last, last_db)] {
+            if !out.gain_env.iter().any(|&(o, _)| o == at) {
+                let place = out.gain_env.partition_point(|&(o, _)| o < at);
+                out.gain_env.insert(place, (at, db));
+            }
         }
     }
     if range != c.range()
@@ -622,8 +624,13 @@ fn check_target(s: &Session, track: &soundcraft_model::Track) -> Result<()> {
     Ok(())
 }
 
+/// The gain points a crossfade that an edge of `range` cuts adds to `c`.
+fn added_points(c: &Clip, clips: &[Clip], range: Range) -> usize {
+    keep_cut_crossfades(c, clips, range).map_or(0, |kept| kept.gain_env.len().saturating_sub(c.gain_env.len()))
+}
+
 /// Check and cost one clip of a target track: its copies, and how the destination edit touches it.
-fn cost_clip(s: &Session, c: &Clip, span: Span, limit: i64, budget: &mut Budget) -> Result<()> {
+fn cost_clip(s: &Session, c: &Clip, clips: &[Clip], span: Span, limit: i64, budget: &mut Budget) -> Result<()> {
     let Span { range, destination, count, shuffle, .. } = span;
     let end = c
         .start
@@ -635,9 +642,15 @@ fn cost_clip(s: &Session, c: &Clip, span: Span, limit: i64, budget: &mut Budget)
     // The clip stays once; a touched one may be split into two pieces. The session already holds its
     // metadata (a split piece carries none), so only the copies add entries and their bytes.
     let pieces = if touched { 2 } else { 1 };
-    budget.charge(pieces, points.saturating_mul(pieces), bytes.saturating_mul(pieces), 0, 1)?;
+    // A crossfade at an edge of the destination (outside Shuffle) adds points to the pieces that stay.
+    let added = if shuffle || !touched { 0 } else { added_points(c, clips, destination) };
+    let (kept_points, kept_bytes) = (points.saturating_add(added), bytes.saturating_add(added.saturating_mul(64)));
+    budget.charge(pieces, kept_points.saturating_mul(pieces), kept_bytes.saturating_mul(pieces), 0, 1)?;
     if let Some(piece) = c.range().intersect(&range) {
         check_fragment(s, c, piece)?;
+        // A crossfade the selection cuts adds points to the copy's gain line.
+        let added = added_points(c, clips, range);
+        let (points, bytes) = (points.saturating_add(added), bytes.saturating_add(added.saturating_mul(64)));
         budget.charge(1, points, bytes.saturating_add(metadata_bytes), metadata, count)?;
     }
     if !touched {
@@ -818,7 +831,7 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         let limit = if span.shuffle { shuffle_limit(s, *id, destination.start, destination.len())? } else { i64::MAX };
         shuffle_limits.insert(*id, limit);
         for c in &playlist.clips {
-            cost_clip(s, c, span, limit, &mut budget)?;
+            cost_clip(s, c, &playlist.clips, span, limit, &mut budget)?;
         }
         if follow {
             for lane in &track.automation {
@@ -851,11 +864,15 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         let limit = shuffle_limits.get(&id).copied().ok_or_else(|| unsupported("target insertion boundary disappeared"))?;
         let mut clips = Vec::new();
         for c in track.clips() {
-            place_existing(s, c, span, limit, &mut ids, &mut plan, &mut clips)?;
+            // Outside Shuffle the destination cuts the clips it overlaps, so a crossfade at its edges keeps its
+            // level as a gain line, like the copies. Shuffle cuts them at its insertion point instead.
+            let kept = if span.shuffle { None } else { keep_cut_crossfades(c, track.clips(), destination) };
+            place_existing(s, kept.as_ref().unwrap_or(c), span, limit, &mut ids, &mut plan, &mut clips)?;
         }
         let span = Span { delay: soundcraft_mix::rtp_delay(s, id), ..span };
         for c in track.clips() {
-            copied_ids.extend(place_copies(s, c, span, &positions, &mut ids, &mut plan, &mut clips)?);
+            let kept = keep_cut_crossfades(c, track.clips(), range);
+            copied_ids.extend(place_copies(s, kept.as_ref().unwrap_or(c), span, &positions, &mut ids, &mut plan, &mut clips)?);
         }
         clips.sort_by_key(|c| (c.start, c.id.0));
         let automation = if follow {
