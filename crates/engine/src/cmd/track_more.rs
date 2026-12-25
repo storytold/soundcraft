@@ -2,6 +2,7 @@
 //! send bypass subsets, MIDI real-time properties, trim/VCA coalescing and target playlists.
 use super::{CommandSpec, bad, has_selection, has_tracks, range_param, str_param, tracks_param, tracks_required};
 
+use super::insert_sections::{FURTHER_SECTIONS, SECTION_SLOTS};
 use super::more_util::{activate_playlist, target_playlist, track_key};
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
@@ -20,8 +21,25 @@ pub fn trim_param() -> AutoParam {
 
 const PRESET_FORMAT: &str = "soundcraft-track-preset";
 
+/// Bypass Inserts for the insert sections after F-J, as many as the insert slots fill.
+fn further_bypass_sections() -> impl Iterator<Item = CommandSpec> {
+    [
+        cmd!("track.bypass_inserts_ko", "Inserts K-O", ["Track", "Bypass Inserts"], None, "{tracks?, bypass?: bool}", has_selection, |e, p| {
+            bypass_where(e, p, |i, _| i / SECTION_SLOTS == 2)
+        }),
+        cmd!("track.bypass_inserts_pt", "Inserts P-T", ["Track", "Bypass Inserts"], None, "{tracks?, bypass?: bool}", has_selection, |e, p| {
+            bypass_where(e, p, |i, _| i / SECTION_SLOTS == 3)
+        }),
+        cmd!("track.bypass_inserts_uy", "Inserts U-Y", ["Track", "Bypass Inserts"], None, "{tracks?, bypass?: bool}", has_selection, |e, p| {
+            bypass_where(e, p, |i, _| i / SECTION_SLOTS == 4)
+        }),
+    ]
+    .into_iter()
+    .take(FURTHER_SECTIONS)
+}
+
 pub fn specs() -> Vec<CommandSpec> {
-    vec![
+    let mut specs = vec![
         cmd!(
             "track.object",
             "Object / Bed",
@@ -208,7 +226,9 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             toggle_recent
         ),
-    ]
+    ];
+    specs.extend(further_bypass_sections());
+    specs
 }
 
 fn convert_aux(e: &mut Engine, p: &Value) -> Result<Value> {

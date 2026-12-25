@@ -1098,8 +1098,9 @@ fn plugin_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, col: &str, r: R
     if col.starts_with("sends") && !soundcraft_mix::has_pan_and_sends(track.kind) {
         return;
     }
-    let off = if col.ends_with("ae") { 0 } else { 5 };
-    let slot = if col.starts_with("inserts") { crate::mix_window::insert_slot } else { crate::mix_window::send_slot };
+    let inserts = soundcraft_engine::cmd::INSERT_SECTIONS.iter().find(|s| s.id == col);
+    let off = inserts.map_or(if col == "sends_ae" { 0 } else { 5 }, |s| s.first);
+    let slot = if inserts.is_some() { crate::mix_window::insert_slot } else { crate::mix_window::send_slot };
     let n = match rows {
         0 => 0,
         1 | 2 => 5,
