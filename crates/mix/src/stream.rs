@@ -2137,6 +2137,30 @@ mod tests {
         assert!(essential.iter().all(|&idx| st.cached(idx).is_some()));
     }
 
+    /// Going to another file is what takes long on a hard disk.
+    #[test]
+    fn missing_blocks_of_a_file_are_read_in_a_row() {
+        let _own = own_budget(STREAM_CACHE_DEFAULT);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let streams: Vec<_> = (0..4)
+            .map(|n| {
+                let order = Arc::clone(&order);
+                let samples = move |_, len| {
+                    lock(&order).push(n);
+                    Ok(vec![0.5; len])
+                };
+                open_streamed_mono(Path::new("take.mxf"), 48_000, 40 * STREAM_BLOCK as u64, samples, None).unwrap()
+            })
+            .collect();
+        lock(&order).clear();
+        streams.iter().for_each(|a| streamed(a).unwrap().hint(10 * STREAM_BLOCK as u64, true));
+        worker_step();
+        let order = lock(&order);
+        assert!(streams.iter().all(|a| streamed(a).unwrap().cached(10).is_some()));
+        let moves = order.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(moves * 2 < order.len(), "{moves} moves for {} blocks", order.len());
+    }
+
     /// A loop that starts just before a block's end needs the next block at once, so other files'
     /// read-ahead makes room for both.
     #[test]
