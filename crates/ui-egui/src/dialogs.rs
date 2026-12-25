@@ -2570,6 +2570,69 @@ mod tests {
         assert!(app.engine.path.is_none() && app.dialogs.open.is_none());
     }
 
+    /// Issue #2237: a movie dropped on the window (or opened from the command line) imports as
+    /// File › Import › Video does. It went down the audio import, which left out the picture
+    /// and failed for a movie without sound.
+    #[test]
+    fn a_dropped_movie_imports_its_picture_even_without_audio() {
+        let dir = std::env::temp_dir().join(format!("sc-ui-movie-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mp4 = soundcraft_video::synth::h264_mp4(30, 10).unwrap();
+        let mkv = soundcraft_video::synth::h264_mkv(0, None).unwrap();
+        // The upper-case extension is as some cameras and exports write it.
+        for (name, bytes) in [("Picture.MP4", mp4), ("picture.mkv", mkv)] {
+            let movie = dir.join(name);
+            std::fs::write(&movie, bytes).unwrap();
+            let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+            app.run("edit.select", json!({"start": 4800, "end": 4800})).unwrap();
+            open_path(&mut app, &movie);
+            assert!(app.imports.busy() && app.engine.session().tracks.is_empty(), "{name}: read in the background (#2252)");
+            let ctx = egui::Context::default();
+            for _ in 0..2_000 {
+                crate::import::step(&mut app, &ctx);
+                if !app.imports.busy() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let s = app.engine.session();
+            let video: Vec<_> = s.tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Video).collect();
+            assert_eq!(video.len(), 1, "{name}, status line: {}", app.ui.status);
+            assert_eq!(video[0].clips().iter().map(|c| c.start).collect::<Vec<_>>(), vec![4800], "{name}: at the edit selection");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `soundcraft clip.mp4 song.scraft`: the movie is queued before the session opens, and goes into that session
+    /// rather than being dropped as one chosen in the session it replaced.
+    #[test]
+    fn a_movie_opened_before_a_session_file_goes_into_that_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let movie = dir.path().join("clip.mp4");
+        std::fs::write(&movie, soundcraft_video::synth::h264_mp4(30, 10).unwrap()).unwrap();
+        let song = dir.path().join("song.scraft");
+        let mut saved = SoundApp::new(Engine::default(), None, crate::Services::default());
+        saved.run("track.new", json!({"count": 1, "format": "mono", "name": "Vox"})).unwrap();
+        saved.run("session.save_as", json!({"path": song})).unwrap();
+
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        open_path(&mut app, &movie);
+        open_path(&mut app, &song);
+        let ctx = egui::Context::default();
+        for _ in 0..2_000 {
+            crate::opening::step(&mut app);
+            crate::import::step(&mut app, &ctx);
+            if !app.opening.busy() && !app.imports.busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let tracks = &app.engine.session().tracks;
+        assert!(tracks.iter().any(|t| t.name == "Vox"), "the session opened: {}", app.ui.status);
+        assert!(tracks.iter().any(|t| t.kind == soundcraft_model::TrackKind::Video), "with the movie: {}", app.ui.status);
+    }
+
     #[test]
     fn file_commands_get_path_prompts_with_sensible_names() {
         let e = soundcraft_engine::demo::demo_engine();
@@ -3422,7 +3485,7 @@ mod tests {
             assert!(app.run(id, json!({"tracks": [keys.0]})).is_err(), "{id}");
         }
         assert!(app.run("edit.undo", json!({})).is_err(), "undoing the track's creation waits for Stop");
-        assert!(app.ui.status.contains("stop recording first"), "{}", app.ui.status);
+        assert_eq!(app.ui.status, "Stop recording first");
         assert_eq!(app.engine.session().tracks.len(), 1);
         app.run("transport.stop", json!({})).unwrap();
         app.handle_transport(0.0);
@@ -3488,7 +3551,7 @@ mod tests {
             crate::menus::invoke_menu(&mut app, id, path);
             assert!(app.engine.transport.recording, "{id}: the take goes on");
             assert!(app.dialogs.open.is_none(), "{id}: no dialog or save question");
-            assert!(app.ui.status.contains("stop recording first"), "{id}: {}", app.ui.status);
+            assert_eq!(app.ui.status, "Stop recording first", "{id}");
         }
         assert_eq!(app.engine.session().tracks.len(), 1);
         app.run("transport.stop", json!({})).unwrap();
@@ -3506,7 +3569,7 @@ mod tests {
         app.ui.status.clear();
         assert!(!open_or_refuse(&mut app, "track.new"));
         assert!(app.dialogs.open.is_none());
-        assert!(app.ui.status.contains("stop recording first"), "{}", app.ui.status);
+        assert_eq!(app.ui.status, "Stop recording first");
         assert!(app.engine.session().tracks.is_empty(), "no track was added");
         app.engine.transport.recording = false;
         assert!(open_or_refuse(&mut app, "track.new"));
@@ -3552,7 +3615,7 @@ mod tests {
                 }
                 assert!(app.engine.transport.recording, "{way}: the take goes on");
                 assert!(app.dialogs.open.is_none() && !app.quit_requested && !app.opening.pending(), "{way}");
-                assert!(app.ui.status.contains("stop recording first"), "{way}: {}", app.ui.status);
+                assert_eq!(app.ui.status, "Stop recording first", "{way}");
             }
             app.run("transport.stop", json!({})).unwrap();
             app.handle_transport(0.0);
@@ -3588,7 +3651,7 @@ mod tests {
             dialog_frame(&ctx, &mut app, vec![key(k, mods), release]);
             assert!(app.engine.transport.recording, "{id}: the take goes on");
             assert!(app.dialogs.open.is_none(), "{id}: no dialog or save question");
-            assert!(app.ui.status.contains("stop recording first"), "{id}: {}", app.ui.status);
+            assert_eq!(app.ui.status, "Stop recording first", "{id}");
         }
         assert_eq!(app.engine.session().tracks.len(), 1);
         assert!(app.engine.session().track(keys).is_some_and(|t| t.clips().is_empty()), "the take is not placed yet");
