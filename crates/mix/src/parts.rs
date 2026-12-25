@@ -9,13 +9,15 @@
 //!
 //! Parts are only an offer: what doesn't fit, or isn't there, `sync` makes as before.
 
+use super::clips::{ClipFx, clip_fx_modules};
 use super::instances::{INSTRUMENT_SLOT, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::routing::{processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
 use super::strip::{BusBuf, PluginSlot, SlotRoom, Strip, strip_channels};
 use super::{MAX_CHANNELS, MixEngine, StripMeter, main_channels};
 use soundcraft_model::{Bus, BusId, Insert, Session, TrackId};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 
 /// What [`MixEngine::ensure_synced`] tells one session structure from another by.
 pub(crate) type StructureKey = (usize, usize, usize);
@@ -43,6 +45,12 @@ pub struct Parts {
     slots: Vec<(TrackId, usize, PluginSlot)>,
     /// Room for the slots of the plugins the host makes ([`PreparedInstance`]).
     rooms: Vec<(TrackId, usize, SlotRoom)>,
+    /// Buffers for the tracks that get another number of channels, as strips with nothing else.
+    widths: Vec<(TrackId, Strip)>,
+    /// All clip effects of each track where they change, with the modules the engine doesn't have. Once placed: the
+    /// ones they replaced.
+    clip_fx: Vec<(TrackId, HashMap<u64, ClipFx>)>,
+    clip_fx_placed: bool,
     larger: Option<Larger>,
     old_strips: Vec<Strip>,
     old_meters: Vec<StripMeter>,
@@ -88,6 +96,8 @@ fn keep<T>(offers: &mut [Parts], x: T, list: impl Fn(&mut Parts) -> &mut Vec<T>)
 #[derive(Default)]
 pub(crate) struct Offered {
     offers: Vec<Parts>,
+    /// The last offer was taken, so the clip effects are those of the session it was for.
+    pub(crate) clip_fx_current: bool,
     /// How many parts the engine had to make itself.
     pub(crate) made_here: usize,
 }
@@ -114,6 +124,48 @@ impl Offered {
 
     pub(crate) fn strip(&mut self, t: TrackId) -> Option<(Strip, StripMeter)> {
         self.take(|p| &mut p.strips, |(track, ..)| *track == t).map(|(_, strip, meter)| (strip, meter))
+    }
+
+    pub(crate) fn width(&mut self, t: TrackId, ch: usize) -> Option<Strip> {
+        self.take(|p| &mut p.widths, |(track, strip)| *track == t && strip.buf.len() == ch).map(|(_, strip)| strip).or_else(|| {
+            // The track went and came back at this width.
+            let (_, strip, meter) = self.take(|p| &mut p.strips, |(track, strip, _)| *track == t && strip.buf.len() == ch)?;
+            self.hand_back_meter(meter);
+            Some(strip)
+        })
+    }
+
+    /// Swaps in the clip effects last offered for each track. A clip goes on with the modules it has, also when it lost
+    /// them and got them back in the offers since.
+    pub(crate) fn place_clip_fx(&mut self, s: &Session, strips: &mut HashMap<TrackId, Strip>) {
+        for at in (0..self.offers.len()).rev() {
+            let (earlier, rest) = self.offers.split_at_mut(at);
+            let Some((offer, later)) = rest.split_first_mut() else { continue };
+            if std::mem::replace(&mut offer.clip_fx_placed, true) {
+                break;
+            }
+            for (track, offered) in &mut offer.clip_fx {
+                let Some(strip) = strips.get_mut(track) else { continue };
+                if later.iter().any(|p| p.clip_fx.iter().any(|(t, _)| t == track)) {
+                    continue;
+                }
+                for (clip, fx) in offered.iter_mut() {
+                    let wanted = clip_fx_modules(s, *clip);
+                    if let Some(own) = strip.clip_fx.get_mut(clip) {
+                        fx.take_over(own, wanted);
+                    }
+                    for (t, map) in earlier.iter_mut().rev().filter(|p| !p.clip_fx_placed).flat_map(|p| &mut p.clip_fx) {
+                        let (no_eq, no_comp) = fx.lacks();
+                        if t == track
+                            && let Some(other) = map.get_mut(clip)
+                        {
+                            fx.take_over(other, (wanted.0 && no_eq, wanted.1 && no_comp));
+                        }
+                    }
+                }
+                std::mem::swap(&mut strip.clip_fx, offered);
+            }
+        }
     }
 
     pub(crate) fn bus(&mut self, id: BusId) -> Option<BusBuf> {
@@ -160,6 +212,7 @@ impl MixEngine {
     /// Allocates and frees nothing.
     pub fn offer(&mut self, mut parts: Parts) -> Option<Parts> {
         if self.offered.offers.len() >= self.offered.offers.capacity() {
+            self.offered.clip_fx_current = false;
             return Some(parts);
         }
         if let Some(l) = &mut parts.larger {
@@ -171,6 +224,7 @@ impl MixEngine {
             swap_larger_vec(&mut self.solo_muted, &mut l.solo_muted);
             swap_larger_vec(&mut self.aux_fed, &mut l.aux_fed);
         }
+        self.offered.clip_fx_current = true;
         self.offered.offers.push(parts);
         None
     }
@@ -183,10 +237,11 @@ impl MixEngine {
         }
     }
 
-    /// How many strips, plugins, buses and processing orders this engine made itself since it was made, because no offer
-    /// had them. In realtime use each is memory taken on the audio thread.
+    /// How many main mixes, strips, plugins, clip effects, buses and processing orders this engine made itself (or, of clip
+    /// effects, dropped), because no offer had
+    /// them. In realtime use each is memory taken on the audio thread.
     pub fn parts_made_here(&self) -> usize {
-        self.offered.made_here
+        self.strips.values().fold(self.offered.made_here, |n, strip| n.wrapping_add(strip.clip_fx_made))
     }
 }
 
@@ -198,7 +253,34 @@ pub struct PartsMaker {
     tracks: HashMap<TrackId, usize>,
     slots: HashMap<(TrackId, usize), (String, usize)>,
     busses: HashMap<BusId, usize>,
+    clip_fx: ClipEffects,
     room: Room,
+}
+
+/// For each track the clips with effects, and whether each has an EQ and a compressor.
+type ClipEffects = HashMap<TrackId, BTreeMap<u64, (bool, bool)>>;
+
+fn clip_effects(s: &Session) -> ClipEffects {
+    const PREFIX: &str = "clip_fx.";
+    let mut modules: HashMap<u64, (bool, bool)> = HashMap::new();
+    for (key, _) in s.edit.values.range::<str, _>((Bound::Included(PREFIX), Bound::Unbounded)).take_while(|(k, _)| k.starts_with(PREFIX)) {
+        let Some((clip, param)) = key.strip_prefix(PREFIX).and_then(|k| k.split_once('.')) else { continue };
+        // `clip_fx.bypass.<clip>` is no parameter.
+        let Some(clip) = clip.parse::<u64>().ok().filter(|n| n.to_string() == clip) else { continue };
+        let (eq, comp) = modules.entry(clip).or_default();
+        *eq |= param.starts_with("eq.");
+        *comp |= param.starts_with("comp.");
+    }
+    let mut out = ClipEffects::new();
+    if !modules.is_empty() {
+        for t in &s.tracks {
+            let of_track: BTreeMap<_, _> = t.clips().iter().filter(|c| c.is_audio()).filter_map(|c| Some((c.id.0, *modules.get(&c.id.0)?))).collect();
+            if !of_track.is_empty() {
+                out.insert(t.id, of_track);
+            }
+        }
+    }
+    out
 }
 
 /// How many of each the engine's tables have room for.
@@ -234,8 +316,8 @@ impl PartsMaker {
     }
 
     /// What an engine at `sample_rate` and blocks of `max_block` needs to go on to `s`, with the plugins the host made
-    /// for it, and this maker once `s` was sent. `None` when the structure stays the same, there are no such plugins,
-    /// and none is to be taken out of service ([`MixEngine::unload`]).
+    /// for it, and this maker once `s` was sent. `None` when the structure and the clip effects stay the same, there are
+    /// no such plugins, and none is to be taken out of service ([`MixEngine::unload`]).
     pub fn parts(
         &self,
         s: &Session,
@@ -246,26 +328,44 @@ impl PartsMaker {
     ) -> Option<(Parts, PartsMaker)> {
         let key = structure_key(s);
         let same_engine = self.sample_rate.to_bits() == sample_rate.to_bits();
-        if same_engine && key == self.key && hosted.is_empty() && unload.is_empty() {
+        let clip_fx = clip_effects(s);
+        if same_engine && key == self.key && clip_fx == self.clip_fx && hosted.is_empty() && unload.is_empty() {
             return None;
         }
         let fresh = PartsMaker::default();
         let had = if same_engine { self } else { &fresh };
         let mut now = PartsMaker { sample_rate, key, room: had.room, ..Default::default() };
-        let (mut strips, mut slots) = (Vec::new(), Vec::new());
+        let (mut strips, mut slots, mut widths) = (Vec::new(), Vec::new(), Vec::new());
+        let mut new_clip_fx = Vec::new();
         let main_ch = main_channels(s);
         let lfe = super::lfe_lowpass_hz(s) > 0.0;
         for t in &s.tracks {
             let ch = strip_channels(t, main_ch);
             now.tracks.insert(t.id, ch);
-            if !had.tracks.contains_key(&t.id) {
+            let had_ch = had.tracks.get(&t.id);
+            if had_ch.is_some_and(|had| *had != ch) {
+                let mut room = Strip::new();
+                room.make_room(ch, max_block);
+                widths.push((t.id, room));
+            }
+            let (fx, had_fx) = (clip_fx.get(&t.id), had.clip_fx.get(&t.id));
+            // A new track may still be in the engine from before it was deleted, so it always sends its clip effects, none too.
+            if fx != had_fx || had_ch.is_none() || (fx.is_some() && had_ch != Some(&ch)) {
+                let had_modules = |clip: &u64| had_fx.filter(|_| had_ch == Some(&ch)).and_then(|had| had.get(clip)).copied().unwrap_or_default();
+                let made = fx.into_iter().flatten().map(|(clip, (eq, comp))| {
+                    let (had_eq, had_comp) = had_modules(clip);
+                    (*clip, ClipFx::with_modules(sample_rate, ch, (*eq && !had_eq, *comp && !had_comp)))
+                });
+                new_clip_fx.push((t.id, made.collect()));
+            }
+            if had_ch.is_none() {
                 let mut strip = Strip::new();
                 strip.make_room(ch, max_block);
                 strip.plugins.resize_with(t.mixer.inserts.len(), || None);
                 if lfe && !t.inactive {
                     strip.lfe.prepare(t.mixer.sends.len(), max_block);
                 }
-                strips.push((t.id, strip, StripMeter { peaks: vec![0.0; ch], ..Default::default() }));
+                strips.push((t.id, strip, StripMeter::with_channels(ch)));
             }
             let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?, ch)));
             for (idx, ins, ch) in inserts.chain(t.instrument.as_ref().map(|x| (INSTRUMENT_SLOT, x, ch.max(2)))) {
@@ -290,6 +390,7 @@ impl PartsMaker {
             busses: Room::larger(had.room.busses, now.busses.len().saturating_add(had.busses.len())),
             slots: Room::larger(had.room.slots, now.slots.len()),
         };
+        now.clip_fx = clip_fx;
         let larger = Larger::new(had.room, now.room);
         let parts = Parts {
             key,
@@ -298,6 +399,9 @@ impl PartsMaker {
             busses,
             slots,
             rooms: hosted.iter().map(|p| (p.track, p.slot, SlotRoom::new(p.id.clone(), p.plugin.as_ref()))).collect(),
+            widths,
+            clip_fx: new_clip_fx,
+            clip_fx_placed: false,
             larger,
             old_strips: Vec::with_capacity(had.tracks.len()),
             old_meters: Vec::with_capacity(had.tracks.len()),

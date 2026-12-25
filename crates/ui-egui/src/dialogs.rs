@@ -72,6 +72,7 @@ pub enum Dialog {
         id: ClipId,
         name: String,
     },
+    BatchRenameTracks(Box<crate::batch_rename::BatchRename>),
     // A memory location: a new one OK adds (`id: None`), or an existing one to edit.
     MemoryLocation(Box<memory_location::Location>),
     // An Input or Output selector's Rename…: `bus` renames the bus called `old`, otherwise the output path.
@@ -362,6 +363,7 @@ impl Dialogs {
             Dialog::Bounce { .. } => "bounce",
             Dialog::ClipGain { .. } => "clip_gain",
             Dialog::RenameTrack { .. } => "rename_track",
+            Dialog::BatchRenameTracks(_) => "batch_rename_tracks",
             Dialog::RenameClip { .. } => "rename_clip",
             Dialog::MemoryLocation(l) if l.id.is_none() => "new_memory_location",
             Dialog::MemoryLocation(_) => "edit_memory_location",
@@ -412,6 +414,7 @@ impl Dialogs {
             Some(
                 Dialog::ClipGain { .. }
                     | Dialog::RenameTrack { .. }
+                    | Dialog::BatchRenameTracks(_)
                     | Dialog::RenameClip { .. }
                     | Dialog::MemoryLocation(_)
                     | Dialog::RenamePath { .. }
@@ -429,6 +432,10 @@ impl Dialogs {
         ) {
             self.open = None;
         }
+    }
+
+    pub(crate) fn batch_rename_open(&self) -> bool {
+        matches!(self.open, Some(Dialog::BatchRenameTracks(_)))
     }
 
     pub(crate) fn open_clip_gain(&mut self, session: &Session, id: ClipId) {
@@ -678,6 +685,11 @@ impl Dialogs {
         let unloop_clips = if id == "clip.unloop" { soundcraft_engine::cmd::clip_ids_param(e, &json!({})) } else { Vec::new() };
         if id == "clip.unloop" && !unloop_clips.iter().any(|&c| soundcraft_engine::cmd::is_looped(e.session(), c)) {
             return false;
+        }
+        if id == "track.batch_rename" {
+            let Some(dialog) = crate::batch_rename::BatchRename::new(e) else { return false };
+            self.set(Dialog::BatchRenameTracks(Box::new(dialog)));
+            return true;
         }
         let mut home = default_dir();
         // Save As Template starts in the templates folder New Session lists, made the first time it is needed.
@@ -1280,6 +1292,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::Bounce { .. } => "Bounce Mix",
         Dialog::ClipGain { .. } => "Clip Gain",
         Dialog::RenameTrack { .. } => "Rename Track",
+        Dialog::BatchRenameTracks(_) => "Batch Rename Tracks",
         Dialog::RenameClip { .. } => "Rename Clip",
         Dialog::MemoryLocation(l) if l.id.is_none() => "New Memory Location",
         Dialog::MemoryLocation(_) => "Edit Memory Location",
@@ -1307,6 +1320,14 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::ScoreSetup { .. } => "Score Setup",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
         Dialog::SaveChanges { .. } => "Unsaved Changes",
+    }
+}
+
+fn show_batch_rename(app: &mut SoundApp, ctx: &egui::Context, mut dialog: Box<crate::batch_rename::BatchRename>, first_frame: bool) {
+    if dialog.modal(app, ctx, first_frame) {
+        app.dialogs.open = Some(Dialog::BatchRenameTracks(dialog));
+    } else {
+        no_dialog_open(app, ctx);
     }
 }
 
@@ -1341,6 +1362,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             // (Cancel, OK, or a replaced session).
             m.data.remove::<String>(attribute_preset_outcome_key());
         });
+    }
+    if let Dialog::BatchRenameTracks(dialog) = d {
+        show_batch_rename(app, ctx, dialog, first_frame);
+        return;
     }
     if let Dialog::ClipGain { id, pending_db, last_live_db, focus_slider } = &mut d {
         if first_frame {
@@ -1456,6 +1481,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         bounce_params = Some(params);
                     }
                 }
+                Dialog::BatchRenameTracks(_) => {} // Drawn as its own modal above.
                 Dialog::ClipGain { .. } => {} // Drawn as its own modal above.
                 Dialog::RenamePath { bus, bus_id, old, name, .. } => {
                     // A bus picked by id is renamed by the name it has now; one that is gone closes the dialog.
@@ -2568,6 +2594,69 @@ mod tests {
         assert!(app.engine.path.is_none() && app.dialogs.open.is_none());
     }
 
+    /// Issue #2237: a movie dropped on the window (or opened from the command line) imports as
+    /// File › Import › Video does. It went down the audio import, which left out the picture
+    /// and failed for a movie without sound.
+    #[test]
+    fn a_dropped_movie_imports_its_picture_even_without_audio() {
+        let dir = std::env::temp_dir().join(format!("sc-ui-movie-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mp4 = soundcraft_video::synth::h264_mp4(30, 10).unwrap();
+        let mkv = soundcraft_video::synth::h264_mkv(0, None).unwrap();
+        // The upper-case extension is as some cameras and exports write it.
+        for (name, bytes) in [("Picture.MP4", mp4), ("picture.mkv", mkv)] {
+            let movie = dir.join(name);
+            std::fs::write(&movie, bytes).unwrap();
+            let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+            app.run("edit.select", json!({"start": 4800, "end": 4800})).unwrap();
+            open_path(&mut app, &movie);
+            assert!(app.imports.busy() && app.engine.session().tracks.is_empty(), "{name}: read in the background (#2252)");
+            let ctx = egui::Context::default();
+            for _ in 0..2_000 {
+                crate::import::step(&mut app, &ctx);
+                if !app.imports.busy() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let s = app.engine.session();
+            let video: Vec<_> = s.tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Video).collect();
+            assert_eq!(video.len(), 1, "{name}, status line: {}", app.ui.status);
+            assert_eq!(video[0].clips().iter().map(|c| c.start).collect::<Vec<_>>(), vec![4800], "{name}: at the edit selection");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `soundcraft clip.mp4 song.scraft`: the movie is queued before the session opens, and goes into that session
+    /// rather than being dropped as one chosen in the session it replaced.
+    #[test]
+    fn a_movie_opened_before_a_session_file_goes_into_that_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let movie = dir.path().join("clip.mp4");
+        std::fs::write(&movie, soundcraft_video::synth::h264_mp4(30, 10).unwrap()).unwrap();
+        let song = dir.path().join("song.scraft");
+        let mut saved = SoundApp::new(Engine::default(), None, crate::Services::default());
+        saved.run("track.new", json!({"count": 1, "format": "mono", "name": "Vox"})).unwrap();
+        saved.run("session.save_as", json!({"path": song})).unwrap();
+
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        open_path(&mut app, &movie);
+        open_path(&mut app, &song);
+        let ctx = egui::Context::default();
+        for _ in 0..2_000 {
+            crate::opening::step(&mut app);
+            crate::import::step(&mut app, &ctx);
+            if !app.opening.busy() && !app.imports.busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let tracks = &app.engine.session().tracks;
+        assert!(tracks.iter().any(|t| t.name == "Vox"), "the session opened: {}", app.ui.status);
+        assert!(tracks.iter().any(|t| t.kind == soundcraft_model::TrackKind::Video), "with the movie: {}", app.ui.status);
+    }
+
     #[test]
     fn file_commands_get_path_prompts_with_sensible_names() {
         let e = soundcraft_engine::demo::demo_engine();
@@ -3420,7 +3509,7 @@ mod tests {
             assert!(app.run(id, json!({"tracks": [keys.0]})).is_err(), "{id}");
         }
         assert!(app.run("edit.undo", json!({})).is_err(), "undoing the track's creation waits for Stop");
-        assert!(app.ui.status.contains("stop recording first"), "{}", app.ui.status);
+        assert_eq!(app.ui.status, "Stop recording first");
         assert_eq!(app.engine.session().tracks.len(), 1);
         app.run("transport.stop", json!({})).unwrap();
         app.handle_transport(0.0);
@@ -3486,7 +3575,7 @@ mod tests {
             crate::menus::invoke_menu(&mut app, id, path);
             assert!(app.engine.transport.recording, "{id}: the take goes on");
             assert!(app.dialogs.open.is_none(), "{id}: no dialog or save question");
-            assert!(app.ui.status.contains("stop recording first"), "{id}: {}", app.ui.status);
+            assert_eq!(app.ui.status, "Stop recording first", "{id}");
         }
         assert_eq!(app.engine.session().tracks.len(), 1);
         app.run("transport.stop", json!({})).unwrap();
@@ -3504,7 +3593,7 @@ mod tests {
         app.ui.status.clear();
         assert!(!open_or_refuse(&mut app, "track.new"));
         assert!(app.dialogs.open.is_none());
-        assert!(app.ui.status.contains("stop recording first"), "{}", app.ui.status);
+        assert_eq!(app.ui.status, "Stop recording first");
         assert!(app.engine.session().tracks.is_empty(), "no track was added");
         app.engine.transport.recording = false;
         assert!(open_or_refuse(&mut app, "track.new"));
@@ -3550,7 +3639,7 @@ mod tests {
                 }
                 assert!(app.engine.transport.recording, "{way}: the take goes on");
                 assert!(app.dialogs.open.is_none() && !app.quit_requested && !app.opening.pending(), "{way}");
-                assert!(app.ui.status.contains("stop recording first"), "{way}: {}", app.ui.status);
+                assert_eq!(app.ui.status, "Stop recording first", "{way}");
             }
             app.run("transport.stop", json!({})).unwrap();
             app.handle_transport(0.0);
@@ -3586,7 +3675,7 @@ mod tests {
             dialog_frame(&ctx, &mut app, vec![key(k, mods), release]);
             assert!(app.engine.transport.recording, "{id}: the take goes on");
             assert!(app.dialogs.open.is_none(), "{id}: no dialog or save question");
-            assert!(app.ui.status.contains("stop recording first"), "{id}: {}", app.ui.status);
+            assert_eq!(app.ui.status, "Stop recording first", "{id}");
         }
         assert_eq!(app.engine.session().tracks.len(), 1);
         assert!(app.engine.session().track(keys).is_some_and(|t| t.clips().is_empty()), "the take is not placed yet");
