@@ -12,7 +12,7 @@ mod aaf;
 mod audio_midi;
 mod audiosuite;
 mod auto_rename;
-mod clap;
+pub(crate) mod clap;
 mod clip;
 mod clip_list;
 mod clip_more;
@@ -25,6 +25,10 @@ mod health;
 pub(crate) mod impulse;
 mod instrument;
 mod midi;
+pub(crate) mod midi_clipboard;
+mod midi_overlaps;
+mod midi_range;
+mod midi_set;
 mod mix;
 pub(crate) mod more_util;
 mod options;
@@ -56,6 +60,11 @@ pub(crate) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
     mix::plugin_slots_moved(e, id, p)
 }
 
+/// See [`Engine::plugin_slots_taken`].
+pub(crate) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
+    mix::plugin_slots_taken(e, id, p)
+}
+
 pub use mix::{send_level_target, send_slot_target};
 
 #[cfg(test)]
@@ -82,7 +91,7 @@ mod panic_probe {
 #[cfg(test)]
 pub(crate) use clap::leave_out_system_plugin_folders;
 pub use clip_more::is_looped;
-pub use event_more::BEAT_ANALYSIS_MAX_MINUTES;
+pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS};
 pub use file::bounce_job;
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
@@ -182,6 +191,10 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(audiosuite::specs());
         v.extend(audio_midi::specs());
         v.extend(midi::specs());
+        v.extend(midi_range::specs());
+        v.extend(midi_clipboard::specs());
+        v.extend(midi_overlaps::specs());
+        v.extend(midi_set::specs());
         v.extend(steps::specs());
         v.extend(view_more::specs());
         v.extend(track_more::specs());
@@ -219,10 +232,16 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
 /// have them. The UI crate checks that it registers each one.
 pub const WINDOW_ONLY: &[&str] = &["window.plugin", "window.plugin_close", "window.plugin_keep"];
 
-/// Whether `id` is one of [`WINDOW_ONLY`]. A caller without the window (the CLI, headless MCP)
-/// says so instead of calling it an unknown command; any other unknown id stays unknown.
+/// Commands that start playback or recording. This registry has them, but all they do is ask the open
+/// window's audio engine to start.
+const STARTS_TRANSPORT: &[&str] =
+    &["transport.play", "transport.toggle", "transport.record", "transport.half_speed", "transport.play_selection", "edit.play_timeline"];
+
+/// Whether `id` does nothing without the open window: one of [`WINDOW_ONLY`], or a command that starts
+/// playback or recording. A caller without the window (the CLI, headless MCP) says so instead of calling
+/// it an unknown command or answering as if it had played; any other unknown id stays unknown.
 pub fn needs_window(id: &str) -> bool {
-    WINDOW_ONLY.contains(&id)
+    WINDOW_ONLY.contains(&id) || STARTS_TRANSPORT.contains(&id)
 }
 
 // ---- enablement --------------------------------------------------------------------------
