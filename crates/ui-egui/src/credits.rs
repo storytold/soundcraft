@@ -3,6 +3,7 @@
 //! build.rs from contributors/contributors.json; nothing is
 //! read at run time.
 
+use crate::controls::EditorUi as _;
 use std::cmp::Ordering;
 
 use egui::RichText;
@@ -213,31 +214,31 @@ impl Default for View {
 /// Controls for name style, sort key and sort direction above the contributor table.
 fn contributors_toolbar(ui: &mut egui::Ui, v: &mut View) {
     ui.horizontal_wrapped(|ui| {
-        ui.label(crate::localization::text("Show"));
+        ui.caption(crate::localization::text("Show"));
         for m in NameMode::ALL {
-            if ui.selectable_label(v.names == m, crate::localization::text(m.label())).clicked() {
+            if ui.choice(v.names == m, crate::localization::text(m.label())).clicked() {
                 v.names = m;
             }
         }
-        ui.separator();
-        let sort = ui.label(crate::localization::text("Sort"));
-        let combo = egui::ComboBox::from_id_salt("credits_sort").selected_text(crate::localization::text(v.key.label().0)).show_ui(ui, |ui| {
+        ui.rule();
+        let sort = ui.caption(crate::localization::text("Sort"));
+        let combo = crate::controls::Picker::new("credits_sort").selected_text(crate::localization::text(v.key.label().0)).show_ui(ui, |ui| {
             for k in SortKey::ALL {
-                if ui.selectable_label(v.key == k, crate::localization::text(k.label().0)).clicked() {
+                if ui.choice(v.key == k, crate::localization::text(k.label().0)).clicked() {
                     v.key = k;
                     v.ascending = k.default_ascending();
                 }
             }
         });
         combo.response.labelled_by(sort.id);
-        if ui.button(if v.ascending { "⏶" } else { "⏷" }).on_hover_text(crate::localization::text("Reverse the order")).clicked() {
+        if ui.action(if v.ascending { "⏶" } else { "⏷" }).on_hover_text(crate::localization::text("Reverse the order")).clicked() {
             v.ascending = !v.ascending;
         }
-        ui.separator();
-        if ui.selectable_label(!v.table, crate::localization::text("Grab bag")).clicked() {
+        ui.rule();
+        if ui.choice(!v.table, crate::localization::text("Grab bag")).clicked() {
             v.table = false;
         }
-        if ui.selectable_label(v.table, crate::localization::text("Table")).clicked() {
+        if ui.choice(v.table, crate::localization::text("Table")).clicked() {
             v.table = true;
         }
     });
@@ -247,9 +248,9 @@ fn contributors_grab_bag(ui: &mut egui::Ui, list: &[&Contributor], names: NameMo
     ui.horizontal_wrapped(|ui| {
         for (i, c) in list.iter().enumerate() {
             if i > 0 {
-                ui.label(RichText::new(crate::localization::text("·")).weak());
+                ui.caption(RichText::new(crate::localization::text("·")).weak());
             }
-            ui.hyperlink_to(c.name(names), format!("https://github.com/{}", c.login)).on_hover_text(c.summary());
+            ui.web_link(c.name(names), format!("https://github.com/{}", c.login)).on_hover_text(c.summary());
         }
     });
 }
@@ -260,10 +261,10 @@ pub fn contributors_ui(ui: &mut egui::Ui) {
     let mut v = ui.data_mut(|d| d.get_temp::<View>(id)).unwrap_or_default();
     contributors_toolbar(ui, &mut v);
     let list = sorted(CONTRIBUTORS, v.names, v.key, v.ascending);
-    ui.label(RichText::new(crate::localized_format!("{} contributors · {} commits", list.len(), group(TOTAL_COMMITS))).small().weak());
-    ui.separator();
+    ui.caption(RichText::new(crate::localized_format!("{} contributors · {} commits", list.len(), group(TOTAL_COMMITS))).small().weak());
+    ui.rule();
     if list.is_empty() {
-        ui.label(crate::localization::text("No contributor data was built into this copy."));
+        ui.caption(crate::localization::text("No contributor data was built into this copy."));
     } else if v.table {
         // The table scrolls vertically itself, under a fixed header; it only scrolls sideways
         // once its columns are dragged wider than the dialog.
@@ -390,7 +391,7 @@ fn table(ui: &mut egui::Ui, list: &[&Contributor], v: &mut View) {
         .header(h + 4.0, |mut header| {
             for k in SortKey::ALL {
                 header.col(|ui| {
-                    let r = aligned(ui, k != SortKey::Name, |ui| ui.selectable_label(v.key == k, header_text(k)))
+                    let r = aligned(ui, k != SortKey::Name, |ui| ui.choice(v.key == k, header_text(k)))
                         .on_hover_text(crate::localization::text(k.label().0));
 
                     if r.clicked() {
@@ -408,12 +409,11 @@ fn table(ui: &mut egui::Ui, list: &[&Contributor], v: &mut View) {
             for (c, cells) in list.iter().zip(rows) {
                 body.row(h, |mut row| {
                     row.col(|ui| {
-                        aligned(ui, false, |ui| ui.hyperlink_to(c.name(v.names), format!("https://github.com/{}", c.login)))
-                            .on_hover_text(c.summary());
+                        aligned(ui, false, |ui| ui.web_link(c.name(v.names), format!("https://github.com/{}", c.login))).on_hover_text(c.summary());
                     });
                     for text in cells {
                         row.col(|ui| {
-                            aligned(ui, true, |ui| ui.label(text));
+                            aligned(ui, true, |ui| ui.caption(text));
                         });
                     }
                 });
@@ -424,7 +424,7 @@ fn table(ui: &mut egui::Ui, list: &[&Contributor], v: &mut View) {
 /// About ▸ Models: AI models credited in Co-Authored-By trailers.
 pub fn models_ui(ui: &mut egui::Ui) {
     if MODELS.is_empty() {
-        ui.label(crate::localization::text("No model credits were built into this copy."));
+        ui.caption(crate::localization::text("No model credits were built into this copy."));
         return;
     }
     let assisted: u64 = MODELS.iter().map(|m| m.commits).max().unwrap_or(0).max(1);
@@ -455,7 +455,7 @@ pub fn models_ui(ui: &mut egui::Ui) {
             .header(h + 4.0, |mut header| {
                 for (title, r) in titles.into_iter().zip(right) {
                     header.col(|ui| {
-                        aligned(ui, r, |ui| ui.label(RichText::new(crate::localization::text(title)).strong()));
+                        aligned(ui, r, |ui| ui.caption(RichText::new(crate::localization::text(title)).strong()));
                     });
                 }
             })
@@ -464,7 +464,7 @@ pub fn models_ui(ui: &mut egui::Ui) {
                     body.row(h, |mut row| {
                         for (text, r) in cells.into_iter().zip(right) {
                             row.col(|ui| {
-                                aligned(ui, r, |ui| ui.label(text));
+                                aligned(ui, r, |ui| ui.caption(text));
                             });
                         }
                     });

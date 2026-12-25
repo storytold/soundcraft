@@ -1,5 +1,6 @@
 //! Secondary floating windows (Window menu).
 
+use crate::controls::EditorUi as _;
 use crate::theme::{Tokens, mono};
 use crate::{RECORD_OFFSET_LIMIT, SoundApp};
 use egui::{Color32, Sense, vec2};
@@ -36,7 +37,7 @@ fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
             let session = app.engine.session();
             for src in session.sources.iter().filter(|x| x.media_identity.is_none() && !session.pool.contains(x.id)) {
                 ui.horizontal(|ui| {
-                    if ui.button(crate::localization::text("Relink Audio…")).clicked() {
+                    if ui.action(crate::localization::text("Relink Audio…")).clicked() {
                         app.dialogs.set(crate::dialogs::Dialog::RelinkAudio {
                             source: src.id,
                             name: format!("{} — {}", src.name, src.path),
@@ -45,52 +46,52 @@ fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
                             error: String::new(),
                         });
                     }
-                    ui.label(format!("{} — {}", src.name, src.path));
+                    ui.caption(format!("{} — {}", src.name, src.path));
                 });
             }
         });
-        let refresh = ui.button(crate::localization::text("Refresh Report")).clicked();
+        let refresh = ui.action(crate::localization::text("Refresh Report")).clicked();
         if app.audio_health_report.is_none() || refresh {
             app.audio_health_report = Some(app.engine.execute("session.audio_health", &json!({})).map_err(|error| error.to_string()));
         }
         let Some(result) = &app.audio_health_report else { return };
         match result {
             Ok(report) => {
-                ui.label(crate::localized_format!("{} audio clips checked · {} issues", report["audio_clips"], report["issue_count"]));
-                ui.label(match report["active_audio_end_seconds"].as_f64() {
+                ui.caption(crate::localized_format!("{} audio clips checked · {} issues", report["audio_clips"], report["issue_count"]));
+                ui.caption(match report["active_audio_end_seconds"].as_f64() {
                     Some(seconds) => crate::localized_format!("Active audio ends at {seconds:.2} seconds", seconds = seconds),
                     None => crate::localization::text("Active audio end time is unknown (invalid session sample rate)").to_owned(),
                 });
-                ui.label(crate::localization::text("Includes alternate takes and muted clips. Refresh after editing."));
-                ui.separator();
+                ui.caption(crate::localization::text("Includes alternate takes and muted clips. Refresh after editing."));
+                ui.rule();
                 if report["healthy"] == true {
-                    ui.label(crate::localization::text("All audio clips have loaded media within source bounds."));
+                    ui.caption(crate::localization::text("All audio clips have loaded media within source bounds."));
                 }
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                     if let Some(issues) = report["issues"].as_array() {
                         for issue in issues {
                             ui.group(|ui| {
                                 let text = |key: &str| issue[key].as_str().unwrap_or("");
-                                ui.label(crate::localized_format!(
+                                ui.caption(crate::localized_format!(
                                     "{} / {} / {}{}",
                                     text("track"),
                                     text("playlist"),
                                     text("clip"),
                                     if issue["active"] == true { "" } else { crate::localization::text(" (alternate playlist)") }
                                 ));
-                                ui.label(crate::localization::text(text("message")));
+                                ui.caption(crate::localization::text(text("message")));
                                 if let Some(path) = issue["path"].as_str() {
-                                    ui.label(path);
+                                    ui.caption(path);
                                 }
                             });
                         }
                     }
                 });
-                ui.separator();
-                ui.label(crate::localization::text("Checks loaded media only, not files on disk, signal levels, plugins or routing."));
+                ui.rule();
+                ui.caption(crate::localization::text("Checks loaded media only, not files on disk, signal levels, plugins or routing."));
             }
             Err(error) => {
-                ui.label(crate::localization::error_text(&error.to_string()));
+                ui.caption(crate::localization::error_text(&error.to_string()));
             }
         }
     });
@@ -113,7 +114,7 @@ pub(super) fn win(ctx: &egui::Context, open: &mut bool, title: &str, size: egui:
 fn automation(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_automation;
     win(ctx, &mut open, "Automation", vec2(260.0, 260.0), |ui| {
-        ui.label(crate::localization::text("Write automation for the selected tracks:"));
+        ui.caption(crate::localization::text("Write automation for the selected tracks:"));
         let tracks = app.engine.session().edit.selected_tracks.clone();
         ui.horizontal_wrapped(|ui| {
             for m in [
@@ -125,14 +126,14 @@ fn automation(app: &mut SoundApp, ctx: &egui::Context) {
                 AutomationMode::Write,
                 AutomationMode::Trim,
             ] {
-                if ui.button(crate::localization::text(m.label())).clicked() {
+                if ui.action(crate::localization::text(m.label())).clicked() {
                     let ids: Vec<u64> = tracks.iter().map(|t| t.0).collect();
                     let _ = app.run("mix.automation_mode", json!({"tracks": ids, "mode": m.label()}));
                 }
             }
         });
-        ui.separator();
-        ui.label(crate::localization::text("Enabled parameters"));
+        ui.rule();
+        ui.caption(crate::localization::text("Enabled parameters"));
         for f in ["volume", "pan", "mute", "send level", "send pan", "send mute", "plugin"] {
             let id = format!("automation.enable.{}", f.replace(' ', "_"));
             let mut on = !app.engine.session().edit.flag(&format!("{id}.off"));
@@ -140,11 +141,11 @@ fn automation(app: &mut SoundApp, ctx: &egui::Context) {
                 app.engine.session_mut().edit.set_flag(&format!("{id}.off"), !on);
             }
         }
-        ui.separator();
-        if ui.button(crate::localization::text("Write to Current")).clicked() {
+        ui.rule();
+        if ui.action(crate::localization::text("Write to Current")).clicked() {
             let _ = app.run("automation.write_to_current", json!({}));
         }
-        if ui.button(crate::localization::text("Thin All")).clicked() {
+        if ui.action(crate::localization::text("Thin All")).clicked() {
             let _ = app.run("automation.thin_all", json!({}));
         }
     });
@@ -156,11 +157,15 @@ fn disk_usage(app: &mut SoundApp, ctx: &egui::Context) {
     win(ctx, &mut open, "Disk Usage", vec2(360.0, 160.0), |ui| {
         let s = app.engine.session();
         let bytes: u64 = s.sources.iter().map(|x| x.frames * u64::from(x.channels) * 4).sum();
-        ui.label(crate::localized_format!("Session media: {} files, {:.1} MB in memory (32-bit float)", s.sources.len(), bytes as f64 / 1_048_576.0));
+        ui.caption(crate::localized_format!(
+            "Session media: {} files, {:.1} MB in memory (32-bit float)",
+            s.sources.len(),
+            bytes as f64 / 1_048_576.0
+        ));
         let per_min = f64::from(s.sample_rate.hz()) * 60.0 * 3.0 / 1_048_576.0;
-        ui.label(crate::localized_format!("Recording at 24-bit uses {per_min:.1} MB per mono track-minute", per_min = per_min));
+        ui.caption(crate::localized_format!("Recording at 24-bit uses {per_min:.1} MB per mono track-minute", per_min = per_min));
         if let Some(p) = &app.engine.path {
-            ui.label(crate::localized_format!("Session file: {p}", p = p));
+            ui.caption(crate::localized_format!("Session file: {p}", p = p));
         }
     });
     app.ui.show_disk_usage = open;
@@ -170,9 +175,9 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_system_usage;
     win(ctx, &mut open, "System Usage", vec2(320.0, 260.0), |ui| {
         let t = Tokens::current();
-        ui.label(crate::localized_format!("UI frame time: {:.1} ms", app.frame_ms));
-        ui.checkbox(&mut app.ui.show_frame_time, crate::localization::text("Show frame time in the status bar"));
-        ui.label(crate::localized_format!(
+        ui.caption(crate::localized_format!("UI frame time: {:.1} ms", app.frame_ms));
+        crate::widgets::checkbox(ui, &mut app.ui.show_frame_time, crate::localization::text("Show frame time in the status bar"));
+        ui.caption(crate::localized_format!(
             "Audio: {}",
             app.player().map_or_else(
                 || crate::localization::text("No engine").to_owned(),
@@ -181,36 +186,36 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
         ));
         let load = app.player.as_ref().map(|p| p.audio_load()).unwrap_or_default();
         if load.measured {
-            ui.label(crate::localized_format!("Audio load: {} of {:.1} ms", load_pct(load.average), load.buffer_ms));
+            ui.caption(crate::localized_format!("Audio load: {} of {:.1} ms", load_pct(load.average), load.buffer_ms));
             let overload = load.peak > 1.0 || load.late > 0;
             let peak = if load.peak.is_finite() { load.peak.clamp(0.0, 1.0) } else { 0.0 };
             // Beside the bar, not on it: text over the fill cannot read against both the fill and the track.
             // The bar is linked to the label so it keeps the label as its accessible name.
-            let peak_label = ui.label(crate::localized_format!("peak {}", load_pct(load.peak)));
+            let peak_label = ui.caption(crate::localized_format!("peak {}", load_pct(load.peak)));
             let mut bar = egui::ProgressBar::new(peak);
             if overload {
                 bar = bar.fill(t.meter_red);
             }
             ui.add(bar).labelled_by(peak_label.id);
             let late = crate::localized_format!("Late callbacks (dropouts): {} · worst {}", load.late, load_pct(load.worst));
-            ui.label(if load.late > 0 { egui::RichText::new(late).color(t.meter_red) } else { egui::RichText::new(late) });
+            ui.caption(if load.late > 0 { egui::RichText::new(late).color(t.meter_red) } else { egui::RichText::new(late) });
             let xruns = match load.xruns {
                 Some(n) => crate::localized_format!("Device dropouts (xruns): {}", n),
                 None => crate::localization::text("Device dropouts (xruns): not reported by this audio system").to_owned(),
             };
-            ui.label(if load.xruns.is_some_and(|n| n > 0) { egui::RichText::new(xruns).color(t.meter_red) } else { egui::RichText::new(xruns) });
-            if ui.small_button(crate::localization::text("Reset")).clicked() {
+            ui.caption(if load.xruns.is_some_and(|n| n > 0) { egui::RichText::new(xruns).color(t.meter_red) } else { egui::RichText::new(xruns) });
+            if ui.compact_action(crate::localization::text("Reset")).clicked() {
                 let _ = app.run("ui.audio_load", json!({"reset": true}));
             }
         } else {
             let why = unmeasured_why(app.player.as_ref().map(|p| p.silent), cfg!(target_arch = "wasm32"));
-            ui.label(crate::localized_format!("Audio load: not measured ({why})", why = crate::localization::text(why)));
+            ui.caption(crate::localized_format!("Audio load: not measured ({why})", why = crate::localization::text(why)));
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
         let plugins = active_plugin_instances(app.engine.session());
-        ui.label(crate::localized_format!("Active plugin instances: {plugins}", plugins = plugins));
-        ui.label(crate::localized_format!("Tracks: {}", app.engine.session().tracks.len()));
-        ui.label(crate::localized_format!("Undo steps: {}", app.engine.undo_history().len()));
+        ui.caption(crate::localized_format!("Active plugin instances: {plugins}", plugins = plugins));
+        ui.caption(crate::localized_format!("Tracks: {}", app.engine.session().tracks.len()));
+        ui.caption(crate::localized_format!("Undo steps: {}", app.engine.undo_history().len()));
     });
     app.ui.show_system_usage = open;
 }
@@ -245,18 +250,18 @@ fn task_manager(app: &mut SoundApp, ctx: &egui::Context) {
     win(ctx, &mut open, "Task Manager", vec2(320.0, 120.0), |ui| {
         match (&app.bounce, &app.freeze) {
             (_, Some((job, _))) => {
-                ui.label(crate::localized_format!("Freezing {name}", name = job.track_name()));
-                ui.add(egui::ProgressBar::new(job.progress()));
+                ui.caption(crate::localized_format!("Freezing {name}", name = job.track_name()));
+                ui.progress(job.progress());
             }
             (Some(b), None) => {
-                ui.label(crate::localized_format!("Bouncing {} ({:.0}%)", b.path().display(), crate::bounce::progress(app) * 100.0));
-                ui.add(egui::ProgressBar::new(crate::bounce::progress(app)));
+                ui.caption(crate::localized_format!("Bouncing {} ({:.0}%)", b.path().display(), crate::bounce::progress(app) * 100.0));
+                ui.progress(crate::bounce::progress(app));
             }
             (None, None) => {
-                ui.label(crate::localization::text("No background tasks are running."));
+                ui.caption(crate::localization::text("No background tasks are running."));
             }
         }
-        ui.label(
+        ui.caption(
             egui::RichText::new(crate::localization::text("Renders and AudioSuite processes run to completion before returning."))
                 .small()
                 .color(Tokens::current().text_dim),
@@ -269,7 +274,7 @@ fn metadata(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_metadata;
     win(ctx, &mut open, "Metadata Inspector", vec2(380.0, 260.0), |ui| {
         let s = app.engine.session();
-        ui.label(egui::RichText::new(&s.name).strong());
+        ui.caption(egui::RichText::new(&s.name).strong());
         egui::Grid::new("meta").num_columns(2).striped(true).show(ui, |ui| {
             for (k, v) in [
                 ("Sample rate", format!("{} Hz", s.sample_rate.hz())),
@@ -281,14 +286,14 @@ fn metadata(app: &mut SoundApp, ctx: &egui::Context) {
                 ("Markers", s.markers.len().to_string()),
                 ("Length", s.format_position(s.content_end(), soundcraft_time::TimeFormat::MinSecs)),
             ] {
-                ui.label(crate::localization::text(k));
-                ui.label(v);
+                ui.caption(crate::localization::text(k));
+                ui.caption(v);
                 ui.end_row();
             }
         });
-        ui.separator();
+        ui.rule();
         let mut c = s.comments.clone();
-        let label = ui.label(crate::localization::text("Session comments"));
+        let label = ui.caption(crate::localization::text("Session comments"));
         if ui.text_edit_multiline(&mut c).labelled_by(label.id).changed() {
             let _ = app.engine.execute_merged("session.comments", &json!({"comments": c}), "session_comments");
         }
@@ -305,7 +310,7 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_event_list;
     win(ctx, &mut open, EVENT_LIST, vec2(420.0, 360.0), |ui| {
         let Some(cid) = crate::midi_editor::target_clip(app) else {
-            ui.label(crate::localization::text("Select a MIDI clip."));
+            ui.caption(crate::localization::text("Select a MIDI clip."));
             return;
         };
         app.midi.switch_clip(cid);
@@ -316,12 +321,12 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("evl").num_columns(5).striped(true).show(ui, |ui| {
                 for h in ["Start (ticks)", "Note", "Vel", "Length", ""] {
-                    ui.label(egui::RichText::new(crate::localization::text(h)).strong());
+                    ui.caption(egui::RichText::new(crate::localization::text(h)).strong());
                 }
                 ui.end_row();
                 for (i, n) in notes.iter().enumerate() {
-                    ui.label(egui::RichText::new(n.start.to_string()).font(mono(11.0)));
-                    ui.label(soundcraft_midi::note_name(n.pitch));
+                    ui.caption(egui::RichText::new(n.start.to_string()).font(mono(11.0)));
+                    ui.caption(soundcraft_midi::note_name(n.pitch));
                     let mut v = i64::from(n.velocity);
                     let velocity = ui.add(egui::DragValue::new(&mut v).range(1..=127)).accessible_name(crate::localization::text("Note velocity"));
                     let step = || format!("event_velocity:{}:{i}", cid.0);
@@ -335,7 +340,7 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
                     if ended && app.engine.merge_key() == Some(step().as_str()) {
                         app.engine.end_merge();
                     }
-                    ui.label(n.length.to_string());
+                    ui.caption(n.length.to_string());
                     if crate::widgets::close_button(ui, "Delete note").clicked() {
                         let _ = app.run("midi.note_delete", json!({"clip": cid.0, "indices": [i]}));
                     }
@@ -384,7 +389,7 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
         {
             step_input(app, cid, p);
         }
-        ui.label(
+        ui.caption(
             egui::RichText::new(crate::localization::text("Click keys to step-enter notes into the selected MIDI clip at the insertion point."))
                 .small(),
         );
@@ -420,7 +425,7 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             let dir = if app.ui.workspace_dir.is_empty() { crate::dialogs::default_dir() } else { app.ui.workspace_dir.clone() };
             super::workspace::line(ui, |ui| {
-                let up = ui.button(crate::localization::text("⬆")).on_hover_text(crate::localization::text("Parent folder"));
+                let up = ui.action(crate::localization::text("⬆")).on_hover_text(crate::localization::text("Parent folder"));
                 up.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localization::text("Parent folder")));
                 super::workspace::up_button(app, &up);
                 if up.clicked()
@@ -555,7 +560,7 @@ fn workspace_entries(ctx: &egui::Context, dir: &str, read: impl FnOnce(&str) -> 
 fn configurations(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_configurations;
     win(ctx, &mut open, "Window Configurations", vec2(320.0, 240.0), |ui| {
-        if ui.button(crate::localization::text("New Configuration…")).clicked() {
+        if ui.action(crate::localization::text("New Configuration…")).clicked() {
             let n = app.ui.configurations.len() + 1;
             let mut snap = app.ui.clone();
             snap.configurations.clear();
@@ -564,11 +569,11 @@ fn configurations(app: &mut SoundApp, ctx: &egui::Context) {
                 app.ui.configurations.push((format!("Configuration {n}"), v));
             }
         }
-        ui.separator();
+        ui.rule();
         let list = app.ui.configurations.clone();
         for (i, (name, v)) in list.iter().enumerate() {
             ui.horizontal(|ui| {
-                if ui.button(format!("{}  {name}", i + 1)).clicked()
+                if ui.action(format!("{}  {name}", i + 1)).clicked()
                     && let Err(error) = recall_configuration(app, v)
                 {
                     app.ui.say(crate::localized_format!("Window configuration could not be restored: {error}", error = error));
@@ -685,10 +690,10 @@ fn chosen_device<'a>(devices: &'a [DeviceInfo], name: Option<&str>) -> Option<&'
 fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<String>, devices: &[DeviceInfo]) {
     let default = devices.iter().find(|d| d.is_default).map_or_else(|| crate::localization::text("none").to_string(), |d| d.name.clone());
     let shown = value.clone().unwrap_or_else(|| crate::localized_format!("Default ({default})", default = default));
-    let combo = egui::ComboBox::from_id_salt(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
-        ui.selectable_value(value, None, crate::localized_format!("Default ({default})", default = default));
+    let combo = crate::controls::Picker::new(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
+        ui.choose(value, None, crate::localized_format!("Default ({default})", default = default));
         for d in devices {
-            ui.selectable_value(value, Some(d.name.clone()), format!("{} ({} ch)", d.name, d.max_channels));
+            ui.choose(value, Some(d.name.clone()), format!("{} ({} ch)", d.name, d.max_channels));
         }
     });
     combo.response.accessible_name(crate::localization::text(name));
@@ -700,10 +705,10 @@ fn number_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<u32>
         || crate::localization::text("Device default").to_string(),
         |v| crate::localized_format!("{v} {unit}", v = v, unit = crate::localization::text(unit)),
     );
-    let combo = egui::ComboBox::from_id_salt(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
-        ui.selectable_value(value, None, crate::localization::text("Device default"));
+    let combo = crate::controls::Picker::new(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
+        ui.choose(value, None, crate::localization::text("Device default"));
         for v in options {
-            ui.selectable_value(value, Some(*v), crate::localized_format!("{v} {unit}", v = v, unit = crate::localization::text(unit)));
+            ui.choose(value, Some(*v), crate::localized_format!("{v} {unit}", v = v, unit = crate::localization::text(unit)));
         }
     });
     combo.response.accessible_name(crate::localization::text(name));
@@ -720,15 +725,15 @@ fn disk_cache_row(app: &mut SoundApp, ui: &mut egui::Ui) {
     let mut limit = now;
     let name = crate::localization::text("Memory for files played from disk");
     ui.horizontal(|ui| {
-        ui.label(name);
-        let combo = egui::ComboBox::from_id_salt("disk_cache").width(90.0).selected_text(size(now)).show_ui(ui, |ui| {
+        ui.caption(name);
+        let combo = crate::controls::Picker::new("disk_cache").width(90.0).selected_text(size(now)).show_ui(ui, |ui| {
             for mb in [256, 512, 1024, 2048, 4096, 8192, 16384, 32768] {
-                ui.selectable_value(&mut limit, mb, size(mb));
+                ui.choose(&mut limit, mb, size(mb));
             }
         });
         combo.response.accessible_name(name);
         let used = soundcraft_mix::stream_cache_used().div_ceil(MB);
-        ui.label(crate::localized_format!("{n} MB in use", n = used));
+        ui.caption(crate::localized_format!("{n} MB in use", n = used));
     });
     if limit != now {
         match app.run("setup.disk_cache", json!({"limit_mb": limit})) {
@@ -761,21 +766,21 @@ fn midi_event_text(e: &soundcraft_mix::LiveMidi) -> String {
 /// The MIDI inputs of Setup › Playback Engine: every input port with a switch, and on request what
 /// arrives from it, to see that a keyboard gets through.
 fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
-    ui.strong("MIDI inputs");
+    ui.caption(egui::RichText::new("MIDI inputs").strong());
     let Some(m) = &app.midi_inputs else {
-        ui.weak("No audio engine, so MIDI devices are not opened.");
+        ui.caption(egui::RichText::new("No audio engine, so MIDI devices are not opened.").weak());
         return;
     };
     // A system that does not answer keeps the ports it last listed: they and their switches stay, under the message.
     if let Some(e) = m.error() {
-        ui.colored_label(ui.visuals().warn_fg_color, e);
+        ui.caption(egui::RichText::new(e).color(ui.visuals().warn_fg_color));
         if m.ports().is_empty() {
             return;
         }
     }
     let ports = m.ports().to_vec();
     if ports.is_empty() {
-        ui.weak("No MIDI input device found. Plug one in: it shows up here by itself.");
+        ui.caption(egui::RichText::new("No MIDI input device found. Plug one in: it shows up here by itself.").weak());
     }
     // Per port name: whether its debug readout is shown, and the last message seen from it.
     let debug_id = egui::Id::unique("playback-engine-midi-debug");
@@ -783,9 +788,11 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
     let (count, last) = m.feed().activity();
     let dropped = m.feed().dropped();
     if dropped > 0 {
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
-            format!("{dropped} MIDI event(s) arrived faster than they could be played and were dropped; held notes of that device were released."),
+        ui.caption(
+            egui::RichText::new(format!(
+                "{dropped} MIDI event(s) arrived faster than they could be played and were dropped; held notes of that device were released."
+            ))
+            .color(ui.visuals().warn_fg_color),
         );
     }
     if let Some(e) = last
@@ -802,12 +809,12 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
                 toggles.push((p.name.clone(), on));
             }
             match (p.enabled, p.open) {
-                (false, _) => ui.weak("off"),
-                (true, true) => ui.label("connected"),
-                (true, false) => ui.colored_label(ui.visuals().warn_fg_color, "could not be opened"),
+                (false, _) => ui.caption(egui::RichText::new("off").weak()),
+                (true, true) => ui.caption("connected"),
+                (true, false) => ui.caption(egui::RichText::new("could not be opened").color(ui.visuals().warn_fg_color)),
             };
             let shown = &mut debug.entry(p.name.clone()).or_default().0;
-            if ui.selectable_label(*shown, "Test").on_hover_text("Show what arrives from this device").clicked() {
+            if ui.choice(*shown, "Test").on_hover_text("Show what arrives from this device").clicked() {
                 *shown = !*shown;
             }
             ui.end_row();
@@ -818,13 +825,18 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     for p in &ports {
         let Some((true, seen)) = debug.get(&p.name) else { continue };
-        ui.separator();
-        ui.label(&p.name);
-        ui.weak(format!("Enabled: {}, open: {}", if p.enabled { "yes" } else { "no" }, if p.open { "yes" } else { "no" }));
-        ui.weak(match seen {
-            Some(text) => format!("Last received: {text}"),
-            None => "Last received: nothing yet".to_string(),
-        });
+        ui.rule();
+        ui.caption(&p.name);
+        ui.caption(
+            egui::RichText::new(format!("Enabled: {}, open: {}", if p.enabled { "yes" } else { "no" }, if p.open { "yes" } else { "no" })).weak(),
+        );
+        ui.caption(
+            egui::RichText::new(match seen {
+                Some(text) => format!("Last received: {text}"),
+                None => "Last received: nothing yet".to_string(),
+            })
+            .weak(),
+        );
         // Keep the readout live while it is shown.
         ui.ctx().request_repaint_after_secs(0.1);
     }
@@ -882,14 +894,14 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     win(ctx, &mut open, "Playback Engine", vec2(460.0, 360.0), |ui| {
         let t = Tokens::current();
         egui::Grid::new("pe").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
-            let system_label = ui.label(crate::localization::text("Audio system"));
+            let system_label = ui.caption(crate::localization::text("Audio system"));
             let def = systems.iter().find(|s| s.is_default).map_or("none".to_string(), |s| s.name.clone());
             let shown = draft.system.clone().unwrap_or_else(|| crate::localized_format!("Default ({default})", default = def));
-            let system = egui::ComboBox::from_id_salt("pe-system").width(300.0).selected_text(shown).show_ui(ui, |ui| {
+            let system = crate::controls::Picker::new("pe-system").width(300.0).selected_text(shown).show_ui(ui, |ui| {
                 let before = draft.system.clone();
-                ui.selectable_value(&mut draft.system, None, crate::localized_format!("Default ({default})", default = def));
+                ui.choose(&mut draft.system, None, crate::localized_format!("Default ({default})", default = def));
                 for s in systems.iter() {
-                    ui.selectable_value(&mut draft.system, Some(s.name.clone()), &s.name);
+                    ui.choose(&mut draft.system, Some(s.name.clone()), &s.name);
                 }
                 if draft.system != before {
                     // Device names belong to a system.
@@ -901,20 +913,20 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             system.response.labelled_by(system_label.id);
             ui.end_row();
             let sys = chosen_system(&systems, &draft);
-            ui.label(crate::localization::text("Output device"));
+            ui.caption(crate::localization::text("Output device"));
             device_combo(ui, "pe-out", "Output device", &mut draft.output, sys.map_or(&[][..], |s| &s.outputs));
             ui.end_row();
             if let Some(sys) = sys {
                 super::more_outputs::choice(app, ui, &mut draft, sys);
             }
-            ui.label(crate::localization::text("Input device"));
+            ui.caption(crate::localization::text("Input device"));
             device_combo(ui, "pe-in", "Input device", &mut draft.input, sys.map_or(&[][..], |s| &s.inputs));
             ui.end_row();
             let out = sys.and_then(|s| chosen_device(&s.outputs, draft.output.as_deref()));
-            ui.label(crate::localization::text("Sample rate"));
+            ui.caption(crate::localization::text("Sample rate"));
             number_combo(ui, "pe-rate", "Sample rate", &mut draft.sample_rate, out.map_or(&[][..], |d| &d.sample_rates), "Hz");
             ui.end_row();
-            ui.label(crate::localization::text("Buffer size"));
+            ui.caption(crate::localization::text("Buffer size"));
             // The combo lists standard power-of-two sizes. `setup.playback_engine` does not round
             // onto this list: it keeps any integer 16..=8192, the same as `ui.audio_device`.
             let session = app.engine.session().sample_rate.hz();
@@ -927,18 +939,18 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.add_enabled(!waiting, egui::Button::new(crate::localization::text("Refresh devices"))).clicked() {
+            if ui.add_enabled(!waiting, crate::controls::Action::new(crate::localization::text("Refresh devices"))).clicked() {
                 refresh = true;
             }
             let changed = draft != app.ui.audio;
             if ui
-                .add_enabled(changed, egui::Button::new(crate::localization::text("Apply")))
+                .add_enabled(changed, crate::controls::Action::new(crate::localization::text("Apply")))
                 .on_hover_text(crate::localization::text("Reopen the audio devices with these settings"))
                 .clicked()
             {
                 apply = true;
             }
-            if changed && ui.button(crate::localization::text("Revert")).clicked() {
+            if changed && ui.action(crate::localization::text("Revert")).clicked() {
                 draft = app.ui.audio.clone();
             }
         });
@@ -947,11 +959,11 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.ctx().data_mut(|d| d.remove_temp::<bool>(replaced_id));
             clear_replaced_edits_status(app);
         } else if ui.ctx().data(|d| d.get_temp::<bool>(replaced_id)).unwrap_or(false) {
-            ui.label(egui::RichText::new(crate::localization::text(REPLACED_EDITS)).color(ui.visuals().warn_fg_color));
+            ui.caption(egui::RichText::new(crate::localization::text(REPLACED_EDITS)).color(ui.visuals().warn_fg_color));
         }
-        ui.separator();
+        ui.rule();
         egui::Grid::new("pe-state").num_columns(2).show(ui, |ui| {
-            ui.label(crate::localization::text("Output"));
+            ui.caption(crate::localization::text("Output"));
             // A lost output keeps its name, rate and buffer, so the row must not describe it as open.
             let lost = app.player().is_some_and(soundcraft_playback::Player::lost);
             let output = app.player().map_or(crate::localization::text("none").to_string(), |p| {
@@ -975,29 +987,29 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             });
             let output = egui::RichText::new(output);
-            ui.label(if lost { output.color(ui.visuals().warn_fg_color) } else { output });
+            ui.caption(if lost { output.color(ui.visuals().warn_fg_color) } else { output });
             ui.end_row();
             super::more_outputs::state(app, ui);
             if let Some(note) = buffer_note(app) {
-                ui.label("");
-                ui.label(egui::RichText::new(buffer_note_text(note)).color(ui.visuals().warn_fg_color));
+                ui.caption("");
+                ui.caption(egui::RichText::new(buffer_note_text(note)).color(ui.visuals().warn_fg_color));
                 ui.end_row();
             }
-            ui.label(crate::localization::text("Input"));
-            ui.label(app.recorder.as_ref().map_or(crate::localization::text("opened on first record or monitor").to_string(), |r| {
+            ui.caption(crate::localization::text("Input"));
+            ui.caption(app.recorder.as_ref().map_or(crate::localization::text("opened on first record or monitor").to_string(), |r| {
                 let name = open_name(&r.device_name, &r.device_id, app.ui.audio.input.as_deref());
                 crate::localized_format!("{} · {} Hz · {} ch", name, r.sample_rate, r.channels)
             }));
             ui.end_row();
             if let Some(note) = input_buffer_note(app) {
-                ui.label("");
-                ui.label(egui::RichText::new(buffer_note_text(note)).color(ui.visuals().warn_fg_color));
+                ui.caption("");
+                ui.caption(egui::RichText::new(buffer_note_text(note)).color(ui.visuals().warn_fg_color));
                 ui.end_row();
             }
-            ui.label(crate::localization::text("Latency"));
-            ui.label(latency_line(app));
+            ui.caption(crate::localization::text("Latency"));
+            ui.caption(latency_line(app));
             ui.end_row();
-            ui.label(crate::localization::text("Record offset"));
+            ui.caption(crate::localization::text("Record offset"));
             ui.horizontal(|ui| {
                 let mut offset = app.ui.record_offset;
                 let hint = crate::localization::text("Moves recorded takes by this many samples: positive places them later, negative earlier.");
@@ -1008,19 +1020,19 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                 {
                     app.ui.status = e;
                 }
-                ui.label(crate::localization::text("samples"));
+                ui.caption(crate::localization::text("samples"));
             });
             ui.end_row();
-            ui.label(crate::localization::text("Session rate"));
+            ui.caption(crate::localization::text("Session rate"));
             let sr = app.engine.session().sample_rate.hz();
             let note = app
                 .player()
                 .filter(|p| !p.silent && p.device_rate != sr)
                 .map_or(String::new(), |_| crate::localization::text(" (resampled to the device rate)").to_string());
-            ui.label(crate::localized_format!("{sr} Hz{note}", sr = sr, note = note));
+            ui.caption(crate::localized_format!("{sr} Hz{note}", sr = sr, note = note));
             ui.end_row();
         });
-        ui.label(
+        ui.caption(
             egui::RichText::new(crate::localization::text(
                 "Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks.",
             ))
@@ -1034,10 +1046,10 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         if cfg!(not(target_arch = "wasm32")) {
             disk_cache_row(app, ui);
         }
-        if ui.button(crate::localization::text("Reconnect audio device")).clicked() {
+        if ui.action(crate::localization::text("Reconnect audio device")).clicked() {
             app.reconnect_audio();
         }
-        ui.separator();
+        ui.rule();
         midi_inputs(app, ui);
     });
     if refresh {
@@ -1306,30 +1318,30 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
         if let Some(error) = ui.data(|data| data.get_temp::<String>(io_error_id())) {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
-        ui.label(egui::RichText::new(crate::localization::text("Busses")).strong());
+        ui.caption(egui::RichText::new(crate::localization::text("Busses")).strong());
         bus_rows(app, ui);
-        if ui.button(crate::localization::text("New Bus")).clicked() {
+        if ui.action(crate::localization::text("New Bus")).clicked() {
             let name = crate::mix_window::free_bus_name(app.engine.session());
             let _ = io_run(app, ui.ctx(), "mix.new_bus", json!({"name": name}));
         }
-        ui.separator();
-        ui.label(egui::RichText::new(crate::localization::text("Outputs")).strong());
+        ui.rule();
+        ui.caption(egui::RichText::new(crate::localization::text("Outputs")).strong());
         // Main output format: stereo, or a surround format (the mix and master faders follow).
         let main = app.engine.session().main_format();
         ui.horizontal(|ui| {
-            let main_label = ui.label(crate::localization::text("Main output"));
+            let main_label = ui.caption(crate::localization::text("Main output"));
             let format =
-                egui::ComboBox::from_id_salt("main_output_format").selected_text(crate::localization::text(main.label())).show_ui(ui, |ui| {
+                crate::controls::Picker::new("main_output_format").selected_text(crate::localization::text(main.label())).show_ui(ui, |ui| {
                     for f in
                         soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=soundcraft_mix::MAX_MAIN_CHANNELS).contains(&f.channels()))
                     {
-                        if ui.selectable_label(f == main, crate::localization::text(f.label())).clicked() && f != main {
+                        if ui.choice(f == main, crate::localization::text(f.label())).clicked() && f != main {
                             let _ = io_run(app, ui.ctx(), "setup.main_format", json!({"format": f.label()}));
                         }
                     }
                 });
             format.response.labelled_by(main_label.id);
-            ui.label(egui::RichText::new(crate::localized_format!("{n} ch", n = main.channels())).small());
+            ui.caption(egui::RichText::new(crate::localized_format!("{n} ch", n = main.channels())).small());
         });
         lfe_lowpass_row(app, ui, main);
         let channels = app.player.as_ref().map_or(0, |player| usize::from(player.device_channels));
@@ -1358,7 +1370,7 @@ fn bus_rows(app: &mut SoundApp, ui: &mut egui::Ui) {
                     row.col(|ui| {
                         let key = egui::Id::unique(("bus_name", name.clone()));
                         let mut edit: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| name.clone());
-                        let response = ui.add(egui::TextEdit::singleline(&mut edit).desired_width(f32::INFINITY));
+                        let response = ui.add(crate::controls::Input::new(&mut edit).desired_width(f32::INFINITY));
                         let response = crate::widgets::named_text_field(response, &crate::localized_format!("Bus name: {name}", name = name));
                         ui.ctx().memory_mut(|m| m.data.insert_temp(key, edit.clone()));
                         if response.lost_focus() && edit != name {
@@ -1366,10 +1378,10 @@ fn bus_rows(app: &mut SoundApp, ui: &mut egui::Ui) {
                         }
                     });
                     row.col(|ui| {
-                        ui.label(format.label());
+                        ui.caption(format.label());
                     });
                     row.col(|ui| {
-                        let delete = ui.small_button(crate::localization::text("Delete"));
+                        let delete = ui.compact_action(crate::localization::text("Delete"));
                         let delete_name = crate::localized_format!("Delete bus {name}", name = name);
                         delete.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &delete_name));
                         if delete.clicked() {
@@ -1386,11 +1398,11 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
     let paths = app.engine.session().outputs.clone();
     let (new_output, default) = ui
         .horizontal(|ui| {
-            let new_output = ui.button(crate::localization::text("New Output")).clicked();
+            let new_output = ui.action(crate::localization::text("New Output")).clicked();
             // Default: delete the paths not in
             // use, restore default names, and make a path for every pair of the device's outputs.
             let default = ui
-                .button(crate::localization::text("Default"))
+                .action(crate::localization::text("Default"))
                 .on_hover_text(crate::localization::text("Restore the default output paths of the current device"))
                 .clicked();
             (new_output, default)
@@ -1424,7 +1436,7 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
             ui.strong(crate::localization::text("Path"));
             let format_label = ui.strong(crate::localization::text("Format"));
             ui.strong(crate::localization::text("First channel"));
-            ui.label("");
+            ui.caption("");
             ui.end_row();
             for (index, path) in paths.iter().enumerate() {
                 // The path's name as of this frame's commands: a rename below changes it.
@@ -1445,15 +1457,15 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                 let mut format = path.format;
                 if index == 0 {
                     format = app.engine.session().main_format();
-                    ui.label(crate::localization::text(format.label()));
+                    ui.caption(crate::localization::text(format.label()));
                 } else {
-                    egui::ComboBox::from_id_salt(("output_format", index))
+                    crate::controls::Picker::new(("output_format", index))
                         .selected_text(crate::localization::text(format.label()))
                         .show_ui(ui, |ui| {
                             for option in
                                 ChannelFormat::ALL.into_iter().filter(|option| (1..=soundcraft_mix::MAX_CHANNELS).contains(&option.channels()))
                             {
-                                ui.selectable_value(&mut format, option, crate::localization::text(option.label()));
+                                ui.choose(&mut format, option, crate::localization::text(option.label()));
                             }
                         })
                         .response
@@ -1483,13 +1495,13 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                         super::more_outputs::connected(app, first - 1, format.channels())
                     };
                     if !fits {
-                        ui.label(crate::localization::text(if index == 0 { "Playing from channel 1" } else { "Unavailable" }));
+                        ui.caption(crate::localization::text(if index == 0 { "Playing from channel 1" } else { "Unavailable" }));
                     } else if index != 0 && !super::more_outputs::confirmed(app, first - 1, format.channels()) {
                         // Its device was asked for but has not answered yet: it may still be refused.
-                        ui.label(crate::localization::text("Opening"));
+                        ui.caption(crate::localization::text("Opening"));
                     }
                     if index != 0 {
-                        let delete = ui.small_button(crate::localization::text("Delete"));
+                        let delete = ui.compact_action(crate::localization::text("Delete"));
                         let delete_name = crate::localized_format!("Delete output {name}", name = row_name);
                         delete.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &delete_name));
                         if delete.clicked() {
@@ -1545,15 +1557,15 @@ fn lfe_lowpass_row(app: &mut SoundApp, ui: &mut egui::Ui, main: soundcraft_model
     }
     let name = |hz: f32| if hz == 0.0 { crate::localization::text("Off").to_string() } else { lfe_corner_label(hz) };
     ui.horizontal(|ui| {
-        let label = ui.label(crate::localization::text("LFE low-pass"));
-        let choice = egui::ComboBox::from_id_salt("lfe_lowpass").selected_text(name(now)).show_ui(ui, |ui| {
+        let label = ui.caption(crate::localization::text("LFE low-pass"));
+        let choice = crate::controls::Picker::new("lfe_lowpass").selected_text(name(now)).show_ui(ui, |ui| {
             // The usual corners, and the session's own if a command set another.
             let mut corners = vec![0.0, 80.0, 120.0];
             if !corners.contains(&now) {
                 corners.push(now);
             }
             for hz in corners {
-                if ui.selectable_label(hz == now, name(hz)).clicked() && hz != now {
+                if ui.choice(hz == now, name(hz)).clicked() && hz != now {
                     let _ = app.run("mix.lfe_lowpass", json!({"hz": hz}));
                 }
             }
@@ -1581,20 +1593,20 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
                 .map(|c| c.id)
         });
         let Some(cid) = clip else {
-            ui.label(crate::localization::text("Select an audio clip."));
+            ui.caption(crate::localization::text("Select an audio clip."));
             return;
         };
         let name = app.engine.session().find_clip(cid).map(|(_, c)| c.name.clone()).unwrap_or_default();
         let bypass = app.engine.session().edit.flag(&format!("clip_fx.bypass.{}", cid.0));
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(&name).strong());
-            if ui.selectable_label(bypass, crate::localization::text("Bypass")).clicked() {
+            ui.caption(egui::RichText::new(&name).strong());
+            if ui.choice(bypass, crate::localization::text("Bypass")).clicked() {
                 let _ = app.run("clip.effects_bypass", json!({"clips": [cid.0]}));
             }
-            if ui.button(crate::localization::text("Render")).clicked() {
+            if ui.action(crate::localization::text("Render")).clicked() {
                 let _ = app.run("clip.effects_render", json!({"clips": [cid.0]}));
             }
-            if ui.button(crate::localization::text("Clear")).clicked() {
+            if ui.action(crate::localization::text("Clear")).clicked() {
                 let _ = app.run("edit.clear_clip_effects", json!({"clips": [cid.0]}));
             }
         });

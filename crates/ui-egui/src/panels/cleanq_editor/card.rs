@@ -2,6 +2,7 @@
 //! the type and place rows, On, Solo, Sweep, Dyn and remove, and the dynamics when the band is
 //! dynamic. The value fields take a drag, the arrow keys or a typed value.
 
+use crate::controls::EditorUi as _;
 use egui::{DragValue, Role, UiBuilder, WidgetInfo};
 
 use super::graph::type_name;
@@ -336,9 +337,9 @@ fn slope_box(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, slot: usize, slope: i32, 
     let mut chosen = None;
     let resp = ui
         .scope_builder(UiBuilder::new().max_rect(vr), |ui| {
-            egui::ComboBox::from_id_salt(("cleanq-slope", slot)).width(vr.width()).selected_text(text(slope)).show_ui(ui, |ui| {
+            crate::controls::Picker::new(("cleanq-slope", slot)).width(vr.width()).selected_text(text(slope)).show_ui(ui, |ui| {
                 for i in 0..q::NUM_SLOPES {
-                    if ui.selectable_label(i == slope, text(i)).clicked() {
+                    if ui.choice(i == slope, text(i)).clicked() {
                         chosen = Some(i);
                     }
                 }

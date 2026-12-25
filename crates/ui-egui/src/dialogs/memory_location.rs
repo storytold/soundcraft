@@ -2,6 +2,7 @@
 //! craft-ui's shared parameter dialog on the app's dialog host (see `setup_forms`); this module holds its values, its
 //! rows and the rules between them.
 
+use crate::controls::EditorUi as _;
 use craft_theme::Srgba;
 use craft_ui::choice::{RadioGroup, Swatch};
 use craft_ui::contract::{Bind, Gap, Outcome as _, Show as _, ShowContainer as _};
@@ -540,7 +541,7 @@ fn colour_row(ui: &mut Ui, color: &mut Option<Option<[u8; 3]>>, original: Option
     }
     let named = focused.or_else(|| offered.iter().position(|o| Some(o.1) == *color));
     if let Some((name, _)) = named.and_then(|i| offered.get(i)) {
-        ui.label(crate::localization::text(name));
+        ui.caption(crate::localization::text(name));
     }
     group.output.response().clone()
 }

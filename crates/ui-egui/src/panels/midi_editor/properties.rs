@@ -2,6 +2,7 @@
 
 use super::Roll;
 use crate::SoundApp;
+use crate::controls::EditorUi as _;
 use serde_json::json;
 use soundcraft_model::ClipId;
 
@@ -69,25 +70,25 @@ pub(super) fn window(app: &mut SoundApp, ctx: &egui::Context, cid: ClipId) {
         .show(ctx, |ui| {
             egui::Grid::new("note-properties").num_columns(2).show(ui, |ui| {
                 let v = &mut state.typed;
-                let field = |ui: &mut egui::Ui, label: &str, value: egui::DragValue<'_>| {
-                    let name = ui.label(label).id;
+                fn field(ui: &mut egui::Ui, label: &str, value: impl egui::Widget) {
+                    let name = ui.caption(label).id;
                     ui.add(value).labelled_by(name);
                     ui.end_row();
-                };
-                field(ui, crate::localization::text("Start (ticks)"), egui::DragValue::new(&mut v.start).range(0..=i64::MAX));
+                }
+                field(ui, crate::localization::text("Start (ticks)"), crate::controls::Number::new(&mut v.start).range(0..=i64::MAX));
                 let pitch = egui::DragValue::new(&mut v.pitch)
                     .range(0..=127)
                     .custom_formatter(|p, _| soundcraft_midi::note_name(p as u8))
                     .custom_parser(pitch_of);
                 field(ui, crate::localization::text("Pitch"), pitch);
-                field(ui, crate::localization::text("Velocity"), egui::DragValue::new(&mut v.velocity).range(1..=127));
-                field(ui, crate::localization::text("Release Velocity"), egui::DragValue::new(&mut v.release_velocity).range(0..=127));
-                field(ui, crate::localization::text("Length (ticks)"), egui::DragValue::new(&mut v.length).range(1..=i64::MAX));
-                field(ui, crate::localization::text("Channel"), egui::DragValue::new(&mut v.channel).range(1..=16));
+                field(ui, crate::localization::text("Velocity"), crate::controls::Number::new(&mut v.velocity).range(1..=127));
+                field(ui, crate::localization::text("Release Velocity"), crate::controls::Number::new(&mut v.release_velocity).range(0..=127));
+                field(ui, crate::localization::text("Length (ticks)"), crate::controls::Number::new(&mut v.length).range(1..=i64::MAX));
+                field(ui, crate::localization::text("Channel"), crate::controls::Number::new(&mut v.channel).range(1..=16));
             });
             ui.horizontal(|ui| {
-                apply = ui.button(crate::localization::text("Apply")).clicked();
-                cancel |= ui.button(crate::localization::text("Cancel")).clicked();
+                apply = ui.action(crate::localization::text("Apply")).clicked();
+                cancel |= ui.action(crate::localization::text("Cancel")).clicked();
             });
         });
     if apply {

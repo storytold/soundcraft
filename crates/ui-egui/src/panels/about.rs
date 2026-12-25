@@ -1,4 +1,5 @@
 use super::{SoundApp, bold, mono, vec2};
+use crate::controls::EditorUi as _;
 
 /// About window tabs for version information, contributors and models.
 pub(super) fn about(app: &mut SoundApp, ctx: &egui::Context) {
@@ -16,28 +17,28 @@ pub(super) fn about(app: &mut SoundApp, ctx: &egui::Context) {
             let mut tab = ui.data_mut(|d| d.get_temp::<u8>(tab_id)).unwrap_or(0);
             ui.horizontal(|ui| {
                 for (i, l) in (0u8..).zip(["About", "Contributors", "Models"]) {
-                    if ui.selectable_label(tab == i, crate::localization::text(l)).clicked() {
+                    if ui.choice(tab == i, crate::localization::text(l)).clicked() {
                         tab = i;
                     }
                 }
             });
             ui.data_mut(|d| d.insert_temp(tab_id, tab));
-            ui.separator();
+            ui.rule();
             match tab {
                 1 => crate::credits::contributors_ui(ui),
                 2 => crate::credits::models_ui(ui),
                 _ => {
                     let channel = crate::os_window::name_for(crate::os_window::identity());
-                    ui.label(egui::RichText::new(channel).font(bold(22.0)));
-                    ui.label(crate::localized_format!("Version {}", crate::build_version()));
+                    ui.caption(egui::RichText::new(channel).font(bold(22.0)));
+                    ui.caption(crate::localized_format!("Version {}", crate::build_version()));
                     if crate::os_window::identity() == crate::os_window::LaunchIdentity::NightlyV1 {
-                        ui.label(crate::localization::text("Updated by ArtCraft Launcher."));
-                        ui.hyperlink_to(crate::localization::text("Report a problem"), "https://github.com/storytold/soundcraft/issues");
+                        ui.caption(crate::localization::text("Updated by ArtCraft Launcher."));
+                        ui.web_link(crate::localization::text("Report a problem"), "https://github.com/storytold/soundcraft/issues");
                     }
-                    ui.label(crate::localization::text("An open-source digital audio workstation from the ArtCraft team."));
-                    ui.label(crate::localization::text("Dual-licensed MIT OR Apache-2.0. Made with Rust and egui."));
-                    ui.hyperlink_to("getartcraft.com/apps/soundcraft", "https://getartcraft.com/apps/soundcraft");
-                    ui.hyperlink_to(crate::localization::text("Join us on Discord"), "https://discord.gg/artcraft");
+                    ui.caption(crate::localization::text("An open-source digital audio workstation from the ArtCraft team."));
+                    ui.caption(crate::localization::text("Dual-licensed MIT OR Apache-2.0. Made with Rust and egui."));
+                    ui.web_link("getartcraft.com/apps/soundcraft", "https://getartcraft.com/apps/soundcraft");
+                    ui.web_link(crate::localization::text("Join us on Discord"), "https://discord.gg/artcraft");
                 }
             }
         });
@@ -57,7 +58,7 @@ pub(super) fn session_info(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             let text = soundcraft_engine::inspect::session_text(&app.engine);
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.label(egui::RichText::new(text).font(mono(11.0)));
+                ui.caption(egui::RichText::new(text).font(mono(11.0)));
             });
         });
     super::escape::window(ctx, &shown, &mut open);
