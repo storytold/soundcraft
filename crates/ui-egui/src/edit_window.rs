@@ -56,10 +56,9 @@ pub use layout::{
     track_height, x_of,
 };
 use overlay::overlay;
-#[cfg(test)]
-use overlay::playhead_colour;
-pub(crate) use rulers::DEFAULT_MARKER_COLOR;
+pub(crate) use overlay::playhead_colour;
 pub use rulers::ruler_height;
+pub(crate) use rulers::{DEFAULT_MARKER_COLOR, marker_has_keyboard};
 #[cfg(test)]
 use rulers::{arrow_half, selection_marker_colour, selection_markers};
 use rulers::{column_titles, draw_rulers, views_button};
@@ -68,6 +67,8 @@ pub(crate) use scroll::leave_room_for_gutters;
 use scroll::{FollowFrame, follow_update};
 use scroll::{follow_zoom_toggle, hscrollbar, scroll_and_zoom, scroll_into_view};
 pub use scroll::{zoom_toggle, zoom_toggle_to_track_area};
+#[cfg(test)]
+pub(crate) use tracks::track_menu_item_enabled;
 pub(crate) use tracks::{click_track, height_targets, track_context_menu};
 use tracks::{in_edit_window, track_row};
 use universe::universe;
@@ -100,7 +101,12 @@ fn dock_tabs(app: &mut SoundApp, ui: &mut Ui) {
             ui.painter().rect_filled(tr, 3.0, t.accent_dark);
         }
         ui.painter().galley(pos2(tr.min.x + 8.0, tr.center().y - g.size().y * 0.5), g, Color32::WHITE);
-        if ui.interact(tr, ui.scope_id().with(("dock", label)), Sense::click()).clicked() {
+        let resp = ui.interact(tr, ui.scope_id().with(("dock", label)), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, crate::localization::text(label)));
+        if resp.has_focus() {
+            ui.painter().rect_stroke(tr, 3.0, Stroke::new(1.5, if on { Color32::WHITE } else { t.text }), StrokeKind::Inside);
+        }
+        if resp.clicked() {
             let _ = app.run(id, json!({}));
         }
         x = tr.max.x + 6.0;
@@ -306,7 +312,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     // Below the tracks a click clears the selection and a double-click opens New Tracks.
     let empty = Rect::from_min_max(pos2(full.min.x, y.max(tl.min.y)), tl.max);
     if empty.height() > 4.0 {
-        let resp = ui.interact(empty, ui.scope_id().with("empty"), Sense::click());
+        let resp = ui.interact(empty, ui.scope_id().with("empty"), Sense::CLICK);
         if resp.double_clicked() {
             let _ = crate::dialogs::open_or_refuse(app, "track.new");
         } else if resp.clicked() {
@@ -327,7 +333,8 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
         let frac = tl.height() / content_h;
         let off = app.edit_layout.scroll_y / content_h;
         let thumb = Rect::from_min_size(pos2(vs.min.x + 2.0, vs.min.y + vs.height() * off), vec2(vs.width() - 4.0, (vs.height() * frac).max(20.0)));
-        let resp = ui.interact(vs, ui.scope_id().with("vscroll"), Sense::drag());
+        let resp = ui.interact(vs, ui.scope_id().with("vscroll"), Sense::DRAG);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ScrollBar, true, crate::localization::text("Scroll the tracks")));
         ui.painter().rect_filled(thumb, 3.0, t.scroll_thumb(t.panel_bg, resp.hovered() || resp.dragged()));
         if resp.dragged() {
             app.edit_layout.scroll_by(resp.drag_delta().y / frac, tl.height());
