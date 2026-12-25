@@ -62,6 +62,13 @@ impl NativeMenu {
         let aliases = menus::ui_aliases();
         for root in menus::tree() {
             let submenu = native.add_branch(app, &root, &aliases)?;
+            if root.path == "Window" {
+                // The check rows the in-window menu bar draws by hand below the tree's entries.
+                submenu.append(&PredefinedMenuItem::separator())?;
+                for (command, label) in menus::WINDOW_TOGGLES {
+                    native.add_item(app, &submenu, soundcraft_ui_egui::localization::text(label), "", Some((*command).into()))?;
+                }
+            }
             native.menu.append(&submenu)?;
         }
         native.menu.init_for_nsapp();
@@ -121,7 +128,10 @@ impl NativeMenu {
                 && let Some(command) = &entry.command
                 && menus::item_state(app, &entry.path, Some(command)).0
             {
-                if entry.path.is_empty() && (command.starts_with("window.") || command == "setup.preferences") {
+                if menus::WINDOW_TOGGLES.iter().any(|(toggle, _)| toggle == command) {
+                    // A check row: a click flips it, and the next `sync` shows the new state.
+                    let _ = app.run(command, serde_json::json!({}));
+                } else if entry.path.is_empty() && (command.starts_with("window.") || command == "setup.preferences") {
                     // Application-menu window entries open their window rather than toggling it.
                     let _ = app.run(command, serde_json::json!({"value": true}));
                 } else {
