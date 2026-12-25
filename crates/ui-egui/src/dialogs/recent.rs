@@ -67,7 +67,8 @@ impl SoundApp {
         }
     }
 
-    /// For the desktop host: whether the recent list changed since the last call (save it now).
+    /// For the desktop host: whether the recent list or the Media Folders changed since the last call (save
+    /// them now: a crash must not lose them).
     pub fn take_recent_changed(&mut self) -> bool {
         std::mem::take(&mut self.recent_changed)
     }
@@ -155,7 +156,7 @@ pub(crate) fn clear(app: &mut SoundApp) {
 pub(crate) fn open_session(app: &mut SoundApp, path: &str) {
     if let Err(e) = crate::dialogs::run_or_ask(app, "session.open", json!({"path": path})) {
         log::warn!("{path}: {e}");
-        app.ui.status = crate::localized_format!("Could not open {path}: {e}", path = path, e = e);
+        app.ui.say(crate::localized_format!("Could not open {path}: {e}", path = path, e = crate::localization::error_text(&e)));
     }
 }
 

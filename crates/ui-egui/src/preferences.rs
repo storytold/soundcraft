@@ -1001,7 +1001,7 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
         if ui.checkbox(&mut on, crate::localization::text("Let AI agents use this window")).changed()
             && let Err(e) = app.run(crate::agents::SETTINGS_COMMAND, json!({"connectAgents": on}))
         {
-            app.ui.status = e;
+            app.ui.say(e);
             return;
         }
         ui.add_space(4.0);
@@ -1037,7 +1037,7 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
         "whenAppClosed": next.when_app_closed,
     });
     if let Err(e) = app.run(crate::agents::SETTINGS_COMMAND, params) {
-        app.ui.status = e;
+        app.ui.say(e);
     }
 }
 
@@ -1703,6 +1703,36 @@ mod tests {
                 assert_eq!(app.ui.show_frame_time, current, "legacy snapshot: {legacy}");
             }
         }
+    }
+
+    /// Recalling a layout keeps the sessions opened since it was saved, the audio device and MIDI inputs in use now,
+    /// the Workspace window's folder and the status line's message.
+    #[test]
+    fn configuration_recall_keeps_recent_sessions_and_devices() {
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.ui.recent_sessions = vec!["/old.scraft".into()];
+        app.ui.audio.output = Some("Old interface".into());
+        app.ui.midi_inputs_off = vec!["Old keyboard".into()];
+        app.ui.workspace_dir = "/old".into();
+        app.ui.status = "Old message".into();
+        app.ui.narrow_mix = true;
+        app.run("window.config_new", json!({})).unwrap();
+        let saved = app.ui.configurations[0].1.clone();
+
+        app.ui.recent_sessions = vec!["/new.scraft".into(), "/old.scraft".into()];
+        app.ui.audio.output = Some("New interface".into());
+        app.ui.midi_inputs_off = vec!["New keyboard".into()];
+        app.ui.workspace_dir = "/new".into();
+        app.ui.status = "New message".into();
+        app.ui.narrow_mix = false;
+        let (recent, audio, inputs) = (app.ui.recent_sessions.clone(), app.ui.audio.clone(), app.ui.midi_inputs_off.clone());
+
+        crate::windows::recall_configuration(&mut app, &saved).unwrap();
+        assert!(app.ui.narrow_mix, "the window layout itself is recalled");
+        assert_eq!(app.ui.recent_sessions, recent);
+        assert_eq!(app.ui.audio, audio);
+        assert_eq!(app.ui.midi_inputs_off, inputs);
+        assert_eq!((app.ui.workspace_dir.as_str(), app.ui.status.as_str()), ("/new", "New message"));
     }
 
     /// Recalling a layout clamps hostile current history settings before synchronizing the engine.
