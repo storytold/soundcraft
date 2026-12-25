@@ -37,6 +37,7 @@ mod export_clips_prompt;
 mod floating_escape;
 mod focused_control_keys;
 mod focused_dialog_buttons;
+mod folder_block;
 mod frame_time_option;
 mod group_dialog;
 mod groups_list_actions;

@@ -662,6 +662,23 @@ impl MixEngine {
         changed
     }
 
+    /// Runs the hosted inserts the session moves knobs of on `seconds` of silence before a render of
+    /// `range`, in the main mix or in `bus`, and resets them (see [`strip::settle_inserts`]). Only on
+    /// the tracks heard there. True when that changed a latency. Offline only, on the thread that owns
+    /// the plugins: it allocates and gives them main-thread time.
+    pub(crate) fn settle_inserts(&mut self, s: &Session, bus: Option<BusId>, range: Range, seconds: f64) -> bool {
+        self.ensure_synced(s);
+        let frames = (f64::from(self.sample_rate) * seconds) as usize;
+        let heard = self.tracks_heard(s, bus, range);
+        let mut changed = false;
+        for t in s.tracks.iter().filter(|t| heard.contains(&t.id)) {
+            if let Some(strip) = self.strips.get_mut(&t.id) {
+                changed |= strip::settle_inserts(s, t, strip, range.start, frames, self.max_block);
+            }
+        }
+        changed
+    }
+
     /// Main-thread time for every plugin ([`Plugin::idle`]): offline renders give it between
     /// blocks, the audio thread never does. True when an insert's or an instrument's latency
     /// changed (both are delay-compensated).
@@ -1192,9 +1209,7 @@ impl MixEngine {
                 strip.gr = 0.0;
                 for (i, ins) in t.mixer.inserts.iter().enumerate() {
                     if let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i))
-                        && ins.active
-                        && !ins.bypass
-                        && !slot.failed
+                        && slot.plays(ins)
                     {
                         apply_params(slot, ins, t, i, blk.clock(age).at(0));
                         slot.plugin.set_transport(&transport);

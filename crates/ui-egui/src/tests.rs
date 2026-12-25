@@ -4538,6 +4538,14 @@ fn recover_keeps_the_open_session_when_its_changes_can_not_be_autosaved() {
     assert!(app.ui.status.contains("nothing was recovered"), "{}", app.ui.status);
     assert_eq!(soundcraft_engine::autosave::leftovers(&root).len(), 1, "the work to recover is still there");
     assert_eq!(app.leftovers, left, "and it is offered again");
+    // The autosave isn't tried again by itself: another failure would take the place of what to do now.
+    // (longer than the autosaver waits between two writes)
+    let refused = app.ui.status.clone();
+    for _ in 0..30 {
+        app.autosave_changes();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(app.ui.status, refused);
 
     let mut app = edited("Mine");
     let other = dir.path().join("Other");
