@@ -2516,6 +2516,20 @@ mod tests {
         }
     }
 
+    /// Right behind Cancel Record Take, what starts playback over plays, as right behind Stop. Destructive Record refuses to
+    /// cancel, so there the take goes on and they still wait.
+    #[test]
+    fn play_edit_right_behind_a_cancelled_take_plays() {
+        for destructive in [false, true] {
+            let mut app = midi_pass();
+            app.run("options.destructive_record", json!({"value": destructive})).unwrap();
+            app.run("transport.cancel_take", json!({})).unwrap();
+            assert_eq!(app.run("transport.play_selection", json!({})).is_err(), destructive);
+            app.handle_transport(1.0 / 60.0);
+            assert_eq!((app.engine.transport.recording, app.is_playing()), (destructive, true));
+        }
+    }
+
     /// Punching out (Record pressed again mid-take) ends the take and leaves the transport
     /// running, like QuickPunch: the punch clears, the take is placed inside the punch range,
     /// and playback continues from where it was.
