@@ -181,7 +181,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 // CleanQ's own editor, alone: its top bar, graph and band cards reach every
                 // parameter (and `mix.insert_params` does headlessly), so no generic list.
                 Some(soundcraft_dsp::PluginView::CleanQ) if !instrument => {
-                    super::cleanq_editor::editor(app, ui, tid, slot, &ins);
+                    super::cleanq_editor::show(app, ui, tid, slot, &ins);
                     return;
                 }
                 // The response with a node per band; the parameter list stays below it.
@@ -443,6 +443,8 @@ pub(super) fn edit_param(
             } else if !instrument {
                 app.correct_editor(tid, slot, p.id, now);
                 app.restore_linked_editors(wrote.siblings, slot, p);
+            } else {
+                app.instrument_value_set(tid);
             }
         } else {
             x = before;
@@ -454,10 +456,13 @@ pub(super) fn edit_param(
     let moved = fence || (x - v).abs() > f32::EPSILON || (curve && x != v);
     if moved {
         let applied = if instrument {
-            app.engine
+            let done = app
+                .engine
                 .execute_merged("mix.instrument_param", &json!({"track": tid.0, "param": p.id, "value": x}), &merge())
                 .ok()
-                .map(|_| (x, Vec::new()))
+                .map(|_| (x, Vec::new()));
+            // Others the instrument moves along with this one are edits, not its own reports.
+            done.inspect(|_| app.instrument_value_set(tid))
         } else {
             app.edit_insert_param(tid, slot, p.id, x, &merge(), true)
         };
