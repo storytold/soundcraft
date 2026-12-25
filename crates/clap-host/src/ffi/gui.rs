@@ -439,8 +439,9 @@ impl GuiLink {
                 if self.host.gui_hide.swap(false, Ordering::Relaxed)
                     && let Some(f) = vt.hide
                 {
-                    // SAFETY: as above.
-                    g.visible = !unsafe { f(g.plugin) };
+                    // SAFETY: as above. One that declines leaves the editor as it was: a hide
+                    // never puts an editor on screen, so an already hidden one stays hidden.
+                    g.visible &= !unsafe { f(g.plugin) };
                 }
             }
         }
