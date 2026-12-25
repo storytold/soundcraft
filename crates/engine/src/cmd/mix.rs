@@ -193,6 +193,15 @@ pub fn specs() -> Vec<CommandSpec> {
             send
         ),
         cmd!(
+            "mix.headphone_mix",
+            "Headphone Mix",
+            [],
+            None,
+            "{tracks?, output: output path, reset?: false}: a mix of its own on that output, for a performer's headphones. Each track gets a pre-fader send there at the level, pan and mute it has in the main mix at the playhead, so the main faders don't change it afterwards. A solo isn't counted, a mono instrument track starts in the middle, a track that plays only on other outputs starts as it is there, and a track that plays nowhere starts at its own fader and mute. A submix's pan and inserts aren't copied. A send that is already there keeps its level unless `reset` → {output, sends: [{track, slot, kept}], left_out: [{track, name, why}]}, and with the window open `available`: whether the audio device in use has that output",
+            has_selection,
+            headphone_mix::headphone_mix
+        ),
+        cmd!(
             "track.route_to_track",
             "Route to Track",
             [],
@@ -301,7 +310,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy to Send...",
             ["Edit", "Automation"],
             Some("Cmd+Alt+H"),
-            "{tracks?, send: slot}",
+            "{tracks?, send?: 0..9|a..j (absent: Send A)} — gives the level of that send the volume automation of its track, or a flat line at the volume without any, always for the whole track, also with a time selection; tracks without that send are left alone → {tracks, slot, skipped}",
             has_selection,
             copy_to_send
         ),
@@ -2909,12 +2918,18 @@ fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
             bad("automation.copy_to_send", format!("`send` must be 0..{} or a..{}", SEND_SLOTS - 1, (b'a' + SEND_SLOTS as u8 - 1) as char))
         })?,
     } as u8;
+    let has_send = |t: &TrackId| e.session().track(*t).is_some_and(|tr| tr.mixer.sends.get(usize::from(slot)).is_some_and(Option::is_some));
+    let (tracks, skipped): (Vec<TrackId>, Vec<TrackId>) = tracks.into_iter().partition(has_send);
+    if tracks.is_empty() {
+        return Err(bad("automation.copy_to_send", format!("none of the tracks has a send in slot {}", (b'A' + slot) as char)));
+    }
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
             let pts = tr.lane(&AutoParam::Volume).map(|l| l.points.clone()).unwrap_or_default();
             let v = tr.mixer.volume_db;
             let lane = tr.lane_mut(&AutoParam::SendLevel(slot));
+            lane.points.clear();
             if pts.is_empty() {
                 lane.set_point(0, v);
             }
@@ -2923,9 +2938,10 @@ fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
-    Ok(json!({}))
+    Ok(json!({"tracks": tracks, "slot": slot, "skipped": skipped}))
 }
 
+mod headphone_mix;
 mod send_transfer;
 
 mod route_to_track;

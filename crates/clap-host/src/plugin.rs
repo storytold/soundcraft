@@ -626,6 +626,10 @@ impl PluginEditor for ClapEditor {
         self.link.set_aside(aside);
     }
 
+    fn service_window(&mut self) {
+        self.link.service_window();
+    }
+
     fn idle(&mut self) -> Vec<(String, f32)> {
         let raw = self.link.idle();
         // What a plugin without an editor reports (a meter, say) is no edit of the user's.
