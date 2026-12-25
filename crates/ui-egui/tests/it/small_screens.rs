@@ -448,3 +448,25 @@ fn the_wheel_over_the_notes_leaves_the_midi_editor_in_place() {
     assert!(h.state().midi.scroll > rows, "the notes scroll");
     assert_eq!(toolbar(&h), at, "the editor stays");
 }
+
+/// A scroll that begins over the toolbar brings the velocities up, and leaves the notes where they are when they arrive
+/// under the pointer.
+#[test]
+fn the_wheel_from_the_toolbar_reaches_the_velocities() {
+    let mut h = harness(SMALL, open_piano_roll);
+    let rows = h.state().midi.scroll;
+    let toolbar = h.get_by_role_and_label(Role::Button, "Quantize").rect().center();
+    h.hover_at(toolbar);
+    h.run_steps(1);
+    for _ in 0..30 {
+        wheel(&h, egui::MouseWheelUnit::Point, vec2(0.0, -12.0));
+        h.run_steps(2);
+    }
+    h.run_steps(20);
+    assert_eq!(h.state().midi.scroll, rows, "the notes stay");
+    let seen = h.output().shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == "Velocity" => shape.clip_rect.contains_rect(text.visual_bounding_rect()),
+        _ => false,
+    });
+    assert!(seen, "the velocities are in view");
+}

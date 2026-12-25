@@ -33,6 +33,8 @@ pub struct MidiEditorState {
     pub selected: Vec<usize>,
     pub drag: Option<NoteDrag>,
     pub scroll: f32,
+    /// When the wheel last moved in a run that began beside the notes.
+    pub(crate) wheel_beside: Option<f64>,
     pub clip: Option<ClipId>,
     /// The clip whose notes the piano roll last scrolled to. The other views open clips too.
     centred: Option<ClipId>,
@@ -870,9 +872,13 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         craft_ui::runtime::access::announce(ui.ctx(), text, craft_ui::runtime::access::Politeness::Polite);
     }
     app.midi.reference = Some(shown);
-    if ui.rect_contains_pointer(roll) {
-        // The wheel is the notes' here: a panel that scrolls the whole editor stays still.
+    let (now, moves) = ui.input(|i| (i.time, i.smooth_scroll_delta.y != 0.0));
+    if ui.rect_contains_pointer(roll) && app.midi.wheel_beside.is_none_or(|at| now - at > 0.4) {
+        // The wheel is the notes' here: a panel that scrolls the whole editor stays still. Not in a run that began beside
+        // the notes: the panel has moved them under the pointer.
         app.midi.scroll -= ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
+    } else if moves && ui.rect_contains_pointer(full) {
+        app.midi.wheel_beside = Some(now);
     }
     app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * ROW_H - roll.height()).max(0.0));
     let scroll = app.midi.scroll;
