@@ -1460,6 +1460,16 @@ fn copy_new_bounce(source: &mut impl std::io::Read, path: &Path, len: u64) -> st
 mod bounce_publication_tests {
     use super::*;
 
+    /// A group that can't be kept only matters when it could do something the others can't.
+    #[test]
+    fn a_group_with_no_more_access_than_others_may_be_dropped() {
+        assert!(!group_has_more_than_others(0o644));
+        assert!(!group_has_more_than_others(0o600));
+        assert!(!group_has_more_than_others(0o666));
+        assert!(group_has_more_than_others(0o664));
+        assert!(group_has_more_than_others(0o640));
+        assert!(group_has_more_than_others(0o660));
+    }
     /// A file of another account that is replaced keeps that account as its owner, or the export is
     /// refused and the old file stays: the new file is never handed to the account that exports.
     /// Only an account allowed to give a file away (root) can make one to test with.
@@ -2984,7 +2994,15 @@ const OWNER_NOT_KEPT: &str = "the file belongs to another account, which can't b
 
 /// Why [`keep_permissions`] refuses to replace a file whose group it can't keep.
 #[cfg(unix)]
-const GROUP_NOT_KEPT: &str = "the file's group can't be kept, and the old group had access to it";
+const GROUP_NOT_KEPT: &str = "the file's group can't be kept, and the old group had more access to it than everyone else";
+
+/// Whether the group bits of `mode` let the group do something the others bits don't. Such a group
+/// can't be dropped or swapped for another without locking someone out or letting someone in; one
+/// with no more than everyone has can: the same mode under another group grants it nothing extra.
+#[cfg(unix)]
+fn group_has_more_than_others(mode: u32) -> bool {
+    (mode >> 3) & 0o7 & !(mode & 0o7) != 0
+}
 
 /// The file [`write_file`] writes for `path`, with its links followed, and what is there now.
 fn export_target(path: &str) -> Result<(PathBuf, Option<std::fs::Metadata>)> {
@@ -3284,8 +3302,10 @@ fn swap_in(tmp: &Path, file: &Path, written: std::io::Result<()>, _replacing: bo
 
 /// Gives the file [`write_file_replacing`] writes the owner, group and mode of the file `old` it
 /// replaces, and on Linux its access control list and security label. If the owner can't be
-/// given (a file of another account), or the group can't be given while the old group had access,
-/// the save fails and the old file stays: that access would be lost or go to another group.
+/// given (a file of another account), or the group can't be given while the old group had more
+/// access than everyone else, the save fails and the old file stays: that access would be lost or
+/// go to another group. A group with no more access than the others keeps the mode, whatever group
+/// the new file has.
 /// Set-id and sticky bits are not carried over. On Windows the one flag permissions
 /// carry, read-only, is refused before, and the swap keeps the rest.
 #[cfg(unix)]
@@ -3300,8 +3320,8 @@ fn keep_permissions(file: &std::fs::File, old: &Path, replaced: Option<&Held>) -
         return Err(std::io::Error::other(OWNER_NOT_KEPT));
     }
     let same_group = file.metadata()?.gid() == held.gid() || std::os::unix::fs::fchown(file, None, Some(held.gid())).is_ok();
-    // Whoever the old group let in would be locked out, or another group let in.
-    if !same_group && mode & 0o070 != 0 {
+    // Whoever the old group let in beyond everyone else would be locked out, or another group let in.
+    if !same_group && group_has_more_than_others(mode) {
         return Err(std::io::Error::other(GROUP_NOT_KEPT));
     }
     file.set_permissions(std::fs::Permissions::from_mode(mode))?;
