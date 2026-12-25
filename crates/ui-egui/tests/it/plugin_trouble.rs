@@ -96,8 +96,8 @@ fn an_opened_session_names_a_plugin_that_refuses_its_saved_settings() {
 /// The plugin loads, but has more ports than SoundCraft offers, so it isn't started.
 #[test]
 fn an_opened_session_names_a_plugin_that_does_not_start() {
-    let h = opened("inert", &[("Vox", Insert::new("clap:org.soundcraft.test.wide17ports"))]);
-    assert_said(&h, "Opened inert. Fixture Wide 17 ports on Vox isn't installed or didn't load, so the session plays without it.");
+    let h = opened("inert", &[("Vox", Insert::new("clap:org.soundcraft.test.wide65ports"))]);
+    assert_said(&h, "Opened inert. Fixture Wide 65 ports on Vox isn't installed or didn't load, so the session plays without it.");
 }
 
 /// In the browser, opening a session says how much of its media is missing.
