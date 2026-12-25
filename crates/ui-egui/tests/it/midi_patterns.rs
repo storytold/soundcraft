@@ -427,3 +427,32 @@ fn switching_while_playing_leaves_playback_alone() {
         }
     }
 }
+
+/// One long pattern under another: each is clicked in every part that shows, also behind the shorter ones.
+#[test]
+fn every_part_of_patterns_inside_each_other_is_clicked() {
+    let (mut h, ids) = harness_sized(1600.0, "step_grid", &[(0, 90, "Pad"), (95, 10, "Outro"), (110, 30, "Verse"), (150, 4, "Fill")]);
+    // Placed over a time-locked pattern, the next one leaves it whole.
+    for (under, over, to) in [(0, 2, 10), (2, 3, 20)] {
+        h.state_mut().run("clip.time_lock", json!({"clips": [ids[under]]})).unwrap();
+        h.state_mut().run("edit.move_clips", json!({"clips": [ids[over]], "to": to * BAR})).unwrap();
+    }
+    let mut wrong = Vec::new();
+    for (bar, shows) in [(5.0, 0), (15.0, 2), (22.0, 3), (30.0, 2), (50.0, 0), (80.0, 0)] {
+        h.state_mut().run("edit.select", json!({"clips": [ids[1]]})).unwrap();
+        h.run_steps(5);
+        let (pad, outro) = (block(&h, "Pad, bars 1 to 90").rect(), block(&h, "Outro, bars 96 to 105").rect());
+        let pos = pad.left_center() + vec2((outro.right() - pad.left()) * bar / 105.0, 0.0);
+        h.event(Event::PointerMoved(pos));
+        h.run_steps(1);
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.run_steps(1);
+        }
+        h.run_steps(3);
+        if edited(&h) != Some(ids[shows]) {
+            wrong.push(bar);
+        }
+    }
+    assert!(wrong.is_empty(), "another pattern shows at bars {wrong:?}");
+}

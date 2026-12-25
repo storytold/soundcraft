@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use soundcraft_midi::Sequence;
 use soundcraft_model::{Clip, ClipContent, ClipId, Session, TrackId};
 use soundcraft_time::{GridValue, MAX_POSITION, NoteValue, Range, Samples};
+use std::collections::HashSet;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -187,14 +188,18 @@ fn free_space(s: &Session, track: TrackId, clip: &Clip) -> Option<Range> {
 /// `base` if no pattern of `all` has the name, else `base 2`, `base 3` and so on. A number `base`
 /// already ends in is counted on from, so a duplicate of "Verse 2" is "Verse 3".
 fn free_name(all: &[Pattern], base: &str) -> String {
-    let taken = |name: &str| all.iter().any(|p| p.name == name);
-    if !taken(base) {
+    let taken: HashSet<&str> = all.iter().map(|p| p.name.as_str()).collect();
+    if !taken.contains(base) {
         return base.to_string();
     }
     let numbered = base.rsplit_once(' ').filter(|(stem, _)| !stem.is_empty()).and_then(|(stem, n)| Some((stem, u64::from(n.parse::<u32>().ok()?))));
     let (stem, last) = numbered.unwrap_or((base, 1));
     // One more number than there are patterns, so one of them is free.
-    (last + 1..).take(all.len().saturating_add(1)).map(|n| format!("{stem} {n}")).find(|name| !taken(name)).unwrap_or_else(|| base.to_string())
+    (last + 1..)
+        .take(all.len().saturating_add(1))
+        .map(|n| format!("{stem} {n}"))
+        .find(|name| !taken.contains(name.as_str()))
+        .unwrap_or_else(|| base.to_string())
 }
 
 fn add(e: &mut Engine, p: &Value, copy: bool) -> Result<Value> {

@@ -662,10 +662,10 @@ fn draw_gain_line(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     let show_gain = s.edit.flag("view.clip.gain_line") && (!clip.gain_env.is_empty() || clip.gain_db.abs() > 0.01 || track.view == "clip_gain");
     if show_gain && body_r.height() > 12.0 {
         let pts = super::gain_line::line_points(s, tl, clip, body_r);
-        // Breakpoints a trim has left past the clip's edges stay in the envelope but draw nothing.
+        // A breakpoint near an edge draws no dot past it.
         let painter = painter.with_clip_rect(body_r.intersect(painter.clip_rect()));
         // Each part of the clip takes the ink that reads on its body.
-        for p in pts.iter().skip(1).take(clip.gain_env.len()) {
+        for p in pts.iter().skip(1).take(pts.len().saturating_sub(2)) {
             if g.covered.is_some_and(|(a, b)| (a..=b).contains(&p.x)) {
                 painter.circle_filled(*p, 3.5, MARK_HALO);
                 painter.circle_filled(*p, 2.5, MARK_CORE);

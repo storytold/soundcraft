@@ -10,6 +10,7 @@ use egui::{Align, Color32, Event, EventFilter, Id, Key, Popup, Rangef, Rect, Rol
 use serde_json::{Value, json};
 use soundcraft_engine::cmd::{Pattern, patterns};
 use soundcraft_model::{ClipId, TrackId};
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 /// The menu button's height, as the header's other buttons.
@@ -388,7 +389,7 @@ pub(super) fn map_to_edge(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f
 /// `blocks` are the drawn edges in timeline order; the zones never overlap. Where clips do (one placed
 /// over a time-locked clip), a block is clicked where it is seen, the `current` one being drawn on
 /// top. So is one so thin that it is painted wider than it is, over the start of the next ones.
-/// A block seen in several parts has its other parts in the second list, by its index.
+/// A block seen in several parts has its other parts in the second list, by its index and in its order.
 fn click_zones(blocks: &[(f32, f32)], current: usize, well: Rangef) -> (Vec<(f32, f32)>, Vec<(usize, (f32, f32))>) {
     let middle = |(a, b): (f32, f32)| (a + b) / 2.0;
     let reach = |(a, b): (f32, f32)| ((b - a) / 2.0).max(TARGET / 2.0);
@@ -433,16 +434,16 @@ fn click_zones(blocks: &[(f32, f32)], current: usize, well: Rangef) -> (Vec<(f32
             before <= b.0 && b.1 <= next
         })
         .collect();
-    let over = |(a, b): (f32, f32), x: f32| a <= x && x < b;
+    let is_alone = |i: usize| alone.get(i) == Some(&true);
+    let on_current = seen.get(current).copied().filter(|_| !is_alone(current) || on_top.is_some());
+    let mut free = Topmost::of(zones.iter().copied().enumerate().filter(|(i, _)| is_alone(*i)));
+    let mut drawn_at = Topmost::of(seen.iter().copied().enumerate());
+    let mut near = Topmost::of(zones.iter().copied().enumerate());
     // What a click at `x` picks: an overlapped current block, then a block with its place to itself,
     // with its reach, then the last one drawn there, then whichever reaches into the empty space.
-    let picks = |x: f32| {
-        let top = |at: &[(f32, f32)], of: &dyn Fn(usize) -> bool| at.iter().enumerate().rposition(|(i, z)| of(i) && over(*z, x));
-        let free = |i: usize| alone.get(i) == Some(&true);
-        top(&seen, &|i| i == current && (!free(i) || on_top.is_some()))
-            .or_else(|| top(&zones, &free))
-            .or_else(|| top(&seen, &|_| true))
-            .or_else(|| top(&zones, &|_| true))
+    let mut picks = |x: f32| {
+        let now = on_current.filter(|z| z.0 <= x && x < z.1).map(|_| current);
+        now.or_else(|| free.at(x)).or_else(|| drawn_at.at(x)).or_else(|| near.at(x))
     };
     let mut edges: Vec<f32> = seen.iter().chain(&zones).flat_map(|z| [z.0, z.1]).collect();
     edges.sort_by(f32::total_cmp);
@@ -465,7 +466,41 @@ fn click_zones(blocks: &[(f32, f32)], current: usize, well: Rangef) -> (Vec<(f32
         }
         _ => true,
     });
+    parts.sort_by_key(|(i, _)| *i);
     (first.into_iter().zip(&seen).map(|(z, s)| z.unwrap_or((s.0, s.0))).collect(), parts)
+}
+
+/// The last of a list of intervals to cover a point, for points asked in rising order. Each interval is taken in
+/// and dropped once, however many overlap.
+struct Topmost {
+    /// The intervals by where they start, each with its block.
+    by_start: Vec<(usize, (f32, f32))>,
+    /// How many of them have started.
+    taken: usize,
+    /// The blocks that have started, the last on top, and their places in `by_start`. Some may have ended.
+    started: BinaryHeap<(usize, usize)>,
+}
+
+impl Topmost {
+    fn of(intervals: impl Iterator<Item = (usize, (f32, f32))>) -> Topmost {
+        let mut by_start: Vec<_> = intervals.collect();
+        by_start.sort_by(|a, b| a.1.0.total_cmp(&b.1.0));
+        Topmost { by_start, taken: 0, started: BinaryHeap::new() }
+    }
+
+    fn at(&mut self, x: f32) -> Option<usize> {
+        while let Some((block, _)) = self.by_start.get(self.taken).filter(|(_, z)| z.0 <= x) {
+            self.started.push((*block, self.taken));
+            self.taken += 1;
+        }
+        while let Some((block, at)) = self.started.peek().copied() {
+            if self.by_start.get(at).is_some_and(|(_, z)| x < z.1) {
+                return Some(block);
+            }
+            self.started.pop();
+        }
+        None
+    }
 }
 
 /// The song map: the whole song from left to right, a block per pattern, the current one filled,
@@ -504,6 +539,7 @@ pub(super) fn map(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32, widt
     let keys = keys_tip(ui);
     let (mut chosen, mut focused, mut current_lit) = (None, None, false);
     let (zones, more) = click_zones(&blocks, current, well.x_range());
+    let mut more = more.into_iter().peekable();
     for (i, ((p, block), zone)) in all.iter().zip(&blocks).zip(zones).enumerate() {
         let hit = Rect::from_x_y_ranges(zone.0..=zone.1, area.y_range());
         // Only one block takes the keyboard's focus; the others still click.
@@ -514,7 +550,8 @@ pub(super) fn map(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32, widt
             node.set_position_in_set(i);
         });
         // The rest of a block another one is drawn over.
-        let resp = more.iter().enumerate().filter(|(_, (of, _))| *of == i).fold(resp, |resp, (k, (_, part))| {
+        let rest = std::iter::from_fn(|| more.next_if(|(of, _)| *of == i));
+        let resp = rest.enumerate().fold(resp, |resp, (k, (_, part))| {
             resp | ui.interact(Rect::from_x_y_ranges(part.0..=part.1, area.y_range()), group.with((p.clip.0, k)), Sense::CLICK)
         });
         let tip = |ui: &mut Ui| {
@@ -778,6 +815,32 @@ mod tests {
                 let hit: Vec<usize> =
                     zones.iter().copied().enumerate().chain(more.iter().copied()).filter(|(_, z)| z.0 < x && x < z.1).map(|(i, _)| i).collect();
                 assert_eq!(hit, [on_top], "at {x} with {current} current: {zones:?} and {more:?}");
+            }
+        }
+    }
+
+    /// A large song: thousands of patterns, most of them over others. A click still picks the block that is
+    /// painted on top there, and never two.
+    #[test]
+    fn a_click_among_thousands_of_overlapping_patterns_picks_the_one_on_top() {
+        let width = 1200.0;
+        let mut blocks: Vec<(f32, f32)> = (0u16..4000)
+            .map(|i| {
+                let from = f32::from(i.wrapping_mul(7919) % 4000) * width / 4000.0;
+                (from, (from + 2.0 + f32::from(i % 97)).min(width))
+            })
+            .collect();
+        blocks.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for current in [0, 1500, 3999] {
+            let (zones, more) = click_zones(&blocks, current, Rangef::new(0.0, width));
+            let mut parts: Vec<(usize, (f32, f32))> = zones.into_iter().enumerate().chain(more).filter(|(_, z)| z.0 < z.1).collect();
+            parts.sort_by(|a, b| a.1.0.total_cmp(&b.1.0));
+            assert!(parts.windows(2).all(|p| p[0].1.1 <= p[1].1.0), "a click picks one pattern");
+            for (picked, (from, to)) in parts {
+                let x = (from + to) / 2.0;
+                let over = |i: &usize| blocks[*i].0 <= x && x < blocks[*i].1.max(blocks[*i].0 + if *i == current { CURRENT_MIN } else { BLOCK_MIN });
+                let top = if over(&current) { Some(current) } else { (0..blocks.len()).rfind(over) };
+                assert_eq!(Some(picked), top, "at {x} with {current} current");
             }
         }
     }
