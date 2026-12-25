@@ -144,7 +144,7 @@ impl SoundApp {
             self.say_audio_problem(said, recording);
         } else {
             // A disk or writer problem has nothing to do with the devices: it is said as any other line.
-            self.ui.status = said;
+            self.ui.say(said);
         }
     }
 
@@ -153,7 +153,7 @@ impl SoundApp {
     pub(super) fn say_audio_problem(&mut self, said: String, stopped_take: bool) {
         let shown = self.audio_problem.as_ref().filter(|(line, _)| *line == self.ui.status);
         let (line, stopped_take) = audio_problem_line(shown, said, stopped_take);
-        self.ui.status.clone_from(&line);
+        self.ui.say(line.clone());
         self.audio_problem = Some((line, stopped_take));
     }
 

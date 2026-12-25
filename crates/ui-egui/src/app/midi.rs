@@ -198,7 +198,7 @@ impl SoundApp {
             1 => said.push(crate::localized_format!("MIDI input {name} is connected again.", name = quoted(&news.back))),
             _ => said.push(crate::localized_format!("MIDI inputs {names} are connected again.", names = quoted(&news.back))),
         }
-        self.ui.status = said.join(" ");
+        self.ui.say(said.join(" "));
     }
 
     /// Use or ignore a MIDI input port. Remembered in the UI prefs.
@@ -391,6 +391,24 @@ mod tests {
         m.rescan();
         app.service_midi(0.0);
         app.ui.status.clone()
+    }
+
+    /// What the status line says about the audio devices and about MIDI devices reaches screen
+    /// readers too: each line is also the live region's announcement.
+    #[test]
+    fn audio_and_midi_device_lines_are_announced() {
+        let mut app = app_with_keys();
+        app.input_failed(soundcraft_playback::record::Trouble::Device("“Interface” is unavailable".into()));
+        assert!(app.ui.status.contains("Reconnect"), "{}", app.ui.status);
+        assert_eq!(app.ui.announcement, app.ui.status, "the audio device problem");
+        app.ui.status = "Saved".into();
+        let gone = scan(&mut app, &[]);
+        assert!(gone.contains("disconnected"), "{gone}");
+        assert_eq!(app.ui.announcement, gone, "the MIDI device that went away");
+        let back = scan(&mut app, &["Keys"]);
+        assert_eq!(app.ui.announcement, back, "the MIDI device that is back");
+        app.input_failed(soundcraft_playback::record::Trouble::Disk("the disk is full".into()));
+        assert_eq!(app.ui.announcement, app.ui.status, "a disk problem");
     }
 
     /// A full disk or a writer error has nothing to do with the devices: MIDI news replaces it as any other line.
