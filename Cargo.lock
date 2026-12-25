@@ -6720,6 +6720,7 @@ name = "soundcraft-clap-host"
 version = "0.21.0"
 dependencies = [
  "clap-sys",
+ "craft-atomic",
  "libc",
  "libloading 0.9.0",
  "log",
@@ -6844,6 +6845,7 @@ dependencies = [
  "soundcraft-model",
  "soundcraft-time",
  "soundcraft-vst3-host",
+ "sysinfo",
 ]
 
 [[package]]
@@ -6865,6 +6867,7 @@ dependencies = [
  "serde_json",
  "soundcraft-clap-host",
  "soundcraft-dsp",
+ "soundcraft-engine",
  "soundcraft-mix",
  "soundcraft-model",
  "soundcraft-time",
@@ -6933,6 +6936,7 @@ dependencies = [
 name = "soundcraft-vst3-host"
 version = "0.21.0"
 dependencies = [
+ "craft-atomic",
  "libc",
  "libloading 0.9.0",
  "log",

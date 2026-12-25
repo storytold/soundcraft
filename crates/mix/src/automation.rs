@@ -1,3 +1,4 @@
+use super::pan::mono_instrument_pan;
 use super::send_automation::Clock;
 use super::{AutoParam, Range, Samples, Session, TICKS_PER_QUARTER, Track, Transport, db_to_gain};
 use soundcraft_dsp::MIN_DB;
@@ -80,9 +81,7 @@ impl Level<'_> {
 pub(crate) struct FaderEnd {
     /// The level of each in dB. `None` while automation drives it.
     set: [Option<f32>; 2],
-    /// Where the block was read from, and the level of both together there. A stopped transport stays at that place.
-    here: (Samples, f32),
-    /// The level of both together on the frame after it, had nobody moved them.
+    /// The level of both together on the frame after the block, had nobody moved them.
     next: f32,
 }
 
@@ -95,11 +94,9 @@ pub(crate) fn fader_ramp(before: &mut Option<FaderEnd>, faders: [Level<'_>; 2], 
     let Some(last) = frames.checked_sub(1) else { return Level::Fixed(0.0) };
     let db = |frame: usize| faders.iter().map(|l| l.at(frame, clock.at(frame))).sum::<f32>();
     let set = faders.map(|l| if let Level::Fixed(db) = l { Some(db) } else { None });
-    let here = (clock.at(0), db(0));
-    let Some(end) = before.replace(FaderEnd { set, here, next: db(frames) }) else { return Level::Fixed(0.0) };
+    let Some(end) = before.replace(FaderEnd { set, next: db(frames) }) else { return Level::Fixed(0.0) };
     let moved = end.set.iter().zip(&set).any(|(was, is)| was.is_some() && is.is_some() && was != is);
-    let was = if end.here.0 == here.0 { end.here.1 } else { end.next };
-    let start = was - here.1;
+    let start = end.next - db(0);
     // A one-frame block has no room for a ramp, so the new level applies at once.
     if moved && last > 0 && start.is_finite() { Level::Ramp { last, start, end: 0.0 } } else { Level::Fixed(0.0) }
 }
@@ -255,12 +252,11 @@ fn pan_at(t: &Track, idx: usize, pos: Samples) -> f32 {
     base
 }
 
-/// Where the two channels of the track's strip go at `pos`. A mono instrument renders in stereo but has one panner: in
-/// the middle it leaves the channels left and right, and towards a side it brings both there.
+/// Where the two channels of the track's strip go at `pos`.
 pub(crate) fn pan_pair(t: &Track, strip_channels: usize, pos: Samples) -> [f32; 2] {
     let pan = pan_at(t, 0, pos);
     if strip_channels == 2 && t.channels() == 1 {
-        return [(2.0 * pan - 1.0).max(-1.0), (2.0 * pan + 1.0).min(1.0)];
+        return mono_instrument_pan(pan);
     }
     [pan, pan_at(t, 1, pos)]
 }

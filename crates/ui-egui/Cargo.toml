@@ -32,7 +32,8 @@ soundcraft-playback.workspace = true
 soundcraft-video.workspace = true
 # 0.37 makes the bundled faces opt-in; the app's own font loader starts from
 # `FontDefinitions::default()`, and kittest never supplies fonts to this root.
-egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
+# `experimental` makes the text field's style public (`theme::FieldStyle`).
+egui = { workspace = true, features = ["default_fonts", "experimental", "monochrome_emoji_fonts"] }
 egui_extras = { workspace = true }
 web-time.workspace = true
 serde.workspace = true
@@ -51,6 +52,10 @@ craft-update = { workspace = true }
 # connection file) and the Agents page of Preferences.
 craft-automation = { workspace = true, features = ["agents", "ui"] }
 craft-control = { workspace = true, features = ["agents"] }
+
+[[test]]
+name = "plugin_reports"
+harness = false
 
 [dev-dependencies]
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
