@@ -323,7 +323,7 @@ fn standard_on_one_bent_side_of_an_unlinked_crossfade_leaves_the_other_side_bent
         r.double_click(r.point(b_start + FADE / 2, 0.75));
         assert_eq!(r.settings().link, Link::None, "bent fades open unlinked");
         let (before, steps) = (r.app().engine.session().clone(), r.steps());
-        // In Shape is the first group, Out Shape the second.
+        // Fade in is the first group, Fade out the second.
         r.radio("Standard", if fade_in { 0 } else { 1 });
         r.ok();
         let (fade_in_now, fade_out_now) = (r.clip(b).fade_in, r.clip(a).fade_out);
@@ -516,11 +516,11 @@ fn a_preset_slot_stores_on_cmd_click_and_recalls_on_click() {
     assert_eq!(r.settings().input, STANDARD_POWER);
     r.button("Preset 3", 0);
     assert_eq!(r.settings().input, stored);
-    // The factory default entry puts the dialog back to Standard with Equal Power.
-    let menu = r.h.query_all_by_role(Role::ComboBox).find(|n| n.accesskit_node().value().as_deref() == Some("<factory default>")).unwrap();
+    // The Default entry puts the dialog back to Standard with Equal Power.
+    let menu = r.h.query_all_by_role(Role::ComboBox).find(|n| n.accesskit_node().value().as_deref() == Some("Default")).unwrap();
     menu.click();
     r.frames(3);
-    r.button("<factory default>", 0);
+    r.button("Default", 0);
     assert_eq!(r.settings().input, STANDARD_POWER);
     r.ok();
     assert_eq!(r.clip(ids[0]).fade_in, shaped(FadeShape::EqualPower), "nothing changed from the fade it opened on");
@@ -533,17 +533,17 @@ fn compare_shows_the_original_settings_and_ok_applies_the_edit_not_the_original(
     r.radio("S-Curve", 0);
     let edited = r.settings();
     assert_eq!(r.editor().shown(), edited);
-    r.button("COMPARE", 0);
-    assert_eq!(r.editor().shown().input, STANDARD_POWER, "while COMPARE is on, the settings it opened with");
+    r.button("Compare", 0);
+    assert_eq!(r.editor().shown().input, STANDARD_POWER, "while Compare is on, the settings it opened with");
     assert_eq!(r.settings(), edited, "the edits are kept");
     // The controls are greyed meanwhile, and say so.
     assert!(r.disabled(Role::RadioButton, "S-Curve", 0) && r.disabled(Role::Button, "Preset 1", 0));
     r.radio("Standard", 0);
     assert_eq!(r.settings(), edited, "a click on a greyed control changes nothing");
-    r.button("COMPARE", 0);
+    r.button("Compare", 0);
     assert_eq!(r.editor().shown(), edited, "back to the edits");
-    // OK with COMPARE on applies the edits.
-    r.button("COMPARE", 0);
+    // OK with Compare on applies the edits.
+    r.button("Compare", 0);
     r.ok();
     assert_eq!(r.clip(ids[0]).fade_in, shaped(FadeShape::SCurvePower));
 }
@@ -687,7 +687,7 @@ fn the_three_dialogs_render_on_the_demo_session() {
         r.frames(2);
     }
     let Some(dir) = dir else { return };
-    // States worth a look: the preset-curve menu open, COMPARE over an unlinked crossfade, and the Light theme.
+    // States worth a look: the preset-curve menu open, Compare over an unlinked crossfade, and the Light theme.
     r.open(targets[0].1);
     r.button("Choose a preset curve", 0);
     r.shoot(&dir.join("in_menu_dark.png"));
@@ -698,7 +698,7 @@ fn the_three_dialogs_render_on_the_demo_session() {
     r.open(targets[2].1);
     r.radio("None", 0);
     r.radio("S-Curve", 1);
-    r.button("COMPARE", 0);
+    r.button("Compare", 0);
     r.shoot(&dir.join("xfade_none_compare_dark.png"));
     r.button("Cancel", 0);
     r.h.state_mut().ui.theme = soundcraft_ui_egui::theme::ThemeMode::Light;

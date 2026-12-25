@@ -11,8 +11,8 @@ use egui::{
 use soundcraft_model::{ClipContent, ClipId, Fade, FadeShape, Session};
 use soundcraft_time::Range;
 
-/// Why a control is greyed while COMPARE shows the settings the dialog opened with.
-pub const COMPARING: &str = "COMPARE is on and shows the settings this dialog opened with. Turn it off to edit.";
+/// Why a control is greyed while Compare shows the settings the dialog opened with.
+pub const COMPARING: &str = "Compare is on and shows the settings this dialog opened with. Turn it off to edit.";
 pub const COMPARE_TIP: &str = "Show the settings this dialog opened with. Turn it off to go back to your changes.";
 
 const PLOT_HEIGHT: f32 = 176.0;

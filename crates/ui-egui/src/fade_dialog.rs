@@ -34,7 +34,7 @@ pub enum Slope {
     EqualGain,
 }
 
-/// A crossfade's Link Out / In: how the out side follows the in side.
+/// How a crossfade links its two fades: how the fade out follows the fade in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Link {
     EqualPower,
@@ -340,7 +340,7 @@ impl FadeEditor {
         self.now
     }
 
-    /// The settings the controls and the graph show: the original ones while COMPARE is on.
+    /// The settings the controls and the graph show: the original ones while Compare is on.
     pub fn shown(&self) -> Settings {
         if self.compare { self.original } else { self.now }
     }
@@ -448,7 +448,7 @@ pub fn ui(ui: &mut Ui, ed: &mut FadeEditor, s: &Session, presets: &mut FadePrese
     ok
 }
 
-/// Presets: five slots, the factory-default menu and COMPARE.
+/// Presets: five slots, the Default menu and Compare.
 fn presets_bar(ui: &mut Ui, ed: &mut FadeEditor, presets: &mut FadePresets) {
     let (kind, editable) = (ed.kind(), !ed.compare);
     let t = Tokens::current();
@@ -481,8 +481,8 @@ fn presets_bar(ui: &mut Ui, ed: &mut FadeEditor, presets: &mut FadePresets) {
             });
             group(ui, &mut |ui| {
                 ui.add_enabled_ui(editable, |ui| {
-                    let combo = craft_ui::ComboBox::from_id_salt("fade_presets").selected_text("<factory default>").width(150.0);
-                    let menu = combo.show_ui(ui, |ui| ui.selectable_label(false, "<factory default>").clicked());
+                    let combo = craft_ui::ComboBox::from_id_salt("fade_presets").selected_text("Default").width(150.0);
+                    let menu = combo.show_ui(ui, |ui| ui.selectable_label(false, "Default").clicked());
                     if menu.inner == Some(true) {
                         ed.now = ed.now.with(kind, Settings::FACTORY);
                     }
@@ -492,7 +492,7 @@ fn presets_bar(ui: &mut Ui, ed: &mut FadeEditor, presets: &mut FadePresets) {
                 });
             });
             group(ui, &mut |ui| {
-                if fade_plot::toggle_button(ui, "COMPARE", ed.compare, fade_plot::COMPARE_TIP).clicked() {
+                if fade_plot::toggle_button(ui, "Compare", ed.compare, fade_plot::COMPARE_TIP).clicked() {
                     ed.compare = !ed.compare;
                 }
             });
@@ -500,8 +500,8 @@ fn presets_bar(ui: &mut Ui, ed: &mut FadeEditor, presets: &mut FadePresets) {
     });
 }
 
-const FOLLOWS: &str = "Out follows In while Link Out / In is on. Choose None to set it separately.";
-const PRESET_LINK: &str = "Preset curves have no linked partner. Choose None under Link Out / In to use one.";
+const FOLLOWS: &str = "The fade out follows the fade in while Link fades is on. Choose None to set it separately.";
+const PRESET_LINK: &str = "Preset curves have no linked partner. Choose None under Link fades to use one.";
 const PRESET_SLOPE: &str = "A preset curve fixes the slope. Choose Standard or S-Curve to set it.";
 
 /// The shape and slope or link groups under the graph.
@@ -511,7 +511,7 @@ fn groups(ui: &mut Ui, kind: Kind, set: &mut Settings, editable: bool) {
         ui.spacing_mut().item_spacing.x = 8.0;
         match kind {
             Kind::In | Kind::Out => {
-                let (title, side) = if kind == Kind::In { ("In Shape", &mut set.input) } else { ("Out Shape", &mut set.output) };
+                let (title, side) = if kind == Kind::In { ("Fade in", &mut set.input) } else { ("Fade out", &mut set.output) };
                 panel(ui, 150.0, title, |ui| shape_group(ui, side, kind == Kind::Out, off, None));
                 panel(ui, 150.0, "Slope", |ui| {
                     let why = off.or_else(|| side.is_preset().then_some(PRESET_SLOPE));
@@ -526,15 +526,15 @@ fn groups(ui: &mut Ui, kind: Kind, set: &mut Settings, editable: bool) {
                 // Three groups side by side inside the content's margins.
                 let width = ((CROSSFADE_WIDTH - 20.0 - 16.0) / 3.0).floor();
                 let linked = set.link != Link::None;
-                panel(ui, width, "In Shape", |ui| shape_group(ui, &mut set.input, false, off, linked.then_some(PRESET_LINK)));
-                panel(ui, width, "Link Out / In", |ui| {
+                panel(ui, width, "Fade in", |ui| shape_group(ui, &mut set.input, false, off, linked.then_some(PRESET_LINK)));
+                panel(ui, width, "Link fades", |ui| {
                     for (link, label) in [(Link::EqualPower, "Equal Power"), (Link::EqualGain, "Equal Gain"), (Link::None, "None")] {
                         if radio(ui, label, set.link == link, off) {
                             set.link = link;
                         }
                     }
                 });
-                panel(ui, width, "Out Shape", |ui| shape_group(ui, &mut set.output, true, off.or(linked.then_some(FOLLOWS)), None));
+                panel(ui, width, "Fade out", |ui| shape_group(ui, &mut set.output, true, off.or(linked.then_some(FOLLOWS)), None));
             }
         }
     });
