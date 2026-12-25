@@ -204,7 +204,8 @@ unsafe extern "C" fn host_gui_closed(host: *const clap_host, was_destroyed: bool
         if was_destroyed {
             s.gui_destroyed.store(true, Ordering::Relaxed);
         }
-        s.gui_closed.store(true, Ordering::Relaxed);
+        // Behind `gui_destroyed`, for `bring_forward`.
+        s.gui_closed.store(true, Ordering::Release);
     }
 }
 

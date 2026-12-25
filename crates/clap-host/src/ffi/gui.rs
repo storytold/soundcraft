@@ -220,10 +220,17 @@ impl GuiLink {
             let hidden = unsafe { hide(g.plugin) };
             // What the plugin asks for or reports from inside `hide` is this very hide.
             self.host.gui_hide.store(false, Ordering::Relaxed);
-            if !hidden || self.host.gui_destroyed.load(Ordering::Relaxed) {
+            if !hidden {
                 return false;
             }
-            self.host.gui_closed.store(false, Ordering::Relaxed);
+            // A lost GUI is told as destroyed first and closed second, maybe from another thread: with the
+            // two read the other way round, none slips through between them.
+            self.host.gui_closed.swap(false, Ordering::Acquire);
+            if self.host.gui_destroyed.load(Ordering::Relaxed) {
+                // For the next idle, which frees the GUI, unless the caller does.
+                self.host.gui_closed.store(true, Ordering::Relaxed);
+                return false;
+            }
             g.visible = false;
         }
         if !g.visible {
