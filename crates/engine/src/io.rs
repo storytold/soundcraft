@@ -2942,7 +2942,9 @@ pub(crate) fn resolved(path: &Path) -> PathBuf {
 /// without sharing deletion blocks the export (the old file stays), where writing in place only
 /// needed write sharing. The old file is moved aside for the swap and then removed; if a program
 /// holds that copy open, the export has still succeeded and the copy stays beside it under a
-/// `.part` name.
+/// `.part` name. The swap also needs leave to change the old file's access list. Where that is
+/// missing, as in a shared folder that only lets people change files, the file is written where it
+/// is ([`write_over`]), with its old contents kept beside it meanwhile.
 ///
 /// Bounces and session templates do not come here: they have their own replacement
 /// ([`replace_with`]), which also leaves the old file whole when a write fails.
@@ -3034,7 +3036,8 @@ fn export_target(path: &str) -> Result<(PathBuf, Option<std::fs::Metadata>)> {
 /// A link at `path` is followed, as [`write_file`] follows it; a folder or a read-only file there
 /// is refused. A file it replaces keeps its permissions: on Unix its owner, group and mode (a new file is
 /// created private), and on Linux its access control list and security label; on Windows its
-/// access list and attributes. If they can't be kept, the old file stays. Other Unix systems keep
+/// access list and attributes, which there may mean writing it where it is ([`write_over`]).
+/// If they can't be kept, the old file stays. Other Unix systems keep
 /// access lists where no safe interface reaches them, so there a file is replaced in place by
 /// [`write_in_place`], which keeps it the same file.
 pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
@@ -3099,7 +3102,7 @@ fn replace_resolved(
     let written = kept.and_then(|()| write(&mut f, bytes)).and_then(|()| f.sync_all());
     drop(f);
     let written = written.and_then(|()| held.as_ref().map_or_else(|| still_free(file), |held| held.unchanged(file)));
-    swap_in(&tmp, file, written, replaced.is_some())?;
+    swap_in(&tmp, file, written, held.as_ref(), |file| write(file, bytes))?;
     // The file a copy beside it guarded has just been replaced by another. The new file is in place, so a
     // copy that can't be removed doesn't make this save a failure; a later save or load settles it.
     let _ = discard_saving_copy(file);
@@ -3235,12 +3238,21 @@ impl Held {
 
 /// Puts the `written` file `tmp` in place of `file`. On Windows a file being replaced is swapped
 /// with `ReplaceFile`, which gives the new file the old one's access list and attributes; a plain
-/// rename would give it the folder's.
+/// rename would give it the folder's. `ReplaceFile` opens the old file with `WRITE_DAC` for that,
+/// so it is refused where this user may write the file but not change who may. Its flag to go on
+/// without (`REPLACEFILE_IGNORE_ACL_ERRORS`) would lose the old list, so there `write` puts the new
+/// bytes in the old file itself ([`write_over`]). `held` is the file being replaced, if there is one.
 #[cfg(windows)]
-fn swap_in(tmp: &Path, file: &Path, written: std::io::Result<()>, replacing: bool) -> Result<()> {
-    if !replacing {
+fn swap_in(
+    tmp: &Path,
+    file: &Path,
+    written: std::io::Result<()>,
+    held: Option<&Held>,
+    write: impl Fn(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
+    let Some(held) = held else {
         return replace_with(tmp, file, written);
-    }
+    };
     let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", file.display()));
     if let Err(err) = written {
         let _ = std::fs::remove_file(tmp);
@@ -3253,7 +3265,13 @@ fn swap_in(tmp: &Path, file: &Path, written: std::io::Result<()>, replacing: boo
         return Err(failed(&"no free name to keep the old file under"));
     };
     if let Err(err) = swap_files(file, tmp, &backup) {
+        // "Access is denied" comes before anything is moved, so the old file has its name. Any other
+        // failure (a program that holds the file open, say) is no reason to write into it.
+        let untouched = std::fs::symlink_metadata(file).is_ok() && std::fs::symlink_metadata(&backup).is_err();
         settle_failed_swap(file, tmp, &backup);
+        if err.kind() == std::io::ErrorKind::PermissionDenied && untouched {
+            return write_over(file, held, &backup, write);
+        }
         return Err(failed(&err));
     }
     let _ = std::fs::remove_file(&backup);
@@ -3274,7 +3292,58 @@ fn swap_files(file: &Path, tmp: &Path, backup: &Path) -> std::io::Result<()> {
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "the file name is not valid Unicode"))
     };
     let (old, new, aside) = (full(file)?, full(tmp)?, full(backup)?);
-    winsafe::ReplaceFile(&old, &new, Some(&aside), winsafe::co::REPLACEFILE::default()).map_err(|err| std::io::Error::other(err.to_string()))
+    // The code is kept, so that "access is denied" can be told from the rest.
+    winsafe::ReplaceFile(&old, &new, Some(&aside), winsafe::co::REPLACEFILE::default())
+        .map_err(|err| i32::try_from(err.raw()).map_or_else(|_| std::io::Error::other(err.to_string()), std::io::Error::from_raw_os_error))
+}
+
+/// Writes into the old `file` where Windows doesn't let this user swap it for a new one, so it
+/// stays the same file with the access list it has. A whole, synced copy of its old contents is
+/// first made under the free name `backup` beside it, and removed once the new contents are synced.
+/// If no copy can be made, the file isn't touched. If the write fails, the old contents are put
+/// back; if even that fails, the copy stays and the error names it. It stays too if this process
+/// stops mid-write, and nothing puts it back by itself. The file isn't cut short before it is
+/// written, so on a full disk the old contents still have their room. Only the file that was
+/// `held` is written, and nobody else can write, move or remove it, or open the copy, meanwhile.
+#[cfg(windows)]
+fn write_over(file: &Path, held: &Held, backup: &Path, write: impl Fn(&mut std::fs::File) -> std::io::Result<()>) -> Result<()> {
+    use std::io::{Read as _, Seek as _, Write as _};
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_SHARE_READ: u32 = 1;
+    let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", file.display()));
+    crate::file_access::check_write(backup).map_err(EngineError::Io)?;
+    let mut target = std::fs::OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ).open(file).map_err(|err| failed(&err))?;
+    // Checked with the file open: from here on no other can take its name.
+    held.unchanged(file).map_err(|err| failed(&err))?;
+    let mut old = Vec::new();
+    target.read_to_end(&mut old).map_err(|err| failed(&err))?;
+    let mut copy = std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(backup).map_err(|err| failed(&err))?;
+    let drop_copy = |copy: std::fs::File| {
+        drop(copy);
+        let _ = std::fs::remove_file(backup);
+    };
+    if let Err(err) = copy.write_all(&old).and_then(|()| copy.sync_all()) {
+        drop_copy(copy);
+        return Err(failed(&err));
+    }
+    let rewrite = |target: &mut std::fs::File, write: &dyn Fn(&mut std::fs::File) -> std::io::Result<()>| {
+        target.rewind()?;
+        write(target)?;
+        let end = target.stream_position()?;
+        target.set_len(end)?;
+        target.sync_all()
+    };
+    let Err(err) = rewrite(&mut target, &write) else {
+        drop_copy(copy);
+        return Ok(());
+    };
+    match rewrite(&mut target, &|target| target.write_all(&old)) {
+        Ok(()) => {
+            drop_copy(copy);
+            Err(failed(&err))
+        }
+        Err(lost) => Err(failed(&format!("{err}; putting the old contents back failed too ({lost}), so they are kept in {}", backup.display()))),
+    }
 }
 
 /// After a failed `ReplaceFile`, makes sure a preset is still under `file`'s name. If the old file
@@ -3291,7 +3360,13 @@ fn settle_failed_swap(file: &Path, tmp: &Path, backup: &Path) {
 }
 
 #[cfg(not(windows))]
-fn swap_in(tmp: &Path, file: &Path, written: std::io::Result<()>, _replacing: bool) -> Result<()> {
+fn swap_in(
+    tmp: &Path,
+    file: &Path,
+    written: std::io::Result<()>,
+    _held: Option<&Held>,
+    _write: impl Fn(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     replace_with(tmp, file, written)
 }
 
@@ -3743,6 +3818,34 @@ fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> 
         EngineError::Io(format!("{}: putting back the contents an interrupted save kept in {} failed: {err}", file.display(), backup.display()))
     })?;
     drop_copy()
+}
+
+#[cfg(test)]
+pub(crate) mod access_for_tests {
+    /// A new folder `name` in `dir` where this user may read, write, make and delete files but not
+    /// change who may, as in a shared folder with "Change" rights. The owner of a file may do that
+    /// anyway, unless the list has an entry for the owner (`S-1-3-4`).
+    #[cfg(windows)]
+    pub(crate) fn folder_without_change_of_access(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let folder = dir.join(name);
+        std::fs::create_dir(&folder).unwrap();
+        // The account is named by its SID, which is ASCII whatever the console's code page is.
+        let out = std::process::Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).output().unwrap();
+        let line = String::from_utf8_lossy(&out.stdout);
+        let sid = line.trim().rsplit(',').next().unwrap_or_default().trim_matches('"');
+        assert!(sid.starts_with("S-1-"), "whoami gave no SID: {line}");
+        let icacls =
+            |path: &std::path::Path, args: &[&str]| std::process::Command::new("icacls").arg(path).args(args).output().unwrap().status.success();
+        assert!(
+            icacls(&folder, &["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)M"), "*S-1-3-4:(OI)(CI)M"]),
+            "icacls could not set the access list"
+        );
+        let probe = folder.join("probe");
+        std::fs::write(&probe, "").unwrap();
+        assert!(!icacls(&probe, &["/grant", "*S-1-1-0:R"]), "the access list can still be changed");
+        std::fs::remove_file(&probe).unwrap();
+        folder
+    }
 }
 
 /// The names [`write_file_replacing`] tries, in order, for the file it writes beside `file`.
@@ -5749,6 +5852,76 @@ mod export_replacement_tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing was left beside the preset");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where this user may write a file but not change who may, Windows refuses the swap. The file is
+    /// then written where it is: a shorter and a longer version both land whole, it keeps its access
+    /// list, and nothing is left beside it.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_whose_access_list_cannot_be_changed_is_written_where_it_is() {
+        let dir = scratch("no-change-of-access");
+        let folder = access_for_tests::folder_without_change_of_access(&dir, "shared");
+        let file = folder.join("vox.json");
+        let path = file.to_str().unwrap();
+        std::fs::write(&file, b"the old contents").unwrap();
+        let access = || String::from_utf8_lossy(&std::process::Command::new("icacls").arg(&file).output().unwrap().stdout).into_owned();
+        let (before, which) = (access(), Held::open(&file).unwrap());
+        write_file(path, b"new").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        write_file_replacing(path, b"new and longer than the old contents").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new and longer than the old contents");
+        which.unchanged(&file).unwrap();
+        assert_eq!(access(), before);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "nothing was left beside the file");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The same, with a write that fails halfway (a full disk): the old contents are kept beside the
+    /// file while it is written, are back in it afterwards, and the copy is gone.
+    #[cfg(windows)]
+    #[test]
+    fn a_write_that_fails_where_the_file_is_puts_the_old_contents_back() {
+        let dir = scratch("no-change-fails");
+        let folder = access_for_tests::folder_without_change_of_access(&dir, "shared");
+        let file = folder.join("vox.json");
+        for new in [&b"new"[..], b"new and a good deal longer than the old contents"] {
+            std::fs::write(&file, b"the old contents").unwrap();
+            let found = std::fs::metadata(&file).unwrap();
+            let writes = std::cell::Cell::new(0);
+            let result = replace_resolved(&file, Some(&found), new, false, |f, bytes| {
+                writes.set(writes.get() + 1);
+                // The first write is to the new file beside the old one, the second into the old one.
+                if writes.get() == 1 {
+                    return std::io::Write::write_all(f, bytes);
+                }
+                assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2, "the old contents are kept meanwhile");
+                std::io::Write::write_all(f, &bytes[..bytes.len() - 1])?;
+                Err(std::io::ErrorKind::StorageFull.into())
+            });
+            assert!(result.is_err());
+            assert_eq!(writes.get(), 2, "the file was not written where it is");
+            assert_eq!(std::fs::read(&file).unwrap(), b"the old contents");
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "nothing was left beside the file");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// If no copy of the old contents can be made, the file isn't touched.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_is_not_written_where_it_is_without_a_copy() {
+        let dir = scratch("no-copy");
+        let file = dir.join("vox.json");
+        std::fs::write(&file, b"the old contents").unwrap();
+        let held = Held::open(&file).unwrap();
+        // The copy's name is taken.
+        let taken = dir.join("taken");
+        std::fs::write(&taken, b"someone's file").unwrap();
+        assert!(write_over(&file, &held, &taken, |_| panic!("the file was written")).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"the old contents");
+        assert_eq!(std::fs::read(&taken).unwrap(), b"someone's file");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Whatever state a failed swap stops in, a preset ends up under the file's name: the old one
