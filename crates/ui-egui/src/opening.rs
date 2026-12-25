@@ -922,6 +922,31 @@ mod tests {
         assert!(app.editor_states_unread.is_empty());
     }
 
+    /// The plugin that isn't asked for its settings belongs to the session that goes: the one that opens says nothing of it.
+    #[test]
+    fn a_plugin_that_is_left_alone_is_not_named_in_the_session_that_opens() {
+        let saved = Saved::new("left-alone");
+        let e = soundcraft_engine::demo::demo_engine();
+        let (track, slot) = (e.session().track_by_name("Keys").unwrap().id, soundcraft_mix::INSTRUMENT_SLOT);
+        let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+        player.set_state_reader(track, slot, Box::new(|| Some(vec![1])));
+        let root = saved.0.join("Autosave");
+        std::fs::create_dir_all(&root).unwrap();
+        // (empty for a plugin of SoundCraft's own, which stands in for an installed one here)
+        let id = player.live_plugin(track, slot).unwrap_or_default();
+        std::fs::write(root.join("plugins-that-never-answer.json"), json!([id]).to_string()).unwrap();
+        let mut app = SoundApp::new(e, Some(player), Services::default());
+        app.autosave_dir = Some(root);
+        // Changed in its own window, and Don't Save was the answer.
+        app.editor_states_unread.push((track, slot));
+        let tx = start(&mut app, &saved.song());
+        app.opening.job.as_mut().unwrap().answered = true;
+        tx.send(saved.read()).unwrap();
+        step(&mut app);
+        assert!(app.engine.session().track_by_name("Kick").is_some() && app.dialogs.open_name().is_none());
+        assert!(app.unasked.is_empty() && !app.ui.status.contains("Keys"), "{}", app.ui.status);
+    }
+
     #[test]
     fn a_file_opened_meanwhile_goes_into_the_new_session() {
         let saved = Saved::new("after");

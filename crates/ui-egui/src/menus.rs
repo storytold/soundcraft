@@ -45,6 +45,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.plugin", "Show Plugin Window", "", None),
     ("window.plugin_close", "Close Plugin Window", "", None),
     ("window.plugin_keep", "Keep Plugin Window", "", None),
+    ("window.plugin_ask_again", "Ask Plugin for Its Settings Again", "", None),
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
     ("window.universe", "Universe", "View > Other Displays > Universe", Some("Alt+7")),
     ("window.video", "Video", "Window > Video", Some("Cmd+9")),

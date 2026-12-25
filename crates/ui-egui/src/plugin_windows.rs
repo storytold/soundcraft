@@ -374,7 +374,7 @@ pub(crate) fn slot_value(slot: usize) -> Value {
     if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) }
 }
 
-/// The params doc of `window.plugin`, `window.plugin_close` and `window.plugin_keep`.
+/// The params doc of the `window.plugin` commands.
 pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
     Some(match id {
         "window.plugin" => concat!(
@@ -389,13 +389,18 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
             "{track: id|name, slot, kept: bool} — make an open plugin window kept, or the reusable one (the old reusable window ",
             "becomes kept). Needs the open window. Reply: {track, slot, window, windows}"
         ),
+        "window.plugin_ask_again" => concat!(
+            "{track: id|name, slot} — ask a plugin for its settings again after it once never came back from that. Until then a save, ",
+            "bounce or move keeps the last ones known. It can hold SoundCraft up again. Needs the open window. ",
+            "Reply: {track, slot, answered: bool, windows}"
+        ),
         _ => return None,
     })
 }
 
-/// `window.plugin`, `window.plugin_close` and `window.plugin_keep`; `None` for other ids.
+/// The `window.plugin` commands; `None` for other ids.
 pub(crate) fn command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-    if !matches!(id, "window.plugin" | "window.plugin_close" | "window.plugin_keep") {
+    if !matches!(id, "window.plugin" | "window.plugin_close" | "window.plugin_keep" | "window.plugin_ask_again") {
         return None;
     }
     Some(run(app, id, p))
@@ -423,6 +428,19 @@ fn run(app: &mut SoundApp, id: &str, p: &Value) -> Result<Value, String> {
             let closed = app.close_plugin_window(at);
             let mut v = reply(app, at, None);
             v["closed"] = json!(closed);
+            Ok(v)
+        }
+        "window.plugin_ask_again" => {
+            let plugin = slot_plugin(app, at).ok_or_else(|| format!("{id}: no plugin in that slot"))?;
+            let answered = app.ask_plugin_again(at);
+            let name = crate::mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |p| p.name);
+            app.ui.say(if answered {
+                crate::localized_format!("{plugin} gave its settings", plugin = name)
+            } else {
+                crate::localized_format!("{plugin} has no settings to give now", plugin = name)
+            });
+            let mut v = reply(app, at, app.plugin_window_role(at));
+            v["answered"] = json!(answered);
             Ok(v)
         }
         _ => {

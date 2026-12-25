@@ -7,6 +7,136 @@ use std::time::Duration;
 
 const PLUGIN: &str = "clap:org.soundcraft.test.gain";
 
+/// (the plugin's gain, then its mode)
+fn settings(gain: f64) -> Vec<u8> {
+    [gain, 0.0].into_iter().flat_map(f64::to_le_bytes).collect()
+}
+
+/// A plugin that never came back in an earlier run isn't asked by Save, by moving it, or for a new track width: each goes
+/// on with its last known settings and says so, until it is asked again.
+#[test]
+fn a_plugin_that_never_answered_is_left_alone_until_it_is_asked_again() {
+    crate::track_preset_state::install_clap_fixture();
+    let dir = std::env::temp_dir().join(format!("sc-left-alone-{}", std::process::id()));
+    let root = dir.join("Autosave");
+    std::fs::create_dir_all(&root).unwrap();
+    // As the run that it held up leaves it.
+    let saver = soundcraft_engine::autosave::Autosaver::with_answer_time(root.clone(), Duration::from_millis(1));
+    let held = saver.watch(soundcraft_engine::Engine::default().session_arc(), None, None, Vec::new());
+    held.asking((soundcraft_model::TrackId(1), 0), PLUGIN, "Gain");
+    while soundcraft_engine::autosave::unanswering(&root).is_empty() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(saver);
+
+    let mut e = soundcraft_engine::Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": PLUGIN})).unwrap();
+    e.execute("mix.insert_state", &json!({"track": t.0, "slot": 0, "state": b64::encode(&settings(2.0))})).unwrap();
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    // The session has older settings than the plugin plays with.
+    e.session_mut().track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().set_state_bytes(&settings(0.5));
+    let mut app = SoundApp::new(e, Some(player), Services::default());
+    app.autosave_dir = Some(root.clone());
+    let stored = |app: &SoundApp, slot: usize| app.engine.session().track(t).unwrap().mixer.inserts[slot].as_ref().unwrap().state_bytes().unwrap();
+
+    let saved = app.run("session.save_as", json!({"path": dir.join("Song.scraft")})).unwrap();
+    assert!(saved["unread_plugin_settings"].as_str().is_some_and(|s| s.contains("Vox")), "{saved}");
+    assert!(app.ui.status.contains("Vox"), "{}", app.ui.status);
+    assert_eq!(stored(&app, 0), settings(0.5), "kept, not emptied");
+
+    let answer = app.run("window.plugin_ask_again", json!({"track": t.0, "slot": 0})).unwrap();
+    assert_eq!(answer["answered"], true);
+    assert_eq!(stored(&app, 0), settings(2.0));
+    let saved = app.run("session.save", json!({})).unwrap();
+    assert!(saved.get("unread_plugin_settings").is_none(), "{saved}");
+    drop(app);
+    assert!(soundcraft_engine::autosave::unanswering(&root).is_empty(), "asked in the next run too");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A new audio device makes the plugins again and the Bounce window renders them, both with settings that may be old.
+#[test]
+fn a_plugin_that_is_left_alone_is_named_after_a_reconnect_and_a_bounce() {
+    crate::track_preset_state::install_clap_fixture();
+    let dir = std::env::temp_dir().join(format!("sc-left-alone-named-{}", std::process::id()));
+    let root = dir.join("Autosave");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("plugins-that-never-answer.json"), json!([PLUGIN]).to_string()).unwrap();
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let t = e.session().track_by_name("Kick").unwrap().id;
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 4, "plugin": PLUGIN})).unwrap();
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let mut app = SoundApp::new(e, Some(player), Services::default());
+    app.autosave_dir = Some(root);
+    let mut h = harness(app);
+    h.step();
+    h.state_mut().reconnect_audio();
+    h.step();
+    assert!(h.state().ui.status.contains("on Kick"), "{}", h.state().ui.status);
+    h.state_mut().ui.status.clear();
+    let out = dir.join("Mix.wav");
+    assert!(soundcraft_ui_egui::bounce::start(h.state_mut(), &json!({"path": out, "start": 0, "end": 4800})));
+    for _ in 0..500 {
+        h.step();
+        if h.state().bounce.is_none() {
+            break;
+        }
+    }
+    let said = &h.state().ui.status;
+    assert!(out.exists() && said.contains("Mix.wav") && said.contains("on Kick"), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn harness(app: SoundApp) -> egui_kittest::Harness<'static, SoundApp> {
+    egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(egui::vec2(1200.0, 800.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        )
+}
+
+/// It is moved, and made again for a new track width, without being asked: neither can hang on it, and neither is refused.
+#[test]
+fn a_plugin_that_is_left_alone_can_be_moved_and_widened() {
+    use egui_kittest::Harness;
+    crate::track_preset_state::install_clap_fixture();
+    let dir = std::env::temp_dir().join(format!("sc-left-alone-moved-{}", std::process::id()));
+    let root = dir.join("Autosave");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("plugins-that-never-answer.json"), json!([PLUGIN]).to_string()).unwrap();
+    let mut e = soundcraft_engine::Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": PLUGIN})).unwrap();
+    e.execute("mix.insert_state", &json!({"track": t.0, "slot": 0, "state": b64::encode(&settings(2.0))})).unwrap();
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    e.session_mut().track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().set_state_bytes(&settings(0.5));
+    let mut app = SoundApp::new(e, Some(player), Services::default());
+    app.autosave_dir = Some(root);
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(egui::vec2(1200.0, 800.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.step();
+    h.state_mut().run("track.change_width", json!({"track": t.0, "format": "stereo"})).unwrap();
+    h.step();
+    assert!(h.state().ui.status.contains("Vox"), "{}", h.state().ui.status);
+    let live = h.state().player().unwrap().capture_state(t, 0);
+    assert_eq!(live, Some(settings(0.5)), "made again from what the session has");
+    let moved = h.state_mut().run("mix.insert_move", json!({"track": t.0, "from": 0, "to": 1})).unwrap();
+    assert!(moved["unread_plugin_settings"].is_string(), "{moved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Save waits for a plugin, and a recovery copy is written beside the song meanwhile, naming the plugin. Once the plugin
 /// answers, Save goes on as if nothing had been, and the copy is gone.
 #[test]
@@ -15,8 +145,6 @@ fn a_save_held_up_by_a_plugin_has_a_recovery_copy_until_it_goes_on() {
     let dir = std::env::temp_dir().join(format!("sc-held-up-{}", std::process::id()));
     let (root, song) = (dir.join("Autosave"), dir.join("Song.scraft"));
     std::fs::create_dir_all(&dir).unwrap();
-    // (the plugin's gain, then its mode)
-    let settings = |gain: f64| [gain, 0.0].into_iter().flat_map(f64::to_le_bytes).collect::<Vec<u8>>();
     let mut e = soundcraft_engine::Engine::default();
     let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
     for (slot, live) in [(0, 2.0), (1, 0.3125)] {
@@ -66,5 +194,42 @@ fn a_save_held_up_by_a_plugin_has_a_recovery_copy_until_it_goes_on() {
     assert_eq!(stored(&song), [settings(2.0), settings(0.3125)]);
     drop(app);
     assert!(soundcraft_engine::autosave::leftovers(&root).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Save in the question on the way out: the app doesn't go before it is seen that the song has the plugin's older settings.
+#[test]
+fn saving_on_the_way_out_shows_which_settings_are_older() {
+    use egui_kittest::kittest::Queryable;
+    crate::track_preset_state::install_clap_fixture();
+    let dir = std::env::temp_dir().join(format!("sc-left-alone-quit-{}", std::process::id()));
+    let root = dir.join("Autosave");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("plugins-that-never-answer.json"), json!([PLUGIN]).to_string()).unwrap();
+    let mut e = soundcraft_engine::Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": PLUGIN})).unwrap();
+    e.execute("session.save_as", &json!({"path": dir.join("Song.scraft")})).unwrap();
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let mut app = SoundApp::new(e, Some(player), Services::default());
+    app.autosave_dir = Some(root);
+    let mut h = harness(app);
+    h.step();
+    let quit = |h: &mut egui_kittest::Harness<'static, SoundApp>| {
+        h.state_mut().dialogs.open = Some(soundcraft_ui_egui::dialogs::Dialog::SaveChanges { then: ("app.quit".into(), json!({})) });
+        h.step();
+        h.step();
+        h.get_by_label("Save").click();
+        h.step();
+        h.step();
+    };
+    h.state_mut().run("track.new", json!({})).unwrap();
+    quit(&mut h);
+    let app = h.state();
+    assert!(!app.engine.is_dirty(), "it was saved");
+    assert!(app.ui.status.contains("on Vox"), "{}", app.ui.status);
+    assert!(!app.quit_requested, "it went before anyone could read it");
+    h.state_mut().run("app.quit", json!({})).unwrap();
+    assert!(h.state().quit_requested, "nothing holds it now");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -72,6 +72,9 @@ impl SoundApp {
             autosave_dir: None,
             fallback_take_dir: None,
             autosaver: None,
+            unanswering: None,
+            unasked: Vec::new(),
+            bounce_unasked: None,
             autosaved_rev: 0,
             leftovers: Vec::new(),
             panic_rev: 0,
@@ -385,14 +388,13 @@ impl SoundApp {
             // Auditions that changed with the session (an insert moved while auditioned) go in the
             // same message, so playback never pairs the new session with the old slots.
             let auditions = self.audition_changes();
-            if let Some(p) = &self.player {
-                p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
-            }
+            self.send_session_to_player(auditions);
         }
         // After the player has the session as it is now: the plugin states a late output takes
         // over are read from the player's instances and stored by track and slot, so they must
         // be the instances of the plugins the session has there, not of ones just replaced.
         self.await_output();
+        self.say_unasked_settings();
         // While hidden the pointer state is stale (see above): a held audition ends.
         self.follow_auditions(!hidden && ctx.input(|i| i.pointer.any_down()));
         // Auditions go after the session that has their track.

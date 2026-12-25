@@ -155,6 +155,18 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     }
                 }
             });
+            if app.is_unanswering(at) {
+                ui.horizontal_wrapped(|ui| {
+                    let said = crate::localization::text(
+                        "SoundCraft stopped responding when it last asked this plugin for its settings, so it doesn't ask any more. Changes made in the plugin's own editor may not be saved.",
+                    );
+                    ui.label(egui::RichText::new(said).strong());
+                    let ask = ui.button(crate::localization::text("Ask Again"));
+                    if ask.on_hover_text(crate::localization::text("SoundCraft can stop responding again. Your work is copied for recovery if it does.")).clicked() {
+                        let _ = app.run("window.plugin_ask_again", json!({"track": tid.0, "slot": slot_value(slot)}));
+                    }
+                });
+            }
             if instrument && soundcraft_mix::is_third_party(&ins.plugin) {
                 // A hosted instrument keeps its sounds and settings in its own editor.
                 ui.label(

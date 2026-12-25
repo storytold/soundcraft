@@ -6,7 +6,7 @@ use crate::{Engine, EngineError, Result};
 use craft_audio::{BitDepth, EncodeOptions};
 use soundcraft_model::{Session, SourceAudio, SourceId, TrackId};
 use soundcraft_time::MAX_POSITION;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -22,6 +22,8 @@ const LINKS: &str = "links";
 const LOCK: &str = "lock";
 /// The [`Unanswered`] plugin a recovery copy was written for.
 const UNANSWERED: &str = "unanswered-plugin.json";
+/// In the root: the ids of plugins that never came back from giving their settings (see [`unanswering`]).
+const UNANSWERING: &str = "plugins-that-never-answer.json";
 /// The plan of a recording still running when the folder was written.
 const RECORDING: &str = "recording.json";
 /// The folders that recording's session has recorded into since it started: saving the session
@@ -68,33 +70,40 @@ struct Reading {
     recording: Option<Recording>,
     /// Values of instruments' parameters the session doesn't hold yet.
     params: Vec<(TrackId, String, f32)>,
-    /// The plugin being asked (its slot and name), and since when.
-    asking: Option<(Slot, String, Instant)>,
+    /// The plugin being asked, and since when.
+    asking: Option<(Asked, Instant)>,
     /// What came so far.
     read: Vec<(Slot, Vec<u8>)>,
-    /// A recovery copy was made.
-    copied: bool,
+    /// The ids of the plugins a recovery copy was made for.
+    late: Vec<String>,
+}
+
+#[derive(Clone)]
+struct Asked {
+    slot: Slot,
+    id: String,
+    name: String,
 }
 
 impl SettingsRead {
-    /// The plugin called `name` in `slot` is asked for its settings now.
-    pub fn asking(&self, slot: (TrackId, usize), name: &str) {
-        self.lock().asking = Some((slot, name.to_owned(), Instant::now()));
+    /// The plugin `id`, called `name`, in `slot` is asked for its settings now.
+    pub fn asking(&self, slot: (TrackId, usize), id: &str, name: &str) {
+        self.lock().asking = Some((Asked { slot, id: id.to_owned(), name: name.to_owned() }, Instant::now()));
     }
 
     /// The plugin asked last came back, with its settings unless it has none to give.
     pub fn answered(&self, settings: Option<Vec<u8>>) {
         let mut r = self.lock();
-        if let (Some((slot, ..)), Some(settings)) = (r.asking.take(), settings) {
-            r.read.push((slot, settings));
+        if let (Some((asked, _)), Some(settings)) = (r.asking.take(), settings) {
+            r.read.push((asked.slot, settings));
         }
     }
 
-    /// Every plugin came back: what they gave, and whether a recovery copy was made meanwhile. No copy is made from here
-    /// on, and the session isn't held any longer.
-    pub fn finish(self) -> (Vec<(TrackId, usize, Vec<u8>)>, bool) {
+    /// Every plugin came back: what they gave, and the ids of those so late that a recovery copy was made meanwhile. No
+    /// copy is made from here on, and the session isn't held any longer.
+    pub fn finish(self) -> (Vec<(TrackId, usize, Vec<u8>)>, Vec<String>) {
         let done = std::mem::take(&mut *self.lock());
-        (done.read.into_iter().map(|((track, slot), settings)| (track, slot, settings)).collect(), done.copied)
+        (done.read.into_iter().map(|((track, slot), settings)| (track, slot, settings)).collect(), done.late)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Reading> {
@@ -154,6 +163,8 @@ enum Job {
     Write(Arc<Session>, Option<String>, Option<Recording>),
     /// Plugins are being asked for their settings.
     Watch(Arc<Mutex<Reading>>),
+    /// This plugin gives its settings after all, or is to be asked again.
+    Answers(String),
     /// Done with the session's folder: keep it for the next launch, or delete it.
     Close(bool),
     Flush(Sender<std::result::Result<(), String>>),
@@ -206,6 +217,11 @@ impl Autosaver {
         let reading = Arc::new(Mutex::new(Reading { session: Some(session), origin, recording, params, ..Default::default() }));
         self.send(Job::Watch(Arc::clone(&reading)));
         SettingsRead(reading)
+    }
+
+    /// Takes the plugin `id` off the list of [`unanswering`] ones: it came back late, or is to be asked again.
+    pub fn answers(&self, id: &str) {
+        self.send(Job::Answers(id.to_owned()));
     }
 
     /// Done with the open session's folder: keep it for the next launch, or delete it.
@@ -282,6 +298,7 @@ impl Writer {
                     self.pending = Some(Snapshot { session, origin, recording, unanswered: None });
                 }
                 Ok(Job::Watch(reading)) => self.reading = Some((reading, None)),
+                Ok(Job::Answers(id)) => self.list_unanswering(&id, false),
                 Ok(Job::Flush(reply)) => {
                     self.write_pending();
                     let _ = reply.send(self.written.clone());
@@ -309,6 +326,26 @@ impl Writer {
         }
     }
 
+    /// Puts the plugin `id` on the list of [`unanswering`] ones, or takes it off.
+    fn list_unanswering(&self, id: &str, add: bool) {
+        let mut ids = unanswering(&self.root);
+        if !(if add { ids.insert(id.to_owned()) } else { ids.remove(id) }) {
+            return;
+        }
+        let file = self.root.join(UNANSWERING);
+        let done = if ids.is_empty() {
+            std::fs::remove_file(&file).map_err(|err| err.to_string())
+        } else {
+            create_folder(&self.root)
+                .map_err(|err| err.to_string())
+                .and_then(|()| serde_json::to_vec(&ids).map_err(|err| err.to_string()))
+                .and_then(|ids| write_atomically(&file, &ids).map_err(|err| err.to_string()))
+        };
+        if let Err(err) = done {
+            log::warn!("{}: {err}", file.display());
+        }
+    }
+
     fn note_take_folder(&mut self, name: &str, origin: Option<&str>) {
         let folder = take_folder(&self.root, name, origin);
         if !self.take_folders.contains(&folder) {
@@ -326,19 +363,22 @@ impl Writer {
             self.reading = None;
             return Duration::MAX;
         }
-        let Some((slot, plugin, since)) = &r.asking else { return self.answer_time };
+        let Some((asked, since)) = &r.asking else { return self.answer_time };
         let left = self.answer_time.saturating_sub(since.elapsed());
-        if *copied_for == Some(*slot) || !left.is_zero() {
+        if *copied_for == Some(asked.slot) || !left.is_zero() {
             return if left.is_zero() { self.answer_time } else { left };
         }
-        *copied_for = Some(*slot);
-        let (slot, plugin) = (*slot, plugin.clone());
+        let Asked { slot, id, name: plugin } = asked.clone();
+        *copied_for = Some(slot);
         let Some(session) = r.copy() else { return self.answer_time };
         let others = r.unread(&session, slot);
         let (origin, recording) = (r.origin.clone(), r.recording.clone());
         // From here on the main thread sees that there is a copy to replace, once it goes on.
-        r.copied = true;
+        if !r.late.contains(&id) {
+            r.late.push(id.clone());
+        }
         drop(r);
+        self.list_unanswering(&id, true);
         let track = session.track(slot.0).map(|t| t.name.clone()).unwrap_or_default();
         log::warn!("the plugin {plugin} on {track} hasn't given its settings: writing a recovery copy of “{}”", session.name);
         if recording.is_some() {
@@ -718,6 +758,12 @@ pub struct Leftover {
     pub recording: bool,
     /// The plugin that didn't give its settings, when this was written because of it: they may be out of date.
     pub unanswered: Option<Unanswered>,
+}
+
+/// The ids of plugins that never came back from giving their settings with autosaves under `root`, in an earlier run or
+/// this one. They aren't to be asked again until the user wants it: they would hold the app up for good once more.
+pub fn unanswering(root: &Path) -> BTreeSet<String> {
+    std::fs::read(root.join(UNANSWERING)).ok().and_then(|ids| serde_json::from_slice(&ids).ok()).unwrap_or_default()
 }
 
 /// Leftover autosaves under `root`, newest first: folders no open session holds, written after the
@@ -3055,14 +3101,15 @@ mod tests {
         saver.write(e.session_arc(), e.path.clone(), None);
         saver.write(e.session_arc(), e.path.clone(), None);
         let reading = saver.watch(e.session_arc(), e.path.clone(), None, Vec::new());
-        reading.asking(a, "A");
+        reading.asking(a, "a", "A");
         reading.answered(Some(b"new".to_vec()));
-        reading.asking(b, "B");
+        reading.asking(b, "b", "B");
         wait_for(|| named(&root, UNANSWERED) == 1);
         // (killed here; ending the writer lets its folder go as that would)
         drop(saver);
         let left = leftovers(&root);
         assert_eq!(left.len(), 1);
+        assert_eq!(unanswering(&root), BTreeSet::from(["b".to_owned()]));
         assert_eq!(left[0].unanswered, Some(Unanswered { plugin: "B".into(), track: "Vox".into(), others: false }));
         let mut r = Engine::default();
         recover(&mut r, &left[0]).unwrap();
@@ -3086,10 +3133,10 @@ mod tests {
             let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
             let reading = saver.watch(e.session_arc(), e.path.clone(), None, Vec::new());
             if !hangs_first {
-                reading.asking(b, "B");
+                reading.asking(b, "b", "B");
                 reading.answered(Some(b"new".to_vec()));
             }
-            reading.asking(a, "A");
+            reading.asking(a, "a", "A");
             wait_for(|| named(&root, SESSION) == 1);
             drop(saver);
             let left = leftovers(&root);
@@ -3112,7 +3159,7 @@ mod tests {
         std::fs::write(&root, "").unwrap();
         let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(30));
         let reading = saver.watch(e.session_arc(), e.path.clone(), None, Vec::new());
-        reading.asking(a, "A");
+        reading.asking(a, "a", "A");
         wait_for(|| saver.failure().is_some());
         std::fs::remove_file(&root).unwrap();
         wait_for(|| named(&root, SESSION) == 1);
@@ -3130,7 +3177,7 @@ mod tests {
         let reading = saver.watch(e.session_arc(), e.path.clone(), None, Vec::new());
         // Two are late, one after the other: the copy goes with the times.
         for (slot, name) in [(a, "A"), (b, "B")] {
-            reading.asking(slot, name);
+            reading.asking(slot, name, name);
             wait_for(|| {
                 std::fs::read_dir(&root).into_iter().flatten().flatten().any(|d| {
                     std::fs::read(d.path().join(UNANSWERED))
@@ -3141,12 +3188,15 @@ mod tests {
             });
             reading.answered(Some(name.as_bytes().to_vec()));
         }
-        let (states, copied) = reading.finish();
-        assert!(copied);
+        let (states, late) = reading.finish();
+        assert_eq!(late, ["A", "B"]);
+        assert_eq!(unanswering(&root).len(), 2, "were the app ended here, neither would be asked in the next run");
+        late.iter().for_each(|id| saver.answers(id));
         assert_eq!(states, [(a.0, a.1, b"A".to_vec()), (b.0, b.1, b"B".to_vec())]);
         e.session_mut().name = "Later".into();
         saver.write(e.session_arc(), e.path.clone(), None);
         saver.flush().unwrap();
+        assert!(unanswering(&root).is_empty());
         assert_eq!((named(&root, SESSION), named(&root, UNANSWERED)), (1, 0));
         drop(saver);
         assert_eq!(leftovers(&root)[0].name, "Later");
@@ -3159,9 +3209,9 @@ mod tests {
         let (root, (e, _, [a, _])) = (dir.join("Autosave"), asked(&dir));
         let saver = Autosaver::with_answer_time(root.clone(), Duration::from_millis(40));
         let reading = saver.watch(e.session_arc(), None, None, Vec::new());
-        reading.asking(a, "A");
+        reading.asking(a, "a", "A");
         reading.answered(None);
-        assert_eq!(reading.finish(), (Vec::new(), false));
+        assert_eq!(reading.finish(), (Vec::new(), Vec::new()));
         std::thread::sleep(Duration::from_millis(120));
         saver.flush().unwrap();
         assert!(!root.exists());

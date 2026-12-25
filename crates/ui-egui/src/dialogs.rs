@@ -617,6 +617,11 @@ impl Dialogs {
         self.after_save.take_if(|(then, _)| then == id);
     }
 
+    /// Drops what was to follow a save chosen in `SaveChanges`; whether there was anything.
+    pub(crate) fn stay_after_save(&mut self) -> bool {
+        self.after_save.take().is_some()
+    }
+
     /// Open the dialog for a command; false when it opens none: the command has no dialog, or nothing to show in it, or
     /// must wait for the take being recorded (running it then says why). A pending Save-then-continue action is then left
     /// in place.

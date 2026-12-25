@@ -120,11 +120,16 @@ impl SoundApp {
     }
 
     pub(crate) fn run_detached_export(&mut self, id: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let status_before = self.ui.status.clone();
         self.take_editor_edits_for_export();
-        let result = self.export_engine().execute(id, params).map_err(|error| error.to_string());
-        match &result {
-            Ok(reply) => crate::bounce::explain_what_is_missing(self, reply),
+        let mut result = self.export_engine().execute(id, params).map_err(|error| error.to_string());
+        match &mut result {
+            Ok(reply) => {
+                crate::bounce::explain_what_is_missing(self, reply);
+                self.tell_unasked_settings(&status_before, reply);
+            }
             Err(error) => {
+                self.unasked.clear();
                 self.ui.say(crate::localization::error_text(error));
                 log::warn!("{id}: {error}");
             }

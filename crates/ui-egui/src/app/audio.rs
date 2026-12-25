@@ -215,9 +215,10 @@ impl SoundApp {
         self.attach_midi(&player);
         player.locate(at);
         let mut said = crate::localized_format!("Audio output: “{name}” has answered and is in use.", name = player.device_name);
-        if let Some(lost) = unread_settings_status(self.engine.session(), &unread) {
+        if let Some(lost) = unread_settings_status(&named_plugins(self.engine.session(), &unread)) {
             said = format!("{said} {lost}");
         }
+        self.unasked.clear();
         self.ui.say(said);
         // The old player's plugin editors close with it, here on the main thread, and the engine's
         // live plugins follow the new one.
@@ -263,18 +264,20 @@ impl SoundApp {
     }
 }
 
-/// What to say about the plugins in `slots`, whose current settings could not be read before the
-/// player they ran in was replaced: each by name and track. `None` when there are none.
-fn unread_settings_status(s: &soundcraft_model::Session, slots: &[(soundcraft_model::TrackId, usize)]) -> Option<String> {
-    let named: Vec<String> = slots
-        .iter()
-        .filter_map(|&(track, slot)| {
-            let t = s.track(track)?;
-            let ins = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() }?;
-            let name = crate::mix_window::plugin_info(&ins.plugin).map_or(ins.plugin.as_str(), |p| p.name);
-            Some(crate::localized_format!("{name} on {track}", name = name, track = t.name))
-        })
-        .collect();
+/// The plugins in `slots`, each by name and track.
+pub(super) fn named_plugins(s: &soundcraft_model::Session, slots: &[(soundcraft_model::TrackId, usize)]) -> Vec<String> {
+    let named = slots.iter().filter_map(|&(track, slot)| {
+        let t = s.track(track)?;
+        let ins = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() }?;
+        let name = crate::mix_window::plugin_info(&ins.plugin).map_or(ins.plugin.as_str(), |p| p.name);
+        Some(crate::localized_format!("{name} on {track}", name = name, track = t.name))
+    });
+    named.collect()
+}
+
+/// What to say about the plugins `named` (see [`named_plugins`]), whose current settings could not be read before they
+/// were saved, rendered or made again. `None` when there are none.
+pub(super) fn unread_settings_status(named: &[String]) -> Option<String> {
     if named.is_empty() {
         return None;
     }
@@ -511,7 +514,7 @@ mod reopen_tests {
 
 #[cfg(test)]
 mod unread_settings_tests {
-    use super::unread_settings_status;
+    use super::{named_plugins, unread_settings_status};
     use serde_json::json;
 
     #[test]
@@ -521,9 +524,9 @@ mod unread_settings_tests {
         let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
         e.execute("mix.insert", &json!({"track": t, "slot": 2, "plugin": effect.id})).unwrap();
         let track = soundcraft_model::TrackId(t);
-        assert_eq!(unread_settings_status(e.session(), &[]), None);
-        assert_eq!(unread_settings_status(e.session(), &[(track, 0)]), None, "an empty slot has nothing to name");
-        let said = unread_settings_status(e.session(), &[(track, 2)]).unwrap();
+        assert_eq!(unread_settings_status(&named_plugins(e.session(), &[])), None);
+        assert_eq!(unread_settings_status(&named_plugins(e.session(), &[(track, 0)])), None, "an empty slot has nothing to name");
+        let said = unread_settings_status(&named_plugins(e.session(), &[(track, 2)])).unwrap();
         assert!(said.contains(&format!("{} on Voice", effect.name)), "{said}");
     }
 }

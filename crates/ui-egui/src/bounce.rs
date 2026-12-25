@@ -29,7 +29,9 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
         return false;
     }
     app.take_editor_edits_for_export();
-    match soundcraft_engine::cmd::bounce_job(&app.export_engine(), params) {
+    let e = app.export_engine();
+    app.bounce_unasked = app.unasked_settings_status();
+    match soundcraft_engine::cmd::bounce_job(&e, params) {
         Ok(job) => app.bounce = Some(job.with_background_publication()),
         Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
     }
@@ -65,7 +67,7 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let mut succeeded = false;
-    let status = match job.step_for_live_session(slice(), &app.engine) {
+    let mut status = match job.step_for_live_session(slice(), &app.engine) {
         Ok(None) => {
             if !publishing && job.is_publishing() {
                 let name = job.path().file_name().unwrap_or_default().to_string_lossy();
@@ -89,6 +91,9 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
         }
         Err(e) => crate::localization::error_text(&e.to_string()),
     };
+    if let Some(old) = app.bounce_unasked.take().filter(|_| succeeded) {
+        status = format!("{status} {old}");
+    }
     app.ui.say(status);
     app.bounce = None;
     // A held native close was canceled by the window host. Request it again only on success,

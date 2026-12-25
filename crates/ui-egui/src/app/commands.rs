@@ -201,7 +201,8 @@ impl SoundApp {
         self.editor_poll_due = true;
         self.apply_editor_edits();
         let failed = self.capture_plugin_states_checked();
-        if self.engine.plugin_slots_moved(id, params).iter().any(|k| failed.contains(k)) {
+        // (One that isn't asked any more goes with its last known settings, and the reply says so.)
+        if self.engine.plugin_slots_moved(id, params).iter().any(|k| failed.contains(k) && !self.is_unanswering(*k)) {
             let why = if widens {
                 "couldn't read the current settings of the track's plugins, so nothing was inserted"
             } else if id.ends_with("_preset") {
@@ -228,6 +229,21 @@ impl SoundApp {
         }
         let params = serde_json::json!({"track": track.0, "comments": comments});
         let _ = self.engine.execute_merged("track.comments", &params, &format!("comments:{}", track.0));
+    }
+
+    /// Adds to the status line and to a command's reply which plugins weren't asked for their settings: what was saved,
+    /// rendered or moved has older ones. Said last, after what the command itself said: the status line was `before` it.
+    pub(crate) fn tell_unasked_settings(&mut self, before: &str, reply: &mut Value) {
+        let Some(mut old) = self.unasked_settings_status() else { return };
+        // Saved on the way out: the session stays open this once, or nobody could read it.
+        if self.dialogs.stay_after_save() {
+            old = format!("{old} {}", crate::localization::text("The session was saved and is still open."));
+        }
+        let said = if self.ui.status == before { old.clone() } else { format!("{} {old}", self.ui.status) };
+        self.ui.say(said);
+        if let Some(reply) = reply.as_object_mut() {
+            reply.insert("unread_plugin_settings".into(), Value::from(old));
+        }
     }
 
     /// Run a command; errors go to the status line, and screen readers hear them. Returns the result.
@@ -282,6 +298,7 @@ impl SoundApp {
             // old track's.
             self.ops.forget_offset_drag();
         }
+        let status_before = self.ui.status.clone();
         let stored = self.store_moved_plugin_states(id, &params)?;
         if !stored && stores_plugin_settings(id) {
             // Third-party plugins keep state the session can't see: store it first, so it is
@@ -417,9 +434,11 @@ impl SoundApp {
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
+                self.tell_unasked_settings(&status_before, &mut v);
                 Ok(v)
             }
             Err(e) => {
+                self.unasked.clear();
                 self.show_command_error(id, &e);
                 log::warn!("{id}: {e}");
                 Err(e.to_string())

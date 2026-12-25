@@ -166,6 +166,10 @@ impl MeterSnapshot {
 /// Plugin states read from the live instances: `(track, slot or INSTRUMENT_SLOT, state)`.
 pub type PluginStates = Vec<(TrackId, usize, Vec<u8>)>;
 
+/// How [`Player::update_session_with`] reads the settings of the live plugin in a slot: given the slot and the read
+/// itself, which the plugin can hold up for good. `None` keeps those the session has.
+pub type ReadState<'a> = &'a mut dyn FnMut((TrackId, usize), &mut dyn FnMut() -> Option<Vec<u8>>) -> Option<Vec<u8>>;
+
 /// Per plugin slot `(track, slot or INSTRUMENT_SLOT)`, the generation of the state the session
 /// holds for it (absent = 0), as the engine keeps them: a slot whose generation is not the one its
 /// live instance was made for gets a new instance from the stored state.
@@ -798,13 +802,14 @@ impl Player {
     /// given to its slot on purpose, which `gens` (the engine's) tells from a live instance's own
     /// state read back. Call on the UI thread.
     pub fn update_session(&self, s: Arc<Session>, gens: &StateGenerations) {
-        self.update_session_with(s, gens, None);
+        self.update_session_with(s, gens, None, &mut |_, read| read());
     }
 
     /// [`Player::update_session`], with the auditions that changed with it (`Some`). The callback
     /// takes both at once, so it never plays an audition on the slot the old session had (an insert
-    /// moved while it is auditioned).
-    pub fn update_session_with(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>) {
+    /// moved while it is auditioned). A plugin made again for a track's new width goes on from its settings of now, which
+    /// are read through `read`.
+    pub fn update_session_with(&self, s: Arc<Session>, gens: &StateGenerations, auditions: Option<Auditions>, read: ReadState<'_>) {
         if self.output_released() || self.fault.gone.load(Ordering::Relaxed) || self.fault.failed.load(Ordering::Relaxed) {
             // Nothing would take the snapshot or its instances; they would pile up until the
             // player goes. A reconnect makes a new player for the current session. The editors
@@ -813,7 +818,7 @@ impl Player {
             return;
         }
         let mut side = self.side();
-        side.publish_session(&self.tx, s, gens, auditions);
+        side.publish_session(&self.tx, s, gens, auditions, read);
     }
 
     /// True once cpal has released the stream's callback (the device went away) and the audio
@@ -855,6 +860,12 @@ impl Player {
     /// Reads the state of every live third-party plugin, for saving the session.
     pub fn capture_states(&self) -> PluginStates {
         self.side().capture_states()
+    }
+
+    /// The id of the plugin whose instance is live in this slot, which can be another than the session's until the player
+    /// has that session.
+    pub fn live_plugin(&self, track: TrackId, slot: usize) -> Option<String> {
+        self.side().shadow.get(&(track, slot)).map(|(id, ..)| id.clone())
     }
 
     /// The slots whose live plugins can be asked for their state ([`Player::capture_state`]).
