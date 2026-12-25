@@ -358,11 +358,11 @@ pub(crate) fn move_send_fader(app: &mut SoundApp, id: TrackId, slot: usize, db: 
         .map(|t| (t.id, super::control_instance(app, t.id, Some(slot))))
         .collect();
     let params = json!({"track": id.0, "slot": slot, "db": db, "group_levels": linked_levels(app, id, slot, true)});
-    let before = linked_stored_levels(app, id, slot);
+    let before = app.engine.session_arc();
     let moved = app.engine.execute_merged("mix.send_level", &params, &format!("send:{}:{slot}", id.0)).is_ok();
     if moved {
         app.carried = members.into_iter().collect();
-        keep_stopped_send_levels(app, slot, before);
+        keep_stopped_send_levels(app, id, slot, &before);
     }
     app.gesture = Some(crate::Gesture::SendFader { track: id, slot });
 }
@@ -393,27 +393,24 @@ fn picked_send_level(app: &SoundApp, id: TrackId, slot: usize, db: f32) -> serde
 
 /// Sets a send to a level that was typed or picked, not dragged.
 fn set_send_level(app: &mut SoundApp, id: TrackId, slot: usize, db: f32) {
-    let before = linked_stored_levels(app, id, slot);
+    let before = app.engine.session_arc();
     if app.run("mix.send_level", picked_send_level(app, id, slot, db)).is_ok() {
-        keep_stopped_send_levels(app, slot, before);
+        keep_stopped_send_levels(app, id, slot, &before);
     }
 }
 
-/// The stored levels of a send and the sends linked to it.
-fn linked_stored_levels(app: &SoundApp, id: TrackId, slot: usize) -> Vec<(TrackId, f32)> {
-    let s = app.engine.session();
-    let linked = soundcraft_engine::cmd::group_members(s, id, Some(slot));
-    linked.into_iter().chain([id]).filter_map(|t| Some((t, super::stored_send_level(s, t, slot)?))).collect()
-}
-
 /// After a send was moved by hand while stopped: it and the sends linked to it go on from where they are now. `before`
-/// holds the levels they had.
-fn keep_stopped_send_levels(app: &mut SoundApp, slot: usize, before: Vec<(TrackId, f32)>) {
-    if !app.is_playing() {
-        for (t, db) in before {
-            let now = super::stored_send_level(app.engine.session(), t, slot).unwrap_or(db);
-            app.stopped_send_overrides.hold((t, slot), db, now);
-        }
+/// is the session the move was made on.
+fn keep_stopped_send_levels(app: &mut SoundApp, id: TrackId, slot: usize, before: &std::sync::Arc<soundcraft_model::Session>) {
+    if app.is_playing() {
+        return;
+    }
+    let step = super::step_since(app, before);
+    let s = app.engine.session();
+    let sends = |t: &TrackId| s.track(*t).and_then(|t| t.mixer.sends.get(slot)).is_some_and(Option::is_some);
+    let linked: Vec<_> = soundcraft_engine::cmd::group_members(s, id, Some(slot)).into_iter().chain([id]).filter(sends).collect();
+    for t in linked {
+        app.stopped_send_overrides.hold((t, slot), step);
     }
 }
 
@@ -427,9 +424,9 @@ fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, 
     let db = db as f32;
     if (db - before).abs() > f32::EPSILON {
         let params = picked_send_level(app, id, slot, db);
-        let before = linked_stored_levels(app, id, slot);
+        let before = app.engine.session_arc();
         if app.engine.execute_merged("mix.send_level", &params, &format!("send:{}:{slot}", id.0)).is_ok() {
-            keep_stopped_send_levels(app, slot, before);
+            keep_stopped_send_levels(app, id, slot, &before);
         }
     }
     send_level_scale(ui, send.level_db);

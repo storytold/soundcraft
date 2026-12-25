@@ -481,6 +481,8 @@ impl Clipboard {
 #[derive(Debug, Clone)]
 struct HistoryEntry {
     label: String,
+    /// Tells this step from every other one of this engine (see [`Engine::undo_step`]).
+    step: u64,
     doc: Arc<Session>,
     /// Each setting spans the changes made by this step since its last manual override.
     before: undo_options::Options,
@@ -541,6 +543,8 @@ pub struct Engine {
     pub defer_catalog: bool,
     doc: Arc<Session>,
     undo: Vec<HistoryEntry>,
+    /// How many undo steps were ever made.
+    steps_made: u64,
     redo: Vec<HistoryEntry>,
     /// See [`Engine::state_generations`].
     state_gens: Arc<StateGenerations>,
@@ -786,6 +790,7 @@ impl Engine {
             saved: Arc::clone(&doc),
             doc,
             undo: Vec::new(),
+            steps_made: 0,
             redo: Vec::new(),
             state_gens: Arc::default(),
             next_state_gen: 1,
@@ -1148,6 +1153,16 @@ impl Engine {
     pub fn redo_label(&self) -> Option<&str> {
         self.redo.last().map(|h| h.label.as_str())
     }
+    /// The step the next Undo takes back. It keeps this number when it is undone and redone.
+    pub fn undo_step(&self) -> Option<u64> {
+        self.undo.last().map(|h| h.step)
+    }
+
+    /// The step the next Redo brings back: the one [`Engine::undo_step`] gave before it was undone.
+    pub fn redo_step(&self) -> Option<u64> {
+        self.redo.last().map(|h| h.step)
+    }
+
     pub fn undo_history(&self) -> Vec<String> {
         self.undo.iter().map(|h| h.label.clone()).collect()
     }
@@ -1291,7 +1306,7 @@ impl Engine {
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
-        self.redo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after, height_boundaries: h.height_boundaries });
+        self.redo.push(HistoryEntry { label: h.label, step: h.step, doc: cur, gens, before, after, height_boundaries: h.height_boundaries });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -1313,7 +1328,7 @@ impl Engine {
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
-        self.undo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after, height_boundaries: h.height_boundaries });
+        self.undo.push(HistoryEntry { label: h.label, step: h.step, doc: cur, gens, before, after, height_boundaries: h.height_boundaries });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -1454,7 +1469,9 @@ impl Engine {
         // The clips that the edit took out leave no Clip Effects behind. Undo has them in `before`.
         clip_effects::forget_gone(&before, &mut self.doc);
         let (from, to) = (undo_options::Options::of(&before.edit), undo_options::Options::of(&self.doc.edit));
-        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, gens, before: from, after: to, height_boundaries: Vec::new() });
+        self.steps_made += 1;
+        let step = self.steps_made;
+        self.undo.push(HistoryEntry { label: label.to_string(), step, doc: before, gens, before: from, after: to, height_boundaries: Vec::new() });
         let excess = self.undo.len().saturating_sub(self.history_limit);
         if let Some(key) = self.merge_capture.take() {
             // A gesture's first step: keep what it displaces, for a cancel to put back.

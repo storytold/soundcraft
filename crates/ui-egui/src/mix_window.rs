@@ -1345,15 +1345,14 @@ fn displayed_volume_db(track: &Track, position: i64, overrides_automation: bool)
     track.mixer.volume_db
 }
 
-/// Levels set while stopped, each with the stored level it replaced: Undo back to that one releases the control to its
-/// automation again, and Redo takes the hold up again.
+/// Controls set by hand while stopped, each with the undo step that first did so: Undo of that step releases the control
+/// to its automation again, and Redo of it takes the hold up again.
 pub(crate) struct StoppedLevels<K>(std::collections::HashMap<K, StoppedLevel>);
 
 struct StoppedLevel {
-    before: f32,
+    /// None when it was set to the level it had, which makes no step: no Undo takes that back.
+    step: Option<u64>,
     held: bool,
-    /// How many times it was set back to `before` by hand: Undo to one of those keeps the hold.
-    returns: u32,
 }
 
 impl<K> Default for StoppedLevels<K> {
@@ -1376,51 +1375,36 @@ impl<K: Eq + std::hash::Hash> StoppedLevels<K> {
         self.0.clear();
     }
 
-    /// Holds a control at its stored level: `now`, and `before` until this move.
-    fn hold(&mut self, key: K, before: f32, now: f32) {
-        match self.0.get_mut(&key).filter(|l| l.held) {
-            Some(level) => level.returns += u32::from(before != now && now == level.before),
-            None => {
-                self.0.insert(key, StoppedLevel { before, held: true, returns: u32::from(before == now) });
-            }
+    /// Holds a control at its stored level after a move that made `step` (see [`step_since`]).
+    fn hold(&mut self, key: K, step: Option<u64>) {
+        if !self.contains(&key) {
+            self.0.insert(key, StoppedLevel { step, held: true });
         }
     }
 
-    /// After an Undo or a Redo; `levels` gives a control's stored level before and after it.
-    fn follow_history(&mut self, undone: bool, levels: impl Fn(&K) -> (Option<f32>, Option<f32>)) {
-        self.0.retain(|key, level| {
-            let (was, now) = levels(key);
-            if was != now && if undone { now } else { was } == Some(level.before) {
-                if undone {
-                    level.held = level.returns > 0;
-                    level.returns = level.returns.saturating_sub(1);
-                } else {
-                    level.returns += u32::from(level.held);
-                    level.held = true;
-                }
-            }
-            now.is_some()
-        });
+    /// After an Undo or a Redo of `step`.
+    fn follow_history(&mut self, step: u64, undone: bool) {
+        for level in self.0.values_mut().filter(|l| l.step == Some(step)) {
+            level.held = !undone;
+        }
     }
 }
 
-fn stored_volume(s: &soundcraft_model::Session, id: TrackId) -> Option<f32> {
-    s.track(id).map(|t| t.mixer.volume_db)
-}
-
-fn stored_send_level(s: &soundcraft_model::Session, id: TrackId, slot: usize) -> Option<f32> {
-    s.track(id)?.mixer.sends.get(slot)?.as_ref().map(|send| send.level_db)
+/// The undo step of a move made on `before`, or None if it changed nothing.
+fn step_since(app: &SoundApp, before: &std::sync::Arc<soundcraft_model::Session>) -> Option<u64> {
+    app.engine.undo_step().filter(|_| !std::sync::Arc::ptr_eq(before, &app.engine.session_arc()))
 }
 
 /// Undo of a move made while stopped gives the faders and sends it moved back to their automation. The next move then
 /// starts from the level their curves play, also when the button is still held.
-pub(crate) fn follow_stopped_levels(app: &mut SoundApp, before: &soundcraft_model::Session, undone: bool) {
+pub(crate) fn follow_stopped_levels(app: &mut SoundApp, undone: bool) {
     if app.is_playing() {
         return;
     }
-    let now = app.engine.session();
-    app.stopped_volume_overrides.follow_history(undone, |t| (stored_volume(before, *t), stored_volume(now, *t)));
-    app.stopped_send_overrides.follow_history(undone, |(t, slot)| (stored_send_level(before, *t, *slot), stored_send_level(now, *t, *slot)));
+    if let Some(step) = if undone { app.engine.redo_step() } else { app.engine.undo_step() } {
+        app.stopped_volume_overrides.follow_history(step, undone);
+        app.stopped_send_overrides.follow_history(step, undone);
+    }
     app.carried.clear();
 }
 
@@ -1478,14 +1462,15 @@ pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, d
         app.carried.clear();
     }
     let (members, levels): (Vec<_>, Vec<_>) = ridden_members(app, id, None)
-        .map(|t| ((t.id, t.mixer.volume_db), json!({"track": t.id.0, "db": mixer_display_volume_db(app, t, t.id).clamp(-144.0, 12.0)})))
+        .map(|t| (t.id, json!({"track": t.id.0, "db": mixer_display_volume_db(app, t, t.id).clamp(-144.0, 12.0)})))
         .unzip();
+    let before = app.engine.session_arc();
     if commit_volume_with(app, id, db, levels) {
-        app.carried = members.iter().map(|(t, _)| (*t, control_instance(app, *t, None))).collect();
+        app.carried = members.iter().map(|t| (*t, control_instance(app, *t, None))).collect();
         if !app.is_playing() {
-            for (t, before) in members {
-                let now = stored_volume(app.engine.session(), t).unwrap_or(before);
-                app.stopped_volume_overrides.hold(t, before, now);
+            let step = step_since(app, &before);
+            for t in members {
+                app.stopped_volume_overrides.hold(t, step);
             }
         }
     }
@@ -1503,14 +1488,14 @@ pub(crate) fn commit_volume(app: &mut SoundApp, id: TrackId, db: f32) {
 
 /// Returns whether the move went through.
 fn commit_volume_with(app: &mut SoundApp, id: TrackId, db: f32, group_levels: Vec<serde_json::Value>) -> bool {
-    let Some(track) = app.engine.session().track(id) else { return false };
-    let before = track.mixer.volume_db;
+    let before = app.engine.session_arc();
+    let Some(track) = before.track(id) else { return false };
     let from = if track.mixer.volume_db == db { track.mixer.volume_db } else { mixer_display_volume_db(app, track, id) };
     let params = json!({"track": id.0, "db": db, "group_from_db": from, "group_levels": group_levels});
     let moved = app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0)).is_ok();
     if moved && !app.is_playing() {
-        let now = stored_volume(app.engine.session(), id).unwrap_or(before);
-        app.stopped_volume_overrides.hold(id, before, now);
+        let step = step_since(app, &before);
+        app.stopped_volume_overrides.hold(id, step);
     }
     moved
 }
@@ -1962,11 +1947,26 @@ mod tests {
             assert_eq!(shown(&app), -5.0);
             app.run("edit.undo", json!({})).unwrap();
             assert_eq!(shown(&app), 0.0, "again after Redo");
+            super::commit_volume(&mut app, id, -8.0);
+            app.engine.end_merge();
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(shown(&app), 0.0, "a second move undone too");
+            app.run("mix.volume", json!({"tracks": [id.0], "db": -3.0})).unwrap();
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(shown(&app), 0.0, "a change not made on the fader undone");
             if start != 0.0 {
                 app.run("edit.undo", json!({})).unwrap();
                 assert_eq!(shown(&app), start);
                 app.run("edit.undo", json!({})).unwrap();
                 assert_eq!(shown(&app), -20.0, "nothing set by hand is left: the curve");
+                for db in [start, 0.0] {
+                    super::commit_volume(&mut app, id, db);
+                    app.engine.end_merge();
+                }
+                for _ in 0..2 {
+                    app.run("edit.undo", json!({})).unwrap();
+                }
+                assert_eq!(shown(&app), -20.0, "also when the last move ended on the stored level");
             }
         }
     }
