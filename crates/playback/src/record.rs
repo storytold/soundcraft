@@ -491,7 +491,6 @@ fn pick_input_config(configs: &[cpal::SupportedStreamConfigRange], rate: u32) ->
         .map(|(_, _, config)| config)
 }
 
-#[cfg(any(test, not(target_os = "freebsd")))]
 fn input_config_at_rate(
     configs: &[cpal::SupportedStreamConfigRange],
     preferred_rate: Option<u32>,
@@ -507,7 +506,6 @@ fn input_config_at_rate(
     Ok(preferred_rate.and_then(|rate| pick_input_config(configs, rate)))
 }
 
-#[cfg(any(test, not(target_os = "freebsd")))]
 fn start_capture<S, E: std::fmt::Display>(
     mut config: cpal::StreamConfig,
     shared_asio: bool,
