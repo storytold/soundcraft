@@ -681,10 +681,13 @@ impl Drop for Instance {
 /// Splits a state blob into (component, controller) parts. A blob without SoundCraft's container
 /// header is taken as a bare component state.
 pub(crate) fn split_state(data: &[u8]) -> Option<(&[u8], &[u8])> {
-    if data.len() > MAX_STATE_BYTES.saturating_mul(2) {
+    let Some(rest) = data.strip_prefix(STATE_MAGIC) else {
+        return (!data.is_empty() && data.len() <= MAX_STATE_BYTES.saturating_mul(2)).then_some((data, &[][..]));
+    };
+    // The two sections, each with its 4-byte length: the magic is not counted against their limit.
+    if rest.len() > MAX_STATE_BYTES.saturating_mul(2).saturating_add(8) {
         return None;
     }
-    let Some(rest) = data.strip_prefix(STATE_MAGIC) else { return (!data.is_empty()).then_some((data, &[][..])) };
     let take = |b: &[u8]| -> Option<(usize, usize)> {
         let n = u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as usize;
         (n <= MAX_STATE_BYTES && b.len() >= 4 + n).then_some((4, 4 + n))

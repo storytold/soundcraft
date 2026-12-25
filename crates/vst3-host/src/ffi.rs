@@ -303,6 +303,23 @@ mod tests {
         assert_eq!(split_state(b"SCV3"), None);
     }
 
+    /// `save_state` writes up to `MAX_STATE_BYTES` for each section, and its 12 bytes of framing come on top.
+    #[test]
+    fn a_container_with_two_full_size_sections_splits() {
+        let full = vec![7u8; MAX_STATE_BYTES];
+        let mut blob = b"SCV3".to_vec();
+        for _ in 0..2 {
+            blob.extend_from_slice(&(MAX_STATE_BYTES as u32).to_le_bytes());
+            blob.extend_from_slice(&full);
+        }
+        assert_eq!(blob.len(), 2 * MAX_STATE_BYTES + 12);
+        let (comp, ctrl) = split_state(&blob).expect("two sections at the limit");
+        assert_eq!((comp.len(), ctrl.len()), (MAX_STATE_BYTES, MAX_STATE_BYTES));
+        blob.push(0);
+        assert_eq!(split_state(&blob), None, "more than the framed sections");
+        assert_eq!(split_state(&vec![1u8; 2 * MAX_STATE_BYTES + 1]), None, "a bare state is still limited");
+    }
+
     #[test]
     fn strings_are_bounded() {
         let mut b = [0u16; 4];
