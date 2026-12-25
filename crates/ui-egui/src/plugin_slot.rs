@@ -335,13 +335,14 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         let mut categories: Vec<&str> = plugins.iter().filter(|p| !p.hidden && !p.instrument()).map(|p| p.category.as_str()).collect();
         categories.sort_unstable();
         categories.dedup();
-        egui::ComboBox::from_id_salt("soundcraft-plugin-slot-category").selected_text(shown).show_ui(ui, |ui| {
+        let category = egui::ComboBox::from_id_salt("soundcraft-plugin-slot-category").selected_text(shown).show_ui(ui, |ui| {
             ui.visuals_mut().selection.stroke.color = t.on_selection;
             ui.selectable_value(&mut s.category, None, crate::localization::text("All effects"));
             for c in categories {
                 ui.selectable_value(&mut s.category, Some(c.to_string()), crate::localization::text(category_label(c)));
             }
         });
+        category.response.accessible_name(crate::localization::text("Category"));
     });
     let (group, view) = (s.group, s.view);
     ui.horizontal(|ui| {
@@ -806,7 +807,7 @@ fn act(app: &mut SoundApp, ask: Ask) {
 /// Keep a view choice through the engine; say so when it holds for this run only.
 fn remember(app: &mut SoundApp, setting: &str, value: &str) {
     let unsaved = crate::localization::text("This view is kept for this run only.");
-    match app.run("plugins.set_view", json!({"setting": setting, "value": value})) {
+    match app.run_quietly("plugins.set_view", json!({"setting": setting, "value": value})) {
         // Saved now: an earlier "kept for this run only" no longer holds once every setting it was about is saved
         // (any other note stays).
         Ok(v) if v["saved"] == true => {

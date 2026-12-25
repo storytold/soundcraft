@@ -1,6 +1,6 @@
 # UI parity
 
-> **Last reviewed:** 2026-10-25 · **Last updated:** 2026-12-14 · **Change:** minor (drag an insert, a send or an instrument to move it, Option/Alt-drag to copy it, #2000) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-10-25 · **Last updated:** 2026-12-21 · **Change:** minor (I/O Setup: LFE low-pass for surround panner sends; previously minor: Loudness window: live LUFS and true peak of the main mix; previously minor: drag an insert, a send or an instrument to move it, Option/Alt-drag to copy it, #2000) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 How SoundCraft feels in the hands of a Pro Tools user: tools, modes, modifiers, shortcuts,
 windows, meters. Measured from `crates/model/src/session.rs` (tools, modes), the command
@@ -35,7 +35,7 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 | Numeric keypad transport and memory-location recall | 🟡 | Classic / Transport / Shuttle modes not all present |
 | Modifier gestures (Alt for all tracks, Shift-Alt for selected, Cmd-click fine faders, Ctrl-click defaults) | 🟡 | Main ones on faders and pan; not across every control |
 | Scroll/zoom: wheel, trackpad pinch | 🟡 | Anchored trackpad zoom in open PRs #112, #137 |
-| Drag and drop: Clip List → tracks, files → tracks | ✅ macOS/Windows; 🟡 Wayland (PR #150) | |
+| Drag and drop: Clip List → tracks, files → tracks | ✅ macOS/Windows; 🟡 Wayland (PR #150) | An audio file dragged in from outside lands where it is released: on the audio track under the pointer, or on new tracks below the last one (#2234). While it hovers, a ghost clip of its length shows where; the pointer is followed during the drag on macOS, and the file lands where the ghost was last shown. Where the system reports no pointer during a file drag there is no ghost and the file imports at the edit selection, as before; so does a file dropped in the browser. Released on an alternate playlist lane, the file goes onto the track's active playlist, and the ghost is shown there |
 | Context menus (clip, track name, ruler, Clip List) | 🟡 | Clip and track menus exist; depth lower than Pro Tools'; Clip List delete (#4); track name ▸ Scroll Into View (Edit top, Mix left) |
 | Drag across checkboxes to check or uncheck several | ✅ | #399; every checkbox, as in the other Craft apps |
 
@@ -44,16 +44,17 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 | Window | Status | Notes |
 |---|---|---|
 | Edit window: rulers, track headers, view columns, Clip List, Groups, Tracks list | ✅ | Track Pin (new in 2026.4) ✅ (`track.pin`); Tracks and Groups and the Clip List sit in full-height dock columns at the window's sides |
-| Mix window: strips, views (inserts, sends, I/O, comments, EQ curve, preamps, instruments) | ✅ | Narrow Mix ✅; Mix and Edit on screen at once (Window › Mix in Separate Window, its own native window) ✅; drag an insert to another slot or track to move it, Option/Alt-drag to copy it, or the insert menu's Move to / Copy to (#2000) ✅; the same for sends, dragged by their letter, refusing a drop that would loop (#2000) ✅; and for an instrument track's instrument, onto another instrument track (#2000) ✅; Delay Compensation view, HEAT and the Object view (no object routing yet) missing |
+| Mix window: strips, views (inserts, sends, I/O, comments, EQ curve, preamps, instruments) | ✅ | Narrow Mix ✅; Mix and Edit on screen at once (Window › Mix in Separate Window, its own native window) ✅; drag an insert to another slot or track to move it, Option/Alt-drag to copy it, or the insert menu's Move to / Copy to (#2000) ✅; the same for sends, dragged by their letter, refusing a drop that would loop (#2000) ✅; and for an instrument or MIDI track's instrument, onto another instrument or MIDI track (#2000, #2886) ✅; Delay Compensation view, HEAT and the Object view (no object routing yet) missing |
 | MIDI Editor, Score Editor, Event List | 🟡 | Dock height bug fixed (#113); notation editing shallow |
-| Transport, Big Counter, Memory Locations, Automation, Video, Universe, Renderer, UI Customization | ✅ present | |
+| Transport, Big Counter, Memory Locations, Automation, Video, Universe, Renderer, UI Customization | ✅ present | Video in an OS window of its own (Window › Video in Separate Window), full screen by double-click or the picture's own menu (secondary click), Esc to leave ✅; not offered where the backend has no OS windows (the web build), where the commands answer "not supported" |
+| Loudness (opened from Search) | 🟡 | Momentary, short-term and integrated LUFS, highest momentary loudness and true peak of the main mix during playback, as numbers and bars, measured after the master fader and without the click, as a bounce reports them; Reset starts them again (#1633). Commands `window.loudness`, `meters.loudness`, `meters.loudness_reset`. Not in the Window menu (it follows the Pro Tools catalog); no loudness range (LRA), targets or history graph |
 | Workspace / sound browser with previews | ❌ | G-16 |
-| I/O Setup | 🟡 | Busses and paths; no hardware channel matrix (G-01) |
+| I/O Setup | 🟡 | Busses and paths; no hardware channel matrix (G-01); LFE low-pass (Off, 80 Hz, 120 Hz) for what surround panners send to the LFE (#1311) |
 | Preferences | 🟡 | Many settings stored, fewer honoured |
 | Window configurations, Tile/Cascade | 🟡 | Configurations ✅; Tile/Cascade in PR #151 |
 | Plugin windows | 🟡 | Generic parameter sliders; Pro Tools plugins have bespoke GUIs (#138 asks for skeuomorphic design); multi-page plugin views (#6); Alt/Option-click returns a parameter to its default |
 | A plugin opens when it's inserted | ✅ | #486; a hosted plugin's own editor, else its plugin window |
-| One reusable plugin window, kept extras | ✅ | #2242; a click on an insert shows it in the reusable window, a second click closes it, Shift-click keeps an extra window, Keep this window switches; `window.plugin`, `window.plugin_close`, `window.plugin_keep`. Instrument slots too. A plugin's own editor closes with its slot's window and comes forward with it; a click still opens SoundCraft's window, not the plugin's editor (#1043) |
+| One reusable plugin window, kept extras | ✅ | #2242; a click on an insert shows it in the reusable window, a second click closes it, Shift-click keeps an extra window, Keep this window switches; `window.plugin`, `window.plugin_close`, `window.plugin_keep`. Instrument slots too. A hosted plugin's own editor opens with its slot's window, on every click as on inserting (#2683), closes with it and comes forward with it; a click still opens SoundCraft's window too, not the editor alone (#1043) |
 | Command palette (Search) | ✅ | Over every command |
 
 ## Look and meters
@@ -71,9 +72,14 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-21 | minor | I/O Setup: LFE low-pass, a session setting that low-passes (24 dB/octave) what surround panners send to the LFE (`mix.lfe_lowpass`, #1311). Readiness estimate unchanged |
+| 2026-12-21 | minor | Loudness window (opened from Search): momentary, short-term and integrated LUFS, highest momentary loudness and true peak of the main mix during playback, with Reset (#1633). Readiness estimate unchanged |
 | 2026-12-14 | minor | Drag an instrument track's instrument onto another instrument track to move it, Option/Alt-drag to copy it, with its settings and plugin state; an instrument dropped on an insert slot, or an insert on the instrument slot, is refused with the reason under the slot (#2000). Readiness estimate unchanged |
 | 2026-12-14 | minor | Drag a send by its letter to move it, Option/Alt-drag to copy it, across slots and tracks, with its bus, level, pan, pre/post, mute and automation; a drop that would feed a track back into itself is refused, with the reason in a notice under the slot (#2000). Readiness estimate unchanged |
 | 2026-12-14 | minor | Drag an insert to move it, Option/Alt-drag to copy it, across slots and tracks, with its settings, plugin state and automation (#2000, carrying #659). Readiness estimate unchanged |
+| 2026-12-09 | minor | Import Video reads the movie and decodes its soundtrack in the background, in the same queue as Import Audio. Readiness estimate unchanged |
+| 2026-12-09 | minor | Audio files dragged in from outside land on the track and at the time they are released, and a ghost clip shows where while they hover (#2234). Readiness estimate unchanged |
+| 2026-12-09 | minor | Video window: Video in Separate Window, with full screen; its place is remembered. Readiness estimate unchanged |
 | 2026-10-27 | minor | Clip Effects gain supports Alt/Option-click reset to 0 dB and Ctrl/Cmd fine adjustment. Readiness estimate unchanged |
 | 2026-10-25 | minor | Zoom Toggle row: Alt+Shift+E and Alt-click cancel Zoom Toggle and keep the view. Readiness estimate unchanged |
 | 2026-10-25 | minor | Edit and Mix windows: Tracks and Groups and Clips in full-height dock columns. Readiness estimate unchanged |

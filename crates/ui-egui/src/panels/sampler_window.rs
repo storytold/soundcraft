@@ -46,10 +46,17 @@ fn param(ins: &Insert, id: &str) -> f32 {
     ins.params.get(id).copied().unwrap_or(default)
 }
 
-/// Remembers `r` as a place where a dropped audio file loads into track `t`'s sampler, and
-/// outlines it while files are dragged over it.
-pub fn drop_target(app: &mut SoundApp, ctx: &egui::Context, r: Rect, t: TrackId) {
+/// How far to the front `layer` is drawn: of two drop targets under the pointer, the one in
+/// front (the greater) takes the drop.
+pub(crate) fn front(ctx: &egui::Context, layer: egui::LayerId) -> usize {
+    ctx.memory(|m| m.layer_ids().position(|l| l == layer)).unwrap_or(0)
+}
+
+/// Remembers `r`, drawn in `layer`, as a place where a dropped audio file loads into track `t`'s
+/// sampler, and outlines it while files are dragged over it.
+pub fn drop_target(app: &mut SoundApp, ctx: &egui::Context, layer: egui::LayerId, r: Rect, t: TrackId) {
     app.sample_drop_targets.push((r, t));
+    app.sample_drop_fronts.push(front(ctx, layer));
     let over = ctx.input(|i| !i.raw.hovered_files.is_empty() && i.pointer.latest_pos().is_some_and(|p| r.contains(p)));
     if over {
         ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(("sample_drop", t.0)))).rect_stroke(
@@ -87,10 +94,18 @@ impl SoundApp {
 
     /// The track a drop at `pos` loads into. Without a position (some platforms report none
     /// during a drag), a single open Sampler window takes it.
-    pub(crate) fn drop_track(&self, pos: Option<egui::Pos2>) -> Option<TrackId> {
+    /// With it, how far to the front its target is drawn (0 without a position): of several
+    /// targets under the pointer the one in front is taken; of several in one layer, the last
+    /// drawn.
+    pub(crate) fn drop_track_in_front(&self, pos: Option<egui::Pos2>) -> Option<(TrackId, usize)> {
         if let Some(p) = pos {
-            return self.sample_drop_targets.iter().rev().find(|(r, _)| r.contains(p)).map(|(_, t)| *t);
+            let under = self.sample_drop_targets.iter().zip(&self.sample_drop_fronts).filter(|((r, _), _)| r.contains(p));
+            return under.max_by_key(|(_, front)| **front).map(|((_, t), front)| (*t, *front));
         }
+        self.drop_track_unplaced().map(|t| (t, 0))
+    }
+
+    fn drop_track_unplaced(&self) -> Option<TrackId> {
         let s = self.engine.session();
         let mut open = self.ui.plugin_windows.iter().filter(|(t, slot)| {
             *slot == soundcraft_mix::INSTRUMENT_SLOT && s.track(*t).and_then(|x| x.instrument.as_ref()).is_some_and(|i| i.plugin == SAMPLER)
@@ -122,7 +137,7 @@ impl SoundApp {
                 let name = v.get("name").and_then(|n| n.as_str()).unwrap_or(what);
                 self.ui.status = crate::localized_format!("{name} loaded into the sampler", name = name);
             }
-            Err(e) => self.ui.status = format!("{}: {}", what, crate::localization::error_text(&e.to_string())),
+            Err(e) => self.ui.say(format!("{}: {}", what, crate::localization::error_text(&e.to_string()))),
         }
     }
 }
@@ -171,7 +186,22 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     let p = ui.painter_at(r);
     p.rect_filled(r, 4.0, t.playlist_bg);
     p.rect_stroke(r, 4.0, Stroke::new(1.0, t.border), StrokeKind::Inside);
+    let grab_id = ui.scope_id().with(("sample_marker", tid.0));
+    // Where the primary button went down: `press_origin` is that of the latest press of any button.
+    // Recorded on an empty strip too: a sample can load while the button is down.
+    let press_id = grab_id.with("press");
+    let pressed = ui.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+            _ => None,
+        })
+    });
+    if let Some(pos) = pressed {
+        ui.ctx().data_mut(|d| d.insert_temp(press_id, pos));
+    }
     let Some(audio) = audio else {
+        // An empty strip has no marker: forget one grabbed before the sample went away.
+        ui.ctx().data_mut(|d| d.remove::<Option<String>>(grab_id));
         p.text(r.center(), Align2::CENTER_CENTER, crate::localization::text("Drop an audio file here"), regular(12.0), t.text_dim);
         return;
     };
@@ -186,23 +216,7 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     if looping {
         p.rect_filled(Rect::from_x_y_ranges(x_of(ls)..=x_of(le), r.y_range()), 0.0, t.accent.gamma_multiply(0.18));
     }
-    // One min/max column per point, a lane per channel (two at most).
-    let lanes = audio.peaks.len().clamp(1, 2);
-    let lane_h = r.height() / lanes as f32;
-    let cols = r.width().max(1.0) as usize;
-    let wave = t.text.gamma_multiply(0.8);
-    for (c, peaks) in audio.peaks.iter().take(lanes).enumerate() {
-        let mid = r.min.y + lane_h * (c as f32 + 0.5);
-        let half = lane_h * 0.45;
-        let samples = audio.channel(c).unwrap_or_default();
-        for i in 0..cols {
-            let a = frames.saturating_mul(i) / cols;
-            let b = (frames.saturating_mul(i + 1) / cols).max(a + 1);
-            let (lo, hi) = peaks.minmax(samples, a, b);
-            let x = r.min.x + i as f32 + 0.5;
-            p.line_segment([pos2(x, mid - hi.clamp(-1.0, 1.0) * half), pos2(x, mid - lo.clamp(-1.0, 1.0) * half)], Stroke::new(1.0, wave));
-        }
-    }
+    waveform(&p, r, &audio, frames, t.text.gamma_multiply(0.8));
     // Markers: S (sample start), L and E (loop start and end, when looping).
     let shown: Vec<(&str, f32, Color32, &str)> = MARKERS
         .iter()
@@ -216,32 +230,43 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
             (*id, param(ins, id), col, tag)
         })
         .collect();
+    let flag_of = |pct: f32| Rect::from_min_size(pos2(x_of(pct), r.min.y), vec2(12.0, 12.0));
     for (_, pct, col, tag) in &shown {
         let x = x_of(*pct);
         p.line_segment([pos2(x, r.min.y), pos2(x, r.max.y)], Stroke::new(1.5, *col));
-        let flag = Rect::from_min_size(pos2(x, r.min.y), vec2(12.0, 12.0));
+        let flag = flag_of(*pct);
         p.rect_filled(flag, 1.0, *col);
         p.text(flag.center(), Align2::CENTER_CENTER, *tag, regular(9.0), t.text_dark);
     }
-    // Dragging the nearest marker sets its parameter.
-    let grab_id = ui.scope_id().with(("sample_marker", tid.0));
-    let nearest = |x: f32| {
-        shown
-            .iter()
-            .map(|(id, pct, ..)| (*id, (x_of(*pct) - x).abs()))
-            .filter(|(_, d)| *d <= 10.0)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(id, _)| id)
+    // Dragging a marker by its flag, or the nearest one by its line, sets its parameter.
+    let marker_at = |at: egui::Pos2| {
+        // Of several in one place, the one drawn last, on top of the others.
+        let flag = shown.iter().rev().find(|(_, pct, ..)| flag_of(*pct).contains(at)).map(|(id, ..)| *id);
+        flag.or_else(|| {
+            shown
+                .iter()
+                .rev()
+                .map(|(id, pct, ..)| (*id, (x_of(*pct) - at.x).abs()))
+                .filter(|(_, d)| *d <= 10.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(id, _)| id)
+        })
     };
     if let Some(h) = resp.hover_pos()
-        && nearest(h.x).is_some()
+        && marker_at(h).is_some()
     {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     }
+    // The marker that was pressed on: a quick drag is past it before it counts as one.
     if resp.drag_started()
-        && let Some(pos) = resp.interact_pointer_pos()
+        && let Some(pos) = ui
+            .input(|i| i.pointer.primary_down())
+            .then(|| ui.ctx().data(|d| d.get_temp::<egui::Pos2>(press_id)))
+            .flatten()
+            .or_else(|| ui.input(|i| i.pointer.press_origin()))
+            .or(resp.interact_pointer_pos())
     {
-        let grabbed = nearest(pos.x).map(str::to_string);
+        let grabbed = marker_at(pos).map(str::to_string);
         ui.ctx().data_mut(|d| d.insert_temp(grab_id, grabbed));
     }
     let grabbed = ui.ctx().data(|d| d.get_temp::<Option<String>>(grab_id)).flatten();
@@ -257,6 +282,26 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     }
     if resp.drag_stopped() {
         ui.ctx().data_mut(|d| d.remove::<Option<String>>(grab_id));
+    }
+}
+
+/// The first `frames` frames of `audio` drawn across `r`: one min/max column per point, a lane per
+/// channel (two at most).
+pub(crate) fn waveform(p: &egui::Painter, r: Rect, audio: &soundcraft_model::SourceAudio, frames: usize, ink: Color32) {
+    let lanes = audio.peaks.len().clamp(1, 2);
+    let lane_h = r.height() / lanes as f32;
+    let cols = r.width().max(1.0) as usize;
+    for (c, peaks) in audio.peaks.iter().take(lanes).enumerate() {
+        let mid = r.min.y + lane_h * (c as f32 + 0.5);
+        let half = lane_h * 0.45;
+        let samples = audio.channel(c).unwrap_or_default();
+        for i in 0..cols {
+            let a = frames.saturating_mul(i) / cols;
+            let b = (frames.saturating_mul(i + 1) / cols).max(a + 1);
+            let (lo, hi) = peaks.minmax(samples, a, b);
+            let x = r.min.x + i as f32 + 0.5;
+            p.line_segment([pos2(x, mid - hi.clamp(-1.0, 1.0) * half), pos2(x, mid - lo.clamp(-1.0, 1.0) * half)], Stroke::new(1.0, ink));
+        }
     }
 }
 

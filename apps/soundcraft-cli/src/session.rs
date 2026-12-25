@@ -1,4 +1,4 @@
-use super::args::{CmdSpec, EngineArgs, RunArgs, ScriptArgs};
+use super::args::{CmdSpec, EngineArgs, RunArgs, ScriptArgs, TimeArg};
 use super::error::{CliError, unicode};
 use super::output::print_json;
 use serde_json::{Value, json};
@@ -6,13 +6,13 @@ use soundcraft_engine::{Engine, EngineError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Runs one command. A command of the desktop window (`window.plugin`, say) says it needs the
-/// open window, which runs it, rather than that it is unknown.
+/// Runs one command. A command only the open window can carry out (`window.plugin` or
+/// `transport.record`, say) says it needs the window, rather than that it is unknown or `{}`.
 fn execute(e: &mut Engine, id: &str, params: &Value) -> Result<Value, EngineError> {
     if soundcraft_engine::cmd::needs_window(id) {
         return Err(EngineError::Disabled(
             id.to_owned(),
-            "it needs the open SoundCraft window: run it through `soundcraft-cli mcp` while SoundCraft is open".into(),
+            "it needs the open SoundCraft window: run it through `soundcraft-cli app` while SoundCraft is open".into(),
         ));
     }
     e.execute(id, params)
@@ -109,17 +109,11 @@ fn load_session(args: &EngineArgs, err: &mut dyn Write) -> Result<Engine, CliErr
 
 fn finish(e: &mut Engine, args: &EngineArgs, out: &mut dyn Write) -> Result<(), CliError> {
     if let Some(path) = &args.bounce {
-        let mut p = json!({"path": unicode(path)?});
-        if let Some(s) = &args.start {
-            p["start"] = s.to_json();
-        }
+        // Without --start, from the session's start and not from the edit selection the commands left; without --end,
+        // to the session's end.
+        let mut p = json!({"path": unicode(path)?, "replace": args.replace, "start": args.start.as_ref().map_or(json!(0), TimeArg::to_json)});
         if let Some(s) = &args.end {
             p["end"] = s.to_json();
-        }
-        // No range given: bounce the whole session, not whatever edit selection the commands left.
-        if p.get("start").is_none() && p.get("end").is_none() {
-            p["start"] = json!(0);
-            p["end"] = json!(e.session().content_end().max(1));
         }
         let v = e.execute("file.bounce_mix", &p)?;
         outln!(out, "{v}");

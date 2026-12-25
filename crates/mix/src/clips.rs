@@ -1,3 +1,5 @@
+use soundcraft_model::{Fade, FadeShape};
+
 use super::{Bound, Clip, ClipContent, Plugin, Range, Samples, Session, db_to_gain};
 
 /// Clip Effects: an EQ and a compressor per clip, configured from `edit.values`
@@ -15,6 +17,11 @@ pub(crate) fn clip_fx_params(s: &Session, clip: u64) -> Option<impl Iterator<Ite
     if s.edit.values.is_empty() || Key::new(format_args!("clip_fx.bypass.{clip}")).is_none_or(|k| s.edit.flag(k.as_str())) {
         return None;
     }
+    stored_clip_fx_params(s, clip)
+}
+
+/// Clip-effect parameters the session holds for a clip, bypassed or not. None when it has none.
+pub(crate) fn stored_clip_fx_params(s: &Session, clip: u64) -> Option<impl Iterator<Item = (&str, f32)> + Clone> {
     let pre = Key::new(format_args!("clip_fx.{clip}."))?;
     let mut params = s
         .edit
@@ -87,6 +94,16 @@ impl ClipFx {
         } else if !has_comp {
             self.comp = None;
         }
+        // The session holds only what was changed: a parameter that left it (Undo, Paste Clip
+        // Effects) goes back to its default.
+        for (module, prefix) in [(&mut self.eq, "eq."), (&mut self.comp, "comp.")] {
+            let Some(module) = module else { continue };
+            for p in module.info().params {
+                if module.param(p.id) != Some(p.default) && !params.clone().any(|(k, _)| k.strip_prefix(prefix) == Some(p.id)) {
+                    module.set_param(p.id, p.default);
+                }
+            }
+        }
         for (k, v) in params {
             if let Some(p) = k.strip_prefix("eq.") {
                 if let Some(eq) = &mut self.eq
@@ -157,6 +174,41 @@ pub(crate) fn render_clip(s: &Session, clip: &Clip, pos: Samples, frames: usize,
     }
 }
 
+/// Curved fades and stretches between gain points shorter than this many samples are read at every
+/// sample: a straight line over a gain step would flatten their curve or miss the points inside it.
+/// From this length on, the straight lines follow a fade that is not bent to within 0.3 % of
+/// full level.
+const SHORT: Samples = 512;
+
+fn short_curve(fade: Fade) -> bool {
+    fade.len > 0 && fade.len < SHORT && (fade.shape != FadeShape::Linear || fade.curvature != 0.0)
+}
+
+/// The gain points that set the envelope from `first` to `last`: those between them and the nearest
+/// one on either side.
+fn points_around(env: &[(Samples, f32)], first: Samples, last: Samples) -> &[(Samples, f32)] {
+    let from = env.partition_point(|p| p.0 < first).saturating_sub(1);
+    let to = env.partition_point(|p| p.0 <= last).saturating_add(1).min(env.len());
+    env.get(from..to).unwrap_or(&[])
+}
+
+/// [`Clip::gain_at`] from the gain points around `rel` ([`points_around`]) only: a clip can hold
+/// thousands, too many to go through for every sample.
+fn gain_from(clip: &Clip, points: &[(Samples, f32)], rel: Samples) -> f32 {
+    let next = points.partition_point(|p| p.0 < rel);
+    let env = match (next.checked_sub(1).and_then(|i| points.get(i)), points.get(next)) {
+        (Some(&(t0, v0)), Some(&(t1, v1))) => v0 + (v1 - v0) * (rel.saturating_sub(t0) as f32 / t1.saturating_sub(t0) as f32),
+        (Some(&(_, v)), None) | (None, Some(&(_, v))) => v,
+        (None, None) => 0.0,
+    };
+    let from_end = clip.length.saturating_sub(rel);
+    let fade_in = if rel < clip.fade_in.len { clip.fade_in.gain(rel as f32 / clip.fade_in.len as f32) } else { 1.0 };
+    let fade_out =
+        if clip.fade_out.len > 0 && from_end <= clip.fade_out.len { clip.fade_out.gain(from_end as f32 / clip.fade_out.len as f32) } else { 1.0 };
+    // `Clip::gain_at` goes no higher than 48 dB. Not `min`: that makes 48 dB of a NaN, which is silence.
+    db_to_gain((clip.gain_db + env).clamp(soundcraft_dsp::MIN_DB, 48.0)) * fade_in * fade_out
+}
+
 struct Span<'a> {
     clip: &'a Clip,
     pos: Samples,
@@ -169,11 +221,29 @@ struct Span<'a> {
 impl Span<'_> {
     fn mix(&self, dst: &mut [f32], mut at: impl FnMut(i64) -> f32) {
         let Span { clip, pos, i0, i1, offset, stretch } = *self;
-        // Gain is evaluated every 32 samples and interpolated (fades and envelopes stay smooth).
+        // Gain is evaluated every 32 samples and interpolated (fades and envelopes stay smooth),
+        // except where it moves too fast for that ([`SHORT`]).
         const STEP: usize = 32;
+        // A step also ends after the first full-gain sample of the fade-in and before the fade-out
+        // starts, so a fade shorter than a step keeps its set length instead of stretching to the step.
+        let fade_in_end = (clip.fade_in.len > 0).then(|| clip.fade_in.len.saturating_add(1));
+        let fade_out_start = (clip.fade_out.len > 0).then(|| clip.length.saturating_sub(clip.fade_out.len));
+        // Looking up the points around a sample only gives what `Clip::gain_at` gives on a list sorted
+        // by time. A song file can hold them out of order (the editing commands never write that): then
+        // the gain follows `Clip::gain_at` itself, as it did before.
+        let sorted = clip.gain_env.is_sorted_by_key(|p| p.0);
         let mut i = i0;
         while i < i1 {
-            let seg_end = (i + STEP).min(i1);
+            let mut seg_end = (i + STEP).min(i1);
+            for rel in [fade_in_end, fade_out_start].into_iter().flatten() {
+                let at_index = rel.saturating_add(clip.start).saturating_sub(pos);
+                if let Ok(b) = usize::try_from(at_index)
+                    && b > i
+                    && b < seg_end
+                {
+                    seg_end = b;
+                }
+            }
             let rel0 = pos.saturating_add(i as i64).saturating_sub(clip.start);
             // The last sample of this step, not the first sample of the next one, so a breakpoint
             // on the boundary does not ramp the audio before it.
@@ -181,6 +251,10 @@ impl Span<'_> {
             let g0 = clip.gain_at(rel0);
             let g1 = clip.gain_at(rel1.min(clip.length));
             let n = (seg_end - i).saturating_sub(1).max(1) as f32;
+            let points = if sorted { points_around(&clip.gain_env, rel0, rel1) } else { &[] };
+            let every_sample = (short_curve(clip.fade_in) && rel0 < clip.fade_in.len)
+                || (short_curve(clip.fade_out) && clip.length.saturating_sub(rel1) <= clip.fade_out.len)
+                || points.windows(2).any(|w| matches!(w, [a, b] if b.0.saturating_sub(a.0) < SHORT));
             for k in i..seg_end {
                 let rel = pos.saturating_add(k as i64).saturating_sub(clip.start);
                 let v = if (stretch - 1.0).abs() < 1e-9 {
@@ -194,8 +268,13 @@ impl Span<'_> {
                     a + (b - a) * fr
                 };
                 let t = (k - i) as f32 / n;
+                let g = match (every_sample, sorted) {
+                    (true, true) => gain_from(clip, points, rel),
+                    (true, false) => clip.gain_at(rel),
+                    (false, _) => g0 + (g1 - g0) * t,
+                };
                 if let Some(d) = dst.get_mut(k) {
-                    *d += v * (g0 + (g1 - g0) * t);
+                    *d += v * g;
                 }
             }
             i = seg_end;

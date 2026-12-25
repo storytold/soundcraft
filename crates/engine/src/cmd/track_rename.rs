@@ -369,6 +369,12 @@ fn apply(e: &mut Engine, p: &Value) -> Result<Value> {
                 }
             }
         }
+        // The names these buses give up are free for the others in the batch.
+        for (id, _) in &folder_buses {
+            if let Some(bus) = session.busses.iter_mut().find(|bus| bus.id == *id) {
+                bus.name.clear();
+            }
+        }
         // Use the same collision policy as single-track rename. IDs and routing stay intact.
         for (bus, name) in folder_buses {
             let bus_name = super::track::unique_folder_bus_name(session, &format!("{name} Bus"), Some(bus));
@@ -397,6 +403,25 @@ mod tests {
 
     fn names(e: &Engine) -> Vec<&str> {
         e.session().tracks.iter().map(|t| t.name.as_str()).collect()
+    }
+
+    #[test]
+    fn batch_rename_swaps_the_buses_of_swapped_folders() {
+        let mut e = Engine::new(Session::default());
+        let folders: Vec<TrackId> = ["2", "1"]
+            .iter()
+            .map(|name| TrackId(e.execute("track.new", &json!({"kind":"folder","name":name})).unwrap()["tracks"][0].as_u64().unwrap()))
+            .collect();
+        let buses = |e: &Engine| -> Vec<String> {
+            let bus = |id: &TrackId| match e.session().track(*id).unwrap().mixer.input {
+                Route::Bus(bus) => e.session().bus(bus).unwrap().name.clone(),
+                _ => panic!("routing folder needs a bus"),
+            };
+            folders.iter().map(bus).collect()
+        };
+        assert_eq!(buses(&e), ["2 Bus", "1 Bus"]);
+        e.execute(APPLY, &json!({"tracks":folders,"replace":{"clear":true},"numbering":{}})).unwrap();
+        assert_eq!(buses(&e), ["1 Bus", "2 Bus"]);
     }
 
     #[test]
