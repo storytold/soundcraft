@@ -67,7 +67,13 @@ fn read_ui(path: &std::path::Path, recover_docking: bool) -> Result<Option<sound
 const MAX_UI_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Write settings atomically. Preserve an unreadable or malformed existing file for recovery.
+/// Stable writes through a link at `path` into the file it names. A Nightly profile is private, so there a link at
+/// `path` is replaced by the settings file and never followed out of the profile folder.
 pub fn save_ui(path: &std::path::Path, ui: &soundcraft_ui_egui::UiState) -> Result<(), String> {
+    save_ui_with(path, ui, !crate::launch_profile::current().is_nightly())
+}
+
+fn save_ui_with(path: &std::path::Path, ui: &soundcraft_ui_egui::UiState, follow_links: bool) -> Result<(), String> {
     // Loading can recover a future layout for this session, but saving must preserve its source.
     read_ui(path, false)?;
     docking::validate(&ui.docking)?;
@@ -88,7 +94,14 @@ pub fn save_ui(path: &std::path::Path, ui: &soundcraft_ui_egui::UiState) -> Resu
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    craft_atomic::atomic_write(path, &bytes).map_err(|error| format!("Settings could not be saved: {error}"))
+    // A missing entry or a read error is not a link: the shared writer then decides (and reports) as for any path.
+    let is_link = std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
+    let written = if is_link && !follow_links {
+        crate::nightly_session::atomic_write_no_follow(path, &bytes)
+    } else {
+        craft_atomic::atomic_write(path, &bytes)
+    };
+    written.map_err(|error| format!("Settings could not be saved: {error}"))
 }
 
 #[cfg(test)]
@@ -151,6 +164,38 @@ mod config_tests {
         save_ui(&path, &soundcraft_ui_egui::UiState::default()).unwrap();
         assert!(path.symlink_metadata().unwrap().file_type().is_symlink());
         assert_ne!(std::fs::read(&kept).unwrap(), b"{}");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A Nightly profile never writes through a link out of its folder: the link is replaced and the other file is untouched.
+    #[test]
+    fn a_nightly_save_replaces_a_settings_link_instead_of_following_it() {
+        #[cfg(unix)]
+        fn link(target: &Path, path: &Path) -> std::io::Result<()> {
+            std::os::unix::fs::symlink(target, path)
+        }
+        #[cfg(windows)]
+        fn link(target: &Path, path: &Path) -> std::io::Result<()> {
+            std::os::windows::fs::symlink_file(target, path)
+        }
+        let directory = std::env::temp_dir().join(format!("soundcraft-nightly-linked-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let (profile, stable) = (directory.join("nightly"), directory.join("stable.json"));
+        std::fs::create_dir_all(&profile).unwrap();
+        save_ui_with(&stable, &soundcraft_ui_egui::UiState::default(), true).unwrap();
+        let before = std::fs::read(&stable).unwrap();
+        let path = profile.join("ui.json");
+        let ui = soundcraft_ui_egui::UiState { narrow_mix: true, ..Default::default() };
+        // A link to a valid settings file, then a dangling one.
+        for target in [stable.clone(), directory.join("missing.json")] {
+            link(&target, &path).unwrap();
+            save_ui_with(&path, &ui, false).unwrap();
+            assert!(!path.symlink_metadata().unwrap().file_type().is_symlink());
+            assert!(load_ui(&path).unwrap().unwrap().narrow_mix);
+            assert_eq!(std::fs::read(&stable).unwrap(), before);
+            assert!(!directory.join("missing.json").exists());
+            std::fs::remove_file(&path).unwrap();
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 
