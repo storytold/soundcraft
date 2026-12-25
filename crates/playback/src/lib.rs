@@ -30,6 +30,7 @@ pub fn loops(range: Range) -> bool {
 
 mod asked;
 pub mod devices;
+pub mod extra;
 pub mod latency;
 mod load;
 pub mod midi;
@@ -274,7 +275,12 @@ pub struct Player {
     /// (empty for the silent clock, and when the system gives none).
     pub device_id: String,
     pub device_rate: u32,
-    /// Output channels the device was opened with (0 for the silent clock).
+    /// The further output devices ([`Player::extra_outputs`]).
+    extras: extra::Extras,
+    /// The channels the main device was opened with, the first of `device_channels`.
+    pub main_device_channels: u16,
+    /// Hardware outputs: the channels the device was opened with, and those of the further devices
+    /// (0 for the silent clock).
     pub device_channels: u16,
     /// The buffer in frames the device was opened with when one was chosen, which is longer than a
     /// choice too short to run (`None`: the device default).
@@ -360,6 +366,7 @@ struct OpenOutput {
     /// For [`Player::device_id`].
     id: String,
     config: cpal::StreamConfig,
+    extras: extra::Extras,
     buffer_range: Option<(u32, u32)>,
     running: Option<u32>,
 }
@@ -419,6 +426,22 @@ impl Player {
             .map_or(0, |config| usize::from(config.channels()))
     }
 
+    /// The further output devices ([`AudioConfig::extra_outputs`]) and how each is doing.
+    pub fn extra_outputs(&self) -> Vec<extra::ExtraStatus> {
+        self.extras.status()
+    }
+
+    /// Whether each hardware output of `outputs`, from 0, belongs to an output device: the numbers of
+    /// a further device that was removed stay free.
+    pub fn has_outputs(&self, outputs: std::ops::Range<usize>) -> bool {
+        self.extras.have(usize::from(self.main_device_channels), outputs)
+    }
+
+    /// The further output devices that leave outputs silent, each told once.
+    pub fn extra_trouble(&self) -> Vec<extra::ExtraStatus> {
+        self.extras.trouble()
+    }
+
     /// How much of each device callback's time the render takes, and how many were late
     /// (dropouts). Not measured without a device.
     pub fn audio_load(&self) -> AudioLoad {
@@ -429,6 +452,11 @@ impl Player {
     /// the restart. The in-progress window is dropped on the next callback.
     pub fn take_audio_load(&self) -> AudioLoad {
         self.load.take()
+    }
+
+    /// Whether the main output still plays: its device is there and asks for audio, and the engine runs.
+    pub fn output_works(&self) -> bool {
+        self.fault.works()
     }
 
     /// What stopped the audio output, once: a bug in the engine, or the device went away or
@@ -557,6 +585,7 @@ impl Player {
                 name,
                 id,
                 config,
+                extras: extra::Extras::default(),
                 buffer_range: None,
                 running: None,
             }))
@@ -651,7 +680,7 @@ impl Player {
         };
         match tried {
             Tried::Opened(output) => {
-                let OpenOutput { shared, stream, returned, tx, grx, fault, load, name, id, config, buffer_range, running } = *output;
+                let OpenOutput { shared, stream, returned, tx, grx, fault, load, name, id, config, extras, buffer_range, running } = *output;
                 Player {
                     shared,
                     asked: asked::Asked::new(&tx),
@@ -670,7 +699,9 @@ impl Player {
                     device_name: name,
                     device_id: id,
                     device_rate: config.sample_rate,
-                    device_channels: config.channels,
+                    device_channels: u16::try_from(extras.width(usize::from(config.channels))).unwrap_or(config.channels),
+                    extras,
+                    main_device_channels: config.channels,
                     device_buffer: match config.buffer_size {
                         cpal::BufferSize::Fixed(n) => Some(n),
                         cpal::BufferSize::Default => None,
@@ -765,6 +796,8 @@ impl Player {
             device_id: String::new(),
             device_rate: rate,
             device_channels: 0,
+            extras: extra::Extras::default(),
+            main_device_channels: 0,
             device_buffer: None,
             device_buffer_range: None,
             device_buffer_running: None,
@@ -796,6 +829,8 @@ impl Player {
             device_id: String::new(),
             device_rate: session.sample_rate.hz(),
             device_channels: 0,
+            extras: extra::Extras::default(),
+            main_device_channels: 0,
             device_buffer: None,
             device_buffer_range: None,
             device_buffer_running: None,
@@ -1212,6 +1247,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
             })
         },
         |device, (config, format, ..)| {
+            let extras = extra::Extras::new(host_name, cfg, usize::from(config.channels));
             // The chosen buffer size first; if the device refuses it, its default.
             let mut attempts = vec![*config];
             if config.buffer_size != cpal::BufferSize::Default {
@@ -1228,7 +1264,15 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
                     let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), Arc::clone(session), f64::from(rate), gtx), back);
                     let fault = Arc::new(Fault::default());
                     let load = Arc::new(load::LoadMeter::new(Some(host_name)));
-                    let out = Output { channels, rate: f64::from(rate), fault: &fault, shared: &shared, load: &load };
+                    let out = Output {
+                        channels,
+                        rate: f64::from(rate),
+                        fault: &fault,
+                        shared: &shared,
+                        load: &load,
+                        width: extras.width(channels),
+                        feeds: extras.feeds(),
+                    };
                     let stream = match format {
                         cpal::SampleFormat::I32 => build_output::<i32>(device, *config, state, &out),
                         cpal::SampleFormat::I16 => build_output::<i16>(device, *config, state, &out),
@@ -1238,9 +1282,10 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
                 },
                 |opened| start_stream(&opened.stream),
             )
+            .map(|(config, opened)| (config, opened, extras))
         },
     );
-    let (i, device, (_, format, name, buffer_range), (config, opened)) = match opened {
+    let (i, device, (_, format, name, buffer_range), (config, opened, mut extras)) = match opened {
         Ok(found) => found,
         Err(none) => {
             if let Some(e) = &none.first_error {
@@ -1272,7 +1317,8 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
     #[cfg(not(target_arch = "wasm32"))]
     let stream: Held = Box::new(stream);
     let id = devices::device_id(&device);
-    Tried::Opened(Box::new(OpenOutput { shared, stream, returned, tx, grx, fault, load, name, id, config, buffer_range, running }))
+    extras.open(cfg, config.sample_rate, id.clone());
+    Tried::Opened(Box::new(OpenOutput { shared, stream, returned, tx, grx, fault, load, name, id, config, extras, buffer_range, running }))
 }
 
 /// How long a dropped player waits for its stream to hand the audio state back.

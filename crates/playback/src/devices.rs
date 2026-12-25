@@ -32,6 +32,9 @@ pub struct AudioConfig {
     pub sample_rate: Option<u32>,
     /// Device buffer in frames.
     pub buffer_size: Option<u32>,
+    /// Further output devices, each with the hardware outputs it plays ([`crate::extra`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_outputs: Vec<crate::extra::ExtraOutput>,
 }
 
 /// One device as the settings window lists it.
@@ -43,6 +46,9 @@ pub struct DeviceInfo {
     pub is_default: bool,
     /// Most channels any usable configuration offers.
     pub max_channels: u16,
+    /// The channel counts it offers.
+    #[serde(skip)]
+    pub channel_counts: Vec<u16>,
     /// Standard rates the device accepts (in a format the streams convert).
     pub sample_rates: Vec<u32>,
     /// The rates (lowest, highest) it accepts, standard or not.
@@ -57,6 +63,12 @@ pub struct DeviceInfo {
 }
 
 impl DeviceInfo {
+    /// How many outputs open for a main mix of `width` channels where only that many are asked for
+    /// (all systems but Core Audio): the most up to `width`, else what the device has.
+    pub fn opened_outputs(&self, width: u16) -> u16 {
+        self.channel_counts.iter().copied().filter(|n| (2..=width.max(2)).contains(n)).max().unwrap_or(self.max_channels)
+    }
+
     /// Standard buffer sizes the device runs with at `rate`: those inside its range (all of them
     /// when the range is unknown) that are not too short for a sound server.
     pub fn buffer_sizes(&self, rate: u32) -> Vec<u32> {
@@ -226,7 +238,8 @@ fn describe(d: &cpal::Device, ident: &Ident, is_default: bool, output: bool) -> 
     } else {
         d.supported_input_configs().ok()?.filter(|c| format_rank(c.sample_format()).is_some()).collect()
     };
-    let max_channels = ranges.iter().map(cpal::SupportedStreamConfigRange::channels).max().unwrap_or(0);
+    let channel_counts: Vec<u16> = ranges.iter().map(cpal::SupportedStreamConfigRange::channels).collect();
+    let max_channels = channel_counts.iter().copied().max().unwrap_or(0);
     let sample_rates = STANDARD_RATES.iter().copied().filter(|r| ranges.iter().any(|c| c.contains_rate(*r))).collect();
     let rate_ranges = ranges.iter().map(|c| (c.min_sample_rate(), c.max_sample_rate())).collect();
     let (mut buffer_min, mut buffer_max) = (None::<u32>, None::<u32>);
@@ -238,7 +251,7 @@ fn describe(d: &cpal::Device, ident: &Ident, is_default: bool, output: bool) -> 
     }
     let Ident { name, id } = ident.clone();
     let server = d.id().is_ok_and(|id| behind_server(id.host().name(), id.id()));
-    Some(DeviceInfo { is_default, name, id, max_channels, sample_rates, rate_ranges, buffer_min, buffer_max, server })
+    Some(DeviceInfo { is_default, name, id, max_channels, channel_counts, sample_rates, rate_ranges, buffer_min, buffer_max, server })
 }
 
 /// The output (or input) devices of `host` as the settings window lists them.
@@ -469,6 +482,12 @@ pub(crate) fn candidates(cfg: &AudioConfig, output: bool) -> (impl Iterator<Item
     lazy_candidates(chosen, move || default, move |tried| fallback_devices(&host, tried, output))
 }
 
+/// The output device of `host` that the saved `name` means, and no other in its place.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn saved_output(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
+    find_saved(name, host.output_devices().ok()?, ident)
+}
+
 /// Why the device does not run at the chosen buffer size, when it does not. `running` is the
 /// size the open stream reports it runs at, when it reports one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -607,6 +626,7 @@ mod tests {
             input: None,
             sample_rate: Some(48_000),
             buffer_size: Some(256),
+            extra_outputs: vec![crate::extra::ExtraOutput { device: "Line 3-4".into(), first: 2, channels: 2 }],
         };
         let s = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<AudioConfig>(&s).unwrap(), c);
@@ -685,6 +705,7 @@ mod tests {
             id: String::new(),
             is_default: true,
             max_channels: 2,
+            channel_counts: vec![2],
             sample_rates: vec![48_000],
             rate_ranges: vec![],
             buffer_min: Some(64),
@@ -717,6 +738,7 @@ mod tests {
             id: String::new(),
             is_default: true,
             max_channels: 2,
+            channel_counts: vec![2],
             sample_rates: vec![],
             rate_ranges: vec![],
             buffer_min: Some(1),
@@ -746,6 +768,7 @@ mod tests {
             id: String::new(),
             is_default: true,
             max_channels: 2,
+            channel_counts: vec![2],
             sample_rates: vec![],
             rate_ranges,
             buffer_min: None,
@@ -954,6 +977,7 @@ mod tests {
             id: id.into(),
             is_default: false,
             max_channels: 2,
+            channel_counts: vec![2],
             sample_rates: vec![48_000],
             rate_ranges: vec![],
             buffer_min: None,

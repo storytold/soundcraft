@@ -346,6 +346,34 @@ fn named_output_uses_its_physical_channel_and_remaps_on_session_edit() {
     assert!(frames.iter().all(|sample| *sample == 0.0), "a path that does not fit must not play on the wrong port");
 }
 
+/// Outputs on further devices leave the main mix as the main device plays it: folded to what that
+/// device has, and on it even when the main path names outputs of another device.
+#[test]
+fn further_outputs_do_not_change_what_the_main_device_plays() {
+    use soundcraft_model::ChannelFormat;
+    for (main, format, first) in [(2, ChannelFormat::Surround51, 0), (1, ChannelFormat::Stereo, 0), (2, ChannelFormat::Stereo, 2)] {
+        let play = |channels: usize| {
+            let (_, mut audio, tx, _) = spike_session(0);
+            let mut side = Side::new(48_000.0, channel().1);
+            audio.set_outputs(channels, main);
+            let mut session = (*audio.session).clone();
+            session.outputs[0].format = format;
+            session.outputs[0].first_channel = first;
+            publish(&mut side, &tx, session);
+            tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+            let mut out = vec![0.0; channels * 64];
+            audio.fill(&mut out, channels);
+            out
+        };
+        let (alone, more) = (play(main), play(main + 4));
+        assert!(alone.iter().any(|x| *x != 0.0));
+        for (alone, more) in alone.chunks(main).zip(more.chunks(main + 4)) {
+            assert_eq!(alone, &more[..main]);
+            assert!(more[main..].iter().all(|x| *x == 0.0), "{main} {format:?} {first}: {more:?}");
+        }
+    }
+}
+
 #[test]
 fn a_rate_change_keeps_named_outputs_in_step_with_the_main_mix() {
     use soundcraft_model::{ChannelFormat, Clip, OutputPath, Route, SourceAudio, SourceId, TrackKind};
@@ -721,10 +749,15 @@ fn a_lost_or_stalled_device_is_reported_once() {
     assert!(!stalled(&mut seen, 6, true), "it asked again");
     ago(&mut seen);
     assert!(!stalled(&mut seen, 6, false), "stopped, so nothing to ask for");
-    assert_eq!(Fault::default().trouble(true), Some(OutputTrouble::Stalled));
     let fault = Fault::default();
+    assert!(fault.works());
+    assert_eq!(fault.trouble(true), Some(OutputTrouble::Stalled));
+    assert!(!fault.works() && fault.trouble(true).is_none(), "told once, and still stalled");
+    fault.beats.fetch_add(1, Ordering::Relaxed);
+    assert!(fault.works(), "it asks for audio again");
+    assert_eq!((fault.trouble(false), fault.trouble(true)), (None, Some(OutputTrouble::Stalled)), "it stalled again");
     fault.gone.store(true, Ordering::Relaxed);
-    assert_eq!((fault.trouble(false), fault.trouble(true)), (Some(OutputTrouble::Gone), None));
+    assert_eq!((fault.trouble(false), fault.trouble(true)), (Some(OutputTrouble::Gone), None), "lost after a stall");
 }
 
 #[test]
@@ -4727,6 +4760,7 @@ fn opened_output(closed: &Arc<AtomicBool>) -> (Tried, Receiver<Cmd>, Sender<Vec<
         load: Arc::default(),
         name: "Slow Interface".into(),
         id: "slow".into(),
+        extras: Default::default(),
         config: cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Default },
         buffer_range: None,
         running: Some(512),

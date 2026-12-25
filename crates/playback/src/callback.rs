@@ -19,8 +19,11 @@ pub(crate) struct Fault {
     pub(crate) gone: AtomicBool,
     /// Blocks so far, to tell a device that stopped asking for audio.
     pub(crate) beats: std::sync::atomic::AtomicU64,
-    /// The UI has been told.
+    /// The UI has been told that the output ended for good, and of the stall it is in now.
     reported: AtomicBool,
+    stall_reported: AtomicBool,
+    /// One more than `beats` when the device was last found stalled; 0 before that.
+    stalled_at: std::sync::atomic::AtomicU64,
     /// Underruns the device reported, callbacks that overran their buffer period, and the worst
     /// callback's share of its buffer time (‰), since the stream opened or the last
     /// [`Player::take_health`], and the device callbacks in that time.
@@ -47,14 +50,24 @@ pub struct AudioHealth {
 }
 
 impl Fault {
-    /// What stopped the output, once.
+    /// Whether the output still plays: the engine runs, and the device is there and has asked for audio since it was
+    /// last found stalled.
+    pub(crate) fn works(&self) -> bool {
+        !self.failed.load(Ordering::Relaxed)
+            && !self.gone.load(Ordering::Relaxed)
+            && self.stalled_at.load(Ordering::Relaxed) != self.beats.load(Ordering::Relaxed) + 1
+    }
+
+    /// What stopped the output, once. A stall may pass, so each one is told, and an end after it too.
     pub(crate) fn trouble(&self, stalled: bool) -> Option<OutputTrouble> {
+        let told = self.stall_reported.swap(stalled, Ordering::Relaxed);
         let trouble = if self.failed.load(Ordering::Relaxed) {
             OutputTrouble::Bug
         } else if self.gone.load(Ordering::Relaxed) {
             OutputTrouble::Gone
         } else if stalled {
-            OutputTrouble::Stalled
+            self.stalled_at.store(self.beats.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+            return (!told).then_some(OutputTrouble::Stalled);
         } else {
             return None;
         };
@@ -618,6 +631,7 @@ impl AudioState {
             publication.old_mix = Some(std::mem::replace(&mut self.mix, new_engine(self.session.sample_rate.as_f64() as f32)));
             if let Some(old) = &mut publication.old_mix {
                 self.mix.set_hardware_channels(old.hardware_channels());
+                self.mix.set_main_device_outputs(old.main_device_outputs(old.hardware_channels()));
                 self.mix.set_auditions(old.auditions());
                 self.mix.audition.append(&mut old.audition);
                 self.mix.audition_lost = old.audition_lost;
@@ -1030,6 +1044,13 @@ impl AudioState {
         line::Line::new(main + self.mix.hardware_output().len())
     }
 
+    /// Like [`Self::set_hardware_channels`], for `channels` outputs of which only the first `main` are
+    /// the main device's.
+    pub(crate) fn set_outputs(&mut self, channels: usize, main: usize) {
+        self.set_hardware_channels(channels);
+        self.mix.set_main_device_outputs(main);
+    }
+
     /// Tell the mix how many output channels the device has, before it plays or when it changes.
     pub(crate) fn set_hardware_channels(&mut self, channels: usize) {
         self.mix.set_hardware_channels(channels);
@@ -1311,7 +1332,8 @@ impl AudioState {
             }
             return;
         }
-        let first = main_first_channel(&self.session, channels);
+        let main = self.mix.main_device_outputs(channels);
+        let first = main_first_channel(&self.session, main);
         if !midi_live {
             self.drop_midi();
         }
@@ -1324,7 +1346,7 @@ impl AudioState {
             }
             // The output paths' channels wait behind the main mix's in the same line.
             let nch = self.pending.len();
-            write_frame(frame, first..channels, nch, sounding, &self.fold, |c| self.line.sample(c), |c| self.line.sample(nch + c));
+            write_frame(frame, first..main, nch, sounding, &self.fold, |c| self.line.sample(c), |c| self.line.sample(nch + c));
         }
         if self.playing {
             self.move_playhead();
@@ -1597,7 +1619,7 @@ fn write_frame(
             let main = match c.checked_sub(first) {
                 Some(0) if channels == 1 => 0.5 * l + 0.5 * r,
                 Some(0) => l,
-                Some(1) => r,
+                Some(1) if channels > 1 => r,
                 _ => 0.0,
             };
             *o = out_sample(main + physical(c));

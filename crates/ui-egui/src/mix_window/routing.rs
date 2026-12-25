@@ -25,7 +25,6 @@ pub(crate) fn route_name(app: &SoundApp, r: &Route) -> String {
 pub(crate) fn output_name(app: &SoundApp, r: &Route) -> String {
     let name = route_name(app, r);
     let Route::Hardware(path) = r else { return name };
-    let channels = output_channels(app);
     let available = app
         .engine
         .session()
@@ -33,7 +32,7 @@ pub(crate) fn output_name(app: &SoundApp, r: &Route) -> String {
         .iter()
         .enumerate()
         .find(|(_, p)| p.name.eq_ignore_ascii_case(path))
-        .is_some_and(|(index, p)| index == 0 || channels == 0 || usize::from(p.first_channel) + p.format.channels() <= channels);
+        .is_some_and(|(index, p)| index == 0 || crate::panels::more_outputs::connected(app, p.first_channel.into(), p.format.channels()));
     if available { name } else { format!("{name} ({})", crate::localization::text("Unavailable")) }
 }
 
@@ -189,11 +188,6 @@ pub(crate) fn output_path_choices(app: &SoundApp) -> Vec<(String, String)> {
     let mut choices = vec![(main_name, "main".to_string())];
     choices.extend(session.outputs.iter().skip(1).map(|path| (path.name.clone(), path.name.clone())));
     choices
-}
-
-/// The device's output channels as the output and send selectors use them (0 when unknown).
-pub(crate) fn output_channels(app: &SoundApp) -> usize {
-    app.player.as_ref().map_or(0, |player| usize::from(player.device_channels))
 }
 
 /// What other tracks than `id` have as their input (`input`) or as their output, by the names the commands take: the

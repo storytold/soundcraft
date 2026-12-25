@@ -15,7 +15,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 
 | # | Gap | Dimension | Doc | Est. (h) |
 |---|---|---|---|---:|
-| G-01 | **Alpha blocker.** Output routing to named paths within the main mix's width on every system, and to every interface output on Core Audio only; no input mapping or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
+| G-01 | **Alpha blocker.** Output routing to named paths within the main mix's width on every system, and to every interface output on Core Audio, and on WASAPI through further output devices; no input mapping or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-02 | **Alpha blocker.** MIDI devices: virtual input tested; physical record/playback checks on current macOS and Windows builds remain. No output, clock or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 12–22 |
 | G-03 | **Alpha blocker.** Session exchange remains incomplete (AAF import of external WAV, linked MXF and embedded PCM; OMF import of embedded PCM; no AAF/OMF export or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |
@@ -66,6 +66,11 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   the main path and nothing else: tracks and sends assigned to other paths are left out, even a
   path that shares the main path's channels, so such a bounce can differ from what playback
   plays. **Missing:** choosing a named output path or a hardware output as the bounce source.
+- **Done (2026-12-25):** on WASAPI, further output devices can be added below the output device in
+  the Playback Engine (`extra_outputs` of `ui.audio_device`), for an interface that Windows shows as
+  one device per pair of outputs: each device plays the outputs it was given, follows the main
+  device's clock without gaps, and fails alone. The main mix stays on the main output device. These
+  outputs play some milliseconds after the main ones (one or two device buffers and a reserve). Tried on simulated devices; not yet on an interface.
 - **Done (2026-11-25):** Track input selectors use the selected device's usable recording width.
   Track output selectors list the output paths in I/O Setup and no others; an
   interface pair's default name (`Out 9-10`) with no path is an unknown name in `track.output`.
@@ -113,8 +118,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   more), so the figure shown is the typical full-period report of the last half to one second:
   the median of the reports at least half a period long (the median of all when there are none). A zero report (a Windows virtual input) reads "not reported", no
   input stream yet reads "not open", and a stream that failed stops showing its figures.
-- **Missing:** full hardware input mapping in I/O Setup, outputs past the main mix's width outside
-  Core Audio, one duplex stream on one clock (input and output are still separate cpal streams),
+- **Missing:** full hardware input mapping in I/O Setup, outputs past the main mix's width on ASIO, ALSA
+  and the web, one duplex stream on one clock (input and output are still separate cpal streams),
   record-offset compensation, ASIO in official builds (owner decision: Steinberg's SDK is
   proprietary or GPLv3), JACK, and verification on Linux. The mix
   still runs in fixed 512-sample blocks.
@@ -359,6 +364,7 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-25 | minor | G-01: further output devices on WASAPI, for interfaces that Windows shows as one device per pair of outputs; outputs past the main mix's width remain on ASIO, ALSA and the web; estimates unchanged |
 | 2026-12-23 | trivial | G-03 shrunk: embedded AAF import keeps clip gain lines, linear fades and markers; marker colours, other transition curves and everything for AAFs with external media remain; estimates unchanged |
 | 2026-12-23 | trivial | G-01: Window › System Usage also shows the dropouts the audio device reported (xruns), or says the audio system does not report them (WASAPI playback); `ui.audio_load` returns them as `xruns`; estimates unchanged |
 | 2026-12-21 | trivial | G-19: the shared UI layer's state: palette, sixteen theme colours, close buttons, Undo History and four dialog groups are shared; menu bar (#2860), shortcuts, toolbar, the other dialogs and most widgets are still own; ≈ 65–100 h left; G-19 estimate unchanged |

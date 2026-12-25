@@ -203,6 +203,9 @@ pub struct MixEngine {
     physical: Vec<Vec<f32>>,
     /// The device's output channels ([`MixEngine::set_hardware_channels`]); 0 for offline rendering.
     device_channels: usize,
+    /// How many of them, from the first on, are of the device the main mix plays on
+    /// ([`MixEngine::set_main_device_outputs`]); 0 for all.
+    main_device_channels: usize,
     main_fmt: ChannelFormat,
     pub meters: HashMap<TrackId, StripMeter>,
     pub main_meter: StripMeter,
@@ -357,6 +360,7 @@ impl MixEngine {
             main: vec![vec![0.0; max_block]; MAIN_CHANNELS],
             physical: Vec::new(),
             device_channels: 0,
+            main_device_channels: 0,
             main_fmt: ChannelFormat::Stereo,
             meters: HashMap::new(),
             main_meter: StripMeter::default(),
@@ -497,6 +501,17 @@ impl MixEngine {
     /// The device's output channels, as given to [`MixEngine::set_hardware_channels`].
     pub fn hardware_channels(&self) -> usize {
         self.device_channels
+    }
+
+    /// Keep the main mix on the first `channels` hardware outputs, those of the main device: outputs
+    /// that other devices add neither move nor widen it.
+    pub fn set_main_device_outputs(&mut self, channels: usize) {
+        self.main_device_channels = channels;
+    }
+
+    /// The hardware outputs the main mix may play on, of `channels` there are.
+    pub fn main_device_outputs(&self, channels: usize) -> usize {
+        if self.main_device_channels == 0 { channels } else { self.main_device_channels.min(channels) }
     }
 
     pub fn hardware_output(&self) -> &[Vec<f32>] {
@@ -1106,11 +1121,13 @@ impl MixEngine {
         self.aux_fed_outputs.clear();
         self.main_outputs.clear();
         if pdc {
-            // The first path is the main mix's, where playback puts it.
-            let main_first = main_first_channel(s, self.device_channels);
+            // The first path is the main mix's, where playback puts it: on the main device only.
+            let main_device = self.main_device_outputs(self.device_channels);
+            let main_first = main_first_channel(s, main_device);
+            let main = main_first..(main_first + main_channels(s)).min(main_device);
             if !s.outputs.is_empty() {
                 self.main_outputs.push(0);
-                close_overlaps(s, main_first, self.device_channels, &mut self.main_outputs, &mut self.overlaps);
+                close_overlaps(s, main.clone(), self.device_channels, &mut self.main_outputs, &mut self.overlaps);
                 self.main_outputs.retain(|&i| i != 0);
                 self.aux_fed_outputs.push(0);
             }
@@ -1129,7 +1146,7 @@ impl MixEngine {
             }
             // Paths that share a physical channel sum there, so a path overlapping a waiting one
             // waits as well.
-            close_overlaps(s, main_first, self.device_channels, &mut self.aux_fed_outputs, &mut self.overlaps);
+            close_overlaps(s, main, self.device_channels, &mut self.aux_fed_outputs, &mut self.overlaps);
         }
         // A monitored input is heard as soon as its own inserts let it, not lined up with the
         // slowest track: delay compensation is suspended on record-enabled, TrackInput and
@@ -1661,18 +1678,18 @@ fn fitted_channels(path: &soundcraft_model::OutputPath, channels: usize) -> Opti
 }
 
 /// Physical channels of output path `i` on a device of `channels` outputs; the main mix's (the
-/// first) starts at `main_first` ([`main_first_channel`]), as playback puts it. `None` for a path
+/// first) are `main`. `None` for a path
 /// that does not fit the device ([`fitted_channels`]), as nothing is played on it.
-fn path_channels(s: &Session, i: usize, main_first: usize, channels: usize) -> Option<std::ops::Range<usize>> {
+fn path_channels(s: &Session, i: usize, main: &std::ops::Range<usize>, channels: usize) -> Option<std::ops::Range<usize>> {
     let path = s.outputs.get(i)?;
-    if i == 0 { Some(main_first..main_first + main_channels(s)) } else { fitted_channels(path, channels) }
+    if i == 0 { Some(main.clone()) } else { fitted_channels(path, channels) }
 }
 
 /// Add to `paths` (indices into `Session::outputs`) every path that shares a physical channel
 /// with one of them on a device of `channels` outputs, directly or through a chain of such paths:
 /// they sum there. A path that does not fit the device plays nothing, so it links no others.
-fn close_overlaps(s: &Session, main_first: usize, channels: usize, paths: &mut Vec<usize>, scratch: &mut Overlaps) {
-    scratch.close(s.outputs.len(), |i| path_channels(s, i, main_first, channels), paths);
+fn close_overlaps(s: &Session, main: std::ops::Range<usize>, channels: usize, paths: &mut Vec<usize>, scratch: &mut Overlaps) {
+    scratch.close(s.outputs.len(), |i| path_channels(s, i, &main, channels), paths);
 }
 
 /// Scratch space for [`close_overlaps`], kept between blocks so it does not allocate once grown.

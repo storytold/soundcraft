@@ -103,6 +103,8 @@ mod tests {
                 device_id: String::new(),
                 device_rate: 48_000,
                 device_channels: 2,
+                extras: Default::default(),
+                main_device_channels: 2,
                 device_buffer: None,
                 device_buffer_range: None,
                 device_buffer_running: None,
