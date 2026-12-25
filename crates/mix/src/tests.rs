@@ -6367,6 +6367,112 @@ fn zz_adv_muted_main_send_cue_waits_anyway() {
     }
 }
 
+/// Random small routings around a monitored (or punched) input: to the main mix directly, by a
+/// send, or through a subgroup aux (by output or a send muted but unmuted by its automation); a
+/// cue that shares the main mix's channels or not; look-aheads on the master, the subgroup and an
+/// unrelated effects aux; a muted send to the main mix that must count for nothing. Each input
+/// impulse is heard at one time on every device channel, the main mix's copy where delay
+/// compensation puts it, and the cue's copy at once unless it shares channels with the main mix.
+#[test]
+fn zz_adv_random_routings_hear_a_monitored_input_once_per_channel() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut pick = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for case in 0..240 {
+        let (master_la, cue_first, fx, fx_la, fx_to_cue) = (pick(2) == 1, [0u16, 2][pick(2) as usize], pick(2) == 1, pick(2) == 1, pick(2) == 1);
+        let (main_way, group_la, cue_by_output, decoy, punched) = (pick(5), pick(2) == 1, pick(2) == 1, pick(2) == 1, pick(2) == 1);
+        let mut s = Session::default();
+        s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: cue_first, format: ChannelFormat::Mono });
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        if master_la {
+            s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+        }
+        let group = s.add_bus("Group", ChannelFormat::Mono);
+        let g = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Sub"));
+        let a = &mut s.track_mut(g).unwrap().mixer;
+        (a.input, a.output) = (Route::Bus(group), Route::Main);
+        if group_la {
+            a.inserts[0] = Some(lookahead());
+        }
+        if fx {
+            let fx_bus = s.add_bus("Fx", ChannelFormat::Mono);
+            let f = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Fx"));
+            let a = &mut s.track_mut(f).unwrap().mixer;
+            a.input = Route::Bus(fx_bus);
+            a.output = if fx_to_cue { Route::Hardware("Cue".into()) } else { Route::Main };
+            if fx_la {
+                a.inserts[0] = Some(lookahead());
+            }
+        }
+        // 0: output to the main mix; 1: a send there; 2: output to the subgroup; 3: a send there,
+        // muted but unmuted by its automation; 4: not on the main mix.
+        let output = match main_way {
+            0 => Route::Main,
+            2 => Route::Bus(group),
+            _ if cue_by_output => Route::Hardware("Cue".into()),
+            _ => Route::None,
+        };
+        let cue_by_send = output != Route::Hardware("Cue".into());
+        let (impulses, punch): (&[usize], _) = if punched { (&[1100, 1600, 2100], Some(ADV_PUNCH)) } else { (&[1100], None) };
+        let (t, mut eng) = adv_listening_track(&mut s, output, punch);
+        let open = |to: Route| soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(to) };
+        let tr = s.track_mut(t).unwrap();
+        tr.mixer.sends[0] = match main_way {
+            1 => Some(open(Route::Main)),
+            3 => Some(soundcraft_model::SendSlot { mute: true, ..open(Route::Bus(group)) }),
+            _ => None,
+        };
+        if main_way == 3 {
+            tr.lane_mut(&AutoParam::SendMute(0)).points.push(soundcraft_model::AutomationPoint { at: 0, value: 0.0 });
+        }
+        tr.mixer.sends[1] = cue_by_send.then(|| open(Route::Hardware("Cue".into())));
+        tr.mixer.sends[2] = decoy.then(|| soundcraft_model::SendSlot { mute: true, ..open(Route::Main) });
+        let on_main = main_way < 4;
+        let any_aux_la = group_la || (fx && fx_la);
+        let lat = |on: bool| if on { 240 } else { 0 };
+        let main_at = lat(master_la) + if main_way >= 2 { lat(any_aux_la) } else { 0 };
+        // Render, and sum the main mix onto its device channels (0 and 1).
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let mut device = vec![Vec::new(); 4];
+        let (mut main, mut cue) = (Vec::new(), Vec::new());
+        for pos in (0..4096).step_by(512) {
+            let mut input = vec![0.0f32; 512];
+            for &at in impulses.iter().filter(|&&at| (pos..pos + 512).contains(&at)) {
+                input[at - pos] = 0.25;
+            }
+            eng.input = vec![input];
+            eng.clear_hardware_output(512);
+            eng.render(&s, pos as i64, 512, &mut out);
+            let hw = eng.hardware_output();
+            for (c, dst) in device.iter_mut().enumerate() {
+                let on = out.get(c).map_or(&[][..], |x| &x[..512]);
+                dst.extend((0..512).map(|i| hw[c][i] + on.get(i).copied().unwrap_or(0.0)));
+            }
+            main.extend_from_slice(&out[0][..512]);
+            cue.extend_from_slice(&hw[usize::from(cue_first)][..512]);
+        }
+        let what = format!(
+            "case {case}: master {master_la}, cue on {cue_first}, fx {fx}/{fx_la}/to cue {fx_to_cue}, way {main_way}, group {group_la}, cue by output {}, decoy {decoy}, punched {punched}",
+            !cue_by_send
+        );
+        let within = |ch: &[f32], at: usize| impulse_at(ch.get(at..at + 500).unwrap_or(&[])).into_iter().map(|i| i + at).collect::<Vec<_>>();
+        for &at in impulses {
+            for (c, ch) in device.iter().enumerate() {
+                let heard = within(ch, at);
+                assert!(heard.len() <= 1, "{what}: impulse {at} heard on channel {c} at {heard:?}");
+            }
+            let want_main = if on_main { vec![at + main_at] } else { vec![] };
+            assert_eq!(within(&main, at), want_main, "{what}: the main mix's copy of {at}");
+            let want_cue = at + if cue_first == 0 && on_main { main_at } else { 0 };
+            assert_eq!(within(&cue, at), vec![want_cue], "{what}: the cue's copy of {at}");
+        }
+    }
+}
+
 /// The monitored input's exemption is its own: a track playing back during the same pass still
 /// waits for the latent track (#1766 review).
 #[test]

@@ -222,8 +222,9 @@ pub(crate) struct Strip {
     pub(crate) send_extra: Vec<DelayLine>,
     /// Per send slot, as `out_kept` for the output.
     pub(crate) send_kept: Vec<DelayLine>,
-    /// This block: the track plays on the main mix too (see `kept_wait`).
-    pub(crate) on_main: bool,
+    /// This block: when the track's live input reaches the main mix's sum, if it plays there (see
+    /// `kept_wait`).
+    pub(crate) on_main: Option<usize>,
     /// The last block ended on this track's live input, so its delay lines hold that input: when
     /// the track stops hearing it ([`listens`]), the lines are emptied ([`Strip::forget_delay`]). A
     /// block that ended on its clips leaves this false, so the clip audio in the lines plays out.
@@ -453,7 +454,7 @@ impl Strip {
             out_kept: DelayLine::default(),
             send_extra: Vec::new(),
             send_kept: Vec::new(),
-            on_main: false,
+            on_main: None,
             listening: false,
             heard: 0..0,
             outbuf: Vec::new(),
