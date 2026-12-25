@@ -593,6 +593,8 @@ impl SoundApp {
         crate::waveform::sweep(&ctx);
         // With the Mix window in its own native window, the main window keeps Edit.
         if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
+            ctx.input(|i| self.edit_layout.release_presses(i));
+            edit_window::show_stopped(self, ui);
             self.edit_layout.cancel_middle_pan();
             // An Edit window drag let go here has nowhere to land. One still held goes on when that window is back.
             let let_go = !self.pointer_down || ctx.input(starts_gesture);
@@ -759,7 +761,7 @@ impl SoundApp {
 /// Whether this pass presses a mouse button with no other one down, which starts a new gesture, also when the last one
 /// was let go in this same pass. The framework lets one press into a pass, as its last pointer event, so the buttons
 /// down now are those down at the press.
-fn starts_gesture(input: &egui::InputState) -> bool {
+pub(crate) fn starts_gesture(input: &egui::InputState) -> bool {
     use egui::PointerButton as Button;
     let alone = |pressed: Button| {
         let all = [Button::Primary, Button::Secondary, Button::Middle, Button::Extra1, Button::Extra2];

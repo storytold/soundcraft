@@ -189,12 +189,11 @@ impl SoundApp {
         self.sim = None;
         self.play_loop = None;
         self.engine.transport.recording = false;
-        let stop_at = self.engine.transport.position;
         // Snapshot the session flags first: `session_mut` below needs a
         // mutable borrow, so no session borrow may span it.
-        let (follow_insertion, after_playback) = {
+        let (follow_insertion, after_playback, scroll) = {
             let s = self.engine.session();
-            (s.edit.insertion_follows_playback, s.edit.scrolling == "after_playback")
+            (s.edit.insertion_follows_playback, s.edit.scrolling == "after_playback", s.edit.zoom.scroll)
         };
         // A selection moved or made during the record pass is where the transport goes after it.
         let cued = std::mem::take(&mut self.selection_cued);
@@ -206,21 +205,7 @@ impl SoundApp {
                 edit.timeline_selection = edit.selection;
             }
         }
-        if after_playback {
-            // After Playback never scrolls while playing, so bring the stopped
-            // position into view now (only if it is off-screen); every other
-            // mode keeps its view.
-            let at = stop_at.max(0);
-            let (scroll, spp) = {
-                let z = &self.engine.session().edit.zoom;
-                (z.scroll, z.samples_per_px.max(0.01))
-            };
-            let width = f64::from(self.edit_layout.timeline[2] - self.edit_layout.timeline[0]).max(0.0);
-            let end = scroll.saturating_add((width * spp) as Samples);
-            if at < scroll || at >= end {
-                let _ = self.engine.execute("view.scroll", &json!({ "to": at }));
-            }
-        }
+        self.edit_layout.stopped = after_playback.then_some((scroll, self.engine.transport.position));
         self.edit_layout.follow_hold = false;
     }
 
