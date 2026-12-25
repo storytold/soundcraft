@@ -1992,6 +1992,22 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
     assert!(shared.meters.lock().unwrap().tracks.get(&t).is_some_and(|m| m.peak[0] > 0.1), "and metered");
 }
 
+/// An aux on a hardware input keeps a stopped engine rendering, so its input is heard and metered without a monitor or
+/// record button (#1960).
+#[test]
+fn a_stopped_aux_on_a_hardware_input_is_heard() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let (mut st, tx, ring, mut s, _) = monitor_session(48_000, 48_000);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+    ring.push(&[0.5; 4096]);
+    let mut out = vec![0.0f32; 1024];
+    st.fill(&mut out, 2);
+    assert!(out.iter().any(|x| x.abs() > 0.1), "the input is heard");
+    assert!(st.shared.meters.lock().unwrap().tracks.get(&aux).is_some_and(|m| m.peak[0] > 0.1), "and metered");
+}
+
 /// Turning input monitoring off while stopped drops the frames already rendered: a callback longer
 /// than one render block leaves some pending, and monitoring that starts again must not replay them.
 #[test]

@@ -649,9 +649,7 @@ fn monitor_input(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, frames: usi
 fn monitor_input_span(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, from: usize, to: usize) {
     let first = match &t.mixer.input {
         Route::None => None,
-        Route::Hardware(h) => {
-            Some(h.trim_start_matches("In ").split(['-', ' ']).next().and_then(|n| n.parse::<usize>().ok()).map_or(0, |n| n.saturating_sub(1)))
-        }
+        Route::Hardware(h) => Some(crate::routing::input_channel(h).unwrap_or(0)),
         _ => Some(0),
     };
     let n_in = live.input.len().max(1);
@@ -1009,10 +1007,12 @@ fn gate_mute_automation(t: &Track, vca: Option<&Track>, strip: &mut Strip, frame
 
 /// Whether this block may feed `t` its live input: an audio track with its input-monitor switch
 /// on, or record-enabled with Options > Monitor Input on Record-Enabled Tracks on while stopped or
-/// recording. A punch-out does not change it, so the input heard up to there plays out.
+/// recording, and an aux or folder on a hardware input always. A punch-out does not change it, so
+/// the input heard up to there plays out.
 pub(crate) fn listens(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
-    t.kind == TrackKind::Audio
-        && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording) && crate::monitors_armed_input(s)))
+    crate::plays_live_input(t)
+        || t.kind == TrackKind::Audio
+            && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording) && crate::monitors_armed_input(s)))
 }
 
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
@@ -1084,6 +1084,10 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
                 && !strip.live.auditioning()
                 && !live.audition.iter().any(|a| a.track == t.id) => {}
         TrackKind::Audio => render_audio_clips(s, t, strip, blk),
+        TrackKind::Aux | TrackKind::Folder if crate::plays_live_input(t) => {
+            monitor_input(t, strip, live, frames);
+            ends_on_input = !live.input.is_empty();
+        }
         TrackKind::Aux | TrackKind::Folder => {
             input_age = read_aux_bus(t, strip, busses, frames);
         }

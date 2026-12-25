@@ -18,13 +18,10 @@ impl SoundApp {
         self.player.as_ref().filter(|player| !player.output_pending()).map_or(0, |player| player.input_channels(&self.ui.audio))
     }
 
-    /// Whether the meters are live: while playing, and while monitored inputs are heard (input-monitored
-    /// tracks, and armed ones with Options > Monitor Input on Record-Enabled Tracks).
+    /// Whether the meters are live: while playing, and while inputs are heard ([`soundcraft_mix::hears_audio_input`]).
     pub(crate) fn meters_live(&self) -> bool {
-        let s = self.engine.session();
-        let armed_heard = soundcraft_mix::monitors_armed_input(s);
         self.engine.transport.playing
-            || (self.recorder.is_some() && s.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard)))
+            || (self.recorder.is_some() && soundcraft_mix::hears_audio_input(self.engine.session()))
             || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
     }
 
@@ -949,10 +946,11 @@ mod tests {
 }
 
 /// Whether a track needs the audio input opened: an audio track (or an aux) that is
-/// record-enabled or input-monitored. A MIDI or instrument track listens to MIDI devices, so
-/// arming one does not open an audio device or complain that there is none.
+/// record-enabled or input-monitored, or an aux or folder that plays a hardware input. A MIDI or
+/// instrument track listens to MIDI devices, so arming one does not open an audio device or
+/// complain that there is none.
 pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
-    s.tracks.iter().any(|t| !t.kind.is_midi() && (t.mixer.input_monitor || t.mixer.record_arm))
+    s.tracks.iter().any(|t| !t.kind.is_midi() && (t.mixer.input_monitor || t.mixer.record_arm) || soundcraft_mix::plays_live_input(t))
 }
 
 #[cfg(test)]
@@ -1055,7 +1053,7 @@ mod unread_settings_tests {
 #[cfg(test)]
 mod audio_input_tests {
     use super::wants_audio_input;
-    use soundcraft_model::{ChannelFormat, Session, TrackKind};
+    use soundcraft_model::{ChannelFormat, Route, Session, TrackKind};
 
     #[test]
     fn only_audio_tracks_ask_for_the_audio_input() {
@@ -1072,6 +1070,21 @@ mod audio_input_tests {
         s.track_mut(vox).unwrap().mixer.input_monitor = false;
         s.track_mut(vox).unwrap().mixer.record_arm = true;
         assert!(wants_audio_input(&s));
+    }
+
+    #[test]
+    fn an_aux_or_folder_on_a_hardware_input_asks_for_the_audio_input() {
+        for kind in [TrackKind::Aux, TrackKind::Folder] {
+            let mut s = Session::default();
+            let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+            let t = s.add_track(kind, ChannelFormat::Stereo, None);
+            for (input, wants) in [(Route::None, false), (Route::Bus(bus), false), (Route::Hardware("In 3".into()), true)] {
+                s.track_mut(t).unwrap().mixer.input = input.clone();
+                assert_eq!(wants_audio_input(&s), wants, "{kind:?} on {input:?}");
+            }
+            s.track_mut(t).unwrap().inactive = true;
+            assert!(!wants_audio_input(&s), "an inactive {kind:?} plays nothing");
+        }
     }
 }
 
