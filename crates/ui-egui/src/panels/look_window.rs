@@ -70,13 +70,14 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    egui::Window::new(RichText::new(text("Appearance")).font(bold(13.0)))
+    let shown = egui::Window::new(RichText::new(text("Appearance")).font(bold(13.0)))
         .id(egui::Id::unique("Appearance"))
         .open(&mut open)
         .default_size(vec2(700.0, 540.0))
         .min_size(vec2(520.0, 380.0))
         .resizable(true)
         .show(ctx, |ui| body(app, ui));
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.extra.show_ui_customization = open;
 }
 
@@ -100,8 +101,6 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui) {
 }
 
 fn sidebar(app: &mut SoundApp, ui: &mut egui::Ui, current: usize) {
-    // The selected entry sits on the accent, where the ordinary text colour is hard to read.
-    ui.visuals_mut().selection.stroke.color = crate::theme::builtin_tokens(crate::look::showing()).on_selection;
     ui.add_space(4.0);
     ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
         for (i, s) in SECTIONS.iter().enumerate() {
@@ -126,6 +125,8 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
     } else {
         "Clears the Dark look's colors. Light keeps its own colors."
     };
+    // General's Reset, and Reset all with it, reaches two settings that are not colours.
+    let settings_tip = format!("{}\n{}", text(reset_tip), text("Also sets Interface scale to 100 % and Reduce visual effects to Never."));
     ui.horizontal(|ui| {
         let import =
             file_button(ui, "Import…", app.services.pick_open.is_some(), "No file chooser here: import a look with the ui.theme.import command");
@@ -148,12 +149,13 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
             report(app, ui.ctx(), result, "Look exported");
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(text("Reset all")).on_hover_text(text(reset_tip)).clicked() && commit_drafts(app, ui.ctx()) {
+            if ui.button(text("Reset all")).on_hover_text(&settings_tip).clicked() && commit_drafts(app, ui.ctx()) {
                 let result = app.run("ui.theme.reset", json!({"mode": crate::look::mode_id(mode)}));
                 reset_general_settings(app);
                 report(app, ui.ctx(), result, "Every section reset");
             }
-            if ui.button(text("Reset section")).on_hover_text(text(reset_tip)).clicked() && commit_drafts(app, ui.ctx()) {
+            let section_tip = if section.id == "general" { settings_tip.as_str() } else { text(reset_tip) };
+            if ui.button(text("Reset section")).on_hover_text(section_tip).clicked() && commit_drafts(app, ui.ctx()) {
                 let result = app.run("ui.theme.reset", json!({"section": section.id, "mode": crate::look::mode_id(mode)}));
                 if section.id == "general" {
                     reset_general_settings(app);
@@ -585,6 +587,29 @@ mod tests {
                 assert!(!cleared.contains_key("surface.panel"), "{button} in {shown} clears that mode's Panels");
                 assert_eq!(cleared.is_empty(), button == "Reset all", "{button} in {shown}: only Reset all reaches the other section");
                 assert_eq!(kept, kept_before, "{button} in {shown} must keep the other mode's colors");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reset_button_says_when_it_also_resets_settings() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        for section in ["general", "edit"] {
+            for button in ["Reset section", "Reset all"] {
+                let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+                app.run("ui.reduce_visual_effects", json!({"mode": "always"})).unwrap();
+                app.run("window.ui_customization", json!({"value": true, "section": section})).unwrap();
+                let before = app.ui.reduce_visual_effects;
+                let mut h = customization_window(app);
+                h.get_by_role_and_label(Role::Button, button).hover();
+                h.run_steps(60);
+                let says = h.query_all_by_role(Role::Tooltip).any(|tip| tip.query_all_by_label_contains("Reduce visual effects").count() > 0);
+                h.get_by_role_and_label(Role::Button, button).click();
+                h.run_steps(3);
+                let resets = h.state().ui.reduce_visual_effects != before;
+                assert_eq!(says, resets, "{button} in {section}: the tooltip must say whether it resets settings too");
+                assert_eq!(resets, section == "general" || button == "Reset all", "{button} in {section}");
             }
         }
     }

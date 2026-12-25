@@ -54,7 +54,7 @@ fn track_json(e: &Engine, t: &Track, full: bool) -> Value {
     let mut v = json!({
         "id": t.id, "name": t.name, "kind": t.kind.id(), "format": t.format.label(),
         "volume_db": t.mixer.volume_db, "pan": t.mixer.pan, "surround": t.mixer.surround, "mute": t.mixer.mute, "solo": t.mixer.solo,
-        "record_arm": t.mixer.record_arm, "input": t.mixer.input, "output": t.mixer.output,
+        "record_arm": t.mixer.record_arm, "record_safe": crate::record_safe::is_on(e.session(), t.id), "input": t.mixer.input, "output": t.mixer.output,
         "volume_trim_enabled": soundcraft_model::volume_trim_enabled(e.session(),t),
         "automation_mode": t.mixer.automation_mode.label(), "inserts": inserts, "sends": sends,
         "clips": t.clips().iter().map(|c| clip_json(e, c)).collect::<Vec<_>>(),
