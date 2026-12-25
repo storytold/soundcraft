@@ -1974,6 +1974,36 @@ mod tests {
         }
     }
 
+    /// A group move leaves a member that was set by hand before it held there when it is taken back, also one set to the
+    /// level it had, which no Undo takes back.
+    #[test]
+    fn undo_of_a_group_move_keeps_a_member_set_by_hand() {
+        for by_hand in [0.0, -6.0] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+            let [lead, member] = ["Lead", "Member"].map(|name| {
+                let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some(name));
+                let track = app.engine.session_mut().track_mut(id).unwrap();
+                track.mixer.automation_mode = AutomationMode::Read;
+                track.lane_mut(&AutoParam::Volume).set_point(0, -20.0);
+                id
+            });
+            app.run("track.group", json!({"tracks": [lead.0, member.0]})).unwrap();
+            let stored = |app: &crate::SoundApp| app.engine.session().track(member).unwrap().mixer.volume_db;
+            let shown = |app: &crate::SoundApp| mixer_display_volume_db(app, app.engine.session().track(member).unwrap(), member);
+            super::commit_volume(&mut app, member, by_hand);
+            app.engine.end_merge();
+            assert_eq!(shown(&app), by_hand);
+            for db in [-4.0, -9.0] {
+                super::move_track_fader(&mut app, lead, 0.0, db);
+                app.gesture = None;
+                app.engine.end_merge();
+                assert_ne!(stored(&app), by_hand, "the member follows the lead");
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!((stored(&app), shown(&app)), (by_hand, by_hand));
+            }
+        }
+    }
+
     #[test]
     fn replacing_session_discards_stopped_fader_override() {
         let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
