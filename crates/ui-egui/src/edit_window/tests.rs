@@ -2493,6 +2493,85 @@ fn a_pencil_click_on_a_plugin_lane_uses_the_plugin_range() {
     assert!((points[0].value + 12.0).abs() < 0.01, "{}", points[0].value);
 }
 
+/// The Pencil over the volume lane of a track with a breakpoint at -40 dB every ten points, and the height of the lane's
+/// centre.
+fn pencil_over_breakpoints() -> (Harness<'static, SoundApp>, TrackId, f32) {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let kick = engine.session().track_by_name("Kick").unwrap().id;
+    engine.execute("track.view", &json!({"track": kick.0, "view": "volume"})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "pencil"})).unwrap();
+    let mut h = harness_with(engine);
+    let tl = timeline(&h);
+    for x in 1..=40 {
+        let at = sample_at(h.state().engine.session(), tl, tl.min.x + 10.0 * x as f32);
+        h.state_mut().engine.execute("automation.set_point", &json!({"track": kick.0, "param": "volume", "at": at, "value": -40.0})).unwrap();
+    }
+    h.run_steps(2);
+    let s = h.state().engine.session_arc();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let y = lane_rect(&s, s.track(kick).unwrap(), row(&h, i), tl).center().y;
+    (h, kick, y)
+}
+
+#[test]
+fn a_pencil_stroke_replaces_the_breakpoints_under_it_in_one_undo_step() {
+    let (mut h, kick, y) = pencil_over_breakpoints();
+    let tl = timeline(&h);
+    let before = volume_points(&h, kick);
+    // Two strokes, so that the first one's undo step also shows not to take in the second.
+    drag(&mut h, pos2(tl.min.x + 100.0, y), pos2(tl.min.x + 200.0, y));
+    let first = volume_points(&h, kick);
+    drag(&mut h, pos2(tl.min.x + 250.0, y), pos2(tl.min.x + 350.0, y));
+    for (old, new) in [(&before, &first), (&first, &volume_points(&h, kick))] {
+        let drawn: Vec<_> = new.iter().filter(|p| !old.contains(p)).copied().collect();
+        let (start, end) = (drawn[0].0, drawn[drawn.len() - 1].0);
+        assert!(drawn.len() > 2 && drawn.iter().all(|(_, db)| *db > -30.0), "{drawn:?}");
+        let kept: Vec<_> = old.iter().filter(|(at, _)| *at < start || *at > end).copied().collect();
+        assert_eq!(new.iter().filter(|p| old.contains(p)).copied().collect::<Vec<_>>(), kept, "only what is under the stroke goes");
+    }
+    for want in [first, before] {
+        h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(volume_points(&h, kick), want, "one undo step for each stroke");
+    }
+}
+
+#[test]
+fn a_pencil_stroke_that_goes_back_leaves_its_later_part() {
+    let there_and_back = [(0, 1.0), (10, 1.0), (20, 1.0), (30, 1.0), (15, 2.0), (5, 2.0)];
+    assert_eq!(super::drag::stroke_curve(&there_and_back).into_iter().collect::<Vec<_>>(), [(0, 1.0), (5, 2.0), (15, 2.0), (30, 1.0)]);
+}
+
+/// Drawn to the right and then, higher, back over its last part: there only the way back is left, no old breakpoint
+/// stays under the stroke, and one undo brings them all back.
+#[test]
+fn a_pencil_stroke_that_goes_back_is_written_over_its_earlier_part_in_one_undo_step() {
+    let (mut h, kick, y) = pencil_over_breakpoints();
+    let tl = timeline(&h);
+    let before = volume_points(&h, kick);
+    let there = (0..=8).map(|k| pos2(tl.min.x + 100.0 + 12.5 * k as f32, y));
+    let back = (0..=3).map(|k| pos2(tl.min.x + 192.5 - 12.5 * k as f32, y - 8.0));
+    let stroke: Vec<Pos2> = there.chain(back).collect();
+    h.hover_at(stroke[0]);
+    h.drag_at(stroke[0]);
+    for at in &stroke[1..] {
+        h.hover_at(*at);
+    }
+    h.drop_at(stroke[12]);
+    h.step();
+
+    let after = volume_points(&h, kick);
+    let (kept, drawn): (Vec<_>, Vec<_>) = after.into_iter().partition(|p| before.contains(p));
+    let [left, right] = [stroke[12], stroke[8]].map(|p| sample_at(h.state().engine.session(), tl, p.x));
+    let (start, there) = drawn[0];
+    assert!(start < left && there > -30.0, "{drawn:?}");
+    assert!(drawn.iter().any(|(at, _)| *at == left), "the way back goes to its end, {left}: {drawn:?}");
+    assert!(drawn.iter().all(|(at, db)| (*db > there) == (left..right).contains(at)), "{left}..{right}: {drawn:?}");
+    let around: Vec<_> = before.iter().filter(|(at, _)| *at < start || *at > right).copied().collect();
+    assert_eq!(kept, around, "only what is under the stroke goes");
+    h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(volume_points(&h, kick), before, "one undo step");
+}
+
 /// A lane left behind by a replaced plug-in, as older versions saved it, is still drawn. A drag the engine
 /// refuses must not delete the point it started from.
 #[test]
@@ -2668,6 +2747,66 @@ fn dragging_a_breakpoint_moves_it_not_the_clip_under_it() {
         h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(volume_points(&h, track), before, "{tool}: one undo step");
     }
+}
+
+#[test]
+fn dragging_a_breakpoint_straight_up_in_grid_mode_keeps_its_time() {
+    let (mut h, track, [_, b], _) = breakpoints_over_a_clip("grabber");
+    h.state_mut().engine.execute("edit.mode", &json!({"mode": "grid"})).unwrap();
+    let before = volume_points(&h, track)[1];
+    assert_ne!(h.state().engine.session().snap_to_grid(before.0), before.0, "the point is off the grid");
+    // A hand is not quite steady.
+    drag(&mut h, b, b + vec2(2.0, -15.0));
+    let up = volume_points(&h, track)[1];
+    assert_eq!(up.0, before.0);
+    assert!(up.1 > before.1 + 1.0, "{up:?}");
+    // Dragged sideways, it goes on to the grid as before.
+    let b = pos2(b.x, b.y - 15.0);
+    drag(&mut h, b, b + vec2(-40.0, 0.0));
+    let aside = volume_points(&h, track)[1].0;
+    assert!(aside < before.0 && h.state().engine.session().snap_to_grid(aside) == aside, "{aside}");
+}
+
+#[test]
+fn dragging_a_breakpoint_sideways_keeps_its_value() {
+    let (mut h, track, [_, b], _) = breakpoints_over_a_clip("grabber");
+    let lane = |h: &Harness<SoundApp>| {
+        let (s, i) = (h.state().engine.session_arc(), h.state().edit_layout.rows.iter().position(|(id, _)| *id == track.0).unwrap());
+        lane_rect(&s, s.track(track).unwrap(), row(h, i), timeline(h))
+    };
+    let at = volume_points(&h, track)[1].0;
+    // One is drawn where it is, and one lies below what the lane shows and is drawn at its bottom.
+    for (db, y) in [(-40.0, b.y), (-100.0, lane(&h).max.y - 4.0)] {
+        h.state_mut().engine.execute("automation.set_point", &json!({"track": track.0, "param": "volume", "at": at, "value": db})).unwrap();
+        h.run_steps(2);
+        // Not grabbed quite in its middle.
+        let grab = pos2(b.x, y - 3.0);
+        drag(&mut h, grab, grab + vec2(-40.0, 0.0));
+        let (moved, value) = volume_points(&h, track)[1];
+        assert!(moved < at, "{db} dB: it follows the pointer");
+        assert_eq!(value, db);
+        h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
+fn a_breakpoint_below_what_the_lane_shows_follows_the_pointer_up_into_it() {
+    let (mut h, track, [_, b], _) = breakpoints_over_a_clip("grabber");
+    let (at, _) = volume_points(&h, track)[1];
+    // A fader that is all the way down.
+    h.state_mut().engine.execute("automation.set_point", &json!({"track": track.0, "param": "volume", "at": at, "value": -144.0})).unwrap();
+    h.run_steps(2);
+    let (s, i) = (h.state().engine.session_arc(), h.state().edit_layout.rows.iter().position(|(id, _)| *id == track.0).unwrap());
+    let t = s.track(track).unwrap();
+    let lane = lane_rect(&s, t, row(&h, i), timeline(&h));
+    let bottom = pos2(b.x, lane.max.y - 4.0);
+    drag(&mut h, bottom, bottom + vec2(0.0, 20.0));
+    assert_eq!(volume_points(&h, track)[1], (at, -144.0), "dragged further down, it stays as it is");
+    drag(&mut h, bottom, pos2(b.x, lane.center().y));
+    let (lo, hi) = super::automation::lane_range(t, &AutoParam::Volume);
+    let (time, value) = volume_points(&h, track)[1];
+    assert_eq!(time, at);
+    assert!((value - (lo + hi) / 2.0).abs() < 1.0, "let go in the middle of the lane: {value} dB of {lo} to {hi}");
 }
 
 #[test]
@@ -6681,6 +6820,134 @@ fn the_keyboard_reaches_each_marker_and_its_menu() {
     assert!(marker_control(&h, "Chorus").is_focused(), "the focus moves on to the marker beside the deleted one");
     assert_eq!(h.state().ui.announcement, "Deleted Verse.", "a screen reader hears what went");
     assert_eq!(selection(&h), Range::point(verse), "the Enter that deleted it does not also go to the next marker");
+}
+
+/// Plus and minus nudge the focused marker instead of the selection, one undo step a press, and it
+/// keeps the focus even past the edge of the view.
+#[test]
+fn the_nudge_keys_move_the_focused_marker() {
+    let (mut h, [verse, chorus, _]) = marker_harness();
+    let start = |h: &Harness<SoundApp>| h.state().engine.session().markers.iter().find(|m| m.name == "Verse").unwrap().start;
+    let press = |h: &mut Harness<SoundApp>, key| {
+        h.key_press(key);
+        h.run_steps(4);
+    };
+    let selection = h.state().engine.session().edit.selection;
+    marker_control(&h, "Verse").focus();
+    h.run_steps(2);
+    press(&mut h, egui::Key::Equals);
+    let later = start(&h);
+    let s = h.state().engine.session();
+    assert_eq!(later, verse + s.edit.nudge.step_samples(verse, s.sample_rate, &s.tempo, s.frame_rate), "plus moves it later by the Nudge value");
+    let at = s.format_position(later, s.edit.main_counter);
+    assert_eq!(h.state().ui.announcement, format!("Verse at {at}."), "a screen reader hears its new place");
+    press(&mut h, egui::Key::Minus);
+    assert_eq!(start(&h), verse, "minus moves it back");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(4);
+    assert_eq!(start(&h), later, "each press is one undo step, and the marker lets Undo through");
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+    h.run_steps(4);
+    assert_eq!(start(&h), verse, "and Redo");
+    assert!(marker_control(&h, "Verse").is_focused());
+    // Undo in the same pass as a nudge takes back that nudge, not the edit before it.
+    let undo = h.state().engine.undo_history().len();
+    for (key, modifiers) in [(egui::Key::Equals, egui::Modifiers::NONE), (egui::Key::Z, egui::Modifiers::COMMAND)] {
+        for pressed in [true, false] {
+            h.event(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+        }
+    }
+    h.step();
+    assert_eq!((start(&h), h.state().engine.undo_history().len()), (verse, undo));
+    h.state_mut().run("edit.redo", json!({})).unwrap();
+    assert_eq!(start(&h), later, "the nudge was made first, then undone");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+
+    h.state_mut().run("view.nudge", json!({"value": {"seconds": 1000.0}})).unwrap();
+    h.run_steps(2);
+    press(&mut h, egui::Key::Plus);
+    assert!(start(&h) > chorus);
+    assert!(marker_control(&h, "Verse").is_focused(), "the view follows it, so it keeps the focus");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(4);
+    assert_eq!(start(&h), verse);
+    assert!(marker_control(&h, "Verse").is_focused(), "also when Undo takes it back out of view");
+    press(&mut h, egui::Key::Plus);
+    assert!(start(&h) > chorus);
+    press(&mut h, egui::Key::Minus);
+    press(&mut h, egui::Key::Minus);
+    assert_eq!(start(&h), 0, "it stops at the session's start");
+    let said = h.state().ui.announcements;
+    press(&mut h, egui::Key::Minus);
+    assert!(h.state().ui.announcements > said, "and says so");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(start(&h) > 0, "a press that moves nothing leaves no undo step");
+    h.run_steps(4);
+    assert!(marker_control(&h, "Verse").is_focused());
+    assert_eq!(h.state().engine.session().edit.selection, selection, "the selection stays");
+}
+
+/// A held key nudges the focused marker once, however often it repeats, and a scripted press of the
+/// same key meanwhile still counts.
+#[test]
+fn a_scripted_press_nudges_the_focused_marker_while_the_key_is_held() {
+    let (mut h, _) = marker_harness();
+    marker_control(&h, "Verse").focus();
+    h.run_steps(2);
+    let undo = h.state().engine.undo_history().len();
+    let held = egui::Event::Key { key: egui::Key::Equals, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    for _ in 0..3 {
+        h.event(held.clone());
+        h.step();
+    }
+    assert_eq!(h.state().engine.undo_history().len(), undo + 1, "the key's repeats don't count");
+    // What the control channel's presses go through, which this harness has no frame hook for.
+    let app = h.state_mut();
+    app.synthetic.push(held.clone());
+    let mut input = egui::RawInput::default();
+    app.raw_input_hook(&egui::Context::default(), &mut input);
+    for event in input.events {
+        h.event(event);
+    }
+    h.step();
+    assert_eq!(h.state().engine.undo_history().len(), undo + 2);
+}
+
+/// Undo with other keys works from a focused marker by those keys, and no longer by the old ones.
+#[test]
+fn undo_moved_to_other_keys_works_from_a_focused_marker() {
+    let (mut h, [verse, ..]) = marker_harness();
+    let start = |h: &Harness<SoundApp>| h.state().engine.session().markers.iter().find(|m| m.name == "Verse").unwrap().start;
+    h.state_mut().run("ui.shortcut", json!({"command": "edit.undo", "shortcut": "Cmd+Alt+K"})).unwrap();
+    marker_control(&h, "Verse").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Equals);
+    h.run_steps(4);
+    let later = start(&h);
+    assert!(later > verse);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(4);
+    assert_eq!(start(&h), later);
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::K);
+    h.run_steps(4);
+    assert_eq!(start(&h), verse);
+    assert!(marker_control(&h, "Verse").is_focused());
+}
+
+#[test]
+fn undo_on_a_focused_marker_with_nothing_to_take_back_changes_nothing() {
+    let mut h = harness(1);
+    while h.state_mut().engine.undo() {}
+    let verse = sample_at(h.state().engine.session(), timeline(&h), timeline(&h).min.x + 150.0);
+    point_marker(h.state_mut().engine.session_mut(), "Verse", verse, 1, [200, 40, 40]);
+    h.run_steps(2);
+    assert!(!h.state().engine.can_undo());
+    marker_control(&h, "Verse").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(4);
+    assert!(h.state().engine.session().markers.iter().any(|m| m.name == "Verse" && m.start == verse));
+    assert!(marker_control(&h, "Verse").is_focused());
 }
 
 #[test]

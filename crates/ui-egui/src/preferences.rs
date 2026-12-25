@@ -1250,11 +1250,10 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
 /// Selects a page from the platform's primary-modifier plus number shortcuts.
 fn select_page_from_keyboard(ctx: &egui::Context, page: &mut PreferencesPage, show_unavailable: bool) {
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
-    let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
     let selected = ctx.input(|input| {
         input.events.iter().find_map(|event| match event {
             egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } if page_modifiers(*modifiers, mac) => {
-                keys.iter().position(|candidate| candidate == key)
+                PAGE_KEYS.iter().position(|candidate| candidate == key)
             }
             _ => None,
         })
@@ -1266,6 +1265,16 @@ fn select_page_from_keyboard(ctx: &egui::Context, page: &mut PreferencesPage, sh
         *page = candidate;
     }
 }
+
+/// Whether the open Preferences window takes this chord to select a page (⌘1 to ⌘9 on macOS). The macOS
+/// menu bar keeps an item with such a key equivalent enabled while Preferences is open, as AppKit would
+/// otherwise take the key of a disabled item and the page switcher would never see it.
+pub fn takes_page_chord(app: &SoundApp, key: Key, modifiers: Modifiers, mac: bool) -> bool {
+    app.ui.show_preferences && page_modifiers(modifiers, mac) && PAGE_KEYS.contains(&key)
+}
+
+/// The keys that select a page: the digit at a page's place in [`PreferencesPage::ALL`].
+const PAGE_KEYS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
 
 /// Reports whether modifiers represent the platform-specific page shortcut chord.
 fn page_modifiers(modifiers: Modifiers, mac: bool) -> bool {
@@ -1893,5 +1902,21 @@ mod tests {
         assert!(!page_modifiers(command, false));
         assert!(page_modifiers(off_mac_control, false));
         assert!(!page_modifiers(off_mac_control, true));
+    }
+
+    /// The macOS menu bar keeps ⌘1 to ⌘9 items enabled only while Preferences is open to take them.
+    #[test]
+    fn page_chord_is_taken_only_while_preferences_is_open() {
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        let command = Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE };
+        assert!(!takes_page_chord(&app, Key::Num1, command, true), "closed");
+        app.ui.show_preferences = true;
+        for key in PAGE_KEYS {
+            assert!(takes_page_chord(&app, key, command, true), "{key:?}");
+        }
+        assert!(!takes_page_chord(&app, Key::Num0, command, true), "no page for 0");
+        assert!(!takes_page_chord(&app, Key::C, command, true), "a letter is no page");
+        assert!(!takes_page_chord(&app, Key::Num1, Modifiers::NONE, true), "a bare digit");
+        assert!(!takes_page_chord(&app, Key::Num1, Modifiers { shift: true, ..command }, true), "⌘⇧1");
     }
 }
