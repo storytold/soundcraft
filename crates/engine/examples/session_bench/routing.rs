@@ -1,7 +1,7 @@
 //! A vocal mix with nested buses and parallel returns: what it costs per buffer, and how much of that
 //! is one lead and everything it runs through, which has to be done in order within a buffer.
 
-use super::{Options, buffer_length, play};
+use super::{Options, buffer_length, buffers, play};
 use craft_audio::AudioBuffer;
 use soundcraft_model::{BusId, ChannelFormat, Clip, Insert, Route, SendSlot, Session, SourceAudio, SourceId, TrackId, TrackKind};
 use std::sync::Arc;
@@ -23,20 +23,24 @@ pub fn run(o: &Options) -> Result<(), String> {
     println!("{:>8}  {:>26}  {:>26}  {:>26}", "samples", "one core, as playback", "all cores, as a bounce", "one lead and its buses");
     for buffer in BUFFERS {
         let o = Options { buffer, ..*o };
-        let cells =
-            [(&mix, true), (&mix, false), (&lead, true)].map(|(session, live)| play(session, &o, 0, live).map(|t| cell(t, buffer_length(&o))));
+        let cells = [(&mix, true), (&mix, false), (&lead, true)]
+            .map(|(session, live)| play(session, &o, 0, live).map(|t| cell(t, buffer_length(&o), buffers(&o, o.seconds))));
         let [playback, bounce, path] = cells;
         println!("{buffer:>8}  {:>26}  {:>26}  {:>26}", playback?, bounce?, path?);
     }
     Ok(())
 }
 
-fn cell(mut times: Vec<Duration>, length: Duration) -> String {
+/// `wanted`: the buffers asked for. A mix far too slow for this computer gives up before that.
+fn cell(mut times: Vec<Duration>, length: Duration, wanted: usize) -> String {
     times.sort_unstable();
     let percent = |t: Duration| t.as_secs_f64() / length.as_secs_f64() * 100.0;
     let average = percent(times.iter().sum()) / times.len().max(1) as f64;
     let slow = times.get(times.len() * 99 / 100).copied().map_or(0.0, percent);
     let late = times.iter().filter(|t| **t > length).count();
+    if times.len() < wanted {
+        return format!("gave up at {average:.0} %, {}/{wanted}", times.len());
+    }
     format!("{average:.1} % ({slow:.1} %), {late} late")
 }
 
