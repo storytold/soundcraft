@@ -739,7 +739,8 @@ impl SoundApp {
         let send_group = members(send_fader.map(|(t, _)| t), send_fader.map(|(_, slot)| slot));
         // One that stopped following (left the group, set to Read, its send replaced) needs a new move to follow again.
         if fader_track.is_some() || send_fader.is_some() {
-            self.carried.retain(|t, _| fader_group.contains(t) || send_group.contains(t));
+            let send_lead = send_fader.map(|(t, _)| t);
+            self.carried.retain(|t, _| fader_group.contains(t) || send_group.contains(t) || send_lead == Some(*t));
         }
         let writes = |m: M, touched_now: bool, touched: bool| match m {
             M::Write => true,

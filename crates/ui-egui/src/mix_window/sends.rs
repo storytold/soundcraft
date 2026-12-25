@@ -360,6 +360,8 @@ pub(crate) fn move_send_fader(app: &mut SoundApp, id: TrackId, slot: usize, db: 
     let members: Vec<_> = super::ridden_members(app, id, Some(slot))
         .filter(|t| t.mixer.sends.get(slot).is_some_and(Option::is_some))
         .map(|t| (t.id, super::control_instance(app, t.id, Some(slot))))
+        // The held send itself is listed too: the ride the others join is the one of this send, not of what takes its slot.
+        .chain([(id, super::control_instance(app, id, Some(slot)))])
         .collect();
     let params = json!({"track": id.0, "slot": slot, "db": db, "group_levels": linked_levels(app, id, slot, true)});
     let before = app.engine.session_arc();
@@ -379,7 +381,7 @@ fn linked_levels(app: &SoundApp, id: TrackId, slot: usize, held: bool) -> Vec<se
     super::ridden_members(app, id, Some(slot))
         .filter(|t| !held || !super::carries(app, t.id, Some(slot)))
         .filter(|t| t.mixer.automation_mode == soundcraft_model::AutomationMode::Touch || !app.touched_sends.contains(&(t.id, slot)))
-        .filter(|t| !stopped || !app.stopped_send_overrides.contains(&(t.id, slot)))
+        .filter(|t| !stopped || !app.stopped_send_overrides.contains(&(t.id, slot, super::control_instance(app, t.id, Some(slot)))))
         .filter_map(|t| {
             let stored = t.mixer.sends.get(slot)?.as_ref()?.level_db;
             let lane = t.lane(&soundcraft_model::AutoParam::SendLevel(slot.try_into().ok()?)).filter(|l| !l.points.is_empty())?;
@@ -414,7 +416,8 @@ fn keep_stopped_send_levels(app: &mut SoundApp, id: TrackId, slot: usize, before
     let sends = |t: &TrackId| s.track(*t).and_then(|t| t.mixer.sends.get(slot)).is_some_and(Option::is_some);
     let linked: Vec<_> = soundcraft_engine::cmd::group_members(s, id, Some(slot)).into_iter().chain([id]).filter(sends).collect();
     for t in linked {
-        app.stopped_send_overrides.hold((t, slot), step);
+        let send = super::control_instance(app, t, Some(slot));
+        app.stopped_send_overrides.hold((t, slot, send), step);
     }
 }
 

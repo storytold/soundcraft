@@ -4606,6 +4606,62 @@ fn a_linked_send_ride_is_written_for_every_member() {
     assert!(app.engine.session().track(snare).unwrap().lane(&soundcraft_model::AutoParam::Volume).is_none_or(|l| l.points.len() < 2));
 }
 
+/// The ride of a held send belongs to that send: with it removed or replaced while the pointer is still down, the linked
+/// sends are not written on, also after a stopped move and a Play. Undo brings the send, and the ride, back.
+#[test]
+fn a_linked_send_ride_ends_with_the_held_send() {
+    let send = soundcraft_model::AutoParam::SendLevel(5);
+    for replace in [false, true] {
+        let (mut app, kick, sec) = kick_ride("touch");
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("mix.new_bus", json!({"name": "Ride"})).unwrap();
+        for t in [kick, snare] {
+            app.run("mix.send", json!({"track": t.0, "slot": 5, "bus": "Ride", "level_db": -10.0})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": [t.0], "mode": "touch"})).unwrap();
+        }
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["send_f_level"]})).unwrap();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        // Held and moved while stopped.
+        app.pointer_down = true;
+        crate::mix_window::move_send_fader(&mut app, kick, 5, -16.0);
+        app.run("mix.send_remove", json!({"track": kick.0, "slot": 5})).unwrap();
+        if replace {
+            app.run("mix.send", json!({"track": kick.0, "slot": 5, "bus": "Ride", "level_db": -10.0})).unwrap();
+        }
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 20);
+        let_go(&mut app);
+        play_frames(&mut app, 20);
+        stop_pass(&mut app);
+        let written = app.engine.session().track(snare).unwrap().lane(&send).is_some_and(|l| !l.points.is_empty());
+        assert!(!written, "replaced: {replace}: nothing is written for the linked send");
+    }
+}
+
+/// What was chosen for a send set by hand while stopped is not chosen for the send that takes its slot: that one's
+/// curve still counts at the next move.
+#[test]
+fn a_send_that_replaces_one_set_by_hand_while_stopped_rides_from_its_curve() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    app.run("mix.new_bus", json!({"name": "Ride"})).unwrap();
+    for t in [kick, snare] {
+        app.run("mix.send", json!({"track": t.0, "slot": 5, "bus": "Ride", "level_db": 0.0})).unwrap();
+        app.run("mix.automation_mode", json!({"tracks": [t.0], "mode": "touch"})).unwrap();
+    }
+    app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["send_f_level"]})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    crate::mix_window::move_send_fader(&mut app, snare, 5, -3.0); // the kick follows to -3 dB
+    let_go(&mut app);
+    app.run("mix.send_remove", json!({"track": snare.0, "slot": 5})).unwrap();
+    app.run("mix.send", json!({"track": snare.0, "slot": 5, "bus": "Ride", "level_db": 0.0})).unwrap();
+    app.run("automation.set_point", json!({"track": snare.0, "param": "send_f_level", "at": 0, "value": -30.0})).unwrap();
+    app.pointer_down = true;
+    crate::mix_window::move_send_fader(&mut app, kick, 5, -5.0);
+    let level = app.engine.session().track(snare).unwrap().mixer.sends[5].as_ref().unwrap().level_db;
+    assert!((level - -32.0).abs() < 0.01, "the new send moves from its curve, not from its stored level: {level}");
+}
+
 /// A linked send whose curve plays another level than the one stored rides from its curve, so grabbing one send doesn't
 /// make the others jump.
 #[test]
@@ -4800,7 +4856,7 @@ fn undo_of_a_stopped_group_move_returns_the_members_to_their_curves() {
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!((volume(&app), send(&app)), (3.0, 0.0), "Undo brings the stored levels back");
     assert!((shown(&app) - -20.0).abs() < 0.01, "the member shows its curve again, not {}", shown(&app));
-    assert!(!app.stopped_send_overrides.contains(&(snare, 5)));
+    assert!(!app.stopped_send_overrides.contains(&(snare, 5, app.engine.send_generation(snare, 5))));
 
     drag(&mut app);
     assert!((volume(&app) - volume_after_drag).abs() < 0.01, "the next move starts from the curve: {}", volume(&app));

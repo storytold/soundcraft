@@ -1437,9 +1437,14 @@ fn carries(app: &SoundApp, id: TrackId, send: Option<usize>) -> bool {
     app.carried.get(&id) == Some(&control_instance(app, id, send))
 }
 
-/// The [`ridden_members`] that a move of the held control has carried along: they are held with it.
+/// The [`ridden_members`] that a move of the held control has carried along: they are held with it. For a send, only
+/// while the send in the slot is still the held one: with it removed or replaced, the ride it began carries nobody.
 pub(crate) fn carried_members(app: &SoundApp, lead: TrackId, send: Option<usize>) -> impl Iterator<Item = &Track> {
-    ridden_members(app, lead, send).filter(move |t| carries(app, t.id, send))
+    let lead_held = send.is_none_or(|slot| {
+        let has_send = app.engine.session().track(lead).and_then(|t| t.mixer.sends.get(slot)).is_some_and(Option::is_some);
+        has_send && carries(app, lead, send)
+    });
+    ridden_members(app, lead, send).filter(move |t| lead_held && carries(app, t.id, send))
 }
 
 /// Latch keeps writing after mouse-up, so it must keep the fader on its manual value for the

@@ -684,10 +684,13 @@ pub struct SoundApp {
     pub(crate) stopped_volume_overrides: mix_window::StoppedLevels<TrackId>,
     /// Sends moved while stopped, by hand or along with a linked one: the next move of a linked send takes them on from
     /// the level they were left at, not from their curve. Cleared with `stopped_volume_overrides`.
-    pub(crate) stopped_send_overrides: mix_window::StoppedLevels<(TrackId, usize)>,
+    /// Keyed by track, slot and the slot's `Engine::send_generation`: a send that takes the slot is another send, and
+    /// does not inherit the choice made for the one before it.
+    pub(crate) stopped_send_overrides: mix_window::StoppedLevels<(TrackId, usize, u64)>,
     /// The group members the held fader's or send's moves carry along, each with the `Engine::send_generation` of the
     /// send moved (0 for a fader). Only these are held with it: a member that joins or comes back during the gesture, or
-    /// a send that replaces one, waits for the next move, which takes it on from the level it plays.
+    /// a send that replaces one, waits for the next move, which takes it on from the level it plays. For a send, the held
+    /// send itself is listed as well: with it removed or replaced, nobody is carried until the next move.
     pub(crate) carried: std::collections::HashMap<TrackId, u64>,
     pub edit_layout: edit_window::EditLayout,
     pub midi: midi_editor::MidiEditorState,
