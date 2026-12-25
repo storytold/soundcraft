@@ -1314,11 +1314,9 @@ impl SoundApp {
                             self.finish_recording(midi_pass);
                             // A long take plays from its file: what is heard next is read before the
                             // player gets it, at the playhead (a loop pass before this one can go
-                            // on there) and where the loop comes round.
-                            if let Some(looped) = self.play_loop {
-                                let at = self.engine.transport.position;
-                                soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]);
-                            }
+                            // on there, and so can a take at half speed) and where the loop comes round.
+                            let at = self.engine.transport.position;
+                            soundcraft_mix::cue_streams(self.engine.session(), &[at, self.play_loop.map_or(at, |l| l.start)]);
                         } else {
                             self.stop_play();
                         }
@@ -2654,7 +2652,7 @@ mod tests {
             let src = s.sources.last().expect("the take is placed");
             let streamed = soundcraft_mix::streamed(s.pool.get(src.id).unwrap()).expect("the take plays from its file");
             // (no player runs here, so only the punch-out can have asked for it)
-            assert_eq!(streamed.cached_bytes() > 0, looped.is_some(), "punch-out: {punch_out}, loop: {looped:?}");
+            assert_eq!(streamed.cached_bytes() > 0, punch_out, "punch-out: {punch_out}, loop: {looped:?}");
         }
         let _ = std::fs::remove_file(&take);
     }
