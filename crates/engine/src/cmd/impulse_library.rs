@@ -141,7 +141,8 @@ fn in_folder(library: &Path, files: impl Iterator<Item = PathBuf>) -> Vec<Respon
         }
     }
     for (name, parts) in sets {
-        let whole = parts.len() == 4;
+        // Four stereo files with such names are four responses. Only the headers of a set are read.
+        let whole = parts.len() == 4 && parts.values().all(|(path, _)| crate::io::probe_file(path).is_ok_and(|info| info.channels == 1));
         for (path, mut place) in parts.into_values() {
             if !whole {
                 found.push(response(path, place));
@@ -318,7 +319,7 @@ pub(super) fn drop_tried(e: &mut Engine, had: SourceId) {
     if !tried || used {
         return;
     }
-    e.impulses_tried.remove(&had);
+    // Undo can bring it back. It stays in `impulses_tried` for that, until the history lets go of it (`join_run`).
     let s = e.session_mut();
     s.sources.retain(|x| x.id != had);
     s.pool.discard(had);
@@ -377,10 +378,13 @@ mod tests {
         std::fs::write(path, craft_audio::encode(&AudioBuffer { sample_rate: 48_000, channels: vec![one; channels] }, &opts).unwrap()).unwrap();
     }
 
-    /// A folder with a response at each of `files`.
+    /// A folder with a response at each of `files`: a mono one where the name is that of a part of a set, else a stereo one.
     fn library(files: &[&str]) -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
-        files.iter().for_each(|f| wav(&d.path().join(f), 2));
+        for f in files.iter().map(|f| d.path().join(f)) {
+            let part = super::stereo_part(f.file_stem().unwrap().to_str().unwrap()).is_some();
+            wav(&f, if part { 1 } else { 2 });
+        }
         d
     }
 
@@ -527,6 +531,51 @@ mod tests {
         for (id, kept) in [(on_timeline, "a"), (in_a_copy, "b"), (copied, "c")] {
             assert_eq!(e.session().source(id).map(|s| s.name.as_str()), Some(kept));
             assert!(e.session().pool.contains(id), "{kept} keeps its audio");
+        }
+    }
+
+    /// Undo brings back a response that a step had taken out. Replaced again, it goes again.
+    #[test]
+    fn a_response_that_undo_brought_back_goes_when_a_step_replaces_it() {
+        let d = library(&["a.wav", "b.wav"]);
+        let (mut e, t) = reverb();
+        step(&mut e, t, d.path(), 1);
+        // The change in between makes the next step an undo step of its own.
+        e.execute("mix.insert_param", &json!({"track": t, "slot": 0, "param": "mix", "value": 40.0})).unwrap();
+        for _ in 0..3 {
+            step(&mut e, t, d.path(), 1);
+            assert_eq!((playing(&e).as_deref(), e.session().sources.len()), (Some("b"), 1), "a is gone");
+            assert!(e.undo());
+            assert_eq!((playing(&e).as_deref(), e.session().sources.len()), (Some("a"), 1));
+            assert!(e.session().pool.contains(response(&e).unwrap()), "with its audio");
+        }
+    }
+
+    /// Only the response a track preset names has to stay in the session, not one that another track is trying.
+    #[test]
+    fn saving_a_preset_of_another_track_keeps_nothing_of_the_one_that_is_trying_responses() {
+        let d = library(&["a.wav", "b.wav"]);
+        let (mut e, t) = reverb();
+        step(&mut e, t, d.path(), 1);
+        e.execute("track.new", &json!({"name": "Music"})).unwrap();
+        let other = e.session().tracks.iter().map(|x| x.id.0).find(|id| *id != t).unwrap();
+        e.execute("track.save_preset", &json!({"path": d.path().join("music.json").to_string_lossy(), "track": other})).unwrap();
+        step(&mut e, t, d.path(), 1);
+        let names: Vec<_> = e.session().sources.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["b"], "a was only tried");
+    }
+
+    /// Four stereo files named like the parts of a true-stereo response are four responses.
+    #[test]
+    fn stereo_files_named_like_a_set_are_responses_of_their_own() {
+        let files = ["Nave.L.L.wav", "Nave.L.R.wav", "Nave.R.L.wav", "Nave.R.R.wav"];
+        let d = library(&files);
+        wav(&d.path().join(files[2]), 2);
+        let (mut e, t) = reverb();
+        for (i, file) in files.iter().enumerate() {
+            let r = step(&mut e, t, d.path(), 1);
+            assert_eq!((r["place"].as_u64(), r["of"].as_u64()), (Some(i as u64 + 1), Some(4)), "{r}");
+            assert_eq!(r["path"].as_str(), d.path().join(file).to_str(), "{r}");
         }
     }
 

@@ -334,7 +334,8 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     e.wrote_other_session(std::path::Path::new(&path));
     // The preset finds an IR Reverb's response only while a session has its audio, so that stays in this
     // one when a step replaces it.
-    e.impulses_tried.clear();
+    let plays: Vec<_> = e.session().track(first).into_iter().flat_map(crate::plugin_sources).collect();
+    e.impulses_tried.retain(|id, _| !plays.contains(id));
     let mut notes = Vec::new();
     if !incomplete.is_empty() {
         notes.push(format!("saved without the sampler's sample, which has no audio in this session: load {} again", incomplete.join(", ")));
