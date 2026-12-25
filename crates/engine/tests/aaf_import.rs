@@ -2488,7 +2488,7 @@ fn a_session_with_a_foreign_mxf_hint_is_saved_to_another_folder() {
         e.execute("session.save", &json!({"path": f.dir.join("fourth.scraft")})).unwrap();
         e.session_mut().sources[0].path = r"\Media\take.mxf".into();
         e.execute("session.save", &json!({"path": f.dir.join("elsewhere0/fourth.scraft")})).unwrap();
-        let kept = std::path::absolute(&f.dir).unwrap().join(r"\Media\take.mxf");
+        let kept = std::path::absolute(&f.dir).unwrap().ancestors().last().unwrap().join(r"Media\take.mxf");
         assert_eq!(std::path::Path::new(&e.session().sources[0].path), kept);
     }
     // One that names no file from the old folder could name one from the new folder.
@@ -3034,5 +3034,33 @@ fn long_names_and_taken_track_names_import_with_a_notice() {
             notes.filter(|w| w.contains("are shortened")).map(str::to_owned).collect::<Vec<_>>()
         };
         assert_eq!(count(&p), count(&r));
+    }
+}
+
+/// A track gets no name that another track of the same file has, and the report names the ones that get another. A song
+/// without a name takes the file's.
+#[test]
+fn an_aaf_whose_track_names_repeat_and_whose_song_has_none_imports() {
+    use craft_aaf::model::{CTrack, Document};
+    use craft_aaf::time::FrameRate;
+    // The longest name has no room for a number, and is cut back for it.
+    let [long, short] = [MAX_NAME_CHARS, MAX_NAME_CHARS - 8].map(|n| "n".repeat(n));
+    let numbered = format!("{short} 1");
+    for (file, second) in [(["Kick", "Kick", "Kick 1"], "Kick 2"), ([&*long, &*long, &*short], &*numbered)] {
+        for embedded in [true, false] {
+            let f = DocAaf::new();
+            let mut c = sound_composition("", FrameRate::FPS_25, vec![cut(0, 0, 10)]);
+            c.tracks = file.map(|name| CTrack { name: name.into(), ..c.tracks[0].clone() }).into();
+            f.write(&Document { compositions: vec![c], sources: vec![f.source("Kick.wav", 48000, embedded)], ..Default::default() });
+            let mut e = Engine::default();
+            let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+            let r = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1, 2]})).unwrap();
+            let names: Vec<&str> = e.session().tracks.iter().map(|t| t.name.as_str()).collect();
+            assert_eq!(names, [file[0], second, file[2]], "embedded: {embedded}");
+            let notes = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str);
+            let renamed: Vec<&str> = notes.filter(|w| w.contains("is renamed")).collect();
+            assert_eq!(renamed, [format!("Track {} is renamed to {second}", file[1])], "embedded: {embedded}");
+            assert_eq!(e.session().name, "Doc", "embedded: {embedded}");
+        }
     }
 }

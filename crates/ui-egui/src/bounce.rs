@@ -139,7 +139,7 @@ pub(crate) fn publication_command(app: &mut SoundApp, id: &str) -> Option<Result
         app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Stop);
         return Some(Ok(serde_json::json!({})));
     }
-    let stops_playback = matches!(id.strip_prefix("transport."), Some("stop" | "pause"));
+    let stops_playback = matches!(id.strip_prefix("transport."), Some("stop" | "pause" | "cancel_take"));
     if !stops_playback && refuse_during_publication(app) {
         return Some(Err(app.ui.status.clone()));
     }
@@ -272,6 +272,6 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     });
     if cancel {
         app.bounce = None;
-        app.ui.status = crate::localization::text("Bounce cancelled").into();
+        app.ui.say(crate::localization::text("Bounce cancelled").into());
     }
 }

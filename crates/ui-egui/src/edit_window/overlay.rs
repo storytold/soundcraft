@@ -122,6 +122,8 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
             hold: layout.follow_hold,
             pos,
         });
+        // Not under a held button: what it drags would land a page further on.
+        let follow_to = follow_to.filter(|_| layout.press_view.is_none());
         layout.follow_hold = hold;
         layout.last_scroll = cur;
         layout.last_follow_to = follow_to;

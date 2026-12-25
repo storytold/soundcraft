@@ -10,6 +10,9 @@ pub(crate) struct ClipFx {
     gain_db: f32,
     sr: f32,
     ch: usize,
+    /// Whether it was set up or processed anything since it was made or reset: a value set up just before a Stop still
+    /// glides, also when nothing was processed.
+    played: bool,
     /// Where on the timeline the clip's audio goes on: up to here the modules have heard it. None
     /// after a reset.
     fed: Option<Samples>,
@@ -44,6 +47,14 @@ pub(crate) fn stored_clip_fx_params(s: &Session, clip: u64) -> Option<impl Itera
         .peekable();
     params.peek()?;
     Some(params)
+}
+
+/// Whether the session holds parameters of the EQ and of the compressor of a clip, bypassed or not.
+pub(crate) fn clip_fx_modules(s: &Session, clip: u64) -> (bool, bool) {
+    stored_clip_fx_params(s, clip).map_or((false, false), |params| {
+        let has = |module: &str| params.clone().any(|(k, _)| k.starts_with(module));
+        (has("eq."), has("comp."))
+    })
 }
 
 /// Whether `clip` starts so soon after `end` that its effects, if it has any, may have to read it
@@ -84,10 +95,49 @@ impl std::fmt::Write for Key {
 
 impl ClipFx {
     pub(crate) fn new(sr: f32, ch: usize) -> ClipFx {
-        ClipFx { eq: None, comp: None, gain_db: 0.0, sr, ch, fed: None, place: None }
+        ClipFx { eq: None, comp: None, gain_db: 0.0, sr, ch, played: false, fed: None, place: None }
+    }
+    /// With the modules asked for made already.
+    pub(crate) fn with_modules(sr: f32, ch: usize, (eq, comp): (bool, bool)) -> ClipFx {
+        let mut fx = ClipFx::new(sr, ch);
+        if eq {
+            fx.eq = fx.make("eq_7band");
+        }
+        if comp {
+            fx.comp = fx.make("compressor");
+        }
+        fx
+    }
+    /// The channels it is made for.
+    pub(crate) fn channels(&self) -> usize {
+        self.ch
+    }
+    /// Whether it lacks the EQ and the compressor.
+    pub(crate) fn lacks(&self) -> (bool, bool) {
+        (self.eq.is_none(), self.comp.is_none())
+    }
+    /// Swaps in the EQ and the compressor of `other`, where asked for, that it has for the same number of channels.
+    /// Allocates and frees nothing.
+    pub(crate) fn take_over(&mut self, other: &mut ClipFx, (eq, comp): (bool, bool)) {
+        if other.ch != self.ch {
+            return;
+        }
+        if eq && other.eq.is_some() {
+            std::mem::swap(&mut self.eq, &mut other.eq);
+        }
+        if comp && other.comp.is_some() {
+            std::mem::swap(&mut self.comp, &mut other.comp);
+        }
+        self.played |= other.played;
+        if other.played {
+            (self.fed, self.place) = (other.fed, other.place);
+        }
     }
     /// Clear filter, detector and lookahead history (transport stop / locate).
     pub(crate) fn reset(&mut self) {
+        if !std::mem::take(&mut self.played) {
+            return;
+        }
         (self.fed, self.place) = (None, None);
         for p in self.eq.iter_mut().chain(self.comp.iter_mut()) {
             p.reset();
@@ -99,8 +149,10 @@ impl ClipFx {
             p
         })
     }
-    /// Modules exist only when one of their parameters is set.
-    pub(crate) fn configure<'a>(&mut self, params: impl Iterator<Item = (&'a str, f32)> + Clone) {
+    /// Modules exist only when one of their parameters is set. Returns how many it had to make or drop.
+    pub(crate) fn configure<'a>(&mut self, params: impl Iterator<Item = (&'a str, f32)> + Clone) -> usize {
+        self.played = true;
+        let had = self.lacks();
         self.gain_db = 0.0;
         let has_eq = params.clone().any(|(k, _)| k.starts_with("eq."));
         let has_comp = params.clone().any(|(k, _)| k.starts_with("comp."));
@@ -114,6 +166,8 @@ impl ClipFx {
         } else if !has_comp {
             self.comp = None;
         }
+        let has = self.lacks();
+        let changed = usize::from(had.0 != has.0) + usize::from(had.1 != has.1);
         // The session holds only what was changed: a parameter that left it (Undo, Paste Clip
         // Effects) goes back to its default.
         for (module, prefix) in [(&mut self.eq, "eq."), (&mut self.comp, "comp.")] {
@@ -141,6 +195,7 @@ impl ClipFx {
                 self.gain_db = if v.is_nan() { 0.0 } else { v.clamp(soundcraft_dsp::MIN_DB, crate::CLIP_FX_MAX_GAIN_DB) };
             }
         }
+        changed
     }
     /// Whether the EQ or compressor is on: only they carry parameters that settle (a gain does not).
     pub(crate) fn has_smoothed_modules(&self) -> bool {
@@ -196,6 +251,7 @@ impl ClipFx {
         self.process(buf, frames);
     }
     pub(crate) fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.played = true;
         if let Some(eq) = &mut self.eq {
             eq.process(io, frames);
         }

@@ -560,7 +560,10 @@ fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool, here: Opti
         // Revealed, not only activated: a column collapsed to icons opens too.
         checked(workspace, |next| next.apply(Action::reveal(Panel::PluginSlot), false, permissions).map(drop))?;
     }
-    // Opened on request (the menu, Full browser) while a tab behind another: brought to the front.
+    // Opened on request (the menu, Full browser, the Browser's Plugin Manager button) while a tab behind another: brought to the front.
+    if app.plugin_manager.reveal && workspace.layout().panel_state(&Panel::Plugins) == PanelState::Open {
+        checked(workspace, |next| next.apply(Action::reveal(Panel::Plugins), false, permissions).map(drop))?;
+    }
     if app.plugin_browser.reveal && workspace.layout().panel_state(&Panel::PluginBrowser) == PanelState::Open {
         checked(workspace, |next| next.apply(Action::reveal(Panel::PluginBrowser), false, permissions).map(drop))?;
     }
@@ -611,6 +614,9 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
         } else {
             app.plugin_slot.reveal
         };
+    }
+    if app.ui.show_plugins {
+        app.plugin_manager.reveal = false;
     }
     if app.ui.show_plugin_browser {
         app.plugin_browser.reveal = false;
@@ -894,7 +900,8 @@ impl DockPanels<Panel> for Panels<'_> {
             Panel::Clips => crate::panels::clip_list(app, ui),
             Panel::Midi => {
                 ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("soundcraft-midi-body"), ui.max_rect()));
-                minimum_body(ui, vec2(420.0, 260.0), |ui| crate::midi_editor::show(app, ui));
+                let least = crate::midi_editor::least_size(app.engine.session());
+                minimum_body(ui, least, |ui| crate::midi_editor::show(app, ui));
             }
             Panel::Memory => crate::panels::memory_locations(app, ui),
             Panel::History => crate::panels::undo_history(app, ui),
@@ -947,7 +954,7 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
         if edit { std::mem::replace(&mut app.ui.docking, edit_default()) } else { std::mem::replace(&mut app.ui.mix_docking, mix_default()) };
     let before_sync = workspace.clone();
     if let Err(error) = (if edit { validate(&workspace) } else { validate_mix(&workspace) }).and_then(|()| sync(&mut workspace, app, edit, here)) {
-        app.ui.status = crate::localized_format!("Panel layout could not be restored: {error}", error = error);
+        app.ui.say(crate::localized_format!("Panel layout could not be restored: {error}", error = error));
         workspace = if edit { edit_default() } else { mix_default() };
         let _ = sync(&mut workspace, app, edit, here);
     }
@@ -985,7 +992,7 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
     store(app, workspace, edit);
     for action in actions {
         if let Err(error) = command_for(app, &DockCommand::Layout(action), edit) {
-            app.ui.status = crate::localized_format!("Panel move was not applied: {error}", error = error);
+            app.ui.say(crate::localized_format!("Panel move was not applied: {error}", error = error));
         }
     }
 }

@@ -25,16 +25,17 @@ pub(crate) fn route_name(app: &SoundApp, r: &Route) -> String {
 pub(crate) fn output_name(app: &SoundApp, r: &Route) -> String {
     let name = route_name(app, r);
     let Route::Hardware(path) = r else { return name };
+    if output_available(app, path) { name } else { format!("{name} ({})", crate::localization::text("Unavailable")) }
+}
+
+/// Whether this session has the output path `path` and it fits the device in use. With no device open, every path does.
+pub(crate) fn output_available(app: &SoundApp, path: &str) -> bool {
     let channels = output_channels(app);
-    let available = app
-        .engine
-        .session()
-        .outputs
+    let paths = &app.engine.session().outputs;
+    paths
         .iter()
-        .enumerate()
-        .find(|(_, p)| p.name.eq_ignore_ascii_case(path))
-        .is_some_and(|(index, p)| index == 0 || channels == 0 || usize::from(p.first_channel) + p.format.channels() <= channels);
-    if available { name } else { format!("{name} ({})", crate::localization::text("Unavailable")) }
+        .position(|p| p.name.eq_ignore_ascii_case(path))
+        .is_some_and(|index| index == 0 || channels == 0 || usize::from(paths[index].first_channel) + paths[index].format.channels() <= channels)
 }
 
 /// The first "Bus N" from the bus count on that no bus, track or output path is called, for New
@@ -647,6 +648,25 @@ mod tests {
         assert_eq!(super::output_name(&app, &soundcraft_model::Route::Hardware("Phones".into())), "Phones");
         assert_eq!(super::output_name(&app, &soundcraft_model::Route::Hardware("Gone".into())), "Gone (Unavailable)");
         assert_eq!(super::output_name(&app, &soundcraft_model::Route::Main), "Out 1-2");
+    }
+
+    /// A headphone mix on an output the device in use doesn't have is made, and the status line and the result say that
+    /// it isn't heard for now.
+    #[test]
+    fn a_headphone_mix_says_when_its_output_is_not_there() {
+        for (channels, there) in [(2, false), (4, true), (0, true)] {
+            let mut engine = soundcraft_engine::Engine::default();
+            engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
+            engine.execute("setup.io", &json!({"action": "create_output", "name": "Singer", "first_channel": 2})).unwrap();
+            let mut app = SoundApp::new(engine, None, Services::default());
+            let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
+            player.device_channels = channels;
+            app.player = Some(player);
+
+            let made = app.run("mix.headphone_mix", json!({"tracks": ["Vox"], "output": "Singer"})).unwrap();
+            assert_eq!((made["sends"].as_array().unwrap().len(), &made["available"]), (1, &json!(there)), "{channels} channels");
+            assert_eq!(app.ui.status.contains("Singer isn't available right now"), !there, "{}", app.ui.status);
+        }
     }
 
     /// The output selector lists the paths I/O Setup holds and no others:

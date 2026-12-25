@@ -1422,6 +1422,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-audio-dsp"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=2583574b78016f3be7f54336f52cf62546833370#2583574b78016f3be7f54336f52cf62546833370"
+
+[[package]]
 name = "craft-automation"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=2583574b78016f3be7f54336f52cf62546833370#2583574b78016f3be7f54336f52cf62546833370"
@@ -6684,6 +6689,7 @@ version = "0.21.0"
 dependencies = [
  "chrono",
  "clap",
+ "craft-atomic",
  "craft-audio",
  "craft-automation",
  "craft-control",
@@ -6696,10 +6702,13 @@ dependencies = [
  "muda",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "raw-window-handle",
  "rfd",
  "serde_json",
  "soundcraft-automation",
  "soundcraft-clap-host",
+ "soundcraft-dsp",
  "soundcraft-engine",
  "soundcraft-playback",
  "soundcraft-ui-egui",
@@ -6762,6 +6771,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_mangen",
+ "craft-atomic",
  "craft-audio",
  "log",
  "same-file",
@@ -6779,6 +6789,7 @@ dependencies = [
 name = "soundcraft-dsp"
 version = "0.21.0"
 dependencies = [
+ "craft-audio-dsp",
  "log",
  "proptest",
  "rustfft",
@@ -6905,11 +6916,13 @@ dependencies = [
 name = "soundcraft-ui-egui"
 version = "0.21.0"
 dependencies = [
+ "chrono",
  "craft-audio",
  "craft-automation",
  "craft-behavior",
  "craft-control",
  "craft-host",
+ "craft-i18n",
  "craft-keymap",
  "craft-menu",
  "craft-mime",
