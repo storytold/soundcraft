@@ -73,7 +73,7 @@ pub(crate) fn midi_input_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         pick = Some((None, channel));
     }
     for (name, open) in &devices {
-        let text = if *open { name.clone() } else { crate::localized_format!("{name} (unavailable)", name = name) };
+        let text = if *open { name.clone() } else { crate::localized_format!("{name} (not connected)", name = name) };
         if ui.selectable_label(device.as_deref() == Some(name.as_str()), text).clicked() {
             pick = Some((Some(name.clone()), channel));
         }
@@ -758,6 +758,26 @@ mod tests {
         kittest::{NodeT, Queryable},
     };
     use serde_json::json;
+
+    /// A MIDI input device the track listens to stays in the menu while it is unplugged, marked
+    /// with the label the catalogs translate.
+    #[test]
+    fn an_unplugged_midi_input_device_is_marked_in_the_users_language() {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"kind": "midi", "name": "M"})).unwrap();
+        engine.execute("track.input", &json!({"track": "M", "input": "MIDI:*:Gone"})).unwrap();
+        let id = engine.session().tracks[0].id;
+        let app = SoundApp::new(engine, None, Services::default());
+        let mut h = Harness::builder().with_size(egui::vec2(360.0, 900.0)).build_ui_state(
+            move |ui, app: &mut SoundApp| {
+                let _language = crate::localization::enter(crate::localization::Language::PortugueseBrazil);
+                super::midi_input_menu(app, ui, id);
+            },
+            app,
+        );
+        h.run();
+        assert!(h.query_by_label("Gone (não conectado)").is_some(), "the unplugged device is marked in pt-BR");
+    }
 
     #[test]
     fn stereo_track_defaults_to_a_stereo_input_pair() {
