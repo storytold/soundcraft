@@ -289,6 +289,12 @@ pub fn writable_entry_found(path: impl AsRef<Path>) -> bool {
     crate::file_access::check_write(path).is_ok() && std::fs::symlink_metadata(path).is_ok()
 }
 
+/// Is there nothing at `path` any more (no file, folder or link)? False when that can't be told, as in a folder that
+/// can't be searched.
+pub(crate) fn is_gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// Is there a folder at `path` the automation read root lets us see? Like [`file_found`], a path outside the root
 /// is reported as not found.
 pub fn folder_found(path: impl AsRef<Path>) -> bool {

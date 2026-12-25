@@ -261,11 +261,10 @@ pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
     }
     // A file that is already gone (the recorder removed it) is not a failure; one that can't be looked at (its folder
     // can't be searched, say) is, so it is named.
-    let missing = |path: &Path| matches!(std::fs::symlink_metadata(path), Err(err) if err.kind() == std::io::ErrorKind::NotFound);
     files
         .iter()
         .filter(|path| !used.contains(&super::resolved(path)))
-        .filter_map(|path| super::remove_file(path).err().filter(|_| !missing(path)))
+        .filter_map(|path| super::remove_file(path).err().filter(|_| !super::is_gone(path)))
         .map(|err| err.to_string())
         .collect()
 }
