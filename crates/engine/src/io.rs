@@ -52,8 +52,8 @@ pub use open::{LoadedSession, OpenProgress, OpenRequest};
 #[cfg(test)]
 pub(crate) use record::{FAIL_TAKE_READ_OF, FAIL_TAKE_READS, REFUSE_PUBLICATION};
 pub use record::{
-    PlacedRecording, Recording, Take, add_recording, finish_recording, finish_recording_keeping, live_span, place_recording, record_folder,
-    take_file_samples, take_header, take_into, take_part,
+    PlacedRecording, Recording, Take, add_recording, delete_takes, finish_recording, finish_recording_keeping, live_span, place_recording,
+    record_folder, take_file_samples, take_header, take_into, take_part,
 };
 pub(crate) use record::{deleted_from_connected_folder, place_recording_reporting, take_file};
 pub use render::{
@@ -287,6 +287,12 @@ pub(crate) fn folder_holds_other_files(folder: &Path) -> bool {
 pub fn writable_entry_found(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
     crate::file_access::check_write(path).is_ok() && std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Is there nothing at `path` any more (no file, folder or link)? False when that can't be told, as in a folder that
+/// can't be searched.
+pub(crate) fn is_gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Is there a folder at `path` the automation read root lets us see? Like [`file_found`], a path outside the root
