@@ -31,6 +31,7 @@ impl SoundApp {
         // The input reopens on the next record or monitor with the new choice.
         self.recorder = None;
         self.recorder_failed = false;
+        self.signal_measured_anew();
         let player = self.reopen_player();
         player.locate(at);
         self.set_player(Some(player));
@@ -479,6 +480,15 @@ impl SoundApp {
             )
             .to_string(),
         };
+        // macOS delivers silence while it doesn't let the app use the microphone.
+        let then = if cfg!(target_os = "macos") {
+            let mic = crate::localization::text(
+                "Check that the microphone isn't muted and that SoundCraft may use it (System Settings › Privacy & Security › Microphone).",
+            );
+            format!("{mic} {then}")
+        } else {
+            then
+        };
         let status = if recording {
             crate::localized_format!("Recording: {what} {then}", what = what, then = then)
         } else {
@@ -535,6 +545,11 @@ pub(super) fn silent_where_kept(
         let from = usize::try_from(*offset).unwrap_or(0);
         let to = from.saturating_add(usize::try_from(clip.length).unwrap_or(0));
         for (samples, &input) in audio.buffer.channels.iter().zip(recorded).filter(|(_, input)| **input < channels) {
+            // A long take plays from its file and the pool holds none of its samples, which says nothing about its signal:
+            // only `whole_take`, from the take writer, can name it.
+            if samples.is_empty() {
+                continue;
+            }
             let heard = samples.get(from.min(samples.len())..to.min(samples.len())).unwrap_or_default().iter().any(|x| x.to_bits() << 1 != 0);
             match kept.iter_mut().find(|(c, _)| *c == input) {
                 Some((_, any)) => *any |= heard,
@@ -918,8 +933,13 @@ mod signal_tests {
     }
 
     fn silence_status(rate: u32, to: u32) -> String {
+        let mic = if cfg!(target_os = "macos") {
+            "Check that the microphone isn't muted and that SoundCraft may use it (System Settings › Privacy & Security › Microphone). "
+        } else {
+            ""
+        };
         format!(
-            "Audio input: “{DEV}” delivers only silence at {} (every input exactly zero). The interface may be running at another rate: set it to {}, or choose {} in Setup › Playback Engine.",
+            "Audio input: “{DEV}” delivers only silence at {} (every input exactly zero). {mic}The interface may be running at another rate: set it to {}, or choose {} in Setup › Playback Engine.",
             khz(rate),
             khz(rate),
             khz(to)
@@ -965,6 +985,22 @@ mod signal_tests {
         app.watch_signal();
         assert_eq!(app.ui.status, "");
         assert_eq!(app.signal.heard, Some(OpenInput { system: app.ui.audio.system.clone(), device: DEV.into(), rate: dead }));
+    }
+
+    /// A long take plays from its file, so the session holds none of its samples. That says nothing about its signal.
+    #[test]
+    fn a_take_that_plays_from_its_file_is_not_called_silent() {
+        for (samples, named) in [(vec![0.0; 100], vec![4]), (Vec::new(), vec![])] {
+            let mut s = soundcraft_model::Session::default();
+            let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+            let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![samples] };
+            let source = soundcraft_model::SourceId(902);
+            s.pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(audio)));
+            let clip = s.new_clip_id();
+            let take = soundcraft_model::Clip::audio(clip, "Take", source, 0, 0, 100);
+            s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(take);
+            assert_eq!(super::silent_where_kept(&s, &[clip], &[(track, vec![4])], 12, Vec::new()), named);
+        }
     }
 
     /// Silence after a signal on the same stream is real silence: never said.
