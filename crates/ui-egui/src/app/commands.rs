@@ -258,6 +258,12 @@ impl SoundApp {
     /// from the stored state, and Undo brings a plugin back with it. Refuses a width change whose plugins' state can't
     /// be read or stored, as those made for the new width would go back to older settings.
     fn store_taken_plugin_states(&mut self, id: &str, params: &Value) -> Result<(), String> {
+        // An edit made in a plugin's editor that the next poll would commit becomes the newest step, which is the one
+        // Undo takes back: settle it before the slots are chosen, or they would be those of another step.
+        if id == "edit.undo" {
+            self.editor_poll_due = true;
+            self.apply_editor_edits();
+        }
         let slots = self.engine.plugin_slots_taken(id, params);
         let rewidens = matches!(id, "track.change_width" | "setup.main_format");
         let before = if rewidens { self.plugin_states_in(&slots) } else { Default::default() };
