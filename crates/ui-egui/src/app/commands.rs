@@ -9,6 +9,18 @@ fn stores_plugin_settings(id: &str) -> bool {
         || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit" | "track.bounce")
 }
 
+/// Which insert section opened for a plugin, and in which windows, from the reply of `mix.insert`; `None` when none did.
+pub(crate) fn shown_section_text(inserted: &Value) -> Option<String> {
+    let section = INSERT_SECTIONS.iter().find(|s| inserted["shown_section"] == s.id)?;
+    let section = crate::localization::text(section.label);
+    let windows: Vec<&str> = inserted["shown_in"].as_array()?.iter().filter_map(Value::as_str).collect();
+    Some(match windows.as_slice() {
+        ["mix"] => crate::localized_format!("{section} now shown in the Mix window", section = section),
+        ["edit"] => crate::localized_format!("{section} now shown in the Edit window", section = section),
+        _ => crate::localized_format!("{section} now shown in the Mix and Edit windows", section = section),
+    })
+}
+
 impl SoundApp {
     /// Say on the status line, and through its live region, how many clips a move or copy
     /// placed, so a drop away from focus is heard, and how much automation didn't come along.
@@ -40,7 +52,8 @@ impl SoundApp {
 
     /// Shows the section of the slot a plugin went into (`inserted` is the reply of `mix.insert`), so a plugin put in
     /// the first free slot doesn't land out of sight. A window that shows no inserts at all stays that way. A section
-    /// that opened is named on the status line and in the reply (`shown_section`), for the Plugin Browser's own note.
+    /// that opened is named on the status line and in the reply (`shown_section`, and `shown_in` for the windows it
+    /// opened in), for the Plugin Browser's own note.
     fn show_insert_section(&mut self, inserted: &mut Value) {
         if inserted["inserted"].as_array().is_some_and(Vec::is_empty) {
             return;
@@ -49,20 +62,24 @@ impl SoundApp {
         let Some(section) = INSERT_SECTIONS.iter().rfind(|s| s.first <= slot) else { return };
         let hidden = |shown: &[&str]| INSERT_SECTIONS.iter().any(|s| shown.contains(&s.id)) && !shown.contains(&section.id);
         let mix: Vec<&str> = self.ui.mix_views.iter().map(String::as_str).collect();
-        let mut opened = hidden(&mix);
-        if opened {
+        let mut windows = Vec::new();
+        if hidden(&mix) {
             self.ui.mix_views.push(section.id.to_string());
+            windows.push("mix");
         }
         let edit: Vec<&str> = crate::edit_window::edit_columns(self.engine.session()).iter().map(|c| c.0).collect();
         if hidden(&edit) {
             match self.engine.execute(&format!("view.edit_{}", section.id), &serde_json::json!({"value": true})) {
-                Ok(_) => opened = true,
+                Ok(_) => windows.push("edit"),
                 Err(e) => log::warn!("showing {}: {e}", section.label),
             }
         }
-        if opened {
+        if !windows.is_empty() {
             inserted["shown_section"] = section.id.into();
-            self.ui.say(crate::localized_format!("{section} now shown", section = crate::localization::text(section.label)));
+            inserted["shown_in"] = windows.into();
+            if let Some(said) = shown_section_text(inserted) {
+                self.ui.say(said);
+            }
         }
     }
 
