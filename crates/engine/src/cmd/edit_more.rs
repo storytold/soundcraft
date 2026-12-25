@@ -903,6 +903,8 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut n = 0;
     for t in &tracks {
         let Some(tr) = s.track_mut(*t) else { continue };
+        let mut all: Vec<&mut Clip> = tr.playlist_mut().map(|pl| pl.clips.iter_mut().collect()).unwrap_or_default();
+        let kept = super::mix::share_gain_in_overlaps(&mut all, Range::new(Samples::MIN, Samples::MAX));
         let clips: Vec<Clip> = tr.clips().iter().filter(|c| c.is_audio() && (c.gain_db != 0.0 || !c.gain_env.is_empty())).cloned().collect();
         if clips.is_empty() {
             continue;
@@ -932,6 +934,7 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
                 n += 1;
             }
         }
+        super::mix::keep_gain_in_overlaps(tr, kept);
     }
     Ok(json!({"clips": n}))
 }

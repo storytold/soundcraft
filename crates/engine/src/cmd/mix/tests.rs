@@ -3414,3 +3414,48 @@ fn remove_point_preserves_legacy_lanes_when_another_track_cannot_resolve() {
     assert_eq!(removed["removed"], 1);
     assert_eq!(e.session().track(a).and_then(|tr| tr.lane(&stored)).map(|l| l.points.len()), Some(0));
 }
+
+/// Two takes that overlap from 3000 to 5000, with the crossfade between them on their gain lines, as an edit that cuts
+/// a crossfade leaves it.
+fn crossfade_on_the_gain_lines() -> (Engine, TrackId) {
+    let (mut e, t) = tone_session(&[]);
+    let id = e.session_mut().new_clip_id();
+    let clips = &mut e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips;
+    let mut second = Clip::audio(id, "second", SourceId(910), 3000, 3000, 5192);
+    second.gain_env = vec![(0, -60.0), (1000, -6.0), (2000, 0.0)];
+    clips[0].length = 5000;
+    clips[0].gain_env = vec![(3000, 0.0), (4000, -6.0), (4999, -60.0)];
+    clips.push(second);
+    (e, t)
+}
+
+#[test]
+fn clip_gain_to_volume_keeps_the_sound_of_a_crossfade() {
+    for command in ["automation.clip_gain_to_volume", "edit.automation_coalesce_clip_gain_to_volume"] {
+        let (mut e, t) = crossfade_on_the_gain_lines();
+        e.session_mut().edit.selection = Range::new(0, 8192);
+        let before = rendered(e.session());
+        e.execute(command, &json!({"track": t.0, "tracks": [t.0], "start": 0, "end": 8192})).unwrap();
+        let after = rendered(e.session());
+        assert!(e.session().track(t).unwrap().lane(&AutoParam::Volume).is_some_and(|l| !l.points.is_empty()), "{command}");
+        for start in (0..8192).step_by(512) {
+            let delta = rms_db(&before[start..start + 512], &after[start..start + 512]);
+            assert!(delta.abs() < 0.2, "{command}: {start} changed by {delta} dB");
+        }
+    }
+}
+
+#[test]
+fn clip_gain_to_volume_of_one_clip_leaves_its_neighbour_in_the_crossfade_alone() {
+    for (start, end) in [(0, 1000), (6000, 8192)] {
+        let (mut e, t) = crossfade_on_the_gain_lines();
+        e.session_mut().edit.selection = Range::new(start, end);
+        let before = rendered(e.session());
+        e.execute("automation.clip_gain_to_volume", &json!({"track": t.0, "start": start, "end": end})).unwrap();
+        let after = rendered(e.session());
+        for at in (0..8192).step_by(512) {
+            let delta = rms_db(&before[at..at + 512], &after[at..at + 512]);
+            assert!(delta.abs() < 0.2, "{start}..{end}: {at} changed by {delta} dB");
+        }
+    }
+}
