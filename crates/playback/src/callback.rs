@@ -1889,7 +1889,7 @@ impl Side {
         open.sort_unstable();
         let next = self.served.map_or(0, |last| open.partition_point(|key| *key <= last));
         open.rotate_left(next);
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         for key in open {
             if let Some(e) = self.editors.get_mut(&key) {
                 e.service_window();
