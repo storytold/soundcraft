@@ -1385,7 +1385,7 @@ fn flag(
 }
 
 /// A routing folder owns its summing bus; never reuse a user bus with the same name.
-fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
+pub(super) fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
     for suffix in 1..=s.busses.len().saturating_add(2) {
         let candidate = if suffix == 1 { base.to_string() } else { format!("{base} {suffix}") };
         if !s.busses.iter().any(|bus| bus.name == candidate && Some(bus.id) != own) {
@@ -1608,12 +1608,14 @@ fn change_width(e: &mut Engine, p: &Value) -> Result<Value> {
     if tracks.iter().all(|t| e.session().track(*t).is_none_or(|tr| tr.format == f)) {
         return Ok(json!({"format": f}));
     }
+    let before = e.session_arc();
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
             set_width(tr, f);
         }
     }
+    e.replace_rewidened_states(&before);
     Ok(json!({"format": f}))
 }
 

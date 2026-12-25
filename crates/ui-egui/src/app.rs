@@ -16,7 +16,7 @@ mod midi;
 mod playback;
 mod plugins;
 
-pub(crate) use audio::LowLatency;
+pub(crate) use audio::{LowLatency, SignalWatch};
 pub(crate) use midi::MidiPreview;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
@@ -59,6 +59,7 @@ impl SoundApp {
             output_wait_said: false,
             presses_after_panels: Vec::new(),
             before_first_frame: true,
+            signal: Default::default(),
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
@@ -184,6 +185,7 @@ impl SoundApp {
             last_write_at: i64::MIN,
             write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
+            replaced_states: Default::default(),
             editor_states_unread: Vec::new(),
             linked_echoes: LinkEchoes::default(),
             panel_corrections: std::collections::HashSet::new(),
@@ -392,18 +394,12 @@ impl SoundApp {
         }
         self.watch_output();
         self.watch_input();
+        self.watch_signal();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
         // A state given again unchanged moves only the generations, which the player must have too.
         if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
-            self.last_rev = self.engine.revision;
-            self.last_gen_count = self.engine.state_generation_count();
-            // Auditions that changed with the session (an insert moved while auditioned) go in the
-            // same message, so playback never pairs the new session with the old slots.
-            let auditions = self.audition_changes();
-            if let Some(p) = &self.player {
-                p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
-            }
+            self.update_player_session();
         }
         // After the player has the session as it is now: the plugin states a late output takes
         // over are read from the player's instances and stored by track and slot, so they must

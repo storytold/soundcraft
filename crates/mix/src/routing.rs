@@ -176,6 +176,10 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
         heard.extend(masters().map(|t| t.id));
     }
     let mut routes = vec![to];
+    // The main mix is also the first output path, by name.
+    let main_path =
+        |route: &Route| matches!(route, Route::Hardware(name) if s.outputs.first().is_some_and(|path| path.name.eq_ignore_ascii_case(name)));
+    let reaches = |routes: &[Route], route: &Route| routes.contains(if main_path(route) { &Route::Main } else { route });
     loop {
         let before = heard.len();
         for t in s.tracks.iter().filter(|t| !t.inactive && !matches!(t.kind, TrackKind::Master | TrackKind::Vca)) {
@@ -183,9 +187,10 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
                 continue;
             }
             let muted = muted(t) || !fader_opens(s, t, range);
-            let sent =
-                |(slot, send): (usize, &SendSlot)| routes.contains(&send.target) && (!muted || send.pre_fader) && send_opens(s, t, slot, send, range);
-            if (!muted && routes.contains(&t.mixer.output)) || t.mixer.sends.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?))).any(sent)
+            let sent = |(slot, send): (usize, &SendSlot)| {
+                reaches(&routes, &send.target) && (!muted || send.pre_fader) && send_opens(s, t, slot, send, range)
+            };
+            if (!muted && reaches(&routes, &t.mixer.output)) || t.mixer.sends.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?))).any(sent)
             {
                 heard.insert(t.id);
                 if reads_bus(t) && matches!(t.mixer.input, Route::Bus(_)) {
@@ -199,11 +204,11 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
     }
 }
 
-/// Whether send `slot` of `t` plays anywhere in `range`: it goes to a bus, and neither its mute nor its level keeps it
-/// silent all through. Its mute automation counts only where the mixer reads it.
+/// Whether send `slot` of `t` plays anywhere in `range`: neither its mute nor its level keeps it silent all through.
+/// Its mute automation counts only where the mixer reads it: on its way to a bus.
 fn send_opens(s: &Session, t: &Track, slot: usize, send: &SendSlot, range: Range) -> bool {
-    let Route::Bus(bus) = &send.target else { return false };
-    let ordinary = !t.format.is_ambisonic() && !s.busses.iter().any(|b| b.id == *bus && b.format.is_ambisonic());
+    let ordinary = matches!(&send.target, Route::Bus(bus)
+        if !t.format.is_ambisonic() && !s.busses.iter().any(|b| b.id == *bus && b.format.is_ambisonic()));
     if send.mute && (!ordinary || send_automation::Reader::for_send(t, AutoParam::SendMute, slot, 0).is_none()) {
         return false;
     }

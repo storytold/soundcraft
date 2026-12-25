@@ -6,7 +6,7 @@ use super::more_util::{midi_settings_of_copy, set_text, store_value, text, text_
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{BusId, ChannelFormat, ClipContent, OutputPath, Route, Session, SourceId, TrackId, TrackKind};
-use soundcraft_time::Timecode;
+use soundcraft_time::{TimeFormat, Timecode};
 use std::path::Path;
 
 /// An Options toggle; an `unused` one as in `view_more.rs`.
@@ -84,7 +84,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Current Timecode Position...",
             ["Setup"],
             None,
-            "{timecode: 'HH:MM:SS:FF'} — sets the session start so the insertion point reads this timecode",
+            "{timecode: 'HH:MM:SS:FF'} — sets the session start so the insertion point reads this timecode; one the session's timecode rate doesn't have is refused",
             always,
             current_timecode
         ),
@@ -581,8 +581,16 @@ fn renames_to_own_name(s: &Session, action: &str, name: &str, to: &str) -> bool 
 
 fn current_timecode(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "setup.current_timecode";
-    let tc = str_param(p, "timecode").ok_or_else(|| bad(id, "`timecode` required (HH:MM:SS:FF)"))?;
-    let tc = Timecode::parse(tc).map_err(|err| bad(id, err.to_string()))?;
+    let label = str_param(p, "timecode").ok_or_else(|| bad(id, "`timecode` required (HH:MM:SS:FF)"))?.trim();
+    if !label.contains([':', ';', '.']) {
+        return Err(bad(id, "use HH:MM:SS:FF, e.g. 01:00:00:00"));
+    }
+    let tc = Timecode::parse(label).map_err(|err| bad(id, err.to_string()))?;
+    // As for any typed position: no minutes or seconds past 59, no frame number past the rate's last, no label drop-frame skips. The insertion
+    // point would read another timecode than the one asked for.
+    if e.session().parse_position(label, TimeFormat::Timecode).is_err() {
+        return Err(bad(id, format!("{label} doesn't exist at the session's timecode rate, {}", e.session().frame_rate.label())));
+    }
     let s = e.session_mut();
     let at = s.edit.selection.start.max(0);
     let abs = tc.to_samples(s.frame_rate, s.sample_rate);
@@ -1309,6 +1317,40 @@ mod tests {
         let s = e.session();
         let shown = s.format_position(48_000, soundcraft_time::TimeFormat::Timecode);
         assert_eq!(shown, "01:00:00:00");
+    }
+
+    /// Such a label would leave the insertion point reading another timecode than the one asked for.
+    #[test]
+    fn current_timecode_refuses_a_label_the_rate_does_not_have() {
+        use soundcraft_time::FrameRate;
+        for (rate, wrong, right) in [
+            (FrameRate::Fps24, "01:00:00:24", "01:00:00:23"),
+            (FrameRate::Fps24, "01:60:00:00", "01:59:00:00"),
+            (FrameRate::Fps29_97Drop, "01:01:00;00", "01:01:00;02"),
+            (FrameRate::Fps29_97Drop, "01:01:00;01", "01:10:00;00"),
+        ] {
+            let mut e = Engine::default();
+            e.session_mut().frame_rate = rate;
+            e.execute("edit.select", &json!({"start": 48_000})).unwrap();
+            let before = e.session().to_json().unwrap();
+            let err = e.execute("setup.current_timecode", &json!({"timecode": wrong})).unwrap_err().to_string();
+            assert!(err.contains(wrong) && err.contains(rate.label()), "names the label and the rate: {err}");
+            assert_eq!(e.session().to_json().unwrap(), before, "{wrong} changed nothing");
+            e.execute("setup.current_timecode", &json!({"timecode": right})).unwrap();
+            assert_eq!(e.session().format_position(48_000, TimeFormat::Timecode), right);
+        }
+    }
+
+    /// Dots separate the fields too, as in every other timecode field: a numeric keypad has no colon.
+    #[test]
+    fn current_timecode_takes_dots_and_refuses_bare_digits() {
+        let mut e = Engine::default();
+        e.execute("setup.current_timecode", &json!({"timecode": "01.00.00.00"})).unwrap();
+        assert_eq!(e.session().format_position(0, TimeFormat::Timecode), "01:00:00:00");
+        for digits in ["100", "01000000"] {
+            let err = e.execute("setup.current_timecode", &json!({"timecode": digits})).unwrap_err().to_string();
+            assert!(err.contains("HH:MM:SS:FF"), "{digits}: {err}");
+        }
     }
 
     #[test]

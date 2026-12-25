@@ -1483,6 +1483,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
                     .ok_or_else(|| bad("mix.insert", "all insert slots are in use"))?
             };
             let ins = new_insert(e, p, info, rate, Some((t, slot)))?;
+            let before = e.session_arc();
             let tr = e.session_mut().track_mut(t).ok_or_else(|| bad("mix.insert", "no track"))?;
             if let Some(sl) = tr.mixer.inserts.get_mut(slot) {
                 let other = sl.as_ref().is_some_and(|old| old.plugin != ins.plugin);
@@ -1492,6 +1493,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
                 }
             }
             let widened = widen_mono_aux(tr, wide);
+            e.replace_rewidened_states(&before);
             // A new insert is a new instance, even of the plugin the slot held. An audition on the
             // slot was the old one's, and a view working on the old one must not take this one for it.
             e.replace_plugin_state(t, slot);
@@ -1520,6 +1522,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     if let (false, Some(slot)) = (fill.is_empty(), slot) {
+        let before = e.session_arc();
         for t in fill {
             if let Some(tr) = e.session_mut().track_mut(t)
                 && let Some(sl) = tr.mixer.inserts.get_mut(slot)
@@ -1530,6 +1533,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
                 e.replace_plugin_state(t, slot);
             }
         }
+        e.replace_rewidened_states(&before);
     }
     let took = !inserted.is_empty();
     let reply = json!({"plugin": info.id, "slot": slot, "inserted": inserted, "skipped": skipped});
@@ -1919,7 +1923,7 @@ pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
     slots.into_iter().filter(used).collect()
 }
 
-/// The used plugin slots other commands copy, replace or remove (see [`Engine::plugin_slots_taken`]).
+/// The used plugin slots other commands copy, replace, remove or give another width (see [`Engine::plugin_slots_taken`]).
 pub(super) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
     let slots = match id {
         // Without a slot, or on many tracks, it only fills empty slots.
@@ -1937,6 +1941,24 @@ pub(super) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
             let slots = |t| (0..inserts).chain([soundcraft_mix::INSTRUMENT_SLOT]).map(move |slot| (t, slot));
             tracks_required(e, id, p).unwrap_or_default().into_iter().flat_map(slots).collect()
         }
+        // Only those made for another width: an instrument that plays on isn't asked for its state.
+        "track.change_width" => {
+            let format = str_param(p, "format").and_then(soundcraft_model::ChannelFormat::from_id);
+            let main = soundcraft_mix::main_channels(e.session());
+            let slots = |t: TrackId| {
+                let (now, format) = (e.session().track(t)?, format?);
+                let then = soundcraft_model::Track { format, ..now.clone() };
+                let made_again =
+                    move |slot: &usize| soundcraft_mix::instance_channels(now, main, *slot) != soundcraft_mix::instance_channels(&then, main, *slot);
+                Some((0..INSERT_SLOTS).chain([soundcraft_mix::INSTRUMENT_SLOT]).filter(made_again).map(move |slot| (t, slot)))
+            };
+            tracks_required(e, id, p).unwrap_or_default().into_iter().filter_map(slots).flatten().collect()
+        }
+        "setup.main_format" => {
+            let masters = e.session().tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Master).map(|t| t.id);
+            masters.flat_map(|t| (0..INSERT_SLOTS).map(move |slot| (t, slot))).collect()
+        }
+        "edit.undo" => e.plugin_slots_undone(),
         _ => Vec::new(),
     };
     slots.into_iter().filter(|slot| slot_used(e, *slot)).collect()
@@ -2044,6 +2066,7 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     let info = super::clap::plugin_info(&ins.plugin);
     let new_has = |param: &str| info.is_some_and(|i| i.param(param).is_some());
     let wide = super::clap::mono_to_stereo(&ins.plugin);
+    let before = e.session_arc();
     let s = e.session_mut();
     if !copy && let Some(tr) = s.track_mut(t) {
         if let Some(sl) = tr.mixer.inserts.get_mut(from) {
@@ -2075,6 +2098,7 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
         // The replaced plugin's lane was on show: the plugin now there may not have it.
         tr.view = "volume".into();
     }
+    e.replace_rewidened_states(&before);
     e.replace_plugin_state(to_t, to);
     e.retake_insert(to_t, to);
     Ok(json!({"track": to_t, "slot": to, "widened": widened}))
