@@ -1,5 +1,5 @@
 use super::{HashMap, SoundApp, TrackId, Value, bounce, menus, midi_editor};
-use soundcraft_engine::cmd::{groups_suspended, send_level_target, send_slot_target};
+use soundcraft_engine::cmd::{INSERT_SECTIONS, groups_suspended, send_level_target, send_slot_target};
 use soundcraft_model::Session;
 
 /// Whether command `id` saves or renders what the plugins are set to.
@@ -7,6 +7,18 @@ fn stores_plugin_settings(id: &str) -> bool {
     id.starts_with("session.save")
         || id.starts_with("file.bounce")
         || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit" | "track.bounce")
+}
+
+/// Which insert section opened for a plugin, and in which windows, from the reply of `mix.insert`; `None` when none did.
+pub(crate) fn shown_section_text(inserted: &Value) -> Option<String> {
+    let section = INSERT_SECTIONS.iter().find(|s| inserted["shown_section"] == s.id)?;
+    let section = crate::localization::text(section.label);
+    let windows: Vec<&str> = inserted["shown_in"].as_array()?.iter().filter_map(Value::as_str).collect();
+    Some(match windows.as_slice() {
+        ["mix"] => crate::localized_format!("{section} now shown in the Mix window", section = section),
+        ["edit"] => crate::localized_format!("{section} now shown in the Edit window", section = section),
+        _ => crate::localized_format!("{section} now shown in the Mix and Edit windows", section = section),
+    })
 }
 
 impl SoundApp {
@@ -30,11 +42,54 @@ impl SoundApp {
         });
     }
 
+    /// Say on the status line, and through its live region, what a take gave the main playlist, which has neither the
+    /// pointer nor the focus.
+    fn announce_promotion(&mut self, v: &Value) {
+        self.ui.say(match v["clips"].as_array().map_or(0, Vec::len) {
+            0 => crate::localization::text("No clip there: the main playlist stays as it is").to_owned(),
+            1 => crate::localized_format!("Copied 1 clip to the main playlist"),
+            n => crate::localized_format!("Copied {n} clips to the main playlist", n = n),
+        });
+    }
+
     /// Say on the status line, and through its live region, that a paste left automation out. A
     /// paste that left nothing out says nothing.
     fn announce_paste(&mut self, v: &Value) {
         if let Some(left) = left_out_automation(v) {
             self.ui.say(left);
+        }
+    }
+
+    /// Shows the section of the slot a plugin went into (`inserted` is the reply of `mix.insert`), so a plugin put in
+    /// the first free slot doesn't land out of sight. A window that shows no inserts at all stays that way. A section
+    /// that opened is named on the status line and in the reply (`shown_section`, and `shown_in` for the windows it
+    /// opened in), for the Plugin Browser's own note.
+    fn show_insert_section(&mut self, inserted: &mut Value) {
+        if inserted["inserted"].as_array().is_some_and(Vec::is_empty) {
+            return;
+        }
+        let Some(slot) = inserted["slot"].as_u64().and_then(|s| usize::try_from(s).ok()) else { return };
+        let Some(section) = INSERT_SECTIONS.iter().rfind(|s| s.first <= slot) else { return };
+        let hidden = |shown: &[&str]| INSERT_SECTIONS.iter().any(|s| shown.contains(&s.id)) && !shown.contains(&section.id);
+        let mix: Vec<&str> = self.ui.mix_views.iter().map(String::as_str).collect();
+        let mut windows = Vec::new();
+        if hidden(&mix) {
+            self.ui.mix_views.push(section.id.to_string());
+            windows.push("mix");
+        }
+        let edit: Vec<&str> = crate::edit_window::edit_columns(self.engine.session()).iter().map(|c| c.0).collect();
+        if hidden(&edit) {
+            match self.engine.execute(&format!("view.edit_{}", section.id), &serde_json::json!({"value": true})) {
+                Ok(_) => windows.push("edit"),
+                Err(e) => log::warn!("showing {}: {e}", section.label),
+            }
+        }
+        if !windows.is_empty() {
+            inserted["shown_section"] = section.id.into();
+            inserted["shown_in"] = windows.into();
+            if let Some(said) = shown_section_text(inserted) {
+                self.ui.say(said);
+            }
         }
     }
 
@@ -146,6 +201,25 @@ impl SoundApp {
             self.ui.status = crate::localization::text("Video tracks cannot be consolidated.").into();
             self.ui.announce_status();
         }
+    }
+
+    /// Say on the status line, and through its live region, how many of the tracks have no such send. When all have one,
+    /// the line is cleared if it still shows how an earlier copy went; any other message stays.
+    fn announce_copy_to_send(&mut self, result: &Value) {
+        let n = result["skipped"].as_array().map_or(0, Vec::len);
+        let which = char::from(b'A' + result["slot"].as_u64().unwrap_or(0) as u8);
+        let earlier = self.copy_to_send_status.take();
+        match n {
+            0 => {
+                if earlier.is_some_and(|status| status == self.ui.status) {
+                    self.ui.status.clear();
+                }
+                return;
+            }
+            1 => self.ui.say(crate::localized_format!("1 track skipped: it has no Send {which}", which = which)),
+            _ => self.ui.say(crate::localized_format!("{n} tracks skipped: they have no Send {which}", n = n, which = which)),
+        }
+        self.copy_to_send_status = Some(self.ui.status.clone());
     }
 
     /// After command `id` succeeded, forget the plugin edits a save couldn't read, and let go of the autosave of a session it replaced (`replacing`;
@@ -382,7 +456,7 @@ impl SoundApp {
         );
         // A send moved or copied onto a used slot can change that slot's pre/post: announce it as
         // Undo and Redo of the same move do.
-        let transfer_before = (id == "mix.send_transfer").then(|| self.engine.session_arc());
+        let transfer_before = ["mix.send_transfer", "mix.headphone_mix"].contains(&id).then(|| self.engine.session_arc());
         // The MIDI Editor's selection and gestures name notes by index. Whatever the command is
         // and wherever it came from (a menu, a shortcut, another client), the editor has to
         // follow the notes if the command changes them (#2836).
@@ -406,6 +480,7 @@ impl SoundApp {
                 {
                     self.queue_restored_send_pre_fader(&before);
                     self.announce_restored_group_suspension(&before);
+                    crate::mix_window::follow_stopped_levels(self, result == "undone");
                 }
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {
@@ -464,16 +539,20 @@ impl SoundApp {
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" | "edit.move_block" => self.announce_clip_move(&v),
                     "edit.trim_block" => self.announce_block_trim(&v),
+                    "mix.insert" => self.show_insert_section(&mut v),
                     "edit.paste" => self.announce_paste(&v),
+                    "track.playlist_promote" => self.announce_promotion(&v),
                     "file.send_to_sibelius" => self.report_sent_score(&v),
                     "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
                     "track.group_suspend_all" => self.announce_group_suspension(),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
+                    "automation.copy_to_send" => self.announce_copy_to_send(&v),
                     "edit.fades_create" => self.report_fades(&v),
                     "mix.record_arm" => self.report_record_safe(&v),
                     "mix.record_safe" => self.report_record_safe_switch(&v),
                     "track.split_into_mono" => self.report_split(&v),
+                    "mix.headphone_mix" => self.report_headphone_mix(&params, &mut v),
                     _ => {}
                 }
                 if id == "track.clear_clip_indicators" {
@@ -569,6 +648,30 @@ impl SoundApp {
             1 => self.ui.say(crate::localized_format!("Split into mono tracks without its plug-in, which stays on the original track")),
             n => self.ui.say(crate::localized_format!("Split into mono tracks without the {n} plug-ins, which stay on the original track", n = n)),
         }
+    }
+
+    /// Says how many tracks a headphone mix has now, and which of the chosen ones it doesn't have and why. An
+    /// output the device in use doesn't have plays nothing for now: the status line and the result (`available`) say so.
+    fn report_headphone_mix(&mut self, params: &Value, v: &mut Value) {
+        let output = params.get("output").and_then(Value::as_str).unwrap_or_default().trim();
+        let count = v["sends"].as_array().map_or(0, Vec::len);
+        let mut status = if count == 1 {
+            crate::localized_format!("Headphone mix on {output}: 1 track", output = output)
+        } else {
+            crate::localized_format!("Headphone mix on {output}: {count} tracks", output = output, count = count)
+        };
+        let available = crate::mix_window::output_available(self, output);
+        v["available"] = available.into();
+        if !available {
+            status = format!("{status}. {}", crate::localized_format!("{output} isn't available right now", output = output));
+        }
+        let left_out: Vec<String> = (v["left_out"].as_array().into_iter().flatten())
+            .map(|l| format!("{} ({})", l["name"].as_str().unwrap_or_default(), crate::localization::text(l["why"].as_str().unwrap_or_default())))
+            .collect();
+        if !left_out.is_empty() {
+            status = format!("{status}. {}", crate::localized_format!("Left out: {tracks}", tracks = left_out.join(", ")));
+        }
+        self.ui.say(status);
     }
 
     /// Says when Create Fades made a crossfade shorter than the selection, or left a boundary

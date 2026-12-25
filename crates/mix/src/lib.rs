@@ -93,7 +93,10 @@ mod stream;
 mod strip;
 mod threads;
 
-use automation::{Level, apply_gain_span, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_gain, transport_at, volume_level, with_level};
+use automation::{
+    Level, apply_gain_span, copy_with_gain, fader_ramp, pan_pair, pan_segment, send_fader, send_gain, send_ramp, transport_at, volume_level,
+    with_level,
+};
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_channels,
     instance_specs, is_third_party, made_outside, param_text_on_this_thread, same_settings,
@@ -117,7 +120,7 @@ pub use pan::{itu_stereo_fold, mono_instrument_pan};
 pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
 use parts::{Offered, bus_channels, new_bus, structure_key};
 use routing::{active_vca, processing_order, solo_muted_tracks};
-pub use routing::{reads_bus, solo_mutes};
+pub use routing::{hears_audio_input, plays_live_input, reads_bus, solo_mutes};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_kept, open_streamed_mono};
@@ -127,7 +130,7 @@ pub use stream::{
     source_frames, source_span, stream_cache_default, stream_cache_limit, stream_cache_used, streamed, track_read_failures, whole,
 };
 use strip::{
-    ArmedInput, Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
+    ArmedInput, Block, BusAge, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
     strip_format,
 };
 #[cfg(test)]
@@ -142,6 +145,9 @@ const WARM_UP_ROUNDS: usize = 3;
 pub const CLIP_FX_MAX_GAIN_DB: f32 = 24.0;
 /// Top of a send fader, the same +12 dB `AutoParam::SendLevel` ranges up to (#884).
 pub const SEND_LEVEL_MAX_DB: f32 = 12.0;
+
+/// Where a track's fader stops in playback: its volume, trim and VCA levels together go no higher.
+pub const FADER_MAX_DB: f32 = 12.0;
 
 /// Default (stereo) main mix width. The actual width is [`main_channels`].
 pub const MAIN_CHANNELS: usize = 2;
@@ -359,7 +365,7 @@ impl MixEngine {
             device_channels: 0,
             main_fmt: ChannelFormat::Stereo,
             meters: HashMap::new(),
-            main_meter: StripMeter::default(),
+            main_meter: StripMeter::with_channels(0),
             lfe_lowpass_hz: 0.0,
             loudness: None,
             main_loudness: Loudness::default(),
@@ -494,6 +500,14 @@ impl MixEngine {
         self.physical.resize_with(channels.min(MAX_HARDWARE_CHANNELS), || vec![0.0; self.max_block]);
     }
 
+    /// Goes on with the device's output channels of `old`, an engine for blocks of the same length, and leaves it its
+    /// own. Allocates and frees nothing.
+    pub fn take_hardware_channels(&mut self, old: &mut MixEngine) {
+        std::mem::swap(&mut self.device_channels, &mut old.device_channels);
+        std::mem::swap(&mut self.physical, &mut old.physical);
+        self.clear_hardware_output(self.max_block);
+    }
+
     /// The device's output channels, as given to [`MixEngine::set_hardware_channels`].
     pub fn hardware_channels(&self) -> usize {
         self.device_channels
@@ -539,12 +553,9 @@ impl MixEngine {
             }
             s.held.clear();
             s.chase = true;
-            s.fader_db = None;
+            s.forget_faders();
             s.live.clear();
-            s.align.clear();
-            s.align_pre.clear();
-            s.out_extra.clear();
-            s.send_extra.iter_mut().for_each(strip::DelayLine::clear);
+            s.forget_delay();
             s.lfe.reset();
             for fx in s.clip_fx.values_mut() {
                 fx.reset();
@@ -694,16 +705,14 @@ impl MixEngine {
         changed
     }
 
-    /// Bring plugin instances in line with the session (creates/destroys as needed). Allocates;
-    /// call outside the realtime thread when the document changes, or let `render` do it.
-    pub fn sync(&mut self, s: &Session) {
-        self.start_values = true;
-        let mb = self.max_block;
+    /// Gives the main mix the format of the session. A host does it before the audio thread gets a new engine, which
+    /// then has no need to.
+    pub fn fit_main(&mut self, s: &Session) {
         let main_ch = main_channels(s);
         let fmt = s.main_format();
         let resized = self.main.len() != main_ch;
         if resized {
-            self.main = vec![vec![0.0; mb]; main_ch];
+            self.main = vec![vec![0.0; self.max_block]; main_ch];
         }
         if resized || fmt != self.main_fmt {
             // Another main format is another programme: what was measured no longer applies, and
@@ -713,6 +722,18 @@ impl MixEngine {
             self.reset_loudness();
             self.weigh_loudness();
         }
+    }
+
+    /// Bring plugin instances in line with the session (creates/destroys as needed). Allocates;
+    /// call outside the realtime thread when the document changes, or let `render` do it.
+    pub fn sync(&mut self, s: &Session) {
+        self.start_values = true;
+        let mb = self.max_block;
+        let main_ch = main_channels(s);
+        if self.external && self.main.len() != main_ch {
+            self.offered.made_here();
+        }
+        self.fit_main(s);
         let mut cx = SlotCtx {
             sr: self.sample_rate,
             mb,
@@ -744,27 +765,28 @@ impl MixEngine {
                 cx.offered.made_here();
                 Strip::new()
             });
-            if strip.buf.len() != ch {
-                // Clip effects, like the inserts below, are made for a number of channels.
-                strip.clip_fx.clear();
-            }
             if strip.buf.len() != ch || strip.buf.first().map_or(0, Vec::len) != mb {
-                if cx.external {
+                if let Some(mut room) = cx.offered.width(t.id, ch) {
+                    strip.move_to(&mut room);
+                    cx.offered.hand_back_strip(room);
+                } else if cx.external {
                     cx.offered.made_here();
                     strip.make_room(ch, mb);
                 } else {
                     strip.buf = vec![vec![0.0; mb]; ch];
                 }
             }
-            if strip.send_extra.len() != t.mixer.sends.len() {
-                strip.send_extra.resize_with(t.mixer.sends.len(), strip::DelayLine::default);
+            cx.offered.place_send_lines(t.id, ch, strip);
+            if strip.fit_send_lines(t, ch) && cx.external {
+                cx.offered.made_here();
             }
             // An inactive track is left out of every block, so nothing settles its LFE feeds:
             // they forget here what they filtered, and none of it rings on when it is active
-            // again. The feeds' buffers are sized here too, not in the first block that
-            // filters.
+            // again. Its faders forget their levels, too. The feeds' buffers are sized here as
+            // well, not in the first block that filters.
             if t.inactive {
                 strip.lfe.reset();
+                strip.forget_faders();
             } else if lfe_hz > 0.0 {
                 strip.lfe.prepare(t.mixer.sends.len(), mb);
             }
@@ -777,11 +799,6 @@ impl MixEngine {
             } else {
                 strip.align.reserve(ch);
                 strip.pre.resize_with(ch, || Vec::with_capacity(mb));
-                for (line, send) in strip.send_extra.iter_mut().zip(&t.mixer.sends) {
-                    if send.as_ref().is_some_and(|x| matches!(x.target, Route::Main | Route::Hardware(_))) {
-                        line.reserve(ch);
-                    }
-                }
                 // Made with the track, needed yet or not: the first aux, or a send added to every
                 // track at once, would otherwise make them for the whole session in one block.
                 if !is_aux(t) {
@@ -885,7 +902,8 @@ impl MixEngine {
     /// also call it right after swapping sessions so slots are filled before playback starts.
     pub fn ensure_synced(&mut self, s: &Session) {
         let key = structure_key(s);
-        if key != self.synced {
+        let resynced = key != self.synced;
+        if resynced {
             self.sync(s);
             if key != self.ordered {
                 if !self.offered.order(key, &mut self.order) {
@@ -895,6 +913,14 @@ impl MixEngine {
                 self.ordered = key;
             }
             self.synced = key;
+        }
+        self.offered.place_clip_fx(s, &mut self.strips);
+        if resynced {
+            // Clip effects, like the inserts, are made for a number of channels.
+            for strip in self.strips.values_mut() {
+                let ch = strip.buf.len();
+                strip.clip_fx.retain(|_, fx| fx.channels() == ch);
+            }
         }
     }
 
@@ -1045,7 +1071,7 @@ impl MixEngine {
                     st.held.clear();
                     st.chase = true;
                     st.live.clear();
-                    st.fader_db = None;
+                    st.forget_faders();
                 }
                 self.moved_to = pos;
             }
@@ -1055,11 +1081,14 @@ impl MixEngine {
         // Clip effects that were all removed must not come back with their old state when one is set again,
         // so they go at once, whatever their track does: its clip may not play, or it may hear its input.
         // Bypassed ones stay, so switching them on again makes no plugins.
-        for st in self.strips.values_mut() {
-            st.clip_fx.retain(|&clip, _| clips::stored_clip_fx_params(s, clip).is_some());
+        // The clip effects made ahead are already without them.
+        if !self.offered.clip_fx_current {
+            for st in self.strips.values_mut() {
+                st.clip_fx.retain(|&clip, _| clips::stored_clip_fx_params(s, clip).is_some());
+            }
         }
         for b in self.busses.values_mut() {
-            b.age = send_automation::SignalAge::Empty;
+            (b.age, b.resting_age, b.fed) = (send_automation::SignalAge::Empty, send_automation::SignalAge::Empty, false);
             for c in b.buf.iter_mut() {
                 c.iter_mut().take(frames).for_each(|x| *x = 0.0);
             }
@@ -1352,7 +1381,7 @@ impl MixEngine {
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
         // Mute automation gates the strip before its alignment delays; the filtered LFE feeds
         // are gated at the same frames, or the low-pass would ring on into the mute.
-        let track_muted = (lfe_hz > 0.0).then(|| strip::mute_automation_at(t, active_vca(s, t))).flatten();
+        let track_muted = strip::mute_automation_at(t, active_vca(s, t));
         let gate = strip.clock;
         let muted_at = |delay: usize| {
             let clock = gate.delayed(delay);
@@ -1394,8 +1423,11 @@ impl MixEngine {
         else {
             return;
         };
-        if let Some(dst_age) = dst_age {
-            dst_age.include(strip.send_post_age.delayed(out_delay + skipped));
+        if let Some(mut dst_age) = dst_age {
+            // Silenced for the whole block by the track's mute lane, nothing goes in that the bus could play later.
+            let open = nonempty(&spans)
+                .any(|(span, live)| !muted_at(if live { 0 } else { strip.align.len + out_delay }).is_some_and(|muted| span.clone().all(muted)));
+            dst_age.include(strip.send_post_age.delayed(out_delay + skipped), strip.resting, open);
         }
         let lined_up = blk.clock(strip.send_post_age.delayed(out_delay));
         // The input frames of a split block passed both delays.
@@ -1441,14 +1473,18 @@ impl MixEngine {
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
-        let track_muted = (lfe_hz > 0.0).then(|| strip::mute_automation_at(t, active_vca(s, t))).flatten();
+        let track_muted = strip::mute_automation_at(t, active_vca(s, t));
         let gate = strip.clock;
         let muted_at = |delay: usize| {
             let clock = gate.delayed(delay);
             track_muted.as_ref().map(|muted| move |i: usize| muted(clock.at(i)))
         };
+        // Whether the track's mute lane silences every frame of `span`, as they are `delay` frames after the gate.
+        let shut_by_lane = |span: &std::ops::Range<usize>, delay: usize| muted_at(delay).is_some_and(|muted| span.clone().all(muted));
         let frames = blk.frames;
         for (i, snd) in t.mixer.sends.iter().enumerate() {
+            // For every slot, also one that isn't heard now: its fader may move meanwhile.
+            let ramp = strip.send_faders.get_mut(i).and_then(|before| send_ramp(before, send_fader(t, i), frames));
             let Some(snd) = snd else {
                 if let Some(line) = strip.send_extra.get_mut(i) {
                     line.clear();
@@ -1487,22 +1523,23 @@ impl MixEngine {
             // Send pan and mute automation is read on bus sends (docs/send-automation.md); a send
             // to an output path keeps its static controls.
             let ordinary = dst_age.is_some() && !src_fmt.is_ambisonic() && !dst_fmt.is_ambisonic();
-            let mut aged = false;
             for (span, live) in nonempty(spans) {
                 let clock = blk.clock(if live { age.sooner(aligned_by) } else { waited });
                 let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(span.start))).flatten();
                 if mute.is_none() && snd.mute {
                     continue;
                 }
-                let (gain, moving) = send_gain(t, i, snd.level_db, clock, span.clone());
+                let (gain, moving) = send_gain(t, i, snd.level_db, ramp, clock, span.clone());
                 if gain <= 0.0 {
                     continue;
                 }
-                if !aged {
-                    aged = true;
-                    if let Some(dst_age) = dst_age.as_deref_mut() {
-                        dst_age.include(waited.delayed(skipped));
-                    }
+                // Held shut for the whole span by its mute lane, or after the fader by the track's, nothing goes in
+                // that the return could play later. A pre-fader send taps the strip before the track's mute lane.
+                if let Some(dst_age) = &mut dst_age {
+                    let track_delay = if live { 0 } else { strip.align.len + if delayed { wait } else { 0 } };
+                    let open =
+                        mute.as_ref().is_none_or(|mute| mute.opens(clock, span.clone())) && (snd.pre_fader || !shut_by_lane(&span, track_delay));
+                    dst_age.include(waited.delayed(skipped), strip.resting, open);
                 }
                 let src = with_level(moving, clock, span.clone(), tap, &mut self.send_buf);
                 let pan = (ordinary && src.len() == 1 && dst_fmt == ChannelFormat::Stereo)
@@ -1527,7 +1564,7 @@ impl MixEngine {
                         feed.aim(route_number(&snd.target));
                         // The low-pass keeps what went through, so it hears the signal without the level.
                         feed.filter(lfe_hz, sample_rate, tap, span.clone(), &split.gains);
-                        apply_gain_span(moving.as_slice(), clock, span.clone(), SEND_LEVEL_MAX_DB, &mut feed.buf);
+                        apply_gain_span(moving.as_slice().as_flattened(), clock, span.clone(), SEND_LEVEL_MAX_DB, &mut feed.buf);
                         // A pre-fader send taps the strip before the mute and keeps sending.
                         if !snd.pre_fader
                             && let Some(muted) = muted_at(if live { 0 } else { strip.align.len + wait })
@@ -1572,6 +1609,11 @@ pub fn has_pan_and_sends(kind: TrackKind) -> bool {
     !matches!(kind, TrackKind::Master | TrackKind::Vca)
 }
 
+/// Whether a send waits as a track output to the main mix or an output path does.
+fn waits_as_output(send: &soundcraft_model::SendSlot) -> bool {
+    matches!(send.target, Route::Main | Route::Hardware(_))
+}
+
 fn is_live(t: &Track) -> bool {
     !t.inactive && has_pan_and_sends(t.kind)
 }
@@ -1588,11 +1630,14 @@ fn destination<'a>(
     main_fmt: ChannelFormat,
     busses: &'a mut HashMap<BusId, BusBuf>,
     physical: &'a mut [Vec<f32>],
-) -> Option<(&'a mut [Vec<f32>], ChannelFormat, Option<&'a mut send_automation::SignalAge>)> {
+) -> Option<(&'a mut [Vec<f32>], ChannelFormat, Option<BusAge<'a>>)> {
     match route {
         Route::Main => Some((main, main_fmt, None)),
         Route::Hardware(name) if s.outputs.first().is_some_and(|path| path.name.eq_ignore_ascii_case(name)) => Some((main, main_fmt, None)),
-        Route::Bus(b) => busses.get_mut(b).map(|d| (d.buf.as_mut_slice(), d.fmt, Some(&mut d.age))),
+        Route::Bus(b) => busses.get_mut(b).map(|d| {
+            let (buf, fmt, age) = d.parts();
+            (buf, fmt, Some(age))
+        }),
         Route::Hardware(name) => {
             if physical.is_empty() {
                 return None;
@@ -1637,6 +1682,10 @@ fn delay_send(
     frames: usize,
     heard: std::ops::Range<usize>,
 ) -> bool {
+    if wait == 0 && !line.has_rings() {
+        // A send to a bus never waits, so it may be without rings.
+        return false;
+    }
     line.set(wait, tap.len());
     if wait == 0 {
         line.process_around(tap, frames, heard);
