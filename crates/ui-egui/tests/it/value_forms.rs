@@ -511,6 +511,25 @@ fn elastic_properties_takes_the_reason_for_a_refused_ratio_with_it_however_it_cl
     }
 }
 
+/// A script can change the session while the dialog is open, so that the clip takes the refused ratio after all.
+#[test]
+fn elastic_properties_takes_a_refused_ratio_again_once_the_session_changed() {
+    let (mut h, clips) = elastic_form(&["Pad"], |app, _| polyphonic(app, "Pad"));
+    type_over(&mut h, "0.05");
+    press(&mut h, Key::Enter);
+    assert!(h.state().ui.status.contains("outside"), "the ratio is refused: {}", h.state().ui.status);
+    h.state_mut().run("track.elastic", json!({"track": "Pad", "algorithm": "none"})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().dialogs.open_name(), Some("elastic_properties"), "the dialog stays open");
+    assert_eq!(shown_ratio(&h), Some(0.05), "with what was typed");
+    let names = names_under(&h, "Elastic Properties");
+    assert!(!names.iter().any(|(_, name)| name.contains("outside")), "the old reason is gone: {names:?}");
+    assert!(!h.state().ui.status.contains("outside"), "also from the status line: {}", h.state().ui.status);
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None, "OK takes the same ratio now");
+    assert_eq!(soundcraft_engine::cmd::elastic_ratio(h.state().engine.session(), clips[0]), Some(0.05));
+}
+
 /// A session can be open without one of its audio files.
 #[test]
 fn elastic_properties_says_how_many_clips_it_left_out_because_their_audio_is_missing() {

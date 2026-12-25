@@ -581,7 +581,7 @@ impl Dialogs {
     /// duplicated meanwhile brings a plugin that plays the same file). Clips and files a command took away leave its
     /// lists, so Remove sends only ids that are still there, and the question closes when none is left. The plugins the
     /// question was asked about change only with its words, so a command that puts other plugins under the same words
-    /// still makes Remove ask again.
+    /// still makes Remove ask again. Elastic Properties takes a refused ratio again: the clips may have room for it now.
     pub(crate) fn session_changed(&mut self, s: &Session) {
         match &mut self.open {
             Some(Dialog::MemoryLocation(l)) => l.recheck(s),
@@ -603,6 +603,7 @@ impl Dialogs {
                     }
                 }
             }
+            Some(Dialog::Elastic { refused, .. }) => *refused = None,
             _ => {}
         }
     }
