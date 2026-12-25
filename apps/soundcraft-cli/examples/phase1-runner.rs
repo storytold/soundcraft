@@ -10,12 +10,13 @@
 //! ```
 //!
 //! `crash` edits a session, kills the app it started (never another process), starts it again on the
-//! same settings folder and asks you to click Recover: the recovered session must equal the one before
-//! the kill. `dropouts` opens the output at 256 samples and 48 kHz, plays the session, and reads
+//! same settings folder and asks you to click Recover: what `session.inspect` reports, with each MIDI
+//! note, must be the same as before the kill (what it leaves out, such as folders and fade shapes, is
+//! not compared). `dropouts` opens the output at 256 samples and 48 kHz, plays the session, and reads
 //! `audio.health` (`docs/control-protocol.md`): `xruns` and `late_callbacks` must both be 0.
-//! Both run on the typical test project, which the runner builds; `--tracks 100` builds the big one and
-//! `--session` takes a session of your own. The app runs on a scratch settings folder, so your own
-//! settings, presets and autosaves are not touched.
+//! Both run on the typical test project, which the runner builds and gives a Master fader;
+//! `--tracks 100` builds the big one and `--session` takes a session of your own. The app runs on a
+//! scratch settings folder, so your own settings, presets and autosaves are not touched.
 
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -56,7 +57,7 @@ struct Args {
     /// A session file to run on instead of the typical test project
     #[arg(long)]
     session: Option<PathBuf>,
-    /// Tracks of the typical test project, 100 for the big one
+    /// Tracks of the typical test project (not counting the Master fader), 100 for the big one
     #[arg(long, default_value_t = 10, conflicts_with = "session", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(6..=1000))]
     tracks: usize,
     #[command(subcommand)]
@@ -65,7 +66,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Step {
-    /// Step 5: edit, kill the app, start it again, recover: every edit is back
+    /// Step 5: edit, kill the app, start it again, recover: the session view is as before
     Crash,
     /// Step 6: play at 256 samples and 48 kHz, then read `xruns`, `late_callbacks` and `worst_load`
     Dropouts {
@@ -173,7 +174,7 @@ fn session_file(args: &Args, scratch: &Path) -> Result<PathBuf, Fail> {
     if let Some(file) = &args.session {
         return if file.is_file() { Ok(file.clone()) } else { Err(Fail::Setup(format!("--session {}: not a file", file.display()))) };
     }
-    println!("Building the typical test project with {} tracks.", args.tracks);
+    println!("Building the typical test project with {} tracks and a Master fader.", args.tracks);
     let sources = scratch.join("sources");
     std::fs::create_dir(&sources).map_err(|e| Fail::Setup(format!("{}: {e}", sources.display())))?;
     let mut engine = typical_session::build(&sources, args.tracks - OTHER_TRACKS);
@@ -223,9 +224,11 @@ fn launch(args: &Args, config: &Path, no_audio: bool, session: Option<&Path>) ->
 
 /// Waits until the autosave folder holds the edits (the writer runs at most once a second).
 fn wait_for_autosave(config: &Path, marker: &str) -> Result<(), Fail> {
+    // The whole name as the file holds it, so a longer one that starts the same doesn't count.
+    let quoted = format!("\"{marker}\"");
     let found = || {
         let mut folders = std::fs::read_dir(config.join("Autosave")).into_iter().flatten().flatten();
-        folders.any(|d| std::fs::read_to_string(d.path().join("session.scraft")).is_ok_and(|s| s.contains(marker)))
+        folders.any(|d| std::fs::read_to_string(d.path().join("session.scraft")).is_ok_and(|s| s.contains(&quoted)))
     };
     for _ in 0..100 {
         if found() {
@@ -259,7 +262,10 @@ fn crash(args: &Args) -> Step5or6 {
         return Err(Fail::Setup("the input ended before Enter, so nobody confirmed the recovery: run this step in a terminal".into()));
     }
     let after = app.document()?;
-    if before == after { Ok("the recovered session equals the one before the kill".into()) } else { Err(Fail::Reading(diff(&before, &after))) }
+    if before != after {
+        return Err(Fail::Reading(diff(&before, &after)));
+    }
+    Ok("the recovered session reads as before the kill (`session.inspect` and each MIDI note; folders, fade shapes and some other settings are not compared)".into())
 }
 
 /// The first place where the two documents differ, with both values (the start of long ones).
@@ -300,8 +306,9 @@ fn dropouts(args: &Args, seconds: Option<u64>) -> Step5or6 {
     let started = Instant::now();
     std::thread::sleep(Duration::from_secs(seconds));
     let to = app.require_playing("playback ended before the run did: use a longer session or a shorter --seconds")?;
-    let h = app.call("audio.health", json!({}))?;
+    // Taken before the reading is asked for: the counters cover at least this long, however late a reply is.
     let ran = started.elapsed().as_secs_f64();
+    let h = app.call("audio.health", json!({}))?;
     app.run("transport.stop", json!({}))?;
     let _ = app.call("app.quit", json!({}));
     let (xruns, late, callbacks) = (h["health"]["xruns"].as_u64(), h["health"]["late_callbacks"].as_u64(), h["health"]["callbacks"].as_u64());
