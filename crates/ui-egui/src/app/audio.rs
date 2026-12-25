@@ -82,6 +82,7 @@ impl SoundApp {
             let restored = self.reopen_player();
             restored.locate(at);
             self.set_player(Some(restored));
+            self.output_wait_said = false;
         }
         self.recorder_failed = true;
         self.say_audio_problem(input_failure_status(&e.message, e.rebuild_output, was_playing), false);
@@ -368,9 +369,13 @@ impl SoundApp {
         if self.is_playing() {
             self.stop_play();
         }
-        // The input feeds the player it was opened for; it reopens on the next record or monitor.
+        // The input feeds the player it was opened for; it reopens on the next record or monitor, one
+        // that failed too: it may have answered by now as well. On ASIO that one still waits for
+        // Reconnect audio device: a shared capture that failed reopened this output (see
+        // `input_open_failed`), and trying it again here would take the output down again, each time
+        // a slow driver answers.
         self.recorder = None;
-        self.recorder_failed = false;
+        self.recorder_failed &= one_driver_per_process(&self.ui.audio);
         self.attach_midi(&player);
         player.locate(at);
         let mut said = crate::localized_format!("Audio output: “{name}” has answered and is in use.", name = player.device_name);
@@ -1203,6 +1208,36 @@ mod audio_input_tests {
         assert!(!app.is_playing(), "the transport stops");
         assert!(app.ui.status.starts_with("Playback stopped"), "{}", app.ui.status);
         app.player.as_ref().unwrap().stop();
+    }
+
+    /// Shows frames until the output that had not answered has, or can't be opened.
+    fn wait_for_output(app: &mut crate::SoundApp) {
+        let start = std::time::Instant::now();
+        while app.player.as_ref().unwrap().output_pending() && start.elapsed() < std::time::Duration::from_secs(5) {
+            app.await_output();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!app.player.as_ref().unwrap().output_pending(), "the output has answered");
+    }
+
+    /// The output a failed shared ASIO capture took down can take longer than the time limit to
+    /// reopen. Taking up its late answer must not try the input again: it would fail again and
+    /// take the output down once more, over and over. On another audio system the input can't take
+    /// the output down, and may be there by now as well: it is tried again.
+    #[test]
+    fn an_output_that_answers_late_retries_a_failed_input_except_on_asio() {
+        for (system, still_failed) in [("ASIO", true), ("WASAPI", false)] {
+            let engine = soundcraft_engine::Engine::default();
+            let (answer, answered) = std::sync::mpsc::channel();
+            let player = soundcraft_playback::Player::waiting_for_output(engine.session_arc(), answered);
+            let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+            app.ui.audio.system = Some(system.into());
+            app.recorder_failed = true;
+            answer.send(true).unwrap();
+            wait_for_output(&mut app);
+            assert_eq!(app.player.as_ref().unwrap().device_name, "Late device", "the late output is taken up");
+            assert_eq!(app.recorder_failed, still_failed, "{system}: the input waits for Reconnect audio device");
+        }
     }
 
     #[test]
