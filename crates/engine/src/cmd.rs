@@ -22,6 +22,7 @@ mod edit_more;
 mod event;
 pub(crate) mod event_more;
 mod file;
+pub mod folder_block;
 mod health;
 pub(crate) mod impulse;
 mod instrument;
@@ -54,6 +55,7 @@ mod video;
 pub(crate) mod view;
 mod view_more;
 mod vst3;
+mod width_pan;
 mod zoom_toggle;
 
 /// See [`Engine::plugin_slots_moved`].
@@ -180,6 +182,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(aaf::specs());
         v.extend(edit::specs());
         v.extend(edit_more::specs());
+        v.extend(folder_block::specs());
         v.extend(view::specs());
         v.extend(track::specs());
         v.extend(clip::specs());
@@ -628,9 +631,10 @@ mod tests {
         params
     }
 
-    /// Commands that refuse a wrong target in other words: Duplicate and Repeat have their own, and Import Session Data
-    /// reads its file first.
-    const OTHER_WORDS: [&str; 4] = ["edit.duplicate", "edit.duplicate_extend", "edit.repeat", "file.import_session_data"];
+    /// Commands that refuse a wrong target in other words: Duplicate, Repeat and a closed folder's blocks have their own,
+    /// and Import Session Data reads its file first.
+    const OTHER_WORDS: [&str; 6] =
+        ["edit.duplicate", "edit.duplicate_extend", "edit.move_block", "edit.repeat", "edit.trim_block", "file.import_session_data"];
 
     /// Gives every command that documents `key?` each of `values` for it, with what else it needs: all must be refused
     /// for that parameter and leave the session alone.
