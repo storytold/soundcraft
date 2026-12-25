@@ -70,8 +70,9 @@ to 32 GB, goes by what a Linux cgroup (a container, a systemd scope or slice) le
 and is 1 GB when the system doesn't say how much memory there is. When the limit is full, blocks
 nothing plays go first, then the read-ahead furthest from playing. The block a clip plays and the
 next one are always read, even over the limit, for up to eight clips of one file playing at once
-(a ninth at another place in the file is not followed, so its block may not be there). The
-waveform overviews are not counted.
+(a ninth at another place in the file is not followed, so its block may not be there). A bounce
+reads the block it renders from in the same way, so the memory in use can pass the limit by the
+blocks being played or bounced at that moment. The waveform overviews are not counted.
 
 `soundcraft-video` holds our own H.264, ProRes and Motion JPEG decoders and the ISO-BMFF demuxer
 for the video track. Hosted plugins (`clap-host`, `vst3-host`, `au-host`) are scanned, created and

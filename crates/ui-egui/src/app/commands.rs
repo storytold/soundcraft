@@ -38,6 +38,15 @@ impl SoundApp {
         }
     }
 
+    fn announce_block_trim(&mut self, v: &Value) {
+        self.ui.status = match v["trimmed"].as_u64().unwrap_or(0) {
+            0 => return,
+            1 => crate::localized_format!("Trimmed 1 clip"),
+            n => crate::localized_format!("Trimmed {n} clips", n = n),
+        };
+        self.ui.announce_status();
+    }
+
     /// Keeps the Fretboard's fingerings in step with a note command that succeeded: an added note
     /// moves the stored fingerings of the same-pitch notes it sorts ahead of, and a fret write then
     /// remembers its string for every caller, panel or automation alike (the parameter counts
@@ -426,7 +435,8 @@ impl SoundApp {
                 bounce::explain_what_is_missing(self, &v);
                 self.report_settings_not_saved(id, &unread, &mut v);
                 match id {
-                    "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
+                    "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" | "edit.move_block" => self.announce_clip_move(&v),
+                    "edit.trim_block" => self.announce_block_trim(&v),
                     "edit.paste" => self.announce_paste(&v),
                     "file.send_to_sibelius" => self.report_sent_score(&v),
                     "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),

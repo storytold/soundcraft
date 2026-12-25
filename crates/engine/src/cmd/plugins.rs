@@ -113,7 +113,29 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |e, p| warned(e, p, mark_seen)
         ),
+        cmd!(
+            query "plugins.last_crash",
+            "Plugins Active At Last Crash",
+            [],
+            None,
+            "{} → {plugins: [{plugin, format, action: load|set_up|restore_state|save_state|open_window|close_window}]} — what plugins were being asked to do when an earlier run of the desktop app ended without quitting, found when this one started; empty after a normal exit, in the command-line tools, when the app runs without saved settings, and for a crash in between those actions, which is not noted: while a plugin was only processing audio, or while its window was open and being used; refused under automation roots, since an earlier run may have been on a session outside them",
+            always,
+            last_crash
+        ),
     ]
+}
+
+/// What plugins were active at an earlier run's crash. That run may have been on a session outside a caller's roots, so
+/// only a caller held to no folders (the person at the keyboard, or on their own `--control` channel) is told; the list
+/// is the whole profile's, not the open session's.
+fn last_crash(e: &mut Engine, _p: &Value) -> Result<Value> {
+    if crate::file_access::current().is_some_and(|roots| !roots.is_local()) {
+        return Err(bad(
+            "plugins.last_crash",
+            "not available under automation roots: it tells what an earlier run was doing, which may have been on a session outside them",
+        ));
+    }
+    Ok(json!({"plugins": e.plugin_crashes}))
 }
 
 const FORMATS: [Format; 3] = [Format::Clap, Format::Vst3, Format::Au];
@@ -1748,6 +1770,29 @@ mod tests {
         e.execute("plugins.list", &json!({"scan": true})).unwrap();
         assert!(e.plugin_marks.changes() > before, "a scanning list counts");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The crash notes come from an earlier run, maybe on a session outside an agent's folders: only a caller with no
+    /// roots in force is told them.
+    #[test]
+    fn the_plugins_active_at_the_last_crash_are_refused_under_automation_roots() {
+        use crate::file_access::{AutomationRoots, confine};
+        use soundcraft_dsp::plugin_activity::{Action, Note};
+        let agent = settings_dir("last-crash-agent");
+        let roots = AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
+        let mut e =
+            Engine { plugin_crashes: vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::Load }], ..Default::default() };
+        let told = e.execute("plugins.last_crash", &json!({})).unwrap();
+        assert_eq!(told["plugins"], json!([{"plugin": "Bad Reverb", "format": "VST3", "action": "load"}]));
+        let own_channel = confine(Some(&AutomationRoots::local()), || e.execute("plugins.last_crash", &json!({})));
+        assert_eq!(own_channel.unwrap(), told, "the person's own control channel is told too");
+        // Also an agent nobody has given a folder yet.
+        for held in [roots, AutomationRoots::none()] {
+            let refused = confine(Some(&held), || e.execute("plugins.last_crash", &json!({})));
+            let why = refused.expect_err("an agent held to roots isn't told").to_string();
+            assert!(why.contains("automation roots") && !why.contains("Bad Reverb"), "{why}");
+        }
+        let _ = std::fs::remove_dir_all(&agent);
     }
 
     /// A call under automation roots can't add a folder to scan: nothing is kept, so the desktop's scans never follow it.
