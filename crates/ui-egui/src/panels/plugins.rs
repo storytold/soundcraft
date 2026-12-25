@@ -181,7 +181,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 // CleanQ's own editor, alone: its top bar, graph and band cards reach every
                 // parameter (and `mix.insert_params` does headlessly), so no generic list.
                 Some(soundcraft_dsp::PluginView::CleanQ) if !instrument => {
-                    super::cleanq_editor::editor(app, ui, tid, slot, &ins);
+                    super::cleanq_editor::show(app, ui, tid, slot, &ins);
                     return;
                 }
                 // The response with a node per band; the parameter list stays below it.

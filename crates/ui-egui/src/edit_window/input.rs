@@ -282,8 +282,9 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
     let (mods, p, at, eff, fade_corner) = (*mods, *p, *at, *eff, *fade_corner);
     if resp.drag_started()
         && let Some((param, at)) = &point_hit
+        && let Some(point) = track.lane(param).and_then(|l| l.points.iter().find(|pt| pt.at == *at))
     {
-        app.gesture = Some(Gesture::Breakpoint { track: track.id, param: param.clone(), at: *at });
+        app.gesture = Some(Gesture::Breakpoint { track: track.id, param: param.clone(), at: *at, start: point.value, anchor: origin, slid: false });
     } else if let Some(c) = gain_drag {
         // `clip.gain` refuses to run with nothing selected.
         if s.edit.selected_tracks.is_empty() && s.edit.selected_clips.is_empty() {
@@ -382,8 +383,7 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
     {
         // Alt-click deletes a breakpoint, as in Pro Tools.
         if mods.alt {
-            let _ =
-                app.run("automation.clear", json!({"track": track.id.0, "param": automation_id(param), "start": at, "end": at.saturating_add(1)}));
+            let _ = app.run("automation.remove_point", json!({"track": track.id.0, "param": automation_id(param), "at": at}));
         }
     } else if resp.clicked() && curve_handle.is_none() {
         match eff {
