@@ -59,7 +59,8 @@ use soundcraft_dsp::pan::{PanLaw, SpeakerPos, SurroundParams, gains};
 use soundcraft_dsp::{Plugin, SampleSource, Transport, db_to_gain};
 use soundcraft_midi::CtrlKind;
 use soundcraft_model::{
-    AutoParam, BusId, ChannelFormat, Clip, ClipContent, Route, Session, SourceAudio, Speaker, SurroundPan, Track, TrackId, TrackKind,
+    AutoParam, BusId, ChannelFormat, Clip, ClipContent, INSTRUMENT_AUTO_SLOT, Insert, Route, Session, SourceAudio, Speaker, SurroundPan, Track,
+    TrackId, TrackKind,
 };
 use soundcraft_time::{Range, Samples, TICKS_PER_QUARTER};
 use std::collections::{HashMap, HashSet};
@@ -111,7 +112,7 @@ use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
 pub use pan::{itu_stereo_fold, mono_instrument_pan};
 pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
 use parts::{Offered, bus_channels, new_bus, structure_key};
-use routing::{processing_order, solo_muted_tracks};
+use routing::{active_vca, processing_order, solo_muted_tracks};
 pub use routing::{reads_bus, solo_mutes};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
@@ -129,6 +130,9 @@ use strip::{
 use strip::{DelayLine, MAX_LATENCY};
 use threads::run_strips;
 pub use threads::{mark_audio_thread, on_audio_thread};
+
+/// How many times [`MixEngine::warm_up_instruments`] waits for an instrument that keeps restarting.
+const WARM_UP_ROUNDS: usize = 3;
 
 /// Top of the clip effects gain slider; a stored or wired gain is clamped to it (#884).
 pub const CLIP_FX_MAX_GAIN_DB: f32 = 24.0;
@@ -265,6 +269,8 @@ pub struct MixEngine {
     unload: Vec<(TrackId, usize)>,
     /// Instances `sync` took out of service, for the host to drop (see [`MixEngine::take_retired`]).
     retired: Vec<Box<dyn Plugin>>,
+    /// The next block sends plugins their start values: they are new, or were prepared again.
+    start_values: bool,
     /// Ownership workspace reused for parallel strip processing.
     work: Vec<(usize, Strip)>,
     /// What a send with a moving level taps, with that level.
@@ -281,6 +287,32 @@ pub fn loudness_weight(sp: Speaker) -> f32 {
     } else {
         1.0
     }
+}
+
+/// Whether an offline render processes `t` on the thread that drives it, the main thread, because a
+/// hosted plugin on it gets a knob change: from a lane with points on a track whose automation mode
+/// reads, from a MIDI controller, or its start values in the `first` block. Some plugins pass a change they get on any other thread on to the main
+/// thread's message loop. That loop stands still while a command bounces, and runs only now and
+/// then behind the Bounce dialog, so the change came late or never.
+fn moves_hosted_knobs(t: &Track, first: bool) -> bool {
+    let hosted = |ins: &Insert| is_third_party(&ins.plugin);
+    let instrument = t.instrument.as_ref().is_some_and(hosted);
+    if first && (instrument || t.mixer.inserts.iter().flatten().any(hosted)) {
+        return true;
+    }
+    // The engine drives a plugin lane only when it has points and the track's automation mode reads.
+    let reads = t.mixer.automation_mode.reads();
+    let lane = |l: &soundcraft_model::AutomationLane| {
+        reads
+            && !l.points.is_empty()
+            && match l.param {
+                AutoParam::Plugin { slot: INSTRUMENT_AUTO_SLOT, .. } => instrument,
+                AutoParam::Plugin { slot, .. } => t.mixer.inserts.get(usize::from(slot)).and_then(Option::as_ref).is_some_and(hosted),
+                _ => false,
+            }
+    };
+    let controllers = |c: &Clip| matches!(&c.content, ClipContent::Midi { sequence } if !sequence.ctrls.is_empty());
+    t.automation.iter().any(lane) || instrument && t.clips().iter().any(controllers)
 }
 
 impl MixEngine {
@@ -326,6 +358,7 @@ impl MixEngine {
             offered: Offered::default(),
             unload: Vec::new(),
             retired: Vec::new(),
+            start_values: true,
             work: Vec::new(),
             send_buf: vec![vec![0.0; max_block]; MAX_CHANNELS],
         }
@@ -512,6 +545,7 @@ impl MixEngine {
     /// Offline only: plugins allocate when they activate.
     pub(crate) fn reset_and_reprepare(&mut self) {
         self.reset();
+        self.start_values = true;
         let (sr, mb) = (self.sample_rate, self.max_block);
         for s in self.strips.values_mut() {
             for p in s.plugins.iter_mut().flatten().chain(s.instrument.as_mut()) {
@@ -527,26 +561,47 @@ impl MixEngine {
     /// and resets them. Some instruments (MODO BASS 2) finish setting up in the background once
     /// they process audio, and then cut off every note that sounds. A render is far ahead by then,
     /// so silence alone doesn't cover it. Offline only: it allocates and sleeps.
-    pub(crate) fn warm_up_instruments(&mut self, s: &Session, pos: Samples, seconds: f64, settle: std::time::Duration) {
+    ///
+    /// Some ask to be restarted once they process (CLAP), which [`Plugin::idle`] does. A restarted
+    /// instrument starts anew, so it runs on silence and is waited for again, a few times at most.
+    /// True when an instrument's latency changed meanwhile, in `idle` or while processing (VST3):
+    /// it may only delay by it once prepared again.
+    pub(crate) fn warm_up_instruments(&mut self, s: &Session, pos: Samples, seconds: f64, settle: std::time::Duration) -> bool {
         self.ensure_synced(s);
         let frames = (f64::from(self.sample_rate) * seconds) as usize;
         let mut warmed = Vec::new();
         for t in s.tracks.iter().filter(|t| is_live(t)) {
-            if let Some(strip) = self.strips.get_mut(&t.id)
-                && strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block)
-            {
-                warmed.push(t.id);
+            let Some(strip) = self.strips.get_mut(&t.id) else { continue };
+            let before = strip.instrument.as_ref().map(|i| i.plugin.latency());
+            if strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block) {
+                warmed.push((t.id, before));
             }
         }
         if warmed.is_empty() {
-            return;
+            return false;
         }
-        std::thread::sleep(settle);
-        for id in warmed {
+        let mut waiting: Vec<TrackId> = warmed.iter().map(|(id, _)| *id).collect();
+        for _ in 0..WARM_UP_ROUNDS {
+            if waiting.is_empty() {
+                break;
+            }
+            std::thread::sleep(settle);
+            waiting.retain(|id| {
+                let (Some(t), Some(strip)) = (s.track(*id), self.strips.get_mut(id)) else { return false };
+                let Some(inst) = &mut strip.instrument else { return false };
+                let restarts = inst.plugin.restarts();
+                inst.plugin.idle();
+                inst.plugin.restarts() != restarts && strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block)
+            });
+        }
+        let mut changed = false;
+        for (id, before) in warmed {
             if let Some(inst) = self.strips.get_mut(&id).and_then(|strip| strip.instrument.as_mut()) {
+                changed |= Some(inst.plugin.latency()) != before;
                 inst.plugin.reset();
             }
         }
+        changed
     }
 
     /// Main-thread time for every plugin ([`Plugin::idle`]): offline renders give it between
@@ -567,6 +622,7 @@ impl MixEngine {
     /// Bring plugin instances in line with the session (creates/destroys as needed). Allocates;
     /// call outside the realtime thread when the document changes, or let `render` do it.
     pub fn sync(&mut self, s: &Session) {
+        self.start_values = true;
         let mb = self.max_block;
         let main_ch = main_channels(s);
         let fmt = s.main_format();
@@ -820,9 +876,11 @@ impl MixEngine {
             }
         }
         let busses = std::mem::take(&mut self.busses);
+        let first = std::mem::take(&mut self.start_values);
         let live_in = self.live_input(armed_input);
         let solo_muted = &self.solo_muted;
-        run_strips(&mut work, |(i, st)| {
+        let here = |(i, _): &(usize, Strip)| s.tracks.get(*i).is_some_and(|t| moves_hosted_knobs(t, first));
+        run_strips(&mut work, here, |(i, st)| {
             if let Some(t) = s.tracks.get(*i) {
                 let blk = Block { soloed_out: solo_muted.get(*i).copied().unwrap_or(false), ..blk };
                 process_strip(s, t, st, &busses, &live_in, blk);
@@ -992,7 +1050,7 @@ impl MixEngine {
         }
         for (i, st) in work.iter_mut() {
             if let Some(t) = s.tracks.get(*i) {
-                self.route_strip(t, st, blk);
+                self.route_strip(s, t, st, blk);
             }
         }
         for (i, st) in work.drain(..) {
@@ -1024,7 +1082,7 @@ impl MixEngine {
             st.align.process(&mut st.buf, frames);
             st.send_post_age = st.send_post_age.delayed(st.align.len);
             st.out_extra.set(0, ch);
-            self.route_strip(t, &mut st, blk);
+            self.route_strip(s, t, &mut st, blk);
             self.strips.insert(t.id, st);
         }
     }
@@ -1140,13 +1198,13 @@ impl MixEngine {
     }
 
     /// Send, meter and pan a processed strip into the busses / main mix.
-    fn route_strip(&mut self, t: &Track, strip: &mut Strip, blk: Block) {
+    fn route_strip(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
         strip.lfe.mutes.mark(strip.muted);
-        self.route_strip_feeds(t, strip, blk);
+        self.route_strip_feeds(s, t, strip, blk);
         strip.lfe.settle(blk.frames);
     }
 
-    fn route_strip_feeds(&mut self, t: &Track, strip: &mut Strip, blk: Block) {
+    fn route_strip_feeds(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
         let frames = blk.frames;
         let m = self.meters.entry(t.id).or_default();
         m.measure(&strip.buf, frames, strip.gr);
@@ -1161,7 +1219,7 @@ impl MixEngine {
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
         // Mute automation gates the strip before its alignment delays; the filtered LFE feeds
         // are gated at the same frames, or the low-pass would ring on into the mute.
-        let track_muted = strip::mute_automation_at(t);
+        let track_muted = (lfe_hz > 0.0).then(|| strip::mute_automation_at(t, active_vca(s, t))).flatten();
         let gate = strip.clock;
         let muted_at = |delay: usize| {
             let clock = gate.delayed(delay);

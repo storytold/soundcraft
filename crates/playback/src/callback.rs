@@ -2007,6 +2007,8 @@ impl Side {
         let ahead = (parts, new_meters(&session, &self.tracks, maker.as_ref().unwrap_or(&self.maker)), self.may_retire);
         let slot = Publication::new(session, std::mem::take(&mut plan.instances), std::mem::take(&mut plan.failed), gone, auditions, ahead);
         let slot = Arc::new(Mutex::new(slot));
+        // On macOS a lock takes its memory when it is first taken: here, not on the audio thread.
+        drop(slot.lock());
         if tx.send(Cmd::Publish(Arc::clone(&slot))).is_err() {
             drop(plan);
             drop(slot);

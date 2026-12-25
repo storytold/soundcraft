@@ -3708,6 +3708,176 @@ fn a_note_at_the_start_of_a_render_waits_for_no_instrument() {
     }
 }
 
+/// A [`SlowStart`] that asks to be restarted when it processes, `asks` times, like a CLAP plugin: the
+/// next `idle` prepares it again, which makes it cold, with the same latency.
+struct Restarts {
+    inner: SlowStart,
+    asks: usize,
+    asked: bool,
+    done: usize,
+}
+
+impl Plugin for Restarts {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn note_on(&mut self, at: usize, note: u8, velocity: u8) {
+        self.inner.note_on(at, note, velocity);
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.asked = self.done < self.asks;
+        self.inner.process(io, frames);
+    }
+    fn latency(&self) -> usize {
+        self.inner.latency()
+    }
+    fn idle(&mut self) {
+        if std::mem::take(&mut self.asked) {
+            self.done += 1;
+            self.inner.note = false;
+            self.inner.prepare(48_000.0, 512, 2);
+        }
+        self.inner.idle();
+    }
+    fn restarts(&self) -> usize {
+        self.done
+    }
+}
+
+/// An instrument that asks to be restarted once it processes, and maybe again after that, is
+/// restarted and warm again before the first block, so a note there sounds from its start.
+#[test]
+fn a_restart_an_instrument_asks_for_does_not_cut_off_the_first_note() {
+    for asks in [1, 2] {
+        let mut s = Session::default();
+        let inst = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        s.track_mut(inst).unwrap().instrument = Some(Insert::new("clap:test.restarts"));
+        let cid = s.new_clip_id();
+        let mut notes = soundcraft_midi::Sequence::default();
+        notes.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 9600 });
+        s.track_mut(inst).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "note", 0, 96_000, notes));
+        let inner = SlowStart { inner: LateLatency::new(0), need: 6144, ran: 0, first: None, note: false };
+        let plugin = Restarts { inner, asks, asked: false, done: 0 };
+        let mut r = RangeRender::new(&s, None, Range::new(0, 9600), 512);
+        r.engine().set_external_instances(true);
+        r.engine().adopt(vec![PreparedInstance {
+            track: inst,
+            slot: INSTRUMENT_SLOT,
+            id: "clap:test.restarts".into(),
+            ch: 2,
+            plugin: Box::new(plugin),
+        }]);
+        let mut out = Vec::new();
+        while let Some((chunk, k)) = r.next_block(&s) {
+            out.extend_from_slice(&chunk[0][..k]);
+        }
+        assert_eq!(out.len(), 9600);
+        assert_eq!(out.iter().position(|x| x.abs() < 0.1), None, "where the note stops, asked {asks} times");
+    }
+}
+
+/// Plays 1.0 while a note is held. It reports a latency of 64 samples as soon as it processes, or
+/// already in the `idle` before that, but only delays by it once prepared again.
+struct LatencyFromRestart {
+    inner: Box<dyn Plugin>,
+    reported: usize,
+    in_idle: bool,
+    line: std::collections::VecDeque<f32>,
+    /// Frame in the next block where the note starts.
+    on: Option<usize>,
+    held: bool,
+}
+
+impl Plugin for LatencyFromRestart {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, _: f32, _: usize, _: usize) {
+        self.line = std::iter::repeat_n(0.0, self.reported).collect();
+    }
+    fn reset(&mut self) {
+        self.line.iter_mut().for_each(|x| *x = 0.0);
+        (self.on, self.held) = (None, false);
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn note_on(&mut self, at: usize, _: u8, _: u8) {
+        self.on = Some(at);
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.reported = 64;
+        for i in 0..frames {
+            self.held |= self.on == Some(i);
+            self.line.push_back(if self.held { 1.0 } else { 0.0 });
+            let x = self.line.pop_front().unwrap();
+            io.iter_mut().for_each(|c| c[i] = x);
+        }
+        self.on = None;
+    }
+    fn latency(&self) -> usize {
+        self.reported
+    }
+    fn idle(&mut self) {
+        if self.in_idle {
+            self.reported = 64;
+        }
+    }
+}
+
+/// A latency reported while the instrument warms up starts the render over, like one reported on
+/// the first block: a note keeps its place.
+#[test]
+fn a_latency_reported_during_the_warm_up_keeps_a_note_in_its_place() {
+    for in_idle in [false, true] {
+        let mut s = Session::default();
+        s.edit.delay_compensation = true;
+        let inst = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        s.track_mut(inst).unwrap().instrument = Some(Insert::new("clap:test.latency"));
+        let cid = s.new_clip_id();
+        let mut notes = soundcraft_midi::Sequence::default();
+        notes.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 9600 });
+        s.track_mut(inst).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "note", 1000, 96_000, notes));
+        let plugin = LatencyFromRestart {
+            inner: soundcraft_dsp::create("gain").unwrap(),
+            reported: 0,
+            in_idle,
+            line: Default::default(),
+            on: None,
+            held: false,
+        };
+        let mut r = RangeRender::new(&s, None, Range::new(0, 4096), 512);
+        r.engine().set_external_instances(true);
+        r.engine().adopt(vec![PreparedInstance {
+            track: inst,
+            slot: INSTRUMENT_SLOT,
+            id: "clap:test.latency".into(),
+            ch: 2,
+            plugin: Box::new(plugin),
+        }]);
+        let mut out = Vec::new();
+        while let Some((chunk, k)) = r.next_block(&s) {
+            out.extend_from_slice(&chunk[0][..k]);
+        }
+        assert_eq!(out.iter().position(|x| x.abs() > 0.1), Some(1000), "where the note starts, reported before the warm-up: {in_idle}");
+    }
+}
+
 /// A master fader's breakpoint acts on its own sample too.
 #[test]
 fn master_volume_automation_follows_its_breakpoints_in_any_block_size() {
@@ -5625,6 +5795,22 @@ fn the_lfe_low_pass_does_not_ring_into_a_mute_automation_gate() {
     }
 }
 
+/// The mute automation of the track's VCA Master silences the filtered LFE feed too.
+#[test]
+fn the_lfe_low_pass_does_not_ring_into_the_mute_automation_of_a_vca_master() {
+    let (mut s, t) = surround_session_with_sine(60.0, 4_800);
+    s.track_mut(t).unwrap().mixer.surround = Some(SurroundPan { lfe_db: 0.0, ..SurroundPan::default() });
+    s.edit.values.insert(LFE_LOWPASS_KEY.to_string(), 120.0);
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().mixer.vca = Some(vca.0);
+    let lane = s.track_mut(vca).unwrap().lane_mut(&AutoParam::Mute);
+    lane.set_point(999, 0.0);
+    lane.set_point(1_000, 1.0);
+    let lfe = render_range(&s, Range::new(0, 4_800), 512).swap_remove(3);
+    assert!(lfe[..1_000].iter().any(|x| x.abs() > 0.1), "the tone reaches the LFE");
+    assert!(lfe[1_000..].iter().all(|x| *x == 0.0), "silent while muted");
+}
+
 /// The Mute key silences the filtered LFE feed with the rest of the track: the low-pass does not
 /// ring on into the muted block.
 #[test]
@@ -5845,6 +6031,106 @@ fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
     assert!((rear - front).abs() < 0.01, "rear {rear} front {front}");
     assert!((top - front).abs() < 0.01, "top {top} front {front}");
     assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
+}
+
+/// A hosted plugin that takes a knob change only on the thread that made it, as plugins do that
+/// pass one they get on another thread on to a message loop. Its level is the knob, and as an
+/// instrument also the last controller. Its latency shows once it ran, so a bounce starts it over.
+struct KnobsOnMainThread {
+    inner: Box<dyn Plugin>,
+    made_on: std::thread::ThreadId,
+    level: f32,
+    next: f32,
+    ran: bool,
+    latency: usize,
+}
+
+impl Plugin for KnobsOnMainThread {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, _: f32, _: usize, _: usize) {
+        self.level = 1.0;
+    }
+    fn latency(&self) -> usize {
+        self.latency
+    }
+    fn idle(&mut self) {
+        self.latency = usize::from(self.ran);
+    }
+    fn reset(&mut self) {}
+    fn set_param(&mut self, _: &str, v: f32) -> bool {
+        self.next = v;
+        true
+    }
+    fn param(&self, _: &str) -> Option<f32> {
+        Some(self.next)
+    }
+    fn midi(&mut self, _: usize, msg: [u8; 3]) {
+        self.next = f32::from(msg[2]) / 127.0;
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.ran = true;
+        if std::thread::current().id() == self.made_on {
+            self.level = self.next;
+        }
+        for x in io.iter_mut().flat_map(|c| c.iter_mut().take(frames)) {
+            *x = (*x + 0.1) * self.level;
+        }
+    }
+}
+
+/// The bounce of `s`, which must stay the same with seven more tracks.
+fn bounce_with_more_tracks(mut s: Session) -> Vec<Vec<f32>> {
+    const ID: &str = "clap:test.knobs-on-main-thread";
+    instances::register_test_plugin(ID, || {
+        let inner = soundcraft_dsp::create("gain").unwrap();
+        Box::new(KnobsOnMainThread { inner, made_on: std::thread::current().id(), level: 1.0, next: 1.0, ran: false, latency: 0 })
+    });
+    let bounce = |s: &Session| render_range(s, Range::new(0, 4096), 256);
+    let alone = bounce(&s);
+    for _ in 0..7 {
+        s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    }
+    assert!(bounce(&s) == alone, "seven empty tracks change nothing");
+    instances::unregister_test_plugin(ID);
+    alone
+}
+
+#[test]
+fn a_bounce_moves_hosted_knobs_however_many_tracks_there_are() {
+    let knob = soundcraft_dsp::create("gain").unwrap().info().params[0].id;
+    let plain = || {
+        let (mut s, t) = session_with_dc(0.5, 4096);
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.knobs-on-main-thread"));
+        (s, t)
+    };
+    let untouched = bounce_with_more_tracks(plain().0);
+
+    let (mut s, t) = plain();
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: 0, param: knob.into() });
+    lane.set_point(0, 1.0);
+    lane.set_point(4095, 0.0);
+    s.track_mut(t).unwrap().automation.push(lane);
+    let moved = bounce_with_more_tracks(s);
+    assert_ne!(moved[0][100], moved[0][4000], "the lane is heard");
+
+    let (mut s, t) = plain();
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().params.insert(knob.into(), 0.25);
+    assert_ne!(bounce_with_more_tracks(s)[0][4000], untouched[0][4000], "the stored knob is heard");
+}
+
+#[test]
+fn a_bounce_sends_a_hosted_instrument_its_controllers_however_many_tracks_there_are() {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.knobs-on-main-thread"));
+    let id = s.new_clip_id();
+    let ctrls = [(0, 100), (40, 20)].map(|(tick, value)| soundcraft_midi::CtrlEvent { tick, channel: 0, kind: CtrlKind::Cc(1), value }).to_vec();
+    let clip = Clip::midi(id, "wheel", 0, 4096, soundcraft_midi::Sequence { ctrls, ..Default::default() });
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(clip);
+    let out = bounce_with_more_tracks(s);
+    assert_ne!(out[0][100], out[0][4000], "the wheel is heard");
 }
 
 /// The Master's strip shows how much its dynamics turn the mix down, as a track's does.

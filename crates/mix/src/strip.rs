@@ -5,6 +5,7 @@ use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAI
 use super::midi::{chase_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
 use super::parts::Offered;
+use super::routing::active_vca;
 use super::send_automation::{Clock, SignalAge};
 use super::{
     AutoParam, BusId, ChannelFormat, MAX_CHANNELS, PanLaw, Plugin, Range, Route, Samples, Session, SourceAudio, Track, TrackId, TrackKind, Transport,
@@ -820,14 +821,12 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
     strip.send_post_age = send_age;
 }
 
-/// Fader gain (volume, trim and VCA automation), read at every sample of the block.
-fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, frames: usize) {
+/// Fader gain (volume, trim and VCA automation), read at every sample of the block. `vca` is the active VCA Master.
+fn apply_fader(t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize) {
     let trim = trim_level(t);
     // An active VCA master: its fader offsets the member's, and its mute mutes the member.
     let mut vca_level = Level::Fixed(0.0);
-    if let Some(vid) = t.mixer.vca
-        && let Some(vca) = s.tracks.iter().find(|x| x.id.0 == vid && x.kind == TrackKind::Vca && !x.inactive)
-    {
+    if let Some(vca) = vca {
         vca_level = volume_level(vca);
         if vca.mixer.mute {
             strip.muted = true;
@@ -840,22 +839,20 @@ fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, frames: usize) {
     apply_gain(&levels, strip.clock, frames, 12.0, &mut strip.buf);
 }
 
-/// Whether the track's mute automation mutes it at `at`. `None` when the lane is not read or
-/// has no points.
-pub(crate) fn mute_automation_at(t: &Track) -> Option<impl Fn(Samples) -> bool + '_> {
-    if !t.mixer.automation_mode.reads() {
-        return None;
-    }
-    let lane = t.lane(&AutoParam::Mute).filter(|lane| !lane.points.is_empty())?;
-    Some(move |at| lane.value_at(at, 0.0) >= 0.5)
+/// Whether mute automation mutes the track at `at`: its own, or that of its active VCA Master. `None` when neither lane
+/// is read and has points.
+pub(crate) fn mute_automation_at<'a>(t: &'a Track, vca: Option<&'a Track>) -> Option<impl Fn(Samples) -> bool + 'a> {
+    let lane = |t: &'a Track| t.lane(&AutoParam::Mute).filter(|lane| t.mixer.automation_mode.reads() && !lane.points.is_empty());
+    let lanes = [lane(t), vca.and_then(lane)];
+    lanes.iter().any(Option::is_some).then_some(move |at| lanes.iter().flatten().any(|lane| lane.value_at(at, 0.0) >= 0.5))
 }
 
 /// Track mute automation gates the audio after the fader without splitting processor blocks. The
 /// pre-fader tap is taken before the mute, so pre-fader sends keep sending, as with the static mute.
 /// Keep the existing curve interpolation, first-lane and mode policy. The lane is read by the
 /// fader's clock.
-fn gate_mute_automation(t: &Track, strip: &mut Strip, frames: usize) {
-    if let Some(muted) = mute_automation_at(t) {
+fn gate_mute_automation(t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize) {
+    if let Some(muted) = mute_automation_at(t, vca) {
         for i in 0..frames {
             if muted(strip.clock.at(i)) {
                 for channel in strip.buf.iter_mut() {
@@ -967,8 +964,9 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         }
     }
     strip.clock = blk.clock(strip.send_post_age);
-    apply_fader(s, t, strip, frames);
-    gate_mute_automation(t, strip, frames);
+    let vca = active_vca(s, t);
+    apply_fader(t, vca, strip, frames);
+    gate_mute_automation(t, vca, strip, frames);
 }
 
 /// Silences a block the plugin filled with NaN or infinity and takes the plugin out until the
