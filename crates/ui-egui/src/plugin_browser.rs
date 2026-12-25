@@ -1355,7 +1355,8 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_enabled_ui(can_save, |ui| {
                 let b = &mut app.plugin_browser;
-                ui.menu_button(crate::localization::text("Save current"), |ui| {
+                let button = egui::containers::menu::MenuButton::new(crate::localization::text("Save current"));
+                let (button, _) = button.config(crate::widgets::menu_with_a_field()).ui(ui, |ui| {
                     if b.preset_name.is_empty() || b.renaming.is_some() {
                         b.renaming = None;
                         b.preset_name = crate::localized_format!("{plugin} preset", plugin = p.name);
@@ -1368,9 +1369,8 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
                         asks.push(Ask::SavePreset(at, b.preset_name.clone()));
                         ui.close();
                     }
-                })
-                .response
-                .on_disabled_hover_text(crate::localization::text(why_not));
+                });
+                button.on_disabled_hover_text(crate::localization::text(why_not));
             });
         });
     });
@@ -1398,7 +1398,8 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
                 asks.push(Ask::Select(at, Some(name.to_string())));
             }
             if own {
-                resp.context_menu(|ui| {
+                let menu = egui::Popup::context_menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                menu.show(|ui| {
                     let b = &mut app.plugin_browser;
                     if b.renaming.as_deref() != Some(name) {
                         b.renaming = Some(name.to_string());

@@ -130,14 +130,15 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     if ui.button(label).clicked() {
                         let _ = app.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
                     }
-                    let presets = ui.menu_button(crate::localization::text("Presets v"), |ui| {
+                    let button = egui::containers::menu::MenuButton::new(crate::localization::text("Presets v"));
+                    let (button, menu) = button.config(crate::widgets::menu_with_a_field()).ui(ui, |ui| {
                         popups.push((ui.layer_id(), at));
                         preset_menu(app, ui, tid, slot, info, &ins);
                         ui.will_parent_close()
                     });
                     // An item that closed the menu had the focus: it goes back to the menu's button.
-                    if presets.inner == Some(true) {
-                        presets.response.request_focus();
+                    if menu.is_some_and(|m| m.inner) {
+                        button.request_focus();
                     }
                 }
                 if soundcraft_mix::is_third_party(&ins.plugin) {
@@ -825,6 +826,7 @@ fn preset_menu(
                 name = clean;
                 // The open pickers (Browser, Slot panel) list the new preset too.
                 app.plugin_browser.stale = true;
+                ui.close();
             }
         }
     });

@@ -144,3 +144,46 @@ fn an_editor_stays_closed_when_its_slot_no_longer_has_the_preset() {
     };
     assert_eq!(editors_after_a_load([true; 2], true, false, close), [false, true], "its window was closed");
 }
+
+/// Clicking into the name in the Presets menu leaves the menu open, so a second preset can have a name of its own
+/// instead of taking the first one's place.
+#[test]
+fn a_preset_can_be_named_with_the_mouse() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
+    engine.execute("mix.insert", &json!({"track": "Vox", "slot": 0, "plugin": "trim"})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    app.preset_dir = Some(dir.path().to_path_buf());
+    app.ui.window = MainWindow::Mix;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    h.get_by_label("Insert A for Vox").click();
+    h.run_steps(4);
+    for name in ["Soft", "Loud"] {
+        h.get_by_label("Presets v").click();
+        h.run_steps(3);
+        h.get_by_label("Preset name").click();
+        h.run_steps(3);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.event(egui::Event::Text(name.into()));
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::Button, "Save").click();
+        h.run_steps(4);
+        assert_eq!(h.state().engine.session().tracks[0].mixer.inserts[0].as_ref().unwrap().preset, name);
+        assert!(h.query_by_label("Preset name").is_none(), "saving closes the menu");
+    }
+    h.get_by_label("Presets v").click();
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Button, "Soft").is_some());
+    h.get_by_role_and_label(Role::Button, "Loud").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Preset name").is_none(), "so does picking one");
+}

@@ -593,7 +593,8 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                         asks.push(Ask::RemoveFolder(format.to_string(), path.clone()));
                     }
                 }
-                ui.menu_button(crate::localization::text("Add folder…"), |ui| {
+                let button = egui::containers::menu::MenuButton::new(crate::localization::text("Add folder…"));
+                button.config(crate::widgets::menu_with_a_field()).ui(ui, |ui| {
                     if app.services.pick_folder.is_some() {
                         for f in ["clap", "vst3"] {
                             let label = crate::localized_format!("{format} folder…", format = crate::localization::text(format_label(f)));

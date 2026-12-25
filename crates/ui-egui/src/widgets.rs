@@ -1663,6 +1663,12 @@ pub fn context_menu_by_key(resp: &Response) -> bool {
     (resp.has_focus() && ctx.input(|i| i.events.iter().any(menu_key))) || ctx.data(|d| d.get_temp::<bool>(pending)).unwrap_or(false)
 }
 
+/// For a menu with a text field in it: a click inside leaves the menu open, so the field can be typed in. Its items
+/// close it themselves (`Ui::close`).
+pub fn menu_with_a_field() -> egui::containers::menu::MenuConfig {
+    egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+}
+
 /// Whether `id` is a widget of the menu on `layer`, or of a submenu that menu (or one of its submenus) opened.
 fn in_menu(ctx: &egui::Context, layer: egui::LayerId, id: egui::Id) -> bool {
     ctx.viewport(|v| {
