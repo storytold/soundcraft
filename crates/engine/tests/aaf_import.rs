@@ -2,7 +2,7 @@ use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, file_access};
 use soundcraft_interchange::aaf::{AafOptions, MediaError, MediaInfo, MediaResolver, read_aaf, read_turnover_from};
-use soundcraft_model::{ChannelFormat, Session, TrackKind};
+use soundcraft_model::{ChannelFormat, MAX_NAME_CHARS, Session, TrackKind};
 use soundcraft_time::SampleRate;
 use std::{
     io::{Cursor, Read},
@@ -2043,6 +2043,54 @@ fn foreign_mxf_hint_recovers_by_package_on_open_and_refresh() {
     }
 }
 
+/// A recording last seen on another system can't be found by its path here. The session can still be
+/// saved to another folder, and keeps that path for the computer it came from.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_session_with_a_foreign_mxf_hint_is_saved_to_another_folder() {
+    let (f, mut e, args) = direct_mxf();
+    let preview = e.execute("file.preview_aaf", &args).unwrap();
+    let import = json!({"plan":preview["plan"],"media_dir":args["media_dir"],"selected":[0]});
+    e.execute("file.import_aaf", &import).unwrap();
+    let hints: &[&str] = if cfg!(windows) {
+        &["/Volumes/Reel/09:15/take.mxf", "/Volumes/Reel/take.mxf"]
+    } else {
+        &[r"C:\Recordings\take.mxf", r"\\192.0.2.1\reel\take.mxf"]
+    };
+    for (i, hint) in hints.iter().enumerate() {
+        e.session_mut().sources[0].path = (*hint).into();
+        e.execute("session.save", &json!({"path": f.dir.join(format!("first{i}.scraft"))})).unwrap();
+        let moved = json!({"path": f.dir.join(format!("elsewhere{i}/second.scraft"))});
+        e.execute("session.save", &moved).unwrap_or_else(|err| panic!("{hint}: {err}"));
+        let mut reader = Engine::default();
+        reader.execute("session.open", &moved).unwrap();
+        assert_eq!(reader.session().sources[0].path, *hint);
+        assert_eq!(reader.session().tracks[0].clips().len(), e.session().tracks[0].clips().len());
+    }
+    // A path from the old session's folder still leads to the same file.
+    e.execute("session.save", &json!({"path": f.dir.join("third.scraft")})).unwrap();
+    e.session_mut().sources[0].path = "Media/take.mxf".into();
+    e.execute("session.save", &json!({"path": f.dir.join("elsewhere0/third.scraft")})).unwrap();
+    let kept = std::path::absolute(f.dir.join("Media").join("take.mxf")).unwrap();
+    assert_eq!(std::path::Path::new(&e.session().sources[0].path), kept);
+    // From the top of the old session's drive: saving on another drive must not move it there.
+    #[cfg(windows)]
+    {
+        e.execute("session.save", &json!({"path": f.dir.join("fourth.scraft")})).unwrap();
+        e.session_mut().sources[0].path = r"\Media\take.mxf".into();
+        e.execute("session.save", &json!({"path": f.dir.join("elsewhere0/fourth.scraft")})).unwrap();
+        let kept = std::path::absolute(&f.dir).unwrap().join(r"\Media\take.mxf");
+        assert_eq!(std::path::Path::new(&e.session().sources[0].path), kept);
+    }
+    // One that names no file from the old folder could name one from the new folder.
+    e.execute("session.save", &json!({"path": f.dir.join("fifth.scraft")})).unwrap();
+    let climbs = "../".repeat(f.dir.components().count() + 1) + "take.mxf";
+    e.session_mut().sources[0].path = climbs;
+    let deeper = f.dir.join("elsewhere0/a/b/c/fifth.scraft");
+    assert!(e.execute("session.save", &json!({"path": deeper})).is_err());
+    assert!(!deeper.exists());
+}
+
 /// The file in the chosen folder is the recording, but not as long as the AAF says, so it can't be
 /// used. Another copy from the Media Folders with other audio doesn't quietly take its place.
 #[cfg(any(unix, windows))]
@@ -2528,5 +2576,54 @@ fn a_two_frame_marker_at_50_fps_is_a_selection_and_long_text_is_noted() {
     let notice = "Marker names or comments longer than the session allows were shortened (1 occurrences)";
     for said in [&p, &report] {
         assert!(said["warnings"].as_array().unwrap().iter().any(|w| w == notice), "{said}");
+    }
+}
+
+/// Names longer than a session holds are shortened, and a track whose name is taken gets another one. The report
+/// says both.
+#[test]
+fn long_names_and_taken_track_names_import_with_a_notice() {
+    use craft_aaf::model::{CItem, Document};
+    use craft_aaf::time::FrameRate;
+    let long = "n".repeat(MAX_NAME_CHARS + 50);
+    for embedded in [true, false] {
+        let f = DocAaf::new();
+        let mut source = f.source("Kick.wav", 48000, embedded);
+        source.name.clone_from(&long);
+        let mut edit = cut(0, 0, 10);
+        if let CItem::Clip(clip) = &mut edit {
+            clip.name.clone_from(&long);
+        }
+        let mut c = sound_composition(&long, FrameRate::FPS_25, vec![edit]);
+        let mut second = c.tracks[0].clone();
+        second.number = 2;
+        let mut third = second.clone();
+        (third.number, third.name) = (3, long.clone());
+        let mut fourth = third.clone();
+        fourth.number = 4;
+        c.tracks.extend([second, third, fourth]);
+        f.write(&Document { compositions: vec![c], sources: vec![source], ..Default::default() });
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+        assert_eq!(p["plan"].get("embedded_aaf").is_some(), embedded, "{p}");
+        let r = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1, 2, 3]})).unwrap();
+        let s = e.session();
+        let names: Vec<&str> = s.tracks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names[..3], ["A1", "A1 1", &long[..MAX_NAME_CHARS]]);
+        // Cut back to the length a session holds when it is opened again, it would be the third one's name.
+        assert!(names[3].len() <= MAX_NAME_CHARS && names[3] != names[2], "{}", names[3]);
+        let playlists = s.tracks[2..].iter().flat_map(|t| &t.playlists).map(|p| p.name.trim_end_matches(".01"));
+        assert!(playlists.clone().count() > 0 && playlists.clone().all(|n| n.len() <= MAX_NAME_CHARS && n.starts_with("nn")));
+        let kept = s.tracks.iter().flat_map(|t| t.clips()).map(|c| &c.name).chain(s.sources.iter().map(|s| &s.name)).chain([&s.name]);
+        assert!(kept.into_iter().all(|n| long.starts_with(n.as_str()) && n.len() == MAX_NAME_CHARS), "{embedded}");
+        let said = |what: &str| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(what));
+        assert!(said("are shortened") && said("Track A1 is renamed to A1 1"), "{r}");
+        assert!(r["handles"].as_array().unwrap().iter().all(|h| h["clip"].as_str().unwrap().len() <= MAX_NAME_CHARS), "{r}");
+        // The preview counts the same names.
+        let count = |v: &Value| {
+            let notes = v["warnings"].as_array().unwrap().iter().filter_map(Value::as_str);
+            notes.filter(|w| w.contains("are shortened")).map(str::to_owned).collect::<Vec<_>>()
+        };
+        assert_eq!(count(&p), count(&r));
     }
 }

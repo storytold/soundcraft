@@ -123,7 +123,14 @@ fn browse_in_save_as_template_asks_where_to_save() {
 /// An export writes a file: its Browse asks where to save it, and not for a file to open.
 #[test]
 fn browse_in_an_export_asks_where_to_save() {
-    for id in ["file.export_selected_tracks_as_session", "file.export_sibelius", "file.print_score", "file.export_clip_groups", "track.save_preset"] {
+    for id in [
+        "file.export_selected_tracks_as_session",
+        "file.export_session_text",
+        "file.export_sibelius",
+        "file.print_score",
+        "file.export_clip_groups",
+        "track.save_preset",
+    ] {
         let picked = "picked/Mine";
         let pick_save: Box<dyn Fn(&str, &std::path::Path) -> Option<PathBuf>> =
             Box::new(move |purpose, _| (purpose == id).then(|| PathBuf::from(picked)));
