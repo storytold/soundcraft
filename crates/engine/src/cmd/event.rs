@@ -481,15 +481,21 @@ fn midi_op_in_clip(e: &mut Engine, p: &Value, mut f: impl FnMut(&mut [soundcraft
 fn transpose(e: &mut Engine, p: &Value) -> Result<Value> {
     let st = i64_or(p, "semitones", 0).clamp(-127, 127);
     let clips: std::collections::HashSet<_> = clip_ids_param(e, p).into_iter().collect();
+    // The notes as they are, in the order the transposition goes over them.
+    let before: Vec<_> = clips
+        .into_iter()
+        .filter_map(|id| match e.session().find_clip(id).map(|(_, c)| &c.content) {
+            Some(ClipContent::Midi { sequence }) => Some((id, sequence.notes.clone())),
+            _ => None,
+        })
+        .collect();
     let reply = midi_op(e, p, |notes| soundcraft_midi::ops::transpose(notes, st as i32))?;
     // Polyphonic aftertouch goes with the key it belongs to.
-    for id in clips {
+    for (id, before) in before {
         let Some(ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) else { continue };
-        for c in &mut sequence.ctrls {
-            if let soundcraft_midi::CtrlKind::PolyPressure(key) = &mut c.kind {
-                *key = (i64::from(*key) + st).clamp(0, 127) as u8;
-            }
-        }
+        let mut after = before.clone();
+        soundcraft_midi::ops::transpose(&mut after, st as i32);
+        super::midi::pressure_transposes(&mut sequence.ctrls, &before, &after, st);
     }
     Ok(reply)
 }

@@ -194,7 +194,8 @@ fn notes_set(e: &mut Engine, p: &Value) -> Result<Value> {
         changed += usize::from(new != *n);
         *n = new;
     }
-    super::midi::pressure_follows(&mut sequence.ctrls, &before, &sequence.notes);
+    // Only a start trim keeps the ends, and then the aftertouch keeps its time.
+    super::midi::pressure_follows(&mut sequence.ctrls, &before, &sequence.notes, start_add.is_some());
     let mut indices = sort_marked(&mut sequence, marked);
     if !store(e, id, sequence) {
         // Nothing was written, so the notes are where they were.
