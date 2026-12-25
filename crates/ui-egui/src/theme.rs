@@ -1035,6 +1035,20 @@ fn beside(picked: Color32, base: Color32, ours: Color32) -> Color32 {
     Color32::from_rgb(step(picked.r(), base.r(), ours.r()), step(picked.g(), base.g(), ours.g()), step(picked.b(), base.b(), ours.b()))
 }
 
+/// The body, the selected body and the sections of a strip, `ours`, each [`beside`] a picked panel. Close to white or
+/// black there is no room for their steps: where the selected body would lose its own, all three move back together.
+fn strips_beside(picked: Color32, base: Color32, ours: [Color32; 3]) -> [Color32; 3] {
+    let step = |[plain, selected, _]: [Color32; 3]| (0..3).map(|i| u32::from(plain[i].abs_diff(selected[i]))).max().unwrap_or(0);
+    let strips = ours.map(|c| beside(picked, base, c));
+    if 4 * step(strips) >= 3 * step(ours) {
+        return strips;
+    }
+    let steps = ours.map(|c| [0, 1, 2].map(|i| i16::from(picked[i]) + i16::from(c[i]) - i16::from(base[i])));
+    let (least, most) = steps.iter().flatten().fold((0, 255), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+    let back = most - 255 + least;
+    steps.map(|c| rgb(c.map(|v| (v - back).clamp(0, 255) as u8)))
+}
+
 /// `strips` moved together, away from `ink`, until it reads on each of them, their lighter tops too, as far as it does
 /// on `panel`: on a mid-tone panel the step up to a strip would otherwise hide the numbers beside the fader.
 fn readable_strips(strips: [Color32; 3], ink: Color32, panel: Color32) -> [Color32; 3] {
@@ -1077,7 +1091,7 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
         t.accent_dark = dark_accent(t.accent, if mode == Mode::Light { t.panel_bg } else { Color32::WHITE });
     }
     if t.panel_bg != table.panel_bg {
-        let strips = [table.strip_bg, table.strip_selected, table.strip_section].map(|ours| beside(t.panel_bg, table.panel_bg, ours));
+        let strips = strips_beside(t.panel_bg, table.panel_bg, [table.strip_bg, table.strip_selected, table.strip_section]);
         [t.strip_bg, t.strip_selected, t.strip_section] = readable_strips(strips, t.text_dim, t.panel_bg);
     }
     t.menu_bar = beside(t.toolbar_bg, table.toolbar_bg, table.menu_bar);
@@ -1402,6 +1416,18 @@ mod tests {
     use super::*;
     use crate::{Services, SoundApp, UiState};
     use serde_json::json;
+
+    #[test]
+    fn the_selected_strip_stands_out_on_a_white_and_a_black_panel() {
+        for (mode, own, panel) in [(Mode::Dark, Tokens::DARK, 255), (Mode::Light, Tokens::LIGHT, 0)] {
+            let mut look = crate::look::CustomLook::default();
+            look.set(mode, ColorToken::SurfacePanel, Some(Color32::from_gray(panel)));
+            look.set(mode, ColorToken::TextMuted, Some(Color32::from_gray(255 - panel)));
+            let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
+            let step = |a: Color32, b: Color32| (0..3).map(|i| a[i].abs_diff(b[i])).max();
+            assert_eq!(step(t.strip_bg, t.strip_selected), step(own.strip_bg, own.strip_selected), "{mode:?}");
+        }
+    }
 
     #[test]
     fn test_palette_lock_is_reentrant_and_excludes_other_threads() {
