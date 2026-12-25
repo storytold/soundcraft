@@ -417,6 +417,15 @@ impl Tokens {
         bg.lerp_to_gamma(ink, hi)
     }
 
+    /// The text of an error message on a window: the meter red, mixed toward the text colour just
+    /// enough to read at 4.5:1 on `panel_bg2`.
+    pub(crate) fn error_ink(&self) -> Color32 {
+        (0..=20u8)
+            .map(|i| self.meter_red.lerp_to_gamma(self.text, f32::from(i) / 20.0))
+            .find(|c| contrast_ratio(*c, self.panel_bg2) >= 4.5)
+            .unwrap_or(self.text)
+    }
+
     /// The scroll gutter beside the Tracks and Groups lists: a step off the panel, toward the dim text.
     pub fn list_gutter(&self) -> Color32 {
         self.panel_bg.lerp_to_gamma(self.text_dim, 0.15)
@@ -1137,6 +1146,13 @@ mod tests {
         drop(app);
         // Other tests compete for the lock too, and some hold it for seconds: allow for a queue.
         assert!(rx.recv_timeout(std::time::Duration::from_secs(120)).is_ok(), "the palette lock must be released when every holder drops it");
+    }
+
+    #[test]
+    fn error_text_reads_on_a_window_in_both_palettes() {
+        for t in [Tokens::DARK, Tokens::LIGHT] {
+            assert!(contrast_ratio(t.error_ink(), t.panel_bg2) >= 4.5, "{:?}", t.error_ink());
+        }
     }
 
     #[test]

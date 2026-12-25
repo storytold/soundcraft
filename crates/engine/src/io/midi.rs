@@ -132,6 +132,19 @@ fn release_sustain(ctrls: &mut Vec<soundcraft_midi::CtrlEvent>, end: i64) {
     ctrls.extend(last.into_values().filter(|c| c.value >= 64).map(|c| soundcraft_midi::CtrlEvent { tick: end, value: 0, ..c }));
 }
 
+/// Of notes that start together on one pitch and channel the last is the one a synth plays, and a file keeps only one of
+/// them: gives them all its velocity. `notes` are in order by start and pitch.
+fn play_as_the_last(notes: &mut [soundcraft_midi::Note]) {
+    for together in notes.chunk_by_mut(|a, b| (a.start, a.pitch) == (b.start, b.pitch)) {
+        let mut last = [None; 16];
+        for n in together.iter_mut().rev() {
+            if let Some(velocity) = last.get_mut(usize::from(n.channel & 0x0F)) {
+                n.velocity = *velocity.get_or_insert(n.velocity);
+            }
+        }
+    }
+}
+
 /// Export MIDI clips as a format-1 SMF. `only` limits the file to those tracks.
 pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
     let s = e.session();
@@ -177,7 +190,8 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
             }
         }
         release_sustain(&mut seq.ctrls, end);
-        seq.sort();
+        crate::cmd::sort_edited_notes(&mut seq);
+        play_as_the_last(&mut seq.notes);
         smf.tracks.push(soundcraft_midi::SmfTrack { name: t.name.clone(), sequence: seq });
     }
     soundcraft_midi::write_smf(&smf).map_err(|err| EngineError::Io(err.to_string()))

@@ -46,7 +46,7 @@ fn alt_click_routes_every_track_and_cmd_alt_counts_the_inputs_up() {
     assert_eq!(inputs(&h)[0], Route::Hardware("In 2".into()));
     assert_ne!(inputs(&h)[1], Route::Hardware("In 2".into()), "a plain click sets the clicked track only");
 
-    pick(&mut h, "Input for Gtr", "In 3", Modifiers::ALT | Modifiers::COMMAND);
+    pick(&mut h, "Input for Gtr", "In 3-4", Modifiers::ALT | Modifiers::COMMAND);
     assert_eq!(inputs(&h), ["In 2", "In 3-4", "In 5"].map(|n| Route::Hardware(n.into())), "from the clicked track, two for a stereo one");
     assert_eq!(h.state().ui.status, "Set the input of 2 tracks: In 3-4 to In 5");
 
