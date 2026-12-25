@@ -530,6 +530,7 @@ impl MixEngine {
         for s in self.strips.values_mut() {
             for p in s.plugins.iter_mut().flatten() {
                 p.plugin.reset();
+                p.starting = true;
                 if p.failed && !p.retried {
                     p.failed = false;
                     p.retried = true;
@@ -538,6 +539,7 @@ impl MixEngine {
             if let Some(i) = &mut s.instrument {
                 i.plugin.all_notes_off();
                 i.plugin.reset();
+                i.starting = true;
                 if i.failed && !i.retried {
                     i.failed = false;
                     i.retried = true;
@@ -549,6 +551,7 @@ impl MixEngine {
             s.live.clear();
             s.forget_delay();
             s.lfe.reset();
+            s.running = false;
             for fx in s.clip_fx.values_mut() {
                 fx.reset();
             }
@@ -757,6 +760,7 @@ impl MixEngine {
                 cx.offered.made_here();
                 Strip::new()
             });
+            strip.running &= strip.buf.len() == ch;
             if strip.buf.len() != ch || strip.buf.first().map_or(0, Vec::len) != mb {
                 if let Some(mut room) = cx.offered.width(t.id, ch) {
                     strip.move_to(&mut room);
@@ -814,6 +818,10 @@ impl MixEngine {
                         let old = slot.take();
                         cx.retire(old);
                         *slot = cx.make(t.id, idx, i, ch);
+                        // Put in while the track plays, it glides in from its defaults.
+                        if let Some(p) = slot.as_mut() {
+                            p.starting = !strip.running;
+                        }
                     }
                     None => {
                         let old = slot.take();
@@ -832,6 +840,8 @@ impl MixEngine {
             {
                 let old = strip.instrument.take();
                 cx.retire(old);
+                // Unlike an insert it starts with its settings also while the track plays: nothing of it
+                // sounded yet, so there is no level to step from.
                 strip.instrument = want.and_then(|i| cx.make(t.id, INSTRUMENT_SLOT, i, ich));
                 strip.sample = None;
                 // The notes sounding went with the old instance: the new one is struck with the
@@ -1002,6 +1012,11 @@ impl MixEngine {
         self.order = order;
         self.render_masters(s, blk);
         self.write_output(s, blk, out);
+        // From here on, settings glide. Also those of a bypassed plugin, which had no part in this block.
+        for st in self.strips.values_mut() {
+            st.running = true;
+            st.plugins.iter_mut().flatten().chain(&mut st.instrument).for_each(|p| p.starting = false);
+        }
         // A reverb on an aux or a master rings on after the auditioned track itself is silent.
         if self.auditioning() {
             let peak = strip::loudest(&self.main, frames).max(strip::loudest(&self.physical, frames));

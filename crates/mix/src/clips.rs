@@ -18,6 +18,8 @@ pub(crate) struct ClipFx {
     fed: Option<Samples>,
     /// Where the clip lay when it was read last.
     place: Option<Range>,
+    /// Not used since it was made or reset.
+    pub(crate) starting: bool,
 }
 
 /// The longest a clip's effects can read ahead ([`ClipFx::render`]), in seconds: the top of the
@@ -95,7 +97,7 @@ impl std::fmt::Write for Key {
 
 impl ClipFx {
     pub(crate) fn new(sr: f32, ch: usize) -> ClipFx {
-        ClipFx { eq: None, comp: None, gain_db: 0.0, sr, ch, played: false, fed: None, place: None }
+        ClipFx { eq: None, comp: None, gain_db: 0.0, sr, ch, played: false, fed: None, place: None, starting: true }
     }
     /// With the modules asked for made already.
     pub(crate) fn with_modules(sr: f32, ch: usize, (eq, comp): (bool, bool)) -> ClipFx {
@@ -130,11 +132,13 @@ impl ClipFx {
         }
         self.played |= other.played;
         if other.played {
-            (self.fed, self.place) = (other.fed, other.place);
+            (self.fed, self.place, self.starting) = (other.fed, other.place, other.starting);
         }
     }
-    /// Clear filter, detector and lookahead history (transport stop / locate).
+    /// Clear filter, detector and lookahead history and end every glide (transport stop / locate, and once a
+    /// clip that starts has its settings).
     pub(crate) fn reset(&mut self) {
+        self.starting = true;
         if !std::mem::take(&mut self.played) {
             return;
         }
@@ -196,10 +200,6 @@ impl ClipFx {
             }
         }
         changed
-    }
-    /// Whether the EQ or compressor is on: only they carry parameters that settle (a gain does not).
-    pub(crate) fn has_smoothed_modules(&self) -> bool {
-        self.eq.is_some() || self.comp.is_some()
     }
     /// How many samples ahead of what they put out the modules need the clip's audio.
     pub(crate) fn lookahead(&self) -> Samples {
