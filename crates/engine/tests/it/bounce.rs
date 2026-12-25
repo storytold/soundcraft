@@ -1233,7 +1233,7 @@ fn a_bounce_names_the_audio_it_was_rendered_without() {
     assert_eq!(r["missing_audio"], json!([named("Vox"), named("Bass")]), "each file once");
     assert!(r["warning"].as_str().is_some_and(|w| w.contains("Vox take on Vox, Bass take on Bass")), "{r}");
     let r = e.execute("file.bounce_mix", &json!({"path": path, "replace": true, "target_lufs": -14})).unwrap();
-    assert_eq!(r["missing_audio"].as_array().map(Vec::len), Some(2), "a second pass names nothing twice");
+    assert_eq!(r["missing_audio"], json!([named("Vox"), named("Bass")]), "a second pass names nothing twice");
     let r = e.execute("file.bounce_stems", &json!({"dir": dir.path().join("stems")})).unwrap();
     assert_eq!(r["missing_audio"], json!([named("Vox"), named("Bass")]));
 
@@ -1251,10 +1251,19 @@ fn a_bounce_names_the_audio_it_was_rendered_without() {
     let source = e.session().sources[0].id;
     e.execute("mix.insert", &json!({"track": bass.0, "slot": 0, "plugin": "ir_reverb"})).unwrap();
     e.session_mut().track_mut(bass).unwrap().mixer.inserts[0].as_mut().unwrap().sample = Some(source);
-    let r = e.execute("file.bounce_mix", &mix).unwrap();
-    assert_eq!(r["missing_audio"], json!([{"audio": "Vox take", "track": "Bass"}]));
-    e.session_mut().track_mut(bass).unwrap().mixer.inserts[0].as_mut().unwrap().bypass = true;
+    // Its sample isn't heard while the track plays nothing: all its clips are muted.
     assert!(e.execute("file.bounce_mix", &mix).unwrap().get("missing_audio").is_none());
+    for clip in &mut e.session_mut().track_mut(bass).unwrap().playlist_mut().unwrap().clips {
+        clip.muted = false;
+    }
+    let sample = json!({"audio": "Vox take", "track": "Bass"});
+    let r = e.execute("file.bounce_mix", &mix).unwrap();
+    assert_eq!(r["missing_audio"], json!([named("Bass"), sample]), "while the track plays, its sample counts");
+    // Nor in a range without clips of the track.
+    let r = e.execute("file.bounce_mix", &json!({"path": path, "replace": true, "start": 96_000, "end": 144_000})).unwrap();
+    assert!(r.get("missing_audio").is_none(), "{r}");
+    e.session_mut().track_mut(bass).unwrap().mixer.inserts[0].as_mut().unwrap().bypass = true;
+    assert_eq!(e.execute("file.bounce_mix", &mix).unwrap()["missing_audio"], json!([named("Bass")]));
 }
 
 /// A session copied without its audio can miss hundreds of files: the sentence stays short, the list doesn't.

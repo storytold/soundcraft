@@ -67,8 +67,11 @@ pub(crate) fn missing_audio(s: &Session, heard: &HashSet<TrackId>, range: Range)
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for t in s.tracks.iter().filter(|t| heard.contains(&t.id)) {
-        let samples = crate::track_plugins(t).filter(|plugin| plugin.active && !plugin.bypass).filter_map(|plugin| plugin.sample);
-        let clips = t.clips().iter().filter(|c| !c.muted && c.range().overlaps(&range)).filter_map(Clip::source);
+        let plays = |c: &&Clip| !c.muted && c.range().overlaps(&range);
+        // A plugin's sample is heard only while its track plays something; a track without a playlist is fed by others.
+        let sounding = !t.kind.has_playlist() || t.clips().iter().any(|c| plays(&c));
+        let samples = crate::track_plugins(t).filter(|plugin| sounding && plugin.active && !plugin.bypass).filter_map(|plugin| plugin.sample);
+        let clips = t.clips().iter().filter(plays).filter_map(Clip::source);
         for source in clips.chain(samples).filter(|source| s.pool.get(*source).is_none()) {
             let place = (t.id, source);
             if seen.insert(place) {
