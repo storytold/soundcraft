@@ -10,8 +10,8 @@
 //!   (0..2, default 1) scales the output. `reset` leaves the note sounding.
 //!   No fixture activates at a sample rate above 768 kHz.
 //!
-//! - `org.soundcraft.test.wide16`, `.wide17ports`, `.wide65ch`: effects advertising wide layouts
-//!   (16 ports of 64 channels, 17 ports of 2 channels, one port of 65 channels per direction).
+//! - `org.soundcraft.test.wide16`, `.wide49ports`, `.wide65ports`, `.wide65ch`: effects advertising
+//!   wide layouts (16 ports of 64 channels, 49 and 65 ports of 2 channels, one port of 65 channels per direction).
 //!   `process` writes 1.0 into every output channel it was given when the host's buffers match the
 //!   advertised layout (2.0 once the host set the offline render mode through `clap.render`), -1.0
 //!   when they do not.
@@ -29,18 +29,18 @@ use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::*;
 use clap_sys::ext::audio_ports::*;
 use clap_sys::ext::gui::*;
-use clap_sys::ext::state::*;
-use clap_sys::stream::*;
 use clap_sys::ext::latency::*;
 use clap_sys::ext::log::*;
 use clap_sys::ext::note_ports::*;
 use clap_sys::ext::params::*;
 use clap_sys::ext::render::*;
+use clap_sys::ext::state::*;
 use clap_sys::factory::plugin_factory::*;
 use clap_sys::host::clap_host;
 use clap_sys::id::clap_id;
 use clap_sys::plugin::*;
 use clap_sys::process::*;
+use clap_sys::stream::*;
 use clap_sys::version::CLAP_VERSION;
 use std::ffi::{CStr, c_char, c_void};
 
@@ -68,7 +68,8 @@ const fn wide_desc(id: &'static CStr, name: &'static CStr) -> clap_plugin_descri
 }
 
 static WIDE16_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide16", c"Fixture Wide 16x64");
-static WIDE17_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide17ports", c"Fixture Wide 17 ports");
+static WIDE49_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide49ports", c"Fixture Wide 49 ports");
+static WIDE65P_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide65ports", c"Fixture Wide 65 ports");
 static WIDE65_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide65ch", c"Fixture Wide 65 channels");
 
 static MONO_IN_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.mono_in", c"Fixture Mono In");
@@ -140,6 +141,8 @@ struct Fx {
     gui_created: bool,
     /// The thread that created the GUI (the host's main thread).
     gui_thread: Option<std::thread::ThreadId>,
+    /// The thread that made it, which must also destroy it.
+    made_on: std::thread::ThreadId,
     gui_visible: bool,
     gui_edit_pending: bool,
     /// `clap.render` set the offline mode (wide fixtures only).
@@ -174,6 +177,11 @@ unsafe extern "C" fn destroy(p: *const clap_plugin) {
     // A host destroying the plugin off the GUI's thread can't destroy the GUI there (clap.gui is
     // main-thread only), so it may leave it; on the GUI's thread it must destroy it first.
     assert!(!f.gui_created || f.gui_thread != Some(std::thread::current().id()), "plugin destroyed with its GUI alive");
+    let here = if f.made_on == std::thread::current().id() { c"destroyed on its own thread" } else { c"destroyed on another thread" };
+    let log = unsafe { ((*f.host).get_extension.unwrap())(f.host, CLAP_EXT_LOG.as_ptr()) } as *const clap_host_log;
+    if let Some(l) = unsafe { log.as_ref() }.and_then(|l| l.log) {
+        unsafe { l(f.host, CLAP_LOG_INFO, here.as_ptr()) };
+    }
     let data = unsafe { (*p).plugin_data } as *mut Fx;
     drop(unsafe { Box::from_raw(data) });
     #[cfg(windows)]
@@ -251,9 +259,7 @@ fn apply(f: &mut Fx, h: &clap_event_header) {
 
 /// Fill every output channel with `fit` when all ports have the wide layout, else -1.0.
 unsafe fn fill_wide(pr: &clap_process, ports: u32, channels: u32, n: usize, fit: f32) {
-    let fits = |bufs: *const clap_audio_buffer, n: u32| {
-        n == ports && (0..n as usize).all(|i| unsafe { &*bufs.add(i) }.channel_count == channels)
-    };
+    let fits = |bufs: *const clap_audio_buffer, n: u32| n == ports && (0..n as usize).all(|i| unsafe { &*bufs.add(i) }.channel_count == channels);
     let ok = fits(pr.audio_inputs, pr.audio_inputs_count) && fits(pr.audio_outputs, pr.audio_outputs_count);
     if pr.audio_outputs_count > 0 {
         let out = unsafe { &*pr.audio_outputs };
@@ -596,6 +602,8 @@ unsafe extern "C" fn gui_suggest_title(p: *const clap_plugin, title: *const c_ch
 unsafe extern "C" fn gui_show(p: *const clap_plugin) -> bool {
     let f = unsafe { fx(p) };
     assert!(f.gui_created, "show without create");
+    // A real plugin may start its editor's thread here, and lose the first one to a second call.
+    assert!(!f.gui_visible, "shown while it's already on screen");
     f.gui_visible = true;
     f.gui_edit_pending = true;
     // Exercise the host GUI extension.
@@ -603,12 +611,15 @@ unsafe extern "C" fn gui_show(p: *const clap_plugin) -> bool {
     let hg = unsafe { (host.get_extension.unwrap())(f.host, CLAP_EXT_GUI.as_ptr()) } as *const clap_host_gui;
     let hg = unsafe { hg.as_ref() }.expect("host gui extension");
     assert!(unsafe { (hg.request_resize.unwrap())(f.host, 300, 200) });
+    assert!(unsafe { (hg.request_show.unwrap())(f.host) });
     true
 }
 
 unsafe extern "C" fn gui_hide(p: *const clap_plugin) -> bool {
-    unsafe { fx(p) }.gui_visible = false;
-    true
+    let f = unsafe { fx(p) };
+    // At full gain it declines, and stays on screen.
+    f.gui_visible = f.gain == 2.0;
+    !f.gui_visible
 }
 
 static GUI: clap_plugin_gui = clap_plugin_gui {
@@ -680,7 +691,7 @@ unsafe extern "C" fn on_main_thread(p: *const clap_plugin) {
 // ---- factory + entry ----
 
 unsafe extern "C" fn factory_count(_f: *const clap_plugin_factory) -> u32 {
-    8
+    9
 }
 
 unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
@@ -688,11 +699,12 @@ unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *co
         0 => &GAIN_DESC,
         1 => &SYNTH_DESC,
         2 => &WIDE16_DESC,
-        3 => &WIDE17_DESC,
+        3 => &WIDE65P_DESC,
         4 => &WIDE65_DESC,
         5 => &MONO_IN_DESC,
         6 => &MENU_ISOLATION_A_DESC,
         7 => &MENU_ISOLATION_B_DESC,
+        8 => &WIDE49_DESC,
         _ => std::ptr::null(),
     }
 }
@@ -709,8 +721,10 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         (&MENU_ISOLATION_B_DESC as *const _, true, None)
     } else if id == c"org.soundcraft.test.wide16" {
         (&WIDE16_DESC as *const _, false, Some((16, 64)))
-    } else if id == c"org.soundcraft.test.wide17ports" {
-        (&WIDE17_DESC as *const _, false, Some((17, 2)))
+    } else if id == c"org.soundcraft.test.wide49ports" {
+        (&WIDE49_DESC as *const _, false, Some((49, 2)))
+    } else if id == c"org.soundcraft.test.wide65ports" {
+        (&WIDE65P_DESC as *const _, false, Some((65, 2)))
     } else if id == c"org.soundcraft.test.wide65ch" {
         (&WIDE65_DESC as *const _, false, Some((1, 65)))
     } else if id == c"org.soundcraft.test.mono_in" {
@@ -747,6 +761,7 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         processing: false,
         gui_created: false,
         gui_thread: None,
+        made_on: std::thread::current().id(),
         gui_visible: false,
         gui_edit_pending: false,
         offline: false,
@@ -787,7 +802,20 @@ mod window {
     #[link(name = "user32")]
     unsafe extern "system" {
         #[rustfmt::skip]
-        fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: Handle, menu: Handle, instance: Handle, param: Handle) -> Handle;
+        fn CreateWindowExW(
+            ex: u32,
+            class: *const u16,
+            title: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: Handle,
+            menu: Handle,
+            instance: Handle,
+            param: Handle,
+        ) -> Handle;
         fn CallWindowProcW(old: isize, window: Handle, message: u32, w: usize, l: isize) -> isize;
         fn SetWindowLongPtrW(window: Handle, index: i32, value: isize) -> isize;
         fn PostMessageW(window: Handle, message: u32, w: usize, l: isize) -> i32;

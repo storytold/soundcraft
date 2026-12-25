@@ -61,9 +61,9 @@ struct Queued {
     params: Value,
     roots: Option<Roots>,
     /// The document (`SoundApp::doc_epoch`) the import is for: the one a movie was chosen in, or the one a file was
-    /// aimed at a place in (a track it was dropped on). It is dropped rather than placed in a session opened
-    /// meanwhile, whose tracks can have the same ids. `None` goes to whichever session is open, as a picked audio
-    /// file always did.
+    /// aimed at a place in (a track it was dropped on) or waited for to open. It is dropped rather than placed in a
+    /// session opened meanwhile, whose tracks can have the same ids. `None` goes to whichever session is open, as a
+    /// picked audio file always did.
     doc: Option<u64>,
     /// The file's audio, when it was decoded already (while it hovered) but an earlier import was still running or
     /// waiting: it is placed in its turn, without reading the file again.
@@ -203,6 +203,18 @@ impl Imports {
             return true;
         }
         !self.queue.is_empty()
+    }
+
+    /// How many files wait their turn.
+    pub(crate) fn waiting(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Aims the files queued after the first `from` at the document `doc`.
+    pub(crate) fn aim_from(&mut self, from: usize, doc: u64) {
+        for job in self.queue.iter_mut().skip(from) {
+            job.doc = Some(doc);
+        }
     }
 
     /// Whether writing `destination` could meet an import: a file the running or a waiting one
@@ -362,6 +374,10 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     if app.bounce.is_some() {
         return;
     }
+    // What finishes now belongs to the session about to open, not the one it replaces.
+    if app.opening.pending() {
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         finish(app);
@@ -470,7 +486,7 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
         // No thread to spare. A movie is read on a worker or not at all: decoding its soundtrack here would hold
         // the window up.
         Err(why) if kind == Kind::Movie => {
-            app.ui.status = crate::localized_format!("{name}: could not start reading it ({why})", name = name, why = why);
+            app.ui.say(crate::localized_format!("{name}: could not start reading it ({why})", name = name, why = why));
         }
         // An audio file is imported the old way rather than not at all.
         Err(_) => {
@@ -521,7 +537,7 @@ fn finish(app: &mut SoundApp) {
         // With a movie handed over, the command places that one or none: it reads no file on this thread.
         Ok(Ready::Movie(movie)) => app.engine.offer_movie(*movie),
         Err(e) => {
-            app.ui.status = e;
+            app.ui.say(crate::localization::error_text(&e));
             return;
         }
     }
@@ -552,8 +568,7 @@ fn read_again(app: &mut SoundApp, mut job: Queued, name: &str) {
         app.ui.status = crate::localized_format!("{name}: the file changed while it was read. Reading it again.", name = name);
         app.imports.queue.push_front(job);
     } else {
-        app.ui.status =
-            crate::localized_format!("{name}: the file kept changing while it was read. Import it again when it is complete.", name = name);
+        app.ui.say(crate::localized_format!("{name}: the file kept changing while it was read. Import it again when it is complete.", name = name));
     }
 }
 
@@ -916,6 +931,18 @@ mod tests {
         assert!(app.imports.label().is_some_and(|(name, _)| name == "next-status.wav"), "the second import never started");
         assert!(!app.ui.status.is_empty() && !app.ui.status.starts_with("Importing"), "the failure was overwritten: {}", app.ui.status);
         settle(&mut app, &ctx);
+    }
+
+    #[test]
+    fn a_file_without_audio_is_reported_in_the_language_of_the_window() {
+        let _language = crate::localization::enter(crate::localization::Language::Spanish);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let path = tone_wav("sin-nada.wav");
+        let nothing = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![Vec::new()] };
+        std::fs::write(&path, craft_audio::encode(&nothing, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+        start(&mut app, json!({"path": path}));
+        settle(&mut app, &egui::Context::default());
+        assert_eq!((app.ui.status.as_str(), app.ui.announcement.as_str()), ("sin-nada.wav: sin audio", "sin-nada.wav: sin audio"));
     }
 
     fn movie(name: &str, bytes: Vec<u8>) -> String {
