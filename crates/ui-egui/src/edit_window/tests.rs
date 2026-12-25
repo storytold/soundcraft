@@ -8789,3 +8789,34 @@ fn undo_while_a_tempo_change_is_held_ends_the_drag() {
     assert_eq!(tempos(&h.state().engine), before, "the drag is over");
     assert!(!h.state().ui.status.contains("tempo_move"), "{}", h.state().ui.status);
 }
+
+/// AppKit may keep the mouse-up of a press that became a window move. The framework, installed as the app installs it,
+/// asks the system which buttons are down and ends the press in the next frame. `install_headless` asks nobody.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_press_on_the_status_bar_ends_without_a_mouse_up() {
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let setup = |ctx: &egui::Context| crate::framework::install(ctx, false).unwrap();
+    let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_context_setup(setup).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    let bar = pos2(400.0, 900.0 - 11.0);
+    let press = egui::Event::PointerButton { pos: bar, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    let mut held = Vec::new();
+    // The pointer comes, presses and moves on: no release is ever sent.
+    for event in [egui::Event::PointerMoved(bar), press, egui::Event::PointerMoved(bar + vec2(1.0, 0.0))] {
+        let (ctx, mut raw) = (h.ctx.clone(), std::mem::take(h.input_mut()));
+        raw.events.push(event);
+        h.state_mut().raw_input_hook(&ctx, &mut raw);
+        h.state_mut().before_input(&ctx, &raw);
+        *h.input_mut() = raw;
+        h.step();
+        held.push(ctx.input(|i| i.pointer.primary_down()));
+    }
+    assert_eq!(held, [false, true, false], "the button is down for the frame of the press only");
+}
