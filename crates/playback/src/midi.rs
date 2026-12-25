@@ -627,6 +627,10 @@ pub struct MidiInputs {
     backend: backend::Backend,
     /// A given list of port names stands in for the system's (see [`MidiInputs::with_port_names`]).
     stand_in: Option<Vec<String>>,
+    /// The ports of the last scan that answered, which the next one that answers is compared with
+    /// for [`MidiInputs::take_news`]: a failed scan lists none, and must not hide a device that went
+    /// away during it.
+    followed: Vec<MidiPort>,
     /// Ports that went away while open and have not come back, by name.
     missing: Vec<String>,
     /// What changed since [`MidiInputs::take_news`] was last called.
@@ -643,6 +647,7 @@ impl MidiInputs {
             error: None,
             backend: backend::Backend::default(),
             stand_in: None,
+            followed: Vec::new(),
             missing: Vec::new(),
             news: PortNews::default(),
         };
@@ -662,6 +667,7 @@ impl MidiInputs {
             error: None,
             backend: backend::Backend::default(),
             stand_in: Some(names),
+            followed: Vec::new(),
             missing: Vec::new(),
             news: PortNews::default(),
         };
@@ -721,11 +727,18 @@ impl MidiInputs {
                 .collect()),
             None => self.backend.sync(&self.disabled, &self.feed),
         };
+        self.take_scan(before, found)
+    }
+
+    /// Take in what a scan `found` (the ports, or why the system's MIDI could not be read), after
+    /// one that found `before`. True when the list changed.
+    fn take_scan(&mut self, before: Vec<MidiPort>, found: Result<Vec<MidiPort>, String>) -> bool {
         match found {
             Ok(ports) => {
                 self.ports = ports;
                 self.error = None;
-                self.follow_devices(&before);
+                let followed = std::mem::replace(&mut self.followed, self.ports.clone());
+                self.follow_devices(&followed);
             }
             Err(e) => {
                 if self.error.as_deref() != Some(e.as_str()) {
@@ -748,7 +761,7 @@ impl MidiInputs {
         std::mem::take(&mut self.news)
     }
 
-    /// Note which ports went away since the scan that found `before`, and which of the ports that
+    /// Note which ports went away since the scan that answered with `before`, and which of the ports that
     /// went away earlier are back. A port that is still listed did not go away, whether or not it
     /// is open: switched off by the user, or failing to open (that is said where it fails).
     fn follow_devices(&mut self, before: &[MidiPort]) {
@@ -1190,6 +1203,24 @@ mod tests {
         m.set_port_names(names(&["Pad", "Drums"]));
         m.rescan();
         assert!(m.take_news().is_empty());
+    }
+
+    /// The system's MIDI fails to answer for a while (the list is then empty): a device that went
+    /// away meanwhile is still news on the next scan that answers, and so is its return.
+    #[test]
+    fn a_device_that_goes_away_during_a_failed_scan_is_still_news() {
+        let names = |list: &[&str]| list.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
+        let mut m = MidiInputs::with_port_names(Vec::new(), names(&["Keys", "Pad"]));
+        let before = std::mem::take(&mut m.ports);
+        m.take_scan(before, Err("the MIDI service failed".into()));
+        assert!(m.ports().is_empty() && m.error().is_some(), "a failed scan lists nothing, as before");
+        assert!(m.take_news().is_empty(), "a failed scan is not news about devices");
+        m.set_port_names(names(&["Pad"]));
+        m.rescan();
+        assert_eq!(m.take_news(), PortNews { gone: names(&["Keys"]), back: Vec::new() });
+        m.set_port_names(names(&["Pad", "Keys"]));
+        m.rescan();
+        assert_eq!(m.take_news(), PortNews { gone: Vec::new(), back: names(&["Keys"]) });
     }
 
     #[test]
