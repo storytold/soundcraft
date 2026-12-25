@@ -187,3 +187,125 @@ fn a_preset_can_be_named_with_the_mouse() {
     h.run_steps(3);
     assert!(h.query_by_label("Preset name").is_none(), "so does picking one");
 }
+
+/// Selects a clip in the Edit window, with Trim in the first insert, and presets kept in `dir`.
+fn app_with_a_selected_clip(dir: &std::path::Path) -> SoundApp {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.preset_dir = Some(dir.to_path_buf());
+    app.run("mix.insert", json!({"track": "Kick", "slot": 0, "plugin": "trim"})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": 0, "end": 48_000 * 600})).unwrap();
+    app
+}
+
+fn kick_clips(h: &Harness<'_, SoundApp>) -> usize {
+    h.state().engine.session().track_by_name("Kick").and_then(|t| t.playlist()).map_or(0, |p| p.clips.len())
+}
+
+/// Selects what the focused field holds and types `name` over it, or clears it.
+fn retype(h: &mut Harness<'_, SoundApp>, name: &str) {
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    if name.is_empty() {
+        h.key_press(Key::Backspace);
+    } else {
+        h.event(egui::Event::Text(name.into()));
+    }
+    h.run_steps(3);
+}
+
+/// Enter saves the name typed in the Presets menu. A name that can't be saved keeps the menu and its field, so Delete
+/// goes on editing the name and never reaches the clips selected behind it.
+#[test]
+fn enter_saves_a_presets_name_and_delete_stays_with_a_refused_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_with_a_selected_clip(dir.path());
+    let track = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.ui.plugin_windows.push((track, 0));
+    let mut h = crate::plugin_browser::harness(app);
+    let clips = kick_clips(&h);
+    assert!(clips > 0);
+    let preset = |h: &Harness<'_, SoundApp>| h.state().engine.session().track(track).unwrap().mixer.inserts[0].as_ref().unwrap().preset.clone();
+    let named = |h: &mut Harness<'_, SoundApp>, name: &str| {
+        h.get_by_label("Presets v").click();
+        h.run_steps(3);
+        h.get_by_label("Preset name").click();
+        h.run_steps(3);
+        retype(h, name);
+        h.key_press(Key::Enter);
+        h.run_steps(4);
+    };
+    named(&mut h, "Soft");
+    assert_eq!(preset(&h), "Soft");
+    assert!(h.query_by_label("Preset name").is_none(), "Enter closes the menu as Save does");
+
+    // A folder in the preset's place: the name can't be saved.
+    let folder = std::fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap().path();
+    std::fs::create_dir(folder.join("Taken.json")).unwrap();
+    named(&mut h, "Taken");
+    assert_eq!(preset(&h), "Soft");
+    assert!(h.get_by_label("Preset name").is_focused(), "the field keeps the keys");
+    h.key_press(Key::Delete);
+    h.run_steps(3);
+    assert_eq!(kick_clips(&h), clips, "the selected clips stay");
+}
+
+/// The Plugin Browser's two name fields: Enter does what the button beside them does, an emptied name stays empty, and
+/// a menu left without saving or renaming starts over when it opens again.
+#[test]
+fn the_browsers_preset_names_start_over_and_take_enter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_with_a_selected_clip(dir.path());
+    app.run("window.plugin_browser", json!({})).unwrap();
+    app.plugin_browser.side = soundcraft_ui_egui::plugin_browser::Side::All;
+    let mut h = crate::plugin_browser::harness(app);
+    let clips = kick_clips(&h);
+    h.event(egui::Event::Text("trim".into()));
+    h.run_steps(3);
+    h.key_press(Key::ArrowDown);
+    h.run_steps(4);
+    let value = |h: &Harness<'_, SoundApp>, field: &str| h.get_by_label(field).value().unwrap_or_default();
+    let reach = |h: &mut Harness<'_, SoundApp>, field: &str| {
+        h.get_by_label(field).click();
+        h.run_steps(3);
+    };
+
+    h.get_by_label("Save current").click();
+    h.run_steps(3);
+    let offered = value(&h, "Preset name");
+    assert!(!offered.is_empty());
+    reach(&mut h, "Preset name");
+    retype(&mut h, "");
+    assert_eq!(value(&h, "Preset name"), "", "an emptied name stays empty");
+    retype(&mut h, "Given up");
+    h.get_by_label("Save current").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Preset name").is_none());
+    h.get_by_label("Save current").click();
+    h.run_steps(3);
+    assert_eq!(value(&h, "Preset name"), offered, "the name given up doesn't come back");
+    reach(&mut h, "Preset name");
+    retype(&mut h, "Soft");
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+    assert!(h.query_by_label("Preset name").is_none(), "Enter saves and closes");
+
+    h.get_by_label("Soft, preset").click_secondary();
+    h.run_steps(3);
+    reach(&mut h, "New name");
+    retype(&mut h, "Given up");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    if h.query_by_label("New name").is_some() {
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+    }
+    assert!(h.query_by_label("New name").is_none());
+    h.get_by_label("Soft, preset").click_secondary();
+    h.run_steps(3);
+    assert_eq!(value(&h, "New name"), "Soft", "the rename given up doesn't come back");
+    reach(&mut h, "New name");
+    retype(&mut h, "Softer");
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+    assert!(h.query_by_label("Softer, preset").is_some() && h.query_by_label("Soft, preset").is_none(), "Enter renames");
+    assert_eq!(kick_clips(&h), clips);
+}

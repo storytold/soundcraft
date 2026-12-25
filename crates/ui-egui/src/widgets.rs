@@ -1669,6 +1669,11 @@ pub fn menu_with_a_field() -> egui::containers::menu::MenuConfig {
     egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 }
 
+/// Whether Enter ended the typing in `field` this pass: it does what the button beside the field does.
+pub(crate) fn entered(field: &egui::Response) -> bool {
+    field.lost_focus() && field.ctx.input(|i| i.key_pressed(egui::Key::Enter))
+}
+
 /// Whether `id` is a widget of the menu on `layer`, or of a submenu that menu (or one of its submenus) opened.
 fn in_menu(ctx: &egui::Context, layer: egui::LayerId, id: egui::Id) -> bool {
     ctx.viewport(|v| {

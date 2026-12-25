@@ -178,9 +178,10 @@ pub struct PluginBrowser {
     recount: Option<Vec<String>>,
     /// The lines the list drew last frame, so the keyboard scrolls only to a line out of view.
     shown: std::ops::Range<usize>,
-    /// The name typed for a preset being saved or renamed (and the preset being renamed).
+    /// The name typed for a preset being saved or renamed.
     preset_name: String,
-    renaming: Option<String>,
+    /// Which menu the name is typed in: the preset it renames (`None` in Save current), and the last pass that drew it.
+    naming: Option<(Option<String>, u64)>,
     /// The read roots the last read ran under (`None` with no roots in force), which decide which preset folders were in
     /// reach: the first read under other roots (leaving them, entering them, or another set) reads again, so the list
     /// shows what the caller in force may see.
@@ -209,6 +210,16 @@ pub enum Target {
 }
 
 impl PluginBrowser {
+    /// Called by a menu with a name field in every pass that draws it: a menu that has just opened starts from `name`,
+    /// and one that stays open keeps what is typed, also nothing.
+    fn name_from(&mut self, renames: Option<&str>, pass: u64, name: impl FnOnce() -> String) {
+        let open = self.naming.as_ref().is_some_and(|(of, drawn)| of.as_deref() == renames && drawn + 1 >= pass);
+        if !open {
+            self.preset_name = name();
+        }
+        self.naming = Some((renames.map(str::to_string), pass));
+    }
+
     /// Whether what was said last is a running scan's progress.
     fn says_progress(&self) -> bool {
         self.scan.running && self.note == self.scan_progress_said
@@ -1357,15 +1368,13 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
                 let b = &mut app.plugin_browser;
                 let button = egui::containers::menu::MenuButton::new(crate::localization::text("Save current"));
                 let (button, _) = button.config(crate::widgets::menu_with_a_field()).ui(ui, |ui| {
-                    if b.preset_name.is_empty() || b.renaming.is_some() {
-                        b.renaming = None;
-                        b.preset_name = crate::localized_format!("{plugin} preset", plugin = p.name);
-                    }
-                    crate::widgets::named_text_field(
+                    b.name_from(None, ui.ctx().cumulative_pass_nr(), || crate::localized_format!("{plugin} preset", plugin = p.name));
+                    let field = crate::widgets::named_text_field(
                         ui.add(egui::TextEdit::singleline(&mut b.preset_name).desired_width(160.0)),
                         crate::localization::text("Preset name"),
                     );
-                    if ui.button(crate::localization::text("Save")).clicked() {
+                    let enter = crate::widgets::entered(&field);
+                    if ui.button(crate::localization::text("Save")).clicked() || enter {
                         asks.push(Ask::SavePreset(at, b.preset_name.clone()));
                         ui.close();
                     }
@@ -1401,15 +1410,13 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
                 let menu = egui::Popup::context_menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
                 menu.show(|ui| {
                     let b = &mut app.plugin_browser;
-                    if b.renaming.as_deref() != Some(name) {
-                        b.renaming = Some(name.to_string());
-                        b.preset_name = name.to_string();
-                    }
-                    crate::widgets::named_text_field(
+                    b.name_from(Some(name), ui.ctx().cumulative_pass_nr(), || name.to_string());
+                    let field = crate::widgets::named_text_field(
                         ui.add(egui::TextEdit::singleline(&mut b.preset_name).desired_width(160.0)),
                         crate::localization::text("New name"),
                     );
-                    if ui.button(crate::localization::text("Rename")).clicked() {
+                    let enter = crate::widgets::entered(&field);
+                    if ui.button(crate::localization::text("Rename")).clicked() || enter {
                         asks.push(Ask::RenamePreset(at, name.to_string(), b.preset_name.clone()));
                         ui.close();
                     }
@@ -1490,7 +1497,6 @@ fn act(app: &mut SoundApp, ask: Ask) {
             let Some(p) = plugins.get(i) else { return };
             app.plugin_browser.note =
                 save_current(app, p, &name).unwrap_or_else(|e| crate::localized_format!("Could not save the preset: {e}", e = e));
-            app.plugin_browser.preset_name.clear();
             app.plugin_browser.stale = true;
         }
         Ask::RenamePreset(i, from, to) => {
@@ -1518,8 +1524,6 @@ fn act(app: &mut SoundApp, ask: Ask) {
             if done.is_ok() && ours && app.plugin_browser.selected_preset.as_deref() == Some(from.as_str()) {
                 app.plugin_browser.selected_preset = Some(to);
             }
-            app.plugin_browser.renaming = None;
-            app.plugin_browser.preset_name.clear();
             app.plugin_browser.stale = true;
         }
         Ask::DeletePreset(i, name) => {
@@ -1537,7 +1541,6 @@ fn act(app: &mut SoundApp, ask: Ask) {
             if done.is_ok() && ours && app.plugin_browser.selected_preset.as_deref() == Some(name.as_str()) {
                 app.plugin_browser.selected_preset = None;
             }
-            app.plugin_browser.renaming = None;
             app.plugin_browser.stale = true;
         }
     }

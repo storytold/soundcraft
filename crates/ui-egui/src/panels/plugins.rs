@@ -809,11 +809,12 @@ fn preset_menu(
     let key = egui::Id::unique(("preset_name", tid.0, slot));
     let mut name: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| format!("{} preset", info.name));
     ui.horizontal(|ui| {
-        crate::widgets::named_text_field(
+        let field = crate::widgets::named_text_field(
             ui.add(egui::TextEdit::singleline(&mut name).desired_width(140.0)),
             crate::localization::text("Preset name"),
         );
-        if ui.button(crate::localization::text("Save")).clicked() {
+        let enter = crate::widgets::entered(&field);
+        if ui.button(crate::localization::text("Save")).clicked() || enter {
             let body = json!({"format": "soundcraft-plugin-preset", "plugin": info.id, "params": ins.params});
             let saved = save_preset_as(&dir, &name, &body);
             app.ui.status = match &saved {
@@ -827,6 +828,9 @@ fn preset_menu(
                 // The open pickers (Browser, Slot panel) list the new preset too.
                 app.plugin_browser.stale = true;
                 ui.close();
+            } else {
+                // The menu stays open for another name, and the keys stay with it.
+                field.request_focus();
             }
         }
     });
