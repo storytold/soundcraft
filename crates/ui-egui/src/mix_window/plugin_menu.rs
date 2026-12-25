@@ -414,8 +414,10 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
     };
     ui.close();
     let picked = plugin.to_string();
-    let pick = move |app: &mut SoundApp| insert_picked(app, id, slot, &picked, tracks);
-    app.pick_tried(plugin, Some((id, slot)), pick);
+    match tracks {
+        None => app.pick_tried(plugin, Some((id, slot)), move |app| insert_picked(app, id, slot, &picked, None)),
+        Some(tracks) => app.pick_tried_on(plugin, (id, slot), tracks, move |app, tracks| insert_picked(app, id, slot, &picked, Some(tracks))),
+    }
 }
 
 /// Carries out [`pick_insert`]: `tracks` when it goes on more than the slot's own.
@@ -426,9 +428,7 @@ fn insert_picked(app: &mut SoundApp, id: TrackId, slot: usize, plugin: &str, tra
             Ok(_) => app.defer_open((id, slot), true, false),
             Err(e) => app.ui.status = crate::localization::error_text(&e),
         },
-        Some(mut tracks) => {
-            // Without those deleted meanwhile.
-            tracks.retain(|t| app.engine.session().track(*t).is_some());
+        Some(tracks) => {
             let tracks: Vec<u64> = tracks.iter().map(|t| t.0).collect();
             match app.run("mix.insert", json!({"tracks": tracks, "slot": slot, "plugin": plugin})) {
                 Ok(r) => {

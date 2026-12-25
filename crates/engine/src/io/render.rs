@@ -14,6 +14,9 @@ pub struct MissingPlugin {
     pub plugin: String,
     pub track: String,
     pub reason: String,
+    /// Tells two of the same name apart.
+    #[serde(skip)]
+    pub place: (TrackId, usize),
 }
 
 /// Adds the plugins in `slots` of `s` to `missing`, each once.
@@ -26,6 +29,7 @@ pub(crate) fn note_missing_plugins(missing: &mut Vec<MissingPlugin>, s: &Session
             plugin: crate::cmd::hosted_plugin_name(&insert.plugin),
             track: t.name.clone(),
             reason: crate::cmd::no_plugin(&insert.plugin),
+            place: (*track, *slot),
         };
         if !missing.contains(&one) {
             missing.push(one);

@@ -1226,6 +1226,14 @@ fn a_render_says_which_plugins_could_not_be_loaded() {
         assert!(reply["warning"].as_str().is_some_and(|w| w.contains("clap:test.gone on Vox")), "{command}: {reply}");
     }
     assert!(e.undo(), "Commit");
+    let inserts = &mut e.session_mut().track_mut(track).unwrap().mixer.inserts;
+    inserts[1] = inserts[0].clone();
+    for (command, params) in &commands {
+        let reply = e.execute(command, params).unwrap();
+        assert_eq!(reply["missing_plugins"].as_array().map(Vec::len), Some(2), "{command}, the same plugin twice: {reply}");
+    }
+    assert!(e.undo(), "Commit");
+    e.session_mut().track_mut(track).unwrap().mixer.inserts[1] = None;
     add_overflowing_track(&mut e, "Loud");
     let (bounce, params) = &commands[0];
     let reply = e.execute(bounce, params).unwrap();

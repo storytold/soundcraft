@@ -568,11 +568,16 @@ pub(crate) struct QueuedInstrumentParam {
     pub(crate) generation: u64,
 }
 
+/// The tracks of a pick for several. One that is given another plugin while the pick waits is taken out.
+pub(crate) type PickTracks = std::rc::Rc<std::cell::RefCell<Vec<TrackId>>>;
+
 /// A plugin picked for a slot while a helper process still tries it (`SoundApp::pick_tried`).
 pub(crate) struct WaitingPick {
     pub plugin: String,
     /// The slot it was picked for, and the plugin that held it then.
     pub slot: Option<(TrackId, usize)>,
+    /// The tracks it goes on in that slot, when it was picked for more than the slot's own.
+    pub tracks: Option<PickTracks>,
     pub held: Option<String>,
     /// The state generation of the slot then: another one means that its plugin was replaced, by the same one too.
     pub generation: u64,

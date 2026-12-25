@@ -1,6 +1,6 @@
 use super::{SoundApp, TrackId, Value, json, mix_window};
 use crate::QueuedInstrumentParam;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -280,16 +280,39 @@ impl SoundApp {
     /// Carries out the pick of `plugin` for `slot` (`None` when it goes in no slot named yet): at once, or, when a helper
     /// process has to try the plugin first, once that is done, with the window working meanwhile.
     pub(crate) fn pick_tried(&mut self, plugin: &str, slot: Option<(TrackId, usize)>, run: impl FnOnce(&mut Self) + 'static) {
-        if self.begin_try(plugin, slot) {
+        if self.begin_try(plugin, slot, None) {
             self.queue_pick(plugin, slot, Box::new(run));
         } else {
             run(self);
         }
     }
 
+    /// [`Self::pick_tried`] for `slot` on several tracks: `run` gets those that are still there and still wait for it.
+    pub(crate) fn pick_tried_on(
+        &mut self,
+        plugin: &str,
+        slot: (TrackId, usize),
+        tracks: Vec<TrackId>,
+        run: impl FnOnce(&mut Self, Vec<TrackId>) + 'static,
+    ) {
+        if !self.begin_try(plugin, Some(slot), Some(&tracks)) {
+            return run(self, tracks);
+        }
+        let tracks = Rc::new(RefCell::new(tracks));
+        let left = Rc::clone(&tracks);
+        let run = move |app: &mut Self| {
+            let tracks = left.borrow().clone();
+            run(app, tracks);
+        };
+        self.queue_pick(plugin, Some(slot), Box::new(run));
+        if let Some(pick) = self.waiting_picks.last_mut() {
+            pick.tracks = Some(tracks);
+        }
+    }
+
     /// Whether `plugin` is being tried first: `run` then carries out its pick once that is done.
     pub(crate) fn wait_for_try(&mut self, plugin: &str, slot: Option<(TrackId, usize)>, run: impl FnOnce(&mut Self) + 'static) -> bool {
-        let waits = self.begin_try(plugin, slot);
+        let waits = self.begin_try(plugin, slot, None);
         if waits {
             self.queue_pick(plugin, slot, Box::new(run));
         }
@@ -297,10 +320,18 @@ impl SoundApp {
     }
 
     /// Whether `plugin` is being tried in a helper process, started now when it is due. A pick still waiting for `slot`
-    /// gives way to this one.
-    fn begin_try(&mut self, plugin: &str, slot: Option<(TrackId, usize)>) -> bool {
+    /// gives way to this one, and one for several tracks does on those this one is for (`tracks`, or the slot's own).
+    fn begin_try(&mut self, plugin: &str, slot: Option<(TrackId, usize)>, tracks: Option<&[TrackId]>) -> bool {
         self.waiting_picks.retain(|p| {
-            let stays = slot.is_none() || p.slot != slot;
+            let taken = |t: TrackId, index: usize| slot.is_some_and(|(own, s)| s == index && tracks.map_or(t == own, |tracks| tracks.contains(&t)));
+            let stays = match (&p.tracks, p.slot) {
+                (Some(left), Some((_, index))) => {
+                    left.borrow_mut().retain(|t| !taken(*t, index));
+                    !left.borrow().is_empty()
+                }
+                (None, Some((t, index))) => !taken(t, index),
+                (_, None) => true,
+            };
             if !stays {
                 // What was asked for after it was meant to have it.
                 let _ = p.lost.set(slot_changed_note().to_string());
@@ -316,6 +347,7 @@ impl SoundApp {
         self.waiting_picks.push(crate::WaitingPick {
             plugin: plugin.to_string(),
             slot,
+            tracks: None,
             held,
             generation: slot.map_or(0, |(t, s)| self.engine.state_generation(t, s)),
             roots: soundcraft_engine::file_access::current(),
@@ -445,6 +477,7 @@ impl SoundApp {
         self.waiting_picks.push(crate::WaitingPick {
             plugin,
             slot: None,
+            tracks: None,
             held: None,
             generation: 0,
             roots: soundcraft_engine::file_access::current(),
@@ -549,7 +582,9 @@ impl SoundApp {
     }
 
     pub(crate) fn run_tried_picks(&mut self, waits: impl Fn(&crate::WaitingPick) -> bool) {
-        let (wait, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting_picks).into_iter().partition(|p| waits(p));
+        let epoch = self.doc_epoch;
+        // One of a session that is closed by now is dropped below, without looking its plugin up.
+        let (wait, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting_picks).into_iter().partition(|p| p.epoch == epoch && waits(p));
         self.waiting_picks = wait;
         if ready.is_empty() {
             return;
@@ -568,7 +603,15 @@ impl SoundApp {
                 crate::plugin_windows::slot_plugin(self, (t, s)) != pick.held
                     || (pick.held.is_some() && self.engine.state_generation(t, s) != pick.generation)
             };
-            if pick.slot.is_some_and(changed) {
+            let lost = match &pick.tracks {
+                // It only fills empty slots: a track that got another plugin meanwhile keeps that, and the others get this one.
+                Some(tracks) => {
+                    tracks.borrow_mut().retain(|t| self.engine.session().track(*t).is_some());
+                    tracks.borrow().is_empty()
+                }
+                None => pick.slot.is_some_and(changed),
+            };
+            if lost {
                 outcome = slot_changed_note();
                 self.ui.say(outcome.to_string());
                 let _ = pick.lost.set(outcome.to_string());
@@ -585,9 +628,11 @@ impl SoundApp {
                 None => soundcraft_engine::file_access::unconfined(|| (pick.run)(self)),
             }
             let now = self.engine.newest_step();
+            let has = |t: TrackId, slot: usize| crate::plugin_windows::slot_plugin(self, (t, slot)).as_ref() == Some(&pick.plugin);
             // Still missed: not where the slot has that plugin already, or its track was deleted.
-            let missed = pick.slot.is_none_or(|at| {
-                self.engine.session().track(at.0).is_some() && crate::plugin_windows::slot_plugin(self, at).as_ref() != Some(&pick.plugin)
+            let missed = pick.slot.is_none_or(|(t, slot)| match &pick.tracks {
+                Some(tracks) => !tracks.borrow().iter().any(|t| has(*t, slot)),
+                None => self.engine.session().track(t).is_some() && !has(t, slot),
             });
             if asked != now {
                 // For Undo, what was asked for after this pick stays newer than it.
@@ -1021,6 +1066,54 @@ mod tests {
         app.doc_epoch += 1;
         app.run_tried_picks(|_| false);
         assert_eq!(held(&app, 3), None, "another session is open");
+    }
+
+    /// A pick for several tracks goes on those that are still there, and not on one that got another plugin or a later
+    /// pick meanwhile. A bounce behind it isn't refused for that.
+    #[test]
+    fn a_pick_for_several_tracks_goes_on_those_that_are_left() {
+        for change in ["delete", "replace", "pick", "pick for all"] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+            let audio = |t: &&soundcraft_model::Track| t.kind == soundcraft_model::TrackKind::Audio;
+            let tracks: Vec<_> = app.engine.session().tracks.iter().filter(audio).map(|t| t.id).take(3).collect();
+            let (clicked, others) = (tracks[0], &tracks[1..]);
+            let insert = |plugin: &'static str| {
+                move |app: &mut crate::SoundApp, tracks: Vec<soundcraft_model::TrackId>| {
+                    let tracks: Vec<u64> = tracks.iter().map(|t| t.0).collect();
+                    app.run("mix.insert", json!({"tracks": tracks, "slot": 4, "plugin": plugin})).unwrap();
+                }
+            };
+            let queue = |app: &mut crate::SoundApp, plugin: &'static str, slot: Option<_>, tracks: &[soundcraft_model::TrackId]| {
+                let tracks = std::rc::Rc::new(std::cell::RefCell::new(tracks.to_vec()));
+                let (left, run) = (std::rc::Rc::clone(&tracks), insert(plugin));
+                app.queue_pick(plugin, slot, Box::new(move |app| run(app, left.borrow().clone())));
+                app.waiting_picks.last_mut().unwrap().tracks = Some(tracks);
+            };
+            queue(&mut app, "gain", Some((clicked, 4)), &tracks);
+            crate::bounce::start(&mut app, &json!({"path": std::env::temp_dir().join("Several.wav"), "start": 0, "end": 64}));
+            match change {
+                "delete" => drop(app.run("track.delete", json!({"tracks": [clicked.0]})).unwrap()),
+                "replace" => drop(app.run("mix.insert", json!({"track": clicked.0, "slot": 4, "plugin": "chorus"})).unwrap()),
+                "pick" => app.pick_tried("chorus", Some((clicked, 4)), move |app| insert("chorus")(app, vec![clicked])),
+                _ => app.pick_tried_on("chorus", (clicked, 4), tracks.clone(), insert("chorus")),
+            }
+            app.run_tried_picks(|_| false);
+            let held = |t| crate::plugin_windows::slot_plugin(&app, (t, 4));
+            assert_eq!(held(clicked).as_deref(), (change != "delete").then_some("chorus"), "{change}");
+            let expected = if change == "pick for all" { "chorus" } else { "gain" };
+            assert!(others.iter().all(|t| held(*t).as_deref() == Some(expected)), "{change}");
+            assert_eq!(app.bounce.is_some(), change != "pick for all", "{change}: the bounce was for the pick that gave way");
+        }
+    }
+
+    /// A pick made in a session that is closed by now is dropped without looking its plugin up, which could load it.
+    #[test]
+    fn a_pick_of_a_closed_session_isnt_looked_up() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.queue_pick("clap:tried", None, Box::new(|_| panic!("carried out in another session")));
+        app.doc_epoch += 1;
+        app.run_tried_picks(|_| panic!("looked up"));
+        assert!(app.waiting_picks.is_empty());
     }
 
     /// A surround panner in the separate Mix window that keeps the focus after an arrow key holds no pick back. A drag of
