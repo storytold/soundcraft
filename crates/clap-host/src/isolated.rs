@@ -270,7 +270,16 @@ fn write_cache(path: &Path, entries: Vec<CacheEntry>) {
         Ok(t) => t,
         Err(e) => return log::warn!("cannot save the CLAP scan cache: {e}"),
     };
-    let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| craft_atomic::atomic_write(path, text.as_bytes()));
+    let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+        craft_atomic::atomic_write(path, text.as_bytes()).or_else(|e| {
+            // The cache can be made again: a file this account can't write (one left by a run with another account) is
+            // replaced, not kept for good. A folder that can't be written fails the removal too, and keeps its error.
+            if e.kind() != std::io::ErrorKind::PermissionDenied || std::fs::remove_file(path).is_err() {
+                return Err(e);
+            }
+            craft_atomic::atomic_write(path, text.as_bytes())
+        })
+    });
     if let Err(e) = written {
         log::warn!("cannot save the CLAP scan cache {}: {e}", path.display());
     }
@@ -1106,6 +1115,21 @@ mod tests {
         let entry = CacheEntry { path: NativePath("a.clap".into()), stamp: Stamp { size: 1, modified_ns: 2 }, outcome: Outcome::Found(Vec::new()) };
         write_cache(&file, vec![entry]);
         release.join().unwrap();
+        assert_eq!(read_cache(&file).len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A cache this account can't write (left by a run with another account) is replaced, as a plain rename did.
+    #[test]
+    fn a_cache_that_is_read_only_is_replaced() {
+        let d = std::env::temp_dir().join(format!("soundcraft-clap-readonlycache-{}", std::process::id()));
+        let file = d.join("scan.json");
+        write_cache(&file, Vec::new());
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).unwrap();
+        let entry = CacheEntry { path: NativePath("a.clap".into()), stamp: Stamp { size: 1, modified_ns: 2 }, outcome: Outcome::Found(Vec::new()) };
+        write_cache(&file, vec![entry]);
         assert_eq!(read_cache(&file).len(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
