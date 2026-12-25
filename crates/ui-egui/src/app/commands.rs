@@ -358,6 +358,8 @@ impl SoundApp {
                 self.release_autosave_after(id, replacing, keep_take);
                 if id == "app.quit" {
                     self.quit_requested = true;
+                    // Only a quit sent by a request keeps unsaved work: `control` sets this again after.
+                    self.quit_keeps_work = false;
                 }
                 if id == "options.scrolling" {
                     // Re-selecting a scrolling mode resumes the playhead follow.
