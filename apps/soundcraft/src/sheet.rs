@@ -37,6 +37,7 @@ pub fn start_pick(window: Arc<winit::window::Window>, ui: egui::Context) -> Star
         };
         let answer: Answer = match pick {
             Pick::Open(purpose) => open(dialog, &purpose, &[]),
+            Pick::OpenWith(purpose, exts) => open(dialog, &purpose, &exts),
             Pick::OpenMany(purpose) => {
                 let (name, exts) = crate::open_filter(&purpose, &[]);
                 let picked = dialog.add_filter(name, exts).pick_files();

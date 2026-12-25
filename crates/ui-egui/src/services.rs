@@ -6,6 +6,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 pub enum Pick {
     /// The purpose (a command id).
     Open(String),
+    /// Like `Open`, with the caller's own extensions (a plugin preset: they depend on the plugin's format).
+    OpenWith(String, Vec<&'static str>),
     /// Like `Open`, but the user may select several files (Import Audio).
     OpenMany(String),
     /// The purpose and the file to start from.
@@ -83,6 +85,7 @@ impl Services {
         }
         let paths = match &pick {
             Pick::Open(purpose) => self.pick_open.as_ref().and_then(|f| f(purpose, &[])).into_iter().collect(),
+            Pick::OpenWith(purpose, exts) => self.pick_open.as_ref().and_then(|f| f(purpose, exts)).into_iter().collect(),
             Pick::OpenMany(purpose) => self.pick_open_many.as_ref().map(|f| f(purpose)).unwrap_or_default(),
             Pick::Save(purpose, start) => self.pick_save.as_ref().and_then(|f| f(purpose, start)).into_iter().collect(),
             Pick::Folder(start) => self.pick_folder.as_ref().and_then(|f| f(start)).into_iter().collect(),
@@ -188,6 +191,14 @@ mod tests {
         let mut services = Services { pick_folder: Some(Box::new(|_| Some(PathBuf::from("/tmp")))), ..Default::default() };
         services.ask("dir", Pick::Folder(PathBuf::from("/")));
         assert_eq!(services.take("dir"), Some(PathBuf::from("/tmp")));
+    }
+
+    /// A caller's own extensions reach the picker.
+    #[test]
+    fn the_callers_extensions_reach_the_picker() {
+        let mut services = Services { pick_open: Some(Box::new(|_, exts| Some(PathBuf::from(exts.join("+"))))), ..Default::default() };
+        services.ask("preset", Pick::OpenWith("mix.load_plugin_preset".into(), vec!["vstpreset"]));
+        assert_eq!(services.take("preset"), Some(PathBuf::from("vstpreset")));
     }
 
     /// A cancelled or abandoned sheet frees the slot for the next dialog.
