@@ -99,3 +99,42 @@ fn bypass_inserts_reaches_every_slot_five_at_a_time() {
     }
     assert_eq!(bypassed(&app).len(), INSERT_SLOTS);
 }
+
+/// A plugin put in the first free slot, as the Plugin Browser and agents do, opens the section that slot is in.
+#[test]
+fn a_plugin_in_a_hidden_section_shows_that_section() {
+    for window in ["window.mix", "window.edit"] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"name": "Vox"})).unwrap();
+        let vox = app.engine.session().tracks[0].id.0;
+        app.run("track.height", json!({"tracks": [vox], "height": "jumbo"})).unwrap();
+        app.run(window, json!({})).unwrap();
+        if window == "window.edit" {
+            app.run("view.edit_inserts_ae", json!({"value": true})).unwrap();
+        }
+        let mut h = harness(app);
+        for slot in 0..6 {
+            assert_eq!(shown(&h).len(), 5, "{window}: only A-E before slot {slot}");
+            let reply = h.state_mut().run("mix.insert", json!({"track": vox, "plugin": "gain"})).unwrap();
+            assert_eq!(reply["slot"], slot);
+            h.run_steps(4);
+        }
+        assert_eq!(shown(&h), (0..10).collect::<Vec<_>>(), "{window}: the sixth plugin shows F-J too");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        let inserts = &h.state().engine.session().tracks[0].mixer.inserts;
+        assert_eq!(inserts.iter().flatten().count(), 5, "{window}: one Undo takes back the plugin");
+    }
+}
+
+/// With every insert section hidden, a plugin opens none: hiding them all was a choice.
+#[test]
+fn a_plugin_shows_no_section_where_all_inserts_are_hidden() {
+    for (window, minimal) in [("window.mix", "View > Mix Window Views > Minimal"), ("window.edit", "View > Edit Window Views > Minimal")] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"name": "Vox"})).unwrap();
+        app.run(window, json!({})).unwrap();
+        pick(&mut app, minimal);
+        app.run("mix.insert", json!({"track": "Vox", "slot": "f", "plugin": "gain"})).unwrap();
+        assert!(shown(&harness(app)).is_empty(), "{window}");
+    }
+}
