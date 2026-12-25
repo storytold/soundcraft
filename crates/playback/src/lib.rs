@@ -925,16 +925,15 @@ impl Player {
     }
 
     pub fn close_editor(&self, track: TrackId, slot: usize) {
-        if let Some(e) = self.side().editors.get_mut(&(track, slot)) {
-            e.close();
-        }
+        self.side().close_editor((track, slot));
     }
 
     /// Closes every plugin editor window (main thread). Call before replacing the player: its
     /// instances may be dropped on the audio thread, where editor windows cannot be closed.
     pub fn close_editors(&self) {
-        for e in self.side().editors.values_mut() {
-            e.close();
+        let mut side = self.side();
+        for key in side.editors.keys().copied().collect::<Vec<_>>() {
+            side.close_editor(key);
         }
     }
 

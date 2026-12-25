@@ -1479,6 +1479,125 @@ fn a_refused_state_is_kept_until_the_plugin_changes_after_its_editor_opened() {
     }
 }
 
+/// The plugin saves the window size with a setting it never reports as a parameter.
+#[derive(Default)]
+struct WindowState {
+    visible: bool,
+    size: u8,
+    tone: u8,
+}
+
+struct SavesWindowSize {
+    state: Arc<Mutex<WindowState>>,
+    attached: bool,
+}
+
+impl PluginEditor for SavesWindowSize {
+    fn open(&mut self) -> Result<(), String> {
+        self.state.lock().unwrap().visible = true;
+        self.attached = true;
+        Ok(())
+    }
+    fn close(&mut self) {
+        if self.attached {
+            let mut state = self.state.lock().unwrap();
+            state.visible = false;
+            state.size = 1;
+            self.attached = false;
+        }
+    }
+    fn is_open(&self) -> bool {
+        self.state.lock().unwrap().visible
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        if !self.is_open() {
+            self.close();
+        }
+        Vec::new()
+    }
+}
+
+fn refused_window(size: u8) -> (Player, Arc<Mutex<WindowState>>) {
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let p = Player::silent_clock(Shared::new(), tx, rx, 48_000, Arc::new(Mutex::new(Side::new(48_000.0, grx))), gtx);
+    let state = Arc::new(Mutex::new(WindowState { size, ..Default::default() }));
+    let live = Arc::clone(&state);
+    p.set_state_reader(
+        TrackId(1),
+        0,
+        Box::new(move || {
+            let s = live.lock().unwrap();
+            Some(vec![s.size, s.tone])
+        }),
+    );
+    p.set_editor(TrackId(1), 0, Box::new(SavesWindowSize { state: Arc::clone(&state), attached: false }));
+    p.set_state_refused(TrackId(1), 0);
+    p.open_editor(TrackId(1), 0).unwrap();
+    (p, state)
+}
+
+#[test]
+fn a_refused_state_survives_the_host_closing_the_editor() {
+    for all in [false, true] {
+        let (p, state) = refused_window(0);
+        opened_a_while_ago(&mut p.side(), (TrackId(1), 0));
+        if all {
+            p.close_editors();
+        } else {
+            p.close_editor(TrackId(1), 0);
+        }
+        assert_ne!(state.lock().unwrap().size, 0);
+        assert!(p.capture_states().is_empty(), "only the window size changed, all {all}");
+    }
+}
+
+#[test]
+fn a_refused_state_survives_the_user_closing_the_window() {
+    let (p, state) = refused_window(0);
+    opened_a_while_ago(&mut p.side(), (TrackId(1), 0));
+    state.lock().unwrap().visible = false;
+    p.idle();
+    assert_ne!(state.lock().unwrap().size, 0);
+    assert!(p.capture_states().is_empty(), "idle removed the view");
+}
+
+#[test]
+fn a_refused_state_survives_a_change_that_lasts_only_while_open() {
+    let (p, state) = refused_window(1);
+    state.lock().unwrap().size = 2;
+    opened_a_while_ago(&mut p.side(), (TrackId(1), 0));
+    assert!(p.capture_states().is_empty(), "the window finished opening");
+    p.close_editor(TrackId(1), 0);
+    assert!(p.capture_states().is_empty(), "the change went away");
+}
+
+fn edit_after_opening() -> Player {
+    let (p, state) = refused_window(0);
+    state.lock().unwrap().size = 2;
+    opened_a_while_ago(&mut p.side(), (TrackId(1), 0));
+    assert!(p.capture_states().is_empty(), "no edit yet");
+    state.lock().unwrap().tone = 7;
+    p.idle();
+    p
+}
+
+#[test]
+fn a_state_only_edit_after_a_refused_state_survives_closing() {
+    let p = edit_after_opening();
+    p.close_editor(TrackId(1), 0);
+    assert_eq!(p.capture_states(), vec![(TrackId(1), 0, vec![1, 7])]);
+}
+
+#[test]
+fn a_state_only_edit_after_a_refused_state_survives_reopening() {
+    let p = edit_after_opening();
+    p.close_editor(TrackId(1), 0);
+    p.open_editor(TrackId(1), 0).unwrap();
+    opened_a_while_ago(&mut p.side(), (TrackId(1), 0));
+    assert_eq!(p.capture_states(), vec![(TrackId(1), 0, vec![1, 7])]);
+}
+
 /// An editor that reports these parameter edits, once.
 struct ReportsOnce(bool, Arc<Mutex<Vec<(String, f32)>>>);
 
