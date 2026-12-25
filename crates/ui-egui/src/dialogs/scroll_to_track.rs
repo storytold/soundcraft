@@ -67,6 +67,8 @@ impl ScrollToTrack {
             let said = row.as_deref().unwrap_or(crate::localization::text("No track matches."));
             craft_ui::runtime::access::announce(ui.ctx(), said, craft_ui::runtime::access::Politeness::Polite);
         }
+        // Taken before the rows can be clicked: a click chooses a row that is in view already.
+        let moved = self.chosen != before;
         let mut picked = None;
         let t = Tokens::current();
         egui::ScrollArea::vertical().id_salt("scroll_to_track").max_height(LIST_HEIGHT).min_scrolled_height(LIST_HEIGHT).show(ui, |ui| {
@@ -85,7 +87,8 @@ impl ScrollToTrack {
                 painter.text(pos2(bar - 8.0, middle), Align2::RIGHT_CENTER, number, regular(12.0), t.text);
                 painter.rect_filled(Rect::from_center_size(pos2(bar, middle), vec2(4.0, 12.0)), 0.0, rgb(*color));
                 painter.text(pos2(bar + 10.0, middle), Align2::LEFT_CENTER, name, regular(12.0), t.text);
-                if row == at && (first_frame || step != 0 || field.changed()) {
+                // Also when the live refresh moved the choice (the chosen track was deleted or renamed away).
+                if row == at && (first_frame || step != 0 || field.changed() || moved) {
                     resp.scroll_to_me(None);
                 }
                 if resp.clicked() {

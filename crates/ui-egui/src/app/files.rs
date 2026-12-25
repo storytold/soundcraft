@@ -21,6 +21,9 @@ impl SoundApp {
         self.pending_open = None;
         self.reopening.clear();
         self.pending_editors.clear();
+        // A window not on screen has not taken its scroll request yet; the new session can reuse the track id.
+        self.edit_scroll_into_view = None;
+        self.mix_scroll_into_view = None;
         self.dialogs.session_replaced(self.doc_epoch);
         self.ops.clear_beat_analysis_range();
         // A plan kept from a Stop that couldn't read a take is the old session's.

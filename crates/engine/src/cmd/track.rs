@@ -230,6 +230,10 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(noundo "track.scroll_to", "Scroll to Track...", ["Track"], Some("Cmd+Alt+F"), "{track}", has_tracks, |e, p| {
             let t = track_param(e, "track.scroll_to", p, "track")?.ok_or_else(|| bad("track.scroll_to", "`track` required"))?;
+            // A track no window can show is refused before the selection changes: the command has no undo step to restore it.
+            if !super::track_paths::can_be_shown(e.session(), t) {
+                return Err(bad("track.scroll_to", "the track is in folders nested too deeply to show"));
+            }
             let s = e.session_mut();
             s.edit.selected_tracks = vec![t];
             Ok(json!({"track": t}))
@@ -2454,6 +2458,24 @@ mod tests {
         assert!(e.execute("track.reveal", &json!({"track": "Snare"})).is_err());
         assert!(e.session().track_by_name("Snare").unwrap().hidden, "a refused reveal changes nothing");
         assert_eq!(e.undo_label().map(str::to_string), before);
+    }
+
+    /// Scroll to Track selects a hidden track, which a reveal can show, but refuses one nested deeper than the model
+    /// shows before it touches the selection: the command has no undo step to give it back.
+    #[test]
+    fn scroll_to_refuses_a_track_nested_too_deep_without_changing_the_selection() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Snare"], "name": "D0"})).unwrap();
+        for i in 1..64 {
+            e.execute("track.move_to_new_folder", &json!({"tracks": [format!("D{}", i - 1)], "name": format!("D{i}")})).unwrap();
+        }
+        e.execute("track.hide", &json!({"tracks": ["Kick"], "hidden": true})).unwrap();
+        e.execute("track.scroll_to", &json!({"track": "Kick"})).unwrap();
+        let kick = e.session().track_by_name("Kick").unwrap().id;
+        assert_eq!(e.session().edit.selected_tracks, vec![kick], "a hidden track is selected, to be revealed");
+
+        assert!(e.execute("track.scroll_to", &json!({"track": "Snare"})).is_err());
+        assert_eq!(e.session().edit.selected_tracks, vec![kick], "the refused call left the selection as it was");
     }
 
     /// A reveal that finds no flag to change still checks the track is shown: a track already in

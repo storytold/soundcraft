@@ -122,6 +122,20 @@ fn a_track_deleted_meanwhile_leaves_the_list() {
 }
 
 #[test]
+fn the_list_follows_a_choice_that_a_deletion_moved() {
+    // The last track is selected, so the list opens scrolled down to it.
+    let mut h = dialog();
+    h.state_mut().run("track.delete", json!({"tracks": ["T20"]})).unwrap();
+    // The list scrolls smoothly: give it the frames to arrive.
+    h.run_steps(30);
+    // T20 was chosen and is gone: the first track is the choice now, and the list shows it.
+    let (row, ok) = (h.get_by_label("1 T01").rect(), h.get_by_label("OK").rect());
+    assert!(row.min.y >= 0.0 && row.max.y <= ok.min.y, "the first row is in the list, above OK: {row:?}, OK at {ok:?}");
+    let list_top = h.get_all_by_label("Track name or number").map(|n| n.rect().max.y).fold(0.0, f32::max);
+    assert!(row.min.y >= list_top, "and below the text field: {row:?}, field to {list_top}");
+}
+
+#[test]
 fn a_session_without_tracks_says_so_instead_of_opening_an_empty_list() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     menus::invoke_menu(&mut app, "track.scroll_to", "Track > Scroll to Track...");

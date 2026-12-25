@@ -658,7 +658,8 @@ pub struct SoundApp {
     /// The first PRE value per changed send, to speak only its final state on the next focused draw.
     pending_send_pre_fader: HashMap<(TrackId, usize), bool>,
     /// Scroll Into View: the track each window brings to its top (Edit) or left (Mix) when it
-    /// next draws, so a window not on screen catches up when it is shown.
+    /// next draws, so a window not on screen catches up when it is shown. A window has a request only for a track
+    /// it has a row or strip for, and a replaced session drops both.
     pub(crate) edit_scroll_into_view: Option<TrackId>,
     pub(crate) mix_scroll_into_view: Option<TrackId>,
     pub synthetic: Vec<egui::Event>,
