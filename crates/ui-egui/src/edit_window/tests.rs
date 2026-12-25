@@ -7949,6 +7949,55 @@ fn a_typed_spot_end_is_where_a_midi_clip_ends_at_a_slower_tempo() {
     }
 }
 
+/// The same for a block on a closed folder's lane, whose clips on bars and beats and on samples fit the tempo differently,
+/// next to one that keeps its length: the last of them ends at the End typed in, whichever that is there.
+#[test]
+fn a_typed_spot_end_is_where_a_folder_block_ends_at_another_tempo() {
+    let sec = 48_000;
+    let (there, slow) = (8 * sec, 60);
+    let take = soundcraft_engine::demo::demo_engine().session().track_by_name("Kick").unwrap().clips()[0].clone();
+    for (bpm, ticks) in [(slow, [true, true]), (slow, [true, false]), (slow, [false, false]), (240, [true, false])] {
+        for audio in [None, Some(3 * sec)] {
+            for end in [there + 6 * sec, there + 7 * sec + 3] {
+                for copy in [false, true] {
+                    let mut e = soundcraft_engine::Engine::default();
+                    let folder = e.execute("track.new", &json!({"kind": "folder", "name": "Band"})).unwrap()["tracks"][0].clone();
+                    for (name, ticks, start, length) in [("Keys", ticks[0], 0, 2 * sec), ("Bass", ticks[1], sec, 3 * sec / 2)] {
+                        e.execute("track.new", &json!({"kind": "instrument", "name": name})).unwrap();
+                        e.execute("track.timebase", &json!({"tracks": [name], "ticks": ticks})).unwrap();
+                        e.execute("midi.new_clip", &json!({"track": name, "start": start, "length": length})).unwrap();
+                    }
+                    e.execute("event.tempo", &json!({"bpm": bpm, "at": there})).unwrap();
+                    let s = e.session_mut();
+                    if let Some(length) = audio {
+                        let mut c = take.clone();
+                        (c.id, c.start, c.length) = (s.new_clip_id(), 0, length);
+                        let t = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Take"));
+                        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(c);
+                    }
+                    let folder = serde_json::from_value::<TrackId>(folder).unwrap();
+                    for t in s.tracks.iter_mut().filter(|t| t.id != folder) {
+                        t.folder = Some(folder);
+                    }
+                    let blocks = soundcraft_engine::cmd::folder_block::blocks;
+                    let block = blocks(s, folder).remove(0);
+                    let mut spot = crate::spot::Spot::move_block(folder, block, 0, copy, s);
+                    spot.set(s, 2, end);
+                    let (command, params) = spot.command(s).unwrap();
+                    let start = spot.start;
+                    e.execute(&command, &params).unwrap();
+                    // At a faster tempo the clips on samples can land apart, as more than one block.
+                    let there = blocks(e.session(), folder).into_iter().map(|b| b.range).filter(|r| r.start >= there);
+                    let landed = there.reduce(|a, b| Range::new(a.start.min(b.start), a.end.max(b.end))).unwrap();
+                    let case = format!("{bpm} bpm, ticks {ticks:?}, audio {audio:?}, copy {copy}");
+                    assert!(landed.end <= end && end - landed.end <= 1, "{case}: it ends at {}, not at {end}", landed.end);
+                    assert_eq!(landed.start, start, "{case}: it starts where the dialog says");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_second_identical_drop_is_announced_again() {
     let (mut h, a, _) = move_harness("slip");

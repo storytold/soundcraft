@@ -7,7 +7,7 @@ use soundcraft_engine::cmd::{
     MAX_POSITION,
     folder_block::{Block, clips_in},
 };
-use soundcraft_engine::edit::{delta_for_end_at, destinations, first_movable};
+use soundcraft_engine::edit::{delta_for_end_at, delta_for_last_end_at, destinations, first_movable};
 use soundcraft_model::{Clip, ClipId, Session, SourceId, TrackId};
 use soundcraft_time::{Samples, TimeFormat, format_length};
 
@@ -113,9 +113,13 @@ impl Spot {
         }
     }
 
-    /// Where the earliest clip has to start for the clips to land with it ending at `end`: a MIDI clip fits the tempo where it
-    /// lands, so that is not `end` less the length it has now. None for other targets, or when no clip can move.
+    /// Where the earliest clip has to start for the clips to land with it ending at `end`, or a folder block as a whole: a
+    /// MIDI clip fits the tempo where it lands, so that is not `end` less the length it has now. None for other targets, or
+    /// when no clip can move.
     fn start_for_end(&self, s: &Session, end: Samples) -> Option<Samples> {
+        if let Target::MoveBlock { block, .. } = &self.target {
+            return Some(block.range.start.saturating_add(delta_for_last_end_at(s, &block.clips, end)?));
+        }
         let Target::Clips { clips, track, anchor, .. } = &self.target else { return None };
         // Where the tracks of the clips go, as `edit.move_clips` works it out from the first clip it finds.
         let dest =
@@ -128,7 +132,7 @@ impl Spot {
         if field == 2
             && let Some(start) = self.start_for_end(s, v)
         {
-            // The clip's length there is what the End leaves from the Start.
+            // The length there is what the End leaves from the Start.
             self.start = start;
             self.len = v.saturating_sub(start);
             return;

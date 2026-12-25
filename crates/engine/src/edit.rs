@@ -1576,30 +1576,51 @@ pub fn delta_to_end_at(s: &Session, track: TrackId, c: &Clip, end: Samples) -> S
 /// the start plus the length it has now. None when no clip can move.
 pub fn delta_for_end_at(s: &Session, ids: &[ClipId], dest: &[(TrackId, TrackId)], anchor: Option<ClipId>, end: Samples) -> Option<Samples> {
     let c = first_movable(s, ids)?;
-    let mut delta = end.saturating_sub(c.end());
-    if !matches!(c.content, ClipContent::Midi { .. }) {
-        return Some(delta);
-    }
     let on_bars = s.find_clip(c.id).and_then(|(t, _)| s.track(lands(dest, t))).is_some_and(|t| t.ticks_timebase);
     let (origin, _) = limited_move(s, ids, 0, dest, anchor);
-    let (t, me) = (TimeCtx::of(s), Moving { range: c.range(), midi: true, on_bars });
+    let moving = Moving { range: c.range(), midi: matches!(c.content, ClipContent::Midi { .. }), on_bars };
+    Some(delta_to_end(TimeCtx::of(s), moving, origin, end))
+}
+
+/// How far [`move_clips`] has to move clips `ids`, on their own tracks, for the last of them to end at `end` and none past
+/// it, with the lengths they get there (see [`delta_for_end_at`]). None when no clip can move.
+pub fn delta_for_last_end_at(s: &Session, ids: &[ClipId], end: Samples) -> Option<Samples> {
+    let (origin, _) = limited_move(s, ids, 0, &[], None);
+    let mut least: Option<Samples> = None;
+    for t in &s.tracks {
+        for c in t.clips().iter().filter(|c| ids.contains(&c.id) && !locked(c)) {
+            let moving = Moving { range: c.range(), midi: matches!(c.content, ClipContent::Midi { .. }), on_bars: t.ticks_timebase };
+            let delta = delta_to_end(TimeCtx::of(s), moving, origin, end);
+            // Which clip ends last can change with the tempo: the one that gets to `end` first is the last there.
+            least = Some(least.map_or(delta, |l| l.min(delta)));
+        }
+    }
+    least
+}
+
+/// How far the clips that move with `c` have to go for it to end at `end` and not past it, the one that starts at `origin`
+/// going exactly that far (see [`landing`]).
+fn delta_to_end(t: TimeCtx<'_>, c: Moving, origin: Samples, end: Samples) -> Samples {
+    if !c.midi {
+        return end.saturating_sub(c.range.end);
+    }
     let ticks = |at| t.tempo.samples_to_ticks_f(at, t.sr);
     // Where the clip begins in ticks, or on bars and beats the one at `origin`, for it to keep its length and end at `end`.
-    let place = TickSpan::from(t, c.range(), origin);
-    delta = if on_bars {
+    let place = TickSpan::from(t, c.range, origin);
+    let mut delta = if c.on_bars {
         t.sample_at(ticks(end) - place.end).saturating_sub(origin)
     } else {
-        t.sample_at(ticks(end) - place.length).saturating_sub(c.start)
+        t.sample_at(ticks(end) - place.length).saturating_sub(c.range.start)
     };
     // Rounding may leave it a sample past `end`.
     for _ in 0..4 {
-        let past = landing(t, me, origin, delta).end.saturating_sub(end);
+        let past = landing(t, c, origin, delta).end.saturating_sub(end);
         if past <= 0 {
             break;
         }
         delta = delta.saturating_sub(past);
     }
-    Some(delta)
+    delta
 }
 
 /// From the first start to the last end of those of clips `ids` that [`move_clips`] moves.
