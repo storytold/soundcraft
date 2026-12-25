@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 mod automation;
-mod clips;
+pub(crate) mod clips;
 mod drag;
 pub(crate) mod file_drop;
 mod gain_line;

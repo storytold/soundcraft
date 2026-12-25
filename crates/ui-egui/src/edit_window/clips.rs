@@ -335,15 +335,19 @@ pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Sessio
     }
 }
 
-/// The translucent white or black that turns `bg` into `line`, so grid lines also show over clips.
-fn grid_veil(line: Color32, bg: Color32) -> Color32 {
-    let level = |c: Color32| (f32::from(c.r()) + f32::from(c.g()) + f32::from(c.b())) / 3.0;
-    let (l, b) = (level(line), level(bg));
-    if l > b {
-        Color32::from_white_alpha(((l - b) / (255.0 - b) * 255.0).round() as u8)
-    } else {
-        Color32::from_black_alpha(((b - l) / b.max(1.0) * 255.0).round() as u8)
-    }
+/// The color that draws `line` over `bg` and lets clips under it show through: near white or black for a gray line, the
+/// line's own hue for a colored one. It never covers more than half of what is under it, so a strong picked color stays
+/// readable over clips, and a line that is itself translucent is fainter still.
+pub(crate) fn grid_veil(line: Color32, bg: Color32) -> Color32 {
+    let [r, g, b, opacity] = line.to_srgba_unmultiplied();
+    let channels = [(r, bg.r()), (g, bg.g()), (b, bg.b())].map(|(l, b)| (f32::from(l), f32::from(b)));
+    let needed = |(l, b): (f32, f32)| if l > b { (l - b) / (255.0 - b) } else { (b - l) / b.max(1.0) };
+    // The most translucent color that turns `bg` into the line.
+    let alpha = channels.map(needed).into_iter().fold(0.0, f32::max);
+    let strength = f32::from(opacity) / 255.0 * (0.5 / alpha.max(0.5));
+    // Premultiplied: what is missing after `bg` shows through.
+    let [r, g, b] = channels.map(|(l, b)| ((l - b * (1.0 - alpha)) * strength).round() as u8);
+    Color32::from_rgba_premultiplied(r, g, b, (alpha * strength * 255.0).round() as u8)
 }
 
 /// What `draw_clip` draws into: the app, painter and session, and the track lane the clips sit on.

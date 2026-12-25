@@ -499,7 +499,10 @@ fn preview_edit(p: &egui::Painter, r: Rect, t: &Tokens) {
     let lanes = Rect::from_min_max(pos2(r.min.x + header_w + 1.0, r.min.y), r.max);
     let mut x = lanes.min.x + 24.0;
     while x < lanes.max.x {
-        p.line_segment([pos2(x, lanes.min.y), pos2(x, lanes.max.y)], Stroke::new(1.0, t.grid_line));
+        p.line_segment(
+            [pos2(x, lanes.min.y), pos2(x, lanes.max.y)],
+            Stroke::new(1.0, crate::edit_window::clips::grid_veil(t.grid_line, t.playlist_bg)),
+        );
         x += 48.0;
     }
     let caret = lanes.min.x + lanes.width() * 0.42;
