@@ -2400,7 +2400,9 @@ fn bake_volume_into_clip(c: &mut soundcraft_model::Clip, lane: &soundcraft_model
     let rel1 = rel(sel1);
     // Later writes win, so the selection anchors replace any point they land on.
     let mut pts: Vec<(i64, f32)> = old_env.iter().copied().filter(|&(at, _)| at < rel0.saturating_sub(1) || (sel1 < c.end() && at > rel1)).collect();
-    if rel0 > 0 {
+    // A selection from the clip's start still anchors the points a start trim has hidden before it, so the new level
+    // at the edge doesn't bend the line they make.
+    if rel0 > 0 || old_env.first().is_some_and(|p| p.0 < 0) {
         pts.push((rel0 - 1, env_db(rel0 - 1)));
     }
     pts.push((rel0, env_db(rel0) + delta(sel0)));

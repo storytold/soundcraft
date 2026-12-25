@@ -4,7 +4,7 @@ use super::{
     CommandSpec, always, bad, clip_ids_param, has_clipboard, has_range, has_selection, position_param, range_param, str_param, tracks_required,
 };
 
-use super::more_util::{clip_db, render_stretched, replace_clip, set_clip_env, target_playlist};
+use super::more_util::{clip_db, env_db, render_stretched, replace_clip, set_clip_env, target_playlist};
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, TransportRequest, cmd};
 use serde_json::{Value, json};
@@ -409,6 +409,15 @@ fn paste_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
             }
             if b < c.length || hidden_after {
                 pts.push((b, clip_db(c, b)));
+            }
+            // Where the clipboard runs past an edge that has points hidden beyond it, its curve is cut there: the
+            // pasted level at the last sample in sight is still the clipboard's, not a slope towards the anchor.
+            let rel_of = |o: Samples| at + o - c.start;
+            if hidden_before && a == 0 && env.iter().any(|&(o, _)| rel_of(o) < a) {
+                pts.push((a, env_db(env, a - (at - c.start))));
+            }
+            if hidden_after && b == c.length && env.iter().any(|&(o, _)| rel_of(o) >= b) {
+                pts.push((b - 1, env_db(env, b - 1 - (at - c.start))));
             }
             for &(o, v) in env {
                 let rel = at + o - c.start;
@@ -852,7 +861,11 @@ fn coalesce_volume_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
             let mut offs: Vec<Samples> = vec![0, c.length];
             offs.extend(c.gain_env.iter().map(|x| x.0));
             if let Some(l) = &lane {
-                offs.extend(l.points.iter().filter(|pt| c.range().contains(pt.at)).map(|pt| pt.at - c.start));
+                // The volume the hidden gain points lie under goes with them: the lane is removed, and an edge pulled
+                // out again must play what it did.
+                let lo = c.start + c.gain_env.first().map_or(0, |p| p.0.min(0));
+                let hi = c.start + c.gain_env.last().map_or(c.length, |p| p.0.max(c.length));
+                offs.extend(l.points.iter().filter(|pt| (lo..=hi).contains(&pt.at)).map(|pt| pt.at - c.start));
             }
             offs.sort_unstable();
             offs.dedup();

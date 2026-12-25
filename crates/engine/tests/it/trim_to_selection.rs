@@ -221,3 +221,68 @@ fn hidden_clip_gain_survives_a_paste_at_an_edge_and_a_duplicate_through_the_clip
     let right = e.session().track(track).unwrap().clips().iter().find(|c| c.start == 700).unwrap().id;
     assert!(near(&gains(&e, right), &level), "right piece: {:?}", gains(&e, right));
 }
+
+/// One 1,000-sample mono clip at 0 with the given clip gain, in a session of its own.
+fn one_clip(env: Vec<(i64, f32)>, length: i64) -> (Engine, soundcraft_model::TrackId, soundcraft_model::ClipId) {
+    let mut session = Session::default();
+    let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let audio = soundcraft_engine::io::add_source(
+        &mut session,
+        "a.wav",
+        craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 1_000]] },
+        None,
+        soundcraft_model::FileFormat::Wav,
+    );
+    let id = session.new_clip_id();
+    let mut clip = Clip::audio(id, "a", audio, 0, 0, length);
+    clip.gain_env = env;
+    session.track_mut(track).unwrap().playlist_mut().unwrap().clips = vec![clip];
+    (Engine::new(session), track, id)
+}
+
+/// Volume the hidden clip gain lies under, and the level a converted selection or a cut-off paste leaves at an edge,
+/// are kept for the edge to be pulled out again.
+#[test]
+fn hidden_clip_gain_keeps_the_volume_under_it_and_the_curve_at_a_converted_or_pasted_edge() {
+    let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.1);
+    let env = vec![(0, -3.0), (200, -6.0), (600, 3.0), (1_000, -3.0)];
+    let (whole, _, id) = one_clip(env.clone(), 1_000);
+    let level = gains(&whole, id);
+
+    // Coalesce Volume to Clip Gain: a dip between two hidden points goes into the clip gain with them.
+    let (mut e, track, id) = one_clip(env.clone(), 1_000);
+    let lane = e.session_mut().track_mut(track).unwrap().lane_mut(&soundcraft_model::AutoParam::Volume);
+    for (at, db) in [(0, 0.0), (100, -20.0), (200, 0.0), (600, 0.0)] {
+        lane.set_point(at, db);
+    }
+    let lane = lane.clone();
+    e.execute("edit.trim_clip", &json!({"clip": id.0, "start": 400})).unwrap();
+    e.execute("edit.automation_coalesce_volume_to_clip_gain", &json!({"tracks": [track.0]})).unwrap();
+    e.execute("edit.trim_clip", &json!({"clip": id.0, "start": 0})).unwrap();
+    let want: Vec<f32> = level.iter().enumerate().map(|(i, db)| db + lane.value_at(i as i64 * 10, 0.0)).collect();
+    assert!(near(&gains(&e, id)[..40], &want[..40]), "{:?}", gains(&e, id));
+
+    // Convert Volume to Clip Gain over a selection that starts at the clip's start leaves the curve before it as it was.
+    let (mut e, track, id) = one_clip(env, 1_000);
+    let lane = e.session_mut().track_mut(track).unwrap().lane_mut(&soundcraft_model::AutoParam::Volume);
+    lane.set_point(0, -6.0);
+    lane.set_point(1_000, -6.0);
+    e.execute("edit.trim_clip", &json!({"clip": id.0, "start": 400})).unwrap();
+    e.execute("automation.volume_to_clip_gain", &json!({"track": track.0, "start": 400, "end": 1_000})).unwrap();
+    e.execute("edit.trim_clip", &json!({"clip": id.0, "start": 0})).unwrap();
+    assert!(near(&gains(&e, id)[..40], &level[..40]), "{:?}", gains(&e, id));
+
+    // A paste longer than an end-trimmed clip still plays the clipboard's level up to the clip's end.
+    let (mut e, track, id) = one_clip(vec![(0, 0.0), (100, -12.0)], 100);
+    let mut other = one_clip(Vec::new(), 100).0;
+    other.session_mut().track_mut(track).unwrap().playlist_mut().unwrap().clips[0].gain_db = -12.0;
+    e.execute("edit.trim_clip", &json!({"clip": id.0, "end": 50})).unwrap();
+    other.execute("edit.copy_clip_gain", &json!({"tracks": [track.0], "start": 0, "end": 100})).unwrap();
+    e.clipboard = other.clipboard.clone();
+    e.execute("edit.paste_clip_gain", &json!({"tracks": [track.0], "at": 0})).unwrap();
+    let c = e.session().find_clip(id).unwrap().1;
+    assert!((c.env_db_at(25) + 12.0).abs() < 0.1, "{:?}", c.gain_env);
+    e.execute("edit.trim_clip", &json!({"clip": id.0, "end": 100})).unwrap();
+    let c = e.session().find_clip(id).unwrap().1;
+    assert!((c.env_db_at(75) + 9.0).abs() < 0.1, "{:?}", c.gain_env);
+}
