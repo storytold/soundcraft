@@ -327,7 +327,7 @@ impl SoundApp {
 /// kept window comes to the front. `opener` is the slot's widget, which focus returns to.
 pub(crate) fn slot_click(app: &mut SoundApp, at: Slot, keep: bool, opener: egui::Id) {
     if let Some(name) = slot_plugin(app, at).and_then(|p| crate::mix_window::held_name(&p)) {
-        app.ui.status = crate::mix_window::held_text(&name);
+        app.ui.say(crate::mix_window::held_text(&name));
         return;
     }
     let p = json!({"track": at.0.0, "slot": slot_value(at.1), "keep": keep});

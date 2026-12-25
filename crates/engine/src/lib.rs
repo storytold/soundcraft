@@ -169,6 +169,9 @@ pub enum TransportRequest {
     Stop,
     TogglePlay,
     Record,
+    /// Cmd+. (Ctrl+. off macOS): while recording, stop and discard the take (in Loop Record every
+    /// pass of it), leaving no clip, file or undo step; otherwise Stop.
+    CancelTake,
     /// Record, into this edit selection: the one the Record had when it was asked. A command
     /// after it (Return to Zero) moved the selection before the host started the pass.
     RecordInto(soundcraft_time::Range),
@@ -1347,9 +1350,10 @@ impl Engine {
         self.undo.iter().map(|h| h.label.clone()).collect()
     }
 
-    /// The names of the session's plugins that are kept switched off after a crash: a bounce goes without them.
+    /// The names of the session's plugins that are kept switched off after a crash.
     pub fn switched_off_plugins(&self) -> Vec<String> {
-        cmd::clap::held_in(&self.doc)
+        let names: std::collections::BTreeSet<String> = cmd::clap::held_by_track(&self.doc).into_iter().map(|(_, name)| name).collect();
+        names.into_iter().collect()
     }
 
     /// Whether audio would run through an installed plugin of the session now: one that isn't inactive or kept
@@ -1881,6 +1885,8 @@ impl Engine {
         self.transport_requests.iter().fold(self.transport.recording, |recording, r| match r {
             R::Record | R::RecordInto(_) => !recording,
             R::Stop | R::Pause | R::TogglePlay | R::ResetSession => false,
+            // Destructive Record refuses to cancel, so that take goes on.
+            R::CancelTake => recording && self.session().edit.record_mode == "destructive",
             // A jump ends the take. A cue leaves it running.
             R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => false,
             _ => recording,

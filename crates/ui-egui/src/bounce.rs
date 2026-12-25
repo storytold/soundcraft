@@ -84,8 +84,7 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
             );
             let missing: Vec<(&str, &str)> = done.missing_audio.iter().map(|m| (m.audio.as_str(), m.track.as_str())).collect();
             let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();
-            let off = app.engine.switched_off_plugins();
-            let off: Vec<&str> = off.iter().map(String::as_str).collect();
+            let off: Vec<&str> = done.left_out.iter().map(String::as_str).collect();
             // What is missing comes first, so a narrow window doesn't cut it off.
             [missing_audio(&missing), failed_plugins(&failed), switched_off(&off), Some(bounced)].into_iter().flatten().collect::<Vec<_>>().join(" ")
         }
@@ -141,7 +140,7 @@ pub(crate) fn publication_command(app: &mut SoundApp, id: &str) -> Option<Result
         app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Stop);
         return Some(Ok(serde_json::json!({})));
     }
-    let stops_playback = matches!(id.strip_prefix("transport."), Some("stop" | "pause"));
+    let stops_playback = matches!(id.strip_prefix("transport."), Some("stop" | "pause" | "cancel_take"));
     if !stops_playback && refuse_during_publication(app) {
         return Some(Err(app.ui.status.clone()));
     }

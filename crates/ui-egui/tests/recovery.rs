@@ -401,6 +401,10 @@ fn a_session_opens_with_the_crashed_plugin_switched_off_and_its_settings_kept() 
     let slot = |h: &Harness<'_, SoundApp>| h.get_by_label("Insert A for Vocal").value().unwrap_or_default();
     assert!(slot(&h).contains("Fixture Gain") && slot(&h).contains("switched off"), "{}", slot(&h));
     let id = h.state().engine.session().tracks[0].id.0;
+    h.get_by_label("Insert A for Vocal").click();
+    h.run_steps(2);
+    let said = &h.state().ui.announcement;
+    assert!(said.contains("Fixture Gain is switched off"), "a screen reader hears why no window opens: {said}");
     let refused = h.state_mut().run("window.plugin", json!({"track": id, "slot": 0})).unwrap_err();
     assert!(refused.contains("Fixture Gain") && refused.contains("switched off"), "{refused}");
     for (command, at) in [("automation.set_point", json!({"at": 0})), ("automation.write_range", json!({"start": 0, "end": 100}))] {
@@ -666,6 +670,51 @@ fn a_switched_off_plugin_that_plays_no_part_is_not_missed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A bounce names the switched-off plugins of the tracks heard in it, as they were when it began.
+#[test]
+fn a_bounce_names_only_the_switched_off_plugins_it_is_without() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold, release};
+    // A plugin of its own: once loaded, one stays known, and the other tests here start with theirs switched off.
+    let _one = one_at_a_time();
+    clap_fixture::fixture_dir();
+    let dir = folder("recovery-heard");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("mix.new_bus", json!({"name": "Sub"})).unwrap();
+    app.run("track.new", json!({"name": "Vocal"})).unwrap();
+    app.run("track.new", json!({"name": "Drums"})).unwrap();
+    app.run("track.output", json!({"tracks": ["Drums"], "output": "Sub"})).unwrap();
+    app.engine.session_mut().tracks[0].mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:org.soundcraft.test.mono_in"));
+    hold(&[Note { plugin: "Fixture Mono In".into(), format: "CLAP".into(), action: Action::Load }]);
+    let path = dir.join("Mix.wav");
+    let left_out = |app: &mut SoundApp, source: &str| {
+        app.run("file.bounce_mix", json!({"path": path, "source": source, "end": 4800, "replace": true})).unwrap().get("left_out").cloned()
+    };
+    assert_eq!(left_out(&mut app, "main"), Some(json!(["Fixture Mono In"])));
+    assert_eq!(left_out(&mut app, "Sub"), None, "only Drums is in it");
+    let stems = |app: &mut SoundApp| app.run("file.bounce_stems", json!({"dir": dir, "end": 4800})).unwrap().get("left_out").cloned();
+    assert_eq!(stems(&mut app), Some(json!(["Fixture Mono In"])));
+    app.engine.session_mut().tracks[0].mixer.mute = true;
+    assert_eq!(left_out(&mut app, "main"), None, "its track is muted");
+    assert_eq!(stems(&mut app), None, "a muted track has no stem");
+    app.engine.session_mut().tracks[0].mixer.mute = false;
+
+    // The song and the plugin change while the bounce runs.
+    assert!(soundcraft_ui_egui::bounce::start(&mut app, &json!({"path": path, "end": 4800, "replace": true})));
+    app.engine.session_mut().tracks[0].mixer.inserts[0] = None;
+    release("CLAP", "Fixture Mono In");
+    let ctx = egui::Context::default();
+    for _ in 0..500 {
+        soundcraft_ui_egui::bounce::step(&mut app, &ctx);
+        if app.bounce.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(app.ui.status.starts_with("Rendered without Fixture Mono In"), "{}", app.ui.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Trim to Current and Glide to Current leave a switched-off plugin's automation alone, like the All Enabled ones.
 #[test]
 fn trim_and_glide_to_current_leave_a_switched_off_plugins_automation() {
@@ -692,4 +741,43 @@ fn trim_and_glide_to_current_leave_a_switched_off_plugins_automation() {
     }
     release("CLAP", "Fixture Gain");
     assert_eq!(after, [1.7, 1.7], "after Trim and after Glide");
+}
+
+/// Recover used to delete the note about an unfinished recording when it couldn't read it, without
+/// a word. Now it says so, and the take is placed once the note can be read.
+#[test]
+fn a_recording_note_that_can_not_be_read_is_kept_and_reported() {
+    use soundcraft_engine::{autosave, io};
+    let _one = one_at_a_time();
+    let dir = folder("recovery-damaged-note");
+    for (case, damage) in [("cut-off", &b"{\"start\": 4"[..]), ("empty", &b""[..])] {
+        let root = dir.join(case).join("Autosave");
+        let mut first = launch(&root);
+        first.run("track.new", json!({"name": "Vocal", "format": "mono"})).unwrap();
+        let path = root.join("Untitled").join("Audio Files").join("Vocal_01.wav");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let take = io::Take { track: first.engine.session().tracks[0].id, path: path.clone(), channels: 1 };
+        std::fs::write(&path, [io::take_header(&path, 48_000, 1, 480).unwrap(), vec![0; 1_920]].concat()).unwrap();
+        let plan = io::Recording { start: 1_000, pass: None, punch: None, rate: 48_000, takes: vec![take] };
+        let writer = autosave::Autosaver::new(root.clone());
+        writer.write(first.engine.session_arc(), None, Some(plan));
+        writer.flush().unwrap();
+        drop(writer);
+        let left = leftovers(&root).remove(0);
+        let note = left.dir.join("recording.json");
+        let whole = std::fs::read(&note).unwrap();
+        std::fs::write(&note, damage).unwrap();
+        // A Save As while it recorded: the session would record elsewhere now, the take is where it was.
+        let saved_as = autosave::Leftover { origin: Some(dir.join(case).join("Moved/Song.scraft").display().to_string()), ..left.clone() };
+        let mut next = launch(&root);
+        next.recover(&saved_as);
+        assert!(next.engine.session().track_by_name("Vocal").is_some());
+        assert!(next.ui.status.contains(&path.parent().unwrap().display().to_string()), "{case}: {}", next.ui.status);
+        assert_eq!(std::fs::read(&note).unwrap(), damage, "{case}");
+        std::fs::write(&note, whole).unwrap();
+        next.recover(&left);
+        assert_eq!(next.engine.session().tracks[0].clips().len(), 1, "{case}: {}", next.ui.status);
+        assert!(!note.exists(), "{case}: nothing is left to recover");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

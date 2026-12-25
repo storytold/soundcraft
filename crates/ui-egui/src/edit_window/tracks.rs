@@ -620,7 +620,7 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
             && resp.drag_started_by(egui::PointerButton::Primary)
             && let Some(p) = ui.input(|i| i.pointer.press_origin())
         {
-            let from = sample_at(&s, tl, p.x).max(0);
+            let from = sample_at(&app.edit_layout.at_press(&app.engine).0, tl, p.x).max(0);
             let (main, clips, anchor) = (track.active_playlist, pl.clips.iter().map(|c| c.id).collect(), snap(&s, from));
             app.gesture = Some(Gesture::Comp { track: track.id, main, playlist: i, clips, from_x: Some(p.x), from, anchor, to: None });
         }
