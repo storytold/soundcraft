@@ -185,6 +185,13 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Post-roll" => "Jälkirullaus",
         "Pre-fader" => "Ennen liukusäädintä",
         "Pre-roll" => "Esirullaus",
+        "Insert Sidechain" => "Insertin sidechain",
+        "Sidechain v" => "Sidechain v",
+        "Sidechain: {name} v" => "Sidechain: {name} v",
+        "What the plugin listens to instead of its own track, such as a kick that makes a bass duck" => {
+            "Mitä plugin kuuntelee oman raitansa sijaan, esimerkiksi bassorumpua, joka vaimentaa bassoa"
+        }
+        "The sidechain doesn't hear what comes from {auxes}" => "Sidechain ei kuule sitä, mikä tulee lähteestä {auxes}",
         "Presets v" => "Esiasetukset v",
         "Processes selected clips offline" => "Käsittelee valitut klipit offline-tilassa",
         "Quantize" => "Kvantisoi",

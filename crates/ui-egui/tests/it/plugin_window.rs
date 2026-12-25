@@ -170,3 +170,41 @@ fn saving_a_preset_again_updates_it_when_its_name_had_to_be_changed() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The compressor's window sets what its sidechain listens to, names it, and offers no source that can't work.
+#[test]
+fn the_sidechain_menu_picks_a_source_and_shows_it() {
+    use soundcraft_mix::KeySource;
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let id = |e: &soundcraft_engine::Engine, n: &str| e.session().track_by_name(n).unwrap().id;
+    let (kick, keys) = (id(&engine, "Kick"), id(&engine, "Keys"));
+    engine.execute("mix.insert", &serde_json::json!({"track": keys.0, "slot": 0, "plugin": "compressor"})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    app.ui.plugin_windows = vec![(keys, 0)];
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let source =
+        |h: &Harness<'_, SoundApp>| soundcraft_mix::key_source(h.state().engine.session().track(keys).unwrap().mixer.inserts[0].as_ref().unwrap());
+    // The menu's item, not the track's name elsewhere in the window: the one that is a plain button.
+    let pick = |h: &mut Harness<'_, SoundApp>, name: &str| {
+        let near = h.query_all_by_label_contains("Sidechain").next().unwrap().rect();
+        let item = h.query_all_by_label(name).find(|n| n.rect().top() >= near.bottom() - 2.0 && n.rect().left() >= near.left() - 40.0);
+        item.unwrap_or_else(|| panic!("no {name}")).click();
+        h.run_steps(3);
+    };
+    h.get_by_label("Sidechain v").click();
+    h.run_steps(3);
+    pick(&mut h, "Kick");
+    assert_eq!(source(&h), Some(KeySource::Track(kick)));
+    h.get_by_label("Sidechain: Kick v").click();
+    h.run_steps(3);
+    pick(&mut h, "None");
+    assert_eq!(source(&h), None);
+}

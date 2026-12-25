@@ -763,6 +763,12 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         for slot in tr.mixer.sends.iter_mut().flatten() {
             slot.target = remap(s, &slot.target);
         }
+        for ins in tr.mixer.inserts.iter_mut().flatten() {
+            if let Some(soundcraft_mix::KeySource::Bus(b)) = soundcraft_mix::key_source(ins) {
+                let bus = if let Route::Bus(b) = remap(s, &Route::Bus(b)) { Some(soundcraft_mix::KeySource::Bus(b)) } else { None };
+                soundcraft_mix::set_key_source(ins, bus);
+            }
+        }
         let pos = s.tracks.iter().position(|t| t.kind == TrackKind::Master).unwrap_or(s.tracks.len());
         out.push(tr.id);
         s.tracks.insert(pos, tr);
@@ -773,6 +779,12 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         if let Some(tr) = s.track_mut(*id) {
             tr.folder = folder.and_then(|f| here.get(&f.0).copied());
             tr.mixer.vca = vca.and_then(|v| here.get(&v)).map(|v| v.0);
+            // A sidechain on a track that stayed behind is dropped.
+            for ins in tr.mixer.inserts.iter_mut().flatten() {
+                if let Some(soundcraft_mix::KeySource::Track(t)) = soundcraft_mix::key_source(ins) {
+                    soundcraft_mix::set_key_source(ins, here.get(&t.0).map(|t| soundcraft_mix::KeySource::Track(*t)));
+                }
+            }
         }
     }
     s.edit.selected_tracks = out.clone();

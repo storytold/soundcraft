@@ -1012,13 +1012,13 @@ fn an_instance_is_held_only_for_the_plugin_channels_and_generation_it_was_made_f
     let mut side = Side::new(48_000.0, channel().1);
     let k = (TrackId(1), 0);
     assert!(side.holds(k, None), "nothing made, nothing needed");
-    assert!(!side.holds(k, Some(("clap:a", 2, 0))), "an instance not made yet isn't held");
+    assert!(!side.holds(k, Some(("clap:a", 2, 0, false))), "an instance not made yet isn't held");
     side.shadow.insert(k, ("clap:a".to_string(), 2, true));
     // Made for generation 0 (a slot never given a state on purpose).
-    assert!(side.holds(k, Some(("clap:a", 2, 0))));
-    assert!(!side.holds(k, Some(("clap:b", 2, 0))), "another plugin replaces it");
-    assert!(!side.holds(k, Some(("clap:a", 1, 0))), "another channel count replaces it");
-    assert!(!side.holds(k, Some(("clap:a", 2, 4))), "another state generation replaces it");
+    assert!(side.holds(k, Some(("clap:a", 2, 0, false))));
+    assert!(!side.holds(k, Some(("clap:b", 2, 0, false))), "another plugin replaces it");
+    assert!(!side.holds(k, Some(("clap:a", 1, 0, false))), "another channel count replaces it");
+    assert!(!side.holds(k, Some(("clap:a", 2, 4, false))), "another state generation replaces it");
     assert!(!side.holds(k, None), "a slot that needs none drops it");
 }
 

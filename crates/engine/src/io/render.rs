@@ -334,6 +334,12 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
     for group in s.groups.iter_mut().filter(|g| g.members.contains(&t)) {
         group.members.push(nt);
     }
+    // So does what listens to the old one: the new one sounds the same.
+    for ins in s.tracks.iter_mut().flat_map(|tr| tr.mixer.inserts.iter_mut().flatten()) {
+        if soundcraft_mix::key_source(ins) == Some(soundcraft_mix::KeySource::Track(t)) {
+            soundcraft_mix::set_key_source(ins, Some(soundcraft_mix::KeySource::Track(nt)));
+        }
+    }
     if let Some(old) = s.track_mut(t) {
         old.inactive = true;
         old.hidden = true;

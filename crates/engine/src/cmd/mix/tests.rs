@@ -3290,3 +3290,95 @@ fn live_toggles_can_leave_mix_groups_out() {
         }
     }
 }
+
+/// Two tracks and a bus, with a compressor in slot A of the first.
+fn key_session() -> (Engine, TrackId, TrackId) {
+    let mut e = Engine::default();
+    for name in ["Bass", "Kick"] {
+        e.execute("track.new", &json!({"kind": "audio", "format": "mono", "name": name})).unwrap();
+    }
+    e.execute("setup.io", &json!({"action": "create_bus", "name": "Drums"})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Bass", "slot": 0, "plugin": "compressor"})).unwrap();
+    let id = |n: &str| e.session().track_by_name(n).unwrap().id;
+    let (bass, kick) = (id("Bass"), id("Kick"));
+    (e, bass, kick)
+}
+
+fn key_of(e: &Engine, t: TrackId) -> Option<soundcraft_mix::KeySource> {
+    soundcraft_mix::key_source(e.session().track(t).unwrap().mixer.inserts[0].as_ref().unwrap())
+}
+
+#[test]
+fn a_sidechain_is_set_cleared_undone_and_kept_by_presets_and_copies() {
+    use soundcraft_mix::KeySource;
+    let (mut e, bass, kick) = key_session();
+    let r = e.execute("mix.insert_key", &json!({"track": "Bass", "slot": "a", "source_track": "Kick"})).unwrap();
+    assert_eq!((&r["source"]["track"], &r["unheard"]), (&json!(kick.0), &json!([])));
+    assert_eq!(key_of(&e, bass), Some(KeySource::Track(kick)));
+    e.execute("mix.insert_params", &json!({"track": "Bass", "slot": 0, "params": {"ratio": 8.0}, "preset": "x"})).unwrap();
+    assert_eq!(key_of(&e, bass), Some(KeySource::Track(kick)), "a preset leaves it");
+    let listed = e.execute("mix.plugin_params", &json!({"track": "Bass", "slot": 0})).unwrap();
+    assert!(!listed.to_string().contains("sidechain."), "it is no parameter: {listed}");
+    e.execute("track.duplicate", &json!({"tracks": [bass.0]})).unwrap();
+    let copy = e.session().tracks.iter().find(|t| t.id != bass && t.mixer.inserts[0].is_some()).unwrap().id;
+    assert_eq!(key_of(&e, copy), Some(KeySource::Track(kick)));
+    e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0, "source_bus": "Drums"})).unwrap();
+    assert!(matches!(key_of(&e, bass), Some(KeySource::Bus(_))));
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(key_of(&e, bass), Some(KeySource::Track(kick)));
+    e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0})).unwrap();
+    assert_eq!(key_of(&e, bass), None);
+}
+
+#[test]
+fn a_sidechain_that_can_not_work_is_refused() {
+    let (mut e, bass, _) = key_session();
+    let mut refused = |p: Value| assert!(e.execute("mix.insert_key", &p).is_err(), "{p}");
+    refused(json!({"track": "Bass", "slot": 0, "source_track": "Bass"}));
+    refused(json!({"track": "Bass", "slot": 0, "source_track": "Nobody"}));
+    refused(json!({"track": "Bass", "slot": 0, "source_track": "Kick", "source_bus": "Drums"}));
+    refused(json!({"track": "Bass", "slot": 1, "source_track": "Kick"}));
+    e.execute("mix.insert", &json!({"track": "Kick", "slot": 0, "plugin": "compressor"})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Kick", "slot": 1, "plugin": "trim"})).unwrap();
+    e.execute("mix.insert_key", &json!({"track": "Kick", "slot": 0, "source_track": "Bass"})).unwrap();
+    assert!(e.execute("mix.insert_key", &json!({"track": "Kick", "slot": 1, "source_track": "Bass"})).is_err(), "no sidechain input");
+    assert!(e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0, "source_track": "Kick"})).is_err(), "a circle");
+    assert_eq!(key_of(&e, bass), None);
+}
+
+#[test]
+fn a_sidechain_says_which_auxes_it_does_not_hear() {
+    let (mut e, ..) = key_session();
+    e.execute("track.new", &json!({"kind": "aux", "format": "stereo", "name": "Verb"})).unwrap();
+    let bus = e.session().busses[0].id;
+    e.session_mut().tracks.iter_mut().find(|t| t.name == "Verb").unwrap().mixer.output = soundcraft_model::Route::Bus(bus);
+    let r = e.execute("mix.insert_key", &json!({"track": "Bass", "slot": 0, "source_bus": "Drums"})).unwrap();
+    assert_eq!(r["unheard"], json!(["Verb"]));
+}
+
+#[test]
+fn a_sidechain_follows_its_tracks_into_another_session_and_through_a_commit() {
+    use soundcraft_mix::KeySource;
+    let dir = std::env::temp_dir().join(format!("sc-insert-key-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("donor.scraft").to_string_lossy().into_owned();
+    let mut donor = crate::demo::demo_engine();
+    donor.execute("mix.insert", &json!({"track": "Keys", "slot": 0, "plugin": "compressor"})).unwrap();
+    donor.execute("mix.insert_key", &json!({"track": "Keys", "slot": 0, "source_track": "Kick"})).unwrap();
+    crate::io::save_session(&mut donor, &path).unwrap();
+    for with_kick in [true, false] {
+        let mut e = Engine::default();
+        let tracks = if with_kick { json!(["Kick", "Keys"]) } else { json!(["Keys"]) };
+        e.execute("file.import_session_data", &json!({"path": path, "tracks": tracks})).unwrap();
+        let keys = e.session().track_by_name("Keys").unwrap().id;
+        let kick = e.session().track_by_name("Kick").map(|t| KeySource::Track(t.id));
+        assert_eq!((key_of(&e, keys), kick.is_some()), (kick, with_kick));
+    }
+    let kick = donor.session().track_by_name("Kick").unwrap().id;
+    let keys = donor.session().track_by_name("Keys").unwrap().id;
+    donor.execute("track.commit", &json!({"tracks": [kick.0]})).unwrap();
+    let Some(KeySource::Track(now)) = key_of(&donor, keys) else { panic!("it still listens") };
+    assert_ne!(now, kick);
+    assert!(!donor.session().track(now).unwrap().inactive, "to the committed track");
+    let _ = std::fs::remove_dir_all(&dir);
+}

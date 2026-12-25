@@ -211,7 +211,7 @@ impl SoundApp {
         }
         let specs = soundcraft_mix::instance_specs(self.engine.session());
         let spec = specs.iter().find(|s| (s.track, s.slot) == at);
-        let spec = spec.map(|s| (s.id.as_str(), s.ch, self.engine.state_generation(at.0, at.1)));
+        let spec = spec.map(|s| (s.id.as_str(), s.ch, self.engine.state_generation(at.0, at.1), s.keyed));
         !p.holds_instance(at.0, at.1, spec)
     }
 

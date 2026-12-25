@@ -905,6 +905,13 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "PREAMP" => "PRÉAMPLI",
         "Preferences..." => "Préférences...",
         "Prepare DPE Tracks" => "Préparer les pistes DPE",
+        "Insert Sidechain" => "Sidechain de l'insert",
+        "Sidechain v" => "Sidechain v",
+        "Sidechain: {name} v" => "Sidechain : {name} v",
+        "What the plugin listens to instead of its own track, such as a kick that makes a bass duck" => {
+            "Ce que le plugin écoute à la place de sa propre piste, par exemple une grosse caisse qui fait baisser une basse"
+        }
+        "The sidechain doesn't hear what comes from {auxes}" => "Le sidechain n'entend pas ce qui vient de {auxes}",
         "Presets v" => "Presets v",
         "Previous" => "Précédent",
         "Print Score..." => "Imprimer la partition...",

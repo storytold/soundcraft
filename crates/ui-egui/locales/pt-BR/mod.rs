@@ -216,6 +216,13 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Post-roll" => "Pós-roll",
         "Pre-fader" => "Pré-fader",
         "Pre-roll" => "Pré-roll",
+        "Insert Sidechain" => "Sidechain do insert",
+        "Sidechain v" => "Sidechain v",
+        "Sidechain: {name} v" => "Sidechain: {name} v",
+        "What the plugin listens to instead of its own track, such as a kick that makes a bass duck" => {
+            "O que o plugin escuta em vez da própria faixa, como um bumbo que abaixa o baixo"
+        }
+        "The sidechain doesn't hear what comes from {auxes}" => "O sidechain não ouve o que vem de {auxes}",
         "Presets v" => "Predefinições v",
         "Processes selected clips offline" => "Processa os clipes selecionados offline",
         "Quantize" => "Quantizar",

@@ -69,6 +69,8 @@ pub struct InstanceSpec {
     pub state: Option<Vec<u8>>,
     /// The source a built-in insert plays as its impulse response, when its audio is there.
     pub impulse: Option<SourceId>,
+    /// The insert has a sidechain source: a hosted plugin is made with that input on.
+    pub keyed: bool,
 }
 
 /// A plugin instance created and prepared off the audio thread, handed to [`MixEngine::adopt`].
@@ -96,7 +98,15 @@ pub fn instance_specs(s: &Session) -> Vec<InstanceSpec> {
                 // A response whose audio is missing is not one to play: when the audio comes, the
                 // host sees a spec that changed and makes the instance again.
                 let (state, impulse) = if third { (ins.state_bytes(), None) } else { (None, ins.sample.filter(|id| s.pool.get(*id).is_some())) };
-                out.push(InstanceSpec { track: t.id, slot: i, id: ins.plugin.clone(), ch, state, impulse });
+                out.push(InstanceSpec {
+                    track: t.id,
+                    slot: i,
+                    id: ins.plugin.clone(),
+                    ch,
+                    state,
+                    impulse,
+                    keyed: crate::key::heard_source(s, t, ins).is_some(),
+                });
             }
         }
         if let Some(ins) = &t.instrument
@@ -109,6 +119,7 @@ pub fn instance_specs(s: &Session) -> Vec<InstanceSpec> {
                 ch: ch.max(2),
                 state: ins.state_bytes(),
                 impulse: None,
+                keyed: false,
             });
         }
     }
@@ -125,7 +136,7 @@ pub struct NewInstance {
 /// Creates a plugin (built-in or hosted), restores `state` (if any) and prepares it. Expensive
 /// for third-party plugins: in realtime use, call it on the control thread.
 pub fn create_instance(id: &str, state: Option<&[u8]>, sample_rate: f32, max_block: usize, ch: usize) -> Option<NewInstance> {
-    create_instance_for(id, state, sample_rate, max_block, ch, false)
+    create_instance_for(id, state, sample_rate, max_block, ch, false, false)
 }
 
 /// The instance `spec` asks for, for session `s`: [`create_instance`], and then the impulse response
@@ -137,7 +148,7 @@ pub fn create_spec_instance(spec: &InstanceSpec, s: &Session, sample_rate: f32, 
     {
         return Some(NewInstance { plugin, refused_state: false });
     }
-    let mut made = create_instance(&spec.id, spec.state.as_deref(), sample_rate, max_block, spec.ch)?;
+    let mut made = create_instance_for(&spec.id, spec.state.as_deref(), sample_rate, max_block, spec.ch, false, spec.keyed)?;
     if let Some(audio) = spec.impulse.and_then(|id| s.pool.get(id)) {
         let response = super::midi::PoolSample(Arc::clone(audio));
         made.plugin.load_impulse(Some(&response as &dyn SampleSource));
@@ -204,11 +215,13 @@ pub(crate) fn create_instance_for(
     max_block: usize,
     ch: usize,
     offline: bool,
+    keyed: bool,
 ) -> Option<NewInstance> {
     let mut plugin = create_plugin(id)?;
     if offline {
         plugin.set_offline(true);
     }
+    plugin.set_key_input(keyed);
     let refused_state = state.is_some_and(|st| !plugin.load_state(st));
     if refused_state {
         log::warn!("{id}: the plugin did not accept its stored state");

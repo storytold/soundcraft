@@ -128,6 +128,15 @@ pub fn specs() -> Vec<CommandSpec> {
             insert_bypass
         ),
         cmd!(
+            "mix.insert_key",
+            "Insert Sidechain",
+            [],
+            None,
+            "{track?, slot: index from 0 | letter from a, source_track?: id | name, source_bus?: id | name} (neither: no sidechain) → {track, slot, source: {track|bus, name} | null, unheard: [names of auxes]}. What the insert listens to instead of its own track, e.g. the kick for a compressor on the bass. A track is heard after its inserts, before its fader, mute and solo; a bus as the outputs and sends that play into it. For the built-in compressor and gate, and VST3 plugins with a sidechain input. An audio, MIDI or instrument track doesn't hear what auxes put on a bus (`unheard`): those are mixed after it.",
+            has_selection,
+            insert_key
+        ),
+        cmd!(
             "mix.insert_param",
             "Set Plugin Parameter",
             [],
@@ -1621,6 +1630,61 @@ fn insert_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     r["changed"] = Value::Array(changed);
     Ok(r)
+}
+
+/// The track or bus `mix.insert_key` names in `key`.
+fn key_named(s: &Session, p: &Value, key: &str) -> Result<Option<soundcraft_mix::KeySource>> {
+    use soundcraft_mix::KeySource;
+    const CMD: &str = "mix.insert_key";
+    let track = key == "source_track";
+    let (id, name) = match p.get(key) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => (v.as_u64(), v.as_str()),
+    };
+    let found = if track {
+        s.tracks.iter().find(|t| Some(t.id.0) == id || Some(t.name.as_str()) == name).map(|t| KeySource::Track(t.id))
+    } else {
+        s.busses.iter().find(|b| Some(b.id.0) == id || Some(b.name.as_str()) == name).map(|b| KeySource::Bus(b.id))
+    };
+    found.map(Some).ok_or_else(|| bad(CMD, format!("`{key}` names no {}", if track { "track" } else { "bus" })))
+}
+
+fn insert_key(e: &mut Engine, p: &Value) -> Result<Value> {
+    use soundcraft_mix::KeySource;
+    const CMD: &str = "mix.insert_key";
+    let t = tracks_required(e, CMD, p)?.first().copied().ok_or_else(|| bad(CMD, "no track"))?;
+    let slot = slot_of(p, "slot", INSERT_SLOTS).ok_or_else(|| slot_error(CMD, INSERT_SLOTS))?;
+    let s = e.session();
+    let source = match (key_named(s, p, "source_track")?, key_named(s, p, "source_bus")?) {
+        (Some(_), Some(_)) => return Err(bad(CMD, "give `source_track` or `source_bus`, not both")),
+        (track, bus) => track.or(bus),
+    };
+    let tr = s.track(t).ok_or_else(|| bad(CMD, "no track"))?;
+    let ins = tr.mixer.inserts.get(slot).and_then(Option::as_ref).ok_or_else(|| bad(CMD, "empty slot"))?;
+    let mut unheard = Vec::new();
+    if let Some(source) = source {
+        if !soundcraft_mix::takes_key(&ins.plugin) {
+            return Err(bad(CMD, format!("`{}` has no sidechain input", ins.plugin)));
+        }
+        if !soundcraft_mix::can_listen(s, tr, source) {
+            return Err(bad(CMD, "an insert can't listen to its own track, a master fader or a VCA"));
+        }
+        if soundcraft_mix::makes_a_loop(s, tr, source) {
+            return Err(bad(CMD, "that sound already depends on this track: the two would wait for each other"));
+        }
+        unheard = soundcraft_mix::unheard_auxes(s, tr, source).iter().filter_map(|id| s.track(*id).map(|t| t.name.clone())).collect();
+    }
+    let named = source.map(|k| match k {
+        KeySource::Track(id) => json!({"track": id.0, "name": s.track(id).map(|t| t.name.clone())}),
+        KeySource::Bus(id) => json!({"bus": id.0, "name": s.bus(id).map(|b| b.name.clone())}),
+    });
+    if soundcraft_mix::key_source(ins) != source {
+        let ins = e.session_mut().track_mut(t).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut);
+        if !ins.is_some_and(|ins| soundcraft_mix::set_key_source(ins, source)) {
+            return Err(bad(CMD, "that track or bus can't be used as a sidechain"));
+        }
+    }
+    Ok(json!({"track": t.0, "slot": slot, "source": named, "unheard": unheard}))
 }
 
 /// A finite JSON number as a stored value; `None` for text (or anything else) the resolver reads.

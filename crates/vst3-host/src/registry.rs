@@ -35,6 +35,8 @@ struct Registry {
     infos: HashMap<String, (Vst3Descriptor, &'static PluginInfo)>,
     /// Ids in `infos` whose plugin makes stereo from mono.
     mono_to_stereo: HashSet<String>,
+    /// Ids of plugins with a sidechain input.
+    key_input: HashSet<String>,
     /// Ids in `infos` built off the main thread with choice parameters: the controller's text is
     /// main-thread only, so their labels are step numbers. The next lookup on the main thread
     /// builds the info again and replaces it.
@@ -1066,6 +1068,11 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
                     } else {
                         r.mono_to_stereo.remove(id);
                     }
+                    if inst.key_input() {
+                        r.key_input.insert(id.to_string());
+                    } else {
+                        r.key_input.remove(id);
+                    }
                     i
                 }
             };
@@ -1152,6 +1159,10 @@ fn keep_provisional_on_failure(
 
 pub fn mono_to_stereo(id: &str) -> bool {
     plugin_info(id).is_some() && lock().mono_to_stereo.contains(id)
+}
+
+pub fn has_key_input(id: &str) -> bool {
+    id.starts_with(crate::ID_PREFIX) && plugin_info(id).is_some() && lock().key_input.contains(id)
 }
 
 #[cfg(test)]

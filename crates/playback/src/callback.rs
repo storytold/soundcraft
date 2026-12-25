@@ -1509,6 +1509,8 @@ fn out_sample(v: f32) -> f32 {
 pub(crate) struct Side {
     /// What was last created for each slot: (plugin id, channels, created ok).
     pub(crate) shadow: HashMap<(TrackId, usize), (String, usize, bool)>,
+    /// The slots whose instance was made with its sidechain input on.
+    keyed: HashSet<(TrackId, usize)>,
     /// The impulse response each of those was made with, for built-ins that play one: the decoded
     /// audio itself, since another session can have other audio under the same source id.
     impulses: HashMap<(TrackId, usize), std::sync::Weak<soundcraft_model::SourceAudio>>,
@@ -1542,6 +1544,7 @@ impl Side {
     pub(crate) fn new(rate: f32, garbage: Receiver<Vec<Box<dyn Plugin>>>) -> Side {
         Side {
             shadow: HashMap::new(),
+            keyed: HashSet::new(),
             impulses: HashMap::new(),
             made_for: HashMap::new(),
             rate,
@@ -1594,6 +1597,7 @@ impl Side {
 
     pub(crate) fn forget(&mut self, key: (TrackId, usize)) {
         self.shadow.remove(&key);
+        self.keyed.remove(&key);
         self.impulses.remove(&key);
         self.made_for.remove(&key);
         self.states.remove(&key);
@@ -1709,13 +1713,13 @@ impl Side {
     }
 
     /// Whether `key`'s instance is the one `prepare` keeps for a session that needs `spec` there
-    /// (plugin, channel count and state generation), or, with no `spec`, none: a slot the player
+    /// (plugin, channel count, state generation and sidechain on), or, with no `spec`, none: a slot the player
     /// knows nothing of.
-    pub(crate) fn holds(&self, key: (TrackId, usize), spec: Option<(&str, usize, u64)>) -> bool {
+    pub(crate) fn holds(&self, key: (TrackId, usize), spec: Option<(&str, usize, u64, bool)>) -> bool {
         match (self.shadow.get(&key), spec) {
             (None, None) => true,
-            (Some((id, ch, _)), Some((want_id, want_ch, generation))) => {
-                id == want_id && *ch == want_ch && self.made_for.get(&key).copied().unwrap_or(0) == generation
+            (Some((id, ch, _)), Some((want_id, want_ch, generation, keyed))) => {
+                id == want_id && *ch == want_ch && self.keyed.contains(&key) == keyed && self.made_for.get(&key).copied().unwrap_or(0) == generation
             }
             _ => false,
         }
@@ -1795,7 +1799,7 @@ impl Side {
         instances
     }
 
-    /// `specs`, where a plugin to be made again only because its track has another width goes on from
+    /// `specs`, where a plugin to be made again only because its track has another width, or its sidechain was turned on or off, goes on from
     /// its settings of now, which the stored state can be behind. Also the stored states those
     /// replace (`None` for a slot with none), for a plugin that refuses the settings of now.
     fn with_live_settings(
@@ -1806,8 +1810,9 @@ impl Side {
         let mut stored = HashMap::new();
         for spec in &mut specs {
             let key = (spec.track, spec.slot);
-            let rewidened = self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch != spec.ch)
-                && self.made_for.get(&key).copied().unwrap_or(0) == gens.get(&key).copied().unwrap_or(0);
+            let rewidened =
+                self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && (*ch != spec.ch || self.keyed.contains(&key) != spec.keyed))
+                    && self.made_for.get(&key).copied().unwrap_or(0) == gens.get(&key).copied().unwrap_or(0);
             if rewidened
                 && !self.refused.contains(&key)
                 && let Some(state) = self.states.get_mut(&key).and_then(|r| r.save_state())
@@ -1834,7 +1839,8 @@ impl Side {
                 (None, None) => true,
                 _ => false,
             };
-            let same_slot = self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch == spec.ch);
+            let same_slot =
+                self.keyed.contains(&key) == spec.keyed && self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch == spec.ch);
             if same_rate && same_slot && self.made_for.get(&key).copied().unwrap_or(0) == generation && same_impulse {
                 plan.keep.insert(key);
                 self.update_ara(s, &spec, &mut plan);
@@ -1862,6 +1868,7 @@ impl Side {
                 key,
                 id: spec.id.clone(),
                 ch: spec.ch,
+                keyed: spec.keyed,
                 generation,
                 impulse: impulse.map(Arc::downgrade),
                 editor: None,
@@ -1908,6 +1915,9 @@ impl Side {
         self.rate = plan.rate;
         for slot in plan.handles {
             self.shadow.insert(slot.key, (slot.id, slot.ch, slot.active));
+            if slot.keyed {
+                self.keyed.insert(slot.key);
+            }
             self.made_for.insert(slot.key, slot.generation);
             if let Some(impulse) = slot.impulse {
                 self.impulses.insert(slot.key, impulse);
@@ -1937,6 +1947,7 @@ struct PreparedSlot {
     key: (TrackId, usize),
     id: String,
     ch: usize,
+    keyed: bool,
     generation: u64,
     impulse: Option<Weak<soundcraft_model::SourceAudio>>,
     editor: Option<Box<dyn PluginEditor>>,

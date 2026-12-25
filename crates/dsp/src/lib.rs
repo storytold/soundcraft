@@ -308,6 +308,17 @@ pub trait Plugin: Send {
     }
     /// In-place processing of `channels` planar buffers each `frames` long.
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize);
+    /// Turns the sidechain input of a hosted plugin on or off, before `prepare`. Off until told otherwise.
+    fn set_key_input(&mut self, _on: bool) {}
+    /// Channels of sidechain input [`Plugin::process_keyed`] reads; 0 when there is none, or it is off.
+    fn key_channels(&self) -> usize {
+        0
+    }
+    /// [`Plugin::process`] with a sidechain: `key` (planar, at least `frames` long) drives the detector in place of the
+    /// plugin's own input.
+    fn process_keyed(&mut self, io: &mut [Vec<f32>], _key: &[Vec<f32>], frames: usize) {
+        self.process(io, frames);
+    }
     /// Processing latency in samples (for delay compensation).
     fn latency(&self) -> usize {
         0

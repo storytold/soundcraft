@@ -441,6 +441,13 @@ impl BusBuffers {
         self.data.get(bus).and_then(|p| p.get(ch)).map(Vec::as_slice)
     }
 
+    /// Zeroes the first `frames` of every channel of `bus`.
+    pub fn silence(&mut self, bus: usize, frames: usize) {
+        for ch in self.data.get_mut(bus).into_iter().flatten() {
+            ch.iter_mut().take(frames).for_each(|x| *x = 0.0);
+        }
+    }
+
     pub fn channel_mut(&mut self, bus: usize, ch: usize) -> Option<&mut [f32]> {
         self.data.get_mut(bus).and_then(|p| p.get_mut(ch)).map(Vec::as_mut_slice)
     }

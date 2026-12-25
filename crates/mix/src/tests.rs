@@ -1258,7 +1258,7 @@ fn external_instances_are_adopted_and_retired() {
     ins.params.insert("gain".into(), -6.0);
     s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
     let specs = instance_specs(&s);
-    assert_eq!(specs, vec![InstanceSpec { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, state: None, impulse: None }]);
+    assert_eq!(specs, vec![InstanceSpec { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, state: None, impulse: None, keyed: false }]);
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.set_external_instances(true);
     // Nothing to adopt yet: the slot passes audio through (and sync never tried to load a
@@ -1337,7 +1337,10 @@ fn a_realtime_engine_is_handed_a_reverb_with_its_response_worked_out() {
     ins.sample = Some(SourceId(910));
     s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
     let specs = instance_specs(&s);
-    assert_eq!(specs, vec![InstanceSpec { track: t, slot: 0, id: "ir_reverb".into(), ch: 1, state: None, impulse: Some(SourceId(910)) }]);
+    assert_eq!(
+        specs,
+        vec![InstanceSpec { track: t, slot: 0, id: "ir_reverb".into(), ch: 1, state: None, impulse: Some(SourceId(910)), keyed: false }]
+    );
     let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let prepared = |s: &Session| {
         let spec = instance_specs(s).remove(0);

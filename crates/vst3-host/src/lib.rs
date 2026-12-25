@@ -48,7 +48,7 @@
 //! sender's side and are delivered on the registered UI thread, so a processor posting every
 //! block never runs controller work on the audio thread.
 //!
-//! Not hosted yet: sidechain (aux buses are kept inactive) and 64-bit processing.
+//! Not hosted yet: aux buses other than the sidechain (kept inactive) and 64-bit processing.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -215,6 +215,9 @@ mod api {
     pub fn mono_to_stereo(id: &str) -> bool {
         registry::mono_to_stereo(id)
     }
+    pub fn has_key_input(id: &str) -> bool {
+        registry::has_key_input(id)
+    }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
         ffi::exit_modules();
@@ -290,6 +293,9 @@ mod api {
         None
     }
     pub fn mono_to_stereo(_id: &str) -> bool {
+        false
+    }
+    pub fn has_key_input(_id: &str) -> bool {
         false
     }
     pub fn shutdown() {}
@@ -499,6 +505,12 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
 /// [`plugin_info`]; false for one that can't be loaded.
 pub fn mono_to_stereo(id: &str) -> bool {
     api::mono_to_stereo(id)
+}
+
+/// Whether the plugin has a sidechain input ([`Plugin::set_key_input`]). Makes an instance the first time a plugin is
+/// asked about.
+pub fn has_key_input(id: &str) -> bool {
+    api::has_key_input(id)
 }
 
 /// Whether this thread may ask a VST3 plugin to turn text into a value. The plugin's parser is

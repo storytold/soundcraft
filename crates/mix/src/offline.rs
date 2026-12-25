@@ -354,6 +354,8 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreF
 /// The session in which only `track` plays, and only up to its fader.
 fn pre_fader_session(s: &Session, track: TrackId) -> Session {
     let mut solo = s.clone();
+    // What its sidechains listen to plays on, into those only.
+    let needed = crate::key::needed_for(s, track);
     // Multichannel tracks render into a main mix of their own format (straight through).
     let fmt = s.track(track).map_or(ChannelFormat::Stereo, |t| if t.channels() > 2 { t.format } else { ChannelFormat::Stereo });
     solo.outputs = vec![soundcraft_model::OutputPath { name: "Out".into(), first_channel: 0, format: fmt }];
@@ -372,6 +374,13 @@ fn pre_fader_session(s: &Session, track: TrackId) -> Session {
             t.mixer.sends.iter_mut().for_each(|x| *x = None);
             t.mixer.surround = None;
             t.mixer.vca = None;
+        } else if let Some(busses) = needed.get(&t.id) {
+            let on = |r: &Route| matches!(r, Route::Bus(b) if busses.contains(b));
+            t.mixer.solo = false;
+            if !on(&t.mixer.output) {
+                t.mixer.output = Route::None;
+            }
+            t.mixer.sends.iter_mut().filter(|x| x.as_ref().is_some_and(|x| !on(&x.target))).for_each(|x| *x = None);
         } else {
             t.inactive = true;
         }

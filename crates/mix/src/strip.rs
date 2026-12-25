@@ -82,6 +82,8 @@ pub(crate) struct PluginSlot {
     /// The pool audio last handed to the plugin with `load_impulse` (effects that play an impulse
     /// response).
     pub(crate) impulse: Option<Arc<SourceAudio>>,
+    /// The instance was made with its sidechain input on.
+    pub(crate) keyed: bool,
 }
 
 impl PluginSlot {
@@ -104,6 +106,7 @@ impl PluginSlot {
             failed: false,
             retried: false,
             impulse: None,
+            keyed: false,
         }
     }
 }
@@ -166,6 +169,10 @@ pub(crate) struct Strip {
     /// The low-passes of this strip's LFE sends, when the session filters them.
     pub(crate) lfe: super::lfe::LfeFeeds,
     pub(crate) failures: PluginFailures,
+    /// The sidechain of each insert that has one.
+    pub(crate) keys: Vec<Option<Box<crate::key::KeyIn>>>,
+    /// A sidechain listens to this track: [`Strip::pre`] is kept for it.
+    pub(crate) tapped: bool,
 }
 
 /// Most clip notes a strip keeps track of for their note-offs.
@@ -327,6 +334,8 @@ impl Strip {
             outbuf: Vec::new(),
             lfe: super::lfe::LfeFeeds::new(),
             failures: PluginFailures::default(),
+            keys: Vec::new(),
+            tapped: false,
         }
     }
 }
@@ -385,6 +394,7 @@ impl SlotCtx<'_> {
     pub(crate) fn make(&mut self, s: &Session, track: &Track, idx: usize, ins: &soundcraft_model::Insert, ch: usize) -> Option<PluginSlot> {
         let t = track.id;
         let third = is_third_party(&ins.plugin);
+        let keyed = crate::key::heard_source(s, track, ins).is_some();
         // The instrument slot's sample is handed over without work (`sync_sample`).
         let outside = third || (idx != INSTRUMENT_SLOT && made_outside(ins));
         let plugin = if outside && self.external {
@@ -401,10 +411,10 @@ impl SlotCtx<'_> {
             let setup = InstanceSetup { sample_rate: self.sr, max_block: self.mb, ch, offline: self.offline };
             match create_ara_instance(&ins.plugin, state.as_deref(), s, track, idx, setup) {
                 Some(p) => Some(p),
-                None => create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin),
+                None => create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline, keyed).map(|n| n.plugin),
             }
         }?;
-        Some(PluginSlot::new(ins.plugin.clone(), ch, plugin))
+        Some(PluginSlot { keyed, ..PluginSlot::new(ins.plugin.clone(), ch, plugin) })
     }
 }
 
@@ -750,7 +760,9 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
         }
         apply_params(slot, ins, t, i, blk.clock(send_age).at(0));
         slot.plugin.set_transport(transport);
-        slot.plugin.process(&mut strip.buf, frames);
+        let waited = run_plugin(slot, strip.keys.get_mut(i).and_then(Option::as_deref_mut), &mut strip.buf, send_age, frames);
+        latency = latency.saturating_add(waited);
+        send_age = send_age.delayed(waited);
         if contain_failure(slot, &mut strip.buf, frames) {
             strip.failures.record(i);
             continue;
@@ -767,6 +779,22 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
     strip.input_age = input_age;
     strip.send_pre_age = send_age;
     strip.send_post_age = send_age;
+}
+
+/// One block of `slot`, with its sidechain when it has both an input for one and a source. `age` is how late the sound in
+/// `buf` is. Returns by how much the sound was delayed to wait for the key.
+pub(crate) fn run_plugin(slot: &mut PluginSlot, key: Option<&mut crate::key::KeyIn>, buf: &mut [Vec<f32>], age: SignalAge, frames: usize) -> usize {
+    match key.filter(|_| slot.plugin.key_channels() > 0) {
+        Some(key) => {
+            let waited = key.meet(buf, age, frames);
+            slot.plugin.process_keyed(buf, &key.buf, frames);
+            waited
+        }
+        None => {
+            slot.plugin.process(buf, frames);
+            0
+        }
+    }
 }
 
 /// Fader gain (volume, trim and VCA automation), read at every sample of the block.
@@ -899,7 +927,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         strip.live.hear(loudest(&strip.buf, frames));
     }
     strip.muted = t.mixer.mute || soloed_out;
-    if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
+    if strip.tapped || t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
         // Room for the longest block from the start: this one may be short.
         let room = strip.buf.first().map_or(0, Vec::len);
         strip.pre.resize_with(strip.buf.len(), || Vec::with_capacity(room));

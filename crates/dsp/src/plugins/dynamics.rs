@@ -8,6 +8,9 @@ use crate::params::{Params, lin, log, param_plumbing, toggle};
 use crate::util::{DelayLine, Smoother, frames_in, ms_to_samples, sane_channels, sane_sr, time_coef};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain, gain_to_db};
 
+/// Channels of sidechain the compressor and the gate read.
+const KEY_CHANNELS: usize = 2;
+
 /// Static soft-knee gain computer: returns the gain reduction amount in dB (≥ 0).
 #[inline]
 pub(crate) fn compress_gr(level_db: f32, threshold: f32, ratio: f32, knee: f32) -> f32 {
@@ -132,7 +135,8 @@ impl Plugin for Compressor {
     fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
         self.sr = sane_sr(sample_rate);
         let ch = sane_channels(channels);
-        self.sc = vec![Biquad::default(); ch];
+        // (room for a stereo key on a mono track)
+        self.sc = vec![Biquad::default(); ch.max(KEY_CHANNELS)];
         let max = ms_to_samples(10.0, self.sr).ceil() as usize + 2;
         self.delay = (0..ch)
             .map(|_| {
@@ -157,15 +161,39 @@ impl Plugin for Compressor {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        let ch = self.sc.len().min(io.len());
+        self.run(io, None, frames);
+    }
+
+    fn key_channels(&self) -> usize {
+        KEY_CHANNELS
+    }
+
+    fn process_keyed(&mut self, io: &mut [Vec<f32>], key: &[Vec<f32>], frames: usize) {
+        self.run(io, Some(key), frames);
+    }
+
+    fn latency(&self) -> usize {
+        self.lookahead
+    }
+
+    fn gain_reduction_db(&self) -> f32 {
+        self.gr_meter
+    }
+}
+
+impl Compressor {
+    /// Compresses `io` by the level of `key`, or by its own.
+    fn run(&mut self, io: &mut [Vec<f32>], key: Option<&[Vec<f32>]>, frames: usize) {
+        let ch = self.delay.len().min(io.len());
         let frames = frames_in(io, frames, ch);
+        let heard = key.map_or(ch, |k| k.len().min(self.sc.len()));
         let hpf = self.p.on(6);
         let la = self.lookahead;
         let mut max_gr = 0.0f32;
         for n in 0..frames {
             let mut level = 0.0f32;
-            for c in 0..ch {
-                let x = io.get(c).and_then(|b| b.get(n)).copied().unwrap_or(0.0);
+            for c in 0..heard {
+                let x = key.unwrap_or(io).get(c).and_then(|b| b.get(n)).copied().unwrap_or(0.0);
                 let s = match self.sc.get_mut(c) {
                     Some(f) if hpf => f.process_sample(x),
                     _ => x,
@@ -187,14 +215,6 @@ impl Plugin for Compressor {
             }
         }
         self.gr_meter = max_gr;
-    }
-
-    fn latency(&self) -> usize {
-        self.lookahead
-    }
-
-    fn gain_reduction_db(&self) -> f32 {
-        self.gr_meter
     }
 }
 
@@ -308,11 +328,31 @@ impl Plugin for ExpanderGate {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.run(io, None, frames);
+    }
+
+    fn key_channels(&self) -> usize {
+        KEY_CHANNELS
+    }
+
+    fn process_keyed(&mut self, io: &mut [Vec<f32>], key: &[Vec<f32>], frames: usize) {
+        self.run(io, Some(key), frames);
+    }
+
+    fn gain_reduction_db(&self) -> f32 {
+        self.gr_meter
+    }
+}
+
+impl ExpanderGate {
+    /// Gates `io` by the level of `key`, or by its own.
+    fn run(&mut self, io: &mut [Vec<f32>], key: Option<&[Vec<f32>]>, frames: usize) {
         let ch = self.ch.min(io.len());
         let frames = frames_in(io, frames, ch);
+        let heard = key.map_or(ch, <[Vec<f32>]>::len);
         let mut max_gr = 0.0f32;
         for n in 0..frames {
-            let level = io.iter().take(ch).filter_map(|b| b.get(n)).fold(0.0f32, |m, v| m.max(v.abs()));
+            let level = key.unwrap_or(io).iter().take(heard).filter_map(|b| b.get(n)).fold(0.0f32, |m, v| m.max(v.abs()));
             let gr = self.tick(level);
             max_gr = max_gr.max(gr);
             let g = db_to_gain(-gr);
@@ -323,10 +363,6 @@ impl Plugin for ExpanderGate {
             }
         }
         self.gr_meter = max_gr;
-    }
-
-    fn gain_reduction_db(&self) -> f32 {
-        self.gr_meter
     }
 }
 

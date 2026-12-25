@@ -29,6 +29,9 @@ pub(crate) const PARAM_BYPASS: i32 = sv::ParameterInfo_::ParameterFlags_::kIsByp
 
 pub(crate) const PARAM_AUTOMATABLE: i32 = sv::ParameterInfo_::ParameterFlags_::kCanAutomate;
 
+/// The audio input that is a plugin's sidechain.
+pub(crate) const KEY_BUS: i32 = 1;
+
 /// The audio bus layout chosen by [`Instance::configure`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Layout {
@@ -308,6 +311,18 @@ impl Instance {
         Ok(channels)
     }
 
+    /// Whether the plugin has a sidechain: a second audio input that is an auxiliary one.
+    pub fn key_input(&self) -> bool {
+        let (audio, din) = (sv::MediaTypes_::kAudio, sv::BusDirections_::kInput);
+        // SAFETY: plain data; all-zero is valid.
+        let mut info: sv::BusInfo = unsafe { std::mem::zeroed() };
+        self.bus_count(audio, din) > KEY_BUS
+            // SAFETY: valid component; index below the bus count; `info` is writable.
+            && ok(unsafe { self.component.getBusInfo(audio as sv::MediaType, din as sv::BusDirection, KEY_BUS, &mut info) })
+            && info.busType == sv::BusTypes_::kAux as sv::BusType
+            && info.channelCount > 0
+    }
+
     /// Whether the plugin takes a mono main input with a stereo main output, and chooses its layouts:
     /// one that also takes 5.1 in with mono out accepts whatever it is asked (as the SDK's own default
     /// does), which says nothing about its sound. An instance that takes the layout is left in it, until
@@ -339,7 +354,7 @@ impl Instance {
     /// buses, sets up 32-bit processing and activates the component. A layout beyond
     /// `MAX_BUSES` buses or `MAX_BUS_CHANNELS` channels per bus is an error, and the component
     /// stays inactive.
-    pub fn configure(&mut self, sample_rate: f64, max_frames: usize, mono: bool) -> Result<Layout, Vst3Error> {
+    pub fn configure(&mut self, sample_rate: f64, max_frames: usize, mono: bool, key: bool) -> Result<Layout, Vst3Error> {
         self.shutdown();
         let audio = sv::MediaTypes_::kAudio;
         let event = sv::MediaTypes_::kEvent;
@@ -378,11 +393,20 @@ impl Instance {
             outputs: (0..nout).map(|i| self.bus_channels(dout, i)).collect::<Result<_, _>>()?,
             event_input: self.bus_count(event, din) > 0,
         };
-        // Main buses on, aux buses off (VST3 still gets buffers for every bus).
+        // Main buses on, and the sidechain when it is fed; other buses off (VST3 still gets buffers for every bus). A
+        // plugin may listen to an active sidechain alone, so it is left off without a source.
+        let key = key && self.key_input();
         for (dir, n) in [(din, nin), (dout, nout)] {
             for i in 0..n {
                 // SAFETY: valid component; index below the bus count.
-                unsafe { self.component.activateBus(audio as sv::MediaType, dir as sv::BusDirection, i, u8::from(i == 0)) };
+                unsafe {
+                    self.component.activateBus(
+                        audio as sv::MediaType,
+                        dir as sv::BusDirection,
+                        i,
+                        u8::from(i == 0 || (key && dir == din && i == KEY_BUS)),
+                    )
+                };
             }
         }
         if layout.event_input {

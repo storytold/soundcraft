@@ -24,6 +24,7 @@ pub(crate) fn structure_fingerprint(s: &Session) -> usize {
         t.mixer.output.hash(&mut h);
         for i in &t.mixer.inserts {
             i.as_ref().map(|x| x.plugin.as_str()).hash(&mut h);
+            i.as_ref().and_then(crate::key::key_source).hash(&mut h);
             // The impulse response an insert plays, and which decoded audio that is.
             let response = i.as_ref().and_then(|x| x.sample);
             response.hash(&mut h);
@@ -65,21 +66,48 @@ pub(crate) fn processing_order(s: &Session) -> Vec<usize> {
     order
 }
 
+/// What an aux waits for: a bus it reads, or a track one of its sidechains listens to.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum AuxFeed {
+    Bus(BusId),
+    Track(TrackId),
+}
+
+/// The feeds of an aux, without repeats: its input, and what its sidechains listen to.
+fn aux_feeds(t: &Track) -> Vec<AuxFeed> {
+    let input = if let Route::Bus(bus) = &t.mixer.input { Some(AuxFeed::Bus(*bus)) } else { None };
+    let keys = t.mixer.inserts.iter().flatten().filter_map(crate::key::key_source).map(|k| match k {
+        crate::key::KeySource::Bus(b) => AuxFeed::Bus(b),
+        crate::key::KeySource::Track(id) => AuxFeed::Track(id),
+    });
+    let mut out = Vec::new();
+    for feed in input.into_iter().chain(keys).filter(|f| *f != AuxFeed::Track(t.id)) {
+        if !out.contains(&feed) {
+            out.push(feed);
+        }
+    }
+    out
+}
+
 /// Exact aux-hop depths when the whole Aux/Folder graph is acyclic. Bus joins retain only
 /// producer counts and consumers, avoiding a producer-by-consumer adjacency matrix.
 fn acyclic_aux_depths(s: &Session, auxes: &[usize]) -> Option<Vec<usize>> {
     #[derive(Default)]
-    struct BusDependencies {
+    struct Dependencies {
         remaining: usize,
         depth: usize,
         last_producer: Option<usize>,
         last_processed: Option<usize>,
         consumers: Vec<usize>,
     }
-    let mut busses = HashMap::<BusId, BusDependencies>::new();
+    let makes = |t: &Track| {
+        let own = AuxFeed::Track(t.id);
+        aux_output_busses(t).map(AuxFeed::Bus).chain(std::iter::once(own)).collect::<Vec<_>>()
+    };
+    let mut feeds = HashMap::<AuxFeed, Dependencies>::new();
     for &i in auxes {
-        for bus in aux_output_busses(s.tracks.get(i)?) {
-            let dependency = busses.entry(bus).or_default();
+        for feed in makes(s.tracks.get(i)?) {
+            let dependency = feeds.entry(feed).or_default();
             // Output and multiple sends from this producer may name the same bus.
             if dependency.last_producer != Some(i) {
                 dependency.last_producer = Some(i);
@@ -88,23 +116,28 @@ fn acyclic_aux_depths(s: &Session, auxes: &[usize]) -> Option<Vec<usize>> {
         }
     }
     let mut depths = vec![0usize; s.tracks.len()];
+    // How many feeds each aux still waits for.
+    let mut waits = vec![0usize; s.tracks.len()];
     let mut ready = Vec::with_capacity(auxes.len());
     for &i in auxes {
-        if let Route::Bus(bus) = &s.tracks.get(i)?.mixer.input {
-            let dependency = busses.entry(*bus).or_default();
+        for feed in aux_feeds(s.tracks.get(i)?) {
+            let dependency = feeds.entry(feed).or_default();
             dependency.consumers.push(i);
             if dependency.remaining > 0 {
-                continue;
+                let wait = waits.get_mut(i)?;
+                *wait = wait.checked_add(1)?;
             }
         }
-        ready.push(i);
+        if waits.get(i) == Some(&0) {
+            ready.push(i);
+        }
     }
     let mut processed = 0usize;
     while let Some(&i) = ready.get(processed) {
         processed = processed.checked_add(1)?;
         let next_depth = depths.get(i)?.checked_add(1)?;
-        for bus in aux_output_busses(s.tracks.get(i)?) {
-            let dependency = busses.get_mut(&bus)?;
+        for feed in makes(s.tracks.get(i)?) {
+            let dependency = feeds.get_mut(&feed)?;
             if dependency.last_processed == Some(i) {
                 continue;
             }
@@ -113,8 +146,13 @@ fn acyclic_aux_depths(s: &Session, auxes: &[usize]) -> Option<Vec<usize>> {
             dependency.remaining = dependency.remaining.checked_sub(1)?;
             if dependency.remaining == 0 {
                 for &consumer in &dependency.consumers {
-                    *depths.get_mut(consumer)? = dependency.depth;
-                    ready.push(consumer);
+                    let depth = depths.get_mut(consumer)?;
+                    *depth = (*depth).max(dependency.depth);
+                    let wait = waits.get_mut(consumer)?;
+                    *wait = wait.checked_sub(1)?;
+                    if *wait == 0 {
+                        ready.push(consumer);
+                    }
                 }
             }
         }

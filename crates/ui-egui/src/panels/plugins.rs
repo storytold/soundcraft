@@ -8,6 +8,64 @@ struct Scrub {
     siblings: Vec<TrackId>,
 }
 
+/// The name of the track or bus the insert's sidechain listens to, if it has one that is there.
+fn key_name(app: &SoundApp, tid: TrackId, ins: &soundcraft_model::Insert) -> Option<String> {
+    use soundcraft_mix::KeySource;
+    let s = app.engine.session();
+    let source = soundcraft_mix::key_source(ins).filter(|k| s.track(tid).is_some_and(|t| soundcraft_mix::can_listen(s, t, *k)))?;
+    match source {
+        KeySource::Track(id) => s.track(id).map(|t| t.name.clone()),
+        KeySource::Bus(id) => s.bus(id).map(|b| b.name.clone()),
+    }
+}
+
+/// The tracks and busses an insert's sidechain can listen to.
+fn key_menu(app: &mut SoundApp, ui: &mut egui::Ui, tid: TrackId, slot: usize, ins: &soundcraft_model::Insert) {
+    use soundcraft_mix::KeySource;
+    let s = app.engine.session();
+    let Some(track) = s.track(tid) else { return };
+    let now = soundcraft_mix::key_source(ins).filter(|k| soundcraft_mix::can_listen(s, track, *k));
+    let offered = |source: KeySource| soundcraft_mix::can_listen(s, track, source) && !soundcraft_mix::makes_a_loop(s, track, source);
+    let tracks: Vec<_> = s.tracks.iter().map(|t| (KeySource::Track(t.id), t.name.clone())).filter(|(k, _)| offered(*k)).collect();
+    let busses: Vec<_> = s.busses.iter().map(|b| (KeySource::Bus(b.id), b.name.clone())).filter(|(k, _)| offered(*k)).collect();
+    let mut picked = None;
+    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+        if ui.selectable_label(now.is_none(), crate::localization::text("None")).clicked() {
+            picked = Some(None);
+        }
+        for (title, list) in [("Tracks", tracks), ("Busses", busses)] {
+            if list.is_empty() {
+                continue;
+            }
+            ui.separator();
+            ui.label(egui::RichText::new(crate::localization::text(title)).color(Tokens::current().text_dim));
+            for (source, name) in list {
+                if ui.selectable_label(now == Some(source), name).clicked() {
+                    picked = Some(Some(source));
+                }
+            }
+        }
+    });
+    let Some(source) = picked else { return };
+    ui.close();
+    let mut params = json!({"track": tid.0, "slot": slot});
+    match source {
+        Some(KeySource::Track(id)) => params["source_track"] = json!(id.0),
+        Some(KeySource::Bus(id)) => params["source_bus"] = json!(id.0),
+        None => {}
+    }
+    let Ok(done) = app.run("mix.insert_key", params) else { return };
+    let unheard: Vec<&str> = done["unheard"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
+    if !unheard.is_empty() {
+        app.ui.status = crate::localized_format!("The sidechain doesn't hear what comes from {auxes}", auxes = unheard.join(", "));
+    }
+}
+
+/// The settings of an insert a preset keeps: not the sidechain, which names a track or bus of this session.
+pub(crate) fn preset_params(params: &std::collections::BTreeMap<String, f32>) -> std::collections::BTreeMap<&str, f32> {
+    params.iter().filter(|(k, _)| !soundcraft_mix::is_key_param(k)).map(|(k, v)| (k.as_str(), *v)).collect()
+}
+
 /// What a plugin window shows of its insert: everything but the hosted plugin's saved state, which
 /// can be large and which the window never reads, so drawing doesn't copy it every frame.
 fn window_view(ins: &soundcraft_model::Insert) -> soundcraft_model::Insert {
@@ -132,6 +190,24 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     // An item that closed the menu had the focus: it goes back to the menu's button.
                     if presets.inner == Some(true) {
                         presets.response.request_focus();
+                    }
+                    if soundcraft_mix::takes_key(&ins.plugin) {
+                        let source = key_name(app, tid, &ins);
+                        let label = match &source {
+                            Some(name) => crate::localized_format!("Sidechain: {name} v", name = name),
+                            None => crate::localization::text("Sidechain v").to_string(),
+                        };
+                        let menu = ui.menu_button(label, |ui| {
+                            popups.push((ui.layer_id(), at));
+                            key_menu(app, ui, tid, slot, &ins);
+                            ui.will_parent_close()
+                        });
+                        menu.response.clone().on_hover_text(crate::localization::text(
+                            "What the plugin listens to instead of its own track, such as a kick that makes a bass duck",
+                        ));
+                        if menu.inner == Some(true) {
+                            menu.response.request_focus();
+                        }
                     }
                 }
                 if soundcraft_mix::is_third_party(&ins.plugin) {
@@ -757,7 +833,7 @@ fn preset_menu(
             crate::localization::text("Preset name"),
         );
         if ui.button(crate::localization::text("Save")).clicked() {
-            let body = json!({"format": "soundcraft-plugin-preset", "plugin": info.id, "params": ins.params});
+            let body = json!({"format": "soundcraft-plugin-preset", "plugin": info.id, "params": preset_params(&ins.params)});
             let saved = save_preset_as(&dir, &name, &body);
             app.ui.status = match &saved {
                 Ok(clean) => crate::localized_format!("Saved preset {clean}", clean = clean),

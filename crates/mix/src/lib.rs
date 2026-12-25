@@ -70,6 +70,7 @@ mod ara;
 mod automation;
 mod clips;
 mod instances;
+mod key;
 mod lfe;
 mod live_midi;
 mod meter;
@@ -94,6 +95,7 @@ pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_specs,
     is_third_party, made_outside, param_text_on_this_thread,
 };
+pub use key::{KeySource, can_listen, is_key_param, keep_keys, key_source, makes_a_loop, set_key_source, takes_key, unheard_auxes};
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{
     AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,
@@ -205,6 +207,8 @@ pub struct MixEngine {
     ordered: (usize, usize, usize),
     /// Whether the solo mutes each track of the session in this block.
     solo_muted: Vec<bool>,
+    /// The wave each track's strip is rendered in (see [`key::waves`]), worked out with `order`.
+    waves: Vec<u8>,
     /// Current total compensation delay (samples) of the main mix: the slowest track and aux
     /// returns, and the master faders' inserts.
     pub latency: usize,
@@ -303,6 +307,7 @@ impl MixEngine {
             order: Vec::new(),
             ordered: (usize::MAX, usize::MAX, usize::MAX),
             solo_muted: Vec::new(),
+            waves: Vec::new(),
             latency: 0,
             track_latency: 0,
             aux_fed: Vec::new(),
@@ -438,6 +443,7 @@ impl MixEngine {
             s.align_pre.clear();
             s.out_extra.clear();
             s.lfe.reset();
+            s.keys.iter_mut().flatten().for_each(|k| k.clear());
             for fx in s.clip_fx.values_mut() {
                 fx.reset();
             }
@@ -628,7 +634,13 @@ impl MixEngine {
             strip.plugins.resize_with(t.mixer.inserts.len(), || None);
             for (idx, (slot, ins)) in strip.plugins.iter_mut().zip(t.mixer.inserts.iter()).enumerate() {
                 match ins {
-                    Some(i) if slot.as_ref().is_none_or(|p| p.id != i.plugin || p.ch != ch) || cx.waiting(t.id, idx) => {
+                    // (a live plugin gets its sidechain input with the instance the host makes for it)
+                    Some(i)
+                        if slot.as_ref().is_none_or(|p| {
+                            let rekeyed = !cx.external && is_third_party(&p.id) && p.keyed != key::heard_source(s, t, i).is_some();
+                            p.id != i.plugin || p.ch != ch || rekeyed
+                        }) || cx.waiting(t.id, idx) =>
+                    {
                         let old = slot.take();
                         cx.retire(old);
                         *slot = cx.make(s, t, idx, i, ch);
@@ -714,6 +726,12 @@ impl MixEngine {
             self.sync(s);
             if key != self.ordered {
                 self.order = processing_order(s);
+                self.waves = key::waves(s);
+                if !self.waves.is_empty() {
+                    let wave = |i: usize| self.waves.get(i).copied().unwrap_or(0);
+                    self.order.sort_by_key(|&i| (s.tracks.get(i).is_some_and(is_aux), wave(i)));
+                }
+                key::sync(s, &mut self.strips, self.max_block);
                 self.ordered = key;
             }
             self.synced = key;
@@ -777,12 +795,23 @@ impl MixEngine {
         let busses = std::mem::take(&mut self.busses);
         let live_in = self.live_input(armed_input);
         let solo_muted = &self.solo_muted;
-        run_strips(&mut work, |(i, st)| {
-            if let Some(t) = s.tracks.get(*i) {
-                let blk = Block { soloed_out: solo_muted.get(*i).copied().unwrap_or(false), ..blk };
-                process_strip(s, t, st, &busses, &live_in, blk);
+        let wave = |(i, _): &(usize, Strip)| self.waves.get(*i).copied().unwrap_or(0);
+        let mut from = 0;
+        while let Some(now) = work.get(from).map(wave) {
+            let len = work.iter().skip(from).take_while(|w| wave(w) == now).count();
+            let (done, rest) = work.split_at_mut(from);
+            let Some(strips) = rest.get_mut(..len) else { break };
+            for (_, st) in strips.iter_mut().filter(|_| now > 0) {
+                key::feed_early(s, st, done, self.pan_law, frames, |age| blk.clock(age));
             }
-        });
+            run_strips(strips, |(i, st)| {
+                if let Some(t) = s.tracks.get(*i) {
+                    let blk = Block { soloed_out: solo_muted.get(*i).copied().unwrap_or(false), ..blk };
+                    process_strip(s, t, st, &busses, &live_in, blk);
+                }
+            });
+            from += len;
+        }
         self.busses = busses;
         // Delay compensation: align every strip to the slowest. Direct-to-main outputs also wait
         // for the slowest aux return. Aux latency has to be read before those outputs are routed,
@@ -972,6 +1001,7 @@ impl MixEngine {
             if self.lfe_lowpass_hz > 0.0 {
                 st.lfe.prepare(t.mixer.sends.len(), self.max_block);
             }
+            key::feed_late(s, &mut st, &self.strips, &self.busses, frames);
             let live_in = self.live_input(armed_input);
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
             let ch = st.buf.len();
@@ -992,7 +1022,8 @@ impl MixEngine {
         // The tracks and Aux returns in the main mix wait for the slowest.
         let mut age = send_automation::SignalAge::Known(0).delayed(self.track_latency + self.aux_latency);
         for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
-            if let Some(strip) = self.strips.get_mut(&t.id) {
+            if let Some(mut strip) = self.strips.remove(&t.id) {
+                key::feed_late(s, &mut strip, &self.strips, &self.busses, frames);
                 for (dst, src) in strip.buf.iter_mut().zip(self.main.iter()) {
                     if let (Some(d), Some(sr)) = (dst.get_mut(..frames), src.get(..frames)) {
                         d.copy_from_slice(sr);
@@ -1006,7 +1037,7 @@ impl MixEngine {
                     {
                         apply_params(slot, ins, t, i, blk.clock(age).at(0));
                         slot.plugin.set_transport(&transport);
-                        slot.plugin.process(&mut strip.buf, frames);
+                        strip::run_plugin(slot, strip.keys.get_mut(i).and_then(Option::as_deref_mut), &mut strip.buf, age, frames);
                         if contain_failure(slot, &mut strip.buf, frames) {
                             strip.failures.record(i);
                         } else {
@@ -1023,6 +1054,7 @@ impl MixEngine {
                 m.measure(&self.main, frames, 0.0);
                 m.plugin_failures = strip.failures;
                 m.late = Late { fader: clock.late(), ..Late::default() };
+                self.strips.insert(t.id, strip);
             }
         }
     }
@@ -1289,5 +1321,7 @@ pub const CLICK_NOTE_DENOMINATORS: [f64; 7] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 6
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod key_tests;
 #[cfg(test)]
 mod send_age_tests;

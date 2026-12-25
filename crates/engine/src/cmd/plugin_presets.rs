@@ -199,7 +199,8 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     for &track in std::iter::once(&t).chain(&linked) {
         let ins = plugin_mut(e.session_mut(), track, slot, LOAD)?;
         // Stored values are sent to the plugin after its state: the old ones would undo the preset.
-        ins.params.retain(|id, value| tried.plugin.param(id).filter(|v| v.is_finite()).map(|v| *value = v).is_some());
+        ins.params
+            .retain(|id, value| soundcraft_mix::is_key_param(id) || tried.plugin.param(id).filter(|v| v.is_finite()).map(|v| *value = v).is_some());
         ins.set_state_bytes(&state);
         ins.preset.clone_from(&preset);
         e.replace_plugin_state(track, index);

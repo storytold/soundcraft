@@ -1347,7 +1347,12 @@ fn save_current(app: &mut SoundApp, p: &Plugin, name: &str) -> Result<String, St
         return Err(crate::localization::text("saving a hosted plugin's settings as a preset isn't supported yet").to_string());
     }
     let (track, slot) = on_destination(app, &p.id).ok_or_else(|| crate::localization::text("the plugin isn't on the track").to_string())?;
-    let params = app.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref().map(|i| json!(i.params))).unwrap_or_default();
+    let params = app
+        .engine
+        .session()
+        .track(track)
+        .and_then(|t| t.mixer.inserts.get(slot)?.as_ref().map(|i| json!(crate::panels::preset_params(&i.params))))
+        .unwrap_or_default();
     let dir = crate::panels::preset_dir(app, &p.id).ok_or_else(|| crate::localization::text("user presets need the desktop app").to_string())?;
     let body = json!({"format": "soundcraft-plugin-preset", "plugin": p.id, "params": params});
     let clean = crate::panels::save_preset_as(&dir, name, &body)?;

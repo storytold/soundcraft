@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use vst3::ComWrapper;
 
+/// The input port of the sidechain (`ffi::KEY_BUS`).
+const KEY_PORT: usize = 1;
 /// Largest block we set a plugin up for.
 const MAX_BLOCK: usize = 1 << 16;
 /// Most channels a host strip may ask for.
@@ -61,6 +63,9 @@ pub struct Vst3Plugin {
     outputs: BusBuffers,
     has_input: bool,
     has_output: bool,
+    /// The sidechain input is on (from the next `prepare`), and whether the plugin has one to feed.
+    key_on: bool,
+    has_key: bool,
     event_input: bool,
     held: [bool; 128],
     channels: usize,
@@ -111,6 +116,8 @@ impl Vst3Plugin {
             outputs: BusBuffers::new(&[], 0),
             has_input: false,
             has_output: false,
+            key_on: false,
+            has_key: false,
             event_input: false,
             held: [false; 128],
             channels: 2,
@@ -376,12 +383,13 @@ impl Plugin for Vst3Plugin {
         let mb = max_block.clamp(1, MAX_BLOCK);
         self.channels = channels.clamp(1, MAX_CHANNELS);
         self.max_block = 0;
-        match self.inst.configure(sr, mb, self.channels == 1) {
+        match self.inst.configure(sr, mb, self.channels == 1, self.key_on) {
             Ok(layout) => {
                 self.inputs = BusBuffers::new(&layout.inputs, mb);
                 self.outputs = BusBuffers::new(&layout.outputs, mb);
                 self.has_input = layout.inputs.first().is_some_and(|&c| c > 0);
                 self.has_output = layout.outputs.first().is_some_and(|&c| c > 0);
+                self.has_key = self.key_on && self.inst.key_input();
                 self.event_input = layout.event_input;
                 self.max_block = mb;
                 self.latency = self.inst.latency() as usize;
@@ -399,6 +407,18 @@ impl Plugin for Vst3Plugin {
     fn set_offline(&mut self, offline: bool) {
         // `processMode`, set up by the next `prepare`.
         self.inst.set_offline(offline);
+    }
+
+    fn set_key_input(&mut self, on: bool) {
+        self.key_on = on;
+    }
+
+    fn key_channels(&self) -> usize {
+        if self.has_key { 2 } else { 0 }
+    }
+
+    fn process_keyed(&mut self, io: &mut [Vec<f32>], key: &[Vec<f32>], frames: usize) {
+        self.run(io, key, frames);
     }
 
     fn reset(&mut self) {
@@ -474,61 +494,7 @@ impl Plugin for Vst3Plugin {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        if !self.inst.is_active() || self.max_block == 0 {
-            return;
-        }
-        let ch = self.channels.min(io.len());
-        let frames = io.iter().take(ch).map(Vec::len).fold(frames, usize::min);
-        if frames == 0 || ch == 0 {
-            return;
-        }
-        if self.inst.host().latency_changed.swap(false, Ordering::Relaxed) {
-            self.latency = self.inst.latency() as usize;
-        }
-        let last = u32::try_from(frames - 1).unwrap_or(u32::MAX);
-        for e in &mut self.notes {
-            if e.time() > last {
-                e.set_time(last);
-            }
-        }
-        for c in &mut self.controls {
-            c.0 = c.0.min(last);
-        }
-        let mut start = 0usize;
-        while start < frames {
-            let n = (frames - start).min(self.max_block);
-            let end = u32::try_from(start + n).unwrap_or(u32::MAX);
-            // Feed the main input bus (mono sources fill every bus channel).
-            if self.has_input {
-                feed_input(&mut self.inputs, 0, io, ch, (start, n));
-            }
-            let k = self.notes.iter().position(|e| e.time() >= end).unwrap_or(self.notes.len());
-            let offset = u32::try_from(start).unwrap_or(u32::MAX);
-            let notes = self.notes.get(..k).unwrap_or(&[]);
-            let r = self.inst.process(ProcessInput {
-                frames: n,
-                inputs: &mut self.inputs,
-                outputs: &mut self.outputs,
-                params: &self.pending,
-                controls: &self.controls,
-                notes,
-                offset,
-                project_time: self.position,
-                transport: self.transport.as_ref(),
-            });
-            self.pending.clear();
-            self.notes.drain(..k);
-            self.position = self.position.saturating_add(i64::try_from(n).unwrap_or(0));
-            match r {
-                Ok(()) if self.has_output => {
-                    read_output(&self.outputs, 0, io, ch, (start, n));
-                }
-                Err(e) => log::debug!("{}: {e}", self.info.id),
-                _ => {}
-            }
-            start += n;
-        }
-        self.controls.clear();
+        self.run(io, &[], frames);
     }
 
     fn latency(&self) -> usize {
@@ -665,6 +631,75 @@ impl Plugin for Vst3Plugin {
             }
             link.save_state()
         }))
+    }
+}
+
+impl Vst3Plugin {
+    /// One block, with `key` on the sidechain input (nothing: silence).
+    fn run(&mut self, io: &mut [Vec<f32>], key: &[Vec<f32>], frames: usize) {
+        if !self.inst.is_active() || self.max_block == 0 {
+            return;
+        }
+        let ch = self.channels.min(io.len());
+        let frames = io.iter().take(ch).map(Vec::len).fold(frames, usize::min);
+        if frames == 0 || ch == 0 {
+            return;
+        }
+        if self.inst.host().latency_changed.swap(false, Ordering::Relaxed) {
+            self.latency = self.inst.latency() as usize;
+        }
+        let last = u32::try_from(frames - 1).unwrap_or(u32::MAX);
+        for e in &mut self.notes {
+            if e.time() > last {
+                e.set_time(last);
+            }
+        }
+        for c in &mut self.controls {
+            c.0 = c.0.min(last);
+        }
+        let mut start = 0usize;
+        while start < frames {
+            let n = (frames - start).min(self.max_block);
+            let end = u32::try_from(start + n).unwrap_or(u32::MAX);
+            // Feed the main input bus (mono sources fill every bus channel).
+            if self.has_input {
+                feed_input(&mut self.inputs, 0, io, ch, (start, n));
+            }
+            if self.has_key {
+                let given = key.iter().map(Vec::len).min().is_some_and(|len| len >= start + n);
+                if given {
+                    feed_input(&mut self.inputs, KEY_PORT, key, key.len(), (start, n));
+                } else {
+                    self.inputs.silence(KEY_PORT, n);
+                }
+            }
+            let k = self.notes.iter().position(|e| e.time() >= end).unwrap_or(self.notes.len());
+            let offset = u32::try_from(start).unwrap_or(u32::MAX);
+            let notes = self.notes.get(..k).unwrap_or(&[]);
+            let r = self.inst.process(ProcessInput {
+                frames: n,
+                inputs: &mut self.inputs,
+                outputs: &mut self.outputs,
+                params: &self.pending,
+                controls: &self.controls,
+                notes,
+                offset,
+                project_time: self.position,
+                transport: self.transport.as_ref(),
+            });
+            self.pending.clear();
+            self.notes.drain(..k);
+            self.position = self.position.saturating_add(i64::try_from(n).unwrap_or(0));
+            match r {
+                Ok(()) if self.has_output => {
+                    read_output(&self.outputs, 0, io, ch, (start, n));
+                }
+                Err(e) => log::debug!("{}: {e}", self.info.id),
+                _ => {}
+            }
+            start += n;
+        }
+        self.controls.clear();
     }
 }
 
