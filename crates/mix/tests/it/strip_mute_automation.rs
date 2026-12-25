@@ -61,8 +61,9 @@ fn existing_held_mute_curve_and_threshold_are_preserved() {
 }
 #[test]
 fn mute_automation_gates_post_fader_sends_and_leaves_pre_fader_sends_sounding() {
-    for pre in [false, true] {
+    for (pre, on_vca) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mut s, t) = fixture();
+        let muted = if on_vca { vca_master(&mut s, t) } else { t };
         let bus = s.add_bus("Send", ChannelFormat::Stereo);
         let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Return"));
         s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
@@ -75,7 +76,7 @@ fn mute_automation_gates_post_fader_sends_and_leaves_pre_fader_sends_sounding() 
         send.level_db = -3.0;
         tr.mixer.sends[0] = Some(send);
         let reference = rendered(&s, 512);
-        mute(&mut s, t, 101, 200);
+        mute(&mut s, muted, 101, 200);
         for block in [63, 512] {
             if pre {
                 assert_eq!(rendered(&s, block), reference, "block {block}");
@@ -162,16 +163,47 @@ fn no_active_mute_lane_preserves_fader_and_pan_schedules_exactly() {
         assert_eq!(rendered(&with_lane, block), rendered(&no_lane, block));
     }
 }
+/// Makes `t` a member of a new VCA Master.
+fn vca_master(s: &mut Session, t: TrackId) -> TrackId {
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Stereo, Some("VCA"));
+    s.track_mut(t).unwrap().mixer.vca = Some(vca.0);
+    vca
+}
 #[test]
 fn static_vca_mute_remains_dominant_over_member_mute_automation() {
     let (mut s, t) = fixture();
-    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Stereo, Some("VCA"));
+    let vca = vca_master(&mut s, t);
     s.track_mut(vca).unwrap().mixer.mute = true;
-    s.track_mut(t).unwrap().mixer.vca = Some(vca.0);
     let reference = rendered(&s, 512);
     gated_silent(&reference);
     mute(&mut s, t, 101, 200);
     gated_silent(&rendered(&s, 512));
+}
+#[test]
+fn a_member_is_silent_where_its_own_mute_curve_or_its_vca_masters_mutes() {
+    let (mut s, t) = fixture();
+    let vca = vca_master(&mut s, t);
+    let reference = rendered(&s, 512);
+    mute(&mut s, vca, 101, 200);
+    for block in [63, 512] {
+        gated(&rendered(&s, block), &reference, 101, 200);
+    }
+    // The member's own mute begins inside the VCA Master's and ends after it.
+    mute(&mut s, t, 150, 300);
+    gated(&rendered(&s, 512), &reference, 101, 300);
+}
+#[test]
+fn an_inactive_vca_master_or_one_that_does_not_read_its_curves_mutes_nothing() {
+    let (mut s, t) = fixture();
+    let vca = vca_master(&mut s, t);
+    let reference = rendered(&s, 512);
+    mute(&mut s, vca, 101, 200);
+    let mut inactive = s.clone();
+    inactive.track_mut(vca).unwrap().inactive = true;
+    s.track_mut(vca).unwrap().mixer.automation_mode = AutomationMode::Off;
+    for s in [inactive, s] {
+        assert_eq!(rendered(&s, 512), reference);
+    }
 }
 
 struct Counted {
