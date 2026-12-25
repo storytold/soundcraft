@@ -1,12 +1,18 @@
+use std::sync::Arc;
+
+use craft_asr::transcribe::{FixedTranscriber, Transcript};
 use egui::vec2;
 use egui_kittest::Harness;
 use serde_json::json;
 use soundcraft_ui_egui::preferences::PreferencesPage;
 use soundcraft_ui_egui::{Services, SoundApp, menus};
 
-/// The demo session with an audio clip selected, which some windows are about.
+/// The demo session with an audio clip selected, which some windows are about, and a stand-in for the downloaded speech
+/// model that Transcribe Clips needs.
 fn demo_app() -> SoundApp {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let transcript = Transcript { language: "en".into(), source: String::new(), speakers: Vec::new(), words: Vec::new() };
+    app.engine.transcriber = Some(Arc::new(FixedTranscriber { transcript, id: "stand-in".into() }));
     let clip = app.engine.session().track_by_name("Kick").unwrap().clips()[0].id;
     app.run("edit.select", json!({"clips": [clip]})).unwrap();
     app

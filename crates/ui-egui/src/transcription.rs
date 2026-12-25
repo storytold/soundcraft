@@ -546,10 +546,14 @@ mod tests {
         let mut h = harness(false);
         h.run_steps(2);
         let enter = |repeat| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE };
-        // the Enter that chose the menu item goes down before the window opens, and stays down
+        h.get_by_label("Setup").click();
+        h.run_steps(3);
+        h.get_by_label_contains("Speech Models...").focus();
+        h.run_steps(1);
+        // the Enter that chooses the menu item opens the window, and stays down
         h.event(enter(false));
         h.run_steps(1);
-        h.state_mut().run("window.speech_models", serde_json::json!({"value": true})).unwrap();
+        assert!(h.state().transcription.show_models, "Enter on the menu item opens the window");
         until_listed(&mut h);
         h.run_steps(3);
         let focused = h.ctx.memory(|m| m.focused());
