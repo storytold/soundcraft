@@ -6,6 +6,8 @@ mod es;
 mod fi;
 #[path = "../locales/fr/mod.rs"]
 mod fr;
+#[path = "../locales/ka/mod.rs"]
+mod ka;
 #[path = "../locales/pt-BR/mod.rs"]
 mod pt_br;
 #[path = "../locales/zh-Hans/mod.rs"]
@@ -15,6 +17,14 @@ use std::cell::Cell;
 
 thread_local! {
     static CURRENT_LANGUAGE: Cell<Language> = const { Cell::new(Language::English) };
+    /// Whether the fonts installed on this thread draw Georgian. True until [`crate::fonts::install`]
+    /// has looked: nothing is drawn before that.
+    static GEORGIAN_FACE: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Records whether the installed fonts draw Georgian; see [`Language::can_show`].
+pub(crate) fn set_georgian_face(present: bool) {
+    GEORGIAN_FACE.with(|face| face.set(present));
 }
 
 /// A language supported by the UI.
@@ -33,11 +43,14 @@ pub enum Language {
     SimplifiedChinese,
     #[serde(rename = "fi")]
     Finnish,
+    #[serde(rename = "ka")]
+    Georgian,
 }
 
 impl Language {
     /// All supported languages, in the order they are shown in the language menu.
-    pub const ALL: [Self; 6] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::Finnish];
+    pub const ALL: [Self; 7] =
+        [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::Finnish, Self::Georgian];
 
     /// Stable language tag used in preferences and control commands.
     pub const fn id(self) -> &'static str {
@@ -48,6 +61,7 @@ impl Language {
             Self::Spanish => "es",
             Self::SimplifiedChinese => "zh-Hans",
             Self::Finnish => "fi",
+            Self::Georgian => "ka",
         }
     }
 
@@ -60,18 +74,42 @@ impl Language {
             Self::Spanish => "Spanish",
             Self::SimplifiedChinese => "Simplified Chinese",
             Self::Finnish => "Finnish",
+            Self::Georgian => "Georgian",
         }
     }
 
+    /// Whether the interface can draw the language now. Georgian needs a face that has it: a native
+    /// build offers it only when the installed fonts do, and the web build, which bundles none, never.
+    pub fn can_show(self) -> bool {
+        self.can_show_on(cfg!(target_arch = "wasm32")) && (self != Self::Georgian || GEORGIAN_FACE.with(Cell::get))
+    }
+
+    /// [`can_show`](Self::can_show) for an explicit platform, so the web rule is testable natively.
+    pub const fn can_show_on(self, web: bool) -> bool {
+        !(web && matches!(self, Self::Georgian))
+    }
+
+    /// The language a tag names, if this build can draw it.
     pub fn parse(tag: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|language| language.id().eq_ignore_ascii_case(tag.trim()))
+        Self::ALL.into_iter().filter(|language| language.can_show()).find(|language| language.id().eq_ignore_ascii_case(tag.trim()))
+    }
+
+    /// Why [`parse`](Self::parse) refused `tag`: no loaded font draws the language, or there is no such language.
+    pub fn refusal(tag: &str) -> String {
+        match Self::ALL.into_iter().find(|language| language.id().eq_ignore_ascii_case(tag.trim())) {
+            Some(language) => format!("no loaded font can draw {}", language.native_name()),
+            None => {
+                let offered: Vec<&str> = Self::ALL.into_iter().filter(|language| language.can_show()).map(Self::id).collect();
+                format!("unknown language `{tag}` ({})", offered.join(", "))
+            }
+        }
     }
 
     /// Rewrites the decimal point of a rendered number for this language.
     pub fn localize_decimal(self, number: &str) -> String {
         match self {
             Self::English => number.to_owned(),
-            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::Finnish => number.replace('.', ","),
+            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::Finnish | Self::Georgian => number.replace('.', ","),
             Self::SimplifiedChinese => number.to_owned(),
         }
     }
@@ -85,12 +123,15 @@ impl Language {
             Self::Spanish => es::translate(source).unwrap_or(source),
             Self::SimplifiedChinese => zh_hans::translate(source).unwrap_or(source),
             Self::Finnish => fi::translate(source).unwrap_or(source),
+            Self::Georgian => ka::translate(source).unwrap_or(source),
         }
     }
 }
 
 /// Sets the language used by text widgets on this thread for the duration of a UI frame.
 pub fn enter(language: Language) -> LanguageScope {
+    // A saved or scripted language this build cannot draw shows in English instead of as boxes.
+    let language = if language.can_show() { language } else { Language::English };
     let previous = CURRENT_LANGUAGE.with(|current| current.replace(language));
     LanguageScope(previous)
 }
@@ -137,6 +178,7 @@ fn error_text_in(language: Language, message: &str, depth: usize) -> String {
         Language::Spanish => es::ERROR_TEMPLATES,
         Language::SimplifiedChinese => zh_hans::ERROR_TEMPLATES,
         Language::Finnish => fi::ERROR_TEMPLATES,
+        Language::Georgian => ka::ERROR_TEMPLATES,
     };
     let mut best: Option<(usize, &str, Vec<(String, String)>)> = None;
     for (template, translation) in templates {
@@ -408,6 +450,21 @@ mod tests {
         assert_eq!(Language::parse(" FR "), Some(Language::French));
         assert_eq!(Language::parse("de"), None);
         assert_eq!(Language::parse(" ZH-hans "), Some(Language::SimplifiedChinese));
+        assert_eq!(Language::parse(" KA "), Some(Language::Georgian));
+    }
+
+    #[test]
+    fn georgian_is_kept_off_the_web_build_until_it_bundles_a_face() {
+        for language in Language::ALL {
+            assert!(language.can_show_on(false), "{language:?} is offered natively");
+            assert_eq!(language.can_show_on(true), language != Language::Georgian, "{language:?} on the web");
+        }
+        // This test binary is native, so with a face Georgian parses and is entered as itself.
+        super::set_georgian_face(true);
+        assert!(Language::Georgian.can_show());
+        assert_eq!(Language::parse("ka"), Some(Language::Georgian));
+        let _scope = enter(Language::Georgian);
+        assert_eq!(super::current_language(), Language::Georgian);
     }
 
     #[test]
@@ -416,7 +473,7 @@ mod tests {
         assert_eq!(Language::PortugueseBrazil.text("A source string with no catalog entry"), "A source string with no catalog entry");
         assert_ne!(Language::SimplifiedChinese.text("Appearance"), "Appearance");
         assert_eq!(Language::English.text("Appearance"), "Appearance");
-        for language in [Language::French, Language::Spanish] {
+        for language in [Language::French, Language::Spanish, Language::Georgian] {
             assert_ne!(language.text("Appearance"), "Appearance", "{language:?}");
             assert_eq!(language.text("A source string with no catalog entry"), "A source string with no catalog entry");
         }
@@ -448,6 +505,7 @@ mod tests {
             ("pt-BR", super::pt_br::translate),
             ("es", super::es::translate),
             ("fi", super::fi::translate),
+            ("ka", super::ka::translate),
         ] {
             let missing: Vec<&str> = labels.iter().copied().filter(|label| lookup(label).is_none()).collect();
             assert!(missing.len() < labels.len(), "{locale}: the catalog translates none of the {} menu labels", labels.len());
@@ -529,6 +587,13 @@ mod tests {
     }
 
     #[test]
+    fn georgian_numbers_use_a_decimal_comma_only_with_a_precision() {
+        let _scope = enter(Language::Georgian);
+        assert_eq!(format_positional("{:.1} dB", &[Arg::new(&-6.04_f64)]), "-6,0 dB");
+        assert_eq!(format_positional("{}", &[Arg::new(&"v1.2")]), "v1.2");
+    }
+
+    #[test]
     fn positional_templates_fill_in_order() {
         assert_eq!(format_positional("{} of {}", &[Arg::new(&1), Arg::new(&"two")]), "1 of two");
         assert_eq!(format_positional("no fields", &[Arg::new(&1)]), "no fields");
@@ -599,11 +664,12 @@ mod tests {
     type Lookup = fn(&str) -> Option<&'static str>;
 
     /// Every catalog: its tag, source file and lookup.
-    const CATALOGS: [(&str, &str, Lookup); 4] = [
+    const CATALOGS: [(&str, &str, Lookup); 5] = [
         ("pt-BR", include_str!("../locales/pt-BR/mod.rs"), super::pt_br::translate),
         ("fr", include_str!("../locales/fr/mod.rs"), super::fr::translate),
         ("es", include_str!("../locales/es/mod.rs"), super::es::translate),
         ("fi", include_str!("../locales/fi/mod.rs"), super::fi::translate),
+        ("ka", include_str!("../locales/ka/mod.rs"), super::ka::translate),
     ];
 
     /// Every `"source" => "translation"` pair of a catalog, read from its source file.
@@ -706,7 +772,12 @@ mod tests {
     /// catalog lacks is reported here, not a failure.
     #[test]
     fn source_strings_without_a_translation_are_reported() {
-        for (locale, lookup) in [("pt-BR", super::pt_br::translate as Lookup), ("zh-Hans", super::zh_hans::translate), ("fi", super::fi::translate)] {
+        for (locale, lookup) in [
+            ("pt-BR", super::pt_br::translate as Lookup),
+            ("zh-Hans", super::zh_hans::translate),
+            ("fi", super::fi::translate),
+            ("ka", super::ka::translate),
+        ] {
             let (found, missing) = scan_source_strings(lookup);
             assert!(missing.len() < found, "{locale}: the scan found {found} strings and the catalog lacks {}", missing.len());
             if !missing.is_empty() {
@@ -735,5 +806,21 @@ mod tests {
         }
         // A value that is just "s" (a track named `s`, say) stays as it is.
         assert!(error_text("bad parameters for `track.rename`: s").contains(": s"));
+    }
+
+    #[test]
+    fn georgian_clip_count_errors_translate_for_one_and_many() {
+        for (message, expected) in [
+            (
+                "`Kick` is used by 1 clip on the timeline; pass `with_clips: true` to remove it too",
+                "`Kick` გამოიყენება დროის ხაზის 1 კლიპში; მის წასაშლელადაც გადაეცით `with_clips: true`",
+            ),
+            (
+                "`Kick` is used by 2 clips on the timeline; pass `with_clips: true` to remove them too",
+                "`Kick` გამოიყენება დროის ხაზის 2 კლიპში; მათი წასაშლელადაც გადაეცით `with_clips: true`",
+            ),
+        ] {
+            assert_eq!(super::error_text_in(Language::Georgian, message, 0), expected);
+        }
     }
 }

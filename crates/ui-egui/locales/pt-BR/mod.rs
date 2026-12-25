@@ -1872,6 +1872,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Spanish" => "Espanhol",
         "Simplified Chinese" => "Chinês simplificado",
         "Finnish" => "Finlandês",
+        "Georgian" => "Georgiano",
         "key:Space" => "Espaço",
         "key:Up" => "Cima",
         "key:Down" => "Baixo",

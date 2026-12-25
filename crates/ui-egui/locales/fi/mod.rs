@@ -1754,6 +1754,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "English" => "Englanti",
         "Portuguese (Brazil)" => "Portugali (Brasilia)",
         "Finnish" => "Suomi",
+        "Georgian" => "Georgia",
         "French" => "Ranska",
         "Spanish" => "Espanja",
         "Simplified Chinese" => "Kiina (yksinkertaistettu)",

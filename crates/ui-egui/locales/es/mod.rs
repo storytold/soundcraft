@@ -1804,6 +1804,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Spanish" => "Español",
         "Simplified Chinese" => "Chino simplificado",
         "Finnish" => "Finlandés",
+        "Georgian" => "Georgiano",
         "Speed Ramp" => "Speed Ramp",
         "Splice" => "Splice",
         "Split into Mono" => "Dividir en mono",

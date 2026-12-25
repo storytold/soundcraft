@@ -1,9 +1,9 @@
 # Localization parity
 
-> **Last reviewed:** 2026-11-13 · **Last updated:** 2026-12-03 · **Change:** minor (the Han fallback now leads with the unambiguously Simplified macOS faces, and the UI families append the system Japanese, Chinese and Korean faces ordered by the interface language, with an OFL web subset; previously minor: zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-13 · **Last updated:** 2026-12-03 · **Change:** minor (the Han fallback now leads with the unambiguously Simplified macOS faces, and the UI families append the system Japanese, Chinese and Korean faces ordered by the interface language, with an OFL web subset; previously minor: Georgian (ka) catalog, the strings pt-BR covers; previously minor: zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 SoundCraft defaults to English and supports selecting Brazilian Portuguese, French, Spanish,
-Simplified Chinese and Finnish. The Spanish catalog covers the same fixed UI strings and engine errors as pt-BR, and the
+Simplified Chinese, Finnish and Georgian. The Spanish catalog covers the same fixed UI strings and engine errors as pt-BR, and the
 Finnish catalog covers most of them (missing strings show in English);
 the French catalog is partial (missing strings show in English). The pt-BR and zh-Hans catalogs
 cover all fixed UI strings found in the current source: command labels, menus, Appearance,
@@ -37,6 +37,7 @@ when SoundCraft reads it), PR #141 (bundled multilingual font fallbacks), issue 
 | Indonesian | id | 0 (0 %) | ❌ | Latin ✅ | no | none | 3–5 | ❌ |
 | Japanese | ja | 0 (0 %) | ❌ | 🟡 Han fallback draws Japanese kanji, no kana face and no IME testing | no | none | 6–10 | ✅ |
 | German | de | 0 (0 %) | ❌ | Latin ✅ | no | none | 3–5 | ✅ |
+| Georgian | ka | ✅ the strings the pt-BR catalog covers; newer ones show in English (menus, dialogs, tooltips, accessibility names, formatted messages, engine errors; decimal comma); catalog tests pass | ❌ | Georgian script ✅ with an installed Georgian system font (Noto Sans Georgian, SF Georgian, Sylfaen, DejaVu Sans) | no | as pt-BR | 0–4 | ❌ |
 | Korean | ko | 0 (0 %) | ❌ | 🟡 Hangul system-font fallback, no IME testing | no | none | 6–10 | ✅ |
 | Vietnamese | vi | 0 (0 %) | ❌ | 🟡 Latin with stacked diacritics, untested | no | none | 3–5 | ❌ |
 
@@ -57,14 +58,14 @@ since the Han list is Simplified-first.
 ## Usage
 
 - Pick the language in Appearance ▸ Language, or run the `ui.language` command with
-  `{"language": "pt-BR"}` (or `"en"`, `"fr"`, `"es"`, `"zh-Hans"`, `"fi"`); with no parameter it reports the
+  `{"language": "pt-BR"}` (or `"en"`, `"fr"`, `"es"`, `"zh-Hans"`, `"fi"`, `"ka"`); with no parameter it reports the
   current language. Example: `soundcraft-cli run --demo --cmd 'ui.language={"language":"zh-Hans"}'`.
 - The choice is a global preference saved with the UI state (like the theme); recalling a saved
   window configuration does not change it.
 - Strings missing from the catalog fall back to English. The tests check placeholder parity and
   duplicate keys, and list (without failing) the strings passed to `text` / `localized_format!`
   and the menu labels that a catalog lacks.
-- How a catalog is edited depends on how it is kept. pt-BR, fr, es and fi are hand-written: add a
+- How a catalog is edited depends on how it is kept. pt-BR, fr, es, fi and ka are hand-written: add a
   `"English text" => "translated text"` arm to `crates/ui-egui/locales/<tag>/mod.rs`. zh-Hans is
   generated: add the row to `crates/ui-egui/src/i18n/zh-hans.tsv` and run
   `python3 docs/i18n/tools/gen_zh_hans_locale.py` — never edit the generated module by hand. See
@@ -75,6 +76,7 @@ since the Han list is Simplified-first.
 | Date | Change | Summary |
 |---|---|---|
 | 2026-12-03 | minor | The Han fallback leads with the unambiguously Simplified macOS faces: Hiragino Sans GB first, PingFang next, and STHeiti read at its Heiti SC face (index 1, not the Traditional Heiti TC at 0), so macOS draws Simplified Chinese shapes |
+| 2026-11-29 | minor | Added the Georgian (ka) language: `locales/ka/mod.rs`, picker entry, decimal comma and catalog tests |
 | 2026-11-29 | minor | Added a Finnish (`fi`) catalog for most of the fixed UI strings and engine error templates; it joins the catalog tests (parse, unique keys, placeholders) and the missing-string reports |
 | 2026-11-27 | minor | Completed the Spanish catalog (all fixed UI strings and engine errors) with a native-speaker terminology review; Spanish menu-coverage test; the path prompt's `File path` and `Folder path` fields are translated apart from the Auto Pan `Path` parameter |
 | 2026-11-24 | minor | French and Spanish catalogs (`locales/fr`, `locales/es`, 1,368 strings each) from PR #143, on the `localization` layer; Appearance ▸ Language lists them; estimates unchanged |

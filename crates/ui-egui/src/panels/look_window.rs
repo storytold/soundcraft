@@ -412,7 +412,7 @@ fn general_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     let mut selected_language = None;
     egui::ComboBox::from_label(text("Language")).selected_text(text(language.native_name())).show_ui(ui, |ui| {
-        for choice in crate::localization::Language::ALL {
+        for choice in crate::localization::Language::ALL.into_iter().filter(|choice| choice.can_show()) {
             if ui.selectable_label(language == choice, text(choice.native_name())).clicked() {
                 selected_language = Some(choice);
             }

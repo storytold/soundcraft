@@ -444,6 +444,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "GROUPS" => "编组",
         "Gain" => "增益",
         "Get Info..." => "获取信息...",
+        "Georgian" => "格鲁吉亚语",
         "Get Preferences" => "获取首选项",
         "Glide Pan Only" => "仅滑变声像",
         "Glide to All Enabled" => "滑变到全部已启用项",
