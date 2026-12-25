@@ -252,6 +252,10 @@ pub(crate) struct Strip {
     /// the track stops hearing it ([`listens`]), the lines are emptied ([`Strip::forget_delay`]). A
     /// block that ended on its clips leaves this false, so the clip audio in the lines plays out.
     pub(crate) listening: bool,
+    /// The frames of the last block that were this track's live input. A punch edge inside the
+    /// block makes it part of the block: those frames play without a wait, the rest lines up
+    /// ([`DelayLine::process_around`]).
+    pub(crate) heard: std::ops::Range<usize>,
     pub(crate) outbuf: Vec<Vec<f32>>,
     /// The low-passes of this strip's LFE sends, when the session filters them.
     pub(crate) lfe: super::lfe::LfeFeeds,
@@ -314,8 +318,30 @@ impl DelayLine {
         }
     }
     pub(crate) fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.process_span(io, 0..frames);
+    }
+    /// [`DelayLine::process`], except that frames `live` of the block play as they are: a
+    /// monitored input heard without a wait in a block that a punch edge splits. The line forgets
+    /// them and all before them, so they never play a second time, and the frames after them
+    /// start from silence (the track's own audio from there waits, as after a punch-out on a block
+    /// edge). An empty `live` is [`DelayLine::process`]. No allocation.
+    pub(crate) fn process_around(&mut self, io: &mut [Vec<f32>], frames: usize, live: std::ops::Range<usize>) {
+        if live.is_empty() {
+            self.process(io, frames);
+            return;
+        }
+        self.process_span(io, 0..live.start.min(frames));
+        self.clear();
+        self.process_span(io, live.end.min(frames)..frames);
+    }
+    /// Delay frames `span` of `io`, as the next frames to come through the line.
+    fn process_span(&mut self, io: &mut [Vec<f32>], span: std::ops::Range<usize>) {
+        let frames = span.len();
+        if frames == 0 {
+            return;
+        }
         if self.len == 0 {
-            self.pass(io, frames);
+            self.pass_span(io, span);
             return;
         }
         let start = self.idx;
@@ -328,7 +354,7 @@ impl DelayLine {
             }
             let silent = self.len.saturating_sub(self.held);
             let mut i = start % cap;
-            for (k, x) in ch.iter_mut().take(frames).enumerate() {
+            for (k, x) in ch.iter_mut().take(span.end).skip(span.start).enumerate() {
                 if let Some(w) = ring.get_mut(i) {
                     *w = *x;
                 }
@@ -345,8 +371,10 @@ impl DelayLine {
         self.idx = end;
         self.hold(frames);
     }
-    /// Take in `io` without delaying it (a zero delay). Nothing to do for a line without room.
-    pub(crate) fn pass(&mut self, io: &[Vec<f32>], frames: usize) {
+    /// Take in frames `span` of `io` without delaying them (a zero delay). Nothing to do for a
+    /// line without room.
+    fn pass_span(&mut self, io: &[Vec<f32>], span: std::ops::Range<usize>) {
+        let frames = span.len();
         let start = self.idx;
         let mut end = start;
         for (ring, ch) in self.bufs.iter_mut().zip(io) {
@@ -355,7 +383,8 @@ impl DelayLine {
                 continue;
             }
             let mut i = start % cap;
-            for part in ch.get(..frames).unwrap_or(ch).chunks(cap) {
+            let part = ch.get(span.start.min(ch.len())..span.end.min(ch.len())).unwrap_or(&[]);
+            for part in part.chunks(cap) {
                 let (tail, head) = part.split_at(part.len().min(cap - i));
                 if let Some(w) = ring.get_mut(i..i + tail.len()) {
                     w.copy_from_slice(tail);
@@ -380,6 +409,11 @@ impl DelayLine {
 }
 
 impl Strip {
+    /// The whole last block was live input, so it skipped delay compensation altogether.
+    pub(crate) fn heard_whole_block(&self) -> bool {
+        self.listening && self.heard.start == 0
+    }
+
     /// Empty the delay-compensation lines (no allocation), so what they hold is never played: the live input of a track that stopped hearing it.
     /// Nothing that came in late is left then.
     pub(crate) fn forget_delay(&mut self) {
@@ -434,6 +468,7 @@ impl Strip {
             out_extra: DelayLine::default(),
             send_extra: Vec::new(),
             listening: false,
+            heard: 0..0,
             outbuf: Vec::new(),
             lfe: super::lfe::LfeFeeds::new(),
             failures: PluginFailures::default(),
@@ -995,6 +1030,8 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     }
     // Whether this block ends on live input, set by the arm that feeds it.
     let mut ends_on_input = false;
+    // The frames that are live input, set with it.
+    let mut heard = 0..0;
     let mut input_age = SignalAge::Known(0);
     strip.resting = false;
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
@@ -1011,6 +1048,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             }
             monitor_input(t, strip, live, frames);
             ends_on_input = true;
+            heard = 0..frames;
         }
         TrackKind::Audio if live.monitor_only => {}
         // Inside the punch an armed track never plays the take it replaces. With Options > Monitor
@@ -1024,7 +1062,10 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             if let ArmedInput::Punch { from, to } = live.armed_input {
                 if crate::monitors_armed_input(s) {
                     monitor_input_span(t, strip, live, from, to);
-                    ends_on_input = to == frames && !live.input.is_empty();
+                    if !live.input.is_empty() {
+                        ends_on_input = to == frames;
+                        heard = from..to;
+                    }
                 } else {
                     silence_span(strip, from, to);
                 }
@@ -1054,6 +1095,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         _ => {}
     }
     strip.listening = ends_on_input;
+    strip.heard = heard;
     let trim = db_to_gain(t.mixer.trim_db) * if t.mixer.phase_invert { -1.0 } else { 1.0 };
     if (trim - 1.0).abs() > f32::EPSILON {
         for c in strip.buf.iter_mut() {
