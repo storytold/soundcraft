@@ -271,8 +271,7 @@ fn read_cache(path: &Path) -> HashMap<PathBuf, CacheEntry> {
     }
 }
 
-/// Written to a temporary file and renamed over the old one, so a crash mid-write can't leave a
-/// half file behind.
+/// Replaced as a whole, so neither a crash nor a second app process writing it can leave a half file behind.
 fn write_cache(path: &Path, entries: Vec<CacheEntry>) {
     // The entry's key holds the path, and `from_cache` puts it back: as JSON text, one path that is not
     // valid Unicode would fail the whole file.
@@ -281,17 +280,16 @@ fn write_cache(path: &Path, entries: Vec<CacheEntry>) {
         Ok(t) => t,
         Err(e) => return log::warn!("cannot save the VST3 scan cache: {e}"),
     };
-    // A temporary file of this write's own: two app processes writing the cache at once must not
-    // share one, or one could rename the other's half-written file into place.
-    static WRITES: AtomicUsize = AtomicUsize::new(0);
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
-    let tmp = PathBuf::from(tmp);
-    let written =
-        path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&tmp, text)).and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+        craft_atomic::atomic_write(path, text.as_bytes()).or_else(|e| {
+            // The cache can be made again: a file this account can't write (one left by a run with another account) is
+            // replaced, not kept for good. A folder that can't be written fails the removal too, and keeps its error.
+            if e.kind() != std::io::ErrorKind::PermissionDenied || std::fs::remove_file(path).is_err() {
+                return Err(e);
+            }
+            craft_atomic::atomic_write(path, text.as_bytes())
+        })
+    });
     if let Err(e) = written {
         log::warn!("cannot save the VST3 scan cache {}: {e}", path.display());
     }
@@ -1109,6 +1107,42 @@ mod tests {
         for (hit, bundle) in hits.iter().zip(&bundles) {
             assert!(matches!(hit, Some(Outcome::Found(ds)) if ds == &[descriptor("id", bundle)]), "{hit:?}");
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A virus scanner or a backup can hold the cache for a moment, and Windows refuses to replace a held file.
+    #[cfg(windows)]
+    #[test]
+    fn a_cache_another_program_holds_for_a_moment_is_still_saved() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let d = std::env::temp_dir().join(format!("soundcraft-vst3-heldcache-{}", std::process::id()));
+        let file = d.join("scan.json");
+        write_cache(&file, Vec::new());
+        let held = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&file).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(held);
+        });
+        let entry = CacheEntry { path: NativePath("a.vst3".into()), stamp: Stamp { size: 1, modified_ns: 2 }, outcome: Outcome::Found(Vec::new()) };
+        write_cache(&file, vec![entry]);
+        release.join().unwrap();
+        assert_eq!(read_cache(&file).len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A cache this account can't write (left by a run with another account) is replaced, as a plain rename did.
+    #[test]
+    fn a_cache_that_is_read_only_is_replaced() {
+        let d = std::env::temp_dir().join(format!("soundcraft-vst3-readonlycache-{}", std::process::id()));
+        let file = d.join("scan.json");
+        write_cache(&file, Vec::new());
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).unwrap();
+        let entry = CacheEntry { path: NativePath("a.vst3".into()), stamp: Stamp { size: 1, modified_ns: 2 }, outcome: Outcome::Found(Vec::new()) };
+        write_cache(&file, vec![entry]);
+        assert_eq!(read_cache(&file).len(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 
