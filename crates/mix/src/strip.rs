@@ -1045,17 +1045,17 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
 }
 
 /// Fader gain (volume, trim and VCA automation), read at every sample of the block. `vca` is the active VCA Master.
-fn apply_fader(t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize) {
+fn apply_fader(s: &Session, t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize) {
     let trim = trim_level(t);
     // An active VCA master: its fader offsets the member's, and its mute mutes the member.
     let mut vca_level = Level::Fixed(0.0);
     if let Some(vca) = vca {
-        vca_level = volume_level(vca);
+        vca_level = volume_level(s, vca);
         if vca.mixer.mute {
             strip.muted = true;
         }
     }
-    let volume = volume_level(t);
+    let volume = volume_level(s, t);
     let ramp = fader_ramp(&mut strip.fader_db, [volume, vca_level], strip.clock, frames);
     let levels =
         if strip.muted { [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0), Level::Fixed(0.0)] } else { [volume, trim, vca_level, ramp] };
@@ -1202,7 +1202,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     }
     strip.clock = blk.clock(strip.send_post_age);
     let vca = active_vca(s, t);
-    apply_fader(t, vca, strip, frames);
+    apply_fader(s, t, vca, strip, frames);
     gate_mute_automation(t, vca, strip, frames);
 }
 

@@ -837,6 +837,211 @@ fn a_dragged_send_level_writes_send_automation() {
     }
 }
 
+/// A pass writes nothing to the lane of a parameter switched off in the Automation window, not even
+/// while its fader is dragged; the other parameter is written as before.
+#[test]
+fn a_pass_leaves_the_lane_of_a_parameter_switched_off_alone() {
+    use soundcraft_model::AutoParam;
+    for mode in ["write", "touch", "latch"] {
+        for (off, kept, other) in [("volume", AutoParam::Volume, AutoParam::SendLevel(0)), ("send level", AutoParam::SendLevel(0), AutoParam::Volume)]
+        {
+            let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+            let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+            app.run("automation.enable", json!({"param": off, "value": false})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": mode})).unwrap();
+            let lane = |app: &SoundApp, param: &AutoParam| app.engine.session().track(lead).unwrap().lane(param).cloned();
+            let before = [lane(&app, &kept), lane(&app, &other)];
+            app.run("transport.play", json!({})).unwrap();
+            // The control that is switched off is held down through the whole pass.
+            app.pointer_down = true;
+            app.gesture = Some(match kept {
+                AutoParam::Volume => super::Gesture::Fader { track: lead, start_db: app.engine.session().track(lead).unwrap().mixer.volume_db },
+                _ => super::Gesture::SendFader { track: lead, slot: 0 },
+            });
+            for _ in 0..4 {
+                app.handle_transport(0.1);
+                app.write_automation();
+            }
+            app.run("transport.stop", json!({})).unwrap();
+            app.handle_transport(0.0);
+            app.write_automation();
+            assert_eq!(lane(&app, &kept), before[0], "{mode}: {off} is off");
+            if mode == "write" {
+                assert_ne!(lane(&app, &other), before[1], "{mode}: {other:?} is written while {off} is off");
+            }
+        }
+    }
+}
+
+/// A parameter switched off while a pass writes it goes back to the curve it had, as a Touch lane that is let go.
+#[test]
+fn a_parameter_switched_off_during_a_pass_goes_back_to_its_curve() {
+    for mode in ["write", "touch", "latch"] {
+        let (mut app, kick, sec) = kick_ride(mode);
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 20);
+        app.run("automation.enable", json!({"param": "volume", "value": false})).unwrap();
+        let off = app.engine.transport.position;
+        play_frames(&mut app, 40);
+        let stop = stop_pass(&mut app);
+        assert!(stop > off + sec, "{mode}: {off} to {stop}");
+        assert_eq!([off - 1, off + sec, stop].map(|at| kick_volume(&app, at)), [-30.0, -10.0, -10.0], "{mode}");
+    }
+}
+
+/// Left in Write, the track's next pass would write over everything once the parameter is switched on again.
+#[test]
+fn a_write_pass_leaves_the_track_in_latch_when_what_it_wrote_was_switched_off_before_stop() {
+    let (mut app, kick, _) = kick_ride("write");
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20);
+    app.run("automation.enable", json!({"param": "volume", "value": false})).unwrap();
+    play_frames(&mut app, 20);
+    stop_pass(&mut app);
+    assert_eq!(app.engine.session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
+}
+
+#[test]
+fn a_write_track_with_volume_off_before_play_leaves_the_next_pass_in_latch() {
+    let (mut app, kick, _) = kick_ride("write");
+    let volume = |app: &SoundApp| app.engine.session().track(kick).unwrap().lane(&soundcraft_model::AutoParam::Volume).cloned();
+    let before = volume(&app);
+    app.run("automation.enable", json!({"param": "volume", "value": false})).unwrap();
+    let steps = app.engine.undo_history().len();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20);
+    stop_pass(&mut app);
+    assert_eq!(app.engine.session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
+    assert_eq!(app.engine.undo_history().len(), steps + 1, "the mode change is undoable");
+
+    app.run("automation.enable", json!({"param": "volume", "value": true})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20);
+    stop_pass(&mut app);
+    assert_eq!(volume(&app), before);
+    assert_eq!(app.engine.undo_history().len(), steps + 1, "the untouched pass adds no step");
+}
+
+/// A jump or Stop can close a lane before the next writing frame notices the switch.
+#[test]
+fn a_jump_after_switching_volume_off_or_a_stop_keeps_the_last_write_and_the_curve() {
+    for action in ["locate", "loop", "stop"] {
+        let (mut app, kick, sec) = kick_ride("write");
+        let end = 2 * sec;
+        let before = kick_volume(&app, end + sec);
+        app.run("options.loop_playback", json!({"value": true})).unwrap();
+        app.run("edit.select", json!({"tracks": ["Kick"], "start": sec, "end": end})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 19);
+        let last = app.engine.transport.position;
+        let written = kick_volume(&app, last);
+        app.run("automation.enable", json!({"param": "volume", "value": false})).unwrap();
+        grab_fader(&mut app, kick, -30.0);
+        if action == "locate" {
+            app.run("transport.locate", json!({"at": sec})).unwrap();
+        }
+        if action != "stop" {
+            play_frames(&mut app, 2);
+        }
+        stop_pass(&mut app);
+        assert_eq!(kick_volume(&app, last), written, "{action}");
+        assert_eq!(kick_volume(&app, end + sec), before, "{action}");
+    }
+}
+
+/// The sound can get later between the last write and Stop (a plug-in is put on the track): the old curve still goes one
+/// sample after what was written, not over it.
+#[test]
+fn switching_volume_off_keeps_the_last_write_when_latency_grows_before_stop() {
+    let (mut app, kick, sec) = kick_ride("write");
+    let before = kick_volume(&app, sec);
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 4);
+    let last = app.engine.transport.position;
+    let written = kick_volume(&app, last);
+    assert_ne!(written, before);
+    app.run("automation.enable", json!({"param": "volume", "value": false})).unwrap();
+    app.meter_snapshot.tracks.entry(kick).or_default().late.fader += 1;
+    stop_pass(&mut app);
+    assert_eq!([kick_volume(&app, last), kick_volume(&app, last + 1)], [written, before]);
+}
+
+/// The app with the Automation window open.
+fn automation_window(engine: soundcraft_engine::Engine) -> egui_kittest::Harness<'static, SoundApp> {
+    let mut app = SoundApp::new(engine, None, Services::default());
+    app.run("window.automation", json!({})).unwrap();
+    let mut h =
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    h
+}
+
+/// A box under "Enabled parameters" in the Automation window switches its parameter off and on, and
+/// shows what a command set.
+#[test]
+fn the_automation_windows_boxes_switch_the_parameters_that_are_written() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use soundcraft_model::AutomationKind;
+    let mut h = automation_window(soundcraft_engine::Engine::default());
+    let shown = |h: &egui_kittest::Harness<'_, SoundApp>, kind: AutomationKind| {
+        h.get_by_role_and_label(Role::CheckBox, kind.label()).accesskit_node().toggled() == Some(Toggled::True)
+    };
+    for kind in AutomationKind::ALL {
+        assert!(shown(&h, kind), "{kind:?} starts switched on");
+        h.get_by_role_and_label(Role::CheckBox, kind.label()).click();
+        h.run_steps(2);
+        assert_eq!(AutomationKind::ALL.map(|k| k.enabled(&h.state().engine.session().edit)), AutomationKind::ALL.map(|k| k != kind));
+        assert_eq!(h.state().engine.journal.back().map(|(id, _)| id.as_str()), Some("automation.enable"), "the box runs the command");
+        assert!(!shown(&h, kind), "{kind:?}");
+        h.state_mut().run("automation.enable", json!({"param": kind.label(), "value": true})).unwrap();
+        h.run_steps(2);
+        assert!(shown(&h, kind), "{kind:?}");
+    }
+}
+
+/// A pass is one undo step, also when a box in the Automation window is clicked while it writes. Undo takes the pass
+/// back and leaves the box as it is.
+#[test]
+fn a_box_clicked_during_a_pass_does_not_split_its_undo_step() {
+    use egui_kittest::kittest::Queryable;
+    use soundcraft_model::{AutoParam, AutomationKind};
+    let mut h = automation_window(soundcraft_engine::demo::demo_engine());
+    h.state_mut().run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": "write"})).unwrap();
+    let volume =
+        |h: &egui_kittest::Harness<'_, SoundApp>| h.state().engine.session().track_by_name("Lead").unwrap().lane(&AutoParam::Volume).cloned();
+    let (steps, before) = (h.state().engine.undo_history(), volume(&h));
+    h.state_mut().run("transport.play", json!({})).unwrap();
+    for click in [true, false] {
+        for _ in 0..4 {
+            h.state_mut().handle_transport(0.1);
+            h.state_mut().write_automation();
+        }
+        if click {
+            h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "pan").click();
+            h.run_steps(2);
+        }
+    }
+    h.state_mut().run("transport.stop", json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().engine.undo_history().len(), steps.len() + 1, "one step for the whole pass");
+    assert_ne!(volume(&h), before);
+    assert!(h.state_mut().engine.undo());
+    assert_eq!(volume(&h), before);
+    assert!(!AutomationKind::Pan.enabled(&h.state().engine.session().edit), "the box stays as it was clicked");
+}
+
 #[test]
 fn plugin_states_read_during_a_drag_keep_it_one_undo_step() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -3347,6 +3552,38 @@ fn a_write_pass_leaves_the_track_in_latch() {
     assert!((kick_volume(&app, stop) - fader).abs() < 1e-3, "a point at the stop point holds the fader");
     assert!((kick_volume(&app, 3 * sec) - fader).abs() < 1e-3, "flat up to it");
     assert_eq!(app.engine.session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
+}
+
+/// Switched off in a second round over the same place, a Write lane goes back to what the first round wrote there.
+#[test]
+fn a_write_lane_switched_off_in_the_second_round_keeps_the_first_ones_ride() {
+    for frames in [0, 10] {
+        let (mut app, kick, sec) = kick_ride("write");
+        app.run("options.loop_playback", json!({"value": true})).unwrap();
+        app.run("edit.select", json!({"tracks": ["Kick"], "start": sec, "end": 3 * sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 60);
+        let off = app.engine.transport.position;
+        app.run("automation.enable", json!({"param": "volume", "value": false})).unwrap();
+        play_frames(&mut app, frames);
+        stop_pass(&mut app);
+        let levels: Vec<f32> = (0..20).map(|i| kick_volume(&app, off + 1 + i * sec / 40)).collect();
+        assert!(levels.iter().all(|db| (db + 30.0).abs() < 0.1), "{frames} frames later: {levels:?}");
+    }
+}
+
+/// Only Touch and Latch step back to the old curve there.
+#[test]
+fn a_write_pass_holds_its_last_level_behind_the_stop() {
+    let (mut app, kick, sec) = kick_ride("write");
+    let fader = app.engine.session().track(kick).unwrap().mixer.volume_db;
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 80); // to 5 s
+    let stop = stop_pass(&mut app);
+    let after = kick_volume(&app, stop + sec / 100);
+    assert!((after - fader).abs() < 0.1, "{after} instead of {fader}");
 }
 
 /// Looping in Latch: each round writes only where it is touched; at the loop end the curve steps back

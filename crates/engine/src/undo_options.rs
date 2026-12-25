@@ -1,12 +1,12 @@
 //! The Options settings and the tracks' MIDI settings an undo step keeps from each of its ends, so
 //! Undo and Redo move only the settings the step itself changed.
 
-use soundcraft_model::{EditState, Session, TrackId};
+use soundcraft_model::{AutomationKind, EditState, Session, TrackId};
 use soundcraft_time::Samples;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The flags of the `options.*` toggles in `cmd/setup_more.rs`, and which groups the Groups list shows.
-const FLAGS: [&str; 12] = [
+/// Flags for the `options.*` toggles in `cmd/setup_more.rs`, the Groups list filters and `automation.enable`.
+const FLAGS: [&str; 19] = [
     "groups_display_edit",
     "groups_display_mix",
     "options.destructive_punch",
@@ -19,6 +19,13 @@ const FLAGS: [&str; 12] = [
     "options.calibration_mode",
     "options.midi_live_mode",
     "options.low_latency_monitoring",
+    AutomationKind::Volume.off_flag(),
+    AutomationKind::Pan.off_flag(),
+    AutomationKind::Mute.off_flag(),
+    AutomationKind::SendLevel.off_flag(),
+    AutomationKind::SendPan.off_flag(),
+    AutomationKind::SendMute.off_flag(),
+    AutomationKind::Plugin.off_flag(),
 ];
 
 /// `to` when the step changed the setting (`from` → `to`) and it is still as the step left it,
@@ -113,7 +120,7 @@ impl TrackMidi {
 
 macro_rules! options {
     ($($field:ident: $ty:ty),* $(,)?) => {
-        /// The settings the `options.*` commands change, and the tracks' MIDI settings.
+        /// The settings for Options, the Groups list and enabled automation parameters, and the tracks' MIDI settings.
         #[derive(Debug, Clone, PartialEq)]
         pub(crate) struct Options {
             $($field: $ty,)*

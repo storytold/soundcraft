@@ -1271,7 +1271,7 @@ impl MixEngine {
                 }
                 // Read at every sample, like track faders: a breakpoint acts on its own sample.
                 let clock = blk.clock(age);
-                let level = volume_level(t);
+                let level = volume_level(s, t);
                 let ramp = fader_ramp(&mut strip.fader_db, [level, Level::Fixed(0.0)], clock, frames);
                 copy_with_gain(&[level, ramp], clock, 0..frames, f32::INFINITY, &strip.buf, &mut self.main);
                 let m = self.meters.entry(t.id).or_default();

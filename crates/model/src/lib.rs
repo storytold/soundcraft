@@ -4,11 +4,13 @@
 //! validation, and bundle format live in `craft-scraft-format`.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod automation_kind;
 mod instrument;
 mod live;
 mod midi_input;
 mod palette;
 
+pub use automation_kind::AutomationKind;
 pub use craft_scraft_format::*;
 pub use instrument::{INSTRUMENT_AUTO_SLOT, TrackPlugins, auto_param_label, parse_auto_param};
 pub use live::{LivePlugins, LiveSlot};

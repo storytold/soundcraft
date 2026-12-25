@@ -1678,7 +1678,7 @@ impl Engine {
         }
     }
 
-    /// The `options.*` commands, MIDI Track Offsets and MIDI Real-Time Properties make no undo step,
+    /// The `options.*` commands, `automation.enable`, MIDI Track Offsets and MIDI Real-Time Properties make no undo step,
     /// so Undo and Redo keep each of these settings as it is now, unless the step itself changed it
     /// (Create Click Track turns Click on) and it is still as the step left it: then it moves with
     /// the step. A track's MIDI setting the step changed always moves with it, also when it was set

@@ -200,7 +200,7 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
     if to == Route::Main {
         let masters = || s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive);
         // The whole mix goes through each of them.
-        if !masters().all(|t| ever_opens(&[volume_level(t)], range)) {
+        if !masters().all(|t| ever_opens(&[volume_level(s, t)], range)) {
             return heard;
         }
         heard.extend(masters().map(|t| t.id));
@@ -257,7 +257,7 @@ pub(crate) fn active_vca<'a>(s: &'a Session, t: &Track) -> Option<&'a Track> {
 
 /// Whether the fader of `t`, with its trim automation and its VCA master, is above silence anywhere in `range`.
 fn fader_opens(s: &Session, t: &Track, range: Range) -> bool {
-    ever_opens(&[volume_level(t), trim_level(t), active_vca(s, t).map_or(Level::Fixed(0.0), volume_level)], range)
+    ever_opens(&[volume_level(s, t), trim_level(t), active_vca(s, t).map_or(Level::Fixed(0.0), |v| volume_level(s, v))], range)
 }
 
 /// Implicit solo: an aux is not muted when a soloed track feeds its input bus.

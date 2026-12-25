@@ -456,8 +456,8 @@ impl MeterDisplay {
 /// pass wrote it, to step or glide back to, and the levels the pass started with.
 #[derive(Default)]
 pub(crate) struct WritePass {
-    /// Lanes being written now, by track and lane id, with the curve they had before.
-    pub(crate) writing: std::collections::HashMap<(TrackId, String), soundcraft_model::AutomationLane>,
+    /// Lanes being written now, by track and lane id, with the curve they had before and the last sample written.
+    pub(crate) writing: std::collections::HashMap<(TrackId, String), (soundcraft_model::AutomationLane, Samples)>,
     /// Each track's fader and send levels when the pass started: what a lane with no points played.
     pub(crate) levels: std::collections::HashMap<(TrackId, String), f32>,
     /// Where each lane being written started: its pin to the old curve sits one sample before.
@@ -481,7 +481,7 @@ pub(crate) struct WritePass {
 /// What an automation pass holds for one send: its entries in [`WritePass`] and whether Latch has it touched.
 #[derive(Default)]
 pub(crate) struct SendPass {
-    pub(crate) writing: Option<soundcraft_model::AutomationLane>,
+    pub(crate) writing: Option<(soundcraft_model::AutomationLane, Samples)>,
     pub(crate) level: Option<f32>,
     pub(crate) began: Option<soundcraft_time::Samples>,
     pub(crate) returning: Vec<(soundcraft_model::AutomationLane, soundcraft_time::Samples)>,
