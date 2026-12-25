@@ -499,7 +499,9 @@ fn apply_scan(
         reread.insert(path.clone());
         match read {
             Ok(ds) => {
-                if in_process || is_loaded(&path) {
+                // What an insertion loaded while the files were read has its own record (the file as it was when
+                // its code was loaded): the stamp taken for this scan may be an earlier copy.
+                if in_process || (is_loaded(&path) && !r.loaded.contains_key(&path)) {
                     r.loaded.insert(path.clone(), (stamp.clone(), ds.clone()));
                 }
                 files.insert(path, (stamp, ds));
@@ -826,7 +828,8 @@ fn reread_all(on_disk: bool, walk_with: impl FnOnce(&[PathBuf], &[PathBuf]) -> W
     if on_disk && r.scanned.is_none() {
         r = ensure_scanned_idle(r);
     }
-    r.failed.clear();
+    // A plugin that failed to start stays refused while its copy is the one listed: the scan forgets it when it
+    // reads the file again ([`adopt`]), not before, so an insertion meanwhile isn't let into trying the old copy.
     scan_into_with(r, false, true, walk_with).1
 }
 
@@ -1328,6 +1331,18 @@ mod tests {
         r.loaded.insert(path.clone(), (at(2), vec![desc("clap:late", &path)]));
         assert!(restart_needed(&r, &path, &at(2), true).is_none(), "the copy now on disk is the one loaded");
         assert!(restart_needed(&r, &path, &at(3), true).is_some(), "a later change still asks for a restart");
+    }
+
+    /// A copy an insertion loaded while a scan's helpers read the files keeps its own record: the scan took an earlier
+    /// stamp of the file, which must not stand for the code that is loaded.
+    #[test]
+    fn a_scan_keeps_the_record_of_a_copy_loaded_while_it_read() {
+        let path = PathBuf::from("Meanwhile.clap");
+        let mut r = Registry::default();
+        r.loaded.insert(path.clone(), (at(2), vec![desc("clap:meanwhile", &path)]));
+        let plan = ScanPlan { files: HashMap::new(), failures: HashMap::new(), todo: vec![(path.clone(), at(1))] };
+        apply_scan(&mut r, plan, vec![Ok(vec![desc("clap:meanwhile", &path)])], false, |_| true);
+        assert!(restart_needed(&r, &path, &at(2), true).is_none(), "the copy loaded is still the one on record");
     }
 
     /// While every file is read again in the background, the plugins listed before can still be found; the new list
