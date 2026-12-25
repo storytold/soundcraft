@@ -1568,6 +1568,11 @@ impl StateLink {
         }
     }
 
+    /// The next [`StateLink::idle`] tears the view down (main thread only, false elsewhere).
+    pub fn close_pending(&self) -> bool {
+        window::on_main_thread() && self.lock().editor.as_ref().is_some_and(|e| !e.is_visible())
+    }
+
     /// Main-thread housekeeping: tears the view down when the user closed its window, otherwise
     /// makes the window follow the view's size.
     pub fn idle(&self) {
@@ -1965,6 +1970,22 @@ mod tests {
         assert!(!link.has_view());
         assert!(link.take_edits().is_empty());
         link.set_param(1, 0.5);
+    }
+
+    #[test]
+    fn a_view_hears_of_a_value_the_host_sets() {
+        let code = |c: &[u8; 4]| u32::from_be_bytes(*c);
+        let Ok(inst) = Instance::new(code(b"aufx"), code(b"dely"), code(b"appl"), true) else {
+            eprintln!("AUDelay not installed; skipping");
+            return;
+        };
+        let link = inst.state_link();
+        link.listen(&[0, 1]);
+        // A Cocoa view listens to its unit's parameters in the same way.
+        let view = Listener::new(inst.unit, &[0, 1]).unwrap();
+        link.set_param(1, 0.4);
+        assert_eq!(view.edits().take(), vec![(1, 0.4)]);
+        view.dispose();
     }
 
     #[test]

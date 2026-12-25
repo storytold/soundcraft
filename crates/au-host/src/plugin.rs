@@ -1,6 +1,7 @@
 //! `AuPlugin`: a loaded Audio Unit behind the safe `soundcraft_dsp::Plugin` trait.
 
 use crate::ffi::{Instance, StateLink};
+use soundcraft_dsp::plugin_activity::{Action, note};
 use soundcraft_dsp::{Plugin, PluginEditor, PluginInfo, Transport};
 use std::sync::Arc;
 
@@ -104,6 +105,7 @@ impl Plugin for AuPlugin {
     }
 
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize) {
+        let _activity = note(crate::FORMAT, self.info.name, Action::SetUp);
         let sr = if sample_rate.is_finite() && sample_rate > 0.0 { f64::from(sample_rate) } else { 48_000.0 };
         self.channels = channels.clamp(1, MAX_CHANNELS);
         if let Err(e) = self.inst.configure(sr, max_block, self.channels) {
@@ -289,6 +291,7 @@ impl Plugin for AuPlugin {
     }
 
     fn load_state(&mut self, data: &[u8]) -> bool {
+        let _activity = note(crate::FORMAT, self.info.name, Action::RestoreState);
         let ok = self.inst.load_state(data);
         if ok {
             self.refresh_values();
@@ -297,10 +300,12 @@ impl Plugin for AuPlugin {
     }
 
     fn open_editor(&mut self) -> Result<(), String> {
+        let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
         self.heard_link()?.open(self.info.name)
     }
 
     fn close_editor(&mut self) {
+        let _activity = note(crate::FORMAT, self.info.name, Action::CloseWindow);
         self.inst.state_link().close();
     }
 
@@ -323,7 +328,11 @@ impl Plugin for AuPlugin {
 
     fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
         let link = self.inst.state_link();
-        Some(Box::new(move || link.save_state()))
+        let name = self.info.name;
+        Some(Box::new(move || {
+            let _activity = note(crate::FORMAT, name, Action::SaveState);
+            link.save_state()
+        }))
     }
 }
 
@@ -344,10 +353,12 @@ impl PluginEditor for AuEditor {
         if !self.windowed {
             return Err("this plug-in has no editor".into());
         }
+        let _activity = note(crate::FORMAT, self.info.name, Action::OpenWindow);
         self.link.open(self.info.name)
     }
 
     fn close(&mut self) {
+        let _activity = note(crate::FORMAT, self.info.name, Action::CloseWindow);
         self.link.close();
     }
 
@@ -360,7 +371,10 @@ impl PluginEditor for AuEditor {
     }
 
     fn idle(&mut self) -> Vec<(String, f32)> {
+        // The user closed the window: its teardown happens in this call.
+        let closing = self.link.close_pending().then(|| note(crate::FORMAT, self.info.name, Action::CloseWindow));
         self.link.idle();
+        drop(closing);
         // As in `AuPlugin::idle`: the playing instance takes a new latency from here.
         self.link.refresh_latency();
         let mut out = Vec::new();
@@ -381,6 +395,12 @@ impl PluginEditor for AuEditor {
         if let (Some(p), Some(&aid)) = (self.info.params.get(i), self.ids.get(i)) {
             self.link.set_param(aid, p.clamp(value));
         }
+    }
+
+    /// A value set through the link is the unit's, and its view hears of it. For a unit without a view `set_param` sets
+    /// nothing.
+    fn shows_host_values(&self) -> bool {
+        self.windowed
     }
 
     fn has_window(&self) -> bool {
