@@ -144,12 +144,20 @@ impl<T: FromFile> Reader<T> {
     }
 
     /// Reads on for someone who may read more, as `roots` say. What is known stays, but for the
-    /// files that could not be looked at before.
+    /// files that could not be looked at before. A thread that still reads as before is given up.
     pub fn hand_over(&mut self, roots: &Roots) {
         self.roots.clone_from(roots);
-        let mut s = self.shared.state();
-        s.known.retain(|_, (d, _)| d.stamp().is_some());
-        s.stamps.retain(|_, stamp| stamp.is_some());
+        let shared = Shared::default();
+        {
+            let (mut s, mut before) = (shared.state(), self.shared.state());
+            s.known = std::mem::take(&mut before.known);
+            s.known.retain(|_, (d, _)| d.stamp().is_some());
+            s.stamps = std::mem::take(&mut before.stamps);
+            s.stamps.retain(|_, stamp| stamp.is_some());
+            s.retry = std::mem::take(&mut before.retry);
+            (s.listing, s.version) = (before.listing, before.version);
+        }
+        std::mem::replace(&mut self.shared, Arc::new(shared)).left.store(true, Ordering::Relaxed);
     }
 
     /// Gives up what is being read, until a folder is shown again.
@@ -337,6 +345,52 @@ mod tests {
             let d = reader.get(&path).unwrap();
             assert!(d.length == length && d.stamp.is_some() == length.is_some() && d.trouble.is_none(), "{d:?}");
         }
+    }
+
+    /// Says who it was read for. A read for an agent takes until the test lets it end.
+    #[derive(Clone, PartialEq)]
+    struct ReadFor {
+        agent: bool,
+    }
+
+    static AGENT_READS: AtomicBool = AtomicBool::new(false);
+    static LET_GO: AtomicBool = AtomicBool::new(false);
+
+    impl FromFile for ReadFor {
+        const THREAD: &'static str = "read-for";
+        fn read(_: &Path, _: Option<Stamp>, _: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+            let agent = file_access::current().is_some();
+            if agent {
+                AGENT_READS.store(true, Ordering::Relaxed);
+                until("the agent's read was never let go", || LET_GO.load(Ordering::Relaxed));
+            }
+            ReadFor { agent }
+        }
+        fn stamp(&self) -> Option<Stamp> {
+            None
+        }
+        fn failed(&self) -> bool {
+            false
+        }
+    }
+
+    /// What is still being read for an agent, which may read less, doesn't come in for the person who goes on.
+    #[test]
+    fn a_read_begun_for_an_agent_is_given_up_when_the_person_goes_on() {
+        let allowed = tempfile::tempdir().unwrap();
+        let agent = file_access::AutomationRoots::new(&[allowed.path()], &[]).unwrap();
+        let (mut reader, ctx) = (Reader::<ReadFor>::default(), egui::Context::default());
+        let path = Path::new("Take.wav");
+        reader.show("a", &agent);
+        reader.want(std::iter::once(path), &ctx);
+        until("the agent's read never began", || AGENT_READS.load(Ordering::Relaxed));
+        reader.hand_over(&None);
+        LET_GO.store(true, Ordering::Relaxed);
+        until("it was never read for the person", || {
+            reader.want(std::iter::once(path), &ctx);
+            reader.get(path).is_some()
+        });
+        assert!(!reader.get(path).unwrap().agent);
     }
 
     #[test]
