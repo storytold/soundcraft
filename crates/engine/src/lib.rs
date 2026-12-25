@@ -1321,19 +1321,18 @@ impl Engine {
         Arc::make_mut(&mut self.state_gens).insert((track, slot), g);
     }
 
-    /// Marks the state of each hosted plugin on a track that has another width than in `from`, the document before the
+    /// Marks the state of each hosted plugin that is made for another width than in `from`, the document before the
     /// command running now, as given on purpose. Its new instance is made from that state, which a host stores first
     /// (see [`Engine::plugin_slots_taken`]), and Undo makes one from the state the document had, not from the live one.
     pub(crate) fn replace_rewidened_states(&mut self, from: &Session) {
-        let width =
-            |s: &Session, t: &soundcraft_model::Track| soundcraft_mix::strip_processing_format(t, soundcraft_mix::main_channels(s)).channels();
+        let main = [from, &*self.doc].map(soundcraft_mix::main_channels);
         let mut slots = Vec::new();
         for t in &self.doc.tracks {
-            if from.track(t.id).is_some_and(|was| width(from, was) != width(&self.doc, t)) {
-                let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(slot, i)| Some((slot, i.as_ref()?)));
-                let hosted = inserts.chain(t.instrument.iter().map(|i| (soundcraft_mix::INSTRUMENT_SLOT, i)));
-                slots.extend(hosted.filter(|(_, i)| soundcraft_mix::is_third_party(&i.plugin)).map(|(slot, _)| (t.id, slot)));
-            }
+            let Some(was) = from.track(t.id) else { continue };
+            let made_again = |slot| soundcraft_mix::instance_channels(was, main[0], slot) != soundcraft_mix::instance_channels(t, main[1], slot);
+            let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(slot, i)| Some((slot, i.as_ref()?)));
+            let hosted = inserts.chain(t.instrument.iter().map(|i| (soundcraft_mix::INSTRUMENT_SLOT, i)));
+            slots.extend(hosted.filter(|(slot, i)| soundcraft_mix::is_third_party(&i.plugin) && made_again(*slot)).map(|(slot, _)| (t.id, slot)));
         }
         for (t, slot) in slots {
             self.replace_plugin_state(t, slot);

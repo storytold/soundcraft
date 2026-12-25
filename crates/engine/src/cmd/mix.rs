@@ -1864,11 +1864,22 @@ pub(super) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
             let slots = |t| (0..inserts).chain([soundcraft_mix::INSTRUMENT_SLOT]).map(move |slot| (t, slot));
             tracks_required(e, id, p).unwrap_or_default().into_iter().flat_map(slots).collect()
         }
-        "track.change_width" | "setup.main_format" => {
-            let masters = || e.session().tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Master).map(|t| t.id).collect();
-            let tracks: Vec<_> = if id == "setup.main_format" { masters() } else { tracks_required(e, id, p).unwrap_or_default() };
-            let slots = |t| (0..INSERT_SLOTS).chain([soundcraft_mix::INSTRUMENT_SLOT]).map(move |slot| (t, slot));
-            tracks.into_iter().flat_map(slots).collect()
+        // Only those made for another width: an instrument that plays on isn't asked for its state.
+        "track.change_width" => {
+            let format = str_param(p, "format").and_then(soundcraft_model::ChannelFormat::from_id);
+            let main = soundcraft_mix::main_channels(e.session());
+            let slots = |t: TrackId| {
+                let (now, format) = (e.session().track(t)?, format?);
+                let then = soundcraft_model::Track { format, ..now.clone() };
+                let made_again =
+                    move |slot: &usize| soundcraft_mix::instance_channels(now, main, *slot) != soundcraft_mix::instance_channels(&then, main, *slot);
+                Some((0..INSERT_SLOTS).chain([soundcraft_mix::INSTRUMENT_SLOT]).filter(made_again).map(move |slot| (t, slot)))
+            };
+            tracks_required(e, id, p).unwrap_or_default().into_iter().filter_map(slots).flatten().collect()
+        }
+        "setup.main_format" => {
+            let masters = e.session().tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Master).map(|t| t.id);
+            masters.flat_map(|t| (0..INSERT_SLOTS).map(move |slot| (t, slot))).collect()
         }
         "edit.undo" => e.plugin_slots_undone(),
         _ => Vec::new(),

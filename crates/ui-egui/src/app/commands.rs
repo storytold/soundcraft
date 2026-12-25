@@ -198,9 +198,15 @@ impl SoundApp {
         // its editor that the next poll would have stored, then its state. A plugin whose
         // state can't be read now would carry older settings, so it isn't moved; nor is one
         // dropped on it, as Undo would bring it back with those older settings.
+        let before = if widens || id.ends_with(".insert_transfer") {
+            self.plugin_states_in(&self.engine.plugin_slots_moved(id, params))
+        } else {
+            Default::default()
+        };
         self.editor_poll_due = true;
         self.apply_editor_edits();
         let failed = self.capture_plugin_states_checked();
+        self.keep_replaced_states(before);
         if self.engine.plugin_slots_moved(id, params).iter().any(|k| failed.contains(k)) {
             let why = if widens {
                 "couldn't read the current settings of the track's plugins, so nothing was inserted"
@@ -250,7 +256,7 @@ impl SoundApp {
 
     /// Stores the live state of the plugins the command `id` copies, replaces, removes or makes again: a copy is made
     /// from the stored state, and Undo brings a plugin back with it. Refuses a width change whose plugins' state can't
-    /// be stored, as those made for the new width would go back to older settings.
+    /// be read or stored, as those made for the new width would go back to older settings.
     fn store_taken_plugin_states(&mut self, id: &str, params: &Value) -> Result<(), String> {
         let slots = self.engine.plugin_slots_taken(id, params);
         let rewidens = matches!(id, "track.change_width" | "setup.main_format");
@@ -260,7 +266,7 @@ impl SoundApp {
         self.keep_replaced_states(before);
         if rewidens && !unstored.is_empty() {
             let why = "couldn't store the plugins' current settings, so the width wasn't changed";
-            self.ui.status = crate::localization::text(why).to_string();
+            self.ui.say(crate::localization::text(why).to_string());
             return Err(why.to_string());
         }
         Ok(())

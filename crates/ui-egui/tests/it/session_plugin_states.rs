@@ -429,3 +429,80 @@ fn a_choice_in_the_plugins_window_stays_with_the_steps_after_the_knob() {
     assert_eq!(live(&app)[8..], 1.0f64.to_le_bytes());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A plugin whose settings can't be read would go on with older ones at the new width.
+#[test]
+fn a_width_change_waits_for_plugin_settings_that_can_be_read() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-unread-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions(&dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    next_frame(&app);
+    let vox = app.engine.session().tracks[0].id;
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| None));
+    let before = app.engine.session_arc();
+    assert!(app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).is_err());
+    assert_eq!(app.engine.session().tracks, before.tracks);
+    assert!(!app.ui.status.is_empty() && app.ui.announcement == app.ui.status, "screen readers hear why");
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(gain_state(1.5))));
+    app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
+    next_frame(&app);
+    assert_eq!(live(&app), gain_state(1.5));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plugin that makes a mono aux stereo has the aux's other plugins made again, as a width change does.
+#[test]
+fn a_plugin_that_refuses_its_own_settings_on_a_widened_aux_goes_back_to_the_stored_ones() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-widened-{}", std::process::id()));
+    let inserted = json!({"track": "Verb", "slot": "b", "plugin": "plate_reverb"});
+    let dragged = json!({"track": "Other", "slot": "a", "to_track": "Verb", "to_slot": "b"});
+    for (id, params) in [("mix.insert", inserted), ("mix.insert_transfer", dragged)] {
+        let (mut app, [first, _]) = two_sessions_with(&dir, |e, gain| {
+            e.execute("track.new", &json!({"name": "Verb", "kind": "aux", "format": "mono"})).unwrap();
+            e.execute("mix.insert", &json!({"track": "Verb", "slot": "a", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+            e.execute("mix.insert_state", &json!({"track": "Verb", "slot": "a", "state": b64::encode(&gain_state(gain))})).unwrap();
+            e.execute("track.new", &json!({"name": "Other", "kind": "aux", "format": "stereo"})).unwrap();
+            e.execute("mix.insert", &json!({"track": "Other", "slot": "a", "plugin": "plate_reverb"})).unwrap();
+        });
+        app.run("session.open", json!({"path": first})).unwrap();
+        let mut h = egui_kittest::Harness::new_ui_state(|ui, app: &mut SoundApp| app.logic(ui.ctx()), app);
+        h.run_steps(2);
+        let app = h.state_mut();
+        let verb = app.engine.session().tracks[0].id;
+        let mono = app.engine.session().tracks[0].format;
+        app.player().unwrap().set_state_reader(verb, 0, Box::new(|| Some(vec![0xff; 16])));
+        app.run(id, params).unwrap();
+        assert_ne!(app.engine.session().tracks[0].format, mono, "the reverb made the aux stereo");
+        h.run_steps(2);
+        assert_eq!(live(h.state()), gain_state(0.5), "{id}");
+        h.state_mut().run("session.save", json!({})).unwrap();
+        assert_eq!(stored(h.state()), Some(gain_state(0.5)), "{id}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An instrument has a stereo output on a mono track too, so it plays on, with settings it can't give or wouldn't take back.
+#[test]
+fn a_midi_tracks_instrument_plays_on_when_the_track_gets_another_width() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-instrument-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions_with(&dir, |e, gain| {
+        e.execute("track.new", &json!({"name": "Keys", "kind": "midi", "format": "mono"})).unwrap();
+        // The gain stands in for an instrument that gives its settings.
+        let keys = e.session().tracks[0].id;
+        e.session_mut().track_mut(keys).unwrap().instrument = Some(soundcraft_model::Insert::new("clap:org.soundcraft.test.gain"));
+        e.execute("mix.insert_state", &json!({"track": "Keys", "slot": "instrument", "state": b64::encode(&gain_state(gain))})).unwrap();
+    });
+    app.run("session.open", json!({"path": first})).unwrap();
+    next_frame(&app);
+    let keys = app.engine.session().tracks[0].id;
+    for (format, given) in [("stereo", None), ("mono", Some(vec![0xff; 16]))] {
+        let reader = given.clone();
+        app.player().unwrap().set_state_reader(keys, soundcraft_mix::INSTRUMENT_SLOT, Box::new(move || reader.clone()));
+        app.run("track.change_width", json!({"tracks": ["Keys"], "format": format})).unwrap();
+        next_frame(&app);
+        // Made again, it would answer with the settings it was made from.
+        let live = app.player().unwrap().capture_states().pop().map(|s| s.2);
+        assert_eq!(live, given, "{format}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

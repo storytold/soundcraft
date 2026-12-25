@@ -874,6 +874,11 @@ impl Player {
         self.side().capture_states_of(slots)
     }
 
+    /// As [`Player::capture_states_of`], also naming the slots whose live instance failed to give its state.
+    pub fn capture_states_of_checked(&self, slots: &[(TrackId, usize)]) -> (PluginStates, Vec<(TrackId, usize)>) {
+        self.side().capture_states_of_checked(slots)
+    }
+
     /// Per-UI-frame housekeeping: drops retired instances and services hosted plugins and their
     /// editors (a CLAP plugin's new latency counts after the restart it gets here). Returns
     /// the parameter edits made in open editors since the last call.

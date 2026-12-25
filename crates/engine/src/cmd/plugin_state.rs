@@ -249,6 +249,20 @@ mod tests {
         assert_eq!(e.state_generation(vox, 0), mono);
     }
 
+    /// An instrument has a stereo output on a mono track too, so it plays on.
+    #[test]
+    fn a_hosted_instrument_that_keeps_its_own_width_keeps_its_state_generation() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Keys", "kind": "midi", "format": "mono"})).unwrap();
+        let keys = e.session().tracks[0].id;
+        e.session_mut().track_mut(keys).unwrap().instrument = Some(soundcraft_model::Insert::new("clap:test"));
+        let mut gen_at = |format: &str| {
+            e.execute("track.change_width", &json!({"tracks": [keys.0], "format": format})).unwrap();
+            e.state_generation(keys, soundcraft_mix::INSTRUMENT_SLOT)
+        };
+        assert_eq!(gen_at("mono"), gen_at("stereo"));
+    }
+
     #[test]
     fn stores_and_clears_state_without_undo() {
         let mut e = Engine::default();
