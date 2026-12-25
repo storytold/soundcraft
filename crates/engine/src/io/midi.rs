@@ -123,6 +123,28 @@ pub fn import_midi_bytes(e: &mut Engine, bytes: &[u8], at: Samples, tempo_map: b
     Ok(out)
 }
 
+/// Lets go of a sustain pedal still held at `end`, where the last clip of a track ends. Between clips it stays as it is,
+/// as when the track plays.
+fn release_sustain(ctrls: &mut Vec<soundcraft_midi::CtrlEvent>, end: i64) {
+    let mut pedals: Vec<_> = ctrls.iter().filter(|c| c.kind == soundcraft_midi::CtrlKind::Cc(64) && c.tick < end).copied().collect();
+    pedals.sort_by_key(|c| c.tick);
+    let last: std::collections::BTreeMap<_, _> = pedals.into_iter().map(|c| (c.channel, c)).collect();
+    ctrls.extend(last.into_values().filter(|c| c.value >= 64).map(|c| soundcraft_midi::CtrlEvent { tick: end, value: 0, ..c }));
+}
+
+/// Of notes that start together on one pitch and channel the last is the one a synth plays, and a file keeps only one of
+/// them: gives them all its velocity. `notes` are in order by start and pitch.
+fn play_as_the_last(notes: &mut [soundcraft_midi::Note]) {
+    for together in notes.chunk_by_mut(|a, b| (a.start, a.pitch) == (b.start, b.pitch)) {
+        let mut last = [None; 16];
+        for n in together.iter_mut().rev() {
+            if let Some(velocity) = last.get_mut(usize::from(n.channel & 0x0F)) {
+                n.velocity = *velocity.get_or_insert(n.velocity);
+            }
+        }
+    }
+}
+
 /// Export MIDI clips as a format-1 SMF. `only` limits the file to those tracks.
 pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
     let s = e.session();
@@ -140,7 +162,9 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
     }
     for t in chosen {
         let mut seq = soundcraft_midi::Sequence::default();
-        for c in t.clips() {
+        let mut end = 0;
+        // A muted clip isn't heard, so it isn't in the file, as in the score export.
+        for c in t.clips().iter().filter(|c| !c.muted) {
             if let ClipContent::Midi { sequence } = &c.content {
                 let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
                 // Only what plays: notes starting inside the clip (cut at its end), and the
@@ -157,33 +181,17 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
                     n.length = n.length.min(clip_end - n.start).max(1);
                     seq.notes.push(n);
                 }
-                let mut kept: Vec<soundcraft_midi::CtrlEvent> = Vec::new();
                 for ev in sequence.ctrls.iter().filter(|ev| ev.tick.saturating_add(base) < clip_end) {
                     let mut ev = *ev;
                     ev.tick = ev.tick.saturating_add(base);
-                    kept.push(ev);
+                    seq.ctrls.push(ev);
                 }
-                // A sustain still held at the clip end is released there.
-                let mut release: Vec<soundcraft_midi::CtrlEvent> = Vec::new();
-                for ev in &kept {
-                    if ev.kind != soundcraft_midi::CtrlKind::Cc(64) {
-                        continue;
-                    }
-                    match release.iter_mut().find(|r| r.channel == ev.channel) {
-                        Some(r) if ev.tick >= r.tick => *r = *ev,
-                        Some(_) => {}
-                        None => release.push(*ev),
-                    }
-                }
-                seq.ctrls.append(&mut kept);
-                for mut r in release.into_iter().filter(|r| r.value >= 64) {
-                    r.tick = clip_end;
-                    r.value = 0;
-                    seq.ctrls.push(r);
-                }
+                end = end.max(clip_end);
             }
         }
-        seq.sort();
+        release_sustain(&mut seq.ctrls, end);
+        crate::cmd::sort_edited_notes(&mut seq);
+        play_as_the_last(&mut seq.notes);
         smf.tracks.push(soundcraft_midi::SmfTrack { name: t.name.clone(), sequence: seq });
     }
     soundcraft_midi::write_smf(&smf).map_err(|err| EngineError::Io(err.to_string()))

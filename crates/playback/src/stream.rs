@@ -102,6 +102,9 @@ where
     use cpal::traits::DeviceTrait;
     let (channels, rate) = (out.channels, out.rate);
     let frame = channels.max(1);
+    if let Some(state) = state.state() {
+        state.set_hardware_channels(frame);
+    }
     let mut scratch = vec![0.0f32; 8192 * frame];
     let chunk = scratch.len();
     let (failed, guard, gone, lost) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault), Arc::clone(out.shared));
@@ -154,27 +157,106 @@ where
     )
 }
 
-/// Open the output device `cfg` chooses (else the default) at the chosen rate (else the session
-/// rate) if possible, in the best sample format it offers (f32, else 32- or 16-bit integers),
-/// with as many channels as it offers up to `want_ch` (at least stereo when available), and the
-/// chosen buffer size when the device allows it. The audio system's name (cpal's) comes with it,
-/// from the host the device was found on, which does not depend on the device's own id.
-pub(crate) fn open_device(
+/// Why no candidate worked: whether any could be configured (then only its streams failed to
+/// start), and the first candidate's reason when it could not be configured.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NoneWorked {
+    pub(crate) configured: bool,
+    pub(crate) first_error: Option<String>,
+}
+
+/// Configure and open the candidates in order; the first that does both wins, with its index.
+/// Candidates after a winner are never produced, so a lazily listed fallback costs nothing when
+/// the first works. Each failure is logged by the closures.
+pub(crate) fn first_working<D, C, S>(
+    candidates: impl IntoIterator<Item = D>,
+    mut configure: impl FnMut(&D) -> Result<C, String>,
+    mut open: impl FnMut(&D, &C) -> Option<S>,
+) -> Result<(usize, D, C, S), NoneWorked> {
+    let mut none = NoneWorked { configured: false, first_error: None };
+    for (i, candidate) in candidates.into_iter().enumerate() {
+        match configure(&candidate) {
+            Ok(config) => {
+                none.configured = true;
+                if let Some(opened) = open(&candidate, &config) {
+                    return Ok((i, candidate, config, opened));
+                }
+            }
+            Err(e) if i == 0 => none.first_error = Some(e),
+            Err(_) => {}
+        }
+    }
+    Err(none)
+}
+
+/// [`first_working`] for a caller that reports one error: the first candidate that configures
+/// and opens, with its index, else the first device's reason (it failed to configure, or it
+/// configured and failed to open), else `none` when there was no candidate at all. The reason
+/// is the first device's because that is the one the user expects (the chosen device, or the
+/// system default); a fallback's failure would mislead.
+pub(crate) fn first_open<D, C, S>(
+    candidates: impl IntoIterator<Item = D>,
+    configure: impl FnMut(&D) -> Result<C, String>,
+    mut open: impl FnMut(&D, &C) -> Result<S, String>,
+    none: &str,
+) -> Result<(usize, D, S), String> {
+    // The first device's open failure, when it configured; the count of candidates produced so
+    // far tells whether the device being opened is the first.
+    let mut first_open_error = None;
+    let produced = std::cell::Cell::new(0usize);
+    let found = first_working(candidates.into_iter().inspect(|_| produced.set(produced.get().saturating_add(1))), configure, |device, config| {
+        match open(device, config) {
+            Ok(opened) => Some(opened),
+            Err(e) => {
+                if produced.get() == 1 {
+                    first_open_error = Some(e);
+                }
+                None
+            }
+        }
+    });
+    match found {
+        Ok((i, device, _, opened)) => Ok((i, device, opened)),
+        Err(NoneWorked { first_error: Some(e), .. }) => Err(e),
+        Err(_) => Err(first_open_error.unwrap_or_else(|| none.to_string())),
+    }
+}
+
+/// Channels to ask of the output device. Where one device is a whole multichannel interface
+/// (Core Audio, where an interface's outputs are one device), every channel it offers stays
+/// open, so I/O Setup paths reach their hardware outputs and edits reroute live. Elsewhere a
+/// device is often one pair of an interface (WASAPI lists "Analog (3+4)" apart) or a desktop
+/// output that may upmix, and only the main mix's width opens.
+pub(crate) fn output_width(host: &str, main_width: u16) -> u16 {
+    if host == "CoreAudio" { soundcraft_mix::MAX_HARDWARE_CHANNELS as u16 } else { main_width }
+}
+
+/// Configure `device` for output at the chosen rate (else the session rate) if possible, in the
+/// best sample format it offers (f32, else 32- or 16-bit integers), with as many channels as it
+/// offers up to [`output_width`] (`want_ch`, the main mix's width, except every channel up to the
+/// hardware path limit on Core Audio; at least stereo when available), and the chosen buffer size
+/// when the device allows it. On Core Audio the wider output keeps the rate the main mix's width
+/// would have opened at, so an interface that offers only its full width opens at the rate it runs
+/// at (see [`pick_device_output_config`]).
+pub(crate) fn output_config(
+    device: &cpal::Device,
     want_rate: u32,
     want_ch: u16,
     cfg: &AudioConfig,
-) -> Result<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat, String, Option<(u32, u32)>, &'static str), String> {
+) -> Result<(cpal::StreamConfig, cpal::SampleFormat, String, Option<(u32, u32)>), String> {
     use cpal::traits::DeviceTrait;
-    let host = devices::host(cfg);
-    let device = devices::device(&host, cfg.output.as_deref(), true).ok_or_else(|| "no output device".to_string())?;
-    let name = devices::device_name(&device).unwrap_or_else(|| "Audio device".into());
-    // Prefer a config at the chosen (else session) rate; else the device default (we resample).
-    let want_ch = want_ch.max(2);
+    let name = devices::device_name(device).unwrap_or_else(|| "Audio device".into());
+    // Prefer a config at the chosen (else session) rate, all channels on Core Audio at the rate
+    // the main mix's width would use; else the device default (we resample).
+    let host = devices::host(cfg).id().name();
     let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(want_rate)).collect();
     let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_output_configs().map(|configs| configs.collect()).unwrap_or_default();
-    let (config, format, range) = match pick_output_config(&configs, &rates, want_ch) {
+    let current = || device.default_output_config().ok().map(|c| c.sample_rate());
+    let picked = pick_device_output_config(host, &configs, &rates, want_ch.max(2), current);
+    let want_ch = output_width(host, want_ch.max(2));
+    let (config, format, range) = match picked {
         Some((mut c, buffers, format)) => {
-            c.buffer_size = devices::buffer_size(devices::runnable_buffer(&device, cfg.buffer_size, c.sample_rate), &buffers);
+            c.buffer_size = devices::buffer_size(devices::runnable_buffer(device, cfg.buffer_size, c.sample_rate), &buffers);
             (c, format, devices::buffer_range(&buffers))
         }
         None => {
@@ -194,12 +276,41 @@ pub(crate) fn open_device(
                     .ok_or_else(|| format!("unsupported device sample format {format:?}"))?
             };
             let mut stream_config = c.config();
-            let want = devices::runnable_buffer(&device, cfg.buffer_size, c.sample_rate());
+            let want = devices::runnable_buffer(device, cfg.buffer_size, c.sample_rate());
             stream_config.buffer_size = devices::buffer_size(want, c.buffer_size());
             (stream_config, c.sample_format(), devices::buffer_range(c.buffer_size()))
         }
     };
-    Ok((device, config, format, name, range, host.id().name()))
+    Ok((config, format, name, range))
+}
+
+/// The output configuration to open on audio system `host` (a `cpal::HostId::name()`), or `None`
+/// for the device's default configuration. Where only the main mix's width opens (WASAPI, ALSA,
+/// JACK, ASIO and the others), this is [`pick_output_config`] at the requested `rates`. Where
+/// [`output_width`] opens every channel (Core Audio), the rate stays the one a configuration
+/// within `main_width` would have used: such a configuration's rate if the device offers one at
+/// a requested rate, else the rate the device runs at (`current`, read only then), which the mix
+/// resamples to the session rate. So widening the output never switches the hardware rate where
+/// the main mix alone would not have: an interface that lists only its full width (an RME
+/// Fireface UFX on Core Audio) stays at its rate, because cpal switches the rate while it builds
+/// a Core Audio stream and the device's late report of that switch then ends the new stream.
+pub(crate) fn pick_device_output_config(
+    host: &str,
+    configs: &[cpal::SupportedStreamConfigRange],
+    rates: &[u32],
+    main_width: u16,
+    current: impl FnOnce() -> Option<u32>,
+) -> Option<(cpal::StreamConfig, cpal::SupportedBufferSize, cpal::SampleFormat)> {
+    let main = pick_output_config(configs, rates, main_width);
+    let width = output_width(host, main_width);
+    if width == main_width {
+        return main;
+    }
+    let rate = match main {
+        Some((config, _, _)) => config.sample_rate,
+        None => current()?,
+    };
+    pick_output_config(configs, &[rate], width)
 }
 
 /// Pick the output configuration for the first requested rate the device offers (the configured

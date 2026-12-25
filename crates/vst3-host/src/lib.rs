@@ -73,9 +73,14 @@ pub use preset::{PRESET_HEAD, preset_dirs, preset_is_for, preset_state};
 
 use soundcraft_dsp::{Category, Plugin, PluginInfo};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 
 /// Prefix of every hosted-VST3 plugin id.
 pub const ID_PREFIX: &str = "vst3:";
+
+/// The format's name in plugin activity notes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const FORMAT: &str = "VST3";
 
 /// The factory class category of audio processors (the only classes SoundCraft lists).
 pub const AUDIO_MODULE_CLASS: &str = "Audio Module Class";
@@ -131,7 +136,7 @@ pub enum Vst3Error {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod api {
-    use super::{Path, PathBuf, Plugin, PluginInfo, ScanRead, ScanState, Vst3Descriptor, Vst3Error, ffi, registry};
+    use super::{Path, PathBuf, Plugin, PluginInfo, Receiver, ScanRead, ScanState, Vst3Descriptor, Vst3Error, ffi, registry};
 
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         registry::cached()
@@ -172,6 +177,9 @@ mod api {
     pub fn scan_in_background() -> ScanState {
         registry::scan_in_background()
     }
+    pub fn scan_new_in_background() -> Option<Receiver<ScanRead>> {
+        registry::scan_new_in_background()
+    }
     pub fn scan_running() -> bool {
         registry::scan_running()
     }
@@ -205,8 +213,12 @@ mod api {
     pub fn mono_to_stereo(id: &str) -> bool {
         registry::mono_to_stereo(id)
     }
+    pub fn release_dropped() {
+        ffi::release_dropped();
+    }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
+        ffi::release_dropped();
         ffi::exit_modules();
     }
     pub fn register_ui_thread() {
@@ -216,7 +228,7 @@ mod api {
 
 #[cfg(target_arch = "wasm32")]
 mod api {
-    use super::{Path, PathBuf, Plugin, PluginInfo, ScanRead, ScanState, Vst3Descriptor, Vst3Error};
+    use super::{Path, PathBuf, Plugin, PluginInfo, Receiver, ScanRead, ScanState, Vst3Descriptor, Vst3Error};
 
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         Some(Vec::new())
@@ -251,6 +263,9 @@ mod api {
     pub fn scan_in_background() -> ScanState {
         ScanState::Ready(Vec::new())
     }
+    pub fn scan_new_in_background() -> Option<Receiver<ScanRead>> {
+        None
+    }
     pub fn scan_running() -> bool {
         false
     }
@@ -282,6 +297,7 @@ mod api {
     pub fn mono_to_stereo(_id: &str) -> bool {
         false
     }
+    pub fn release_dropped() {}
     pub fn shutdown() {}
     pub fn register_ui_thread() {}
 }
@@ -373,6 +389,14 @@ pub fn scan_in_background() -> ScanState {
     api::scan_in_background()
 }
 
+/// Starts [`scan_new`] on the background thread [`scan_in_background`] uses, so a list that exists already takes in the
+/// new and changed files without the caller waiting. The receiver gets what the scan read once its list is published,
+/// or hangs up if the scan ended without one; [`scan_progress`] says how far it got. `None`, with nothing started,
+/// where [`scans_in_process`].
+pub fn scan_new_in_background() -> Option<Receiver<ScanRead>> {
+    api::scan_new_in_background()
+}
+
 /// A scan is running, or started on the background thread and not finished. False again once
 /// the scan stored its list, and also when it ended without one, so a caller waiting for the
 /// list can stop waiting.
@@ -431,6 +455,13 @@ pub fn register_ui_thread() {
     api::register_ui_thread()
 }
 
+/// Paints the app's window from a helper thread. Windows sends a paint only once no other message
+/// waits, which plugin windows can keep up for good; one asked for here waits its turn among them.
+/// It is not sent directly: that would start a frame inside whatever call of a plugin looks for
+/// messages just then, and the frame may close that very plugin.
+#[cfg(windows)]
+pub use ffi::window::Repainter;
+
 /// How many times the list of the last scan was replaced: a window that shows the catalog compares two of these to see
 /// that a scan, run from anywhere (a menu's background scan, a script's rescan), published again, whatever it found.
 pub fn published_version() -> u64 {
@@ -447,6 +478,13 @@ pub fn published_version() -> u64 {
 /// using them end with their files unread, which the next launch reads again.
 pub fn shutdown() {
     api::shutdown()
+}
+
+/// Lets go of the plugins that were dropped on another thread than the UI thread that made them:
+/// VST3 wants that done there, so they wait for this. Call it on the UI thread now and then (a
+/// no-op elsewhere); making a plugin there and [`shutdown`] do it too.
+pub fn release_dropped() {
+    api::release_dropped();
 }
 
 /// The audio module classes in one `.vst3` bundle or file.

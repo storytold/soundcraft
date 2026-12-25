@@ -103,12 +103,23 @@ pub fn tool_definitions() -> Vec<Value> {
                     "enum": [16, 24, 32, "16", "24", "32", "32f"],
                     "description": "Session bit depth: 16, 24, or 32 (float, also \"32f\"). Left out, a blank or demo session is 24-bit and a saved template keeps its own depth.",
                 },
+                "replace": {
+                    "type": "boolean",
+                    "description": "true to discard unsaved changes in the open session. Without it, a session with unsaved changes is kept and the call is refused.",
+                },
             }),
             &[],
             // A saved template is a session file read from disk, as `open_session` reads one.
             Effect::Files,
         ),
-        tool("open_session", "Open Session", "Open a .scraft session file.", json!({"path": {"type": "string"}}), &["path"], Effect::Files),
+        tool(
+            "open_session",
+            "Open Session",
+            "Open a .scraft session file (replace: true to discard unsaved changes in the open session).",
+            json!({"path": {"type": "string"}, "replace": {"type": "boolean"}}),
+            &["path"],
+            Effect::Files,
+        ),
         tool(
             "save_session",
             "Save Session",
