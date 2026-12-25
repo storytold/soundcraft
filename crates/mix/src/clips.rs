@@ -228,6 +228,10 @@ impl Span<'_> {
         // starts, so a fade shorter than a step keeps its set length instead of stretching to the step.
         let fade_in_end = (clip.fade_in.len > 0).then(|| clip.fade_in.len.saturating_add(1));
         let fade_out_start = (clip.fade_out.len > 0).then(|| clip.length.saturating_sub(clip.fade_out.len));
+        // Looking up the points around a sample only gives what `Clip::gain_at` gives on a list sorted
+        // by time. A song file can hold them out of order (the editing commands never write that): then
+        // the gain follows `Clip::gain_at` itself, as it did before.
+        let sorted = clip.gain_env.is_sorted_by_key(|p| p.0);
         let mut i = i0;
         while i < i1 {
             let mut seg_end = (i + STEP).min(i1);
@@ -247,7 +251,7 @@ impl Span<'_> {
             let g0 = clip.gain_at(rel0);
             let g1 = clip.gain_at(rel1.min(clip.length));
             let n = (seg_end - i).saturating_sub(1).max(1) as f32;
-            let points = points_around(&clip.gain_env, rel0, rel1);
+            let points = if sorted { points_around(&clip.gain_env, rel0, rel1) } else { &[] };
             let every_sample = (short_curve(clip.fade_in) && rel0 < clip.fade_in.len)
                 || (short_curve(clip.fade_out) && clip.length.saturating_sub(rel1) <= clip.fade_out.len)
                 || points.windows(2).any(|w| matches!(w, [a, b] if b.0.saturating_sub(a.0) < SHORT));
@@ -264,7 +268,11 @@ impl Span<'_> {
                     a + (b - a) * fr
                 };
                 let t = (k - i) as f32 / n;
-                let g = if every_sample { gain_from(clip, points, rel) } else { g0 + (g1 - g0) * t };
+                let g = match (every_sample, sorted) {
+                    (true, true) => gain_from(clip, points, rel),
+                    (true, false) => clip.gain_at(rel),
+                    (false, _) => g0 + (g1 - g0) * t,
+                };
                 if let Some(d) = dst.get_mut(k) {
                     *d += v * g;
                 }

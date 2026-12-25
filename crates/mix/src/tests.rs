@@ -679,7 +679,7 @@ fn short_fades_and_close_gain_points_play_as_drawn() {
         [(0, 0.0), (10, 0.0), (100, 0.0), (100, 0.5), (480, 0.0)].map(|(len, curvature)| (Fade { len, shape, curvature }, Vec::new()))
     });
     let dip = |at: i64, width: i64| vec![(at, 0.0), (at + width / 2, -40.0), (at + width, 0.0)];
-    let points = [dip(1003, 8), dip(1003, 32), dip(1003, 300), vec![(1003, -6.0), (1003, -20.0), (4000, -3.0)]];
+    let points = [dip(1003, 8), dip(1003, 32), dip(1003, 300), vec![(1003, -6.0), (1003, -20.0), (4000, -3.0)], vec![(4800, -1.0), (0, 0.0)]];
     for (fade, points) in fades.chain(points.map(|p| (Fade { len: 20, ..Fade::default() }, p))) {
         let (mut s, t) = session_with_dc(1.0, 4800);
         let c = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0];
