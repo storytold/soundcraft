@@ -6,7 +6,8 @@ use super::more_util::{render_stretched, replace_clip};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{Clip, ClipContent, ClipId, Session, TrackId};
-use soundcraft_time::Samples;
+use soundcraft_time::{Range, Samples};
+use std::collections::{HashMap, HashSet};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -60,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Conform to Tempo",
             ["Clip"],
             None,
-            "{clips?, source_bpm?} — stretches audio clips so their length in bars follows the session tempo; the first conform records the clip's tempo",
+            "{clips?, source_bpm?} — stretches audio clips so their length in bars follows the session tempo; the first conform records the clip's tempo. A clip that gets longer overwrites what it reaches, but stops at a locked clip or the next clip conformed with it; `shortened` marks a clip that is shorter than its whole length at this tempo because it had to stop, now or before",
             has_selection,
             conform
         ),
@@ -108,8 +109,39 @@ fn same_content(a: &Clip, b: &Clip) -> bool {
     }
 }
 
-fn same_material(a: &Clip, b: &Clip) -> bool {
-    a.length == b.length && (a.loop_id.is_some() && a.loop_id == b.loop_id || same_content(a, b))
+/// Whether `a` and `b`, which follow each other, are copies of the same material.
+fn same_material(clips: &[Clip], a: &Clip, b: &Clip) -> bool {
+    let same_loop = a.loop_id.is_some() && a.loop_id == b.loop_id;
+    match a.length.abs_diff(b.length) {
+        0 if same_loop => !pieces(clips, a, b),
+        0 => same_content(a, b),
+        // Copies that an import brought to another tempo or sample rate can differ by a sample or two.
+        1 | 2 => same_loop && same_content(a, b) && !pieces(clips, a, b),
+        _ => false,
+    }
+}
+
+/// Whether `a` and `b`, two clips of one loop, are pieces of copies that were split. Pieces can hold the same when a phrase
+/// repeats, but then a whole copy is longer. Pieces of audio also show it themselves: they start one or more of their
+/// lengths apart in the recording.
+fn pieces(clips: &[Clip], a: &Clip, b: &Clip) -> bool {
+    if let (ClipContent::Audio { offset: o1, .. }, ClipContent::Audio { offset: o2, .. }) = (&a.content, &b.content)
+        && o1 != o2
+    {
+        // How many of their lengths apart; a stretched piece plays more or less of the recording than it is long, and each
+        // split rounds that to a sample.
+        let apart = o1.saturating_sub(*o2).unsigned_abs() as f64;
+        let played = a.length as f64 / a.stretch;
+        let count = (apart / played).round();
+        let rounded = if (a.stretch - 1.0).abs() < 1e-9 { 0.0 } else { count };
+        if count >= 1.0 && (apart - count * played).abs() <= rounded {
+            return true;
+        }
+    }
+    // A split copy leaves pieces that start at different places in it, so a longer clip with the very same material is no whole
+    // copy of theirs: it is a copy that was pulled out longer, or one that an import brought to a slower part of the song.
+    let whole = a.length.saturating_add(b.length).saturating_sub(2);
+    clips.iter().any(|x| x.loop_id == a.loop_id && x.length >= whole && !(same_content(a, b) && same_content(a, x)))
 }
 
 /// Whether `short` is the last iteration of `full`'s loop, cut short at its end. It shares the loop,
@@ -117,7 +149,7 @@ fn same_material(a: &Clip, b: &Clip) -> bool {
 /// does. When `full` is a whole copy (an iteration of the same length ends where it starts), that is
 /// enough. When `full` is the loop's origin alone, `short` also has to hold `full`'s material.
 fn cut_short(clips: &[Clip], full: &Clip, short: &Clip) -> bool {
-    let whole_copy = || clips.iter().any(|x| x.id != full.id && x.end() == full.start && same_material(x, full));
+    let whole_copy = || clips.iter().any(|x| x.id != full.id && x.end() == full.start && same_material(clips, x, full));
     full.loop_id.is_some()
         && full.loop_id == short.loop_id
         && short.length < full.length
@@ -132,7 +164,8 @@ fn loop_chain(s: &Session, t: TrackId, id: ClipId) -> Vec<ClipId> {
     let clips = tr.clips();
     let Some(mut cur) = clips.iter().find(|c| c.id == id) else { return Vec::new() };
     let mut guard = 0;
-    while let Some(prev) = clips.iter().find(|x| x.id != cur.id && x.end() == cur.start && (same_material(x, cur) || cut_short(clips, x, cur))) {
+    while let Some(prev) = clips.iter().find(|x| x.id != cur.id && x.end() == cur.start && (same_material(clips, x, cur) || cut_short(clips, x, cur)))
+    {
         cur = prev;
         guard += 1;
         if guard > clips.len() {
@@ -140,7 +173,7 @@ fn loop_chain(s: &Session, t: TrackId, id: ClipId) -> Vec<ClipId> {
         }
     }
     let mut chain = vec![cur.id];
-    while let Some(next) = clips.iter().find(|x| !chain.contains(&x.id) && x.start == cur.end() && same_material(x, cur)) {
+    while let Some(next) = clips.iter().find(|x| !chain.contains(&x.id) && x.start == cur.end() && same_material(clips, x, cur)) {
         chain.push(next.id);
         cur = next;
     }
@@ -164,9 +197,10 @@ fn unloop(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let ids = clip_ids_param(e, p);
     let s = e.session_mut();
+    // All the loops are found before any is changed: what a loop is made of depends on the other clips of the track, and
+    // taking the copies of one away must not change what another one is.
     let mut done: Vec<ClipId> = Vec::new();
-    let mut gone: Vec<ClipId> = Vec::new();
-    let mut affected = 0;
+    let mut loops: Vec<(TrackId, Vec<ClipId>)> = Vec::new();
     for cid in ids {
         if done.contains(&cid) {
             continue;
@@ -174,6 +208,11 @@ fn unloop(e: &mut Engine, p: &Value) -> Result<Value> {
         let Some(t) = s.find_clip(cid).map(|(t, _)| t) else { continue };
         let chain = loop_chain(s, t, cid);
         done.extend(chain.iter().copied());
+        loops.push((t, chain));
+    }
+    let mut gone: Vec<ClipId> = Vec::new();
+    let mut affected = 0;
+    for (t, chain) in loops {
         if chain.len() < 2 {
             continue;
         }
@@ -251,6 +290,14 @@ fn effects_render(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"rendered": n}))
 }
 
+/// A clip that Conform to Tempo changes.
+struct Conformed {
+    track: TrackId,
+    clip: Clip,
+    /// Where the clip ended before.
+    old_end: Samples,
+}
+
 fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "clip.conform_to_tempo";
     let ids = clip_ids_param(e, p);
@@ -261,31 +308,136 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(id, "source_bpm must be 5..1000"));
     }
     let s = e.session_mut();
+    let mut seen = HashSet::new();
+    let mut clips: Vec<Conformed> = Vec::new();
     let mut out = Vec::new();
     for cid in ids {
-        let Some((_, c)) = s.find_clip(cid).map(|(t, c)| (t, c.clone())) else { continue };
-        if !c.is_audio() || c.edit_locked {
+        let Some((track, c)) = s.find_clip(cid).map(|(t, c)| (t, c.clone())) else { continue };
+        if !c.is_audio() || c.edit_locked || !seen.insert(cid) {
             continue;
         }
         let bpm_key = format!("clip.bpm.{}", cid.0);
         let len_key = format!("clip.len0.{}", cid.0);
-        let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
         let now = s.tempo.tempo_at_tick(s.tempo.samples_to_ticks(c.start, s.sample_rate));
         let src_bpm = given.unwrap_or_else(|| s.edit.value(&bpm_key, now));
-        let len0 = s.edit.value(&len_key, c.length as f64 / stretch).max(1.0);
+        let len0 = unstretched_len(s, &c);
         s.edit.values.insert(bpm_key, src_bpm);
         s.edit.values.insert(len_key, len0);
         let ratio = (src_bpm / now).clamp(0.05, 20.0);
-        let new_len = ((len0 * ratio).round() as Samples).max(1);
-        if let Some(cl) = s.find_clip_mut(cid) {
-            cl.stretch = ratio;
-            cl.length = new_len;
-            cl.fade_in.len = cl.fade_in.len.min(new_len);
-            cl.fade_out.len = cl.fade_out.len.min(new_len);
-        }
+        let mut clip = c.clone();
+        clip.stretch = ratio;
+        // At the speed it plays at already, a clip that was stopped short stays so: growing would replace its neighbour.
+        let whole = ((len0 * ratio).round() as Samples).max(1);
+        let same_speed = (ratio - c.stretch).abs() <= 1e-9;
+        clip.length = if same_speed { c.length } else { whole };
         out.push(json!({"clip": cid, "source_bpm": src_bpm, "bpm": now, "stretch": ratio}));
+        if let Some(out) = out.last_mut().filter(|_| clip.length < whole) {
+            out["shortened"] = json!(true);
+        }
+        clips.push(Conformed { track, clip, old_end: c.end() });
     }
+    let stops = stops(s, &clips);
+    for (c, out) in clips.iter_mut().zip(&mut out) {
+        let stops = stops.get(&c.track).map(Vec::as_slice).unwrap_or_default();
+        let (before, after) = stops.split_at(stops.partition_point(|stop| stop.start <= c.clip.start));
+        // A locked clip that begins earlier and goes on past this one's end is in the way right there.
+        let under = before.last().filter(|stop| stop.locked_until > c.old_end).map(|_| c.old_end);
+        // An overlap that was there stays as long as it was.
+        let next = under.or_else(|| {
+            let stop = after.first()?;
+            // A crossfade that a faster tempo pulled apart comes back. Clips that only touched have none.
+            let fade = if c.old_end == stop.start { 0 } else { c.clip.fade_out.len.min(stop.fade_in) };
+            let later = after.iter().map(|later| later.start).find(|start| *start > stop.start).unwrap_or(Samples::MAX);
+            Some(stop.start.saturating_add(fade).min(later).max(c.old_end))
+        });
+        if let Some(end) = next.filter(|end| *end < c.clip.end()) {
+            c.clip.length = end.saturating_sub(c.clip.start).max(1);
+            out["shortened"] = json!(true);
+        }
+        c.clip.fade_in.len = c.clip.fade_in.len.min(c.clip.length);
+        c.clip.fade_out.len = c.clip.fade_out.len.min(c.clip.length);
+        s.edit.values.insert(format!("clip.conformed_len.{}", c.clip.id.0), c.clip.length as f64);
+    }
+    put_conformed(s, clips);
     Ok(json!({"clips": out}))
+}
+
+/// How long a clip is at the speed of its file. The length that the first conform recorded is exact, however often the
+/// clip was conformed since, but only counts while nothing has cut or trimmed the clip.
+fn unstretched_len(s: &Session, c: &Clip) -> f64 {
+    let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
+    let value = |key: &str| s.edit.values.get(&format!("clip.{key}.{}", c.id.0)).copied();
+    // Sessions saved before `conformed_len` was recorded have only `len0`.
+    let whole = |len0: &f64| value("conformed_len").unwrap_or_else(|| (len0 * stretch).round()) == c.length as f64;
+    value("len0").filter(whole).unwrap_or(c.length as f64 / stretch).max(1.0)
+}
+
+/// A place where a clip that gets longer has to stop.
+struct Stop {
+    start: Samples,
+    /// How long the clip that begins here fades in, which the clip before may overlap.
+    fade_in: Samples,
+    /// The latest end of the locked clips that begin here or earlier.
+    locked_until: Samples,
+}
+
+/// Where, on each track, a clip that gets longer has to stop: at the start of the next clip that is conformed with it, so
+/// that every one still begins where it did, or of a locked clip, which can't make way. In order.
+fn stops(s: &Session, conformed: &[Conformed]) -> HashMap<TrackId, Vec<Stop>> {
+    let mut stops: HashMap<TrackId, Vec<Stop>> = HashMap::new();
+    for c in conformed {
+        let fade_in = c.clip.fade_in.len.min(c.clip.length);
+        stops.entry(c.track).or_default().push(Stop { start: c.clip.start, fade_in, locked_until: Samples::MIN });
+    }
+    for (track, stops) in &mut stops {
+        let clips = s.track(*track).map(|t| t.clips()).unwrap_or_default().iter();
+        stops.extend(clips.filter(|c| crate::edit::locked(c)).map(|c| Stop { start: c.start, fade_in: c.fade_in.len, locked_until: c.end() }));
+        stops.sort_unstable_by_key(|stop| stop.start);
+        let mut until = Samples::MIN;
+        for stop in stops {
+            until = until.max(stop.locked_until);
+            stop.locked_until = until;
+        }
+    }
+    stops
+}
+
+/// Puts conformed clips back in their places. One that got longer overwrites what it now reaches, as a clip that is moved
+/// does; the clip it follows in a crossfade keeps its end. On a track where none did, the clips stay in the order they
+/// are layered in (Bring to Front, Send to Back).
+fn put_conformed(s: &mut Session, clips: Vec<Conformed>) {
+    let longer: HashSet<TrackId> = clips.iter().filter(|c| c.clip.end() > c.old_end).map(|c| c.track).collect();
+    let (clips, in_place): (Vec<_>, Vec<_>) = clips.into_iter().partition(|c| longer.contains(&c.track));
+    for c in in_place {
+        if let Some(old) = s.find_clip_mut(c.clip.id) {
+            *old = c.clip;
+        }
+    }
+    let mut ids: HashSet<ClipId> = clips.iter().map(|c| c.clip.id).collect();
+    for t in &mut s.tracks {
+        if let Some(pl) = t.playlist_mut() {
+            pl.clips.retain(|c| !ids.remove(&c.id));
+        }
+    }
+    for Conformed { track, clip, old_end } in &clips {
+        if clip.end() <= *old_end {
+            continue;
+        }
+        let others = s.track(*track).map(|t| t.clips()).unwrap_or_default().iter();
+        let before = others.filter(|c| c.start < clip.start && c.end() <= *old_end).map(Clip::end).max();
+        let from = before.map_or(clip.start, |end| end.max(clip.start));
+        crate::edit::clear_range(s, *track, Range::new(from, clip.end()), false);
+    }
+    for Conformed { track, clip, .. } in clips {
+        if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
+            pl.clips.push(clip);
+        }
+    }
+    for track in longer {
+        if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
+            pl.sort();
+        }
+    }
 }
 
 fn remove_pitch_shift(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -469,6 +621,125 @@ mod tests {
         assert_eq!(spans(&e, t), vec![(0, 30), (30, 70), (100, 100)]);
     }
 
+    /// The halves of a copy split in the middle can differ by a sample too, but they aren't copies of each other.
+    #[test]
+    fn unloop_keeps_the_halves_of_a_copy_split_in_the_middle() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Midi, ChannelFormat::Mono, None);
+        let id = s.new_clip_id();
+        let mut seq = soundcraft_midi::Sequence::default();
+        seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 240 });
+        crate::edit::place_clip(&mut s, t, Clip::midi(id, "m", 0, 101, seq));
+        let mut e = Engine::new(s);
+        e.execute("clip.loop", &json!({"clip": id.0, "count": 3})).unwrap();
+        crate::edit::separate_at(e.session_mut(), t, 252);
+        let all: Vec<u64> = e.session().track(t).unwrap().clips().iter().map(|c| c.id.0).collect();
+        e.execute("clip.unloop", &json!({"clips": all})).unwrap();
+        assert_eq!(spans(&e, t), vec![(0, 101), (202, 50), (252, 51)]);
+    }
+
+    /// Halves that hold the same notes aren't copies either: the loop's whole copies are longer.
+    #[test]
+    fn unloop_keeps_the_halves_of_a_split_copy_that_hold_the_same_notes() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Midi, ChannelFormat::Mono, None);
+        let id = s.new_clip_id();
+        let mut seq = soundcraft_midi::Sequence::default();
+        for start in [0, 960] {
+            seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 240 });
+        }
+        crate::edit::place_clip(&mut s, t, Clip::midi(id, "m", 0, 48_001, seq));
+        let mut e = Engine::new(s);
+        e.execute("clip.loop", &json!({"clip": id.0, "count": 3})).unwrap();
+        crate::edit::separate_at(e.session_mut(), t, 120_002);
+        let all: Vec<u64> = e.session().track(t).unwrap().clips().iter().map(|c| c.id.0).collect();
+        e.execute("clip.unloop", &json!({"clips": all})).unwrap();
+        assert_eq!(spans(&e, t), vec![(0, 48_001), (96_002, 24_000), (120_002, 24_001)]);
+    }
+
+    /// One whole copy is enough to tell the halves of the other by, whichever of the two was split.
+    #[test]
+    fn unloop_keeps_the_halves_when_only_one_whole_copy_is_left() {
+        for (at, kept) in [(72_000, [(0, 48_000), (48_000, 24_000), (72_000, 24_000)]), (24_000, [(0, 24_000), (24_000, 24_000), (48_000, 48_000)])] {
+            let mut s = Session::default();
+            let t = s.add_track(TrackKind::Midi, ChannelFormat::Mono, None);
+            let id = s.new_clip_id();
+            let mut seq = soundcraft_midi::Sequence::default();
+            for start in [0, 960] {
+                seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 240 });
+            }
+            crate::edit::place_clip(&mut s, t, Clip::midi(id, "m", 0, 48_000, seq));
+            let mut e = Engine::new(s);
+            e.execute("clip.loop", &json!({"clip": id.0, "count": 2})).unwrap();
+            crate::edit::separate_at(e.session_mut(), t, at);
+            let all: Vec<u64> = e.session().track(t).unwrap().clips().iter().map(|c| c.id.0).collect();
+            // Refused: no two whole copies follow each other any more.
+            assert!(e.execute("clip.unloop", &json!({"clips": all})).is_err());
+            assert_eq!(spans(&e, t), kept);
+        }
+    }
+
+    /// Halves that are exactly equal, of a phrase that repeats.
+    #[test]
+    fn unloop_keeps_the_equal_halves_of_a_split_midi_copy() {
+        let (mut e, t, id) = midi_engine();
+        e.execute("clip.loop", &json!({"clip": id.0, "count": 3})).unwrap();
+        crate::edit::separate_at(e.session_mut(), t, 250);
+        let all: Vec<u64> = e.session().track(t).unwrap().clips().iter().map(|c| c.id.0).collect();
+        e.execute("clip.unloop", &json!({"clips": all})).unwrap();
+        assert_eq!(spans(&e, t), vec![(0, 100), (200, 50), (250, 50)]);
+    }
+
+    /// The halves of an audio copy are equally long too, but play different parts of the recording.
+    #[test]
+    fn unloop_keeps_the_halves_of_audio_copies_split_in_the_middle() {
+        // With every copy split, no whole one is left to compare with.
+        for (cuts, left, stretch) in [(&[250][..], 3, 1.0), (&[50, 150, 250], 6, 1.0), (&[50, 150, 250], 6, 1.5), (&[50, 150, 250], 6, 0.7)] {
+            let (mut e, t, ids) = engine_with(&[(0, 100, 0)]);
+            e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips[0].stretch = stretch;
+            e.execute("clip.loop", &json!({"clip": ids[0].0, "count": 3})).unwrap();
+            for at in cuts {
+                crate::edit::separate_at(e.session_mut(), t, *at);
+            }
+            let all: Vec<u64> = e.session().track(t).unwrap().clips().iter().map(|c| c.id.0).collect();
+            let r = e.execute("clip.unloop", &json!({"clips": all}));
+            assert_eq!(r.is_ok(), cuts.len() == 1);
+            assert_eq!(e.session().track(t).unwrap().clips().len(), left);
+        }
+    }
+
+    /// A last copy that was pulled out longer doesn't make pieces of the ones before it, however long it is.
+    #[test]
+    fn unloop_still_finds_a_loop_whose_last_copy_was_made_longer() {
+        let audio = || {
+            let (e, t, ids) = engine_with(&[(0, 100, 0)]);
+            (e, t, ids[0])
+        };
+        for end in [450, 498, 600] {
+            for (mut e, t, id) in [midi_engine(), audio()] {
+                e.execute("clip.loop", &json!({"clip": id.0, "count": 4})).unwrap();
+                let last = e.session().track(t).unwrap().clips()[3].id;
+                e.execute("edit.trim_clip", &json!({"clip": last.0, "end": end})).unwrap();
+                e.execute("clip.unloop", &json!({"clip": id.0})).unwrap();
+                assert_eq!(spans(&e, t), vec![(0, 100), (300, end - 300)]);
+            }
+        }
+    }
+
+    /// The copies of an imported loop can differ by a sample. That stays a loop when the last one is a little longer.
+    #[test]
+    fn unloop_finds_an_uneven_loop_whose_last_copy_is_longer() {
+        let (mut e, t, id) = midi_engine();
+        e.execute("clip.loop", &json!({"clip": id.0, "count": 4})).unwrap();
+        let mut at = 0;
+        for (c, length) in e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips.iter_mut().zip([100, 101, 100, 110]) {
+            (c.start, c.length) = (at, length);
+            at += length;
+        }
+        e.execute("clip.unloop", &json!({"clip": id.0})).unwrap();
+        assert_eq!(spans(&e, t), vec![(0, 100), (301, 110)]);
+    }
+
     #[test]
     fn loop_fill_stops_at_the_next_clip() {
         let (mut e, t, ids) = engine_with(&[(0, 100, 0), (430, 100, 0)]);
@@ -541,6 +812,381 @@ mod tests {
         let c = e.session().find_clip(ids[0]).unwrap().1.clone();
         assert_eq!(c.length, 96_000);
         assert!((c.stretch - 2.0).abs() < 1e-9);
+    }
+
+    /// A track with one clip of steady audio at 0.25, so that two clips over each other are heard as more.
+    fn steady(length: usize) -> (Engine, TrackId, ClipId) {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; length]] };
+        let src = crate::io::add_source(&mut s, "steady", buf, None, soundcraft_model::FileFormat::Wav);
+        let id = s.new_clip_id();
+        crate::edit::place_clip(&mut s, t, Clip::audio(id, "steady", src, 0, 0, length as Samples));
+        (Engine::new(s), t, id)
+    }
+
+    fn ids(e: &Engine, t: TrackId) -> Vec<u64> {
+        e.session().track(t).unwrap().clips().iter().map(|c| c.id.0).collect()
+    }
+
+    fn loudest(e: &Engine, t: TrackId) -> f32 {
+        soundcraft_mix::render_clips(e.session(), t, Range::new(0, 400_000)).iter().flatten().fold(0.0, |m, x| m.max(x.abs()))
+    }
+
+    #[test]
+    fn conforming_the_pieces_of_a_clip_again_leaves_them_as_they_are() {
+        let (mut e, t, id) = steady(96_000);
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0, "source_bpm": 100.0})).unwrap();
+        e.execute("edit.separate", &json!({"track": t.0, "at": 30_000})).unwrap();
+        let pieces = e.session().track(t).unwrap().clips().to_vec();
+        assert_eq!(pieces.len(), 2);
+        e.execute("clip.conform_to_tempo", &json!({"clips": ids(&e, t)})).unwrap();
+        for (c, was) in e.session().track(t).unwrap().clips().iter().zip(&pieces) {
+            assert_eq!((c.id, c.start, c.length, c.stretch), (was.id, was.start, was.length, was.stretch));
+        }
+
+        // Slower: each piece still begins where it did, and the one before stops there.
+        e.execute("event.tempo", &json!({"bpm": 60.0})).unwrap();
+        let r = e.execute("clip.conform_to_tempo", &json!({"clips": ids(&e, t)})).unwrap();
+        assert_eq!(r["clips"][0]["shortened"], true);
+        let slow = e.session().track(t).unwrap().clips().to_vec();
+        assert_eq!((slow[0].end(), slow[1].start), (30_000, 30_000));
+        assert_eq!(slow[0].stretch, slow[1].stretch);
+        assert!(slow[1].length > pieces[1].length);
+        assert!(loudest(&e, t) < 0.3);
+
+        // Back at the first tempo nothing was lost to that.
+        e.execute("event.tempo", &json!({"bpm": 120.0})).unwrap();
+        e.execute("clip.conform_to_tempo", &json!({"clips": ids(&e, t)})).unwrap();
+        for (c, was) in e.session().track(t).unwrap().clips().iter().zip(&pieces) {
+            assert_eq!((c.start, c.length, c.stretch), (was.start, was.length, was.stretch));
+        }
+    }
+
+    #[test]
+    fn a_piece_cut_from_a_warped_clip_is_not_stretched_a_second_time() {
+        let (mut e, t, id) = steady(96_000);
+        e.session_mut().track_mut(t).unwrap().elastic = Some("polyphonic".into());
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0, "source_bpm": 90.0})).unwrap();
+        e.execute("clip.elastic_properties", &json!({"clip": id.0, "ratio": 1.5})).unwrap();
+        e.execute("edit.separate", &json!({"track": t.0, "at": 40_000})).unwrap();
+        let before = spans(&e, t);
+        let piece = *ids(&e, t).last().unwrap();
+        e.execute("clip.conform_to_tempo", &json!({"clip": piece})).unwrap();
+        assert_eq!(spans(&e, t), before);
+    }
+
+    #[test]
+    fn conforming_one_piece_again_at_the_same_tempo_leaves_the_next_one_alone() {
+        let (mut e, t, id) = steady(96_000);
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
+        e.execute("edit.separate", &json!({"track": t.0, "at": 48_000})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 60.0})).unwrap();
+        e.execute("clip.conform_to_tempo", &json!({"clips": ids(&e, t)})).unwrap();
+        let before = spans(&e, t);
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
+        assert_eq!(spans(&e, t), before);
+    }
+
+    #[test]
+    fn a_piece_of_a_conformed_clip_keeps_its_tempo_without_the_others() {
+        let (mut e, t, id) = steady(96_000);
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0, "source_bpm": 100.0})).unwrap();
+        e.execute("edit.separate_on_grid", &json!({"track": t.0, "start": 0, "end": 80_000})).unwrap();
+        let pieces = e.session().track(t).unwrap().clips().to_vec();
+        assert!(pieces.len() > 2);
+        // What is left when the piece with the clip's own id is gone.
+        e.execute("edit.clear", &json!({"tracks": [t.0], "start": 0, "end": pieces[0].end()})).unwrap();
+        for piece in &pieces[1..] {
+            e.execute("clip.conform_to_tempo", &json!({"clip": piece.id.0})).unwrap();
+            assert_eq!(e.session().find_clip(piece.id).unwrap().1, piece);
+        }
+        // One cut at a time, as Separate at the insertion point does.
+        let last = pieces.last().unwrap();
+        e.execute("edit.separate", &json!({"track": t.0, "at": last.start + last.length / 2})).unwrap();
+        let piece = e.session().track(t).unwrap().clips().last().unwrap().clone();
+        assert_ne!(piece.id, last.id);
+        e.execute("clip.conform_to_tempo", &json!({"clip": piece.id.0})).unwrap();
+        assert_eq!(e.session().find_clip(piece.id).unwrap().1, &piece);
+    }
+
+    /// Two takes of one file, each in the tempo it was recorded at.
+    #[test]
+    fn a_clip_that_was_never_conformed_does_not_take_the_tempo_of_another() {
+        let (mut e, t, id) = steady(192_000);
+        e.execute("edit.separate", &json!({"track": t.0, "at": 96_000})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 90.0, "at": 96_000})).unwrap();
+        let before = spans(&e, t);
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
+        e.execute("clip.conform_to_tempo", &json!({"clip": ids(&e, t)[1]})).unwrap();
+        assert_eq!(spans(&e, t), before);
+    }
+
+    #[test]
+    fn clips_on_other_tracks_do_not_stop_a_conformed_one() {
+        let (mut e, t, id) = steady(48_000);
+        let s = e.session_mut();
+        let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut c = s.track(t).unwrap().clips()[0].clone();
+        c.id = s.new_clip_id();
+        c.start = 24_000;
+        let other_id = c.id;
+        crate::edit::place_clip(s, other, c);
+        e.execute("clip.conform_to_tempo", &json!({"clips": [id.0, other_id.0], "source_bpm": 240.0})).unwrap();
+        assert_eq!((spans(&e, t), spans(&e, other)), (vec![(0, 96_000)], vec![(24_000, 96_000)]));
+    }
+
+    #[test]
+    fn conforming_a_trimmed_clip_again_does_not_bring_back_what_was_trimmed() {
+        let (mut e, t, id) = steady(96_000);
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0, "source_bpm": 120.0})).unwrap();
+        e.execute("edit.trim_clip", &json!({"clip": id.0, "end": 40_000})).unwrap();
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
+        assert_eq!(spans(&e, t), vec![(0, 40_000)]);
+        e.execute("event.tempo", &json!({"bpm": 60.0})).unwrap();
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
+        assert_eq!(spans(&e, t), vec![(0, 80_000)]);
+    }
+
+    #[test]
+    fn a_conformed_clip_that_gets_longer_replaces_what_it_reaches() {
+        let (mut e, t, id) = steady(96_000);
+        e.execute("edit.separate", &json!({"track": t.0, "at": 40_000})).unwrap();
+        let before = spans(&e, t);
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0, "source_bpm": 180.0})).unwrap();
+        assert_eq!(spans(&e, t), vec![(0, 60_000), (60_000, 36_000)]);
+        assert!(loudest(&e, t) < 0.3);
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(spans(&e, t), before);
+
+        // A locked clip can't make way, so the conformed one stops there.
+        let next = ids(&e, t)[1];
+        for lock in ["clip.edit_lock", "clip.time_lock"] {
+            e.execute(lock, &json!({"clip": next, "value": true})).unwrap();
+            let r = e.execute("clip.conform_to_tempo", &json!({"clip": id.0, "source_bpm": 180.0})).unwrap();
+            assert_eq!(r["clips"][0]["shortened"], true, "{lock}");
+            assert_eq!(spans(&e, t), before, "{lock}");
+            assert!(loudest(&e, t) < 0.3, "{lock}");
+            e.execute(lock, &json!({"clip": next, "value": false})).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_crossfade_survives_a_faster_tempo_and_back() {
+        // Straight back, and by way of a tempo at which the clips overlap for only a part of the crossfade.
+        for tempos in [&[140.0, 120.0][..], &[140.0, 122.0, 120.0]] {
+            let (mut e, t, _) = steady(192_000);
+            e.execute("edit.separate", &json!({"track": t.0, "at": 96_000})).unwrap();
+            e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 93_000, "end": 99_000})).unwrap();
+            let clips = ids(&e, t);
+            let before = spans(&e, t);
+            let quietest = |e: &Engine| {
+                let out = soundcraft_mix::render_clips(e.session(), t, soundcraft_time::Range::new(90_000, 102_000));
+                out[0].iter().fold(f32::MAX, |m, x| m.min(x.abs()))
+            };
+            let level = quietest(&e);
+            e.execute("clip.conform_to_tempo", &json!({"clips": clips})).unwrap();
+            assert_eq!(spans(&e, t), before);
+            for bpm in tempos {
+                e.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+                e.execute("clip.conform_to_tempo", &json!({"clips": clips})).unwrap();
+            }
+            assert_eq!((spans(&e, t), quietest(&e)), (before, level), "{tempos:?}");
+        }
+    }
+
+    #[test]
+    fn a_crossfade_with_a_locked_clip_survives_a_faster_tempo_and_back() {
+        let (mut e, t, _) = steady(192_000);
+        e.execute("edit.separate", &json!({"track": t.0, "at": 96_000})).unwrap();
+        e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 93_000, "end": 99_000})).unwrap();
+        let (clips, before) = (ids(&e, t), spans(&e, t));
+        e.session_mut().find_clip_mut(ClipId(clips[1])).unwrap().edit_locked = true;
+        for bpm in [120.0, 140.0, 120.0] {
+            e.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+            e.execute("clip.conform_to_tempo", &json!({"clip": clips[0]})).unwrap();
+        }
+        assert_eq!(spans(&e, t), before);
+    }
+
+    #[test]
+    fn clips_that_only_touch_still_do_at_a_slower_tempo() {
+        let (mut e, t, _) = steady(192_000);
+        e.execute("edit.separate", &json!({"track": t.0, "at": 96_000})).unwrap();
+        for c in &mut e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips {
+            (c.fade_in.len, c.fade_out.len) = (4_000, 4_000);
+        }
+        let clips = ids(&e, t);
+        e.execute("clip.conform_to_tempo", &json!({"clips": clips})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 100.0})).unwrap();
+        e.execute("clip.conform_to_tempo", &json!({"clips": clips})).unwrap();
+        assert_eq!(spans(&e, t)[0], (0, 96_000));
+    }
+
+    /// Three pieces of a clip that was conformed first; the first one still has the clip's own id.
+    fn conformed_pieces() -> (Engine, TrackId, Vec<Clip>) {
+        let (mut e, t, id) = steady(96_000);
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0, "source_bpm": 100.0})).unwrap();
+        for at in [20_000, 50_000] {
+            e.execute("edit.separate", &json!({"track": t.0, "at": at})).unwrap();
+        }
+        let pieces = e.session().track(t).unwrap().clips().to_vec();
+        assert_eq!(pieces.len(), 3);
+        (e, t, pieces)
+    }
+
+    #[test]
+    fn pieces_of_a_conformed_clip_can_be_healed() {
+        let (mut e, t, pieces) = conformed_pieces();
+        let r = e.execute("edit.heal", &json!({"tracks": [t.0], "start": 50_000, "end": 50_000})).unwrap();
+        assert_eq!(r["healed"], 1, "{r}");
+        let healed = e.session().track(t).unwrap().clips().last().unwrap().clone();
+        assert_eq!((healed.start, healed.end()), (20_000, pieces[2].end()));
+        e.execute("clip.conform_to_tempo", &json!({"clip": healed.id.0})).unwrap();
+        assert_eq!(e.session().find_clip(healed.id).unwrap().1, &healed, "it still has its tempo");
+    }
+
+    #[test]
+    fn a_part_of_a_piece_of_a_conformed_clip_can_be_duplicated() {
+        let (mut e, t, pieces) = conformed_pieces();
+        // From inside the second piece to inside the third, so the copy also cuts the third in two.
+        e.execute("edit.duplicate", &json!({"tracks": [t.0], "start": 30_000, "end": 55_000})).unwrap();
+        let clips = e.session().track(t).unwrap().clips().to_vec();
+        assert!(clips.len() > pieces.len());
+        for c in clips.iter().filter(|c| c.start >= 50_000) {
+            e.execute("clip.conform_to_tempo", &json!({"clip": c.id.0})).unwrap();
+            assert_eq!(e.session().find_clip(c.id).unwrap().1, c, "it still has its tempo");
+        }
+    }
+
+    /// The lengths that Conform to Tempo recorded are those of the whole clip, and the part goes by its own.
+    #[test]
+    fn a_part_of_a_clip_that_was_conformed_itself_can_be_duplicated() {
+        let (mut e, t, pieces) = conformed_pieces();
+        e.execute("clip.conform_to_tempo", &json!({"clip": pieces[1].id.0})).unwrap();
+        e.execute("edit.duplicate", &json!({"tracks": [t.0], "start": 25_000, "end": 35_000})).unwrap();
+        let clips = e.session().track(t).unwrap().clips().to_vec();
+        let copy = clips.iter().find(|c| c.start == 35_000).unwrap();
+        assert_eq!((copy.length, copy.stretch), (10_000, pieces[1].stretch));
+        for bpm in [120.0, 60.0, 120.0] {
+            e.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+            e.execute("clip.conform_to_tempo", &json!({"clips": ids(&e, t)})).unwrap();
+        }
+        assert_eq!(e.session().track(t).unwrap().clips(), clips);
+    }
+
+    /// A copy of a part of a conformed clip keeps the tempo, but not the lengths of the whole clip.
+    #[test]
+    fn a_copy_of_a_part_of_a_conformed_clip_has_its_tempo_but_not_its_whole_lengths() {
+        let (mut e, t, pieces) = conformed_pieces();
+        let has = |e: &Engine, family: &str, id: ClipId| e.session().edit.values.contains_key(&format!("clip.{family}.{}", id.0));
+        // Conformed itself, the piece has the lengths of its own, which the copy of a part must not take along.
+        e.execute("clip.conform_to_tempo", &json!({"clip": pieces[1].id.0})).unwrap();
+        assert!(has(&e, "len0", pieces[1].id) && has(&e, "conformed_len", pieces[1].id));
+        e.execute("edit.duplicate", &json!({"tracks": [t.0], "start": 25_000, "end": 35_000})).unwrap();
+        let copy = e.session().track(t).unwrap().clips().iter().find(|c| c.start == 35_000).unwrap().id;
+        assert!(has(&e, "bpm", copy));
+        assert!(!has(&e, "len0", copy) && !has(&e, "conformed_len", copy));
+        // All of the first piece, which keeps the clip's own lengths, is a whole copy.
+        e.execute("edit.duplicate", &json!({"tracks": [t.0], "start": 0, "end": 20_000})).unwrap();
+        let whole = e.session().track(t).unwrap().clips().iter().find(|c| c.id != pieces[0].id && c.start == 20_000 && c.length == 20_000);
+        assert!(whole.is_some_and(|c| has(&e, "len0", c.id) && has(&e, "conformed_len", c.id)));
+    }
+
+    #[test]
+    fn strip_silence_leaves_no_tempo_of_pieces_it_removed() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let loud = |i: usize| if (i / 24_000).is_multiple_of(2) { 0.5 } else { 0.0 };
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![(0..192_000).map(loud).collect()] };
+        let src = crate::io::add_source(&mut s, "gaps", buf, None, soundcraft_model::FileFormat::Wav);
+        let id = s.new_clip_id();
+        crate::edit::place_clip(&mut s, t, Clip::audio(id, "gaps", src, 0, 0, 192_000));
+        let mut e = Engine::new(s);
+        e.execute("clip.conform_to_tempo", &json!({"clip": id.0})).unwrap();
+        e.execute("edit.strip_silence", &json!({"tracks": [t.0], "start": 0, "end": 192_000})).unwrap();
+        let mut left: Vec<String> = ids(&e, t).iter().map(|id| format!("clip.bpm.{id}")).collect();
+        left.sort();
+        assert!(left.len() > 2);
+        let recorded: Vec<String> = e.session().edit.values.keys().filter(|k| k.starts_with("clip.bpm.")).cloned().collect();
+        assert_eq!(recorded, left);
+    }
+
+    #[test]
+    fn conforming_clips_that_get_no_longer_keeps_the_layers() {
+        let (mut e, t, back) = steady(96_000);
+        let front = {
+            let s = e.session_mut();
+            let mut c = s.track(t).unwrap().clips()[0].clone();
+            c.id = s.new_clip_id();
+            c.start = 40_000;
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(c.clone());
+            c.id
+        };
+        e.execute("clip.bring_to_front", &json!({"clip": back.0})).unwrap();
+        let layers = ids(&e, t);
+        assert_eq!(layers, [front.0, back.0]);
+        e.execute("clip.conform_to_tempo", &json!({"clip": back.0, "source_bpm": 100.0})).unwrap();
+        assert!(e.session().find_clip(back).unwrap().1.length < 96_000);
+        assert_eq!(ids(&e, t), layers);
+    }
+
+    #[test]
+    fn a_conformed_clip_does_not_grow_along_a_locked_one_that_began_before_it() {
+        let (mut e, t, long) = steady(96_000);
+        let inside = {
+            let s = e.session_mut();
+            let pl = s.track(t).unwrap().clips();
+            let mut c = pl[0].clone();
+            c.id = s.new_clip_id();
+            (c.start, c.length) = (20_000, 30_000);
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(c.clone());
+            s.find_clip_mut(long).unwrap().time_locked = true;
+            c.id
+        };
+        let before = spans(&e, t);
+        let r = e.execute("clip.conform_to_tempo", &json!({"clip": inside.0, "source_bpm": 180.0})).unwrap();
+        assert_eq!(r["clips"][0]["shortened"], true);
+        assert_eq!(spans(&e, t), before);
+    }
+
+    #[test]
+    fn conforming_a_clip_in_a_crossfade_keeps_the_clip_before_it() {
+        let (mut e, t, _) = steady(96_000);
+        let next = {
+            let s = e.session_mut();
+            let mut c = s.track(t).unwrap().clips()[0].clone();
+            c.id = s.new_clip_id();
+            c.start = 90_000;
+            c.fade_in.len = 6_000;
+            let pl = s.track_mut(t).unwrap().playlist_mut().unwrap();
+            pl.clips[0].fade_out.len = 6_000;
+            pl.clips.push(c.clone());
+            c.id
+        };
+        e.execute("clip.conform_to_tempo", &json!({"clip": next.0, "source_bpm": 180.0})).unwrap();
+        assert_eq!(spans(&e, t), vec![(0, 96_000), (90_000, 144_000)]);
+        // Both of them: the first gets no longer, so the crossfade stays as it was.
+        e.execute("clip.conform_to_tempo", &json!({"clips": ids(&e, t), "source_bpm": 180.0})).unwrap();
+        assert_eq!(spans(&e, t), vec![(0, 96_000), (90_000, 144_000)]);
+    }
+
+    /// The whole of the second clip is the crossfade.
+    #[test]
+    fn conforming_a_clip_that_ends_with_the_one_before_it_keeps_that_one() {
+        let (mut e, t, _) = steady(96_000);
+        let next = {
+            let s = e.session_mut();
+            let mut c = s.track(t).unwrap().clips()[0].clone();
+            c.id = s.new_clip_id();
+            (c.start, c.length, c.fade_in.len) = (90_000, 6_000, 6_000);
+            let pl = s.track_mut(t).unwrap().playlist_mut().unwrap();
+            pl.clips[0].fade_out.len = 6_000;
+            pl.clips.push(c.clone());
+            c.id
+        };
+        e.execute("clip.conform_to_tempo", &json!({"clip": next.0, "source_bpm": 180.0})).unwrap();
+        assert_eq!(spans(&e, t), vec![(0, 96_000), (90_000, 9_000)]);
     }
 
     #[test]
