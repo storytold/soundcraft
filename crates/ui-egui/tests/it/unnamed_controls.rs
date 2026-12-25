@@ -1,9 +1,9 @@
 //! Controls that used to be Tab stops without a name: the tabs under the tracks, the track list's show dots and the
 //! Mix window's typed-in values. Each is found by its name here and used from the keyboard alone.
-use egui::accesskit::{Role, Toggled};
-use egui::{Key, vec2};
+use egui::accesskit::{Action, Role, Toggled};
+use egui::{Key, Pos2, pos2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::{NodeT, Queryable};
+use egui_kittest::kittest::{NodeT, Queryable, by};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp};
 
@@ -106,4 +106,45 @@ fn a_typed_value_gives_the_focus_back_to_the_button_that_opened_it() {
         held(&mut h, false);
         assert_eq!(button(&h), Some(!mouse), "opened with the mouse: {mouse}");
     }
+}
+
+/// Whether Tab stops at something without a name that lies under `at`.
+fn silent_stop_at(h: &Harness<'_, SoundApp>, at: Pos2) -> bool {
+    let silent = by().predicate(|n| {
+        let named = |text: Option<String>| text.is_some_and(|text| !text.trim().is_empty());
+        n.data().supports_action(Action::Focus) && !named(n.label()) && !named(n.value())
+    });
+    h.query_all(silent).any(|n| n.rect().contains(at))
+}
+
+/// Rulers, scroll bars, the track lanes, the space beside the mixer strips and what covers the window behind Preferences: a key did
+/// nothing on them, so Tab passes them.
+#[test]
+fn tab_passes_what_only_the_pointer_works() {
+    let mut h = harness();
+    for ruler in ["min_secs", "key"] {
+        h.state_mut().run("view.ruler", json!({"ruler": ruler, "visible": true})).unwrap();
+    }
+    h.run_steps(3);
+    for (role, name) in [
+        (Role::Label, "Bars|Beats"),
+        (Role::Label, "Min:Secs"),
+        (Role::Label, "Key"),
+        (Role::ScrollBar, "Scroll the timeline"),
+        (Role::ScrollBar, "Scroll the tracks"),
+    ] {
+        let node = h.get_by_role_and_label(role, name);
+        assert!(!node.accesskit_node().data().supports_action(Action::Focus), "{name}");
+    }
+    assert!(!silent_stop_at(&h, pos2(800.0, 350.0)), "a track's lane");
+
+    soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "setup.preferences", "Setup > Preferences...");
+    h.run_steps(4);
+    assert!(h.query_by_role_and_label(Role::Window, "SoundCraft Preferences").is_some());
+    assert!(!silent_stop_at(&h, pos2(2.0, 998.0)), "behind Preferences");
+
+    let mut h = harness();
+    h.state_mut().run("window.mix", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    assert!(!silent_stop_at(&h, pos2(1500.0, 500.0)), "beside the strips");
 }
