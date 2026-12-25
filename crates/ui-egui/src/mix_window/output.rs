@@ -35,7 +35,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
         .open(&mut open)
         .auto_sized()
         .collapsible(false)
-        .default_pos(ctx.pointer_latest_pos().map_or(pos2(200.0, 200.0), |p| p + vec2(24.0, -160.0)))
+        .default_pos(ctx.pointer_interact_pos().map_or(pos2(200.0, 200.0), |p| p + vec2(24.0, -160.0)))
         .show(ctx, |ui| {
             ui.set_width(150.0);
             ui.vertical_centered(|ui| {
@@ -80,7 +80,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                                     pr,
                                     ui.scope_id().with(("output_pan_value", doc, id.0, i)),
                                     Readout {
-                                        name: &format!("{name} output pan {} value", i + 1),
+                                        name: &crate::localized_format!("{} output pan {} value", name, i + 1),
                                         display: &pan_text(v),
                                         edit_initial: &format!("{:.0}", v * 100.0),
                                         parse: parse_pan,
@@ -113,7 +113,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     rr,
                     ui.scope_id().with(("output_volume_value", doc, id.0)),
                     Readout {
-                        name: &format!("{name} output volume"),
+                        name: &crate::localized_format!("{name} output volume", name = name),
                         display: &db_text(display_db),
                         edit_initial: &format!("{display_db:.1}"),
                         parse: parse_db,

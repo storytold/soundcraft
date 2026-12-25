@@ -738,10 +738,10 @@ mod tests {
                 let f = frame.to_com_ptr::<sb::IPlugFrame>().unwrap();
                 sizer.set_view(Some(view.clone()), true);
                 win.raise();
-                assert!(win.is_visible(), "the window shows before it is closed");
+                assert!(win.is_open(), "the window is open before it is closed");
                 // SAFETY: a live window of this thread.
                 unsafe { SendMessageW(win.raw().cast(), WM_CLOSE, 0, 0) };
-                assert!(!win.is_visible(), "the close hid the window");
+                assert!(!win.is_open(), "the close closed the window");
                 assert!(!sizer.resizable(), "a closed editor still negotiates resizes");
                 let mut r = sb::ViewRect { left: 0, top: 0, right: 500, bottom: 400 };
                 // SAFETY: our own frame, called with the view and a valid rect.

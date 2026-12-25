@@ -67,3 +67,28 @@ fn a_record_pass_keeps_its_tracks() {
     assert!(disabled(e.execute("edit.redo", &json!({}))));
     assert_eq!(e.session().tracks.len(), 1);
 }
+
+/// Deleting an unused playlist moves the shown playlist to another index, not to another
+/// playlist: undoing or redoing that during a pass goes on.
+#[test]
+fn undoing_a_deleted_unused_playlist_goes_on_during_a_pass() {
+    let mut e = Engine::default();
+    let vox = e.execute("track.new", &json!({"name": "Vox"})).unwrap()["tracks"][0].as_u64().unwrap();
+    e.execute("track.playlist_new", &json!({"tracks": [vox]})).unwrap();
+    e.execute("track.playlist_delete_unused", &json!({"tracks": [vox]})).unwrap();
+    let shown = |e: &Engine| {
+        let t = &e.session().tracks[0];
+        (t.playlists.len(), t.playlists[t.active_playlist].name.clone())
+    };
+    assert_eq!(shown(&e), (1, "Vox.02".to_string()));
+    e.transport.recording = true;
+    assert!(!e.blocked_while_recording("edit.undo"));
+    assert_eq!(e.execute("edit.undo", &json!({})).unwrap()["undone"], true);
+    assert_eq!(shown(&e), (2, "Vox.02".to_string()), "the same playlist is shown");
+    assert!(!e.blocked_while_recording("edit.redo"));
+    e.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(shown(&e), (1, "Vox.02".to_string()));
+    // Undoing New Playlist would show another one: that still waits for Stop.
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert!(e.blocked_while_recording("edit.undo"));
+}
