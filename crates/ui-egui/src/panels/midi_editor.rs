@@ -6,7 +6,7 @@ mod fretboard;
 pub(crate) use fretboard::has_keyboard as fret_has_keyboard;
 
 use crate::SoundApp;
-use crate::theme::{Tokens, bold, regular};
+use crate::theme::{MidiRollTokens, Tokens, bold, regular};
 use egui::{Align2, Color32, CursorIcon, Key, Modifiers, PointerButton, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::{Value, json};
 use soundcraft_engine::cmd::{MidiEditorTool, MidiEditorView};
@@ -17,10 +17,7 @@ use soundcraft_time::TICKS_PER_QUARTER;
 const KEY_W: f32 = 48.0;
 const ROW_H: f32 = 9.0;
 const VEL_H: f32 = 64.0;
-/// Roll rows for white and black keys.
-const ROW_WHITE: Color32 = Color32::from_rgb(40, 40, 42);
-const ROW_BLACK: Color32 = Color32::from_rgb(30, 30, 32);
-/// WCAG non-text minimum: reference-note outlines keep it against the lighter roll row.
+/// WCAG non-text minimum: reference-note outlines keep it against every roll row.
 const REFERENCE_CONTRAST: f64 = 3.0;
 
 mod clip_edges;
@@ -540,10 +537,13 @@ struct RefNote {
     pitch: u8,
 }
 
-/// A reference track's colour, lightened where needed to keep `REFERENCE_CONTRAST` against the roll.
-fn reference_ink([r, g, b]: [u8; 3]) -> Color32 {
-    let bg = craft_theme::Rgba::rgb(ROW_WHITE.r(), ROW_WHITE.g(), ROW_WHITE.b());
-    let craft_theme::Rgba([r, g, b, _]) = craft_theme::ensure_contrast(craft_theme::Rgba::rgb(r, g, b), bg, REFERENCE_CONTRAST);
+/// A reference track's colour, moved away from the roll's where needed to keep `REFERENCE_CONTRAST`
+/// against both rows of the theme. A theme's rows are both dark or both light, so the second step moves
+/// the ink the same way as the first and keeps the contrast it gained.
+fn reference_ink([r, g, b]: [u8; 3], m: &MidiRollTokens) -> Color32 {
+    let craft_theme::Rgba([r, g, b, _]) = [m.row_white, m.row_black]
+        .into_iter()
+        .fold(craft_theme::Rgba::rgb(r, g, b), |ink, row| craft_theme::ensure_contrast(ink, row.into(), REFERENCE_CONTRAST));
     Color32::from_rgb(r, g, b)
 }
 
@@ -555,11 +555,12 @@ fn reference_ink([r, g, b]: [u8; 3]) -> Color32 {
 fn reference_notes(s: &Session, edited: ClipId, edited_track: TrackId, base_tick: i64, len_ticks: i64) -> impl Iterator<Item = RefNote> + '_ {
     let range = s.find_clip(edited).map(|(_, c)| c.range());
     let sr = s.sample_rate;
+    let roll = Tokens::current().midi;
     let clips = soundcraft_engine::cmd::midi_reference_tracks(s)
         .into_iter()
         .filter_map(move |id| s.track(id).filter(|t| t.id != edited_track))
         .flat_map(move |track| {
-            let ink = reference_ink(track.color);
+            let ink = reference_ink(track.color, &roll);
             track.clips().iter().filter(move |c| range.is_some_and(|r| c.range().overlaps(&r))).map(move |c| (ink, c))
         });
     clips.flat_map(move |(ink, other)| {
@@ -1341,6 +1342,7 @@ fn grid_menu(app: &mut SoundApp, ui: &mut Ui) -> f32 {
 
 /// Background rows, piano keys and the grid.
 fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
+    let m = Tokens::current().midi;
     let Roll { roll, keys, px_per_tick, len_ticks, grid_ticks, rows, .. } = *g;
     // Background rows and keys.
     let top = g.pitch_at(roll.min.y);
@@ -1348,18 +1350,18 @@ fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
         let pitch = top - r;
         let y = g.y_of(pitch);
         let row = Rect::from_min_size(pos2(roll.min.x, y), vec2(roll.width(), ROW_H));
-        painter.rect_filled(row, 0.0, if is_black(pitch) { ROW_BLACK } else { ROW_WHITE });
+        painter.rect_filled(row, 0.0, if is_black(pitch) { m.row_black } else { m.row_white });
         let key = Rect::from_min_size(pos2(keys.min.x, y), vec2(KEY_W - 2.0, ROW_H - 1.0));
-        painter.rect_filled(key, 1.0, if is_black(pitch) { Color32::from_rgb(20, 20, 20) } else { Color32::from_rgb(225, 225, 225) });
+        painter.rect_filled(key, 1.0, if is_black(pitch) { m.key_black } else { m.key_white });
         if pitch.rem_euclid(12) == 0 && (0..=127).contains(&pitch) {
             painter.text(
                 pos2(key.max.x - 3.0, key.center().y),
                 Align2::RIGHT_CENTER,
                 soundcraft_midi::note_name(pitch as u8),
                 regular(8.0),
-                Color32::from_rgb(40, 40, 40),
+                m.key_label,
             );
-            painter.line_segment([pos2(roll.min.x, y + ROW_H), pos2(roll.max.x, y + ROW_H)], Stroke::new(1.0, Color32::from_rgb(64, 64, 68)));
+            painter.line_segment([pos2(roll.min.x, y + ROW_H), pos2(roll.max.x, y + ROW_H)], Stroke::new(1.0, m.octave_line));
         }
     }
     // Grid.
@@ -1368,10 +1370,7 @@ fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
     while tick <= len_ticks {
         let bar = tick % (TICKS_PER_QUARTER * 4) == 0;
         let x = g.x_of(tick);
-        painter.line_segment(
-            [pos2(x, roll.min.y), pos2(x, roll.max.y)],
-            Stroke::new(1.0, if bar { Color32::from_rgb(80, 80, 86) } else { Color32::from_rgb(50, 50, 54) }),
-        );
+        painter.line_segment([pos2(x, roll.min.y), pos2(x, roll.max.y)], Stroke::new(1.0, if bar { m.bar_line } else { m.grid_line }));
         tick = tick.saturating_add(step);
     }
 }
@@ -1402,6 +1401,7 @@ fn grid_stride(grid_ticks: i64, px_per_tick: f32) -> i64 {
 /// The notes, with a drag in progress applied.
 fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color32) {
     let Roll { sequence, grid_ticks, .. } = *g;
+    let m = Tokens::current().midi;
     // Notes.
     let drag = app.midi.drag.clone();
     // A move shifts every selected note by one delta, held back so the earliest stops at tick 0, as
@@ -1413,7 +1413,7 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
         let sel = app.midi.selected.contains(&i);
         let k = 0.45 + 0.55 * f32::from(n.velocity) / 127.0;
         let fill = if sel {
-            Color32::WHITE
+            m.note_selected
         } else {
             Color32::from_rgb((f32::from(base.r()) * k) as u8, (f32::from(base.g()) * k) as u8, (f32::from(base.b()) * k) as u8)
         };
@@ -1425,7 +1425,7 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
                 None => {
                     // A copy leaves the note where it is: draw it there, and the copy where it lands.
                     if d.copy {
-                        painter.rect(g.note_rect(st, ln, p).shrink2(vec2(0.0, 1.0)), 2.0, fill, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+                        painter.rect(g.note_rect(st, ln, p).shrink2(vec2(0.0, 1.0)), 2.0, fill, Stroke::new(1.0, m.note_outline), StrokeKind::Inside);
                     }
                     st = (st + move_dx).max(0);
                     p = (p + d.dy_semi as i32).clamp(0, 127);
@@ -1433,7 +1433,7 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
             }
         }
         let r = g.note_rect(st, ln, p).shrink2(vec2(0.0, 1.0));
-        painter.rect(r, 2.0, fill, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+        painter.rect(r, 2.0, fill, Stroke::new(1.0, m.note_outline), StrokeKind::Inside);
         if names && let Ok(pitch) = u8::try_from(p) {
             draw_note_name(painter, r, pitch, fill);
         }
@@ -1536,13 +1536,8 @@ fn note_pointer(
     // Rubber-band selection on empty space.
     if let (Some(a), Some(b)) = (app.midi.band, ui.ctx().pointer_interact_pos()) {
         let band = Rect::from_two_pos(a, b);
-        ui.painter().rect(
-            band,
-            0.0,
-            Color32::from_rgba_unmultiplied(120, 170, 255, 40),
-            Stroke::new(1.0, Color32::from_rgb(120, 170, 255)),
-            StrokeKind::Inside,
-        );
+        let accent = Tokens::current().accent;
+        ui.painter().rect(band, 0.0, accent.gamma_multiply(0.16), Stroke::new(1.0, accent), StrokeKind::Inside);
         if resp.drag_stopped() {
             app.midi.selected = sequence
                 .notes
@@ -1954,15 +1949,25 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
     let Roll { sequence, vel, .. } = *g;
     let t = Tokens::current();
     // Velocity lane.
-    ui.painter().rect_filled(vel, 0.0, Color32::from_rgb(28, 28, 30));
+    ui.painter().rect_filled(vel, 0.0, t.midi.lane_bg);
     ui.painter().text(pos2(label_x, vel.center().y), Align2::LEFT_CENTER, crate::localization::text("Velocity"), regular(10.0), t.text_dim);
     let vresp = ui.interact(vel, ui.scope_id().with(("vel", cid.0)), Sense::click_and_drag());
+    // Each mark sits on an outline, as the notes do, so a track colour close to the lane's
+    // (most of them on the light lane) still shows.
+    let outline = |fill: Color32| {
+        let [r, g, b, a] = craft_theme::identifiable_outline(t.midi.note_outline.into(), fill.into(), &[t.midi.lane_bg.into()], false).0;
+        Color32::from_rgba_unmultiplied(r, g, b, a)
+    };
+    let (base_outline, selected_outline) = (outline(base), outline(t.midi.note_selected));
     for (i, n) in sequence.notes.iter().enumerate() {
         let x = g.x_of(n.start);
         let h = (vel.height() - 4.0) * f32::from(n.velocity) / 127.0;
-        let col = if app.midi.selected.contains(&i) { Color32::WHITE } else { base };
-        ui.painter().line_segment([pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h)], Stroke::new(3.0, col));
-        ui.painter().circle_filled(pos2(x + 1.0, vel.max.y - 2.0 - h), 2.5, col);
+        let (col, edge) = if app.midi.selected.contains(&i) { (t.midi.note_selected, selected_outline) } else { (base, base_outline) };
+        let (foot, tip) = (pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h));
+        ui.painter().line_segment([foot + vec2(0.0, 1.0), tip], Stroke::new(5.0, edge));
+        ui.painter().circle_filled(tip, 3.5, edge);
+        ui.painter().line_segment([foot, tip], Stroke::new(3.0, col));
+        ui.painter().circle_filled(tip, 2.5, col);
     }
     if let Some(down) = ui.input(|i| primary_press(&i.events)) {
         app.midi.vel_press = Some(down).filter(|(p, _)| vel.contains(*p));
@@ -2620,6 +2625,19 @@ mod tests {
         assert!(moves_any(&notes, &[1], 0, -1, 3840));
         assert!(!moves_any(&notes, &[1], 3360, 0, 3840), "the copy would start at the clip's end");
         assert!(moves_any(&notes, &[0, 1], 3360, 0, 3840), "the first note's copy still lands in the clip");
+    }
+
+    #[test]
+    fn reference_notes_stand_out_on_every_row_of_both_themes() {
+        for (name, m) in [("dark", Tokens::DARK.midi), ("light", Tokens::LIGHT.midi)] {
+            for track in [[0, 0, 0], [40, 40, 42], [90, 140, 220], [230, 200, 60], [255, 255, 255]] {
+                let ink = reference_ink(track, &m);
+                for row in [m.row_white, m.row_black] {
+                    let ratio = craft_theme::contrast::contrast_ratio(ink.into(), row.into());
+                    assert!(ratio >= REFERENCE_CONTRAST, "{name}: {track:?} drawn as {ink:?} is {ratio:.2} on {row:?}");
+                }
+            }
+        }
     }
 
     #[test]
