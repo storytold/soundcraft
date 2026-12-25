@@ -3,15 +3,25 @@ use super::{Dialog, SoundApp, Value, json};
 /// When `id` would close a session with unsaved changes, ask first; true when the question is
 /// open instead. A take in progress is stopped first, so it counts as a change.
 pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
+    ask_before_replacing(app, id, params, false)
+}
+
+/// [`ask_to_save`], also asking about a session without unsaved changes when a plugin holds an
+/// edit the session couldn't take (`unread`).
+pub(crate) fn ask_before_replacing(app: &mut SoundApp, id: &str, params: &Value, unread: bool) -> bool {
     if !matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit" | OPEN_PENDING)
         || soundcraft_engine::find_command(id).is_some_and(|c| (c.enabled)(&app.engine).is_err())
     {
         return false;
     }
+    // Refused while another session is being opened: the command says so, there is nothing to ask.
+    if id != "app.quit" && (app.opening.busy() || (app.remote_request && app.opening.pending())) {
+        return false;
+    }
     if app.engine.transport.recording {
         app.stop_play_unasked();
     }
-    if !app.engine.is_dirty() {
+    if !unread && !app.engine.is_dirty() {
         return false;
     }
     app.dialogs.set(Dialog::SaveChanges { then: (id.into(), params.clone()) });
@@ -30,7 +40,7 @@ pub fn run_or_ask(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, 
     if ask_to_save(app, id, &params) {
         return Ok(Value::Null);
     }
-    app.run(id, params)
+    crate::opening::run(app, id, params)
 }
 
 /// A path the engine needs as text (its commands take `"path": string`) that is not valid Unicode.
@@ -53,8 +63,11 @@ pub fn unicode(path: &std::path::Path) -> Result<&str, NotUnicode> {
 
 /// Opens a dropped, picked or command-line file by its extension: a session opens (asking to save
 /// first), an AAF or OMF opens the Session Data window, MIDI imports, and anything else imports as audio, decoded in the background so a long
-/// file doesn't freeze the window (#597). A name that is not valid Unicode goes on the status line.
+/// file doesn't freeze the window (#597). While a session is being opened, the file waits for it. A name that is not valid Unicode goes on the status line.
 pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
+    if app.opening.hold(path) {
+        return;
+    }
     let p = match unicode(path) {
         Ok(p) => p,
         Err(e) => {
