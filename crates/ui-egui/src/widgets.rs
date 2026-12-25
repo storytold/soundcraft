@@ -239,6 +239,19 @@ pub fn icon_button(ui: &mut Ui, size: egui::Vec2, icon: &str, on: bool, tip: &st
     resp.on_hover_text(tip)
 }
 
+/// Whether a transport key acts this frame: once, when a press that started on it is let go over
+/// it, however long it was held, or when the keyboard or a screen reader presses it.
+///
+/// egui counts a press held longer than its click window as no click at all, so `clicked()` alone
+/// would let a held key do nothing. Sensing drags too turns such a press into a drag, which ends
+/// on the release; letting go off the key cancels it, as with a click. Only the primary button
+/// acts, as with a click.
+pub fn acts_on_release(resp: &Response) -> bool {
+    let resp = resp.interact(Sense::click_and_drag());
+    resp.clicked()
+        || (resp.drag_stopped_by(egui::PointerButton::Primary) && resp.interact_pointer_pos().is_some_and(|p| resp.interact_rect.contains(p)))
+}
+
 /// A compact close/delete button: craft-ui's icon button with the shared close icon.
 ///
 /// The cross is a drawn icon, not a typeset U+2715, which egui's bundled face lacks. `label` is the accessible name;
@@ -1657,6 +1670,22 @@ fn in_menu(ctx: &egui::Context, layer: egui::LayerId, id: egui::Id) -> bool {
     })
 }
 
+/// Gives the first enabled item of the menu drawn as `menu` the focus, once, when a key that opened it set `pending`.
+/// The control behind registered for the focus before the menu existed, so moving the focus "next" finds nothing after
+/// it, and a menu's first frame takes no input: `pending` stays until a frame has an enabled item.
+pub fn focus_first_item(menu: &Response, pending: egui::Id) {
+    let ctx = &menu.ctx;
+    if !ctx.data(|d| d.get_temp::<bool>(pending)).unwrap_or(false) {
+        return;
+    }
+    let first =
+        ctx.viewport(|v| v.this_pass.widgets.get_layer(menu.layer_id).find(|w| w.id != menu.id && w.enabled && w.sense.is_focusable()).map(|w| w.id));
+    if let Some(first) = first {
+        ctx.memory_mut(|m| m.request_focus(first));
+        ctx.data_mut(|d| d.remove::<bool>(pending));
+    }
+}
+
 /// A right-click menu on `resp` that the keyboard opens too: Shift+F10 while `resp` has the focus.
 /// Opened that way it sits below the control and its first item takes the focus, so Enter or Space
 /// chooses it and Tab walks on through the rest. When a menu that had the focus closes, by Escape or by
@@ -1701,8 +1730,6 @@ pub fn button_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(&
 
 fn show_menu(resp: &Response, popup: egui::Popup<'_>, popup_id: egui::Id, by_key: bool, give_back: bool, add_contents: impl FnOnce(&mut Ui)) {
     let ctx = &resp.ctx;
-    // `resp` registered for the focus before the menu existed, so moving the focus "next" finds nothing after it,
-    // and a menu's first frame takes no input: on its first frame that does, its first enabled item takes the focus.
     let pending = popup_id.with("focus_first");
     let focus_inside = popup_id.with("focus_inside");
     if by_key {
@@ -1721,18 +1748,97 @@ fn show_menu(resp: &Response, popup: egui::Popup<'_>, popup_id: egui::Id, by_key
         return;
     };
     let menu = shown.response.layer_id;
-    if ctx.data(|d| d.get_temp::<bool>(pending)).unwrap_or(false) {
-        let first = ctx.viewport(|v| {
-            v.this_pass.widgets.get_layer(menu).find(|w| w.id != shown.response.id && w.enabled && w.sense.is_focusable()).map(|w| w.id)
-        });
-        if let Some(first) = first {
-            ctx.memory_mut(|m| m.request_focus(first));
-            ctx.data_mut(|d| d.remove::<bool>(pending));
-        }
-    }
+    focus_first_item(&shown.response, pending);
     if let Some(f) = ctx.memory(|m| m.focused())
         && in_menu(ctx, menu, f)
     {
         ctx.data_mut(|d| d.insert_temp(focus_inside, f));
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    /// A Rewind key as the toolbar and the Transport window draw it, counting how often it acts.
+    fn key() -> Harness<'static, usize> {
+        let mut h = Harness::new_ui_state(
+            |ui, acted: &mut usize| {
+                let resp = super::icon_button(ui, vec2(38.0, 22.0), "rewind", false, "Rewind");
+                if super::acts_on_release(&resp) {
+                    *acted += 1;
+                }
+            },
+            0,
+        );
+        h.input_mut().time = Some(0.0);
+        h.run();
+        h
+    }
+
+    /// One frame `secs` after the last, with `event` in it.
+    fn after(h: &mut Harness<'static, usize>, secs: f64, event: Event) {
+        let t = h.input().time.unwrap_or(0.0) + secs;
+        h.input_mut().time = Some(t);
+        h.event(event);
+        h.step();
+    }
+
+    /// Press on `from`, wait `secs` in steps of a tenth, let go on `to`; returns how often it acted.
+    fn press(from: Pos2, to: impl FnOnce(Pos2) -> Pos2, secs: f64) -> usize {
+        press_with(PointerButton::Primary, from, to, secs)
+    }
+
+    /// [`press`] with `button`.
+    fn press_with(button: PointerButton, from: Pos2, to: impl FnOnce(Pos2) -> Pos2, secs: f64) -> usize {
+        let mut h = key();
+        let at = h.get_by_label("Rewind").rect().center();
+        let from = if from == Pos2::ZERO { at } else { from };
+        after(&mut h, 0.1, Event::PointerMoved(from));
+        after(&mut h, 0.1, Event::PointerButton { pos: from, button, pressed: true, modifiers: Modifiers::NONE });
+        for _ in 0..(secs / 0.1).round() as usize {
+            after(&mut h, 0.1, Event::PointerMoved(from));
+        }
+        let to = to(at);
+        after(&mut h, 0.1, Event::PointerMoved(to));
+        after(&mut h, 0.1, Event::PointerButton { pos: to, button, pressed: false, modifiers: Modifiers::NONE });
+        for _ in 0..3 {
+            after(&mut h, 0.1, Event::PointerMoved(to));
+        }
+        *h.state()
+    }
+
+    /// A transport key acts once when let go over it, however long it was held; a press let go off
+    /// the key does nothing, and one that started elsewhere does nothing either.
+    #[test]
+    fn a_transport_key_acts_once_on_release_however_long_it_was_held() {
+        for secs in [0.0, 0.5, 0.9, 2.0, 5.0] {
+            assert_eq!(press(Pos2::ZERO, |at| at, secs), 1, "held {secs} s");
+            assert_eq!(press(Pos2::ZERO, |at| at + vec2(0.0, 200.0), secs), 0, "held {secs} s, let go off the key");
+        }
+        assert_eq!(press(Pos2::new(300.0, 300.0), |at| at, 2.0), 0, "a press that started off the key");
+    }
+
+    /// Only the primary button acts: a secondary or middle press let go over the key does nothing,
+    /// however long it was held, as with a click.
+    #[test]
+    fn a_transport_key_ignores_other_buttons() {
+        for button in [PointerButton::Secondary, PointerButton::Middle] {
+            for secs in [0.0, 2.0] {
+                assert_eq!(press_with(button, Pos2::ZERO, |at| at, secs), 0, "{button:?}, held {secs} s");
+            }
+        }
+    }
+
+    /// Enter on the focused key acts once, as a click does.
+    #[test]
+    fn a_focused_transport_key_acts_on_enter() {
+        let mut h = key();
+        h.get_by_label("Rewind").focus();
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(*h.state(), 1);
     }
 }

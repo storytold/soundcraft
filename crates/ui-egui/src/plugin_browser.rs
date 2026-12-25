@@ -253,7 +253,7 @@ pub(crate) fn tint(t: &Tokens, category: &str) -> Color32 {
 /// Run a command and put any warning the engine queued meanwhile in the status line and the window.
 fn run_noted(app: &mut SoundApp, id: &str, params: Value) -> (Result<Value, String>, Vec<String>) {
     let before = app.engine.messages_total();
-    let r = app.run(id, params);
+    let r = app.run_quietly(id, params);
     let warnings: Vec<String> = app.engine.messages_since(before).to_vec();
     if let Some(last) = warnings.last() {
         app.ui.status.clone_from(last);
@@ -712,7 +712,7 @@ fn apply_preset(app: &mut SoundApp, plugin: &str, track: soundcraft_model::Track
         // A file with no settings in it is not loaded as if it were (an empty settings object is).
         let params =
             v.get("params").and_then(Value::as_object).cloned().ok_or_else(|| crate::localization::text("the preset has no settings").to_string())?;
-        // Old presets may carry settings a built-in plugin no longer has: those are left out so the rest still apply.
+        // Old presets may carry settings a built-in plugin no longer has, or lack ones it has gained.
         match soundcraft_dsp::plugins().iter().find(|p| p.id == plugin) {
             Some(info) => crate::panels::recallable(info, &params),
             None => params,
@@ -1349,9 +1349,8 @@ fn save_current(app: &mut SoundApp, p: &Plugin, name: &str) -> Result<String, St
     let (track, slot) = on_destination(app, &p.id).ok_or_else(|| crate::localization::text("the plugin isn't on the track").to_string())?;
     let params = app.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref().map(|i| json!(i.params))).unwrap_or_default();
     let dir = crate::panels::preset_dir(app, &p.id).ok_or_else(|| crate::localization::text("user presets need the desktop app").to_string())?;
-    let clean = soundcraft_engine::io::sanitize_name(name);
     let body = json!({"format": "soundcraft-plugin-preset", "plugin": p.id, "params": params});
-    crate::panels::save_preset(&dir, &clean, &body).map_err(|e| e.to_string())?;
+    let clean = crate::panels::save_preset_as(&dir, name, &body)?;
     let _ = app.run("mix.insert_params", json!({"track": track.0, "slot": slot, "params": {}, "preset": clean}));
     Ok(crate::localized_format!("Saved preset {clean}", clean = clean))
 }
