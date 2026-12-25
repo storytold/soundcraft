@@ -127,10 +127,29 @@ fn a_plugin_in_a_hidden_section_shows_that_section() {
             h.run_steps(4);
         }
         assert_eq!(shown(&h), (0..10).collect::<Vec<_>>(), "{window}: the sixth plugin shows F-J too");
-        assert!(h.query_all_by_label("Inserts F-J now shown").count() > 0, "{window}: a screen reader hears that it opened");
         h.state_mut().run("edit.undo", json!({})).unwrap();
         let inserts = &h.state().engine.session().tracks[0].mixer.inserts;
         assert_eq!(inserts.iter().flatten().count(), 5, "{window}: one Undo takes back the plugin");
+    }
+}
+
+/// The status line, which a screen reader hears, names the windows the section opened in.
+#[test]
+fn the_message_names_the_windows_a_section_opened_in() {
+    for (mix_shows_fj, edit_shows_ae, said) in [
+        (false, false, "Inserts F-J now shown in the Mix window"),
+        (true, true, "Inserts F-J now shown in the Edit window"),
+        (false, true, "Inserts F-J now shown in the Mix and Edit windows"),
+    ] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"name": "Vox"})).unwrap();
+        if mix_shows_fj {
+            app.run("view.mix_section", json!({"section": "inserts_fj"})).unwrap();
+        }
+        app.run("view.edit_inserts_ae", json!({"value": edit_shows_ae})).unwrap();
+        app.run("mix.insert", json!({"track": "Vox", "slot": "f", "plugin": "gain"})).unwrap();
+        assert_eq!(app.ui.status, said);
+        assert!(harness(app).query_all_by_label(said).count() > 0, "{said}: not in the accessibility tree");
     }
 }
 
