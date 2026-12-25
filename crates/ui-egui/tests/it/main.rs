@@ -101,6 +101,7 @@ mod plugin_typed_values;
 mod plugin_window;
 mod plugin_window_reuse;
 mod pro_tools_keys;
+mod question_dialogs;
 mod rebind_shortcuts;
 mod record_hint;
 mod refusals_heard;
