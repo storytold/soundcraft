@@ -141,7 +141,7 @@ pub(crate) fn refuse_missing_clip(s: &Session, cmd: &str, c: &Clip) -> Result<()
 }
 
 /// [`refuse_missing_clip`] for every clip of `track` heard in `range`.
-pub(crate) fn refuse_missing_audio(s: &Session, cmd: &str, track: TrackId, range: Range) -> Result<()> {
+fn refuse_missing_audio(s: &Session, cmd: &str, track: TrackId, range: Range) -> Result<()> {
     let clips = s.track(track).map_or(&[][..], |t| t.clips());
     clips.iter().filter(|c| !c.muted && c.range().overlaps(&range)).try_for_each(|c| refuse_missing_clip(s, cmd, c))
 }
