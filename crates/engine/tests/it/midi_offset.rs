@@ -357,6 +357,16 @@ fn cut_time_takes_its_part_of_a_held_note_too() {
 }
 
 #[test]
+fn cut_time_takes_its_part_of_a_held_note_on_a_playlist_that_is_not_shown() {
+    let mut e = Engine::default();
+    let track = track_with(&mut e, 192_000, &HELD);
+    e.execute("track.playlist_new", &json!({"track": track})).unwrap();
+    e.execute("event.cut_time", &json!({"start": 48_000, "end": 96_000})).unwrap();
+    e.execute("track.playlist_select", &json!({"track": track, "index": 0})).unwrap();
+    assert_eq!(exported(&e), [(60, 0, 1920), (62, 1920, 3840)]);
+}
+
+#[test]
 fn deleting_a_range_ends_a_held_note_only_when_later_clips_move_up() {
     for (mode, want) in [("shuffle", [(60, 0, 1920), (62, 1920, 3840)]), ("slip", [(60, 0, 3840), (62, 3840, 3840)])] {
         let mut e = Engine::default();

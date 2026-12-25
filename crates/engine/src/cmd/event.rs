@@ -7,7 +7,7 @@ use super::{
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_midi::ops::{DurationOp, QuantizeOptions, VelocityOp};
-use soundcraft_model::{ClipContent, ClipId, MarkerKind, Session};
+use soundcraft_model::{ClipContent, ClipId, MarkerKind, Session, TrackId};
 use soundcraft_time::{MeterEvent, Range, SampleRate, Samples, TICKS_PER_QUARTER, TempoMap, TimeError};
 use std::sync::Arc;
 
@@ -60,10 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             quantize
         ),
-        cmd!("event.transpose", "Transpose...", ["Event", "MIDI Operations"], Some("Alt+T"), "{semitones, clips?}", has_selection, |e, p| {
-            let st = i64_or(p, "semitones", 0).clamp(-127, 127) as i32;
-            midi_op(e, p, move |n| soundcraft_midi::ops::transpose(n, st))
-        }),
+        cmd!("event.transpose", "Transpose...", ["Event", "MIDI Operations"], Some("Alt+T"), "{semitones, clips?}", has_selection, transpose),
         cmd!(
             "event.change_velocity",
             "Change Velocity...",
@@ -276,6 +273,22 @@ fn meter(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"meter": format!("{num}/{den}")}))
 }
 
+/// Runs `edit`, which changes the clips of the playlist `track` shows, on each of its playlists: the takes on the
+/// others stay in time with the song.
+fn on_every_playlist(s: &mut Session, track: TrackId, mut edit: impl FnMut(&mut Session)) {
+    let Some((shown, n)) = s.track(track).map(|t| (t.active_playlist, t.playlists.len())) else { return };
+    let show = |s: &mut Session, playlist| {
+        if let Some(t) = s.track_mut(track) {
+            t.active_playlist = playlist;
+        }
+    };
+    for playlist in 0..n {
+        show(s, playlist);
+        edit(s);
+    }
+    show(s, shown);
+}
+
 fn insert_time(e: &mut Engine, p: &Value) -> Result<Value> {
     let r = range_param(e, "event.insert_time", p)?;
     if r.is_empty() {
@@ -284,11 +297,13 @@ fn insert_time(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let ids: Vec<_> = s.tracks.iter().map(|t| t.id).collect();
     for t in ids {
-        crate::edit::separate_all_at(s, t, r.start);
-        crate::edit::insert_silence(s, t, r);
+        on_every_playlist(s, t, |s| {
+            crate::edit::separate_all_at(s, t, r.start);
+            crate::edit::insert_silence(s, t, r);
+        });
         if let Some(tr) = s.track_mut(t) {
             for l in &mut tr.automation {
-                l.shift_from(r.start, r.len());
+                crate::edit::insert_time_in_lane(l, r);
             }
         }
     }
@@ -399,13 +414,14 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let ids: Vec<_> = s.tracks.iter().map(|t| t.id).collect();
     for t in ids {
-        crate::edit::end_held_notes(s, t, r.start, false);
-        crate::edit::clear_all_range(s, t, r, false);
-        crate::edit::shift_from(s, t, r.end, -r.len());
+        on_every_playlist(s, t, |s| {
+            crate::edit::end_held_notes(s, t, r.start, false);
+            crate::edit::clear_all_range(s, t, r, false);
+            crate::edit::shift_from(s, t, r.end, -r.len());
+        });
         if let Some(tr) = s.track_mut(t) {
             for l in &mut tr.automation {
-                l.clear_range(r.start, r.end);
-                l.shift_from(r.end, -r.len());
+                crate::edit::cut_time_from_lane(l, r);
             }
         }
     }
@@ -480,6 +496,28 @@ fn midi_op_in_clip(e: &mut Engine, p: &Value, mut f: impl FnMut(&mut [soundcraft
         }
     }
     Ok(json!({"notes": n, "note_map": maps}))
+}
+
+fn transpose(e: &mut Engine, p: &Value) -> Result<Value> {
+    let st = i64_or(p, "semitones", 0).clamp(-127, 127);
+    let clips: std::collections::HashSet<_> = clip_ids_param(e, p).into_iter().collect();
+    // The notes as they are, in the order the transposition goes over them.
+    let before: Vec<_> = clips
+        .into_iter()
+        .filter_map(|id| match e.session().find_clip(id).map(|(_, c)| &c.content) {
+            Some(ClipContent::Midi { sequence }) => Some((id, sequence.notes.clone())),
+            _ => None,
+        })
+        .collect();
+    let reply = midi_op(e, p, |notes| soundcraft_midi::ops::transpose(notes, st as i32))?;
+    // Polyphonic aftertouch goes with the key it belongs to.
+    for (id, before) in before {
+        let Some(ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) else { continue };
+        let mut after = before.clone();
+        soundcraft_midi::ops::transpose(&mut after, st as i32);
+        super::midi::pressure_transposes(&mut sequence.ctrls, &before, &after, st);
+    }
+    Ok(reply)
 }
 
 fn grid_ticks(p: &Value) -> i64 {
