@@ -656,11 +656,12 @@ pub(crate) fn end_held_notes(s: &mut Session, track: TrackId, at: Samples, keep_
 }
 
 /// The notes of `tr` that are still held at `at`, as they are when they end there: each one's clip and
-/// its place in the clip's sequence. See [`end_held_notes`].
+/// its place in the clip's sequence. Also one that a note starting right at `at` takes over from: the edit may
+/// take that one away. See [`end_held_notes`].
 fn held_notes_ended(s: &Session, tr: &Track, at: Samples, keep_locked: bool) -> Vec<(ClipId, usize, soundcraft_midi::Note)> {
     let mut ended = Vec::new();
     let t = TimeCtx::of(s);
-    let ringing = soundcraft_mix::notes_ringing_at(s, tr, at);
+    let ringing = soundcraft_mix::notes_ringing_up_to(s, tr, at);
     for c in tr.clips().iter().filter(|c| !(keep_locked && locked(c)) && c.start < at) {
         let ClipContent::Midi { sequence } = &c.content else { continue };
         let end = t.ticks(at).saturating_sub(t.ticks(c.start));

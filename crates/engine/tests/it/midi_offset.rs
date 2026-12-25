@@ -422,6 +422,43 @@ fn deleting_a_selected_clip_ends_a_held_note_only_when_later_clips_move_up() {
 }
 
 #[test]
+fn a_held_note_ends_at_an_edit_that_takes_away_the_same_note_after_it() {
+    // A clip whose note is held past its end, one right behind it that starts with `second`, and a third. Whatever
+    // takes the second one's place, the held note may not ring over it, also when it was the same note that ended it.
+    for second in [64, 60] {
+        for edit in ["cut time", "delete in Shuffle mode", "promote", "take"] {
+            let mut e = Engine::default();
+            let track = track_with(&mut e, 48_000, &[(60, 0, 3840)]);
+            for (start, pitch) in [(48_000, second), (96_000, 62)] {
+                let clip = e.execute("midi.new_clip", &json!({"track": track, "start": start, "length": 48_000})).unwrap()["clip"].clone();
+                e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": 0, "length_ticks": 960, "velocity": 100})).unwrap();
+            }
+            match edit {
+                "cut time" => drop(e.execute("event.cut_time", &json!({"start": 48_000, "end": 96_000})).unwrap()),
+                "delete in Shuffle mode" => {
+                    e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+                    e.execute("edit.clear", &json!({"tracks": [track], "start": 48_000, "end": 96_000})).unwrap();
+                }
+                "promote" => {
+                    e.execute("track.playlist_new", &json!({"track": track})).unwrap();
+                    add_clip(&mut e, track, 192_000, &[(72, 1920, 960)]);
+                    e.execute("track.playlist_select", &json!({"track": track, "index": 0})).unwrap();
+                    e.execute("track.playlist_promote", &json!({"track": track, "playlist": 1, "start": 48_000, "end": 96_000})).unwrap();
+                }
+                _ => {
+                    let mut take = e.session().tracks[0].clips()[2].clone();
+                    (take.id, take.start) = (soundcraft_model::ClipId(999), 48_000);
+                    soundcraft_engine::edit::place_midi_take(e.session_mut(), soundcraft_model::TrackId(track), take);
+                }
+            }
+            let notes = exported(&e);
+            assert!(notes.iter().any(|n| n.1 == 1920 && n.0 != second), "{edit}, {second}: something else starts there: {notes:?}");
+            assert_eq!(notes[0], (60, 0, 1920), "{edit}, {second}: {notes:?}");
+        }
+    }
+}
+
+#[test]
 fn consolidate_keeps_two_overlapping_notes_of_a_trimmed_clip_as_they_sound() {
     let mut e = Engine::default();
     let track = track_with(&mut e, 192_000, &[(60, 0, 1920), (60, 480, 1920)]);

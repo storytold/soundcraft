@@ -326,7 +326,7 @@ fn release_note(inst: &mut PluginSlot, notes: &mut ClipNotes, live: &mut LiveNot
 }
 
 /// The last note of each pitch that starts before `pos` in the clips, over by then or not: its velocity,
-/// its end, and if its clip is over at `pos`. By where it starts: a clip that starts first can hold the
+/// its end, and where its clip ends. By where it starts: a clip that starts first can hold the
 /// later note. Only the `wanted` pitches, and nothing from clips that are over by `since`.
 fn last_started(
     s: &Session,
@@ -335,10 +335,10 @@ fn last_started(
     since: Samples,
     props: RealTime,
     wanted: impl Fn(u8) -> bool,
-) -> [Option<(u8, NoteEnd, bool)>; PITCHES] {
+) -> [Option<(u8, NoteEnd, Samples)>; PITCHES] {
     let sr = s.sample_rate;
     let pos_tick = s.tempo.samples_to_ticks(pos, sr);
-    let mut latest: [Option<(u8, NoteEnd, bool)>; PITCHES] = [None; PITCHES];
+    let mut latest: [Option<(u8, NoteEnd, Samples)>; PITCHES] = [None; PITCHES];
     for clip in t.clips().iter().filter(|c| !c.muted && c.start < pos && c.end() > since) {
         let ClipContent::Midi { sequence } = &clip.content else { continue };
         let base = s.tempo.samples_to_ticks(clip.start, sr);
@@ -352,15 +352,15 @@ fn last_started(
             }
             let tick = start.saturating_add(n.length);
             let past_clip = tick > clip_end || s.tempo.tick_to_samples(tick, sr) > clip.end();
-            *slot = Some((n.velocity, NoteEnd { clip: clip.id, start, tick, past_clip }, clip.end() < pos));
+            *slot = Some((n.velocity, NoteEnd { clip: clip.id, start, tick, past_clip }, clip.end()));
         }
     }
     latest
 }
 
 /// The notes that still sound at `pos` although their clip ended there or before, by pitch, with their
-/// velocity. Not one that a later note of the same pitch took over from.
-fn ringing_past_clips(s: &Session, t: &Track, pos: Samples, props: RealTime) -> [Option<(u8, NoteEnd)>; PITCHES] {
+/// velocity. Not one that a later note of the same pitch, starting before `until`, took over from.
+fn ringing_past_clips(s: &Session, t: &Track, pos: Samples, until: Samples, props: RealTime) -> [Option<(u8, NoteEnd)>; PITCHES] {
     let sr = s.sample_rate;
     let mut ringing = [None; PITCHES];
     // Most songs have none, and a note that is over is quickly passed: so first which pitches may
@@ -380,11 +380,10 @@ fn ringing_past_clips(s: &Session, t: &Track, pos: Samples, props: RealTime) -> 
         }
     }
     let Some(since) = since else { return ringing };
-    // A note that starts right at `pos` takes over too.
-    let latest = last_started(s, t, pos.saturating_add(1), since, props, |p| pitches.get(usize::from(p)).is_some_and(|x| *x));
+    let latest = last_started(s, t, until, since, props, |p| pitches.get(usize::from(p)).is_some_and(|x| *x));
     for (r, note) in ringing.iter_mut().zip(latest) {
         *r = note
-            .filter(|(_, e, clip_over)| *clip_over && s.tempo.tick_to_samples(e.start, sr) < pos && s.tempo.tick_to_samples(e.tick, sr) > pos)
+            .filter(|(_, e, clip_end)| *clip_end <= pos && s.tempo.tick_to_samples(e.start, sr) < pos && s.tempo.tick_to_samples(e.tick, sr) > pos)
             .map(|(velocity, e, _)| (velocity, NoteEnd { past_clip: true, ..e }));
     }
     end_released(s, t, pos, props, &mut ringing);
@@ -418,8 +417,18 @@ fn end_released(s: &Session, t: &Track, pos: Samples, props: RealTime, ringing: 
 }
 
 /// The notes that still sound at `pos` after their clip has ended: each one's clip, and its place in the
-/// clip's sequence.
+/// clip's sequence. A note of the same pitch that starts right at `pos` takes over from one.
 pub fn notes_ringing_at(s: &Session, t: &Track, pos: Samples) -> Vec<(ClipId, usize)> {
+    notes_ringing(s, t, pos, pos.saturating_add(1))
+}
+
+/// As [`notes_ringing_at`], for an edit at `pos`: also the notes that one starting right there takes over
+/// from, which the edit may take away.
+pub fn notes_ringing_up_to(s: &Session, t: &Track, pos: Samples) -> Vec<(ClipId, usize)> {
+    notes_ringing(s, t, pos, pos)
+}
+
+fn notes_ringing(s: &Session, t: &Track, pos: Samples, until: Samples) -> Vec<(ClipId, usize)> {
     let props = RealTime::of(s, t);
     let find = |(pitch, r): (u8, Option<(u8, NoteEnd)>)| {
         let (_, end) = r?;
@@ -433,12 +442,12 @@ pub fn notes_ringing_at(s: &Session, t: &Track, pos: Samples) -> Vec<(ClipId, us
         let at = sequence.notes.iter().rposition(same)?;
         Some((clip.id, at))
     };
-    (0u8..).zip(ringing_past_clips(s, t, pos, props)).filter_map(find).collect()
+    (0u8..).zip(ringing_past_clips(s, t, pos, until, props)).filter_map(find).collect()
 }
 
 /// Strike the notes that still sound at `pos` although their clip ended there or before.
 fn chase_past_clips(s: &Session, t: &Track, pos: Samples, props: RealTime, notes: &mut ClipNotes) {
-    for (pitch, note) in (0u8..).zip(ringing_past_clips(s, t, pos, props)) {
+    for (pitch, note) in (0u8..).zip(ringing_past_clips(s, t, pos, pos.saturating_add(1), props)) {
         if let Some((velocity, end)) = note {
             notes.strike(Strike { at: 0, pitch, what: Struck::On { velocity } });
             notes.hold(pitch, end);
