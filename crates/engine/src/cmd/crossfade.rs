@@ -31,17 +31,25 @@ pub fn specs() -> Vec<CommandSpec> {
 fn move_crossfade(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = clip_id(p, "edit.move_crossfade")?;
     let by = position_param(e, "edit.move_crossfade", p, "by")?.ok_or_else(|| bad("edit.move_crossfade", "`by` required"))?;
-    let by = ops::crossfade_slide(e.session(), id, by).ok_or_else(|| {
+    let by = slide_crossfade(e, id, by).ok_or_else(|| {
         bad("edit.move_crossfade", "needs the later clip of a crossfade between two audio clips that are neither edit-locked nor stretched")
     })?;
+    Ok(json!({"by": by}))
+}
+
+/// Slide the crossfade leading into `later` by `by` samples, held to what its clips' files allow (see
+/// [`ops::crossfade_slide`]), and keep it the edit selection if it was. Returns the shift made, or None when it can't
+/// slide: `later` isn't the later clip of a crossfade, or one of its clips is edit-locked or stretched.
+pub(crate) fn slide_crossfade(e: &mut Engine, later: soundcraft_model::ClipId, by: soundcraft_time::Samples) -> Option<soundcraft_time::Samples> {
+    let by = ops::crossfade_slide(e.session(), later, by)?;
     // A slide that goes nowhere leaves the document, and the undo history, alone.
     if by != 0 {
-        let selected = is_selected_crossfade(e, id);
-        let cut = ops::crossfade_zone(e.session(), id).map_or(0, |(_, cut)| cut);
-        ops::move_crossfade(e.session_mut(), id, by).ok_or_else(|| bad("edit.move_crossfade", "the crossfade can't move"))?;
-        follow_selection(e, id, selected, cut.saturating_add(by));
+        let selected = is_selected_crossfade(e, later);
+        let cut = ops::crossfade_zone(e.session(), later).map_or(0, |(_, cut)| cut);
+        ops::move_crossfade(e.session_mut(), later, by)?;
+        follow_selection(e, later, selected, cut.saturating_add(by));
     }
-    Ok(json!({"by": by}))
+    Some(by)
 }
 
 fn trim_crossfade(e: &mut Engine, p: &Value) -> Result<Value> {

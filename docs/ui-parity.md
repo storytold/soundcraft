@@ -1,6 +1,6 @@
 # UI parity
 
-> **Last reviewed:** 2026-10-25 · **Last updated:** 2026-10-27 · **Change:** minor (Cancel Zoom Toggle; Tracks and Groups and Clips in dock columns; Alt-click returns a plugin parameter to its default) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-10-25 · **Last updated:** 2026-12-25 · **Change:** minor (a clip of a crossfade: Cut and Copy take what shows, Consolidate and Separate the whole clip; a nudge slides a selected crossfade) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 How SoundCraft feels in the hands of a Pro Tools user: tools, modes, modifiers, shortcuts,
 windows, meters. Measured from `crates/model/src/session.rs` (tools, modes), the command
@@ -38,8 +38,8 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 | Drag and drop: Clip List → tracks, files → tracks | ✅ macOS/Windows; 🟡 Wayland (PR #150) | |
 | Context menus (clip, track name, ruler, Clip List) | 🟡 | Clip and track menus exist; depth lower than Pro Tools'; Clip List delete (#4); track name ▸ Scroll Into View (Edit top, Mix left) |
 | Drag across checkboxes to check or uncheck several | ✅ | #399; every checkbox, as in the other Craft apps |
-| Select a crossfade | ✅ | A click on it with the Grabber (or the lower half of the Smart tool, away from the zone's edges; Shift-click still extends the clip selection) selects the crossfade alone: its zone on its track, no clip (`edit.select {crossfade}`). A drag still slides it, the Trim tool pulls its edges. No mark at the cut inside the zone, as in the incumbent |
-| Select a clip of a crossfade | ✅ | The Grabber selects it as far as it shows (`edit.select {clips}`): the earlier clip up to its cut, the later one from its cut, one crossfaded on both sides between its two cuts, not under the zone. The clip stays in the clip selection. Clear and Cut then remove the selected clips whole and rejoin their partners at the cuts (the later one starts at the cut, the earlier one ends at it, their crossfade fades cleared), Cut puts exactly those clips in the clipboard and Copy copies them whole; any other range selection acts as a range |
+| Select a crossfade | ✅ | A click on it with the Grabber (or the lower half of the Smart tool, away from the zone's edges; Shift-click still extends the clip selection) selects the crossfade alone: its zone on its track, no clip (`edit.select {crossfade}`). A drag or a nudge slides it, the Trim tool pulls its edges. No mark at the cut inside the zone, as in the incumbent |
+| Select a clip of a crossfade | ✅ | The Grabber selects it as far as it shows (`edit.select {clips}`): the earlier clip up to its cut, the later one from its cut, one crossfaded on both sides between its two cuts, not under the zone. The clip stays in the clip selection. Clear and Cut then remove the selected clips whole and rejoin their partners at the cuts (the later one starts at the cut, the earlier one ends at it, their crossfade fades cleared), Cut and Copy put in the clipboard what showed of them (a clip whose partner isn't selected too ends or starts at their cut, that fade cleared), so Paste puts them back where they showed; Consolidate and Separate work on the selected clips whole, crossfades and all, so the sound across a cut doesn't change; any other range selection acts as a range |
 | Delete / Backspace in the Edit window | 🟡 | On a selected crossfade they remove that crossfade alone (`edit.fades_delete {crossfade}`: the clips go back butted at the cut, its two fades cleared, their other fades and every other clip kept). With anything else selected they do nothing: Delete = Clear is not bound yet (clearing a range that touches a crossfade also trims the neighbouring clip, so it wants its own change). Not while a text field or dialog has the keyboard, with the Clip List or Groups focus, or with MIDI notes selected in the editor |
 
 ## Windows and panels
@@ -73,6 +73,7 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-25 | minor | A clip of a crossfade: Cut and Copy put what showed of it in the clipboard, Consolidate and Separate work on it whole; a nudge slides a selected crossfade. Readiness estimate unchanged |
 | 2026-10-27 | minor | Clip Effects gain supports Alt/Option-click reset to 0 dB and Ctrl/Cmd fine adjustment. Readiness estimate unchanged |
 | 2026-10-25 | minor | Zoom Toggle row: Alt+Shift+E and Alt-click cancel Zoom Toggle and keep the view. Readiness estimate unchanged |
 | 2026-10-25 | minor | Edit and Mix windows: Tracks and Groups and Clips in full-height dock columns. Readiness estimate unchanged |

@@ -1107,16 +1107,29 @@ pub fn crossfaded_selection(s: &Session) -> Option<Vec<ClipId>> {
     in_crossfade.then(|| ids.clone())
 }
 
-/// The clips `ids` that lie on `track`, whole (hidden handles and fades as they are), with their starts taken from `origin`.
-pub fn whole_clips(s: &Session, track: TrackId, ids: &[ClipId], origin: Samples) -> Vec<Clip> {
+/// The clips `ids` that lie on `track` as they show, with their starts taken from `origin`: whole (hidden handles and
+/// fades as they are), except on a side where a clip is in a crossfade with a partner not among `ids`. There it starts,
+/// or ends, at their cut with that fade cleared, as [`remove_clips_rejoining`] leaves the partner, so a paste at the
+/// start of what showed puts each clip back where it showed.
+pub fn shown_clips(s: &Session, track: TrackId, ids: &[ClipId], origin: Samples) -> Vec<Clip> {
     let Some(tr) = s.track(track) else { return Vec::new() };
-    tr.clips()
+    let clips = tr.clips();
+    clips
         .iter()
         .filter(|c| ids.contains(&c.id))
         .map(|c| {
-            let mut c = c.clone();
-            c.start = c.start.saturating_sub(origin);
-            c
+            let mut shown = c.clone();
+            if let Some(a) = crossfade_earlier(clips, c).filter(|a| !ids.contains(&a.id)) {
+                shown.trim_start_to(crossfade_cut(a, c));
+                shown.fade_in = Fade::default();
+                shown.cut = None;
+            }
+            if let Some(b) = crossfade_later(clips, c).filter(|b| !ids.contains(&b.id)) {
+                shown.trim_end_to(crossfade_cut(c, b));
+                shown.fade_out = Fade::default();
+            }
+            shown.start = shown.start.saturating_sub(origin);
+            shown
         })
         .collect()
 }

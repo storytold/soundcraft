@@ -267,20 +267,39 @@ fn restore_selection(e: &mut Engine, _: &Value) -> Result<Value> {
 /// The clips a Grabber selection of clips in crossfades stands for, when the command is given no range or clips of its own:
 /// Cut, Copy and Clear then act on those clips (see [`ops::crossfaded_selection`]), not on the range they show.
 fn crossfaded_selection(e: &Engine, p: &Value) -> Option<Vec<soundcraft_model::ClipId>> {
-    if ["start", "end", "length", "clip", "clips", "tracks", "track"].iter().any(|k| p.get(k).is_some()) {
+    if has_own_target(p) {
         return None;
     }
     ops::crossfaded_selection(e.session())
 }
 
+/// The command is given a range, clips or tracks of its own, so the edit selection doesn't say what it works on.
+fn has_own_target(p: &Value) -> bool {
+    ["start", "end", "length", "clip", "clips", "tracks", "track"].iter().any(|k| p.get(k).is_some())
+}
+
+/// What Consolidate and Separate work on when given no range or clips of their own and the selection is a Grabber
+/// selection of clips (exactly what shows of the selected clips, all on selected tracks): those clips whole. A clip in
+/// a crossfade shows only up to the cut, and working up to it would leave the audio on either side at full level where
+/// both clips were mid-fade. This holds whether or not the partner could be rejoined (unlike
+/// [`crossfaded_selection`]), as nothing is rejoined here. None for any other selection, which is taken as the range
+/// it is.
+fn whole_clips_span(e: &Engine, p: &Value) -> Option<soundcraft_time::Range> {
+    let s = e.session();
+    let ids = &s.edit.selected_clips;
+    let on_selected_tracks = ids.iter().all(|id| s.find_clip(*id).is_some_and(|(t, _)| s.edit.selected_tracks.contains(&t)));
+    if has_own_target(p) || ids.is_empty() || !on_selected_tracks || ops::clips_span(s, ids, true) != Some(s.edit.selection) {
+        return None;
+    }
+    ops::clips_span(s, ids, false)
+}
+
 fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     let tracks = tracks_required(e, id, p)?;
-    // Clips selected in crossfades are cut and copied whole, and what is left of their partners is rejoined at the cuts.
+    // Clips selected in crossfades are cut and copied as they show, and what is left of their partners is rejoined at
+    // the cuts: the range is what shows of them, so Paste puts them back there.
     let by_clips = crossfaded_selection(e, p);
-    let range = match &by_clips {
-        Some(ids) => ops::clips_span(e.session(), ids, false).unwrap_or(e.session().edit.selection),
-        None => range_param(e, id, p)?,
-    };
+    let range = range_param(e, id, p)?;
     if range.is_empty() {
         return Err(bad(id, "selection is empty"));
     }
@@ -288,7 +307,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     let follow = e.session().edit.automation_follows_edit;
     for t in &tracks {
         cb.tracks.push(match &by_clips {
-            Some(ids) => ops::whole_clips(e.session(), *t, ids, range.start),
+            Some(ids) => ops::shown_clips(e.session(), *t, ids, range.start),
             None => ops::copy_range(e.session(), *t, range),
         });
         let lanes = e
@@ -738,7 +757,10 @@ fn separate(e: &mut Engine, p: &Value) -> Result<Value> {
     let points: Vec<i64> = if let Some(at) = position_param(e, "edit.separate", p, "at")? {
         vec![at]
     } else {
-        let r = range_param(e, "edit.separate", p)?;
+        let r = match whole_clips_span(e, p) {
+            Some(whole) => whole,
+            None => range_param(e, "edit.separate", p)?,
+        };
         if r.is_empty() { vec![r.start] } else { vec![r.start, r.end] }
     };
     let s = e.session_mut();
@@ -1056,6 +1078,15 @@ fn nudge(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session();
     let value = if bool_or(p, "next", false) { s.edit.nudge.stepped(true) } else { s.edit.nudge };
     let step = value.step_samples(s.edit.selection.start, s.sample_rate, &s.tempo, s.frame_rate) * count * if dir == 0 { 1 } else { dir };
+    // A selected crossfade nudges as it slides: its cut moves and the audio of both clips stays where it is. One that
+    // can't slide (an edit-locked or stretched clip) stays put, rather than its clips moving whole.
+    if p.get("clip").is_none()
+        && p.get("clips").is_none()
+        && let Some((later, ..)) = ops::selected_crossfade(e.session())
+    {
+        let by = super::crossfade::slide_crossfade(e, later, step).unwrap_or(0);
+        return Ok(json!({"moved": 0, "by": by}));
+    }
     let ids = clip_ids_param(e, p);
     let s = e.session_mut();
     let n = if ids.is_empty() { 0 } else { ops::move_clips(s, &ids, step, &[]) };
@@ -1152,7 +1183,11 @@ pub(crate) fn leave_selection_at(s: &mut Session, cut: soundcraft_time::Samples)
 
 fn consolidate(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.consolidate", p)?;
-    let r = range_param(e, "edit.consolidate", p)?;
+    let whole = whole_clips_span(e, p);
+    let r = match whole {
+        Some(whole) => whole,
+        None => range_param(e, "edit.consolidate", p)?,
+    };
     if r.is_empty() {
         return Err(bad("edit.consolidate", "selection is empty"));
     }
@@ -1161,6 +1196,14 @@ fn consolidate(e: &mut Engine, p: &Value) -> Result<Value> {
     for t in tracks {
         if crate::io::consolidate(e, "edit.consolidate", t, r)? {
             n += 1;
+        }
+    }
+    // The clips were consolidated whole: the selection, which stopped at their cuts, becomes the new clip.
+    if whole.is_some() && n + midi > 0 {
+        let ed = &mut e.session_mut().edit;
+        ed.selection = r;
+        if ed.link_timeline_edit {
+            ed.timeline_selection = r;
         }
     }
     Ok(json!({"consolidated": n + midi}))

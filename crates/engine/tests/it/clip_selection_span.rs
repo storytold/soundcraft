@@ -1,7 +1,8 @@
 //! Selecting a clip that is in a crossfade selects it as far as it shows: the two clips of a crossfade are butted at
 //! the cut, so the earlier one is selected up to the cut, the later one from it, and one that is crossfaded on both
-//! sides between its two cuts. The clip itself stays in `selected_clips`. Clear, Cut and Copy on such a selection act on
-//! the clips whole, and what is left of their crossfade partners is rejoined at the cuts.
+//! sides between its two cuts. The clip itself stays in `selected_clips`. Clear and Cut on such a selection remove the
+//! clips whole, and what is left of their crossfade partners is rejoined at the cuts; Cut and Copy put in the clipboard
+//! what showed of them. Consolidate and Separate work on the clips whole, so the sound across each cut stays as it was.
 
 use serde_json::json;
 use soundcraft_engine::{Engine, edit};
@@ -261,15 +262,26 @@ fn cutting_puts_exactly_the_removed_clips_in_the_clipboard() {
         let steps = e.undo_history().len();
         let out = e.execute("edit.cut", &json!({})).unwrap();
         assert_eq!(out["clips"], 1, "{base} {select_b}");
-        // The clipboard holds the clip whole, hidden handles and fades as they were, from the start of the clip.
+        // The clipboard holds the clip as it showed: up to the cut for A, from it for B, the fade at the cut cleared, the
+        // rest (hidden handle on the far side, far fade) as it was.
+        let cut = base + 1000;
         let mut want = whole.clone();
+        if select_b {
+            want.trim_start_to(cut);
+            want.fade_in = Fade::default();
+            want.cut = None;
+        } else {
+            want.trim_end_to(cut);
+            want.fade_out = Fade::default();
+        }
         want.start = 0;
+        let expected = if select_b { (1000, 5100, 0, 60) } else { (1000, 300, 50, 0) };
+        assert_eq!((want.length, want.source_offset(), want.fade_in.len, want.fade_out.len), expected, "{base} {select_b}");
         assert_eq!(e.clipboard.tracks, vec![vec![want]], "{base} {select_b}");
-        assert_eq!(e.clipboard.length, whole.length, "{base} {select_b}");
+        assert_eq!(e.clipboard.length, 1000, "{base} {select_b}");
         // The clip is gone and its partner rejoined at the cut, exactly as Clear does it.
         assert!(e.session().find_clip(picked).is_none());
         let partner = clip(&e, kept);
-        let cut = base + 1000;
         let expected = if select_b { (base, cut) } else { (cut, base + 2000) };
         assert_eq!((partner.start, partner.end()), expected, "{base} {select_b}");
         assert_eq!(e.undo_history().len(), steps + 1);
@@ -283,19 +295,19 @@ fn cutting_puts_exactly_the_removed_clips_in_the_clipboard() {
 fn copying_copies_the_selected_clips_only() {
     let (mut e, t, a, b, _) = pair(500);
     let (a0, b0) = (clip(&e, a), clip(&e, b));
-    // The earlier clip alone, then the later one alone, then both.
-    for (ids, want) in [(vec![a], vec![0]), (vec![b], vec![0]), (vec![a, b], vec![0, 900])] {
+    // The earlier clip alone (up to the cut), then the later one alone (from it), then both: whole, their crossfade
+    // copied with them.
+    for (ids, want, lengths) in
+        [(vec![a], vec![0], vec![1000]), (vec![b], vec![0], vec![1000]), (vec![a, b], vec![0, 900], vec![a0.length, b0.length])]
+    {
         select(&mut e, &ids);
         let selected = e.session().clone();
         e.execute("edit.copy", &json!({})).unwrap();
         let starts: Vec<i64> = e.clipboard.tracks[0].iter().map(|c| c.start).collect();
         assert_eq!(starts, want, "{ids:?}");
         let copied: Vec<ClipId> = e.clipboard.tracks[0].iter().map(|c| c.id).collect();
-        assert_eq!(copied, ids, "{ids:?}: the clips selected, whole and no other");
-        assert_eq!(
-            e.clipboard.tracks[0].iter().map(|c| c.length).collect::<Vec<_>>(),
-            ids.iter().map(|i| if *i == a { a0.length } else { b0.length }).collect::<Vec<_>>()
-        );
+        assert_eq!(copied, ids, "{ids:?}: the clips selected and no other");
+        assert_eq!(e.clipboard.tracks[0].iter().map(|c| c.length).collect::<Vec<_>>(), lengths, "{ids:?}");
         assert_eq!(e.session(), &selected, "a copy changes nothing");
     }
     let _ = t;
@@ -533,6 +545,25 @@ fn two_pairs() -> (Engine, [TrackId; 2], [ClipId; 4]) {
 }
 
 #[test]
+fn narrowing_the_tracks_leaves_consolidate_and_separate_on_the_range() {
+    // The earlier clip selected on both tracks (up to its cut), then the selection narrowed to the first track: that is
+    // a range like any other, as for Cut and Clear, so Consolidate and Separate stop at the cut there.
+    for command in ["edit.consolidate", "edit.separate"] {
+        let (mut e, [t1, t2], [a1, _, a2, _]) = two_pairs();
+        select(&mut e, &[a1, a2]);
+        e.execute("edit.select", &json!({"tracks": [t1.0]})).unwrap();
+        assert_eq!(selection(&e), Range::new(0, 1000), "{command}");
+        let other = e.session().track(t2).cloned();
+        let (mut by_range, _, _) = two_pairs();
+        by_range.execute("edit.select", &json!({"tracks": [t1.0], "start": 0, "end": 1000})).unwrap();
+        e.execute(command, &json!({})).unwrap();
+        by_range.execute(command, &json!({})).unwrap();
+        assert_eq!(e.session().track(t1), by_range.session().track(t1), "{command}: the first track is worked on as a range");
+        assert_eq!(e.session().track(t2), other.as_ref(), "{command}: the other track is left alone");
+    }
+}
+
+#[test]
 fn narrowing_the_tracks_leaves_the_clips_of_the_other_track_out_of_a_crossfaded_cut_or_clear() {
     // Clips in a crossfade on two tracks, then the selection narrowed to the first track: what the screen shows is that
     // range on that track alone, so Cut and Clear act on it as a range and the clips of the other track are not touched.
@@ -559,6 +590,63 @@ fn narrowing_the_tracks_leaves_the_clips_of_the_other_track_out_of_a_crossfaded_
             assert_eq!(e.session().track(t2), other.as_ref(), "{why}: and the rest of it");
             assert_eq!((r1, e.session().track(t1)), (r2, by_range.session().track(t1)), "{why}: the first track is cut as a range");
             assert_eq!(e.clipboard.tracks, by_range.clipboard.tracks, "{why}");
+        }
+    }
+}
+
+#[test]
+fn cut_and_paste_puts_the_later_clip_back_where_it_was() {
+    let (mut e, t, _, b, _) = pair(0);
+    let before = anchor(&clip(&e, b));
+    select(&mut e, &[b]);
+    e.execute("edit.cut", &json!({})).unwrap();
+    e.execute("edit.paste", &json!({})).unwrap();
+    let pasted = e.session().track(t).unwrap().clips().iter().find(|c| c.source() == Some(SourceId(2))).unwrap();
+    assert_eq!(anchor(pasted), before);
+}
+
+#[test]
+fn nudging_a_selected_crossfade_leaves_the_audio_of_both_clips_in_place() {
+    let (mut e, _, a, b, _) = pair(0);
+    let before = [a, b].map(|id| anchor(&clip(&e, id)));
+    e.execute("edit.select", &json!({"crossfade": b.0})).unwrap();
+    e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+    assert_eq!([a, b].map(|id| anchor(&clip(&e, id))), before);
+}
+
+#[test]
+fn nudging_a_selected_crossfade_slides_its_cut_and_keeps_it_selected() {
+    let (mut e, _, _, b, _) = pair(0);
+    let (_, cut) = edit::crossfade_zone(e.session(), b).unwrap();
+    e.execute("edit.select", &json!({"crossfade": b.0})).unwrap();
+    let out = e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+    let (zone, moved) = edit::crossfade_zone(e.session(), b).unwrap();
+    assert!(moved > cut, "the cut moves later: {cut} -> {moved}");
+    assert_eq!(out["by"], moved - cut);
+    assert_eq!(edit::selected_crossfade(e.session()).map(|(id, _, z)| (id, z)), Some((b, zone)), "still the selection");
+}
+
+#[test]
+fn consolidating_or_separating_a_clip_of_a_crossfade_changes_nothing_you_hear() {
+    // Also when the partner is stretched, which Cut and Clear can't rejoin: the clip is still selected up to the cut.
+    for (command, stretched) in [("edit.consolidate", false), ("edit.separate", false), ("edit.consolidate", true), ("edit.separate", true)] {
+        let (mut e, t, a, b, _) = pair(0);
+        if stretched {
+            e.session_mut().find_clip_mut(b).unwrap().stretch = 1.5;
+        }
+        for (id, level) in [(1, 0.2), (2, 0.3)] {
+            let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![level; 50_000]] };
+            e.session_mut().pool.insert(SourceId(id), std::sync::Arc::new(soundcraft_model::SourceAudio::new(buf)));
+        }
+        let sound = |e: &Engine| soundcraft_mix::render_clips(e.session(), t, Range::new(0, 1200));
+        let before = sound(&e);
+        select(&mut e, &[a]);
+        assert_eq!(selection(&e), Range::new(0, 1000), "{command} {stretched}: A is selected up to the cut");
+        e.execute(command, &json!({})).unwrap();
+        let off = before[0].iter().zip(&sound(&e)[0]).map(|(x, y)| (x - y).abs()).fold(0.0_f32, f32::max);
+        assert!(off < 1e-3, "{command} {stretched}: off by {off}");
+        if command == "edit.consolidate" {
+            assert_eq!(selection(&e), Range::new(0, 1100), "{stretched}: the selection is the consolidated clip");
         }
     }
 }
