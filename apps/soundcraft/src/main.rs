@@ -27,15 +27,28 @@ mod launch_profile;
 mod logging;
 #[cfg(target_os = "macos")]
 mod native_menu;
+#[cfg(all(test, target_os = "macos"))]
+mod native_menu_tests;
 mod nightly_session;
+#[cfg(any(windows, test))]
+mod overdue;
 mod process_identity;
 mod switch;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod x11_errors;
 
 use env::Env;
+use soundcraft_dsp::plugin_activity;
 use soundcraft_engine::Engine;
 use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs, os_window, video_window};
 
-struct App(SoundApp, Option<&'static logging::AppLogger>, Env, #[cfg(target_os = "macos")] Option<native_menu::NativeMenu>);
+struct App(
+    SoundApp,
+    Option<&'static logging::AppLogger>,
+    Env,
+    #[cfg(target_os = "macos")] Option<native_menu::NativeMenu>,
+    #[cfg(windows)] Option<overdue::Overdue>,
+);
 
 /// Sends the title only when it changes, remembered here as X11 and Wayland can't read it back.
 fn set_title(ctx: &egui::Context, title: String) {
@@ -44,6 +57,35 @@ fn set_title(ctx: &egui::Context, title: String) {
         ctx.data_mut(|d| d.insert_temp(id, title.clone()));
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
     }
+}
+
+/// Whether a frame may be sent for from now on: not while one runs, nor once the app ends.
+#[cfg(windows)]
+fn watch(overdue: Option<&overdue::Overdue>, on: bool) {
+    if let Some(overdue) = overdue {
+        soundcraft_vst3_host::Repainter::allow(on);
+        overdue.watch(on);
+    }
+}
+
+/// While a plugin window is open, a frame that doesn't come by itself is sent for (see [`overdue`]).
+#[cfg(windows)]
+fn watch_for_overdue_frames(app: &SoundApp, overdue: &mut Option<overdue::Overdue>, ctx: &egui::Context, frame: &eframe::Frame) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let open = app.player().is_some_and(soundcraft_playback::Player::any_editor_open);
+    if open
+        && overdue.is_none()
+        && let Ok(RawWindowHandle::Win32(window)) = frame.window_handle().map(|h| h.as_raw())
+    {
+        let (ctx, hwnd) = (ctx.clone(), window.hwnd.get());
+        let Some(painter) = soundcraft_vst3_host::Repainter::new(hwnd) else { return };
+        *overdue = overdue::Overdue::new(move || {
+            // A hidden window isn't painted, but its work goes on when a repaint is asked for.
+            ctx.request_repaint();
+            painter.ask();
+        });
+    }
+    watch(overdue.as_ref(), open);
 }
 
 /// Tells the Video window where the connected monitors are, when it wants to know: only the real window can say.
@@ -71,6 +113,8 @@ impl eframe::App for App {
         if let Some(menu) = &mut self.3 {
             menu.process(&mut self.0);
         }
+        #[cfg(windows)]
+        watch(self.3.as_ref(), false);
         hand_over_monitors(&mut self.0, frame);
         self.0.guarded(|app| app.logic(ctx));
         #[cfg(target_os = "macos")]
@@ -111,20 +155,43 @@ impl eframe::App for App {
         set_title(ctx, title);
         // Last: the runtime's close path, which asks about unsaved changes before the window closes.
         self.0.close_path(ctx);
+        // `ui` doesn't follow while the window is hidden.
+        #[cfg(windows)]
+        watch_for_overdue_frames(&self.0, &mut self.3, ctx, frame);
     }
     /// Forward raw input to the shared app hook so scripted gestures and host-key protection behave like the desktop
     /// shell.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // First: the app's hook finds its scripted keys by their place after the host's input.
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &mut self.3 {
+            menu.raw_input(raw);
+        }
         #[cfg(any(target_os = "macos", windows))]
         drag_pointer::feed(ctx, raw);
         self.0.raw_input_hook(ctx, raw);
         self.0.before_input(ctx, raw);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        watch(self.3.as_ref(), false);
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
         self.0.guarded(|app| app.ui(ui));
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &mut self.3 {
+            menu.after_ui(&mut self.0);
+        }
+        #[cfg(windows)]
+        watch_for_overdue_frames(&self.0, &mut self.3, ui.ctx(), frame);
     }
     fn on_exit(&mut self) {
+        #[cfg(windows)]
+        watch(self.3.as_ref(), false);
+        if let Some(mut bounce) = self.0.bounce.take()
+            && let Err(error) = bounce.wait_for_publication()
+        {
+            log::warn!("bounce publication on exit: {error}");
+        }
         self.0.close_autosave();
         save_prefs(&self.2, &self.0.ui);
         if let Some(logger) = self.1 {
@@ -239,6 +306,7 @@ fn save_filter(purpose: &str) -> Option<(&'static str, &'static [&'static str])>
         "file.bounce_mix" => Some(("Audio", craft_audio::ENCODE_EXTENSIONS)),
         "file.export_sibelius" => Some(("MusicXML", &["musicxml"])),
         "file.print_score" => Some(("SVG", &["svg"])),
+        "file.export_session_text" => Some(("Text", &["txt"])),
         "file.export_clip_groups" => Some(("Clip Groups", &[soundcraft_engine::clip_group_file::EXTENSION])),
         "track.save_preset" => None,
         "ui.theme.export" => Some(("Theme", &["json"])),
@@ -470,6 +538,13 @@ fn main() -> eframe::Result {
     if let Some(icon) = app_icon() {
         options.viewport = options.viewport.with_icon(icon);
     }
+    // The menu bar's key equivalents for the Mix window, whose input the app's hook doesn't see.
+    #[cfg(target_os = "macos")]
+    let other_viewports = std::sync::Arc::new(native_menu::OtherViewports::default());
+    #[cfg(target_os = "macos")]
+    {
+        options.viewport_hooks = Some(other_viewports.clone());
+    }
     // Before eframe creates the wgpu instance: on Windows DirectX 12 with FXC, or wgpu's OpenGL
     // backend when no DirectX 12 adapter but Windows' software renderer exists (see graphics.rs).
     #[cfg(target_os = "windows")]
@@ -516,18 +591,34 @@ fn main() -> eframe::Result {
         let shared = nightly_session.clone();
         let shown = unclean_notice_shown.clone();
         move || {
+            plugin_activity::finish();
             control_server::remove_token();
             nightly_session::finish_once(&shared, shown.load(std::sync::atomic::Ordering::Relaxed));
         }
     };
+    let plugin_activity_dir = env.config_dir.as_ref().filter(|_| env.prefs_enabled()).map(|d| d.join("plugin-activity"));
     let create_app = move |cc: &eframe::CreationContext<'_>| -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
         soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
+        #[cfg(all(unix, not(target_os = "macos")))]
+        x11_errors::ignore_other_connections(cc);
+        // Before anything loads a plugin, and only once there is a window to say it in.
+        if let Some(dir) = &plugin_activity_dir {
+            engine.plugin_crashes = plugin_activity::take_previous(dir);
+            if let Err(e) = plugin_activity::start(dir) {
+                log::warn!("a plugin that crashes SoundCraft won't be named at the next launch: {e}");
+            }
+        }
+        for n in &engine.plugin_crashes {
+            log::warn!("the last run ended inside plugin {} ({}): {:?}", n.plugin, n.format, n.action);
+        }
+        let plugin_crash_notices = engine.plugin_crashes.clone();
         let player = if no_audio {
             None
         } else {
             Some(soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &prefs.audio))
         };
         let mut app = SoundApp::new(engine, player, services());
+        app.plugin_crash_notices = plugin_crash_notices;
         // Nightly is updated by ArtCraft Launcher only, never from inside the app.
         app.set_startup_update_check(!no_update_check && !launch_profile::current().is_nightly());
         app.set_system_fonts(env.system_fonts());
@@ -575,7 +666,7 @@ fn main() -> eframe::Result {
         }
         // If the system menu bar cannot be built, keep the egui menu bar rather than fail to start.
         #[cfg(target_os = "macos")]
-        let menu = match native_menu::NativeMenu::new(&app, &cc.egui_ctx) {
+        let menu = match native_menu::NativeMenu::new(&app, &cc.egui_ctx, other_viewports) {
             Ok(m) => {
                 app.native_menu_bar = true;
                 Some(m)
@@ -591,6 +682,8 @@ fn main() -> eframe::Result {
             env,
             #[cfg(target_os = "macos")]
             menu,
+            #[cfg(windows)]
+            None,
         )))
     };
     // Kept outside eframe, so a window whose graphics did not start can be opened again.
@@ -622,6 +715,7 @@ fn main() -> eframe::Result {
     };
     // A controlled return, even for a handled start-up error. On macOS a window that was created
     // has already finished in its exit hook, so this is then a no-op.
+    plugin_activity::finish();
     control_server::remove_token();
     nightly_session::finish_once(&nightly_session, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
     result
@@ -699,6 +793,7 @@ mod tests {
             "session.save_copy",
             "session.save_template",
             "file.export_selected_tracks_as_session",
+            "file.export_session_text",
             "file.export_sibelius",
             "file.print_score",
             "file.export_clip_groups",

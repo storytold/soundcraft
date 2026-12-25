@@ -15,8 +15,8 @@ use super::lfe::LfeFeeds;
 use super::midi::sample_source;
 use super::routing::{processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
-use super::strip::{BusBuf, PluginSlot, SlotRoom, Strip, strip_channels};
-use super::{MAX_CHANNELS, MixEngine, SampleSource, StripMeter, main_channels};
+use super::strip::{BusBuf, DelayLine, PluginSlot, SlotRoom, Strip, strip_channels};
+use super::{MAX_CHANNELS, MixEngine, Overlaps, SampleSource, StripMeter, is_live, main_channels, waits_as_output};
 use soundcraft_model::{Bus, BusId, Insert, Session, SourceAudio, Track, TrackId};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
@@ -54,6 +54,9 @@ pub struct Parts {
     /// ones they replaced.
     clip_fx: Vec<(TrackId, HashMap<u64, ClipFx>)>,
     clip_fx_placed: bool,
+    /// A delay line for each send of the tracks where they change, with room for the sends that may wait and had none.
+    /// Once placed (the flag): the ones they replaced.
+    send_lines: Vec<(TrackId, Vec<DelayLine>, bool)>,
     larger: Option<Larger>,
     /// The main mix for another main format.
     main: Option<Vec<Vec<f32>>>,
@@ -78,6 +81,9 @@ struct Larger {
     work: Vec<(usize, Strip)>,
     solo_muted: Vec<bool>,
     aux_fed: Vec<BusId>,
+    main_outputs: Vec<usize>,
+    aux_fed_outputs: Vec<usize>,
+    overlaps: Overlaps,
 }
 
 /// Moves `map` into `larger` and swaps the two. Frees nothing, and allocates nothing when `larger` has the room.
@@ -230,6 +236,25 @@ impl Offered {
         }
     }
 
+    /// Gives the strip the lines last offered for its sends. A send goes on with the line it has.
+    pub(crate) fn place_send_lines(&mut self, track: TrackId, ch: usize, strip: &mut Strip) {
+        let mut placed = false;
+        let offers = self.offers.iter_mut().rev().flat_map(|p| &mut p.send_lines);
+        for (_, lines, used) in offers.filter(|(t, _, used)| *t == track && !*used) {
+            *used = true;
+            if !std::mem::replace(&mut placed, true) {
+                strip.take_send_lines(lines, ch);
+                continue;
+            }
+            // Room an earlier offer brought, which the last one left out.
+            for (own, other) in strip.send_extra.iter_mut().zip(lines) {
+                if !own.has_room(ch) && other.has_room(ch) {
+                    std::mem::swap(own, other);
+                }
+            }
+        }
+    }
+
     pub(crate) fn bus(&mut self, id: BusId) -> Option<BusBuf> {
         self.take(|p| &mut p.busses, |(bus, _)| *bus == id).map(|(_, buf)| buf)
     }
@@ -285,6 +310,10 @@ impl MixEngine {
             swap_larger_vec(&mut self.work, &mut l.work);
             swap_larger_vec(&mut self.solo_muted, &mut l.solo_muted);
             swap_larger_vec(&mut self.aux_fed, &mut l.aux_fed);
+            swap_larger_vec(&mut self.main_outputs, &mut l.main_outputs);
+            swap_larger_vec(&mut self.aux_fed_outputs, &mut l.aux_fed_outputs);
+            swap_larger_vec(&mut self.overlaps.spans, &mut l.overlaps.spans);
+            swap_larger_vec(&mut self.overlaps.member, &mut l.overlaps.member);
         }
         self.offered.clip_fx_current = true;
         self.offered.offers.push(parts);
@@ -315,6 +344,8 @@ pub struct PartsMaker {
     slots: HashMap<(TrackId, usize), (String, usize)>,
     busses: HashMap<BusId, usize>,
     clip_fx: ClipEffects,
+    /// Which sends of each track have room to wait.
+    send_lines: HashMap<TrackId, Vec<bool>>,
     main: usize,
     /// How many sends each track has room for the LFE low-pass on.
     lfe: HashMap<TrackId, usize>,
@@ -355,6 +386,7 @@ struct Room {
     tracks: usize,
     busses: usize,
     slots: usize,
+    outputs: usize,
 }
 
 impl Room {
@@ -363,6 +395,11 @@ impl Room {
     fn larger(had: usize, need: usize) -> usize {
         if need.saturating_mul(2) > had { need.saturating_mul(4).max(64) } else { had }
     }
+}
+
+/// For each send of the track, whether it needs room to wait.
+fn waiting_sends(t: &Track) -> impl Iterator<Item = bool> {
+    t.mixer.sends.iter().map(|x| is_live(t) && x.as_ref().is_some_and(waits_as_output))
 }
 
 impl PartsMaker {
@@ -385,7 +422,7 @@ impl PartsMaker {
 
     /// What an engine at `sample_rate` and blocks of `max_block` needs to go on to `s`, with the plugins the host made
     /// for it, and this maker once `s` was sent. `None` when the structure and the clip effects stay the same, there are
-    /// no such plugins, and none is to be taken out of service ([`MixEngine::unload`]).
+    /// no such plugins, no send moved to a slot without room, and none is to be taken out of service ([`MixEngine::unload`]).
     pub fn parts(
         &self,
         s: &Session,
@@ -397,11 +434,16 @@ impl PartsMaker {
         let key = structure_key(s);
         let same_engine = self.sample_rate.to_bits() == sample_rate.to_bits();
         let clip_fx = clip_effects(s);
+        let outputs = Room::larger(self.room.outputs, s.outputs.len());
+        // The structure doesn't tell in which slot a send is.
+        let send_lines_stay = s.tracks.iter().all(|t| self.send_lines.get(&t.id).is_some_and(|had| had.iter().copied().eq(waiting_sends(t))));
         let lfe = super::lfe_lowpass_hz(s) > 0.0;
         let needs_lfe = |had: &PartsMaker, t: &Track| lfe && !t.inactive && had.lfe.get(&t.id).is_none_or(|sends| *sends < t.mixer.sends.len());
         if same_engine
             && key == self.key
             && clip_fx == self.clip_fx
+            && send_lines_stay
+            && outputs == self.room.outputs
             && hosted.is_empty()
             && unload.is_empty()
             && !s.tracks.iter().any(|t| needs_lfe(self, t))
@@ -412,7 +454,7 @@ impl PartsMaker {
         let had = if same_engine { self } else { &fresh };
         let mut now = PartsMaker { sample_rate, key, room: had.room, ..Default::default() };
         let (mut strips, mut slots, mut widths) = (Vec::new(), Vec::new(), Vec::new());
-        let mut new_clip_fx = Vec::new();
+        let (mut new_clip_fx, mut send_lines) = (Vec::new(), Vec::new());
         let main_ch = main_channels(s);
         now.main = main_ch;
         let main = (had.main != main_ch).then(|| vec![vec![0.0; max_block]; main_ch]);
@@ -427,7 +469,8 @@ impl PartsMaker {
                 widths.push((t.id, room));
             }
             let (fx, had_fx) = (clip_fx.get(&t.id), had.clip_fx.get(&t.id));
-            if fx != had_fx || (fx.is_some() && had_ch != Some(&ch)) {
+            // A new track may still be in the engine from before it was deleted, so it always sends its clip effects, none too.
+            if fx != had_fx || had_ch.is_none() || (fx.is_some() && had_ch != Some(&ch)) {
                 let had_modules = |clip: &u64| had_fx.filter(|_| had_ch == Some(&ch)).and_then(|had| had.get(clip)).copied().unwrap_or_default();
                 let made = fx.into_iter().flatten().map(|(clip, (eq, comp))| {
                     let (had_eq, had_comp) = had_modules(clip);
@@ -435,6 +478,20 @@ impl PartsMaker {
                 });
                 new_clip_fx.push((t.id, made.collect()));
             }
+            let waits: Vec<bool> = waiting_sends(t).collect();
+            let had_lines = had.send_lines.get(&t.id).filter(|_| had_ch == Some(&ch));
+            // As with the clip effects, a new track always sends them.
+            if had_lines != Some(&waits) {
+                let made = waits.iter().enumerate().map(|(i, waits)| {
+                    let mut line = DelayLine::default();
+                    if *waits && !had_lines.and_then(|had| had.get(i)).is_some_and(|had| *had) {
+                        line.reserve(ch);
+                    }
+                    line
+                });
+                send_lines.push((t.id, made.collect(), false));
+            }
+            now.send_lines.insert(t.id, waits);
             let made_lfe = needs_lfe(had, t).then(|| {
                 let mut feeds = LfeFeeds::new();
                 feeds.prepare(t.mixer.sends.len(), max_block);
@@ -485,6 +542,7 @@ impl PartsMaker {
             tracks: Room::larger(had.room.tracks, now.tracks.len()),
             busses: Room::larger(had.room.busses, now.busses.len().saturating_add(had.busses.len())),
             slots: Room::larger(had.room.slots, now.slots.len()),
+            outputs: Room::larger(had.room.outputs, s.outputs.len()),
         };
         now.clip_fx = clip_fx;
         let larger = Larger::new(had.room, now.room);
@@ -498,6 +556,7 @@ impl PartsMaker {
             widths,
             clip_fx: new_clip_fx,
             clip_fx_placed: false,
+            send_lines,
             larger,
             main,
             lfe: new_lfe,
@@ -525,7 +584,7 @@ pub(crate) fn bus_channels(b: &Bus) -> usize {
 }
 
 pub(crate) fn new_bus(b: &Bus, max_block: usize) -> BusBuf {
-    BusBuf { fmt: b.format, buf: vec![vec![0.0; max_block]; bus_channels(b)], age: SignalAge::Empty }
+    BusBuf { fmt: b.format, buf: vec![vec![0.0; max_block]; bus_channels(b)], age: SignalAge::Empty, resting_age: SignalAge::Empty, fed: false }
 }
 
 impl Larger {
@@ -533,7 +592,8 @@ impl Larger {
     fn new(had: Room, room: Room) -> Option<Self> {
         let grown = |had: usize, room: usize| if room > had { room } else { 0 };
         let (tracks, busses, slots) = (grown(had.tracks, room.tracks), grown(had.busses, room.busses), grown(had.slots, room.slots));
-        (tracks > 0 || busses > 0 || slots > 0).then(|| Larger {
+        let outputs = grown(had.outputs, room.outputs);
+        (tracks > 0 || busses > 0 || slots > 0 || outputs > 0).then(|| Larger {
             strips: HashMap::with_capacity(tracks),
             meters: HashMap::with_capacity(tracks),
             busses: HashMap::with_capacity(busses),
@@ -542,6 +602,9 @@ impl Larger {
             solo_muted: Vec::with_capacity(tracks),
             // One per aux at most, also for an aux whose bus is gone.
             aux_fed: Vec::with_capacity(busses.max(tracks)),
+            main_outputs: Vec::with_capacity(outputs),
+            aux_fed_outputs: Vec::with_capacity(outputs),
+            overlaps: Overlaps { spans: Vec::with_capacity(outputs), member: Vec::with_capacity(outputs) },
         })
     }
 }

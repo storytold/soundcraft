@@ -1,4 +1,4 @@
-use egui::{Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, os::OperatingSystem, pos2, vec2};
+use egui::{Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, TouchPhase, os::OperatingSystem, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 use soundcraft_model::{ClipContent, ClipId};
@@ -115,6 +115,24 @@ fn click_note(h: &mut Harness<'_, SoundApp>, pitch: u8, start: i64) {
     h.step();
     h.event(button(point, false));
     h.step();
+}
+
+/// A finger in a browser, which first reports the button alone and then again with the touch.
+pub(crate) fn finger(h: &mut Harness<'_, SoundApp>, phase: TouchPhase, pos: Pos2) {
+    let touch = Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(0), phase, pos, force: None };
+    let inputs = match phase {
+        TouchPhase::Start => vec![vec![button(pos, true)], vec![button(pos, true), touch]],
+        TouchPhase::Move => vec![vec![Event::PointerMoved(pos), touch]],
+        TouchPhase::End => vec![vec![button(pos, false)], vec![button(pos, false), Event::PointerGone, touch]],
+        TouchPhase::Cancel => vec![vec![touch]],
+    };
+    for events in inputs {
+        let (ctx, mut raw) = (h.ctx.clone(), std::mem::take(h.input_mut()));
+        raw.events.extend(events);
+        h.state_mut().raw_input_hook(&ctx, &mut raw);
+        *h.input_mut() = raw;
+        h.step();
+    }
 }
 
 fn history_key(h: &mut Harness<'_, SoundApp>, key: Key, modifiers: Modifiers) {
@@ -579,7 +597,18 @@ fn the_selection_stays_on_its_voice_when_another_takes_its_old_value() {
     assert_eq!(note_order(h.state(), clip), [(60, 0), (64, 300), (66, 500), (68, 500)]);
     assert_eq!(selected_notes(h.state(), clip), [(68, 500)], "the top voice of the chord, not the lower one now at 66");
 
-    // Two notes alike but for velocity swap places when the quiet one gets louder.
+    // Two notes that start together swap places when the lower one goes above the other.
+    let (mut h, clip) = midi_history_harness();
+    for pitch in [70, 72] {
+        h.state_mut().run("midi.note_add", json!({"clip": clip.0, "pitch": pitch, "start_ticks": 900, "length_ticks": 140})).unwrap();
+    }
+    let lower = notes(h.state(), clip).iter().position(|n| n.pitch == 70).unwrap();
+    h.state_mut().midi.selected = vec![lower];
+    h.state_mut().run("midi.note_edit", json!({"clip": clip.0, "index": lower, "pitch": 74})).unwrap();
+    assert_ne!(notes(h.state(), clip)[lower].pitch, 74, "the engine re-sorted the two notes");
+    assert_eq!(selected_notes(h.state(), clip), [(74, 900)], "the selection went with the edited note");
+
+    // Two notes on one pitch keep their places when the quiet one gets louder.
     let (mut h, clip) = midi_history_harness();
     for velocity in [40, 100] {
         h.state_mut()
@@ -589,17 +618,14 @@ fn the_selection_stays_on_its_voice_when_another_takes_its_old_value() {
     let quiet = notes(h.state(), clip).iter().position(|n| n.pitch == 70 && n.velocity == 40).unwrap();
     h.state_mut().midi.selected = vec![quiet];
     h.state_mut().run("midi.note_edit", json!({"clip": clip.0, "index": quiet, "velocity": 125})).unwrap();
-    let ns = notes(h.state(), clip);
-    assert_ne!(ns[quiet].velocity, 125, "the engine re-sorted the two notes");
-    assert_eq!(h.state().midi.selected.iter().map(|&i| ns[i].velocity).collect::<Vec<_>>(), [125], "the selection went with the edited note");
+    let velocities = |state: &SoundApp, at: &[usize]| at.iter().map(|&i| notes(state, clip)[i].velocity).collect::<Vec<_>>();
+    assert_eq!(velocities(h.state(), &[quiet, quiet + 1]), [125, 100]);
+    assert_eq!(velocities(h.state(), &h.state().midi.selected), [125], "the selection went with the edited note");
 
-    // The two swap velocities: the notes sort back to the same values, but each is now where
-    // the other was.
-    let lower = notes(h.state(), clip).iter().position(|n| n.pitch == 70 && n.velocity == 100).unwrap();
-    h.state_mut().midi.selected = vec![lower];
-    h.state_mut().run("midi.notes_velocity", json!({"clip": clip.0, "indices": [lower, lower + 1], "values": [125, 100]})).unwrap();
-    let ns = notes(h.state(), clip);
-    assert_eq!(h.state().midi.selected.iter().map(|&i| ns[i].velocity).collect::<Vec<_>>(), [125], "the selection went with the note it named");
+    // The two swap velocities: each now has the value the other had.
+    h.state_mut().run("midi.notes_velocity", json!({"clip": clip.0, "indices": [quiet, quiet + 1], "values": [100, 125]})).unwrap();
+    assert_eq!(velocities(h.state(), &[quiet, quiet + 1]), [100, 125]);
+    assert_eq!(velocities(h.state(), &h.state().midi.selected), [100], "the selection stayed on the note it named");
 
     // A clip the selection names twice is transposed once, and the selection follows that once.
     let (mut h, clip) = midi_history_harness();
@@ -608,6 +634,23 @@ fn the_selection_stays_on_its_voice_when_another_takes_its_old_value() {
     h.state_mut().run("event.transpose", json!({"semitones": 2})).unwrap();
     assert_eq!(note_order(h.state(), clip), [(60, 0), (64, 300), (68, 500)]);
     assert_eq!(selected_notes(h.state(), clip), [(64, 300)]);
+}
+
+#[test]
+fn a_box_whose_finger_the_system_takes_back_adds_no_notes_to_the_next_drag() {
+    let (mut h, clip) = midi_history_harness();
+    let (rect, scroll) = (panel(&h.ctx), h.state().midi.scroll);
+    let at = |pitch: u8, tick: f32| {
+        pos2(rect.left() + 48.0 + tick / 1920.0 * (rect.width() - 52.0), rect.top() + 26.5 + f32::from(127 - pitch) * 9.0 - scroll)
+    };
+    let (above_the_last, below_the_second) = (at(68, 700.0), at(60, 250.0));
+    for (phase, pos) in [(TouchPhase::Start, above_the_last), (TouchPhase::Move, below_the_second), (TouchPhase::Cancel, below_the_second)] {
+        finger(&mut h, phase, pos);
+    }
+    for (phase, pos) in [(TouchPhase::Start, at(58, 70.0)), (TouchPhase::Move, at(56, 70.0)), (TouchPhase::End, at(56, 70.0))] {
+        finger(&mut h, phase, pos);
+    }
+    assert_eq!(note_order(h.state(), clip), [(56, 0), (62, 300), (66, 500)]);
 }
 
 /// A command that changes the notes without saying where they went leaves no note identifiable:
@@ -653,6 +696,28 @@ fn the_selection_follows_notes_changed_through_the_control_channel() {
     assert_eq!(reply.try_recv().unwrap()["ok"], true);
     assert_eq!(note_order(h.state(), clip), [(58, 0), (60, 100), (62, 300), (66, 500)]);
     assert_eq!(selected_notes(h.state(), clip), [(66, 500)]);
+}
+
+/// A lifted finger is reported as a release and, in the same input, a pointer that is gone.
+#[test]
+fn a_box_drawn_with_a_finger_selects_the_notes_in_it() {
+    let (mut h, clip) = midi_history_harness();
+    let rect = panel(&h.ctx);
+    let of = |h: &Harness<'_, SoundApp>, pitch: u8, start: f32| {
+        let x = rect.left() + 48.0 + start / 1920.0 * (rect.width() - 52.0);
+        pos2(x, rect.top() + 22.0 + f32::from(127 - pitch) * 9.0 - h.state().midi.scroll)
+    };
+    // Around the last two of the three notes.
+    let (from, to) = (of(&h, 68, 250.0), of(&h, 60, 700.0));
+    for event in [Event::PointerMoved(from), button(from, true), Event::PointerMoved(from.lerp(to, 0.5)), Event::PointerMoved(to)] {
+        h.event(event);
+    }
+    h.step();
+    assert!(h.state().midi.band.is_some(), "a box is drawn");
+    h.input_mut().events.extend([button(to, false), Event::PointerGone]);
+    h.step();
+    assert_eq!(selected_notes(h.state(), clip), [(62, 300), (66, 500)]);
+    assert!(h.state().midi.band.is_none(), "and it is gone");
 }
 
 /// Presses the velocity lane on the stem of the notes starting at `start` and drags 30 points up,

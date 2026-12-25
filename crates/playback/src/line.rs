@@ -25,10 +25,14 @@ impl Line {
         Line { channels: vec![vec![0.0; frames]; channels], kernel: LiveKernel::shared(), weights: vec![0.0; 2 * REACH], first: REACH, taps: 0 }
     }
 
+    pub(crate) fn width(&self) -> usize {
+        self.channels.len()
+    }
+
     /// Adds the first `n` frames of `block` after the `waiting` ones, and lets go of the first
     /// `played` of those. With none waiting the block starts something new (Play, a move of the
     /// playhead): what was played before is not in front of it.
-    pub(crate) fn push(&mut self, block: &[Vec<f32>], n: usize, waiting: usize, played: usize) {
+    pub(crate) fn push<'a>(&mut self, block: impl IntoIterator<Item = &'a Vec<f32>>, n: usize, waiting: usize, played: usize) {
         let end = REACH + waiting;
         let at = end.saturating_sub(played);
         for (line, block) in self.channels.iter_mut().zip(block) {

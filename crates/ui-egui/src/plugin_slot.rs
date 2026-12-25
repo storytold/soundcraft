@@ -208,6 +208,15 @@ enum Ask {
     Close,
 }
 
+/// Where the panel was drawn: the window and the pass, so a closed panel is not taken for an open one.
+type Shown = (egui::ViewportId, u64, Rect);
+
+/// Where the panel is in this pass of the current window, if it is on show there.
+pub(crate) fn shown_at(ctx: &egui::Context) -> Option<Rect> {
+    let (viewport, pass, rect) = ctx.data(|d| d.get_temp::<Shown>(egui::Id::unique("plugin_slot_shown")))?;
+    (viewport == ctx.viewport_id() && pass == ctx.cumulative_pass_nr()).then_some(rect)
+}
+
 /// The panel's contents.
 pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
@@ -215,6 +224,8 @@ pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     refresh(app);
     let mut asks: Vec<Ask> = Vec::new();
     let rect = ui.available_rect_before_wrap();
+    let shown: Shown = (ui.ctx().viewport_id(), ui.ctx().cumulative_pass_nr(), rect);
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("plugin_slot_shown"), shown));
     let header = Rect::from_min_size(rect.min, vec2(rect.width(), 40.0));
     let footer = Rect::from_min_max(pos2(rect.min.x, rect.max.y - 52.0), rect.max);
     let body = Rect::from_min_max(pos2(rect.min.x, header.max.y), pos2(rect.max.x, footer.min.y));
@@ -807,7 +818,7 @@ fn act(app: &mut SoundApp, ask: Ask) {
 /// Keep a view choice through the engine; say so when it holds for this run only.
 fn remember(app: &mut SoundApp, setting: &str, value: &str) {
     let unsaved = crate::localization::text("This view is kept for this run only.");
-    match app.run("plugins.set_view", json!({"setting": setting, "value": value})) {
+    match app.run_quietly("plugins.set_view", json!({"setting": setting, "value": value})) {
         // Saved now: an earlier "kept for this run only" no longer holds once every setting it was about is saved
         // (any other note stays).
         Ok(v) if v["saved"] == true => {
