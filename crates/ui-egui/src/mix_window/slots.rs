@@ -331,37 +331,6 @@ fn dot_focus_colour(t: &Tokens) -> Color32 {
     t.text
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// WCAG contrast ratio between two colours (1 = identical, 21 = black on white).
-    fn contrast(a: Color32, b: Color32) -> f32 {
-        let lum = |c: Color32| {
-            let lin = |v: u8| {
-                let v = f32::from(v) / 255.0;
-                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-        };
-        let (hi, lo) = (lum(a).max(lum(b)), lum(a).min(lum(b)));
-        (hi + 0.05) / (lo + 0.05)
-    }
-
-    /// A focus indicator needs 3:1 against what it is drawn on: every face of a used slot,
-    /// active or bypassed, in both themes.
-    #[test]
-    fn the_dots_focus_ring_stands_out_on_every_used_slot_face() {
-        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
-            let ring = dot_focus_colour(&t);
-            for face in t.slot_face.iter().chain(&t.slot_bypassed) {
-                let ratio = contrast(ring, *face);
-                assert!(ratio >= 3.0, "{name}: focus ring {ring:?} on {face:?} is only {ratio:.2}:1");
-            }
-        }
-    }
-}
-
 /// The tooltip of a used insert slot: every way to open it, change it and bypass it, and inserting
 /// on several tracks (`many`).
 fn slot_tip(name: &str, mac: bool, many: &str) -> String {
@@ -720,5 +689,36 @@ fn run_bypass_click(app: &mut SoundApp, ctx: &egui::Context, track: TrackId, slo
     if let Ok(r) = app.run("mix.insert_bypass", params) {
         app.ui.status = crate::localized_format!("Insert bypass: {} bypassed, {} active", r["bypassed"], r["active"]);
         announce(ctx, &app.ui.status);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG contrast ratio between two colours (1 = identical, 21 = black on white).
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let lum = |c: Color32| {
+            let lin = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        };
+        let (hi, lo) = (lum(a).max(lum(b)), lum(a).min(lum(b)));
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// A focus indicator needs 3:1 against what it is drawn on: every face of a used slot,
+    /// active or bypassed, in both themes.
+    #[test]
+    fn the_dots_focus_ring_stands_out_on_every_used_slot_face() {
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let ring = dot_focus_colour(&t);
+            for face in t.slot_face.iter().chain(&t.slot_bypassed) {
+                let ratio = contrast(ring, *face);
+                assert!(ratio >= 3.0, "{name}: focus ring {ring:?} on {face:?} is only {ratio:.2}:1");
+            }
+        }
     }
 }
