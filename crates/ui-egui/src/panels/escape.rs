@@ -1,5 +1,6 @@
-//! Escape closes the topmost floating tool window (Transport, Big Counter, a plugin, Send, Output, About, Session
-//! Info), one per press, unless a menu, a text field, a drag, a dialog, Preferences or Search takes it.
+//! Escape closes the topmost floating tool window, one per press, unless a menu, a text field, a drag, a dialog,
+//! Preferences or Search takes it. Every such window calls [`window`] after its `show`: one that doesn't would let
+//! Escape close a window behind it.
 
 use crate::SoundApp;
 use egui::{Context, Id, InnerResponse, LayerId};
@@ -12,6 +13,8 @@ struct State {
     busy: bool,
     /// The same for a drag, which egui ends on Escape.
     dragging: bool,
+    /// Escape was still down at the end of the last pass, so what comes now is the key's repeat, not a press of its own.
+    held: bool,
     /// The layers of the floating windows drawn in this pass, for the next pass's Escape.
     layers: Vec<LayerId>,
     /// The window this pass's Escape closes.
@@ -25,9 +28,12 @@ fn state_id() -> Id {
 /// Start of the floating windows' pass: on an untaken Escape, picks the topmost of the windows drawn last pass.
 pub(crate) fn begin(app: &SoundApp, ctx: &Context) {
     let last: State = ctx.data(|d| d.get_temp(state_id())).unwrap_or_default();
-    let taken = last.busy || last.dragging || ctx.dragged_id().is_some() || crate::framework::overlay_open(app, ctx);
+    // On a slow frame the key can come up and go down again in one pass: that press is its own.
+    let pressed_anew = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. });
+    let repeat = last.held && !ctx.input(|i| i.raw.events.iter().any(pressed_anew));
+    let taken = last.busy || last.dragging || repeat || ctx.dragged_id().is_some() || crate::framework::overlay_open(app, ctx);
     let target = if !taken && crate::framework::escape_pressed(ctx) { topmost(ctx, &last.layers) } else { None };
-    ctx.data_mut(|d| d.insert_temp(state_id(), State { busy: false, dragging: false, layers: Vec::new(), target }));
+    ctx.data_mut(|d| d.insert_temp(state_id(), State { target, ..State::default() }));
 }
 
 /// After a floating window's `show`: closes it when it is this Escape's target, else notes it for the next pass.
@@ -44,13 +50,14 @@ pub(crate) fn window<R>(ctx: &Context, shown: &Option<InnerResponse<R>>, open: &
     });
 }
 
-/// End of the pass: whether a menu, a text field or a drag takes the next Escape.
+/// End of the pass: whether a menu, a text field or a drag takes the next Escape, and whether Escape is still down.
 pub(crate) fn end(ctx: &Context) {
     let busy = egui::Popup::is_any_open(ctx) || ctx.text_edit_focused();
     let dragging = ctx.dragged_id().is_some();
+    let held = ctx.input(|i| i.key_down(egui::Key::Escape));
     ctx.data_mut(|d| {
         let state = d.get_temp_mut_or_default::<State>(state_id());
-        (state.busy, state.dragging) = (busy, dragging);
+        (state.busy, state.dragging, state.held) = (busy, dragging, held);
     });
 }
 

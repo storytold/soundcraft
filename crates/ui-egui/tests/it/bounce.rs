@@ -107,6 +107,19 @@ fn a_bounce_renders_across_frames_with_progress_until_its_file_is_written() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// It ends by itself, maybe minutes later, wherever the focus is by then.
+#[test]
+fn the_end_of_a_bounce_is_heard() {
+    let dir = scratch("bounce-heard");
+    let mut h = harness();
+    bounce_from_dialog(&mut h, &dir.join("Heard.wav"));
+    finish_bounce(&mut h);
+    let heard =
+        h.query_all_by_label_contains("Bounced Heard.wav").filter(|n| n.accesskit_node().data().live() == Some(egui::accesskit::Live::Polite));
+    assert_eq!(heard.count(), 1, "{}", h.state().ui.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn publication_has_its_own_frame_and_escape_does_not_cancel_it() {
@@ -250,6 +263,17 @@ fn bounce_does_not_publish_when_recording_is_queued_in_the_same_frame() {
     assert!(app.bounce.is_some());
     // Model a request already enqueued before the bounce's command gate could refuse it.
     app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Record);
+    soundcraft_ui_egui::bounce::step(app, &egui::Context::default());
+    assert!(app.bounce.is_none());
+    assert!(!path.exists());
+    assert!(app.ui.status.contains("before recording"));
+    // Return to Zero turns a queued Record into RecordInto; that take cancels the bounce as well.
+    soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
+    assert!(app.bounce.is_some());
+    app.ui.status.clear();
+    app.engine.transport_requests.clear();
+    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::RecordInto(soundcraft_time::Range::new(0, 48_000)));
+    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::ReturnToZero);
     soundcraft_ui_egui::bounce::step(app, &egui::Context::default());
     assert!(app.bounce.is_none());
     assert!(!path.exists());
@@ -602,6 +626,38 @@ fn dragging_from_normalize_onto_dither_ticks_both_unless_dither_is_disabled() {
     let (_, dither, disabled) = drag_normalize_onto_dither("32f");
     assert!(disabled, "the tree says Dither is disabled at 32-bit float");
     assert!(!dither, "a disabled Dither keeps its value");
+}
+
+/// #3150: the status line names a plugin that dropped out of the bounce, and so it does for the
+/// commands that render at once.
+#[test]
+fn the_status_line_names_a_plugin_that_dropped_out_of_a_bounce() {
+    let dir = scratch("bounce-failed-plugin");
+    let mut h = harness();
+    let mut samples = vec![0.01_f32; 9_600];
+    samples[4_800..4_810].fill(3e38);
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![samples.clone(), samples] };
+    let app = h.state_mut();
+    app.engine = soundcraft_engine::Engine::default();
+    let s = app.engine.session_mut();
+    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Vox"));
+    let source = soundcraft_engine::io::add_source(s, "hot", audio, None, soundcraft_model::FileFormat::Wav);
+    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "hot", source, 0, 0, 9_600);
+    soundcraft_engine::edit::place_clip(s, track, clip);
+    app.run("mix.insert", json!({"track": track.0, "slot": 0, "plugin": "gain", "params": {"gain": 24.0}})).unwrap();
+    let says = "Gain on Vox put out invalid audio, so the rest was rendered without it.";
+
+    soundcraft_ui_egui::bounce::start(h.state_mut(), &json!({"path": dir.join("Mix.wav")}));
+    finish_bounce(&mut h);
+    let status = &h.state().ui.status;
+    assert!(status.starts_with(&format!("{says} Bounced Mix.wav (")), "{status}");
+    assert_eq!(&h.state().ui.announcement, status, "screen readers hear it");
+    for (command, params) in [("file.bounce_stems", json!({"dir": dir.join("stems")})), ("track.commit", json!({"tracks": [track.0]}))] {
+        h.state_mut().ui.say(String::new());
+        h.state_mut().run(command, params).unwrap();
+        assert_eq!((h.state().ui.status.as_str(), h.state().ui.announcement.as_str()), (says, says), "{command}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -1088,3 +1088,21 @@ fn a_dialog_that_waits_for_the_take_does_not_open_from_the_keys_it_was_given() {
     assert!(h.state().engine.transport.recording);
     assert!(h.state().ui.status.contains("record"), "the status line says why: {}", h.state().ui.status);
 }
+
+/// Cut and Clear from the keys they were given keep to the MIDI editor under the pointer, as from their own.
+#[test]
+fn given_keys_of_cut_and_clear_keep_to_the_midi_editor_under_the_pointer() {
+    for command in ["edit.cut", "edit.clear"] {
+        let mut app = demo();
+        app.run("ui.shortcut", json!({"command": command, "shortcut": "Cmd+Alt+K"})).unwrap();
+        let clip = app.engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+        app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
+        app.run("window.event_list", json!({})).unwrap();
+        let mut h = harness(app);
+        let over = h.get_by_label("Select a MIDI clip.").rect().center();
+        h.event(egui::Event::PointerMoved(over));
+        h.run_steps(2);
+        press(&mut h, CMD_ALT, Key::K);
+        assert!(h.state().engine.session().find_clip(clip).is_some(), "{command}: no MIDI clip is open, so nothing goes");
+    }
+}
