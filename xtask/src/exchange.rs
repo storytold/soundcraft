@@ -112,6 +112,21 @@ fn clips(session: &Value) -> Vec<[String; 8]> {
     rows
 }
 
+/// What an inspected session says about each clip, as it is: what tells a changed song from the same one.
+/// The rows of `clips` are for reading and round, and leave out which file a clip plays and if it is muted.
+fn clip_data(session: &Value) -> Vec<Value> {
+    const KEYS: [&str; 10] = ["name", "start", "length", "offset", "source", "muted", "fade_in", "fade_out", "gain_db", "gain_envelope"];
+    let tracks = session["tracks"].as_array().into_iter().flatten();
+    let clips = tracks.flat_map(|t| t["clips"].as_array().into_iter().flatten().map(move |c| (t, c)));
+    clips.map(|(t, c)| json!({"track": t["name"], "clip": KEYS.map(|k| c[k].clone())})).collect()
+}
+
+/// What an inspected session says about each marker, as it is: name, kind and both ends.
+fn marker_data(session: &Value) -> Vec<Value> {
+    let markers = session["markers"].as_array().into_iter().flatten();
+    markers.map(|m| json!({"name": m["name"], "kind": m["kind"], "start": m["start"], "end": m["end"]})).collect()
+}
+
 /// The markers of an inspected session, each with its place.
 fn markers(session: &Value) -> Vec<String> {
     let rate = session["sample_rate"].as_f64().unwrap_or(1.0);
@@ -168,6 +183,8 @@ fn check(r: &Runner, o: &Options) -> Result<(), String> {
     let reopened = answer(&out, "session.inspect")?;
     let (was, is) = (clips(&imported), clips(&reopened));
     let (marked, still_marked) = (markers(&imported), markers(&reopened));
+    let clips_same = was == is && clip_data(&imported) == clip_data(&reopened);
+    let markers_same = marked == still_marked && marker_data(&imported) == marker_data(&reopened);
     let sound = read_wav(&first)?;
     let same_sound = compared(&sound, &read_wav(&again)?);
 
@@ -175,13 +192,21 @@ fn check(r: &Runner, o: &Options) -> Result<(), String> {
     let mut page = format!("# {file_name} in SoundCraft {}\n\n", env!("CARGO_PKG_VERSION"));
     let _ = writeln!(page, "{} {}, {rate} Hz, {} of {} tracks.\n", std::env::consts::OS, std::env::consts::ARCH, selected.len(), tracks.len());
     let same = |same: bool| if same { "the same" } else { "different" };
-    let _ = writeln!(page, "- Clips after save and reopen: {}", same(was == is));
-    let _ = writeln!(page, "- Markers after save and reopen: {}", same(marked == still_marked));
+    let _ = writeln!(page, "- Clips after save and reopen: {}", same(clips_same));
+    let _ = writeln!(page, "- Markers after save and reopen: {}", same(markers_same));
     let _ = writeln!(page, "- Sound after save and reopen: {same_sound}");
     if let Some(from) = &o.from {
         let original = r.file("original.wav");
-        script(r, Some(from), &[bounce(&original)])?;
-        let _ = writeln!(page, "- Sound against the session it was exported from: {}", compared(&read_wav(&original)?, &sound));
+        let rendered = answer(&script(r, Some(from), &[bounce(&original)])?, "file.bounce_mix")?;
+        // With audio files missing or a plugin failed, the bounce is a WAV of the rest: not a reference.
+        let whole =
+            rendered["warning"].is_null() && ["missing_audio", "failed_plugins"].iter().all(|k| rendered[*k].as_array().is_none_or(Vec::is_empty));
+        let against = if whole {
+            compared(&read_wav(&original)?, &sound)
+        } else {
+            "not compared, that session could not be rendered whole (audio files missing or plugins that failed)".into()
+        };
+        let _ = writeln!(page, "- Sound against the session it was exported from: {against}");
     }
     page.push_str("\nTimes are minutes:seconds from the start of the song, with samples in brackets.\n");
     page.push_str(
@@ -207,16 +232,30 @@ fn check(r: &Runner, o: &Options) -> Result<(), String> {
             let _ = writeln!(page, "- {}", note.replace('\n', " "));
         }
     }
+    not_an_input(o)?;
     if let Some(dir) = o.out.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     std::fs::write(&o.out, page).map_err(|e| format!("{}: {e}", o.out.display()))?;
     println!("{}", o.out.display());
-    if was == is && marked == still_marked && same_sound == "the same" { Ok(()) } else { Err("the song isn't the same after save and reopen".into()) }
+    if clips_same && markers_same && same_sound == "the same" { Ok(()) } else { Err("the song isn't the same after save and reopen".into()) }
+}
+
+/// An error when the page would be written over the song or the session, through a link or another
+/// spelling of its path. A page that is not there yet, or that is one already, is fine.
+fn not_an_input(o: &Options) -> Result<(), String> {
+    let Ok(out) = std::fs::canonicalize(&o.out) else { return Ok(()) };
+    for input in std::iter::once(&o.song).chain(&o.from) {
+        if std::fs::canonicalize(input).is_ok_and(|i| i == out) {
+            return Err(format!("--out would replace {}", input.display()));
+        }
+    }
+    Ok(())
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let o = Options::parse(args)?;
+    not_an_input(&o)?;
     let dir = super::root().join("target/exchange");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let cli = cli(o.cli.clone())?;
@@ -252,6 +291,49 @@ mod tests {
         assert_eq!(compared(&sound, &sound), "the same");
         assert!(compared(&sound, &[vec![0.5, 0.15]]).contains("-20 dBFS"));
         assert!(compared(&sound, &[vec![0.5]]).contains("length"));
+    }
+
+    /// What the page rounds or leaves out still counts when the song is checked after reopening.
+    #[test]
+    fn a_change_the_page_does_not_show_is_seen() {
+        let song = |source: u32, gain: f64, line: f64, end: u32| {
+            json!({"sample_rate": 48_000, "sources": [{"id": 7, "channels": 2, "loaded": true}, {"id": 8, "channels": 2, "loaded": true}],
+                "tracks": [{"name": "Vox", "clips": [{"name": "Take", "source": source, "muted": true, "start": 0, "length": 100, "offset": 0,
+                    "fade_in": 0, "fade_out": 0, "gain_db": gain, "gain_envelope": [[0, line]]}]}],
+                "markers": [{"name": "Verse", "kind": "selection", "start": 10, "end": end}]})
+        };
+        let base = song(7, -6.01, -3.0, 20);
+        for (changed, what) in [(song(8, -6.01, -3.0, 20), "source"), (song(7, -6.04, -3.0, 20), "gain"), (song(7, -6.01, -2.0, 20), "gain line")] {
+            assert_eq!(clips(&base), clips(&changed), "the page can't tell: {what}");
+            assert_ne!(clip_data(&base), clip_data(&changed), "{what}");
+        }
+        assert_eq!(markers(&base), markers(&song(7, -6.01, -3.0, 30)));
+        assert_ne!(marker_data(&base), marker_data(&song(7, -6.01, -3.0, 30)), "end of a marker");
+        assert_eq!(clip_data(&base), clip_data(&song(7, -6.01, -3.0, 20)));
+    }
+
+    /// The page is not written over the song or the session, nor through a link to them.
+    #[test]
+    fn the_page_does_not_replace_an_input() {
+        let dir = std::env::temp_dir().join(format!("xtask-exchange-out-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (song, page) = (dir.join("song.md"), dir.join("page.md"));
+        std::fs::write(&song, "song").unwrap();
+        std::fs::write(&page, "page").unwrap();
+        let options = |out: &Path| Options { song: song.clone(), media: None, from: None, cli: None, out: out.to_owned() };
+        assert!(not_an_input(&options(&song)).is_err());
+        assert!(not_an_input(&options(&page)).is_ok(), "an earlier page is refreshed");
+        assert!(not_an_input(&options(&dir.join("new.md"))).is_ok(), "a page that is not there yet");
+        let mut from = options(&page);
+        from.from = Some(page.clone());
+        assert!(not_an_input(&from).is_err(), "the session");
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.md");
+            std::os::unix::fs::symlink(&song, &link).unwrap();
+            assert!(not_an_input(&options(&link)).is_err(), "a link to the song");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// People post the page. The folders in a note are those of this computer and of the one the song is from.

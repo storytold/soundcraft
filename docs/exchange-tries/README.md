@@ -39,8 +39,9 @@ cargo xtask exchange song.aaf --media <folder>     # or in this folder
 The page it writes, `target/exchange/result.md`, lists every clip with its start, length, place in its
 file, channels, fades and gain, the markers, and the notes of the import without their folder names. It also
 says if the clips, the markers and the sound are the same after saving and opening again, and fails if they
-aren't. It doesn't change the song, your settings or your sessions. Whether the song sounds right is still
-for your ears.
+aren't. It compares what SoundCraft imported with what it opened again, not with your song: check the clip
+table against what you wrote down. It doesn't change the song, your settings or your sessions, and refuses
+a page name that is the song or the session. Whether the song sounds right is still for your ears.
 
 ## From SoundCraft to the other program
 
@@ -51,7 +52,8 @@ for your ears.
 2. Open it in the other program, compare and listen.
 3. Before you blame the other program, check that our file is good:
    `cargo xtask exchange song.aaf --from song.scraft` also compares its sound with the session it came from.
-   The result is on the page. A difference there doesn't make the command fail.
+   The result is on the page. A difference there doesn't make the command fail. When that session has audio
+   files missing or plugins that failed, the page says it was not compared.
 
 ## Write it down
 
