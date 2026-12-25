@@ -287,8 +287,8 @@ pub fn loudness_weight(sp: Speaker) -> f32 {
 }
 
 /// Whether an offline render processes `t` on the thread that drives it, the main thread, because a
-/// hosted plugin on it gets a knob change: from a lane or a MIDI controller, or its start values in
-/// the `first` block. Some plugins pass a change they get on any other thread on to the main
+/// hosted plugin on it gets a knob change: from a lane with points on a track whose automation mode
+/// reads, from a MIDI controller, or its start values in the `first` block. Some plugins pass a change they get on any other thread on to the main
 /// thread's message loop. That loop stands still while a command bounces, and runs only now and
 /// then behind the Bounce dialog, so the change came late or never.
 fn moves_hosted_knobs(t: &Track, first: bool) -> bool {
@@ -297,10 +297,16 @@ fn moves_hosted_knobs(t: &Track, first: bool) -> bool {
     if first && (instrument || t.mixer.inserts.iter().flatten().any(hosted)) {
         return true;
     }
-    let lane = |l: &soundcraft_model::AutomationLane| match l.param {
-        AutoParam::Plugin { slot: INSTRUMENT_AUTO_SLOT, .. } => instrument,
-        AutoParam::Plugin { slot, .. } => t.mixer.inserts.get(usize::from(slot)).and_then(Option::as_ref).is_some_and(hosted),
-        _ => false,
+    // The engine drives a plugin lane only when it has points and the track's automation mode reads.
+    let reads = t.mixer.automation_mode.reads();
+    let lane = |l: &soundcraft_model::AutomationLane| {
+        reads
+            && !l.points.is_empty()
+            && match l.param {
+                AutoParam::Plugin { slot: INSTRUMENT_AUTO_SLOT, .. } => instrument,
+                AutoParam::Plugin { slot, .. } => t.mixer.inserts.get(usize::from(slot)).and_then(Option::as_ref).is_some_and(hosted),
+                _ => false,
+            }
     };
     let controllers = |c: &Clip| matches!(&c.content, ClipContent::Midi { sequence } if !sequence.ctrls.is_empty());
     t.automation.iter().any(lane) || instrument && t.clips().iter().any(controllers)
