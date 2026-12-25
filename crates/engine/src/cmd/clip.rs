@@ -226,10 +226,8 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
         let key = |k: &str| format!("elastic.{}.{k}", id.0);
         let orig = warp_original(s, *id);
         let mut base = c.clone();
-        if let Some((src, off, len)) = orig {
-            base.content = soundcraft_model::ClipContent::Audio { source: src, offset: off };
-            base.length = len.max(1);
-            base.stretch = 1.0;
+        if let Some(orig) = orig {
+            orig.put_back(&mut base);
         }
         if elastic.is_none() || !base.is_audio() {
             if let Some(cm) = s.find_clip_mut(*id) {
@@ -248,6 +246,7 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
             s.edit.values.insert(key("src"), source.0 as f64);
             s.edit.values.insert(key("off"), offset as f64);
             s.edit.values.insert(key("len"), base.length as f64);
+            s.edit.values.insert(key("stretch"), base.stretch);
         }
         s.edit.values.insert(key("ratio"), ratio);
         let mut nc = base;
@@ -274,7 +273,7 @@ fn refuse_covered_clips(s: &soundcraft_model::Session, ids: &[ClipId], ratio: f6
     }
     let stretch = |id: &ClipId| {
         let (track, c) = s.find_clip(*id)?;
-        let (source, len) = warp_original(s, *id).map_or((c.source(), c.length), |(src, _, len)| (Some(src), len.max(1)));
+        let (source, len) = warp_original(s, *id).map_or((c.source(), c.length), |orig| (Some(orig.source), orig.length));
         let elastic = s.track(track)?.elastic.as_deref().is_some_and(|a| a != "varispeed");
         let rendered = elastic && source.is_some_and(|src| s.pool.get(src).is_some());
         let len = if rendered { soundcraft_time::to_samples(len as f64 * ratio).max(1) } else { c.length };
@@ -302,32 +301,51 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
         let orig = warp_original(s, *id);
         if let Some(c) = s.find_clip_mut(*id) {
             c.stretch = 1.0;
-            if let Some((src, off, len)) = orig {
-                c.content = soundcraft_model::ClipContent::Audio { source: src, offset: off };
-                c.length = len.max(1);
+            if let Some(orig) = orig {
+                orig.put_back(c);
                 c.clamp_fades();
                 n += 1;
             }
         }
-        for k in ["src", "off", "len", "ratio"] {
+        for k in ["src", "off", "len", "stretch", "ratio"] {
             s.edit.values.remove(&key(k));
         }
     }
     Ok(json!({"restored": n}))
 }
 
+/// What a clip played before its first warp.
+#[derive(Clone, Copy)]
+pub(super) struct WarpOriginal {
+    pub(super) source: soundcraft_model::SourceId,
+    offset: Samples,
+    length: Samples,
+    /// How much Conform to Tempo had stretched the clip by then: `length` holds `length / stretch` samples of the file.
+    stretch: f64,
+}
+
+impl WarpOriginal {
+    fn put_back(self, c: &mut soundcraft_model::Clip) {
+        c.content = soundcraft_model::ClipContent::Audio { source: self.source, offset: self.offset };
+        c.length = self.length;
+        c.stretch = self.stretch;
+    }
+}
+
 /// The audio a warped clip was rendered from, while that file is still in the session.
-pub(super) fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Option<(soundcraft_model::SourceId, Samples, Samples)> {
+pub(super) fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Option<WarpOriginal> {
     let v = |k: &str| s.edit.values.get(&format!("elastic.{}.{k}", id.0)).copied();
-    let src = soundcraft_model::SourceId(v("src")? as u64);
-    s.source(src)?;
-    Some((src, v("off")? as i64, v("len")? as i64))
+    let source = soundcraft_model::SourceId(v("src")? as u64);
+    s.source(source)?;
+    // Sessions saved before the stretch was recorded don't have it.
+    let stretch = v("stretch").filter(|x| x.is_finite() && *x > 0.0).unwrap_or(1.0);
+    Some(WarpOriginal { source, offset: v("off")? as i64, length: (v("len")? as i64).max(1), stretch })
 }
 
 /// The ratio `clip.elastic_properties` would be given to leave clip `id` as fast as it is, within the range the command
 /// takes. As long too, unless a warped clip was trimmed, split or fitted since: the command renders all of the audio
-/// before the warp. Neither is certain for a clip conformed to the tempo before its first warp: the warp doesn't record
-/// that stretch, and Conform to Tempo goes on from the length it had then. None when it isn't an audio clip.
+/// before the warp. Neither is certain for a clip conformed to the tempo both before and after its first warp: Conform to
+/// Tempo goes on from the length it recorded the first time. None when it isn't an audio clip.
 pub fn elastic_ratio(s: &soundcraft_model::Session, id: ClipId) -> Option<f64> {
     let (t, c) = s.find_clip(id).filter(|(_, c)| c.is_audio())?;
     let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
@@ -777,6 +795,65 @@ mod tests {
             assert_eq!(shape(&e).0, length, "{algorithm} after {before:?}: {ratio}");
             // On the Elastic Audio track the stretch is in the rendered audio.
             assert_eq!(shape(&e).1, if algorithm == "none" { stretch } else { 1.0 }, "{algorithm} after {before:?}: {ratio}");
+        }
+    }
+
+    /// A clip conformed from 60 to the session's 120 BPM, half its length, with its tone in the second half only.
+    fn conformed_clip() -> (crate::Engine, TrackId, ClipId) {
+        let (mut e, t, cid) = elastic_clip(20_000, 10_000, 20_000);
+        e.execute("clip.conform_to_tempo", &json!({"clips": [cid], "source_bpm": 60.0})).unwrap();
+        (e, t, cid)
+    }
+
+    /// The loudest sample in the first and in the second half of the clip.
+    fn half_peaks(e: &crate::Engine, t: TrackId, cid: ClipId) -> [f32; 2] {
+        let range = e.session().find_clip(cid).unwrap().1.range();
+        let mid = range.start + range.len() / 2;
+        let peak = |a, b| {
+            soundcraft_mix::render_clips(e.session(), t, soundcraft_time::Range::new(a, b)).iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()))
+        };
+        // Clear of the middle, where the stretched tone may start a little early.
+        [peak(range.start, mid - range.len() / 10), peak(mid + range.len() / 10, range.end)]
+    }
+
+    /// Every warp of a conformed clip plays all of what the clip played, not only the first one, and Remove Warp gives it
+    /// back conformed.
+    #[test]
+    fn a_conformed_clip_keeps_all_its_audio_when_warped_again() {
+        let (mut e, t, cid) = conformed_clip();
+        let whole = |e: &crate::Engine, what: &str| {
+            let [first, second] = half_peaks(e, t, cid);
+            assert!(first < 0.05 && second > 0.3, "{what}: {first} then {second}");
+        };
+        let before = e.session().find_clip(cid).unwrap().1.clone();
+        whole(&e, "conformed");
+        for ratio in [1.0, 1.5, 1.5, 0.8, 1.0] {
+            e.execute("clip.elastic_properties", &json!({"clips": [cid], "ratio": ratio})).unwrap();
+            let length = e.session().find_clip(cid).unwrap().1.length;
+            assert_eq!(length, soundcraft_time::to_samples(before.length as f64 * ratio), "ratio {ratio}");
+            assert_eq!(super::elastic_ratio(e.session(), cid), Some(ratio));
+            whole(&e, &format!("ratio {ratio}"));
+        }
+        e.execute("clip.remove_warp", &json!({"clips": [cid]})).unwrap();
+        let after = e.session().find_clip(cid).unwrap().1.clone();
+        assert_eq!((&after.content, after.length, after.stretch), (&before.content, before.length, before.stretch));
+        assert!(!e.session().edit.values.keys().any(|k| k.starts_with(&format!("elastic.{}.", cid.0))));
+    }
+
+    /// Without the recorded stretch, as saved by older versions, a warped clip is taken as before.
+    #[test]
+    fn a_warped_clip_without_a_recorded_stretch_warps_and_unwarps_as_before() {
+        for saved in [None, Some(0.0), Some(f64::NAN)] {
+            let (mut e, _, cid) = conformed_clip();
+            e.execute("clip.elastic_properties", &json!({"clips": [cid], "ratio": 1.5})).unwrap();
+            let key = format!("elastic.{}.stretch", cid.0);
+            e.session_mut().edit.values.remove(&key).unwrap();
+            e.session_mut().edit.values.extend(saved.map(|x| (key, x)));
+            e.execute("clip.elastic_properties", &json!({"clips": [cid], "ratio": 2.0})).unwrap();
+            assert_eq!(e.session().find_clip(cid).unwrap().1.length, 20_000);
+            e.execute("clip.remove_warp", &json!({"clips": [cid]})).unwrap();
+            let c = e.session().find_clip(cid).unwrap().1;
+            assert_eq!((c.length, c.stretch), (10_000, 1.0), "{saved:?}");
         }
     }
 

@@ -206,6 +206,13 @@ pub enum TransportRequest {
         note: Option<u8>,
         velocity: u8,
     },
+    /// Play this file, which is not in the session, from second `at` of it on, past the session's mix
+    /// ([`Engine::take_preview`] has it open). See `file.preview_audio`.
+    Preview {
+        path: String,
+        at: f64,
+    },
+    PreviewStop,
 }
 
 impl TransportRequest {
@@ -669,6 +676,12 @@ pub struct Engine {
     /// clock. The window sets it; the CLI, headless MCP and tests leave it false, and
     /// `midi.audition` then says that nothing was sent.
     pub live_audio: bool,
+    /// That output has stopped asking for audio, and has not asked since: `file.preview_audio` then
+    /// says that nothing was sent. The window sets it.
+    pub output_stalled: bool,
+    /// The file `file.preview_audio` opened, for the host to play.
+    #[cfg(not(target_arch = "wasm32"))]
+    preview: Option<io::PreviewSource>,
     /// Document revision at the last stopped Main Counter step that kept its Edit range.
     stopped_step_revision: Option<u64>,
     /// Command journal (id, params) for macro recording / agents. Ring buffer: capped at
@@ -917,6 +930,9 @@ impl Engine {
             transport_requests: Vec::new(),
             transport: TransportStatus::default(),
             live_audio: false,
+            output_stalled: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            preview: None,
             stopped_step_revision: None,
             journal: std::collections::VecDeque::new(),
             path: None,
@@ -1044,6 +1060,13 @@ impl Engine {
         self.imports.push(d);
         let extra = self.imports.len().saturating_sub(MAX_OFFERED_IMPORTS);
         self.imports.drain(..extra);
+    }
+
+    /// The file the last [`TransportRequest::Preview`] is about, as `file.preview_audio`
+    /// left it under the rules in force for whoever asked.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_preview(&mut self) -> Option<io::PreviewSource> {
+        self.preview.take()
     }
 
     /// Hands over a search of the Media Folders run off the UI thread: the next `media.refresh`
@@ -1925,7 +1948,10 @@ impl Engine {
                 // even when the document and its selection did not change.
                 if (id == "edit.select" && (params.get("start").is_some() || params.get("clips").is_some()))
                     || (self.transport_requests.len() != side_effects.2.len()
-                        && !matches!(id, "transport.rewind" | "transport.fast_forward" | "midi.audition"))
+                        && !matches!(
+                            id,
+                            "transport.rewind" | "transport.fast_forward" | "midi.audition" | "file.preview_audio" | "file.preview_stop"
+                        ))
                 {
                     self.stopped_step_revision = None;
                 }
@@ -2470,7 +2496,7 @@ mod merge_tests {
         e.execute("mix.volume", &json!({"track": t.0, "db": -1.0})).unwrap();
         assert!(e.undo());
         assert!(e.can_redo());
-        e.execute_merged("session.new", &json!({}), "new").unwrap();
+        e.execute_merged("session.new", &json!({"replace": true}), "new").unwrap();
         assert!(!e.can_redo(), "Redo holds a document of the old session");
         assert!(!e.cancel_merge("new"));
     }

@@ -8,6 +8,7 @@ use crate::widgets::{
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
+use soundcraft_engine::cmd::INSERT_SECTIONS;
 use soundcraft_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
 pub(crate) mod drop_notice;
@@ -84,7 +85,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         if ui.ctx().viewport_id() == id {
             finish_bypass_gesture(app, &ui.ctx().clone());
         }
-        crate::app::status_live_region(ui, &app.ui, true);
+        crate::app::status_live_region(ui, &mut app.ui, true);
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             separate_closed(app);
         }
@@ -505,9 +506,10 @@ fn panner_speakers(fmt: ChannelFormat) -> Vec<PannerSpeaker> {
 
 /// Pro Tools' names for sections in narrow strips, and in any strip too narrow for the full ones.
 fn short_label(text: &str) -> &str {
+    if let Some(section) = INSERT_SECTIONS.iter().find(|s| s.title == text) {
+        return section.short_title;
+    }
     match text {
-        "INSERTS A-E" => "I A-E",
-        "INSERTS F-J" => "I F-J",
         "SENDS A-E" => "S A-E",
         "SENDS F-J" => "S F-J",
         "INSTRUMENT" => "INST",
@@ -838,12 +840,8 @@ pub(crate) fn midi_instrument_insert_name(track: &Track) -> Option<String> {
 fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, narrow, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
-    for (key, title, off, is_send) in [
-        ("inserts_ae", "INSERTS A-E", 0usize, false),
-        ("inserts_fj", "INSERTS F-J", 5, false),
-        ("sends_ae", "SENDS A-E", 0, true),
-        ("sends_fj", "SENDS F-J", 5, true),
-    ] {
+    let inserts = INSERT_SECTIONS.iter().map(|s| (s.id, s.title, s.first, false));
+    for (key, title, off, is_send) in inserts.chain([("sends_ae", "SENDS A-E", 0, true), ("sends_fj", "SENDS F-J", 5, true)]) {
         if !cx.shows(key) {
             continue;
         }
@@ -1827,7 +1825,7 @@ mod tests {
         assert!(app.run("session.open", json!({"path": ""})).is_err());
         assert!(app.stopped_volume_overrides.contains(&id));
 
-        app.run("session.new", json!({})).unwrap();
+        app.run("session.new", json!({"replace": true})).unwrap();
         let new_id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("New"));
         assert_eq!(id, new_id, "exercise a track ID reused by the new session");
         let track = app.engine.session_mut().track_mut(new_id).unwrap();

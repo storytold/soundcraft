@@ -537,7 +537,7 @@ fn merge_events(host: &mut Clip, pasted: &soundcraft_midi::Sequence, paste_tick:
     }));
     sequence.ctrls.extend(pasted.ctrls.iter().filter_map(|c| Some(soundcraft_midi::CtrlEvent { tick: here(c.tick)?, ..*c })));
     sequence.sysex.extend(pasted.sysex.iter().filter_map(|e| Some(soundcraft_midi::SysExEvent { tick: here(e.tick)?, ..e.clone() })));
-    sequence.sort();
+    super::midi::sort_tracked(sequence);
 }
 
 /// The first tick that plays at or after `at`. The nearest tick can play just before it.
@@ -1040,7 +1040,10 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let mut n = 0;
     for t in &tracks {
+        let Some(stage) = s.track(*t).map(|tr| super::mix::FaderStage::new(s, tr)) else { continue };
         let Some(tr) = s.track_mut(*t) else { continue };
+        let mut all: Vec<&mut Clip> = tr.playlist_mut().map(|pl| pl.clips.iter_mut().collect()).unwrap_or_default();
+        let kept = super::mix::share_gain_in_overlaps(&mut all, Range::new(Samples::MIN, Samples::MAX), &stage);
         // Every audio clip anchors the lane at its own level, so unity clips outside the
         // boosted ones don't inherit the value the lane holds before/after its end points.
         let audio: Vec<Clip> = tr.clips().iter().filter(|c| c.is_audio()).cloned().collect();
@@ -1090,6 +1093,7 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
                 n += 1;
             }
         }
+        super::mix::keep_gain_in_overlaps(tr, kept);
     }
     Ok(json!({"clips": n}))
 }
@@ -1120,9 +1124,10 @@ fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glid
     let (lo, hi, _) = param.range();
     let l = tr.lane_mut(param);
     let before = l.value_at(r.start - 1, cur);
-    let after = l.value_at(r.end, cur);
     let from = l.value_at(r.start, cur);
     if glide {
+        // The curve goes on as it was right after the ramp, which ends on the sample at `end`: a ramp from before does too.
+        let after = l.value_at(r.end.saturating_add(1), cur);
         l.clear_range(r.start, r.end.saturating_add(2));
         if r.start > 0 {
             l.set_point(r.start - 1, before);
@@ -1132,6 +1137,7 @@ fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glid
         l.set_point(r.end.saturating_add(1), after);
     } else {
         let delta = cur - from;
+        let after = l.value_at(r.end, cur);
         let last = l.value_at(r.end - 1, cur);
         if r.start > 0 {
             l.set_point(r.start - 1, before);
@@ -1445,7 +1451,7 @@ mod tests {
     #[test]
     fn coalesce_clip_gain_follows_the_curve_of_a_crossfade_between_gain_lines() {
         // The clips overlap from 3000 to 4096. One falls from +6 dB to 0 over it, the other rises from 0 to +6 dB,
-        // so both are at +3 dB halfway and the volume line must not go straight from +6 dB to +6 dB.
+        // so both are at +3 dB halfway. Each keeps its own level at every point.
         let (mut e, t, ids) = session_with_clips(&[(0, 4096), (10_000, 4096)]);
         for c in &mut e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips {
             if c.id == ids[1] {
@@ -1457,9 +1463,12 @@ mod tests {
         }
         e.execute("edit.automation_coalesce_clip_gain_to_volume", &json!({})).unwrap();
         let tr = e.session().track(t).unwrap();
-        let level = |at| volume_at(tr.lane(&AutoParam::Volume), tr.mixer.volume_db, at) - tr.mixer.volume_db;
-        for (at, want) in [(3000, 6.0), (3274, 3.75), (3548, 3.0), (3822, 3.75), (4096, 6.0)] {
-            assert!((level(at) - want).abs() < 0.02, "at {at}: {} instead of {want}", level(at));
+        // The volume line and what each clip keeps as its own gain make its level.
+        let level = |c: &Clip, at| volume_at(tr.lane(&AutoParam::Volume), tr.mixer.volume_db, at) - tr.mixer.volume_db + clip_db(c, at - c.start);
+        for (at, first, second) in [(3000, 6.0, 0.0), (3274, 4.5, 1.5), (3548, 3.0, 3.0), (3822, 1.5, 4.5), (4095, 0.0, 6.0)] {
+            for (c, want) in tr.clips().iter().zip([first, second]) {
+                assert!((level(c, at) - want).abs() < 0.02, "at {at}: {} instead of {want}", level(c, at));
+            }
         }
     }
 
@@ -1545,6 +1554,30 @@ mod tests {
             _ => 0,
         };
         assert_eq!(after, before + copied);
+    }
+
+    /// The automation after the selection stays as it was, also when a glide ended there before, or when a breakpoint
+    /// comes right after the selection.
+    #[test]
+    fn a_glide_leaves_the_automation_after_the_selection_alone() {
+        for next in [None, Some((301, -20.0))] {
+            let (mut e, t, _) = session_with_clips(&[(0, 1000)]);
+            for (at, value) in [(0, -10.0), (900, -4.0)].into_iter().chain(next) {
+                e.execute("automation.set_point", &json!({"track": t.0, "at": at, "value": value})).unwrap();
+            }
+            let values = |e: &Engine, from, to| {
+                let lane = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap();
+                (from..to).map(|at| lane.value_at(at, 0.0)).collect::<Vec<f32>>()
+            };
+            let before = values(&e, 301, 1000);
+            for db in [0.0, -40.0] {
+                e.execute("mix.volume", &json!({"track": t.0, "db": db})).unwrap();
+                e.execute("edit.automation_glide_to_all", &json!({"start": 100, "end": 300})).unwrap();
+                assert_eq!(values(&e, 300, 301), [db], "the glide ends at the current value");
+                let after = values(&e, 301, 1000);
+                assert!(after.iter().zip(&before).all(|(a, b)| (a - b).abs() < 1e-3), "a glide to {db} dB, with {next:?}: {:?}", &after[..3]);
+            }
+        }
     }
 
     #[test]

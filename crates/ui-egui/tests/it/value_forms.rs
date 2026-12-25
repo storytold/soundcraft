@@ -497,7 +497,7 @@ fn elastic_properties_stays_open_when_the_longer_clips_would_cover_each_other() 
 fn elastic_properties_takes_the_reason_for_a_refused_ratio_with_it_however_it_closes() {
     let ways: [(&str, fn(&mut SoundApp)); 3] = [
         ("Undo", |app| drop(app.run("edit.undo", json!({})).unwrap())),
-        ("a new session", |app| drop(app.run("session.new", json!({})).unwrap())),
+        ("a new session", |app| drop(app.run("session.new", json!({"replace": true})).unwrap())),
         ("another dialog", |app| menus::invoke_menu(app, "clip.rename", "Clip > Rename...")),
     ];
     for (name, close) in ways {
