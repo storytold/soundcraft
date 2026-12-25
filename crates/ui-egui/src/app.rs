@@ -51,6 +51,7 @@ impl SoundApp {
             selection_cued: false,
             record_selection: None,
             recorder_failed: false,
+            stop_note: Vec::new(),
             output_wait_said: false,
             presses_after_panels: Vec::new(),
             before_first_frame: true,
