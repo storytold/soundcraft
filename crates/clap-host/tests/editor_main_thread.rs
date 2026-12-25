@@ -81,6 +81,19 @@ fn main() {
     assert_eq!(ed.idle(), vec![("7".to_string(), 0.25)]);
     assert!((ed.param("7").unwrap_or(-1.0) - 0.25).abs() < 1e-6, "the live value follows the edit");
     assert!(ed.idle().is_empty(), "drained");
+    // The fixture asks to be shown from inside its own `show`, and edits the gain each time it is shown.
+    block(&mut p);
+    assert!(ed.idle().is_empty(), "shown once, not again at every idle");
+    // At full gain the fixture declines to be hidden, which could mean it is hidden already: the click
+    // gets a fresh editor, shown once (the fixture refuses a second `show` on the same one).
+    p.set_param("7", 2.0);
+    block(&mut p);
+    ed.open().expect("a fresh editor");
+    block(&mut p);
+    assert!(ed.is_open());
+    assert_eq!(ed.idle(), vec![("7".to_string(), 0.25)], "shown once on the fresh editor");
+    p.set_param("7", 0.25);
+    block(&mut p);
     ed.close();
     assert!(!ed.is_open());
     // Through the Plugin trait as well.

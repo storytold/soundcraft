@@ -33,14 +33,20 @@ impl Stamp {
     }
 }
 
+/// How many times as long as a failed read took passes, at least, before it is tried again.
+const REST_AFTER_FAILURE: u32 = 20;
+
 /// Something read from a file.
-pub(super) trait FromFile: Clone + Send + 'static {
+pub(super) trait FromFile: Clone + PartialEq + Send + 'static {
     /// The name of the thread that reads it.
     const THREAD: &'static str;
     /// Reads the file at `path`, which has `stamp`, giving up once `wanted` says no.
     fn read(path: &Path, stamp: Option<Stamp>, wanted: impl Fn() -> bool + Send + Sync + 'static) -> Self;
     /// The stamp the file had.
     fn stamp(&self) -> Option<Stamp>;
+    /// Whether the read failed. What kept it from succeeding may pass without the file changing
+    /// (another program's lock, a permission), so it is read again with a later listing.
+    fn failed(&self) -> bool;
 }
 
 struct State<T> {
@@ -53,6 +59,8 @@ struct State<T> {
     stamps: HashMap<PathBuf, Option<Stamp>>,
     /// What was read, and in which listing of the folder it was last looked at.
     known: HashMap<PathBuf, (T, u64)>,
+    /// When a file whose read failed may be tried again.
+    retry: HashMap<PathBuf, Instant>,
     listing: u64,
     /// Counts what came in that wasn't known before.
     version: u64,
@@ -85,6 +93,7 @@ impl<T> Default for Shared<T> {
             dated: VecDeque::new(),
             stamps: HashMap::new(),
             known: HashMap::new(),
+            retry: HashMap::new(),
             listing: 0,
             version: 0,
             running: false,
@@ -132,6 +141,15 @@ impl<T: FromFile> Reader<T> {
             *self = Reader { dir: dir.to_owned(), roots: roots.clone(), threads: Arc::clone(&self.threads), shared: Arc::default() };
         }
         other
+    }
+
+    /// Reads on for someone who may read more, as `roots` say. What is known stays, but for the
+    /// files that could not be looked at before.
+    pub fn hand_over(&mut self, roots: &Roots) {
+        self.roots.clone_from(roots);
+        let mut s = self.shared.state();
+        s.known.retain(|_, (d, _)| d.stamp().is_some());
+        s.stamps.retain(|_, stamp| stamp.is_some());
     }
 
     /// Gives up what is being read, until a folder is shown again.
@@ -216,7 +234,7 @@ fn work<T: FromFile>(shared: &Arc<Shared<T>>, ctx: &egui::Context) {
             show();
             continue;
         }
-        let (path, before, listing) = {
+        let (path, before, due, listing) = {
             let mut s = shared.state();
             let job = if shared.left.load(Ordering::Relaxed) { None } else { s.jobs.pop_front().or_else(|| s.unknown()) };
             let Some(path) = job else {
@@ -224,17 +242,25 @@ fn work<T: FromFile>(shared: &Arc<Shared<T>>, ctx: &egui::Context) {
                 break;
             };
             let before = s.known.get(&path).map(|(d, _)| d.clone());
-            (path, before, s.listing)
+            let due = s.retry.get(&path).is_none_or(|at| Instant::now() >= *at);
+            (path, before, due, s.listing)
         };
         let stamp = Stamp::of(&path);
-        let (found, news) = match before {
-            Some(d) if d.stamp() == stamp && stamp.is_some() => (d, false),
-            _ => {
+        let (found, news, retry) = match before {
+            Some(d) if d.stamp() == stamp && stamp.is_some() && !(d.failed() && due) => (d, false, None),
+            before => {
                 let asked = Arc::clone(shared);
-                (T::read(&path, stamp, move || !asked.left.load(Ordering::Relaxed)), true)
+                let began = Instant::now();
+                let found = T::read(&path, stamp, move || !asked.left.load(Ordering::Relaxed));
+                let retry = found.failed().then(|| Instant::now() + began.elapsed() * REST_AFTER_FAILURE);
+                let news = before.as_ref() != Some(&found);
+                (found, news, retry)
             }
         };
         let mut s = shared.state();
+        if let Some(at) = retry {
+            s.retry.insert(path.clone(), at);
+        }
         s.known.insert(path, (found, listing));
         s.version += u64::from(news);
         drop(s);
@@ -321,9 +347,105 @@ mod tests {
         std::fs::write(&broken, "not audio").unwrap();
         // (larger than is looked into; most of it takes no room on the disk)
         std::fs::OpenOptions::new().write(true).open(&broken).unwrap().set_len(super::super::WHOLE + 1).unwrap();
+        // As large, with a header that is wrong in itself: it declares no channels.
+        let headless = dir.path().join("Empty.wav");
+        let mut bytes = wav(1, 1);
+        let fmt = bytes.windows(4).position(|w| w == b"fmt ").unwrap();
+        bytes[fmt + 10..fmt + 12].fill(0);
+        std::fs::write(&headless, bytes).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&headless).unwrap().set_len(super::super::WHOLE + 1).unwrap();
         let read = |path: &Path| Details::read(path, Stamp::of(path), || true);
         assert_eq!(read(&movie).trouble, None);
         assert!(read(&broken).trouble.is_some());
+        assert!(read(&headless).trouble.is_some());
+    }
+
+    /// As when another program held it: the file is as it was, and can be read now.
+    #[test]
+    fn a_read_that_failed_is_tried_again_with_the_next_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Take.wav");
+        let good = wav(1, 1);
+        let mut bad = good.clone();
+        bad[..4].fill(0);
+        let written = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let write = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(written).unwrap();
+        };
+        write(&bad);
+        let (mut reader, ctx) = (Reader::<Details>::default(), egui::Context::default());
+        reader.show("a", &None);
+        let ask = |reader: &Reader<Details>| reader.want(std::iter::once(path.as_path()), &ctx);
+        ask(&reader);
+        until("the details never came", || reader.get(&path).is_some());
+        assert!(reader.get(&path).unwrap().trouble.is_some());
+        write(&good);
+        // (not before it has rested, which is as long as the failure took)
+        until("it was not read again", || {
+            reader.listed_again();
+            ask(&reader);
+            reader.get(&path).is_some_and(|d| d.trouble.is_none() && d.length == Some(1.0))
+        });
+    }
+
+    /// An agent opens the window, or uses it, on a folder the person turned to.
+    #[test]
+    fn an_agent_that_opens_or_uses_the_window_reads_only_what_it_may() {
+        let (dir, allowed) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let path = dir.path().join("Take.wav");
+        std::fs::write(&path, wav(2, 2)).unwrap();
+        let agent = file_access::AutomationRoots::new(&[allowed.path()], &[]).unwrap();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.ui.show_workspace = true;
+        app.ui.workspace_dir = dir.path().to_str().unwrap().to_owned();
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(egui::vec2(1600.0, 1000.0))
+            .build_ui_state(
+                |ui, app: &mut crate::SoundApp| {
+                    let ctx = ui.ctx().clone();
+                    app.logic(&ctx);
+                    app.ui(ui);
+                },
+                app,
+            );
+        let read = |h: &mut egui_kittest::Harness<'_, crate::SoundApp>, length: Option<f64>| {
+            for _ in 0..500 {
+                h.run_steps(1);
+                if h.state().workspace.details.get(&path).is_some_and(|d| d.length == length) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("never read as {length:?}: {:?}", h.state().workspace.details.get(&path));
+        };
+        read(&mut h, Some(2.0));
+        // Closed and opened again by the agent.
+        file_access::confine(agent.as_ref(), || {
+            h.state_mut().run("window.workspace_close", serde_json::json!({})).unwrap();
+            h.state_mut().run("window.workspace", serde_json::json!({})).unwrap();
+        });
+        read(&mut h, None);
+        // The person scrolls there, and then the agent does, by input it sends.
+        let over = {
+            use egui_kittest::kittest::Queryable;
+            h.get_by_label("Take.wav").rect().center()
+        };
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.event(egui::Event::PointerMoved(over));
+        h.event(wheel.clone());
+        read(&mut h, Some(2.0));
+        h.state_mut().agent_input_roots = agent.clone();
+        h.event(wheel);
+        h.run_steps(1);
+        read(&mut h, None);
     }
 
     #[test]

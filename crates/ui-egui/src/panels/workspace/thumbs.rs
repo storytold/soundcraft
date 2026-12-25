@@ -17,9 +17,11 @@ const AT_SPOT: u64 = 2048;
 const ENOUGH: u64 = 48_000 * 60 * 10;
 
 /// The lowest and highest level in each part of a file, from -127 to 127.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Thumb {
     stamp: Option<Stamp>,
+    /// It couldn't be read, which may pass.
+    failed: bool,
     pub peaks: Arc<[(i8, i8)]>,
 }
 
@@ -29,30 +31,40 @@ impl FromFile for Thumb {
     fn read(path: &Path, stamp: Option<Stamp>, wanted: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         // A file that can't be read has no waveform, also when it makes the decoder panic: its line
         // says why it can't be read. One kept online isn't downloaded for it.
-        let peaks = if super::is_audio(path) && !stamp.is_some_and(|s| s.online) {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(path, wanted))).ok().and_then(Result::ok).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        Thumb { stamp, peaks: peaks.into() }
+        // (one outside an agent's folders is left alone when the agent chose the folder)
+        let may_read = soundcraft_engine::file_access::check_read(path).is_ok();
+        if !super::is_audio(path) || stamp.is_some_and(|s| s.online) || !may_read {
+            return Thumb { stamp, ..Thumb::default() };
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(path, wanted))) {
+            Ok(Ok(peaks)) => Thumb { stamp, failed: false, peaks: peaks.into() },
+            // Found to be kept online only when it was to be opened: it has gone since `stamp` was taken.
+            Ok(Err(e)) if super::left_online(&e) => Thumb { stamp: stamp.map(|s| Stamp { online: true, ..s }), ..Thumb::default() },
+            Ok(Err(e)) => Thumb { stamp, failed: !super::sound_file(&e), ..Thumb::default() },
+            Err(_) => Thumb { stamp, failed: true, ..Thumb::default() },
+        }
     }
 
     fn stamp(&self) -> Option<Stamp> {
         self.stamp
+    }
+
+    fn failed(&self) -> bool {
+        self.failed
     }
 }
 
 fn read(path: &Path, wanted: impl Fn() -> bool + Send + Sync + 'static) -> Result<Vec<(i8, i8)>, String> {
     let wanted = Arc::new(wanted);
     let asked = Arc::clone(&wanted);
-    let mut dec = super::decoder(path, super::WHOLE, move || asked())?;
+    let mut dec = super::decoder(path, super::WHOLE, false, move || asked())?;
     let total = dec.length_known().then(|| dec.info().frames);
     let small = |level: f32| (level.clamp(-1.0, 1.0) * 127.0) as i8;
     let mut out = Vec::with_capacity(SPOTS);
     if let Some(total) = total.filter(|n| *n > WHOLE_FRAMES) {
         for i in 0..SPOTS as u64 {
             if !wanted() {
-                return Err("not wanted any more".into());
+                return Ok(Vec::new());
             }
             dec.seek(total / SPOTS as u64 * i).map_err(|e| e.to_string())?;
             let (mut lo, mut hi, mut left) = (0.0f32, 0.0f32, AT_SPOT as usize);
@@ -73,7 +85,7 @@ fn read(path: &Path, wanted: impl Fn() -> bool + Send + Sync + 'static) -> Resul
     while let Some(block) = dec.next_block().map_err(|e| e.to_string())? {
         peaks.push(&block.channels);
         if !wanted() || peaks.frames > ENOUGH {
-            return Err("too long, or not wanted any more".into());
+            return Ok(Vec::new());
         }
     }
     peaks.finish();
@@ -106,7 +118,8 @@ mod tests {
             assert!(Thumb::read(&path, Some(away), || true).peaks.is_empty(), "a file kept online is not downloaded");
         }
         std::fs::write(dir.path().join("bad.wav"), "RIFF").unwrap();
-        assert!(Thumb::read(&dir.path().join("bad.wav"), None, || true).peaks.is_empty());
+        let bad = Thumb::read(&dir.path().join("bad.wav"), None, || true);
+        assert!(bad.peaks.is_empty() && bad.failed(), "it is read again later");
     }
 
     /// Hits of a tenth of a second, as in a recording of footsteps or doors.

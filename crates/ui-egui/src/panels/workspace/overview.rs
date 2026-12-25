@@ -113,6 +113,8 @@ pub(super) struct Overview {
     listed: Option<Stamp>,
     /// It was fetched, or tried, for the preview that plays: once for each.
     fetched: bool,
+    /// The list could not read the file when last asked.
+    troubled: bool,
     /// Held by each thread for as long as it runs.
     threads: Arc<()>,
     shared: Arc<Shared>,
@@ -126,13 +128,18 @@ impl Drop for Overview {
 
 impl Overview {
     /// Turns to the file at `path`, which has `stamp` as far as known, and starts reading it
-    /// unless that was done before.
+    /// unless that was done before, or the list was `troubled` by it then and isn't now.
     /// One kept online is read only with `fetch`, as that downloads it, and any only if `roots` allow it.
-    pub fn show(&mut self, path: &Path, stamp: Option<Stamp>, fetch: bool, roots: &Roots, ctx: &egui::Context) {
+    pub fn show(&mut self, path: &Path, stamp: Option<Stamp>, troubled: bool, fetch: bool, roots: &Roots, ctx: &egui::Context) {
         let (had, done) = self.with(|p| (p.stamp, p.done));
         self.fetched &= fetch;
+        let recovered = std::mem::replace(&mut self.troubled, troubled) && !troubled;
         let left_online = done && had.is_some_and(|s| s.online);
-        if self.path == path && !(fetch && !self.fetched && left_online) {
+        let ask_again = fetch && !self.fetched && left_online;
+        // What may be downloaded is the file that was left online, or one not looked at before:
+        // not one that has taken its name since.
+        let may_fetch = fetch && (self.path != path || ask_again);
+        if self.path == path && !ask_again && !recovered {
             // Each stamp the list has is compared once: the file may have grown since the list looked,
             // and reading it over and over wouldn't make the two agree.
             // (while it is being read, what the list says is kept for afterwards)
@@ -152,14 +159,14 @@ impl Overview {
             self.leave();
             return;
         }
-        *self = Overview { path: path.to_owned(), listed: stamp, fetched: fetch, threads: Arc::clone(&threads), shared: Arc::default() };
+        *self = Overview { path: path.to_owned(), listed: stamp, fetched: fetch, troubled, threads: Arc::clone(&threads), shared: Arc::default() };
         let (path, shared, ctx) = (path.to_owned(), Arc::clone(&self.shared), ctx.clone());
         let roots = roots.clone();
         // Where there are no threads (the browser) there is no waveform.
         let _ = std::thread::Builder::new().name("workspace-waveform".into()).spawn(move || {
             // A damaged file shows what of it could be read, also when it makes the decoder panic.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                soundcraft_engine::file_access::confine(roots.as_ref(), || read(&path, &shared, fetch, &ctx))
+                soundcraft_engine::file_access::confine(roots.as_ref(), || read(&path, &shared, may_fetch, &ctx))
             }));
             shared.peaks().finish();
             drop(threads);
@@ -170,7 +177,10 @@ impl Overview {
     /// Gives up the file being read; none is shown.
     pub fn leave(&mut self) {
         if !self.path.as_os_str().is_empty() {
-            *self = Overview { path: PathBuf::new(), listed: None, fetched: false, threads: Arc::clone(&self.threads), shared: Arc::default() };
+            let threads = Arc::clone(&self.threads);
+            let mut fresh = Overview::default();
+            fresh.threads = threads;
+            *self = fresh;
         }
     }
 
@@ -187,7 +197,14 @@ fn read(path: &Path, shared: &Arc<Shared>, fetch: bool, ctx: &egui::Context) -> 
         return Ok(());
     }
     let asked = Arc::clone(shared);
-    let mut dec = super::decoder(path, WHOLE, move || !asked.left.load(Ordering::Relaxed))?;
+    let mut dec = match super::decoder(path, WHOLE, fetch, move || !asked.left.load(Ordering::Relaxed)) {
+        // Gone online since its stamp was taken: playing it asks for it again.
+        Err(e) if super::left_online(&e) => {
+            shared.peaks().stamp = stamp.map(|s| Stamp { online: true, ..s });
+            return Ok(());
+        }
+        opened => opened?,
+    };
     // Opened, it is a file like any other. One that couldn't be fetched is asked for again when it is played again.
     let stamp = stamp.map(|s| Stamp { online: false, ..s });
     let total = dec.length_known().then(|| dec.info().frames);
@@ -251,15 +268,15 @@ mod tests {
         };
         let state = |size, online| Some(Stamp { size, time: None, online });
         let old = state(1, false);
-        overview.show(&path, None, false, &None, &ctx);
+        overview.show(&path, None, false, false, &None, &ctx);
         settle(&overview);
-        overview.show(&path, old, false, &None, &ctx);
+        overview.show(&path, old, false, false, &None, &ctx);
         let read = settle(&overview);
         for _ in 0..3 {
-            overview.show(&path, old, false, &None, &ctx);
+            overview.show(&path, old, false, false, &None, &ctx);
         }
         assert!(Arc::ptr_eq(&read, &overview.shared));
-        overview.show(&path, state(2, false), false, &None, &ctx);
+        overview.show(&path, state(2, false), false, false, &None, &ctx);
         assert!(!Arc::ptr_eq(&read, &overview.shared), "news from the list is followed");
         let (read, threads) = (Arc::clone(&overview.shared), Arc::clone(&overview.threads));
         overview.leave();
@@ -281,7 +298,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             *before.peaks() = Peaks { stamp: found, done: true, ..Peaks::default() };
-            overview.show(path, listed, fetch, &None, &ctx);
+            overview.show(path, listed, false, fetch, &None, &ctx);
             assert_eq!(!Arc::ptr_eq(&before, &overview.shared), again, "{why}");
         };
         step(state(true), state(true), false, false, "choosing it reads nothing");
