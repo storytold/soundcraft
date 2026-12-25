@@ -1600,9 +1600,9 @@ fn nan_from_an_instrument_or_a_master_insert_is_contained() {
     s.busses.iter_mut().find(|b| b.id == bus).unwrap().format = ChannelFormat::Stereo;
     s.track_mut(synth).unwrap().mixer.automation_mode = soundcraft_model::AutomationMode::Off;
     assert_eq!(failed(&eng, &s, Some(bus)), []);
-    // The mixer plays no send to the main mix.
+    // A send can also go to the main mix, where a bus doesn't hear it.
     send(&mut s, |x| (x.mute, x.target) = (false, Route::Main));
-    assert_eq!(failed(&eng, &s, None), [(m, 0)]);
+    assert_eq!((failed(&eng, &s, None), failed(&eng, &s, Some(bus))), (all.to_vec(), vec![]));
 }
 
 #[test]
@@ -3609,6 +3609,38 @@ fn a_fader_that_opens_in_the_latency_flush_is_not_heard() {
     assert!(r.rendered().end > n as i64, "the render runs on past the range");
     let heard = r.tracks_heard(&s);
     assert!(heard.contains(&late) && !heard.contains(&shut), "{heard:?}");
+}
+
+/// A track that gets into a bounce of the main mix only by a send, or by the main path's name, is heard in it, so its
+/// missing file is named. One that goes to another output path is neither.
+#[test]
+fn a_track_is_heard_in_a_bounce_when_a_send_takes_it_there() {
+    let path = |name: &str, first_channel| soundcraft_model::OutputPath { name: name.into(), format: ChannelFormat::Stereo, first_channel };
+    let named = |name: &str| Route::Hardware(name.into());
+    let routes = [
+        (Route::None, Route::Main),
+        (Route::None, named("speakers")),
+        (named("Speakers"), Route::None),
+        (Route::None, named("Cue")),
+        (named("Cue"), Route::None),
+    ];
+    for (output, sent) in routes {
+        let mut s = Session { outputs: vec![path("Speakers", 0), path("Cue", 2)], ..Session::default() };
+        s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4096]; 2] })));
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let clip = s.new_clip_id();
+        let track = s.track_mut(t).unwrap();
+        track.playlist_mut().unwrap().clips.push(Clip::audio(clip, "tone", SourceId(903), 0, 0, 4096));
+        track.mixer.output = output.clone();
+        track.mixer.sends[0] = Some(soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(sent.clone()) });
+        let mut r = RangeRender::new(&s, None, Range::new(0, 4096), 512);
+        let mut sounds = false;
+        while let Some((chunk, n)) = r.next_block(&s) {
+            sounds |= chunk.iter().any(|c| c[..n].iter().any(|x| *x != 0.0));
+        }
+        assert_eq!(r.tracks_heard(&s).contains(&t), sounds, "output {output:?}, send {sent:?}");
+        assert_eq!(sounds, output != named("Cue") && sent != named("Cue"), "output {output:?}, send {sent:?}");
+    }
 }
 
 /// A delay whose length changes while it plays, as `latency` says: like a look-ahead being turned.
