@@ -759,7 +759,8 @@ impl SoundApp {
     /// the take is finished: where it is now is where the pass ended, not where it is after that.
     fn take_end(&self, midi_pass: Option<u64>, cut: bool) -> TakeEnd {
         let stopped_at = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
-        TakeEnd { midi_pass, play_loop: self.play_loop, record_offset: self.ui.record_offset, cut, reached: self.punch_reached, stopped_at }
+        let loop_end = self.loop_end(stopped_at);
+        TakeEnd { midi_pass, play_loop: self.play_loop, record_offset: self.ui.record_offset, cut, reached: self.punch_reached, stopped_at, loop_end }
     }
 
     /// A punch-out or Stop inside the punch range ends the range there: the take is cut where
@@ -816,22 +817,39 @@ impl SoundApp {
         let recorder = self.recorder.as_ref()?;
         let input_rate = f64::from(recorder.sample_rate);
         let rate = self.engine.session().sample_rate.as_f64().max(1.0);
-        let pass = self.take_plan.as_ref().and_then(|p| p.pass).filter(|p| *p > 0);
-        let end = match pass {
-            // A loop recording: the position is folded into the loop, so the rounds gone by are
-            // counted from what the input has taken in (a round is far longer than the input lags).
-            Some(pass) if rendered >= punch.start => {
-                let taken = (recorder.taken() as f64 * rate / input_rate.max(1.0)) as Samples;
-                let rounds = (self.record_start.saturating_add(taken).saturating_sub(rendered) as f64 / pass as f64).round().max(0.0);
-                rendered.saturating_add(rounds as Samples * pass)
-            }
-            Some(_) => rendered,
-            None => punch.end.min(rendered),
-        };
         let looped = self.take_plan.as_ref().filter(|p| p.pass.is_none()).and(self.play_loop);
         let shift = self.placement_offset_logged(self.record_start, looped, self.ui.record_offset, false);
+        let end = match self.loop_end(rendered) {
+            Some(end) => end,
+            None if self.take_plan.as_ref().is_some_and(|p| p.pass.is_some()) => rendered,
+            None => punch.end.min(rendered),
+        };
         let session = end.saturating_sub(self.record_start).saturating_add(shift).max(0);
         Some((session as f64 * input_rate / rate).ceil() as u64)
+    }
+
+    /// Where a loop recording's pass stopped, with the rounds gone by unfolded: `rendered` is
+    /// folded into the loop, so the rounds are counted from what the input has taken in. That
+    /// input reaches the audio played a round trip and the delay compensation before `rendered`,
+    /// less than a round: the pass stopped at the first place at or after it that `rendered`
+    /// folds to. The take holds up to there once its tail is in (`punch_frames`), and its last
+    /// round ends there. `None` without a loop pass, before the loop start (a Stop in the
+    /// pre-roll) or without an input.
+    fn loop_end(&self, rendered: Samples) -> Option<Samples> {
+        let pass = self.take_plan.as_ref().and_then(|p| p.pass).filter(|p| *p > 0)?;
+        let punch = self.punch?;
+        if rendered < punch.start {
+            return None;
+        }
+        let recorder = self.recorder.as_ref()?;
+        let rate = self.engine.session().sample_rate.as_f64().max(1.0);
+        let taken = (recorder.taken() as f64 * rate / f64::from(recorder.sample_rate).max(1.0)) as Samples;
+        // The input's last sample as the devices place it, the record offset left out: it is the
+        // audio played up to a round trip and the delay compensation before the Stop.
+        let measured = self.placement_offset_logged(self.record_start, None, 0, false);
+        let heard = self.record_start.saturating_sub(measured).saturating_add(taken);
+        let rounds = heard.saturating_sub(rendered).max(0).saturating_add(pass - 1) / pass;
+        Some(rendered.saturating_add(rounds.saturating_mul(pass)))
     }
 
     /// Finish a punch or loop take whose tail is over; `Some` (time left) while it is still taking
@@ -884,7 +902,7 @@ impl SoundApp {
     /// The rest of `finish_recording`, once the input has taken in all the punch needs; the take
     /// is placed by the record offset in effect at the punch-out.
     fn complete_take(&mut self, end: TakeEnd) {
-        let TakeEnd { midi_pass, play_loop, record_offset, cut, reached, stopped_at } = end;
+        let TakeEnd { midi_pass, play_loop, record_offset, cut, reached, stopped_at, loop_end } = end;
         // The audio input stops taking in first: waiting for the MIDI below would otherwise add
         // what the input hears meanwhile to the audio takes. No input device is open when the
         // pass was MIDI only.
@@ -957,7 +975,9 @@ impl SoundApp {
             Some(punch) => soundcraft_engine::io::Recording { punch: Some(punch), ..plan.clone() },
             None => plan.clone(),
         };
-        let (placed, kept) = soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &placing, takes);
+        // A loop's last round ends where the pass stopped: what its tail took in after that isn't
+        // part of it, and doesn't count toward keeping a round stopped before its middle.
+        let (placed, kept) = soundcraft_engine::io::finish_recording_until(&mut self.engine, &placing, takes, loop_end);
         // The takes are placed outside the command path, and can overwrite a clip an open dialog is for.
         self.dialogs.session_changed(self.engine.session());
         // A pass stopped before its range, a punch or a loop (still in the pre-roll), that never
@@ -5286,6 +5306,108 @@ mod tests {
         assert_eq!(offset_at_speed(offset, 1.0), -480);
         let before = placement_offset(heard, early, 48_000.0, None);
         assert_eq!(offset_at_speed(before, 0.5), before, "input taken in before the start counts whole");
+    }
+
+    /// A loop recording 48 000..96 000 from the loop start, record offset −142, whose input has
+    /// taken in `heard` frames when Stop comes at `stop` (folded into the loop), and `after` more
+    /// in its tail. The clips it leaves, as (start, length).
+    fn loop_take_stopped(name: &str, heard: usize, stop: Samples, after: usize) -> Vec<(Samples, Samples)> {
+        let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let path = dir.join("Take_01.wav");
+        let mut recorder = soundcraft_playback::record::Recorder::without_device(48_000, 1);
+        let files = soundcraft_playback::record::TakeFiles {
+            create_parent: true,
+            samples: soundcraft_engine::io::take_file_samples(48_000, 48_000),
+            part: soundcraft_engine::io::take_part,
+            header: soundcraft_engine::io::take_header,
+        };
+        recorder.arm(vec![(track, vec![0], path.clone())], files).unwrap();
+        app.recorder = Some(recorder);
+        app.ui.record_offset = -142;
+        app.record_start = 48_000;
+        app.punch = Some(Range::new(48_000, 96_000));
+        app.play_loop = app.punch;
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 48_000,
+            pass: Some(48_000),
+            punch: app.punch,
+            placement_offset: 142,
+            record_offset: -142,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path, channels: 1 }],
+        });
+        app.engine.transport.playing = true;
+        app.engine.transport.recording = true;
+        app.engine.transport.position = stop;
+        app.recorder.as_ref().unwrap().feed(&vec![0.1; heard]);
+        app.advance_test_clock(std::time::Duration::ZERO);
+        app.engine.transport.playing = false;
+        let midi_pass = app.end_capture();
+        app.finish_recording(midi_pass);
+        app.recorder.as_ref().unwrap().feed(&vec![0.1; after]);
+        finish_tail(&mut app);
+        let lists = &app.engine.session().track(track).unwrap().playlists;
+        let clips = lists.iter().flat_map(|p| p.clips.iter().map(|c| (c.start, c.length))).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        clips
+    }
+
+    /// What a loop recording's tail takes in after Stop isn't laid out in its last round: one
+    /// round and 0.6 of the next, with 2 400 more frames taken in after Stop, leaves the second
+    /// round 28 800 long. A Stop just before the middle of a round discards it, whatever the tail
+    /// added.
+    #[test]
+    fn a_loop_tail_does_not_run_on_in_the_last_round() {
+        let clips = loop_take_stopped("loop-tail-overshoot", 76_800, 76_800, 142 + 2_400);
+        assert_eq!(clips, [(48_000, 48_000), (48_000, 28_800)]);
+        let clips = loop_take_stopped("loop-tail-midpoint", 71_520, 71_520, 142 + 2_400);
+        assert_eq!(clips, [(48_000, 48_000)], "stopped at 0.49 of the second round");
+    }
+
+    /// A loop whose round is short beside how far the input lags: the rounds gone by are counted
+    /// from the audio the input has (a round trip behind the Stop), up to the round the Stop came
+    /// in, not rounded to the nearest. Loop 48 000..52 800, record offset −2 400 (the take placed
+    /// 2 400 earlier), stopped 1 000 into the fourth round with the input 3 000 behind: the take
+    /// must hold 3 rounds, 1 000 and the 2 400, not a round less.
+    #[test]
+    fn a_short_loop_tail_counts_the_round_the_stop_came_in() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let dir = std::env::temp_dir().join(format!("soundcraft-short-loop-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut recorder = soundcraft_playback::record::Recorder::without_device(48_000, 1);
+        let files = soundcraft_playback::record::TakeFiles {
+            create_parent: true,
+            samples: soundcraft_engine::io::take_file_samples(48_000, 48_000),
+            part: soundcraft_engine::io::take_part,
+            header: soundcraft_engine::io::take_header,
+        };
+        recorder.arm(vec![(track, vec![0], dir.join("Take_01.wav"))], files).unwrap();
+        app.recorder = Some(recorder);
+        app.ui.record_offset = -2_400;
+        app.record_start = 48_000;
+        app.punch = Some(Range::new(48_000, 52_800));
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 48_000,
+            pass: Some(4_800),
+            punch: app.punch,
+            placement_offset: 2_400,
+            record_offset: -2_400,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: "Take_01.wav".into(), channels: 1 }],
+        });
+        app.engine.transport.position = 49_000;
+        // The input has the audio up to 3 000 before where the Stop came (3 rounds and 1 000).
+        app.recorder.as_ref().unwrap().feed(&vec![0.1; 12_400]);
+        let frames = app.punch_frames();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(frames, Some(3 * 4_800 + 1_000 + 2_400));
     }
 
     /// A pass that plays to its end stops by itself: no punch-out was heard, and the take keeps
