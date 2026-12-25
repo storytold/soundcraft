@@ -92,6 +92,10 @@ fn a_drag_whose_finger_the_system_takes_back_sets_no_offset() {
         super::midi_panel::finger(&mut h, phase, pos);
         assert_eq!(offset(&h, synth), 0.0, "{phase:?}");
     }
+    for (phase, pos) in [(Start, from), (Move, to), (Move, to), (End, to)] {
+        super::midi_panel::finger(&mut h, phase, pos);
+    }
+    assert_ne!(offset(&h, synth), 0.0, "a finger that is lifted sets it");
 }
 
 /// Presses the mouse on Synth's field and drags it `x` points to the right, without letting go.

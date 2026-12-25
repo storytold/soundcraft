@@ -114,33 +114,50 @@ impl SoundApp {
             }
             *events = waiting;
         }
-        let mut lifted = 0;
-        let cancel = events.iter().enumerate().position(|(i, event)| {
-            let finger = self.held_press.and_then(|(_, finger)| finger);
-            match *event {
+        // A press on nothing leaves egui free for the next one, such as a pen's after a palm's.
+        let free = held && !ctx.egui_is_using_pointer();
+        // Where in `events` that press is, if it came in this input.
+        let mut came = None;
+        let mut coming = std::mem::take(events).into_iter().peekable();
+        while let Some(event) = coming.next() {
+            let (at, finger) = self.held_press.unzip();
+            let finger = finger.flatten();
+            match event {
                 // A browser reports a finger's press first, then its touch. A palm lands elsewhere while a pen or the mouse drags.
-                Event::Touch { id, phase: TouchPhase::Start, pos, .. }
-                    if finger.is_none() && self.held_press.is_none_or(|(at, _)| at.distance(pos) < 2.0) =>
-                {
+                Event::Touch { id, phase: TouchPhase::Start, pos, .. } if finger.is_none() && at.is_none_or(|at| at.distance(pos) < 2.0) => {
+                    came = came.or(at.is_none().then_some(events.len()));
                     self.held_press = Some((pos, Some(id)));
                 }
                 Event::Touch { id, phase: TouchPhase::End, .. } if finger == Some(id) => self.held_press = None,
                 Event::Touch { id, phase: TouchPhase::Cancel, .. } if finger == Some(id) => {
                     self.held_press = None;
-                    return true;
+                    // Its press no longer counts. With nothing held, a move would put a dragged panel down.
+                    let mut since = events.split_off(came.unwrap_or(0));
+                    since.retain(|event| !matches!(event, Event::PointerMoved(_) | Event::PointerButton { button: Primary, pressed: true, .. }));
+                    events.append(&mut since);
+                    if came.take().is_none() {
+                        events.push(event);
+                        self.taken_back = Some(coming.collect());
+                        ctx.request_repaint();
+                        // Until craft-ui passes the finger's press on, egui holds the one before.
+                        let origin = ctx.input(|i| i.pointer.press_origin());
+                        return held && origin.zip(at).is_some_and(|(origin, at)| origin.distance(at) < 2.0);
+                    }
                 }
-                Event::PointerButton { button: Primary, pressed: true, pos, .. } => _ = self.held_press.get_or_insert((pos, None)),
-                Event::PointerButton { button: Primary, .. } => (self.held_press, lifted) = (None, i + 1),
+                // With the next finger's touch a browser repeats the first one's press.
+                Event::PointerButton { button: Primary, pressed: true, pos, .. }
+                    if at.is_none_or(|at| {
+                        free && at.distance(pos) >= 2.0 && !matches!(coming.peek(), Some(Event::Touch { phase: TouchPhase::Start, .. }))
+                    }) =>
+                {
+                    (self.held_press, came) = (Some((pos, None)), Some(events.len()));
+                }
+                Event::PointerButton { button: Primary, pressed: false, .. } => (self.held_press, came) = (None, None),
                 _ => {}
             }
-            false
-        });
-        let Some(cancel) = cancel else { return false };
-        self.taken_back = Some(events.split_off(cancel + 1));
-        // With nothing held, a move would put a dragged panel down.
-        events.extract_if(lifted.., |event| matches!(event, Event::PointerMoved(_))).for_each(drop);
-        ctx.request_repaint();
-        held && lifted == 0
+            events.push(event);
+        }
+        false
     }
 
     fn release_scripted_modifiers(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>) {
