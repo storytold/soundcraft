@@ -88,6 +88,21 @@ pub fn specs() -> Vec<CommandSpec> {
             import_audio
         ),
         cmd!(
+            query "file.preview_audio",
+            "Preview Audio File",
+            [],
+            None,
+            "{path, at?, download?: true (false leaves a file kept online, as in OneDrive or iCloud, alone)} — plays an audio file that is not in the session, from second `at` of it on, without importing it; playback, `file.preview_stop` or another preview ends it",
+            always,
+            preview_audio
+        ),
+        cmd!(query "file.preview_stop", "Stop Preview", [], None, "{}", always, |e, _| {
+            if e.live_audio {
+                e.transport_requests.push(crate::TransportRequest::PreviewStop);
+            }
+            Ok(json!({}))
+        }),
+        cmd!(
             "file.import_midi",
             "MIDI...",
             ["File", "Import"],
@@ -623,6 +638,56 @@ fn decode_for(e: &Engine, path: &str, to: ImportTo<'_>) -> Result<crate::io::Dec
         #[cfg(not(any(unix, windows)))]
         _ => Err(bad("file.import_audio", "the browser has no files to link")),
     }
+}
+
+/// `file.preview_audio`: hands the file to the host to play, which opens and reads it on a thread of
+/// its own and says on the status line when it can't be played. For automation it is opened here,
+/// under the folders it may read, and the reply says when that fails. Without an audio output nothing is
+/// sent, and the reply says so.
+#[cfg(not(target_arch = "wasm32"))]
+fn preview_audio(e: &mut Engine, p: &Value) -> Result<Value> {
+    let path = str_param(p, "path").ok_or_else(|| bad("file.preview_audio", "`path` required"))?;
+    let at = match p.get("at") {
+        None | Some(Value::Null) => 0.0,
+        Some(v) => v.as_f64().filter(|at| *at >= 0.0).ok_or_else(|| bad("file.preview_audio", "`at` must be a number of seconds, 0 or more"))?,
+    };
+    let download = match p.get("download") {
+        None | Some(Value::Null) => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad("file.preview_audio", "`download` must be true or false"))?,
+    };
+    // Judged by where the transport will be once the requests before this one have run.
+    use crate::TransportRequest as R;
+    let runs = e.transport_requests.iter().fold(e.transport.recording, |runs, r| match r {
+        // (a second Record ends the take, and playback goes on)
+        R::HalfSpeed | R::Record | R::RecordInto(_) => true,
+        R::Stop | R::Pause | R::TogglePlay | R::ResetSession => false,
+        _ => runs,
+    });
+    if super::midi::plays_on(e) || runs {
+        return Err(bad("file.preview_audio", "stop playback first"));
+    }
+    let file = std::path::Path::new(path);
+    let now = !e.live_audio || crate::file_access::current().is_some();
+    let source = if now { crate::io::PreviewSource::open(file)? } else { crate::io::PreviewSource::later(file) };
+    let source = source.downloading(download);
+    // A stalled output plays nothing either, until it asks for audio again.
+    let heard = e.live_audio && !e.output_stalled;
+    let mut reply = json!({"path": path, "sent": heard});
+    if heard {
+        e.preview = Some(source);
+        // Only the newest is played: the host takes one file for one request.
+        e.transport_requests.retain(|r| !matches!(r, crate::TransportRequest::Preview { .. }));
+        e.transport_requests.push(crate::TransportRequest::Preview { path: path.to_owned(), at });
+    } else {
+        reply["reason"] = json!("no_audio_output");
+        reply["message"] = json!("there is no audio output to play the file on (the CLI and headless MCP have none)");
+    }
+    Ok(reply)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn preview_audio(_: &mut Engine, _: &Value) -> Result<Value> {
+    Err(bad("file.preview_audio", "the browser has no files to play"))
 }
 
 /// What `file.import_audio` is to do with its files.

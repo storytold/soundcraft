@@ -50,6 +50,10 @@ pub struct FileDrops {
     /// when the same point on screen has become another time.
     release_time: Option<Samples>,
     hover: Option<Hover>,
+    /// The file being dragged from one of the app's own lists.
+    dragged: Option<PathBuf>,
+    /// That file is, or may be, kept online: its length isn't looked up for the ghost, which would download it.
+    dragged_online: bool,
     /// Held by the worker decoding a hovering file for as long as it runs: one at a time, however often files
     /// are dragged in and out.
     decoding: std::sync::Arc<()>,
@@ -104,6 +108,66 @@ impl FileDrops {
     pub(crate) fn release_point(&self) -> Option<Pos2> {
         self.release
     }
+}
+
+/// Starts dragging the audio file at `path` from one of the app's own lists. It goes where a file dragged in
+/// from outside would, and nowhere when it is released anywhere else. One kept `online` is downloaded only then.
+pub(crate) fn drag(app: &mut SoundApp, path: &Path, online: bool) {
+    if placeable(path) {
+        app.file_drops.dragged = Some(path.to_path_buf());
+        app.file_drops.dragged_online = online;
+    } else if is_movie(path) {
+        // A double-click reads a movie's sound, so it doesn't help with one that has none.
+        app.ui.say(crate::localization::text("Only audio files can be dragged onto a track.").to_owned());
+    } else {
+        app.ui.say(crate::localization::text("Only audio files can be dragged onto a track. Double-click this one instead.").to_owned());
+    }
+}
+
+/// Escape lets go of a file dragged from one of the app's own lists, and does nothing else then.
+pub(crate) fn cancel_on_escape(app: &mut SoundApp, ctx: &egui::Context) {
+    if app.file_drops.dragged.is_some() && crate::framework::take_escape(ctx) {
+        app.file_drops.dragged = None;
+    }
+}
+
+/// Whether the system took a touch away, for a gesture of its own. egui still counts the button as down then, and the
+/// next tap would let go of what was dragged.
+pub(crate) fn touch_cancelled(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. })))
+}
+
+/// Releases the file dragged from one of the app's own lists once the button is up.
+fn release_dragged(app: &mut SoundApp, ctx: &egui::Context, flip: bool) {
+    if touch_cancelled(ctx) {
+        app.file_drops.dragged = None;
+        return;
+    }
+    // Where it was let go: in the same input the pointer may have moved on, gone (a finger) or been pressed again.
+    let released = super::drag::released_at(ctx);
+    if released.is_none() && ctx.input(|i| i.pointer.primary_down()) {
+        return;
+    }
+    let Some(path) = app.file_drops.dragged.take() else { return };
+    let at = released.or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+    // Released on its ghost it lands at the time the ghost stood for, also when the timeline moved since.
+    app.file_drops.release_time = app.file_drops.shown_time.filter(|_| at == app.file_drops.pointer);
+    if take(app, ctx, &path, at, flip) {
+        crate::panels::workspace::stop(app);
+    }
+}
+
+/// The name of the dragged file beside the pointer, and a pointer that says whether it can be released there.
+fn follow_pointer(app: &SoundApp, ctx: &egui::Context, path: &Path, p: Pos2, lands: bool) {
+    let home = app.ui.show_workspace && ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background);
+    ctx.set_cursor_icon(if lands || home { egui::CursorIcon::Grabbing } else { egui::CursorIcon::NoDrop });
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
+    let t = Tokens::current();
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("file_drag_name")));
+    let line = painter.layout_no_wrap(name, regular(11.0), t.text);
+    let tag = Rect::from_min_size(p + egui::vec2(14.0, 10.0), line.size()).expand2(egui::vec2(6.0, 3.0));
+    painter.rect(tag, 3.0, t.panel_bg2, Stroke::new(1.0, t.accent), StrokeKind::Inside);
+    painter.galley(tag.min + egui::vec2(6.0, 3.0), line, t.text);
 }
 
 /// Where a file released at the pointer goes.
@@ -283,14 +347,20 @@ impl Hover {
     }
 }
 
-/// Draw the ghost of the file hovering over the Edit window, and keep its length ready. Call it
-/// once a frame, after the drops of the frame were routed.
+/// Draw the ghost of the file hovering over the Edit window, and keep its length ready. Places a file dragged
+/// from one of the app's own lists when it is released. Call it once a frame, after the drops of the frame were
+/// routed.
 pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let (path, reported, flip) = ctx.input(|i| {
         let path = i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).find(|p| placeable(p));
         (path, i.pointer.latest_pos().filter(|_| pointer_reported(i)), i.modifiers.command)
     });
-    let Some(path) = path else {
+    release_dragged(app, ctx, flip);
+    let dragged = app.file_drops.dragged.clone();
+    let inside = path.is_none() && dragged.is_some();
+    // The app sees the pointer all through a drag of its own.
+    let reported = if inside { ctx.input(|i| i.pointer.latest_pos()) } else { reported };
+    let Some(path) = path.or(dragged) else {
         app.file_drops.pointer = None;
         app.file_drops.shown_time = None;
         // Nothing hovers any more (dropped or taken away). Audio that is ready is let go; a decode still running
@@ -314,13 +384,17 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         app.file_drops.hover = None;
     }
     let land = p.filter(|p| !covered(app, ctx, *p)).and_then(|p| landing(app, p, flip));
+    if let Some(p) = p.filter(|_| inside) {
+        follow_pointer(app, ctx, &path, p, land.is_some());
+    }
     // What the ghost drawn below stands for, kept for the release.
     app.file_drops.shown_time = match (land, p, app.file_drops.tl) {
         (Some(_), Some(p), Some(tl)) => Some(sample_at(app.engine.session(), tl, p.x)),
         _ => None,
     };
     // Decoded only over a place that would take it, and one file at a time.
-    if land.is_some() && app.file_drops.hover.is_none() && std::sync::Arc::strong_count(&app.file_drops.decoding) == 1 {
+    let looked_into = !(inside && app.file_drops.dragged_online);
+    if land.is_some() && looked_into && app.file_drops.hover.is_none() && std::sync::Arc::strong_count(&app.file_drops.decoding) == 1 {
         app.file_drops.hover = Hover::start(&path, rate, ctx, app.file_drops.decoding.clone());
         #[cfg(test)]
         if app.file_drops.hover.is_some() {

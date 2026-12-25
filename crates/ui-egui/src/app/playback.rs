@@ -44,6 +44,29 @@ fn loop_take_not_placed(load_errors: &[String], in_pre_roll: bool) -> String {
     }
 }
 
+/// The status line while a file is listened to.
+fn previewing(path: &std::path::Path) -> String {
+    crate::localized_format!("Previewing {name}", name = crate::panels::workspace::file_name(path))
+}
+
+/// Whether a request ends a preview asked for before it. Not Record, which may not start.
+fn ends_preview(r: &TransportRequest) -> bool {
+    use TransportRequest as R;
+    matches!(
+        r,
+        R::PreviewStop
+            | R::Stop
+            | R::Pause
+            | R::Play
+            | R::TogglePlay
+            | R::PlayRange(_)
+            | R::PlayFrom(_)
+            | R::PlaySelection
+            | R::HalfSpeed
+            | R::ResetSession
+    )
+}
+
 impl SoundApp {
     pub fn is_playing(&self) -> bool {
         self.engine.transport.playing
@@ -1222,9 +1245,12 @@ impl SoundApp {
         }
     }
 
-    /// `midi.audition` tells its callers whether a note can be heard: not with the silent clock.
+    /// `midi.audition` and `file.preview_audio` tell their callers whether anything can be heard: not
+    /// with the silent clock, nor once the output has stopped. A preview isn't sent to a stalled
+    /// output either; a note still is, so that its release arrives when the output asks again.
     pub(crate) fn sync_live_audio(&mut self) {
-        self.engine.live_audio = self.player.as_ref().is_some_and(|p| !p.silent);
+        self.engine.live_audio = self.player.as_ref().is_some_and(|p| !p.silent && !p.output_stopped());
+        self.engine.output_stalled = self.player.as_ref().is_some_and(soundcraft_playback::Player::output_stalled);
     }
 
     /// Send the auditions `midi.audition` queued to the player now, without waiting for the next
@@ -1297,10 +1323,84 @@ impl SoundApp {
         p.audition(track, event)
     }
 
+    /// Plays the file `file.preview_audio` opened, unless playback began meanwhile.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_preview(&mut self, at: f64) {
+        let Some(source) = self.engine.take_preview() else { return };
+        let (path, downloads) = (source.path().to_owned(), source.downloads());
+        let Some(p) = self.player.as_ref().filter(|p| !p.is_playing()) else {
+            return self.ui.say(crate::localization::text("Stop playback to listen to a file.").to_owned());
+        };
+        // The output may have stopped since the command took the file, which is then not opened.
+        if p.output_stopped() || p.output_stalled() {
+            let stopped = "The audio output stopped. Use Reconnect audio device in Setup › Playback Engine.";
+            return self.ui.say(crate::localization::text(stopped).to_owned());
+        }
+        // Before the first of it is heard.
+        self.set_preview_sound(p);
+        match p.preview(at, move |wanted| source.decoder(wanted)) {
+            Ok(()) => {
+                self.ui.say(previewing(&path));
+                self.workspace.previewing = Some(path);
+                self.workspace.downloading = downloads;
+            }
+            Err(e) => self.ui.say(crate::localized_format!("Preview failed: {error}", error = e)),
+        }
+    }
+
+    /// The browser opens no files in place: `file.preview_audio` refuses before this.
+    #[cfg(target_arch = "wasm32")]
+    fn start_preview(&mut self, _: f64) {}
+
+    pub(crate) fn stop_preview(&mut self) {
+        if let Some(p) = &self.player {
+            p.stop_preview();
+        }
+        if let Some(path) = self.workspace.previewing.take() {
+            self.say_after_preview(&path, crate::localization::text("Preview stopped"));
+        }
+    }
+
+    /// The Workspace window's level and Loop, for the preview under way and the next.
+    fn set_preview_sound(&self, p: &soundcraft_playback::Player) {
+        p.set_preview(crate::panels::workspace::gain(self.ui.workspace_volume), self.ui.workspace_loop);
+    }
+
+    /// Notices that the preview ended by itself: it played to its end, failed, or playback began.
+    fn follow_preview(&mut self) {
+        if let Some(p) = &self.player {
+            self.set_preview_sound(p);
+        }
+        if self.player.as_ref().is_some_and(|p| p.preview_status().is_some()) {
+            return;
+        }
+        let Some(path) = self.workspace.previewing.take() else { return };
+        if let Some(e) = self.player.as_ref().and_then(soundcraft_playback::Player::take_preview_error) {
+            // Auto Play passing over a file is no failure.
+            #[cfg(not(target_arch = "wasm32"))]
+            if soundcraft_engine::io::PreviewSource::left_online(&e) {
+                let skipped = "Skipped: this file is kept online. Preview or import it to download it.";
+                return self.ui.say(crate::localization::text(skipped).to_owned());
+            }
+            self.ui.say(crate::localized_format!("Preview failed: {error}", error = e));
+        } else {
+            self.say_after_preview(&path, crate::localization::text("Preview ended"));
+        }
+    }
+
+    /// Says `message` in place of the line about the preview of `path`; a newer line stays.
+    fn say_after_preview(&mut self, path: &std::path::Path, message: &str) {
+        if self.ui.status == previewing(path) {
+            self.ui.say(message.to_owned());
+        }
+    }
+
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
         self.sync_live_audio();
+        // A preview among the requests is for the folder a command turned to before it.
+        crate::panels::workspace::follow_folder(self);
         let mut reqs = std::mem::take(&mut self.engine.transport_requests).into_iter();
         // Auditions go after the session update that follows ([`Self::forward_auditions`]): the
         // track they sound on may be new in it. A Play, Stop or Locate the player gets meanwhile
@@ -1430,6 +1530,13 @@ impl SoundApp {
                 TransportRequest::Scrub(at) => self.engine.transport.position = at,
                 TransportRequest::AllNotesOff => {}
                 TransportRequest::Audition { track, note, velocity } => auditions.push(TransportRequest::Audition { track, note, velocity }),
+                // One that a later request of this batch ends anyway opens no file.
+                TransportRequest::Preview { .. } if reqs.as_slice().iter().any(ends_preview) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    drop(self.engine.take_preview());
+                }
+                TransportRequest::Preview { at, .. } => self.start_preview(at),
+                TransportRequest::PreviewStop => self.stop_preview(),
             }
             self.drop_cut_auditions(cuts, &mut auditions, reqs.as_slice());
             if moved_stopped {
@@ -1438,6 +1545,7 @@ impl SoundApp {
         }
         auditions.append(&mut self.engine.transport_requests);
         self.engine.transport_requests = auditions;
+        self.follow_preview();
         // Read back the position.
         if let Some(p) = &self.player {
             let playing = p.is_playing();
