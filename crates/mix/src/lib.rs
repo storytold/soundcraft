@@ -111,8 +111,8 @@ pub use offline::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use overview::{BuiltOverview, Keep, OverviewStore};
-pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
+pub use pan::{itu_stereo_fold, mono_instrument_pan};
 pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
 use parts::{Offered, bus_channels, new_bus, structure_key};
 use routing::{processing_order, solo_muted_tracks};
@@ -862,7 +862,7 @@ impl MixEngine {
         let frames = frames.min(self.max_block);
         self.begin_block(s, pos, frames);
         stream::next_render_round();
-        let start = if self.monitor_only { pos } else { self.moved_to };
+        let start = (!self.monitor_only).then_some(self.moved_to);
         let blk = Block { pos, start, frames, soloed_out: false };
         solo_muted_tracks(s, &mut self.solo_muted);
         let armed_input = self.armed_input(pos, frames);
@@ -1117,13 +1117,21 @@ impl MixEngine {
         let transport = transport_at(s, pos, !self.monitor_only, self.recording);
         // The tracks and Aux returns in the main mix wait for the slowest.
         let mut age = send_automation::SignalAge::Known(0).delayed(self.track_latency + self.aux_latency);
-        for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
+        for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master) {
+            if t.inactive {
+                // Nothing measures it now: its last reading would stay on the strip.
+                if let Some(m) = self.meters.get_mut(&t.id) {
+                    m.reset_levels();
+                }
+                continue;
+            }
             if let Some(strip) = self.strips.get_mut(&t.id) {
                 for (dst, src) in strip.buf.iter_mut().zip(self.main.iter()) {
                     if let (Some(d), Some(sr)) = (dst.get_mut(..frames), src.get(..frames)) {
                         d.copy_from_slice(sr);
                     }
                 }
+                strip.gr = 0.0;
                 for (i, ins) in t.mixer.inserts.iter().enumerate() {
                     if let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i))
                         && ins.active
@@ -1137,6 +1145,9 @@ impl MixEngine {
                             strip.failures.record(i);
                         } else {
                             age = age.delayed(slot.plugin.latency());
+                            if strip.gr == 0.0 {
+                                strip.gr = slot.plugin.gain_reduction_db();
+                            }
                         }
                     }
                 }
@@ -1146,7 +1157,7 @@ impl MixEngine {
                 let ramp = fader_ramp(&mut strip.fader_db, [level, Level::Fixed(0.0)], clock, frames);
                 copy_with_gain(&[level, ramp], clock, frames, f32::INFINITY, &strip.buf, &mut self.main);
                 let m = self.meters.entry(t.id).or_default();
-                m.measure(&self.main, frames, 0.0);
+                m.measure(&self.main, frames, strip.gr);
                 m.plugin_failures = strip.failures;
                 m.late = Late { fader: clock.late(), ..Late::default() };
             }
@@ -1250,8 +1261,6 @@ impl MixEngine {
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
-        // While stopped (monitoring only) the position stands still, and the level of a send with it.
-        let level_frames = if self.monitor_only { 1 } else { frames };
         // Mute automation gates the strip before its alignment delays; the filtered LFE feeds
         // are gated at the same frames, or the low-pass would ring on into the mute.
         let track_muted = strip::mute_automation_at(t);
@@ -1311,7 +1320,7 @@ impl MixEngine {
             if mute.is_none() && snd.mute {
                 continue;
             }
-            let (gain, moving) = send_gain(t, i, snd.level_db, clock, level_frames);
+            let (gain, moving) = send_gain(t, i, snd.level_db, clock, frames);
             if gain <= 0.0 {
                 continue;
             }
