@@ -1506,11 +1506,12 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
             let mut g = get(app, "gain", 0.0);
             let before = g;
             let mut wide = f64::from(g);
-            crate::widgets::FineSlider::new(&mut wide, -36.0..=24.0)
+            let slider = crate::widgets::FineSlider::new(&mut wide, -36.0..=24.0)
                 .text(crate::localization::text("Clip effects gain (dB)"))
                 .default_value(0.0)
                 .show(ui);
             g = wide as f32;
+            crate::widgets::say_value(&slider, || format!("{g:.1} dB"));
             if (g - before).abs() > f32::EPSILON {
                 let gesture = format!("cfx:{}:gain", cid.0);
                 // An Alt-click that resets the gain is its own undo step, as on the parameters above.

@@ -137,7 +137,8 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         preset_menu(app, ui, tid, slot, info, &ins);
                         ui.will_parent_close()
                     });
-                    let menu_open = presets.inner.is_some();
+                    // Read after the menu was shown: a click that closed it this frame has already said so.
+                    let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&presets.response));
                     ui.ctx().accesskit_node_builder(presets.response.id, |node| {
                         node.set_has_popup(egui::accesskit::HasPopup::Menu);
                         node.set_expanded(menu_open);
@@ -280,7 +281,9 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         let typed = p.choices.is_empty() && p.unit != soundcraft_dsp::Unit::Toggle && localize_params && !whole;
                         let x = edit_param(app, ui, &at_param, p, label_text, [v, x], typed.then_some(None));
                         if typed {
-                            crate::widgets::say_value(&resp, || p.format(x));
+                            // The field beside the slider writes the region's decimal mark, so the slider says it too.
+                            let decimal = craft_ui::runtime::env::Env::of(ui).units().reader(None).decimal_separator();
+                            crate::widgets::say_value(&resp, || p.format(x).replace('.', decimal.encode_utf8(&mut [0; 4])));
                         } else {
                             let shown = if instrument {
                                 crate::sampler_window::format_param(&ins.plugin, p, x)
