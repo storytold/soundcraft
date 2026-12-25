@@ -12,6 +12,11 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
         app.ui.say(crate::localization::text("A bounce is already running").into());
         return false;
     }
+    // The session being read couldn't take over while the bounce runs. The menu bar of macOS still gets here.
+    if app.opening.busy() {
+        app.ui.say(crate::opening::wait_for_it().into());
+        return false;
+    }
     // Publication refuses to run during a take.
     if app.engine.transport.recording {
         app.ui.say(crate::localization::text("Finish recording before bouncing").to_owned());
@@ -171,14 +176,18 @@ pub(crate) fn explain_failed_plugins(app: &mut SoundApp, reply: &Value) {
     }
 }
 
-/// Refuses to replace the session while a bounce holds its own copy: two large sessions could run
-/// out of memory. True when refused; the status line says why.
+/// Refuses to replace the session while a bounce holds its own copy, or another session is being
+/// opened: two large sessions could run out of memory. A control request is also refused while one
+/// that is read waits for an answer. True when refused; the status line says why.
 pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
+    let opening = app.opening.busy() || (app.remote_request && app.opening.pending());
     if let Some(job) = &app.bounce {
         let message = if job.is_publishing() { "Wait for the bounce to finish publishing" } else { "Finish or cancel the bounce first" };
         app.ui.say(crate::localization::text(message).into());
+    } else if opening {
+        app.ui.say(crate::opening::wait_for_it().into());
     }
-    app.bounce.is_some()
+    app.bounce.is_some() || opening
 }
 
 /// Whether to render another block in this call: for 30 ms.
