@@ -191,6 +191,32 @@ fn a_curve_of_a_return_acts_where_it_is_drawn_when_nothing_went_into_it_since_a_
     assert_eq!(differs(&want, &got), None);
 }
 
+/// A send that its mute lane holds shut puts nothing into the return, like one muted without a lane. A tone of the
+/// return's own isn't late after the input is taken away.
+#[test]
+fn a_curve_of_a_return_acts_where_it_is_drawn_when_a_mute_lane_let_nothing_into_it() {
+    let mut m = mix();
+    m.session.track_mut(m.vox).unwrap().mixer.inserts[0] = Some(delay(LATE));
+    let aux = m.session.track_mut(m.aux).unwrap();
+    aux.mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    let volume = aux.lane_mut(&AutoParam::Volume);
+    volume.set_point(JUMP as i64 - 1, -60.0);
+    volume.set_point(JUMP as i64, 0.0);
+    let mut muted = m.session.clone();
+    muted.track_mut(m.vox).unwrap().mixer.sends[0].as_mut().unwrap().mute = true;
+    let mut by_lane = m.session.clone();
+    by_lane.track_mut(m.vox).unwrap().lane_mut(&AutoParam::SendMute(0)).set_point(0, 1.0);
+    let [want, got] = [muted, by_lane].map(|s| {
+        play(s, |at, s| {
+            if at == 2 * LATE {
+                s.track_mut(m.aux).unwrap().mixer.input = Route::None;
+            }
+        })
+    });
+    assert!(want.iter().flatten().any(|x| x.abs() > 0.05), "the tone is heard");
+    assert_eq!(differs(&want, &got), None);
+}
+
 /// The level of a send is read at every sample, so it may move anywhere in a block, by any delay.
 #[test]
 fn a_moving_send_level_acts_where_it_is_drawn_behind_a_plugin_that_is_late() {

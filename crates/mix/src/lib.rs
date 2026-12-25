@@ -1177,7 +1177,10 @@ impl MixEngine {
             if gain <= 0.0 {
                 continue;
             }
-            dst.include(age, strip.resting);
+            // Held shut by its mute lane for the whole block, nothing goes in, as with a send muted without a lane.
+            if mute.as_ref().is_none_or(|mute| mute.opens(clock, frames)) {
+                dst.include(age, strip.resting);
+            }
             let src = with_level(moving, clock, frames, tap, &mut self.send_buf);
             let pan = (ordinary && src.len() == 1 && dst.fmt == ChannelFormat::Stereo)
                 .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(0)))
