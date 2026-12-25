@@ -15,18 +15,22 @@ fn block(p: &mut Box<dyn Plugin>) -> Vec<Vec<f32>> {
     io
 }
 
-/// The warnings logged, to tell which way the host went.
-static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// What the host and the fixture logged, to tell which way they went.
+static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-struct Warnings;
+fn logged(part: &str) -> bool {
+    LOG.lock().unwrap().iter().any(|l| l.contains(part))
+}
 
-impl log::Log for Warnings {
+struct Logger;
+
+impl log::Log for Logger {
     fn enabled(&self, m: &log::Metadata) -> bool {
-        m.level() <= log::Level::Warn
+        m.level() <= log::Level::Debug
     }
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) {
-            WARNINGS.lock().unwrap().push(r.args().to_string());
+            LOG.lock().unwrap().push(r.args().to_string());
         }
     }
     fn flush(&self) {}
@@ -38,8 +42,8 @@ fn main() {
         println!("editor_main_thread: test");
         return;
     }
-    log::set_logger(&Warnings).expect("logger");
-    log::set_max_level(log::LevelFilter::Warn);
+    log::set_logger(&Logger).expect("logger");
+    log::set_max_level(log::LevelFilter::Debug);
     common::fixture_dir();
     let mut p = soundcraft_clap_host::create(GAIN).expect("fixture");
     plugin_text_on_the_main_thread(p.as_mut());
@@ -77,6 +81,19 @@ fn main() {
     assert_eq!(ed.idle(), vec![("7".to_string(), 0.25)]);
     assert!((ed.param("7").unwrap_or(-1.0) - 0.25).abs() < 1e-6, "the live value follows the edit");
     assert!(ed.idle().is_empty(), "drained");
+    // The fixture asks to be shown from inside its own `show`, and edits the gain each time it is shown.
+    block(&mut p);
+    assert!(ed.idle().is_empty(), "shown once, not again at every idle");
+    // At full gain the fixture declines to be hidden, which could mean it is hidden already: the click
+    // gets a fresh editor, shown once (the fixture refuses a second `show` on the same one).
+    p.set_param("7", 2.0);
+    block(&mut p);
+    ed.open().expect("a fresh editor");
+    block(&mut p);
+    assert!(ed.is_open());
+    assert_eq!(ed.idle(), vec![("7".to_string(), 0.25)], "shown once on the fresh editor");
+    p.set_param("7", 0.25);
+    block(&mut p);
     ed.close();
     assert!(!ed.is_open());
     // Through the Plugin trait as well.
@@ -94,19 +111,105 @@ fn main() {
     assert!(ed.open().is_err());
     assert!(ed.idle().is_empty());
     ed.close();
-    // #901: a plugin dropped on another thread with its editor open (an audio callback dropped
-    // by the device's thread) does not destroy the editor there, clap.gui being main-thread only:
-    // it warns and leaves it.
+    #[cfg(windows)]
+    a_dropped_plugin_leaves_no_message_behind();
+    a_plugin_dropped_on_another_thread_goes_on_this_one();
+    a_playing_plugin_gets_the_restart_it_asks_for();
+    println!("editor_main_thread: ok");
+}
+
+/// #901, #902: another thread lets go of a plugin that has its editor open (the audio device's thread, of
+/// its callback). Its handles find it gone at once, but it waits for the main thread to destroy it
+/// and its editor: `clap.gui` and `destroy` are main-thread only, and stopping it can leave messages
+/// for it there. The fixture asserts that its GUI goes first.
+fn a_plugin_dropped_on_another_thread_goes_on_this_one() {
+    let drop_elsewhere = |open: bool| {
+        LOG.lock().unwrap().clear();
+        let mut p = soundcraft_clap_host::create(GAIN).expect("fixture");
+        p.prepare(48_000.0, 64, 2);
+        block(&mut p);
+        let mut ed = p.editor().expect("editor handle");
+        if open {
+            ed.open().expect("open on the main thread");
+        }
+        std::thread::Builder::new().name("audio".into()).spawn(move || drop(p)).expect("spawn").join().expect("no panic");
+        assert!(!ed.is_open());
+        assert_eq!(ed.param("7"), None, "the plugin is gone");
+        assert!(ed.idle().is_empty());
+        if !open {
+            // Asked with its GUI still there, the handle would close that itself, which is the release's job here.
+            assert!(ed.open().is_err());
+        }
+        assert!(!logged("destroyed on"), "it waits for the main thread: {:?}", LOG.lock().unwrap());
+        #[cfg(windows)]
+        hand_out_messages();
+    };
+    let gone_here = || {
+        assert!(logged("destroyed on its own thread"), "{:?}", LOG.lock().unwrap());
+        assert!(!logged("editor still open"), "{:?}", LOG.lock().unwrap());
+    };
+    for open in [true, false] {
+        drop_elsewhere(open);
+        std::thread::spawn(soundcraft_clap_host::release_dropped).join().expect("no panic");
+        assert!(!logged("destroyed on"), "only the main thread lets go of it");
+        soundcraft_clap_host::release_dropped();
+        gone_here();
+    }
+    // The app's exit leaves none behind.
+    drop_elsewhere(true);
+    soundcraft_clap_host::shutdown();
+    gone_here();
+    #[cfg(windows)]
+    hand_out_messages();
+}
+
+/// The plugin finds a new latency while the audio thread plays it, and asks for the restart that
+/// makes it count: the handle on the main thread gives it that, and the plugin plays on. The
+/// fixture asserts that it is never deactivated while it processes, nor processed while inactive.
+fn a_playing_plugin_gets_the_restart_it_asks_for() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let mut p = soundcraft_clap_host::create(GAIN).expect("fixture");
     p.prepare(48_000.0, 64, 2);
-    let mut ed = p.editor().expect("editor handle");
-    ed.open().expect("open on the main thread");
-    std::thread::Builder::new().name("audio".into()).spawn(move || drop(p)).expect("spawn").join().expect("no panic");
-    let left = "clap: editor still open while its plugin is destroyed off the main thread";
-    assert!(WARNINGS.lock().unwrap().iter().any(|w| w == left), "{:?}", WARNINGS.lock().unwrap());
-    assert!(!ed.is_open());
-    assert!(ed.open().is_err());
-    println!("editor_main_thread: ok");
+    p.set_param("7", 0.5);
+    let mut ed = p.editor().expect("handle");
+    assert_eq!(p.latency(), 3);
+    let (stop, seen) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(3)));
+    let (stopping, seeing) = (Arc::clone(&stop), Arc::clone(&seen));
+    let audio = std::thread::Builder::new()
+        .name("audio".into())
+        .spawn(move || {
+            let mut mode = 0.0;
+            while !stopping.load(Ordering::Relaxed) {
+                // Back to the short latency once the long one counts.
+                let want = if p.latency() == 16 { 0.0 } else { 2.0 };
+                if want != mode {
+                    mode = want;
+                    p.set_param("3", mode);
+                }
+                let io = block(&mut p);
+                assert!(
+                    io[0].iter().all(|x| *x == 0.5) || io[0].iter().all(|x| *x == 0.0),
+                    "a block is processed, or silent for the restart: {}",
+                    io[0][0]
+                );
+                seeing.store(p.latency(), Ordering::Relaxed);
+                std::thread::yield_now();
+            }
+            p
+        })
+        .expect("spawn");
+    let begun = std::time::Instant::now();
+    for want in [16, 3, 16] {
+        while seen.load(Ordering::Relaxed) != want {
+            assert!(begun.elapsed().as_secs() < 30, "the latency of {want} never came");
+            ed.idle();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let mut p = audio.join().expect("the audio thread is fine");
+    assert_eq!(block(&mut p)[0], vec![0.5; 64], "still playing after the restarts");
 }
 
 /// The plugin answers choice and value text on the main thread, and refuses text it can't parse.
@@ -126,4 +229,29 @@ fn editor_text_before_any_edit(ed: &mut dyn soundcraft_dsp::PluginEditor) {
     assert_eq!(ed.value_from_text("3", "b"), Some(1.0));
     assert_eq!(ed.value_from_text("3", "nope"), None);
     assert!((ed.param("7").unwrap_or(-1.0) - 1.0).abs() < 1e-6);
+}
+
+/// The fixture posts to a window its instances share, when it starts and when it stops, and ends the
+/// process if a message arrives for an instance that is gone. A bounce makes, runs and drops one
+/// before anyone hands out messages.
+#[cfg(windows)]
+fn a_dropped_plugin_leaves_no_message_behind() {
+    let _first = soundcraft_clap_host::create(GAIN).expect("fixture");
+    let mut copy = soundcraft_clap_host::create(GAIN).expect("fixture");
+    copy.prepare(48_000.0, 64, 2);
+    drop(copy);
+    hand_out_messages();
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)] // this thread's own message queue
+fn hand_out_messages() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+    // SAFETY: `PeekMessageW`/`DispatchMessageW` on this thread's own queue; `msg` outlives both.
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            DispatchMessageW(&msg);
+        }
+    }
 }
