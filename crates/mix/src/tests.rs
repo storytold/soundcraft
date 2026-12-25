@@ -3588,8 +3588,7 @@ fn a_track_is_heard_in_a_bounce_when_a_send_takes_it_there() {
         (named("Cue"), Route::None),
     ];
     for (output, sent) in routes {
-        let mut s = Session::default();
-        s.outputs = vec![path("Speakers", 0), path("Cue", 2)];
+        let mut s = Session { outputs: vec![path("Speakers", 0), path("Cue", 2)], ..Session::default() };
         s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4096]; 2] })));
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
         let clip = s.new_clip_id();
