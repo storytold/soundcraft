@@ -36,6 +36,8 @@ struct Registry {
     infos: HashMap<String, (ClapDescriptor, &'static PluginInfo)>,
     /// Ids in `infos` whose plugin makes stereo from mono.
     mono_to_stereo: HashSet<String>,
+    /// Ids of plugins with a sidechain input.
+    key_input: HashSet<String>,
     /// Ids that failed to instantiate (not retried every UI frame), with the file that failed: another copy is tried.
     failed: HashMap<String, PathBuf>,
     /// Each file the last scan read, with its modified time and the plugins in it, so a scan for new plugins reads
@@ -983,6 +985,11 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), ClapErro
                     } else {
                         r.mono_to_stereo.remove(id);
                     }
+                    if inst.key_input() {
+                        r.key_input.insert(id.to_string());
+                    } else {
+                        r.key_input.remove(id);
+                    }
                     i
                 }
             };
@@ -1019,6 +1026,10 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
 
 pub fn mono_to_stereo(id: &str) -> bool {
     plugin_info(id).is_some() && lock().mono_to_stereo.contains(id)
+}
+
+pub fn has_key_input(id: &str) -> bool {
+    plugin_info(id).is_some() && lock().key_input.contains(id)
 }
 
 #[cfg(test)]

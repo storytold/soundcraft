@@ -35,7 +35,7 @@ fn install_fixture_now() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     install::build_and_copy(&manifest, &target, lib, &dir.join("Fixture.clap"));
-    assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 8);
+    assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 9);
 }
 
 #[test]
@@ -557,4 +557,28 @@ fn a_mono_in_clap_plugin_makes_a_mono_aux_stereo_and_hears_both_sides() {
     assert!(out[0][2000].abs() > 0.01 && out[1][2000].abs() > 0.01, "the right side of the bus is heard: {} {}", out[0][2000], out[1][2000]);
     assert!(e.undo());
     assert_eq!(e.session().track(aux).unwrap().format, ChannelFormat::Mono);
+}
+
+/// `mix.insert_key` on a hosted CLAP plugin: it hears a muted track in the mix, and not once the sidechain is off. The
+/// session keeps the source.
+#[test]
+fn a_clap_plugin_hears_its_sidechain_in_the_mix() {
+    install_fixture();
+    let mut e = Engine::default();
+    let s = e.session_mut();
+    let (pad, key) = (s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None), s.add_track(TrackKind::Audio, ChannelFormat::Mono, None));
+    s.pool.insert(SourceId(79), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4800]] })));
+    let id = s.new_clip_id();
+    let tr = s.track_mut(key).unwrap();
+    tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "key", SourceId(79), 0, 0, 4800));
+    tr.mixer.mute = true;
+    let heard = |e: &Engine| soundcraft_mix::render_range(e.session(), Range::new(0, 4800), 512)[0][2000];
+    e.execute("mix.insert", &json!({"track": pad.0, "slot": 0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    assert!(e.execute("mix.insert_key", &json!({"track": pad.0, "slot": 0, "source_track": key.0})).is_err(), "it has no sidechain");
+    e.execute("mix.insert", &json!({"track": pad.0, "slot": 0, "plugin": "clap:org.soundcraft.test.key_in"})).unwrap();
+    assert!(heard(&e).abs() < 1e-6);
+    e.execute("mix.insert_key", &json!({"track": pad.0, "slot": 0, "source_track": key.0})).unwrap();
+    assert!((heard(&e) - 0.25).abs() < 1e-3, "{}", heard(&e));
+    e.execute("mix.insert_key", &json!({"track": pad.0, "slot": 0})).unwrap();
+    assert!(heard(&e).abs() < 1e-6);
 }

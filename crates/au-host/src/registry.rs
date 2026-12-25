@@ -29,6 +29,8 @@ struct Registry {
     scanned: Option<Vec<AuDescriptor>>,
     /// One leaked `PluginInfo` per plugin type that was actually instantiated.
     infos: HashMap<String, &'static PluginInfo>,
+    /// Ids of plugins with a sidechain input.
+    key_input: HashSet<String>,
     /// Ids that failed to instantiate (not retried every UI frame).
     failed: HashSet<String>,
 }
@@ -194,6 +196,9 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo, u32), AuE
                 None => {
                     let i = build_info(&desc, &inst);
                     r.infos.insert(id.to_string(), i);
+                    if inst.key_input() {
+                        r.key_input.insert(id.to_string());
+                    }
                     i
                 }
             };
@@ -232,6 +237,10 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     }
     // Instantiate once to learn the parameters.
     crate::metadata_or_warn(id, instantiate_raw(id)).map(|(_, info, _)| info)
+}
+
+pub fn has_key_input(id: &str) -> bool {
+    plugin_info(id).is_some() && registry().lock().unwrap_or_else(PoisonError::into_inner).key_input.contains(id)
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ const SYNTH: &str = "clap:org.soundcraft.test.synth";
 fn scan_lists_both_fixture_plugins() {
     let dir = fixture_dir();
     let found = soundcraft_clap_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 8);
+    assert_eq!(found.len(), 9);
     let g = found.iter().find(|d| d.id == GAIN).unwrap();
     assert_eq!(g.name, "Fixture Gain");
     assert_eq!(g.vendor, "SoundCraft tests");
@@ -382,5 +382,29 @@ impl PrivateDir {
 impl Drop for PrivateDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The sidechain goes to the input port that isn't the main one, wherever it is in the list, and only once it is on.
+#[test]
+fn a_sidechain_reaches_its_port_when_it_is_on() {
+    const KEY_IN: &str = "clap:org.soundcraft.test.key_in";
+    fixture_dir();
+    assert!(soundcraft_clap_host::has_key_input(KEY_IN));
+    assert!(!soundcraft_clap_host::has_key_input(GAIN) && !soundcraft_clap_host::has_key_input(SYNTH), "no second input");
+    assert!(!soundcraft_clap_host::has_key_input("compressor"), "not a CLAP plugin");
+    let mut p = soundcraft_clap_host::create(KEY_IN).unwrap();
+    // Longer than the plugin's block, so that it comes in pieces.
+    let key: Vec<Vec<f32>> = [0.001, 0.003].iter().map(|g| (0..100).map(|i| i as f32 * g).collect()).collect();
+    for (on, factor) in [(false, 0.0), (true, 0.002), (false, 0.0)] {
+        p.set_key_input(on);
+        p.prepare(48_000.0, 32, 2);
+        assert_eq!(p.key_channels() > 0, on);
+        let mut io = vec![vec![0.5f32; 100]; 2];
+        p.process_keyed(&mut io, &key, 100);
+        assert!(io.iter().all(|c| c.iter().enumerate().all(|(i, x)| (x - 0.5 - i as f32 * factor).abs() < 1e-6)), "on: {on}");
+        p.process(&mut io, 100);
+        p.process(&mut io, 100);
+        assert!(!on || io[0].iter().enumerate().all(|(i, x)| (x - 0.5 - i as f32 * factor).abs() < 1e-6), "no key is silence");
     }
 }

@@ -47,6 +47,13 @@ impl PortBuffers {
         self.data.get(port).and_then(|p| p.get(ch)).map(Vec::as_slice)
     }
 
+    /// Zeroes the first `frames` of every channel of `port`.
+    pub fn silence(&mut self, port: usize, frames: usize) {
+        for ch in self.data.get_mut(port).into_iter().flatten() {
+            ch.iter_mut().take(frames).for_each(|x| *x = 0.0);
+        }
+    }
+
     pub fn channel_mut(&mut self, port: usize, ch: usize) -> Option<&mut [f32]> {
         self.data.get_mut(port).and_then(|p| p.get_mut(ch)).map(Vec::as_mut_slice)
     }
@@ -117,6 +124,17 @@ pub(super) unsafe fn plugin_latency(plugin: *const clap_plugin, latency: *const 
         Some(f) => unsafe { f(plugin) },
         None => 0,
     }
+}
+
+/// The main audio port: the one marked so, else the first with channels.
+pub(crate) fn main_port(ports: &[PortInfo]) -> Option<usize> {
+    ports.iter().position(|p| p.main && p.channels > 0).or_else(|| ports.iter().position(|p| p.channels > 0))
+}
+
+/// The input port that is a sidechain: the first with channels that isn't the main one.
+pub(crate) fn key_port(ports: &[PortInfo]) -> Option<usize> {
+    let main = main_port(ports)?;
+    ports.iter().enumerate().position(|(i, p)| i != main && p.channels > 0)
 }
 
 /// What one audio port looks like.
@@ -308,13 +326,16 @@ impl Instance {
         unsafe { audio_ports(self.plugin, self.ports, is_input) }
     }
 
+    /// Whether the plugin has a sidechain: an audio input besides the main one ([`key_port`]).
+    pub fn key_input(&self) -> bool {
+        self.audio_ports(true).is_ok_and(|ports| key_port(&ports).is_some())
+    }
+
     /// Whether the main ports are mono in and stereo out.
     pub fn mono_to_stereo(&self) -> bool {
         let main = |is_input| {
             let ports = self.audio_ports(is_input).ok()?;
-            // The ports that processing uses (`pick_main`): one without channels is never the main one.
-            let mut used = ports.iter().filter(|p| p.channels > 0);
-            used.clone().find(|p| p.main).or_else(|| used.next()).map(|p| p.channels)
+            main_port(&ports).and_then(|i| ports.get(i)).map(|p| p.channels)
         };
         main(true) == Some(1) && main(false) == Some(2)
     }

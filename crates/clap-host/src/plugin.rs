@@ -1,6 +1,6 @@
 //! `ClapPlugin`: a loaded CLAP instance behind the safe `soundcraft_dsp::Plugin` trait.
 
-use crate::ffi::{EVENT_CAP, Event, GuiLink, Instance, NotePort, PortBuffers, ProcessInput};
+use crate::ffi::{EVENT_CAP, Event, GuiLink, Instance, NotePort, PortBuffers, ProcessInput, key_port, main_port};
 use clap_sys::ext::note_ports::{CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI};
 use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport};
 use std::sync::Arc;
@@ -46,6 +46,9 @@ pub struct ClapPlugin {
     inputs: PortBuffers,
     outputs: PortBuffers,
     in_main: Option<usize>,
+    /// The sidechain is on (from the next `prepare`), and the input port it goes to, if the plugin has one.
+    key_on: bool,
+    in_key: Option<usize>,
     out_main: Option<usize>,
     notes: NoteMode,
     /// The note port takes raw MIDI (controllers, pitch bend, program changes).
@@ -75,6 +78,8 @@ impl ClapPlugin {
             inputs: PortBuffers::new(&[], 0),
             outputs: PortBuffers::new(&[], 0),
             in_main: None,
+            key_on: false,
+            in_key: None,
             out_main: None,
             notes: NoteMode::None,
             midi_in: false,
@@ -228,10 +233,6 @@ fn is_midi_note_off(status: u8, velocity: u8) -> bool {
     }
 }
 
-fn pick_main(ports: &[crate::ffi::PortInfo]) -> Option<usize> {
-    ports.iter().position(|p| p.main && p.channels > 0).or_else(|| ports.iter().position(|p| p.channels > 0))
-}
-
 fn note_mode(p: Option<NotePort>) -> NoteMode {
     match p {
         Some(p) if p.supported & CLAP_NOTE_DIALECT_CLAP != 0 => NoteMode::Clap,
@@ -299,6 +300,7 @@ impl Plugin for ClapPlugin {
                 self.inputs = PortBuffers::new(&[], 0);
                 self.outputs = PortBuffers::new(&[], 0);
                 self.in_main = None;
+                self.in_key = None;
                 self.out_main = None;
                 self.max_block = 0;
                 self.inst.clear_latency();
@@ -306,8 +308,9 @@ impl Plugin for ClapPlugin {
                 return;
             }
         };
-        self.in_main = pick_main(&ins);
-        self.out_main = pick_main(&outs);
+        self.in_main = main_port(&ins);
+        self.in_key = if self.key_on { key_port(&ins) } else { None };
+        self.out_main = main_port(&outs);
         self.inputs = PortBuffers::new(&ins.iter().map(|p| p.channels).collect::<Vec<_>>(), mb);
         self.outputs = PortBuffers::new(&outs.iter().map(|p| p.channels).collect::<Vec<_>>(), mb);
         let port = self.inst.note_port();
@@ -340,6 +343,18 @@ impl Plugin for ClapPlugin {
         }
         // `clap.render`: plugins without it render the same way either way.
         self.inst.set_render_mode(offline);
+    }
+
+    fn set_key_input(&mut self, on: bool) {
+        self.key_on = on;
+    }
+
+    fn key_channels(&self) -> usize {
+        if self.in_key.is_some() { 2 } else { 0 }
+    }
+
+    fn process_keyed(&mut self, io: &mut [Vec<f32>], key: &[Vec<f32>], frames: usize) {
+        self.run(io, key, frames);
     }
 
     fn reset(&mut self) {
@@ -389,73 +404,7 @@ impl Plugin for ClapPlugin {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        if self.max_block == 0 {
-            return;
-        }
-        let ch = self.channels.min(io.len());
-        let frames = io.iter().take(ch).map(Vec::len).fold(frames, usize::min);
-        if frames == 0 || ch == 0 {
-            return;
-        }
-        let Some(turn) = self.inst.turn() else {
-            // The main thread is restarting the plugin: it has nothing to play in this block, and
-            // what it was to be told comes at the start of the next.
-            for c in io.iter_mut().take(ch) {
-                c.iter_mut().take(frames).for_each(|x| *x = 0.0);
-            }
-            self.queue.iter_mut().for_each(|e| e.set_time(0));
-            self.steady = self.steady.saturating_add(i64::try_from(frames).unwrap_or(0));
-            return;
-        };
-        self.latency = self.inst.latency() as usize;
-        // Only with the turn: a plugin that is being restarted is inactive too.
-        if !self.inst.is_active() {
-            // After a restart that failed: a note queued before it did is not to sound once the plugin is
-            // back, and the rest comes at the start of the first block then.
-            self.queue.retain(|e| !starts_note(e));
-            self.queue.iter_mut().for_each(|e| e.set_time(0));
-            return;
-        }
-        let last = u32::try_from(frames - 1).unwrap_or(u32::MAX);
-        for e in &mut self.queue {
-            if e.time() > last {
-                e.set_time(last);
-            }
-        }
-        let mut start = 0usize;
-        while start < frames {
-            let n = (frames - start).min(self.max_block);
-            let end = u32::try_from(start + n).unwrap_or(u32::MAX);
-            // Feed the main input port (mono sources fill every port channel).
-            if let Some(p) = self.in_main {
-                feed_input(&mut self.inputs, p, io, ch, (start, n));
-            }
-            let k = self.queue.iter().position(|e| e.time() >= end).unwrap_or(self.queue.len());
-            let offset = u32::try_from(start).unwrap_or(u32::MAX);
-            let events = self.queue.get(..k).unwrap_or(&[]);
-            let r = self.inst.process(
-                &turn,
-                ProcessInput {
-                    frames: n,
-                    steady_time: self.steady,
-                    inputs: &mut self.inputs,
-                    outputs: &mut self.outputs,
-                    events,
-                    offset,
-                    transport: self.transport.as_ref(),
-                },
-            );
-            self.queue.drain(..k);
-            self.steady = self.steady.saturating_add(i64::try_from(n).unwrap_or(0));
-            match (r, self.out_main) {
-                (Ok(_), Some(p)) => {
-                    read_output(&self.outputs, p, io, ch, (start, n));
-                }
-                (Err(e), _) => log::debug!("{}: {e}", self.info.id),
-                _ => {}
-            }
-            start += n;
-        }
+        self.run(io, &[], frames);
     }
 
     fn latency(&self) -> usize {
@@ -551,6 +500,86 @@ impl Plugin for ClapPlugin {
     fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
         let link = self.inst.state_link()?;
         Some(Box::new(move || link.save_state()))
+    }
+}
+
+impl ClapPlugin {
+    /// One block, with `key` on the sidechain port (nothing: silence).
+    fn run(&mut self, io: &mut [Vec<f32>], key: &[Vec<f32>], frames: usize) {
+        if self.max_block == 0 {
+            return;
+        }
+        let ch = self.channels.min(io.len());
+        let frames = io.iter().take(ch).map(Vec::len).fold(frames, usize::min);
+        if frames == 0 || ch == 0 {
+            return;
+        }
+        let Some(turn) = self.inst.turn() else {
+            // The main thread is restarting the plugin: it has nothing to play in this block, and
+            // what it was to be told comes at the start of the next.
+            for c in io.iter_mut().take(ch) {
+                c.iter_mut().take(frames).for_each(|x| *x = 0.0);
+            }
+            self.queue.iter_mut().for_each(|e| e.set_time(0));
+            self.steady = self.steady.saturating_add(i64::try_from(frames).unwrap_or(0));
+            return;
+        };
+        self.latency = self.inst.latency() as usize;
+        // Only with the turn: a plugin that is being restarted is inactive too.
+        if !self.inst.is_active() {
+            // After a restart that failed: a note queued before it did is not to sound once the plugin is
+            // back, and the rest comes at the start of the first block then.
+            self.queue.retain(|e| !starts_note(e));
+            self.queue.iter_mut().for_each(|e| e.set_time(0));
+            return;
+        }
+        let last = u32::try_from(frames - 1).unwrap_or(u32::MAX);
+        for e in &mut self.queue {
+            if e.time() > last {
+                e.set_time(last);
+            }
+        }
+        let mut start = 0usize;
+        while start < frames {
+            let n = (frames - start).min(self.max_block);
+            let end = u32::try_from(start + n).unwrap_or(u32::MAX);
+            // Feed the main input port (mono sources fill every port channel).
+            if let Some(p) = self.in_main {
+                feed_input(&mut self.inputs, p, io, ch, (start, n));
+            }
+            if let Some(p) = self.in_key {
+                if key.iter().map(Vec::len).min().is_some_and(|len| len >= start + n) {
+                    feed_input(&mut self.inputs, p, key, key.len(), (start, n));
+                } else {
+                    self.inputs.silence(p, n);
+                }
+            }
+            let k = self.queue.iter().position(|e| e.time() >= end).unwrap_or(self.queue.len());
+            let offset = u32::try_from(start).unwrap_or(u32::MAX);
+            let events = self.queue.get(..k).unwrap_or(&[]);
+            let r = self.inst.process(
+                &turn,
+                ProcessInput {
+                    frames: n,
+                    steady_time: self.steady,
+                    inputs: &mut self.inputs,
+                    outputs: &mut self.outputs,
+                    events,
+                    offset,
+                    transport: self.transport.as_ref(),
+                },
+            );
+            self.queue.drain(..k);
+            self.steady = self.steady.saturating_add(i64::try_from(n).unwrap_or(0));
+            match (r, self.out_main) {
+                (Ok(_), Some(p)) => {
+                    read_output(&self.outputs, p, io, ch, (start, n));
+                }
+                (Err(e), _) => log::debug!("{}: {e}", self.info.id),
+                _ => {}
+            }
+            start += n;
+        }
     }
 }
 

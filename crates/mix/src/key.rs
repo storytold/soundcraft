@@ -66,9 +66,12 @@ pub fn set_key_source(ins: &mut Insert, source: Option<KeySource>) -> bool {
     true
 }
 
-/// Whether a plugin has a sidechain input this host can feed: the built-in compressor and gate, and VST3 plugins with one.
+/// Whether a plugin has a sidechain input: the built-in compressor and gate, and the hosted plugins with one.
 pub fn takes_key(plugin: &str) -> bool {
-    matches!(plugin, "compressor" | "expander_gate") || soundcraft_vst3_host::has_key_input(plugin)
+    matches!(plugin, "compressor" | "expander_gate")
+        || soundcraft_vst3_host::has_key_input(plugin)
+        || soundcraft_clap_host::has_key_input(plugin)
+        || soundcraft_au_host::has_key_input(plugin)
 }
 
 /// Whether `t` may listen to `source`: not to itself, nor to a track that passes no sound of its own.

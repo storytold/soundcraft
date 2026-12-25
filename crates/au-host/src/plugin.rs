@@ -31,6 +31,8 @@ pub struct AuPlugin {
     held: [bool; 128],
     /// Takes audio input (effects); instruments replace the buffer contents.
     has_input: bool,
+    /// The sidechain is on, from the next `prepare`.
+    key_on: bool,
     /// Accepts MIDI (instruments and music effects).
     takes_midi: bool,
     channels: usize,
@@ -59,6 +61,7 @@ impl AuPlugin {
             events: Vec::with_capacity(EVENT_CAP),
             held: [false; 128],
             has_input,
+            key_on: false,
             takes_midi,
             channels: 2,
             latency: 0,
@@ -119,7 +122,7 @@ impl Plugin for AuPlugin {
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize) {
         let sr = if sample_rate.is_finite() && sample_rate > 0.0 { f64::from(sample_rate) } else { 48_000.0 };
         self.channels = channels.clamp(1, MAX_CHANNELS);
-        match self.inst.configure(sr, max_block, self.channels) {
+        match self.inst.configure(sr, max_block, self.channels, self.key_on) {
             Ok(_) => {
                 self.latency = self.inst.latency();
                 self.tail = self.inst.tail();
@@ -139,6 +142,18 @@ impl Plugin for AuPlugin {
     fn set_offline(&mut self, offline: bool) {
         // Units without the setting render the same way either way.
         self.inst.set_offline(offline);
+    }
+
+    fn set_key_input(&mut self, on: bool) {
+        self.key_on = on;
+    }
+
+    fn key_channels(&self) -> usize {
+        if self.inst.key_channels() > 0 { 2 } else { 0 }
+    }
+
+    fn process_keyed(&mut self, io: &mut [Vec<f32>], key: &[Vec<f32>], frames: usize) {
+        self.run(io, key, frames);
     }
 
     fn reset(&mut self) {
@@ -177,75 +192,7 @@ impl Plugin for AuPlugin {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        let ch = self.channels.min(io.len());
-        let frames = io.iter().take(ch).map(Vec::len).fold(frames, usize::min);
-        if frames == 0 || ch == 0 {
-            return;
-        }
-        if !self.inst.is_ready() {
-            // Effects pass through; instruments are silent.
-            if !self.has_input {
-                for c in io.iter_mut().take(ch) {
-                    c.iter_mut().take(frames).for_each(|s| *s = 0.0);
-                }
-            }
-            self.events.clear();
-            return;
-        }
-        let max = self.inst.max_frames();
-        let au_ch = self.inst.channels();
-        let last = u32::try_from(frames - 1).unwrap_or(u32::MAX);
-        for e in &mut self.events {
-            e.time = e.time.min(last);
-        }
-        let mut start = 0usize;
-        while start < frames {
-            let n = (frames - start).min(max);
-            if self.has_input {
-                for c in 0..au_ch {
-                    let src = io.get(c.min(ch - 1)).and_then(|s| s.get(start..start + n));
-                    if let (Some(src), Some(dst)) = (src, self.inst.input_mut(c).and_then(|d| d.get_mut(..n))) {
-                        dst.copy_from_slice(src);
-                    }
-                }
-            }
-            let end = start + n;
-            let k = self.events.iter().position(|e| e.time as usize >= end).unwrap_or(self.events.len());
-            for e in self.events.iter().take(k) {
-                let offset = u32::try_from((e.time as usize).saturating_sub(start)).unwrap_or(0);
-                self.inst.midi(e.status, e.data1, e.data2, offset);
-            }
-            self.events.drain(..k);
-            match self.inst.render(n) {
-                Ok(()) => {
-                    for (c, dst) in io.iter_mut().take(ch).enumerate() {
-                        let Some(dst) = dst.get_mut(start..end) else { continue };
-                        if ch == 1 && au_ch >= 2 {
-                            if let (Some(l), Some(r)) = (self.inst.output(0, n), self.inst.output(1, n)) {
-                                for ((d, a), b) in dst.iter_mut().zip(l).zip(r) {
-                                    *d = 0.5 * (a + b);
-                                }
-                            }
-                        } else if let Some(src) = self.inst.output(c.min(au_ch.saturating_sub(1)), n) {
-                            for (d, &s) in dst.iter_mut().zip(src) {
-                                *d = s;
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    log::debug!("{}: render failed ({e})", self.info.id);
-                    if !self.has_input {
-                        for c in io.iter_mut().take(ch) {
-                            if let Some(d) = c.get_mut(start..end) {
-                                d.iter_mut().for_each(|s| *s = 0.0);
-                            }
-                        }
-                    }
-                }
-            }
-            start = end;
-        }
+        self.run(io, &[], frames);
     }
 
     fn latency(&self) -> usize {
@@ -336,6 +283,97 @@ impl Plugin for AuPlugin {
     fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
         let link = self.inst.state_link();
         Some(Box::new(move || link.save_state()))
+    }
+}
+
+impl AuPlugin {
+    /// Copies `n` frames of `key` from `start` to the sidechain, if it is on (silence when there are none; a mono one takes
+    /// the average of the first two).
+    fn feed_key(&mut self, key: &[Vec<f32>], start: usize, n: usize) {
+        let channels = self.inst.key_channels();
+        let side = |c: usize| key.get(c.min(key.len().saturating_sub(1))).and_then(|s| s.get(start..start + n));
+        for c in 0..channels {
+            let Some(dst) = self.inst.key_mut(c).and_then(|d| d.get_mut(..n)) else { continue };
+            match (side(c), side(1)) {
+                (Some(l), Some(r)) if channels == 1 => dst.iter_mut().zip(l).zip(r).for_each(|((d, l), r)| *d = 0.5 * (l + r)),
+                (Some(src), _) => dst.copy_from_slice(src),
+                _ => dst.fill(0.0),
+            }
+        }
+    }
+
+    /// One block, with `key` on the sidechain (nothing: silence).
+    fn run(&mut self, io: &mut [Vec<f32>], key: &[Vec<f32>], frames: usize) {
+        let ch = self.channels.min(io.len());
+        let frames = io.iter().take(ch).map(Vec::len).fold(frames, usize::min);
+        if frames == 0 || ch == 0 {
+            return;
+        }
+        if !self.inst.is_ready() {
+            // Effects pass through; instruments are silent.
+            if !self.has_input {
+                for c in io.iter_mut().take(ch) {
+                    c.iter_mut().take(frames).for_each(|s| *s = 0.0);
+                }
+            }
+            self.events.clear();
+            return;
+        }
+        let max = self.inst.max_frames();
+        let au_ch = self.inst.channels();
+        let last = u32::try_from(frames - 1).unwrap_or(u32::MAX);
+        for e in &mut self.events {
+            e.time = e.time.min(last);
+        }
+        let mut start = 0usize;
+        while start < frames {
+            let n = (frames - start).min(max);
+            if self.has_input {
+                for c in 0..au_ch {
+                    let src = io.get(c.min(ch - 1)).and_then(|s| s.get(start..start + n));
+                    if let (Some(src), Some(dst)) = (src, self.inst.input_mut(c).and_then(|d| d.get_mut(..n))) {
+                        dst.copy_from_slice(src);
+                    }
+                }
+            }
+            self.feed_key(key, start, n);
+            let end = start + n;
+            let k = self.events.iter().position(|e| e.time as usize >= end).unwrap_or(self.events.len());
+            for e in self.events.iter().take(k) {
+                let offset = u32::try_from((e.time as usize).saturating_sub(start)).unwrap_or(0);
+                self.inst.midi(e.status, e.data1, e.data2, offset);
+            }
+            self.events.drain(..k);
+            match self.inst.render(n) {
+                Ok(()) => {
+                    for (c, dst) in io.iter_mut().take(ch).enumerate() {
+                        let Some(dst) = dst.get_mut(start..end) else { continue };
+                        if ch == 1 && au_ch >= 2 {
+                            if let (Some(l), Some(r)) = (self.inst.output(0, n), self.inst.output(1, n)) {
+                                for ((d, a), b) in dst.iter_mut().zip(l).zip(r) {
+                                    *d = 0.5 * (a + b);
+                                }
+                            }
+                        } else if let Some(src) = self.inst.output(c.min(au_ch.saturating_sub(1)), n) {
+                            for (d, &s) in dst.iter_mut().zip(src) {
+                                *d = s;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::debug!("{}: render failed ({e})", self.info.id);
+                    if !self.has_input {
+                        for c in io.iter_mut().take(ch) {
+                            if let Some(d) = c.get_mut(start..end) {
+                                d.iter_mut().for_each(|s| *s = 0.0);
+                            }
+                        }
+                    }
+                }
+            }
+            start = end;
+        }
     }
 }
 

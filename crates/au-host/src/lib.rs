@@ -221,6 +221,9 @@ mod api {
     pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         registry::plugin_info(id)
     }
+    pub fn has_key_input(id: &str) -> bool {
+        registry::has_key_input(id)
+    }
     pub fn preset_codes(data: &[u8]) -> Option<[u32; 3]> {
         crate::ffi::preset_codes(data)
     }
@@ -244,6 +247,9 @@ mod api {
     }
     pub fn plugin_info(_id: &str) -> Option<&'static PluginInfo> {
         None
+    }
+    pub fn has_key_input(_id: &str) -> bool {
+        false
     }
     pub fn preset_codes(_data: &[u8]) -> Option<[u32; 3]> {
         None
@@ -315,6 +321,12 @@ fn metadata_or_warn<T>(id: &str, made: Result<T, AuError>) -> Option<T> {
 /// its parameters; the result is cached (and leaked, see the crate docs).
 pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     api::plugin_info(id)
+}
+
+/// Whether the plugin has a sidechain input ([`Plugin::set_key_input`]). Makes an instance the first time a plugin is
+/// asked about.
+pub fn has_key_input(id: &str) -> bool {
+    api::has_key_input(id)
 }
 
 #[cfg(test)]

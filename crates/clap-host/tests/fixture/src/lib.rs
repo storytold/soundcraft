@@ -16,6 +16,7 @@
 //!   advertised layout (2.0 once the host set the offline render mode through `clap.render`), -1.0
 //!   when they do not.
 //! - `org.soundcraft.test.mono_in`: the gain with a mono input port and a stereo output port.
+//! - `org.soundcraft.test.key_in`: the gain with a mono sidechain input as its first port, which it adds to the output.
 //! - `org.soundcraft.test.menu_isolation_a` and `.menu_isolation_b`: instruments with a shared
 //!   menu-search-only name token, so UI tests can match two controlled instruments and no effects.
 //!
@@ -73,6 +74,8 @@ static WIDE65_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wid
 
 static MONO_IN_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.mono_in", c"Fixture Mono In");
 
+static KEY_IN_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.key_in", c"Fixture Key In");
+
 static GAIN_DESC: clap_plugin_descriptor = clap_plugin_descriptor {
     clap_version: CLAP_VERSION,
     id: c"org.soundcraft.test.gain".as_ptr(),
@@ -125,6 +128,8 @@ struct Fx {
     synth: bool,
     /// The input port is mono (the output stays stereo).
     mono_in: bool,
+    /// The first input port is a mono sidechain; the main one comes second.
+    key_in: bool,
     /// `(ports per direction, channels per port)` for the wide fixtures.
     wide: Option<(u32, u32)>,
     gain: f64,
@@ -325,10 +330,10 @@ unsafe extern "C" fn process(p: *const clap_plugin, pr: *const clap_process) -> 
         }
         None
     } else {
-        if pr.audio_inputs_count != 1 {
+        if pr.audio_inputs_count != 1 + u32::from(f.key_in) {
             return CLAP_PROCESS_ERROR;
         }
-        Some(unsafe { &*pr.audio_inputs })
+        Some(unsafe { &*pr.audio_inputs.add(usize::from(f.key_in)) })
     };
     if f.gui_edit_pending {
         f.gui_edit_pending = false;
@@ -354,7 +359,8 @@ unsafe extern "C" fn process(p: *const clap_plugin, pr: *const clap_process) -> 
             let v = match input {
                 Some(inp) => {
                     let x = unsafe { *(*inp.data32.add(c.min(inp.channel_count as usize - 1))).add(i) };
-                    x * f.gain as f32
+                    let key = if f.key_in { unsafe { *(*(*pr.audio_inputs).data32).add(i) } } else { 0.0 };
+                    x * f.gain as f32 + key
                 }
                 None => (f.level * f.gain) as f32,
             };
@@ -465,7 +471,7 @@ unsafe extern "C" fn ports_count(p: *const clap_plugin, is_input: bool) -> u32 {
     if let Some((ports, _)) = unsafe { fx(p) }.wide {
         return ports;
     }
-    if is_input && unsafe { fx(p) }.synth { 0 } else { 1 }
+    if is_input && unsafe { fx(p) }.synth { 0 } else { 1 + u32::from(is_input && unsafe { fx(p) }.key_in) }
 }
 
 unsafe extern "C" fn ports_get(p: *const clap_plugin, index: u32, is_input: bool, info: *mut clap_audio_port_info) -> bool {
@@ -482,14 +488,17 @@ unsafe extern "C" fn ports_get(p: *const clap_plugin, index: u32, is_input: bool
         info.in_place_pair = clap_sys::id::CLAP_INVALID_ID;
         return true;
     }
-    if index != 0 || (is_input && unsafe { fx(p) }.synth) {
+    let key_in = is_input && unsafe { fx(p) }.key_in;
+    if index > u32::from(key_in) || (is_input && unsafe { fx(p) }.synth) {
         return false;
     }
     let info = unsafe { &mut *info };
     info.id = if is_input { 0 } else { 1 };
-    write_name(&mut info.name, c"main");
-    info.flags = CLAP_AUDIO_PORT_IS_MAIN;
-    let mono = is_input && unsafe { fx(p) }.mono_in;
+    let sidechain = key_in && index == 0;
+    info.id += 2 * index;
+    write_name(&mut info.name, if sidechain { c"sidechain" } else { c"main" });
+    info.flags = if sidechain { 0 } else { CLAP_AUDIO_PORT_IS_MAIN };
+    let mono = sidechain || (is_input && unsafe { fx(p) }.mono_in);
     info.channel_count = if mono { 1 } else { 2 };
     info.port_type = if mono { CLAP_PORT_MONO.as_ptr() } else { CLAP_PORT_STEREO.as_ptr() };
     info.in_place_pair = clap_sys::id::CLAP_INVALID_ID;
@@ -680,7 +689,7 @@ unsafe extern "C" fn on_main_thread(p: *const clap_plugin) {
 // ---- factory + entry ----
 
 unsafe extern "C" fn factory_count(_f: *const clap_plugin_factory) -> u32 {
-    8
+    9
 }
 
 unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
@@ -693,6 +702,7 @@ unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *co
         5 => &MONO_IN_DESC,
         6 => &MENU_ISOLATION_A_DESC,
         7 => &MENU_ISOLATION_B_DESC,
+        8 => &KEY_IN_DESC,
         _ => std::ptr::null(),
     }
 }
@@ -715,6 +725,8 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         (&WIDE65_DESC as *const _, false, Some((1, 65)))
     } else if id == c"org.soundcraft.test.mono_in" {
         (&MONO_IN_DESC as *const _, false, None)
+    } else if id == c"org.soundcraft.test.key_in" {
+        (&KEY_IN_DESC as *const _, false, None)
     } else {
         return std::ptr::null();
     };
@@ -736,6 +748,7 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         host,
         synth,
         mono_in: id == c"org.soundcraft.test.mono_in",
+        key_in: id == c"org.soundcraft.test.key_in",
         wide,
         gain: 1.0,
         mode: 0.0,

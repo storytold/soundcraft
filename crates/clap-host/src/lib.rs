@@ -171,6 +171,9 @@ mod api {
     pub fn mono_to_stereo(id: &str) -> bool {
         registry::mono_to_stereo(id)
     }
+    pub fn has_key_input(id: &str) -> bool {
+        registry::has_key_input(id)
+    }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
     }
@@ -242,6 +245,9 @@ mod api {
         None
     }
     pub fn mono_to_stereo(_id: &str) -> bool {
+        false
+    }
+    pub fn has_key_input(_id: &str) -> bool {
         false
     }
     pub fn shutdown() {}
@@ -422,6 +428,12 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
 /// [`plugin_info`]; false for one that can't be loaded.
 pub fn mono_to_stereo(id: &str) -> bool {
     api::mono_to_stereo(id)
+}
+
+/// Whether the plugin has a sidechain input ([`Plugin::set_key_input`]). Makes an instance the first time a plugin is
+/// asked about.
+pub fn has_key_input(id: &str) -> bool {
+    api::has_key_input(id)
 }
 
 /// For the app's exit: stops the scan helper processes that are running and starts no more, so a

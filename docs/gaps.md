@@ -27,7 +27,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 | G-10 | No control surfaces (HUI/MCU, EUCON) | Hardware | [hardware-parity.md](hardware-parity.md) | 40–70 |
 | G-11 | No external sync (MTC, LTC, MIDI clock, video reference) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-12 | Immersive delivery: no Dolby Atmos/ADM BWF, MPEG-H, binaural | Features | [file-format-parity.md](file-format-parity.md) | 50–80 |
-| G-13 | Sidechain inputs in CLAP and AU, ARA beyond VST3, out-of-process plugin sandboxing | Ecosystem | [plugin-parity.md](plugin-parity.md) | 30–50 |
+| G-13 | ARA beyond VST3, out-of-process plugin sandboxing | Ecosystem | [plugin-parity.md](plugin-parity.md) | 30–50 |
 | G-14 | Windows/Linux/Web exercised only lightly at runtime; no PR CI running the tests | Platforms / Stability | this file | 20–40 |
 | G-15 | Elastic Audio depth: one algorithm, no Elastic Pitch | Features | [target-app-parity.md](target-app-parity.md) | 30–45 |
 | G-16 | Template browser, track presets, workspace browser, batch rename | Features | [target-app-parity.md](target-app-parity.md) | 25–40 |
@@ -249,7 +249,7 @@ SDKs are licensed, so we'd write our own ADM and object renderer.
 
 ### G-13. Plugin ecosystem depth
 
-Sidechain (key input) buses for VST3 plugins only (and the built-in compressor and gate); ARA (Melodyne-style editing) for VST3 plugins only,
+ARA (Melodyne-style editing) for VST3 plugins only,
 with one document per track; plugins run in-process, so a crashing plugin can take the session down. ≈ 30–50 h. AAX
 cannot be hosted (#109): Avid's AAX SDK licence and PACE signing; owner decision, likely never.
 

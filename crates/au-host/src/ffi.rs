@@ -19,6 +19,10 @@ type CFIndex = isize;
 
 /// Most channels on one Audio Unit bus that we set up.
 pub const MAX_AU_CHANNELS: usize = 8;
+/// The input element (bus) that is a unit's sidechain.
+const KEY_ELEMENT: u32 = 1;
+/// Channels of the sidechain the host feeds.
+const KEY_CHANNELS: usize = 2;
 /// Largest render slice we configure.
 pub const MAX_SLICE: usize = 8192;
 /// Most parameters read from one unit.
@@ -43,6 +47,7 @@ const PROP_CLASS_INFO: u32 = 0;
 const PROP_PARAMETER_LIST: u32 = 3;
 const PROP_PARAMETER_INFO: u32 = 4;
 const PROP_STREAM_FORMAT: u32 = 8;
+const PROP_ELEMENT_COUNT: u32 = 11;
 const PROP_LATENCY: u32 = 12;
 const PROP_MAX_FRAMES: u32 = 14;
 const PROP_PARAMETER_VALUE_STRINGS: u32 = 16;
@@ -673,6 +678,8 @@ pub struct Instance {
     unit: AudioUnit,
     /// Leaked `Box<InputState>` read by `input_callback`; freed in `Drop` after disposal.
     input: *mut InputState,
+    /// The same for the sidechain, with no buffers while it is off.
+    key: *mut InputState,
     /// Leaked `Box<HostTime>` read by the host callbacks; freed in `Drop` after disposal.
     time: *mut HostTime,
     outputs: Vec<Vec<f32>>,
@@ -724,11 +731,13 @@ impl Instance {
             return Err(format!("AudioComponentInstanceNew failed ({st})"));
         }
         let input = Box::into_raw(Box::new(InputState { bufs: Vec::new(), frames: 0 }));
+        let key = Box::into_raw(Box::new(InputState { bufs: Vec::new(), frames: 0 }));
         let time = Box::into_raw(Box::new(HostTime::new()));
         let empty = AudioBuffer { number_channels: 1, data_byte_size: 0, data: ptr::null_mut() };
         let inst = Instance {
             unit,
             input,
+            key,
             time,
             outputs: Vec::new(),
             abl: AudioBufferList { number_buffers: 0, buffers: [empty; MAX_AU_CHANNELS] },
@@ -777,7 +786,7 @@ impl Instance {
         (st == 0 && v.is_finite()).then_some(v)
     }
 
-    fn format(&self, scope: u32, sample_rate: f64, channels: usize) -> OSStatus {
+    fn format(&self, scope: u32, element: u32, sample_rate: f64, channels: usize) -> OSStatus {
         let asbd = AudioStreamBasicDescription {
             sample_rate,
             format_id: FORMAT_LINEAR_PCM,
@@ -789,7 +798,7 @@ impl Instance {
             bits_per_channel: 32,
             reserved: 0,
         };
-        self.set_property(PROP_STREAM_FORMAT, scope, 0, &asbd)
+        self.set_property(PROP_STREAM_FORMAT, scope, element, &asbd)
     }
 
     /// Tells the unit whether it renders offline (a bounce) or in realtime, now and again each
@@ -807,8 +816,9 @@ impl Instance {
 
     /// (Re)configures and initializes the unit for `sample_rate`, `max_frames`-frame slices and
     /// (preferably) `channels` channels on its main input and output buses. Returns the channel
-    /// count it accepted. Not realtime-safe (allocates the buffers).
-    pub fn configure(&mut self, sample_rate: f64, max_frames: usize, channels: usize) -> Result<usize, String> {
+    /// count it accepted. With `key`, a unit that has a sidechain gets it connected, when it takes one
+    /// ([`Self::key_channels`]). Not realtime-safe (allocates the buffers).
+    pub fn configure(&mut self, sample_rate: f64, max_frames: usize, channels: usize, key: bool) -> Result<usize, String> {
         if self.initialized {
             // SAFETY: the unit is live and initialized.
             unsafe { AudioUnitUninitialize(self.unit) };
@@ -838,21 +848,21 @@ impl Instance {
             if let Some(t) = tried.get_mut(k) {
                 *t = ch;
             }
-            let o = self.format(SCOPE_OUTPUT, sample_rate, ch);
-            let i = if self.has_input { self.format(SCOPE_INPUT, sample_rate, ch) } else { 0 };
+            let o = self.format(SCOPE_OUTPUT, 0, sample_rate, ch);
+            let i = if self.has_input { self.format(SCOPE_INPUT, 0, sample_rate, ch) } else { 0 };
             if o != 0 || i != 0 {
                 last = if o != 0 { o } else { i };
                 continue;
             }
-            // SAFETY: the unit is live and uninitialized.
-            let st = unsafe { AudioUnitInitialize(self.unit) };
-            if st == 0 {
-                ok = Some(ch);
-                break;
+            match self.start(sample_rate, key) {
+                Ok(channels) => {
+                    ok = Some((ch, channels));
+                    break;
+                }
+                Err(st) => last = st,
             }
-            last = st;
         }
-        let ch = ok.ok_or_else(|| format!("the unit accepts no 1/2/{want}-channel float format ({last})"))?;
+        let (ch, key_channels) = ok.ok_or_else(|| format!("the unit accepts no 1/2/{want}-channel float format ({last})"))?;
         self.initialized = true;
         self.channels = ch;
         self.sample_rate = sample_rate;
@@ -863,8 +873,67 @@ impl Instance {
         let input = unsafe { &mut *self.input };
         input.bufs = if self.has_input { (0..ch).map(|_| vec![0.0; mf]).collect() } else { Vec::new() };
         input.frames = 0;
+        // SAFETY: as above.
+        let key = unsafe { &mut *self.key };
+        key.bufs = (0..key_channels).map(|_| vec![0.0; mf]).collect();
+        key.frames = 0;
         self.max_frames = mf;
         Ok(ch)
+    }
+
+    /// Initializes the unit, with its sidechain when `key` asks for it and the unit takes one; else without. Returns the
+    /// channels of the sidechain.
+    fn start(&self, sample_rate: f64, key: bool) -> Result<usize, OSStatus> {
+        let has_key = self.key_input();
+        if key && has_key {
+            for ch in [KEY_CHANNELS, 1] {
+                if self.format(SCOPE_INPUT, KEY_ELEMENT, sample_rate, ch) != 0 || !self.connect_key(true) {
+                    continue;
+                }
+                // SAFETY: the unit is live and uninitialized.
+                if unsafe { AudioUnitInitialize(self.unit) } == 0 {
+                    return Ok(ch);
+                }
+            }
+        }
+        // Left alone in a unit that never had it on.
+        if has_key && (key || self.key_channels() > 0) {
+            self.connect_key(false);
+        }
+        // SAFETY: the unit is live and uninitialized.
+        let st = unsafe { AudioUnitInitialize(self.unit) };
+        if st == 0 { Ok(0) } else { Err(st) }
+    }
+
+    /// Gives the sidechain element our callback, or takes it back. False when the unit refuses.
+    fn connect_key(&self, on: bool) -> bool {
+        let cb = AuRenderCallbackStruct {
+            input_proc: if on { Some(input_callback) } else { None },
+            input_proc_ref_con: if on { self.key.cast() } else { ptr::null_mut() },
+        };
+        self.set_property(PROP_SET_RENDER_CALLBACK, SCOPE_INPUT, KEY_ELEMENT, &cb) == 0
+    }
+
+    /// Whether the unit has a sidechain: an effect with a second input element.
+    pub fn key_input(&self) -> bool {
+        let mut count = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: the property is a `UInt32`; `count`/`size` are locals of the right types.
+        let st = unsafe { AudioUnitGetProperty(self.unit, PROP_ELEMENT_COUNT, SCOPE_INPUT, 0, (&mut count as *mut u32).cast(), &mut size) };
+        self.has_input && st == 0 && count > KEY_ELEMENT
+    }
+
+    /// Channels of the connected sidechain (0: none).
+    pub fn key_channels(&self) -> usize {
+        // SAFETY: see `configure`: only the host's own thread writes it, outside a render.
+        unsafe { &*self.key }.bufs.len()
+    }
+
+    /// Sidechain buffer `ch`, `max_frames` long.
+    pub fn key_mut(&mut self, ch: usize) -> Option<&mut [f32]> {
+        // SAFETY: see `configure`: no render is running while we hold `&mut self`.
+        let key = unsafe { &mut *self.key };
+        key.bufs.get_mut(ch).map(Vec::as_mut_slice)
     }
 
     pub fn is_ready(&self) -> bool {
@@ -891,6 +960,9 @@ impl Instance {
             // SAFETY: as in `input_mut`.
             let input = unsafe { &mut *self.input };
             input.frames = frames;
+            // SAFETY: as in `key_mut`.
+            let key = unsafe { &mut *self.key };
+            key.frames = frames;
         }
         let n = self.outputs.len().min(MAX_AU_CHANNELS);
         for (b, out) in self.abl.buffers.iter_mut().zip(self.outputs.iter_mut()) {
@@ -1615,6 +1687,7 @@ impl Drop for Instance {
             }
             AudioComponentInstanceDispose(self.unit);
             drop(Box::from_raw(self.input));
+            drop(Box::from_raw(self.key));
             drop(Box::from_raw(self.time));
         }
     }
