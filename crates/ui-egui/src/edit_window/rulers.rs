@@ -1,5 +1,5 @@
 use super::input::snap;
-use super::layout::{COLUMN_TITLES_H, Column, RULER_H, columns, edit_columns, sample_at, track_header_width, x_of};
+use super::layout::{COLUMN_TITLES_H, Column, RULER_H, columns, edit_columns, is_insert_column, sample_at, track_header_width, x_of};
 use super::{
     Align2, Color32, GridValue, NoteValue, Range, Rect, Samples, Sense, Session, Shape, SoundApp, Stroke, TimeFormat, Tokens, Ui, bold,
     format_position, json, pos2, regular, rgb, vec2,
@@ -1315,7 +1315,8 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
 }
 
 /// Captions over the header columns, boxed in their own row under the rulers.
-pub(super) fn column_titles(ui: &Ui, s: &Session, rulers: Rect, cols: &[Column]) {
+/// The titles over the optional columns; with `list` the insert columns hold one scrolling list.
+pub(super) fn column_titles(ui: &Ui, s: &Session, rulers: Rect, cols: &[Column], list: bool) {
     if cols.is_empty() {
         return;
     }
@@ -1328,7 +1329,9 @@ pub(super) fn column_titles(ui: &Ui, s: &Session, rulers: Rect, cols: &[Column])
     ui.painter().hline(rulers.min.x..=end, row.min.y + 0.5, line);
     ui.painter().hline(rulers.min.x..=end, row.max.y - 0.5, line);
     ui.painter().vline(end - 0.5, row.y_range(), line);
-    for &(_, _, title, w) in cols {
+    for &(id, _, title, w) in cols {
+        // The lists under it scroll per track, so the title can't name their slots.
+        let title = if list && is_insert_column(id) { "INSERTS" } else { title };
         ui.painter().vline(x + 0.5, row.y_range(), line);
         ui.painter().text(pos2(x + w / 2.0, row.center().y), Align2::CENTER_CENTER, crate::localization::text(title), bold(10.0), t.section_label);
         x += w;

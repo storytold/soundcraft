@@ -347,7 +347,7 @@ fn slot_tip(name: &str, mac: bool, many: &str) -> String {
     tip
 }
 
-fn slot_letter(slot: usize) -> char {
+pub(super) fn slot_letter(slot: usize) -> char {
     (b'A' + slot.min(25) as u8) as char
 }
 

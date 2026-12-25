@@ -20,6 +20,7 @@ impl SoundApp {
         // Both plugin pickers may be aimed at a slot of the old session: the new one can reuse its track ids.
         self.plugin_browser.forget_targets();
         self.plugin_slot.forget_target();
+        self.extra.insert_reveals.forget();
         self.pending_open = None;
         // Another session was opened while files waited for a crash notice: that later choice stands.
         self.open_after_crash_notice.clear();

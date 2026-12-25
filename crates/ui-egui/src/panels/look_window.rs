@@ -126,7 +126,10 @@ fn footer(app: &mut SoundApp, ui: &mut egui::Ui, section: &LookSection) {
         "Clears the Dark look's colors. Light keeps its own colors."
     };
     // General's Reset, and Reset all with it, reaches two settings that are not colours.
-    let settings_tip = format!("{}\n{}", text(reset_tip), text("Also sets Interface scale to 100 % and Reduce visual effects to Never."));
+    let settings_tip =
+        [reset_tip, "Also sets Interface scale to 100 % and Reduce visual effects to Never.", "Also shows Insert slots in sections of five."]
+            .map(text)
+            .join("\n");
     ui.horizontal(|ui| {
         let import =
             file_button(ui, "Import…", app.services.pick_open.is_some(), "No file chooser here: import a look with the ui.theme.import command");
@@ -209,6 +212,7 @@ fn commit_drafts_where(app: &mut SoundApp, ctx: &egui::Context, which: impl Fn(D
 fn reset_general_settings(app: &mut SoundApp) {
     let _ = app.run("ui.interface_scale", json!({"scale": 1.0}));
     let _ = app.run("ui.reduce_visual_effects", json!({"mode": "never"}));
+    let _ = app.run("ui.insert_slots", json!({"layout": "sections"}));
 }
 
 /// Announce a change the user did not make in a focused field, or keep the refusal to show it.
@@ -432,6 +436,20 @@ fn general_settings(app: &mut SoundApp, ui: &mut egui::Ui) {
     if let Some(mode) = chosen {
         let _ = app.run("ui.theme", json!({"mode": mode.id()}));
     }
+    let mut layout = None;
+    let choice = egui::ComboBox::from_label(text("Insert slots")).selected_text(text(app.ui.insert_slots.label())).show_ui(ui, |ui| {
+        for choice in crate::mix_window::InsertLayout::ALL {
+            if ui.selectable_label(app.ui.insert_slots == choice, text(choice.label())).clicked() {
+                layout = Some(choice);
+            }
+        }
+    });
+    choice.response.on_hover_text(text(
+        "The list scrolls when a track has more plugins than fit. Its size follows the insert sections shown in the View menu: ten rows in the Mix window for two sections or more, and a column for each in the Edit window.",
+    ));
+    if let Some(layout) = layout {
+        let _ = app.run("ui.insert_slots", json!({"layout": layout.id()}));
+    }
     crate::widgets::checkbox(ui, &mut app.extra.auto_update_config, text("Auto-update configuration"));
 }
 
@@ -599,16 +617,19 @@ mod tests {
             for button in ["Reset section", "Reset all"] {
                 let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
                 app.run("ui.reduce_visual_effects", json!({"mode": "always"})).unwrap();
+                app.run("ui.insert_slots", json!({"layout": "list"})).unwrap();
                 app.run("window.ui_customization", json!({"value": true, "section": section})).unwrap();
                 let before = app.ui.reduce_visual_effects;
                 let mut h = customization_window(app);
                 h.get_by_role_and_label(Role::Button, button).hover();
                 h.run_steps(60);
-                let says = h.query_all_by_role(Role::Tooltip).any(|tip| tip.query_all_by_label_contains("Reduce visual effects").count() > 0);
+                let says = ["Reduce visual effects", "Insert slots"]
+                    .map(|name| h.query_all_by_role(Role::Tooltip).any(|tip| tip.query_all_by_label_contains(name).count() > 0));
                 h.get_by_role_and_label(Role::Button, button).click();
                 h.run_steps(3);
                 let resets = h.state().ui.reduce_visual_effects != before;
-                assert_eq!(says, resets, "{button} in {section}: the tooltip must say whether it resets settings too");
+                assert_eq!(h.state().ui.insert_slots == crate::mix_window::InsertLayout::Sections, resets, "{button} in {section}: both settings");
+                assert_eq!(says, [resets; 2], "{button} in {section}: the tooltip must say whether it resets settings too");
                 assert_eq!(resets, section == "general" || button == "Reset all", "{button} in {section}");
             }
         }

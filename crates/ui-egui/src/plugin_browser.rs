@@ -295,9 +295,11 @@ fn run_noted(app: &mut SoundApp, id: &str, params: Value) -> (Result<Value, Stri
     (r, warnings)
 }
 
-/// The warnings a command's reply carries (an insert whose Recent list couldn't be saved, say).
+/// What a command's reply says besides its result: the insert section that opened for the plugin, and its warnings (a
+/// Recent list that couldn't be saved, say).
 fn reply_warnings(v: &Value) -> Vec<String> {
-    v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string)).collect()
+    let shown = crate::app::shown_section_text(v).map(|s| format!("({s})"));
+    shown.into_iter().chain(v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string))).collect()
 }
 
 /// A result followed by the warnings that came with it, each once: a clean result is announced alone.

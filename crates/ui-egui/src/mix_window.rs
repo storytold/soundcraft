@@ -8,11 +8,12 @@ use crate::widgets::{
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_engine::cmd::INSERT_SECTIONS;
-use soundcraft_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
+use soundcraft_engine::cmd::{INSERT_SECTIONS, SECTION_SLOTS};
+use soundcraft_model::{AutoParam, ChannelFormat, INSERT_SLOTS, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
 pub(crate) mod drop_notice;
 mod insert_drag;
+mod insert_list;
 mod instrument_drag;
 mod modifiers;
 mod output;
@@ -23,6 +24,8 @@ mod send_drag;
 mod sends;
 mod slots;
 
+pub use insert_list::{InsertLayout, Reveals};
+pub(crate) use insert_list::{ListPlace, insert_list};
 pub(crate) use output::{output_window, toggle_output_window};
 pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
@@ -205,6 +208,11 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     let measured = ui.ctx().data(|d| d.get_temp::<f32>(body_id));
     let around = 2.0 * deep_top + if color { 2.0 * COLOR_BAND_H - OLD_FOOT_BAND_H } else { 0.0 };
     let body = measured.map_or(MIN_STRIP_H, |m| m + around).max(MIN_STRIP_H);
+    // The scrolling insert list takes half of the height the strips have to spare, in whole rows; the fader gets the
+    // rest. Not counted in what a strip needs, or the strips would never shrink back.
+    let list_rows = least_list_rows(app);
+    let spare = if measured.is_some() { ((ui.available_height() - body) / 2.0 / SLOT_PITCH).max(0.0) as usize } else { 0 };
+    let list = ListRows { rows: (list_rows + if list_rows > 0 { spare } else { 0 }).min(INSERT_SLOTS), least: list_rows };
     let tall = ui.available_height() < body;
     let scroll = egui::ScrollArea::new([true, tall]).auto_shrink([false, false]).vertical_scroll_bar_label(crate::localization::text("Mix"));
     scroll.show(ui, |ui| {
@@ -223,7 +231,7 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
                 .zip(&sides)
                 .map(|((id, chain), frame_sides)| {
                     let bands = color.then(|| tracks.get(id).map(|track| band_colours(&tracks, track, chain))).flatten();
-                    strip(app, ui, *id, StripPlace { chain, frame_sides: *frame_sides, bands }, scroll_to == Some(*id), deep_top, h)
+                    strip(app, ui, *id, StripPlace { chain, frame_sides: *frame_sides, bands, list }, scroll_to == Some(*id), deep_top, h)
                 })
                 .collect();
             let columns: Vec<Rect> = drawn.iter().map(|d| d.column).collect();
@@ -243,21 +251,29 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
             }
             drawn
         });
+        let listed = app.extra.insert_reveals.focused.take();
         if tall {
-            reveal_focused_control(ui, strips.response.rect, &strips.inner);
+            reveal_focused_control(ui, strips.response.rect, &strips.inner, listed);
         }
     });
 }
 
 /// Reveal a newly focused Mix control vertically while keeping the horizontal position.
-fn reveal_focused_control(ui: &Ui, strips: Rect, drawn: &[StripLayout]) {
+/// `listed` is an insert slot that took the focus, where its list is about to show it.
+fn reveal_focused_control(ui: &Ui, strips: Rect, drawn: &[StripLayout], listed: Option<(egui::Id, Rect)>) {
     let Some(id) = ui.ctx().memory(|memory| memory.focused()) else { return };
     let Some(focus) = ui.ctx().read_response(id) else { return };
-    if focus.layer_id != ui.layer_id() || !focus.gained_focus() {
+    let listed = listed.filter(|(slot, _)| *slot == id);
+    if focus.layer_id != ui.layer_id() || (listed.is_none() && !focus.gained_focus()) {
         return;
     }
     // The nested text editor can grow beyond the strip, but the Mix reveals only its fixed box.
-    let rect = drawn.iter().filter_map(|strip| strip.comments).find_map(|(field, bounds)| (field == id).then_some(bounds)).unwrap_or(focus.rect);
+    let rect = drawn
+        .iter()
+        .filter_map(|strip| strip.comments)
+        .chain(listed)
+        .find_map(|(field, bounds)| (field == id).then_some(bounds))
+        .unwrap_or(focus.rect);
     if !strips.contains_rect(rect) {
         return;
     }
@@ -522,11 +538,13 @@ fn short_label(text: &str) -> &str {
 /// place wherever a narrower font (egui's built-in face on a system with no fonts) happened to fit.
 /// Other strips shorten a name only when it doesn't fit with 4 pt to spare on each side.
 fn section_label(ui: &Ui, r: Rect, text: &str, narrow: bool) {
+    caption(ui, r, crate::localization::text(text), crate::localization::text(short_label(text)), narrow);
+}
+
+/// [`section_label`] with the full and the short name already in the user's language.
+fn caption(ui: &Ui, r: Rect, text: &str, short: &str, narrow: bool) {
     let p = ui.painter();
     let color = Tokens::current().section_label;
-    let source = text;
-    let short = crate::localization::text(short_label(source));
-    let text = crate::localization::text(source);
     let label = if narrow { short } else { text };
     let mut galley = p.layout_no_wrap(label.to_owned(), bold(10.0), color);
     if galley.size().x > r.width() - 8.0 {
@@ -594,6 +612,24 @@ struct StripCtx<'a> {
     deep_top: f32,
     /// The comments box's height, from [`comments_box_h`].
     comments_box_h: f32,
+    list: ListRows,
+}
+
+/// How many rows the scrolling insert list has in every strip, and how many of those a strip can't do without. Both
+/// are 0 with the inserts in sections.
+#[derive(Clone, Copy)]
+struct ListRows {
+    rows: usize,
+    least: usize,
+}
+
+/// The rows a strip's insert list always has: as many as the insert sections the Mix shows would, up to ten.
+fn least_list_rows(app: &SoundApp) -> usize {
+    if app.ui.insert_slots != InsertLayout::List {
+        return 0;
+    }
+    let shown = INSERT_SECTIONS.iter().filter(|s| app.ui.mix_views.iter().any(|v| v == s.id || v == "all")).count();
+    shown.min(2) * SECTION_SLOTS
 }
 
 impl StripCtx<'_> {
@@ -620,6 +656,7 @@ struct StripPlace<'a> {
     chain: &'a [TrackId],
     frame_sides: (f32, f32),
     bands: Option<([Color32; BAND_ROWS], usize)>,
+    list: ListRows,
 }
 
 struct StripLayout {
@@ -634,7 +671,7 @@ struct StripLayout {
 /// the margin; every strip is as wide, however deep it is nested. With Track Color shown, the colour bands at its top and
 /// foot take their height from the controls' area, so the fader gives it up.
 fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll_here: bool, deep_top: f32, h: f32) -> StripLayout {
-    let StripPlace { chain, frame_sides, bands } = place;
+    let StripPlace { chain, frame_sides, bands, list } = place;
     let t = Tokens::current();
     let session = app.engine.session_arc();
     let Some(track) = session.track(id) else { return StripLayout { column: Rect::NOTHING, needed: 0.0, comments: None } };
@@ -687,6 +724,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
         frame_sides,
         deep_top,
         comments_box_h: comments_box_h(ui),
+        list,
     };
     // Preamp and instrument rows keep their height on every strip so sections line up;
     // their controls only appear on tracks with an input.
@@ -698,7 +736,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
     y = group_selector(app, ui, &cx, y);
     y = pan_section(app, ui, &cx, y);
     y = toggle_rows(app, ui, &cx, y);
-    let needed = y - r.min.y + MIN_FADER_H + cx.foot_h();
+    let needed = y - r.min.y + MIN_FADER_H + cx.foot_h() - (list.rows - list.least) as f32 * SLOT_PITCH;
     fader_and_meter(app, ui, &cx, y);
     name_and_readout(app, ui, &cx);
     // Drawn last so keyboard focus reaches it after the fader and the volume readout, as it sits under them.
@@ -836,11 +874,39 @@ pub(crate) fn midi_instrument_insert_name(track: &Track) -> Option<String> {
     Some(plugin_info(&held.plugin).map_or(held.plugin.as_str(), |p| p.name).to_string())
 }
 
+/// How far apart the slots of a strip are.
+const SLOT_PITCH: f32 = 17.0;
+
+/// The strip's inserts as one scrolling list; its caption names the slots in view.
+fn insert_list_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) -> f32 {
+    let rows = cx.list.rows;
+    let sec = Rect::from_min_size(pos2(cx.x0, y), vec2(cx.inner_w, 16.0 + rows as f32 * SLOT_PITCH));
+    inset(ui.painter(), sec, Tokens::current().strip_section);
+    let top = sec.min.y + 15.0;
+    // Room for the position bar at the right.
+    let cell = |_: isize, row: isize| Rect::from_min_size(pos2(sec.min.x + 2.0, top + row as f32 * SLOT_PITCH), vec2(cx.inner_w - 7.0, 15.0));
+    // A used slot is drawn a point larger than its cell.
+    let area = Rect::from_min_size(pos2(sec.min.x, top - 1.0), vec2(sec.width(), rows as f32 * SLOT_PITCH));
+    let bar = Rect::from_min_max(pos2(sec.max.x - 3.0, area.min.y), pos2(sec.max.x - 1.0, area.max.y));
+    let drawn = insert_list(app, ui, cx.track, &ListPlace { area, cols: 1, per: rows, cell: &cell, bar });
+    if drawn.scrolls && ui.rect_contains_pointer(area) {
+        // The list took it: the Mix doesn't scroll as well.
+        ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+    }
+    let (from, to) = (slots::slot_letter(drawn.first), slots::slot_letter(drawn.first + rows - 1));
+    let (title, short) = (crate::localized_format!("INSERTS {}-{}", from, to), crate::localized_format!("I {}-{}", from, to));
+    caption(ui, sec, &title, &short, cx.narrow);
+    sec.max.y + 4.0
+}
+
 /// The insert and send sections.
 fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, narrow, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
-    let inserts = INSERT_SECTIONS.iter().map(|s| (s.id, s.title, s.first, false));
+    if cx.list.rows > 0 {
+        y = insert_list_section(app, ui, cx, y);
+    }
+    let inserts = INSERT_SECTIONS.iter().filter(|_| cx.list.rows == 0).map(|s| (s.id, s.title, s.first, false));
     for (key, title, off, is_send) in inserts.chain([("sends_ae", "SENDS A-E", 0, true), ("sends_fj", "SENDS F-J", 5, true)]) {
         if !cx.shows(key) {
             continue;

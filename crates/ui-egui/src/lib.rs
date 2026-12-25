@@ -217,6 +217,8 @@ pub struct UiState {
     pub show_unavailable_preferences: bool,
     pub preferences_window_pos: Option<[f32; 2]>,
     pub reduce_visual_effects: preferences::ReduceVisualEffects,
+    /// Insert slots in sections, or in one scrolling list per track.
+    pub insert_slots: mix_window::InsertLayout,
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
@@ -341,6 +343,7 @@ impl Default for UiState {
             show_unavailable_preferences: false,
             preferences_window_pos: None,
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
+            insert_slots: mix_window::InsertLayout::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
             #[cfg(any(unix, windows))]

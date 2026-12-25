@@ -17,6 +17,7 @@ mod playback;
 mod plugins;
 
 pub(crate) use audio::SignalWatch;
+pub(crate) use commands::shown_section_text;
 pub(crate) use midi::MidiPreview;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;

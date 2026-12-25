@@ -109,6 +109,7 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         swipe += delta.abs();
     }
     app.edit_layout.swipe = swipe;
+    let lists = std::mem::take(&mut app.edit_layout.insert_lists);
     let Some(p) = pointer.filter(|_| tl.is_positive() && ui.rect_contains_pointer(area)) else { return };
     if zoom != 1.0 {
         let _ = app.engine.execute("view.zoom_by", &json!({"factor": zoom, "x": p.x.clamp(tl.min.x, tl.max.x) - tl.min.x}));
@@ -117,7 +118,7 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
     if horizontal && delta.x != 0.0 {
         pan(app, -f64::from(delta.x));
     }
-    if !horizontal && delta.y != 0.0 {
+    if !horizontal && delta.y != 0.0 && !lists.iter().any(|list| list.contains(p)) {
         app.edit_layout.scroll_by(-delta.y, tl.height());
     }
 }
