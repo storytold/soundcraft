@@ -1234,6 +1234,32 @@ fn copy_new_bounce(source: &mut impl std::io::Read, path: &Path, len: u64) -> st
 mod bounce_publication_tests {
     use super::*;
 
+    /// A file of another account that is replaced keeps that account as its owner, or the export is
+    /// refused and the old file stays: the new file is never handed to the account that exports.
+    /// Only an account allowed to give a file away (root) can make one to test with.
+    #[test]
+    fn replacing_another_accounts_file_never_makes_the_exporter_its_owner() {
+        use std::os::unix::fs::MetadataExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        // A folder made here is this account's.
+        if std::fs::metadata(tmp.path()).unwrap().uid() != 0 {
+            return;
+        }
+        let path = tmp.path().join("theirs.scgrp");
+        std::fs::write(&path, b"old group").unwrap();
+        std::os::unix::fs::chown(&path, Some(65534), Some(65534)).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        let result = write_file(path.to_str().unwrap(), b"new");
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!((after.uid(), after.gid()), (65534, 65534));
+        if result.is_err() {
+            assert_eq!(std::fs::read(&path).unwrap(), b"old group");
+            assert_eq!(after.ino(), before.ino());
+        } else {
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        }
+    }
+
     /// An export that writes other files first learns beforehand what the in-place writer refuses:
     /// a file it may not read, a copy beside it that is no copy of a save. Nothing is changed.
     #[test]
@@ -2527,7 +2553,7 @@ fn export_target(path: &str) -> Result<(PathBuf, Option<std::fs::Metadata>)> {
 /// [`write_file`] for a small document that must never be left half written: the bytes go to a
 /// synced file beside `path`, which then replaces it, so a failed write keeps the old file whole.
 /// A link at `path` is followed, as [`write_file`] follows it; a folder or a read-only file there
-/// is refused. A file it replaces keeps its permissions: on Unix its group and mode (a new file is
+/// is refused. A file it replaces keeps its permissions: on Unix its owner, group and mode (a new file is
 /// created private), and on Linux its access control list and security label; on Windows its
 /// access list and attributes. If they can't be kept, the old file stays. Other Unix systems keep
 /// access lists where no safe interface reaches them, so there a file is replaced in place by
@@ -2786,19 +2812,27 @@ fn swap_in(tmp: &Path, file: &Path, written: std::io::Result<()>, _replacing: bo
     replace_with(tmp, file, written)
 }
 
-/// Gives the file [`write_file_replacing`] writes the group and mode of the file `old` it
-/// replaces, and on Linux its access control list and security label. If the group can't be
-/// given, the new file grants that group nothing rather than handing the old group's access to
-/// another. Set-id and sticky bits are not carried over. On Windows the one flag permissions
+/// Gives the file [`write_file_replacing`] writes the owner, group and mode of the file `old` it
+/// replaces, and on Linux its access control list and security label. If the owner can't be
+/// given (a file of another account), or the group can't be given while the old group had access,
+/// the save fails and the old file stays: that access would be lost or go to another group.
+/// Set-id and sticky bits are not carried over. On Windows the one flag permissions
 /// carry, read-only, is refused before, and the swap keeps the rest.
 #[cfg(unix)]
 fn keep_permissions(file: &std::fs::File, old: &Path, replaced: Option<&Held>) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let Some(Held(held, rules)) = replaced else { return Ok(()) };
-    let mut mode = held.mode() & 0o777;
+    let mode = held.mode() & 0o777;
+    let ours = file.metadata()?;
+    // The new file belongs to this account. Another account's file is not handed over: unless the
+    // owner can be given back (it can only by a user allowed to), the old file stays.
+    if ours.uid() != held.uid() && std::os::unix::fs::fchown(file, Some(held.uid()), Some(held.gid())).is_err() {
+        return Err(std::io::Error::other("the file belongs to another account, which can't be kept for the new one"));
+    }
     let same_group = file.metadata()?.gid() == held.gid() || std::os::unix::fs::fchown(file, None, Some(held.gid())).is_ok();
-    if !same_group {
-        mode &= !0o070;
+    // Whoever the old group let in would be locked out, or another group let in.
+    if !same_group && mode & 0o070 != 0 {
+        return Err(std::io::Error::other("the file's group can't be kept, and the old group had access to it"));
     }
     file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     keep_access_rules(file, old, rules, same_group)
@@ -3187,8 +3221,11 @@ fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> 
     if (now.dev(), now.ino()) != (dev, ino) {
         return drop_copy();
     }
+    // A file longer than both versions is neither of them nor the start of one, so no more is read
+    // than one byte past the longer.
+    let most = old.len().max(new.len()) as u64;
     let mut current = Vec::new();
-    target.rewind().and_then(|_| target.read_to_end(&mut current)).map_err(|err| failed(&err))?;
+    target.rewind().and_then(|_| (&*target).take(most + 1).read_to_end(&mut current)).map_err(|err| failed(&err))?;
     // Whole as it was, or whole as saved (the save got that far, but not to removing the copy).
     if current == old || current == new {
         return drop_copy();
