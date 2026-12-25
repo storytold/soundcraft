@@ -348,7 +348,7 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, ins
             ui,
             at(17.0 + inset, view_y, 105.0 - inset, 17.0),
             ui.scope_id().with(("view", id.0)),
-            crate::localization::text(&view_label(&track.view)),
+            crate::localization::text(&view_label(track, &track.view)),
             t.text,
             true,
             &crate::localized_format!("Track view for {}", track.name),

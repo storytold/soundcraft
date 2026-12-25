@@ -9,6 +9,7 @@ use super::{
     Align2, AutoParam, Clip, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops,
     pos2, regular, rgb, vec2,
 };
+use soundcraft_model::TrackPlugins;
 
 /// How see-through a clip drag draws the clips it carries, so the lane under them still shows.
 const MOVE_PREVIEW_OPACITY: f32 = 0.6;
@@ -607,11 +608,29 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
     }
 }
 
-pub(super) fn view_label(v: &str) -> String {
+/// The name of `track`'s view `v`.
+pub(super) fn view_label(track: &Track, v: &str) -> String {
     match soundcraft_model::parse_auto_param(v) {
-        Some(p) => soundcraft_model::auto_param_label(&p),
+        Some(p) => param_label(track, &p),
         None => v.to_string(),
     }
+}
+
+/// What a lane automates. A plugin's knob goes by the name its window gives it (a hosted plugin's id for it is only a
+/// number), the name first as the selector cuts off a long one; its id stands in when the plugin isn't there to ask.
+pub(super) fn param_label(track: &Track, p: &AutoParam) -> String {
+    if let AutoParam::Plugin { slot, param } = p
+        && let Some(info) = track.plugin_at(*slot).and_then(|ins| crate::mix_window::plugin_info(&ins.plugin))
+        && let Some(knob) = info.param(param)
+    {
+        let place = if *slot == soundcraft_model::INSTRUMENT_AUTO_SLOT {
+            crate::localization::text("Instrument").to_string()
+        } else {
+            crate::localized_format!("Insert {letter}", letter = char::from(b'A'.saturating_add(*slot)))
+        };
+        return format!("{} · {place}", knob.name);
+    }
+    soundcraft_model::auto_param_label(p)
 }
 
 pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
@@ -630,7 +649,7 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     }
     opts.push("mute");
     for o in opts {
-        if ui.selectable_label(track.view == o, crate::localization::text(&view_label(o))).clicked() {
+        if ui.selectable_label(track.view == o, crate::localization::text(&view_label(track, o))).clicked() {
             let _ = app.run("track.view", json!({"track": id, "view": o}));
         }
     }
