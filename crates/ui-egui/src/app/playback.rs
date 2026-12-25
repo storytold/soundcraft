@@ -137,8 +137,7 @@ impl SoundApp {
             p.set_speed(1.0);
             p.stop();
         }
-        // Stopped before the takes are placed: a long take then plays from its file, which the
-        // engine opens only once the transport no longer runs.
+        // The transport counts as stopped before the takes are placed.
         self.engine.transport.playing = false;
         // An automation pass ends here, not on the next frame: a Play queued after this Stop
         // starts a new pass instead of carrying this one on. It ends before the take is placed, so
@@ -1196,8 +1195,7 @@ impl SoundApp {
             self.locate(at);
             return;
         }
-        // The transport stops before the takes are placed, as on Stop: a long take then plays
-        // from its file, which the engine opens only once the transport no longer runs.
+        // The transport stops before the takes are placed, as on Stop.
         if let Some(p) = &self.player {
             p.stop();
         }
@@ -1388,6 +1386,11 @@ impl SoundApp {
                         if self.is_playing() {
                             let midi_pass = self.end_capture();
                             self.finish_recording(midi_pass);
+                            // A long take plays from its file: what is heard next is read before the
+                            // player gets it, at the playhead (a loop pass before this one can go
+                            // on there, and so can a take at half speed) and where the loop comes round.
+                            let at = self.engine.transport.position;
+                            soundcraft_mix::cue_streams(self.engine.session(), &[at, self.play_loop.map_or(at, |l| l.start)]);
                         } else {
                             self.stop_play();
                         }
@@ -3205,16 +3208,18 @@ mod tests {
         assert!(app.stop_note.is_empty());
     }
 
-    /// A take as long as the engine plays from disk (2^23 samples) does so once Stop places it,
-    /// and is read into memory when a punch-out places it while the transport runs on.
+    /// A take as long as the engine plays from disk (2^23 samples) does so once Stop places it, and
+    /// also when a punch-out places it while the transport runs on. In a loop, the punch-out has
+    /// the take's audio at the loop start read before the loop comes round to it.
     #[test]
-    fn a_long_take_streams_after_stop_but_not_after_a_punch_out() {
+    fn a_long_take_streams_after_stop_and_after_a_punch_out() {
         let take = std::env::temp_dir().join(format!("soundcraft-long-take-{}.wav", std::process::id()));
         let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
         let long = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 1 << 23]] };
         std::fs::write(&take, craft_audio::encode(&long, &opts).unwrap()).unwrap();
         drop(long);
-        for punch_out in [false, true] {
+        let looped = Range::new(480_000, 960_000);
+        for (punch_out, looped) in [(false, None), (true, None), (true, Some(looped))] {
             let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
             let track = app.engine.session().tracks[0].id;
@@ -3226,24 +3231,63 @@ mod tests {
                 rate: 48_000,
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
             });
-            app.start_play(0, None, None);
+            app.start_play(0, None, looped);
             app.engine.transport.recording = true;
             app.engine.transport_requests.push(if punch_out { TransportRequest::Record } else { TransportRequest::Stop });
             app.handle_transport(1.0 / 60.0);
             assert_eq!(app.is_playing(), punch_out);
             let s = app.engine.session();
             let src = s.sources.last().expect("the take is placed");
-            let streamed = soundcraft_mix::streamed(s.pool.get(src.id).unwrap()).is_some();
-            assert_eq!(streamed, !punch_out, "punch-out: {punch_out}");
+            let streamed = soundcraft_mix::streamed(s.pool.get(src.id).unwrap()).expect("the take plays from its file");
+            // (no player runs here, so only the punch-out can have asked for it)
+            assert_eq!(streamed.cached_bytes() > 0, punch_out, "punch-out: {punch_out}, loop: {looped:?}");
         }
         let _ = std::fs::remove_file(&take);
     }
 
-    /// A long take (2^23 samples) that Return to Zero, Rewind or Fast Forward ends plays from its
-    /// file, as after Stop: the transport stops before the take is placed. One that a locate ends
-    /// is read into memory, since the transport plays on. Each take is cut at the press.
+    /// Punched out in the first half of a loop pass, that pass is dropped and the one before it plays
+    /// on from the playhead at once: its audio there is read before the clip reaches the player.
     #[test]
-    fn a_long_take_ended_by_a_stopping_locate_streams() {
+    fn a_long_loop_take_plays_on_from_the_playhead_after_a_punch_out() {
+        let take = std::env::temp_dir().join(format!("soundcraft-long-loop-take-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let long = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 1 << 23]] };
+        std::fs::write(&take, craft_audio::encode(&long, &opts).unwrap()).unwrap();
+        drop(long);
+        let looped = Range::new(0, 480_000);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        app.record_start = 0;
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: Some(looped.len()),
+            punch: None,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+        });
+        app.start_play(200_000, None, Some(looped));
+        app.engine.transport.recording = true;
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(1.0 / 60.0);
+        let at = app.engine.transport.position;
+        let clip = app.engine.session().tracks[0].clips().last().expect("the take is placed").clone();
+        assert!(clip.start <= at && at < clip.end(), "the take is heard at the playhead");
+        let session = app.engine.session_arc();
+        let heard = std::thread::spawn(move || {
+            soundcraft_mix::mark_audio_thread();
+            soundcraft_mix::render_range(&session, Range::new(at, at + 512), 512)
+        });
+        let heard = heard.join().unwrap();
+        assert!(heard.iter().flatten().all(|v| *v != 0.0), "nothing is silent after the punch-out");
+        let _ = std::fs::remove_file(&take);
+    }
+
+    /// A long take (2^23 samples) that Return to Zero, Rewind or Fast Forward ends plays from its
+    /// file, as after Stop. So does one that a locate ends while the transport plays on. Each take is
+    /// cut at the press.
+    #[test]
+    fn a_long_take_ended_by_a_locate_streams() {
         let take = std::env::temp_dir().join(format!("soundcraft-long-locate-take-{}.wav", std::process::id()));
         let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
         let long = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 1 << 23]] };
@@ -3275,8 +3319,7 @@ mod tests {
             assert_eq!(app.is_playing(), !stops, "{request:?}");
             let s = app.engine.session();
             let src = s.sources.last().expect("the take is placed");
-            let streamed = soundcraft_mix::streamed(s.pool.get(src.id).unwrap()).is_some();
-            assert_eq!(streamed, stops, "{request:?}");
+            assert!(soundcraft_mix::streamed(s.pool.get(src.id).unwrap()).is_some(), "{request:?}");
             assert_eq!(src.frames, 1 << 23, "{request:?}: the whole file is the source");
             let clips: Vec<_> = s.tracks[0].clips().iter().map(|c| (c.start, c.end())).collect();
             assert_eq!(clips, [(0, pressed)], "{request:?}: cut at the press");
