@@ -1,5 +1,5 @@
 use super::{HashMap, SoundApp, TrackId, Value, bounce, menus, midi_editor};
-use soundcraft_engine::cmd::{groups_suspended, send_level_target, send_slot_target};
+use soundcraft_engine::cmd::{INSERT_SECTIONS, groups_suspended, send_level_target, send_slot_target};
 use soundcraft_model::Session;
 
 /// Whether command `id` saves or renders what the plugins are set to.
@@ -7,6 +7,18 @@ fn stores_plugin_settings(id: &str) -> bool {
     id.starts_with("session.save")
         || id.starts_with("file.bounce")
         || matches!(id, "file.export_selected_tracks_as_session" | "track.save_preset" | "track.commit" | "track.bounce")
+}
+
+/// Which insert section opened for a plugin, and in which windows, from the reply of `mix.insert`; `None` when none did.
+pub(crate) fn shown_section_text(inserted: &Value) -> Option<String> {
+    let section = INSERT_SECTIONS.iter().find(|s| inserted["shown_section"] == s.id)?;
+    let section = crate::localization::text(section.label);
+    let windows: Vec<&str> = inserted["shown_in"].as_array()?.iter().filter_map(Value::as_str).collect();
+    Some(match windows.as_slice() {
+        ["mix"] => crate::localized_format!("{section} now shown in the Mix window", section = section),
+        ["edit"] => crate::localized_format!("{section} now shown in the Edit window", section = section),
+        _ => crate::localized_format!("{section} now shown in the Mix and Edit windows", section = section),
+    })
 }
 
 impl SoundApp {
@@ -45,6 +57,39 @@ impl SoundApp {
     fn announce_paste(&mut self, v: &Value) {
         if let Some(left) = left_out_automation(v) {
             self.ui.say(left);
+        }
+    }
+
+    /// Shows the section of the slot a plugin went into (`inserted` is the reply of `mix.insert`), so a plugin put in
+    /// the first free slot doesn't land out of sight. A window that shows no inserts at all stays that way. A section
+    /// that opened is named on the status line and in the reply (`shown_section`, and `shown_in` for the windows it
+    /// opened in), for the Plugin Browser's own note.
+    fn show_insert_section(&mut self, inserted: &mut Value) {
+        if inserted["inserted"].as_array().is_some_and(Vec::is_empty) {
+            return;
+        }
+        let Some(slot) = inserted["slot"].as_u64().and_then(|s| usize::try_from(s).ok()) else { return };
+        let Some(section) = INSERT_SECTIONS.iter().rfind(|s| s.first <= slot) else { return };
+        let hidden = |shown: &[&str]| INSERT_SECTIONS.iter().any(|s| shown.contains(&s.id)) && !shown.contains(&section.id);
+        let mix: Vec<&str> = self.ui.mix_views.iter().map(String::as_str).collect();
+        let mut windows = Vec::new();
+        if hidden(&mix) {
+            self.ui.mix_views.push(section.id.to_string());
+            windows.push("mix");
+        }
+        let edit: Vec<&str> = crate::edit_window::edit_columns(self.engine.session()).iter().map(|c| c.0).collect();
+        if hidden(&edit) {
+            match self.engine.execute(&format!("view.edit_{}", section.id), &serde_json::json!({"value": true})) {
+                Ok(_) => windows.push("edit"),
+                Err(e) => log::warn!("showing {}: {e}", section.label),
+            }
+        }
+        if !windows.is_empty() {
+            inserted["shown_section"] = section.id.into();
+            inserted["shown_in"] = windows.into();
+            if let Some(said) = shown_section_text(inserted) {
+                self.ui.say(said);
+            }
         }
     }
 
@@ -494,6 +539,7 @@ impl SoundApp {
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" | "edit.move_block" => self.announce_clip_move(&v),
                     "edit.trim_block" => self.announce_block_trim(&v),
+                    "mix.insert" => self.show_insert_section(&mut v),
                     "edit.paste" => self.announce_paste(&v),
                     "track.playlist_promote" => self.announce_promotion(&v),
                     "file.send_to_sibelius" => self.report_sent_score(&v),
