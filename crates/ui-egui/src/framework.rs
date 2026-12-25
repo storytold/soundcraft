@@ -218,17 +218,22 @@ impl SoundApp {
     }
 
     /// The framework's part of `App::logic`, after SoundCraft's own: the root window's close path. A close the app
-    /// asked for itself goes through; otherwise unsaved changes hold the window open while Save Changes asks, and
-    /// its answer quits the app.
+    /// asked for itself goes through. One during a pass is refused, and the take goes on. Otherwise unsaved changes hold
+    /// the window open while Save Changes asks, and its answer quits the app.
     pub fn close_path(&mut self, ctx: &egui::Context) {
         embed::logic(ctx, || {
             if crate::bounce::defer_close(self) {
                 return CloseDecision::Hold;
             }
-            if self.quit_requested || !crate::dialogs::ask_to_save(self, "app.quit", &serde_json::json!({})) {
-                CloseDecision::Close
-            } else {
+            if self.quit_requested {
+                return CloseDecision::Close;
+            }
+            if crate::menus::refuse_while_recording(self, "app.quit").is_some()
+                || crate::dialogs::ask_to_save(self, "app.quit", &serde_json::json!({}))
+            {
                 CloseDecision::Hold
+            } else {
+                CloseDecision::Close
             }
         });
     }
@@ -279,7 +284,13 @@ pub(crate) fn widget_has_keyboard(ctx: &egui::Context) -> bool {
 /// Whether a modal dialog, SoundCraft's, egui's or the framework's, or an egui menu or popup is up. A framework menu
 /// holds the focus in its own layer.
 pub(crate) fn overlay_open(app: &SoundApp, ctx: &egui::Context) -> bool {
-    app.dialogs.open.is_some() || app.ui.show_preferences || app.ui.show_search || egui::Popup::is_any_open(ctx) || modal_open(ctx)
+    egui::Popup::is_any_open(ctx) || app.dialogs.open.is_some() || dialog_open(app, ctx)
+}
+
+/// Whether a dialog, Preferences, the search or another modal is up; a popup, such as a menu or a list, is not,
+/// nor is a dialog that floats beside the session.
+pub(crate) fn dialog_open(app: &SoundApp, ctx: &egui::Context) -> bool {
+    app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences || app.ui.show_search || modal_open(ctx)
 }
 
 /// Whether a modal, egui's or the framework's, is up.

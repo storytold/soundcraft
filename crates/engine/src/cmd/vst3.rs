@@ -4,6 +4,7 @@
 use super::{CommandSpec, always};
 
 use crate::cmd;
+use crate::plugin_catalog::Format;
 use serde_json::{Value, json};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -12,10 +13,11 @@ pub fn specs() -> Vec<CommandSpec> {
         "List VST3 Plugins",
         [],
         None,
-        "{rescan?: bool} → [{id: \"vst3:<class id hex>\", class_id, name, vendor, version, sdk_version, sub_categories, category, is_instrument, path}]",
+        "{rescan?: bool (refused while a scan runs in the background)} → [{id: \"vst3:<class id hex>\", class_id, name, vendor, version, sdk_version, sub_categories, category, is_instrument, path}]",
         always,
-        |_, p| {
+        |e, p| {
             let list = if p.get("rescan").and_then(Value::as_bool).unwrap_or(false) {
+                super::plugins::not_while_scanning(e, "engine.vst3_plugins", &[Format::Vst3])?;
                 soundcraft_vst3_host::rescan()
             } else {
                 soundcraft_vst3_host::scan()

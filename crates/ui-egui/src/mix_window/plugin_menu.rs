@@ -347,7 +347,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
                 }
             } else if ui.button(crate::localization::text("Open Plugin Editor")).clicked() {
                 if let Err(e) = p.open_editor(id, slot) {
-                    app.ui.status = format!("{}: {}", info.name, crate::localization::error_text(&e.to_string()));
+                    app.ui.say(format!("{}: {}", info.name, crate::localization::error_text(&e.to_string())));
                 }
                 ui.close();
             }
@@ -393,7 +393,7 @@ fn pick_insert_instrument(app: &mut SoundApp, ui: &Ui, id: TrackId, plugin: &str
 /// window, and the status line says how many tracks took it and why the others didn't. The plugin the
 /// slot already holds is only opened: inserting it again would reset its settings (#2563).
 fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &str) {
-    let tracks = match insert_reach(ui.input(|i| i.modifiers)) {
+    let tracks = match track_reach(ui.input(|i| i.modifiers)) {
         Reach::One => None,
         Reach::All => Some(json!("all")),
         Reach::Selected => {
@@ -459,7 +459,7 @@ pub(crate) fn pick_instrument(app: &mut SoundApp, id: TrackId, plugin: &str) {
     if let Some(kept) = keep_held(app, id, slot, plugin) {
         let name = plugin_info(plugin).map_or(plugin, |p| p.name);
         let track = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
-        app.ui.status = crate::plugin_browser::kept_note(&kept, name, &track, slot);
+        app.ui.say(crate::plugin_browser::kept_note(&kept, name, &track, slot));
     } else if let Err(e) = app.run("mix.instrument", json!({"track": id.0, "plugin": plugin})) {
         app.ui.status = crate::localization::error_text(&e);
     }
@@ -508,15 +508,15 @@ pub(super) fn quick_menu_many_tracks_hint(mac: bool, instruments: bool) -> Strin
     }
 }
 
-/// The tracks a plugin picked from an insert's menu goes on.
+/// The tracks a pick in a menu reaches, by the keys held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reach {
+pub(super) enum Reach {
     One,
     Selected,
     All,
 }
 
-fn insert_reach(m: egui::Modifiers) -> Reach {
+pub(super) fn track_reach(m: egui::Modifiers) -> Reach {
     if SELECTED_TRACKS.held(m) {
         Reach::Selected
     } else if ALL_TRACKS.held(m) {
@@ -986,10 +986,10 @@ mod tests {
     #[test]
     fn the_track_keys_reach_selected_and_all_and_nothing_else_widens() {
         use egui::Modifiers;
-        assert_eq!(insert_reach(Modifiers::ALT | Modifiers::SHIFT), Reach::Selected);
-        assert_eq!(insert_reach(Modifiers::ALT), Reach::All);
+        assert_eq!(track_reach(Modifiers::ALT | Modifiers::SHIFT), Reach::Selected);
+        assert_eq!(track_reach(Modifiers::ALT), Reach::All);
         for m in [Modifiers::NONE, Modifiers::SHIFT, Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::ALT] {
-            assert_eq!(insert_reach(m), Reach::One, "{m:?}");
+            assert_eq!(track_reach(m), Reach::One, "{m:?}");
         }
     }
 

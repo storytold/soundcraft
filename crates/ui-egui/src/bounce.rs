@@ -121,6 +121,7 @@ pub(crate) fn defer_close(app: &mut SoundApp) -> bool {
     }
     app.bounce_close_pending = true;
     app.quit_requested = false;
+    app.quit_keeps_work = false;
     true
 }
 
@@ -271,6 +272,6 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     });
     if cancel {
         app.bounce = None;
-        app.ui.status = crate::localization::text("Bounce cancelled").into();
+        app.ui.say(crate::localization::text("Bounce cancelled").into());
     }
 }
