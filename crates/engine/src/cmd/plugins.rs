@@ -9,6 +9,7 @@
 use super::{CommandSpec, always, bad, str_param};
 
 use crate::plugin_catalog::{self, Format, Kind, Known, Mark, PluginEntry, SetOutcome};
+use crate::plugin_scan::{PluginScanResult, ScanMode};
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 
@@ -91,7 +92,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scan Plugins",
             [],
             None,
-            "{mode?: new|all, plugin?, file?, background?: bool} — new (default) reads only plugin files that are new or changed, all reads every file again, plugin reads that plugin's file again, file reads again a file a scan couldn't load (a path from plugins.list failures); switched-off formats are skipped; loads plugin binaries, so it can take a while; a scan by mode also reads the system's list of Audio Units again (they have no files: new counts the ones not listed before, all every one); background: true (mode new only, not under automation roots) replies {started: true} at once and scans in helper processes (plugins.scan_status says how far it got and what it read), or, where there are none, scans before replying (a format switched off after that is still read by the scan that started); refused while a scan runs in the background → {scanned: plugins in the files scanned, and the Audio Units counted, files: files scanned (mode only; a file kept from an earlier scan isn't counted), failures: of those files, the ones that couldn't be loaded (plugins.list failures has every one on record), reason?: why the one file named couldn't be}",
+            "{mode?: new|all, plugin?, file?, background?: bool} — new (default) reads only plugin files that are new or changed, all reads every file again, plugin reads that plugin's file again, file reads again a file a scan couldn't load (a path from plugins.list failures); switched-off formats are skipped; loads plugin binaries, so it can take a while; a scan by mode also reads the system's list of Audio Units again (they have no files: new counts the ones not listed before, all every one); background: true (not under automation roots) replies {started: true} at once and scans in helper processes (plugins.scan_status says how far it got and what it read), or, where there are none, scans before replying (a format switched off after that is still read by the scan that started); refused while a scan runs in the background → {scanned: plugins in the files scanned, and the Audio Units counted, files: files scanned (mode only; a file kept from an earlier scan isn't counted), failures: of those files, the ones that couldn't be loaded (plugins.list failures has every one on record), reason?: why the one file named couldn't be}",
             always,
             |e, p| warned(e, p, scan)
         ),
@@ -100,9 +101,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "Plugin Scan Status",
             [],
             None,
-            "{} — the scan plugins.scan {background: true} started → {running, done: files handled, total: files to handle (0 until the folders are listed), finished: background scans finished since the start, last: {scanned, files, failures, incomplete: a format's scan ended without a result} or null}",
+            "{} — the scan plugins.scan {background: true} started → {running, done: files handled, total: files to handle (0 until the folders are listed), finished: background scans finished since the start, last: {mode: new|all|file, scanned, files, failures, reason?: why the one file couldn't be loaded (left out under automation roots), incomplete: a format's scan ended without a result} or null}",
             always,
-            |e, _| Ok(json!(e.plugin_scan_status()))
+            |e, _| Ok(scan_status(e))
         ),
         cmd!(
             query "plugins.mark_seen",
@@ -353,9 +354,6 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(ID, "`background` must be true or false"))?,
     };
-    if background && (all || file.is_some() || plugin.is_some()) {
-        return Err(bad(ID, "`background` scans for new and changed files only: leave out `plugin`, `file` and mode `all`"));
-    }
     let marks = marks_now(e);
     // What runs follows the switches last read, even for a call that can't read them (it never sees them).
     let policy = e.plugin_marks.in_force();
@@ -377,9 +375,7 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
             return Err(bad(ID, format!("`{file}` names more than one file a scan couldn't load, as their names aren't valid text")));
         }
         let (format, path) = named.pop().ok_or_else(|| bad(ID, format!("`{file}` isn't a file a scan couldn't load (plugins.list failures)")))?;
-        // Counted once the scan is going to run: a refused one changes nothing.
-        e.plugin_marks.touch();
-        return Ok(rescan_one(format, &path));
+        return rescan(e, ID, format, &path, background);
     }
     if let Some(plugin) = plugin {
         let entry = plugin_catalog::entries(false)
@@ -401,8 +397,7 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
             _ => None,
         }
         .ok_or_else(|| bad(ID, format!("`{plugin}` has no file to scan (built-in plugins and Audio Units)")))?;
-        e.plugin_marks.touch();
-        return Ok(rescan_one(entry.format, &path));
+        return rescan(e, ID, entry.format, &path, background);
     }
     if background && let Some(why) = e.plugin_scan_blocked() {
         return Err(bad(ID, why.reason()));
@@ -411,14 +406,15 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
     // Reading the system's list of Audio Units loads none of them, so it is done here, also for a background scan.
     let units = if policy.format_on(Format::Au) && available(Format::Au) { audio_units_taken_in(all) } else { 0 };
     if background {
-        if (clap_on || vst3_on) && e.plugin_scan.start(clap_on, vst3_on, units).map_err(|why| bad(ID, why))? {
+        if (clap_on || vst3_on) && e.plugin_scan.start(all, clap_on, vst3_on, units).map_err(|why| bad(ID, why))? {
             return Ok(json!({"started": true}));
         }
         // It scans here after all, and would wait.
         not_while_scanning(e, ID, &scanned_formats(&policy))?;
     }
     // What this scan took in, not the whole catalog: a scan for new plugins that finds nothing new takes in nothing.
-    let mut took = crate::plugin_scan::PluginScanResult { scanned: units, ..Default::default() };
+    let mode = if all { ScanMode::All } else { ScanMode::New };
+    let mut took = PluginScanResult { mode, scanned: units, ..Default::default() };
     if clap_on {
         let read = soundcraft_clap_host::scan_reporting(all);
         took.add(read.files, read.plugins, read.failures);
@@ -427,13 +423,56 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
         let read = soundcraft_vst3_host::scan_reporting(all);
         took.add(read.files, read.plugins, read.failures);
     }
+    // Of this scan's files, not every failure on record (plugins.list failures): the ones an earlier scan found and
+    // this one kept as they were weren't tried.
+    let reply = json!({"scanned": took.scanned, "files": took.files, "failures": took.failures});
     if background {
         // Over already: plugins.scan_status gives it as it gives a scan that ran on.
         e.plugin_scan.finish(took);
     }
-    // Of this scan's files, not every failure on record (plugins.list failures): the ones an earlier scan found and
-    // this one kept as they were weren't tried.
-    Ok(json!({"scanned": took.scanned, "files": took.files, "failures": took.failures}))
+    Ok(reply)
+}
+
+/// Reads one plugin file again, here or with `background` on its host's own thread.
+fn rescan(e: &mut Engine, id: &str, format: Format, path: &std::path::Path, background: bool) -> Result<Value> {
+    if background && let Some(why) = e.plugin_scan_blocked() {
+        return Err(bad(id, why.reason()));
+    }
+    // Counted once the scan is going to run: a refused one changes nothing.
+    e.plugin_marks.touch();
+    if background {
+        if e.plugin_scan.start_file(format, path).map_err(|why| bad(id, why))? {
+            return Ok(json!({"started": true}));
+        }
+        // It is read here after all, and would wait.
+        not_while_scanning(e, id, &[format])?;
+    }
+    let read = rescan_one(format, path);
+    let mut reply = match &read {
+        Ok(n) => json!({"scanned": n, "failures": 0}),
+        Err(_) => json!({"scanned": 0, "failures": 1}),
+    };
+    if let Err(why) = &read {
+        reply["reason"] = json!(why);
+    }
+    if background {
+        let (scanned, failures) = (read.as_ref().copied().unwrap_or_default(), usize::from(read.is_err()));
+        e.plugin_scan.finish(PluginScanResult { mode: ScanMode::File, scanned, files: 1, failures, incomplete: false, reason: read.err() });
+    }
+    Ok(reply)
+}
+
+/// Where the background scan is, with why its file couldn't be loaded for a caller that may read any file: the reason
+/// names the file, which may lie in a folder the settings replies leave out for others.
+fn scan_status(e: &mut Engine) -> Value {
+    let status = e.plugin_scan_status();
+    let mut v = json!(status);
+    if let Some(why) = status.last.and_then(|l| l.reason)
+        && crate::file_access::current().is_none()
+    {
+        v["last"]["reason"] = json!(why);
+    }
+    v
 }
 
 /// The hosted formats a scan reads: those switched on.
@@ -488,14 +527,10 @@ fn mark_seen(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// Read one plugin file again: how many plugins it holds, or why it couldn't be loaded.
-fn rescan_one(format: Format, path: &std::path::Path) -> Value {
-    let read = match format {
+fn rescan_one(format: Format, path: &std::path::Path) -> std::result::Result<usize, String> {
+    match format {
         Format::Clap => soundcraft_clap_host::rescan_file(path).map_err(|e| e.to_string()),
         _ => soundcraft_vst3_host::rescan_file(path).map_err(|e| e.to_string()),
-    };
-    match read {
-        Ok(n) => json!({"scanned": n, "failures": 0}),
-        Err(why) => json!({"scanned": 0, "failures": 1, "reason": why}),
     }
 }
 

@@ -765,9 +765,11 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
     let mut found = 0usize;
     let mut results = Vec::with_capacity(bundles.len());
     let mut entries = Vec::new();
+    let mut unread = HashSet::new();
     let (mut failed, mut crashed) = (0usize, 0usize);
     for ((bundle, outcome), stamp) in bundles.iter().zip(outcomes).zip(stamps) {
         let Some(outcome) = outcome else {
+            unread.insert(bundle);
             results.push(Err(format!("{} was not scanned", bundle.display())));
             continue;
         };
@@ -794,6 +796,7 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
                 let why = format!("CLAP plugin {} was not scanned: {e}", bundle.display());
                 log::warn!("{why}");
                 results.push(Err(why));
+                unread.insert(bundle);
                 continue;
             }
             Outcome::TimedOut => {
@@ -819,15 +822,12 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
     if let Some(p) = &config.cache {
         match cache_use {
             CacheUse::None => {}
-            CacheUse::ReadWrite | CacheUse::WriteOnly => write_cache(p, entries),
             // Some of the files, all answered by the cache: it is as it should be already.
             CacheUse::Update if todo.is_empty() => {}
-            // Some of the files: every other file's entry is kept as it is on disk now.
-            CacheUse::Update | CacheUse::Refresh => {
-                let mut kept = read_cache(p);
-                let read: HashSet<&PathBuf> = bundles.iter().collect();
-                kept.retain(|path, _| !read.contains(path));
-                write_cache(p, kept.into_values().chain(entries).collect());
+            CacheUse::ReadWrite | CacheUse::WriteOnly if unread.is_empty() => write_cache(p, entries),
+            CacheUse::ReadWrite | CacheUse::WriteOnly | CacheUse::Update | CacheUse::Refresh => {
+                let whole = matches!(cache_use, CacheUse::ReadWrite | CacheUse::WriteOnly);
+                write_cache(p, kept_entries(read_cache(p), bundles, &unread, whole).into_iter().chain(entries).collect());
             }
         }
     }
@@ -839,6 +839,13 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
         started.elapsed().as_secs_f64()
     );
     results
+}
+
+/// The entries on disk that stay after a scan of `bundles`: those of the files it left `unread` (the app quit, say), so
+/// the next start doesn't read them all again, and, unless the scan took in the `whole` of the folders, every other file's.
+fn kept_entries(on_disk: HashMap<PathBuf, CacheEntry>, bundles: &[PathBuf], unread: &HashSet<&PathBuf>, whole: bool) -> Vec<CacheEntry> {
+    let answered: HashSet<&PathBuf> = bundles.iter().filter(|b| !unread.contains(b)).collect();
+    on_disk.into_iter().filter(|(p, _)| unread.contains(p) || !(whole || answered.contains(p))).map(|(_, e)| e).collect()
 }
 
 /// The answers the cache holds for `bundles` (a file unchanged since: the same stamp), by position, and the positions
@@ -946,6 +953,25 @@ mod tests {
         let (_, todo) = from_cache(&bundles[..1], &cache, &stamps[..1]);
         assert!(todo.is_empty(), "a scan the cache answers reads nothing");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A scan of every file cut short by a quit keeps what the cache held for the files it didn't get to.
+    #[test]
+    fn a_scan_cut_short_keeps_the_answers_of_the_files_it_left_unread() {
+        let [read, unread, gone, other] = ["read", "unread", "gone", "other"].map(|n| PathBuf::from(format!("{n}.clap")));
+        let on_disk = || -> HashMap<PathBuf, CacheEntry> {
+            let entry =
+                |p: &PathBuf| CacheEntry { path: NativePath(p.clone()), stamp: Stamp { size: 1, modified_ns: 2 }, outcome: Outcome::TimedOut };
+            [&read, &unread, &gone, &other].into_iter().map(|p| (p.clone(), entry(p))).collect()
+        };
+        let kept = |bundles: &[PathBuf], whole| {
+            let mut kept: Vec<PathBuf> = kept_entries(on_disk(), bundles, &HashSet::from([&unread]), whole).into_iter().map(|e| e.path.0).collect();
+            kept.sort();
+            kept
+        };
+        let bundles = [read.clone(), unread.clone()];
+        assert_eq!(kept(&bundles, true), std::slice::from_ref(&unread), "a file no longer there goes");
+        assert_eq!(kept(&bundles, false), [gone.clone(), other.clone(), unread.clone()], "a scan of some files keeps the others");
     }
 
     #[test]

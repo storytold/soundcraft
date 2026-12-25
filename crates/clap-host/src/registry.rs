@@ -803,11 +803,30 @@ pub fn scan_in_background() -> crate::ScanState {
     crate::ScanState::Scanning { done, total }
 }
 
-/// [`scan_new`] on the background thread, for a caller that already has a list and wants the new and changed files in
-/// it. The receiver gets what the scan read once its list is published, or hangs up if the scan ended without one. A
-/// scan that is running already goes first. `None`, with nothing started, without helper processes (see
+/// A scan on the background thread, for a caller that already has a list: [`scan_new`], or with `all` a scan that reads
+/// every file again. The list there was stays published until the new one takes its place, so nothing that asks for a
+/// plugin meanwhile waits. The receiver gets what the scan read once its list is published, or hangs up if the scan
+/// ended without one. A scan that is running already goes first. `None`, with nothing started, without helper processes (see
 /// [`scan_in_background`]) or when no thread could be started.
-pub fn scan_new_in_background() -> Option<Receiver<crate::ScanRead>> {
+pub fn scan_reporting_in_background(all: bool) -> Option<Receiver<crate::ScanRead>> {
+    in_background(move || if all { reread_all(walk) } else { scan_reporting(false) })
+}
+
+/// [`rescan_file`] on the background thread, answered and refused as [`scan_reporting_in_background`] is.
+pub fn rescan_file_in_background(path: PathBuf) -> Option<Receiver<Result<usize, ClapError>>> {
+    in_background(move || rescan_file(&path))
+}
+
+/// Reads every file again with the list there is still published: [`rescan`] takes it away first, and whoever then asks
+/// for a plugin waits for the whole scan.
+fn reread_all(walk_with: impl FnOnce(&[PathBuf], &[PathBuf]) -> Walk) -> crate::ScanRead {
+    let mut r = wait_idle(lock());
+    r.failed.clear();
+    scan_into_with(r, false, true, walk_with).1
+}
+
+/// Runs `read`, which scans, on the background thread, counted as a running scan from now on.
+fn in_background<T: Send + 'static>(read: impl FnOnce() -> T + Send + 'static) -> Option<Receiver<T>> {
     if !crate::isolated::enabled() {
         return None;
     }
@@ -825,7 +844,7 @@ pub fn scan_new_in_background() -> Option<Receiver<crate::ScanRead>> {
     let spawned = std::thread::Builder::new().name("clap-scan".into()).spawn(move || {
         let read = {
             let _done = done;
-            scan_reporting(false)
+            read()
         };
         // Sent once the scan no longer counts as running. A caller that is gone needs no answer.
         let _ = tell.send(read);
@@ -1262,6 +1281,31 @@ mod tests {
         r.loaded.insert(path.clone(), (at(2), vec![desc("clap:late", &path)]));
         assert!(restart_needed(&r, &path, &at(2), true).is_none(), "the copy now on disk is the one loaded");
         assert!(restart_needed(&r, &path, &at(3), true).is_some(), "a later change still asks for a restart");
+    }
+
+    /// While every file is read again in the background, the plugins listed before can still be found; the new list
+    /// takes over at the end.
+    #[test]
+    fn reading_every_file_again_keeps_the_old_list_until_it_ends() {
+        let _guard = crate::registry_test_guard();
+        let gone = PathBuf::from("Gone.clap");
+        let mut r = lock();
+        let before = (r.files.clone(), r.failures.clone(), r.scanned.clone());
+        r.files.insert(gone.clone(), (at(1), vec![desc("clap:gone", &gone)]));
+        r.scanned = Some(merged(&r.files));
+        drop(r);
+        let listed = || lock().scanned.as_ref().map(|l| l.iter().any(|d| d.id == "clap:gone"));
+        let mut during = None;
+        reread_all(|_, _| {
+            during = listed();
+            Walk::default()
+        });
+        let after = listed();
+        let mut r = lock();
+        (r.files, r.failures, r.scanned) = before;
+        drop(r);
+        assert_eq!(during, Some(true), "listed while the scan runs");
+        assert_eq!(after, Some(false), "and replaced once it is over");
     }
 
     /// A scan counts the files it took in, whether it read them or the helpers' cache answered for them.

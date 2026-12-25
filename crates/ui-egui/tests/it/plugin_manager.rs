@@ -283,3 +283,43 @@ fn a_plugins_hide_box_keeps_its_id_when_rows_move() {
     h.run_steps(3);
     assert_eq!(id(&h), before, "the same plugin's box is the same widget in its new row");
 }
+
+/// Every scan asked for in the window ends with its result in the window's live region, also when the Plugin Browser is
+/// open beside it: said once, and with the reason for a file that can't be loaded.
+#[test]
+fn scans_started_here_say_their_result_here_once() {
+    let _hosts = scanning_hosts();
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("manager-scan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    soundcraft_clap_host::add_search_dir(&dir);
+    std::fs::write(dir.join("Damaged.clap"), b"not a plugin").unwrap();
+    let mut h = opened(soundcraft_engine::Engine::default());
+    // With VST3 off, the scan loads none of this machine's VST3 plugins.
+    h.state_mut().engine.execute("plugins.set_format", &json!({"format": "vst3", "on": false})).unwrap();
+    h.state_mut().run("window.plugin_browser", json!({})).unwrap();
+    h.run_steps(4);
+    let live = |h: &Harness<'static, SoundApp>, text: &str| {
+        h.query_all_by_label_contains(text).filter(|n| n.accesskit_node().live() == egui::accesskit::Live::Polite).count()
+    };
+    let ask = |h: &mut Harness<'static, SoundApp>, button: &str| {
+        let finished = h.state_mut().engine.plugin_scan_status().finished;
+        // Pressed as a screen reader does: the Plugin Browser may lie over the button.
+        h.get_by_label_contains(button).click_accesskit();
+        h.run_steps(5);
+        let now = h.state_mut().engine.plugin_scan_status();
+        assert_eq!(now.finished, finished + 1, "{button} ran one scan, in the background");
+        now.last.unwrap()
+    };
+    let all = ask(&mut h, "Rescan all");
+    assert!(all.failures > 0, "{all:?}");
+    let note = h.state().plugin_manager.note.clone();
+    assert!(note.contains(&format!("{} files", all.failures)), "{note}");
+    assert_eq!(live(&h, "Scan finished"), 1, "one window says it");
+    let one = ask(&mut h, "Retry Damaged");
+    assert_eq!((one.files, one.failures), (1, 1));
+    let note = h.state().plugin_manager.note.clone();
+    assert!(note.starts_with("Couldn't load the file") && note.contains("Damaged.clap"), "{note}");
+    assert_eq!(live(&h, "Couldn't load the file"), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

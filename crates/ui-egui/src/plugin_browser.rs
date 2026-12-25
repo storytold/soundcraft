@@ -23,7 +23,7 @@ use crate::plugin_manager::{category_label, format_label};
 use crate::theme::{Tokens, bold, regular};
 use egui::{Color32, Key, Rect, Sense, Ui, pos2, vec2};
 use serde_json::{Value, json};
-use soundcraft_engine::plugin_scan::{PluginScanResult, PluginScanStatus, ScanBlocked};
+use soundcraft_engine::plugin_scan::{PluginScanResult, PluginScanStatus, ScanBlocked, ScanMode};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -186,11 +186,11 @@ pub struct PluginBrowser {
     /// shows what the caller in force may see.
     read_roots: Option<Vec<std::path::PathBuf>>,
     /// The background plugin scan, as this frame found it.
-    scan: PluginScanStatus,
+    pub(crate) scan: PluginScanStatus,
     /// Why a scan can't start here, as the last read found it.
     scan_blocked: Option<ScanBlocked>,
     /// What the engine warned when the scan started, said again with its result.
-    scan_warnings: Vec<String>,
+    pub(crate) scan_warnings: Vec<String>,
     /// The live region says a scan's result: once the list is read, how many lines match the search goes beside it.
     scan_said: bool,
     /// Drawn since the last frame began. Closed, or behind another tab, its live region says nothing.
@@ -301,7 +301,7 @@ fn reply_warnings(v: &Value) -> Vec<String> {
 }
 
 /// A result followed by the warnings that came with it, each once: a clean result is announced alone.
-fn with_warnings(mut note: String, warnings: &[String]) -> String {
+pub(crate) fn with_warnings(mut note: String, warnings: &[String]) -> String {
     for w in warnings {
         if !note.contains(w.as_str()) {
             note.push(' ');
@@ -793,7 +793,7 @@ pub(crate) fn mark(app: &mut SoundApp, plugin: &Plugin, command: &str) {
 /// it runs, and says what it found when it ends.
 pub(crate) fn follow_scan(app: &mut SoundApp, ctx: &egui::Context) {
     let now = app.engine.plugin_scan_status();
-    let before = std::mem::replace(&mut app.plugin_browser.scan, now);
+    let before = std::mem::replace(&mut app.plugin_browser.scan, now.clone());
     if now.running {
         ctx.request_repaint_after(crate::mix_window::SCAN_REFRESH);
     }
@@ -801,11 +801,18 @@ pub(crate) fn follow_scan(app: &mut SoundApp, ctx: &egui::Context) {
     let b = &mut app.plugin_browser;
     // It may have closed since it was drawn.
     let drawn = std::mem::take(&mut b.drawn) && app.ui.show_plugin_browser;
-    if let Some(result) = now.last.filter(|_| now.finished != before.finished) {
+    // Said in one place: by the Plugin Manager when the scan was started there, else here, else by the Manager.
+    let manager = app.plugin_manager.takes_scan(app.ui.show_plugins, drawn);
+    if let Some(result) = now.last.as_ref().filter(|_| now.finished != before.finished) {
         let said = with_warnings(scan_result(result), &std::mem::take(&mut b.scan_warnings));
         // Read before the live region counts the matches, also when nothing new was found.
-        (b.stale, b.scan_said) = (true, drawn);
-        if drawn {
+        (b.stale, b.scan_said) = (true, drawn && !manager);
+        app.plugin_manager.scan_ended();
+        if manager {
+            b.note.clear();
+            app.plugin_manager.say_scan_result(said.clone());
+            app.ui.status = said;
+        } else if drawn {
             b.note.clone_from(&said);
             app.ui.status = said;
         } else {
@@ -816,13 +823,32 @@ pub(crate) fn follow_scan(app: &mut SoundApp, ctx: &egui::Context) {
         ctx.request_repaint();
     } else if now.running && !before.running {
         // Said once: the count that moves is drawn in its place, outside the live region.
-        b.note = crate::mix_window::scanning_text(0, 0);
-        b.scan_progress_said.clone_from(&b.note);
+        let started = crate::mix_window::scanning_text(0, 0);
+        if manager {
+            app.plugin_manager.say_scan_progress(started);
+        } else {
+            b.note = started;
+            b.scan_progress_said.clone_from(&b.note);
+        }
     }
 }
 
 /// A finished scan in words.
-fn scan_result(r: PluginScanResult) -> String {
+fn scan_result(r: &PluginScanResult) -> String {
+    if let Some(why) = &r.reason {
+        return crate::localized_format!("Couldn't load the file: {reason}", reason = why);
+    }
+    if r.mode != ScanMode::New {
+        return if r.incomplete {
+            crate::localized_format!(
+                "The scan stopped early: {count} plugins, {failed} files couldn't be loaded",
+                count = r.scanned,
+                failed = r.failures
+            )
+        } else {
+            crate::localized_format!("Scan finished: {count} plugins, {failed} files couldn't be loaded", count = r.scanned, failed = r.failures)
+        };
+    }
     if r.incomplete {
         crate::localized_format!(
             "The scan stopped early: {count} new or changed plugins found, {failed} files couldn't be loaded",
