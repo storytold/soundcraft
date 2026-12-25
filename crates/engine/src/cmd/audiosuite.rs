@@ -238,7 +238,8 @@ fn generate(e: &mut Engine, p: &Value, name: &str, params: &[(String, f32)], r: 
 /// The song's tempo and meter at `at`, for a process that follows them. A tempo change inside the
 /// clip isn't followed.
 fn tempo_at(s: &Session, at: Samples) -> Transport {
-    let tick = s.tempo.samples_to_ticks_f(at, s.sample_rate).floor() as i64;
+    // To the nearest tick: a clip on the bar of a change starts on a whole sample, which can be just before the bar.
+    let tick = s.tempo.samples_to_ticks(at, s.sample_rate);
     let meter = s.tempo.meter_at_tick(tick);
     Transport { tempo: s.tempo.tempo_at_tick(tick), numerator: meter.numerator, denominator: meter.denominator, ..Transport::default() }
 }
@@ -278,6 +279,20 @@ mod tests {
         crate::edit::place_clip(&mut s, t, c);
         s.edit.selected_clips = vec![id];
         (crate::Engine::new(s), id)
+    }
+
+    #[test]
+    fn a_clip_on_the_bar_of_a_change_takes_the_new_tempo_and_meter() {
+        let mut s = Session::default();
+        let bar = 4 * soundcraft_time::TICKS_PER_QUARTER;
+        s.tempo.set_tempo(0, 130.0).unwrap();
+        s.tempo.set_tempo(bar, 95.0).unwrap();
+        s.tempo.set_meter(bar, 3, 4).unwrap();
+        let at = s.tempo.tick_to_samples(bar, s.sample_rate);
+        let now = tempo_at(&s, at);
+        assert_eq!((now.tempo, now.numerator, now.denominator), (95.0, 3, 4));
+        let before = tempo_at(&s, at - 480);
+        assert_eq!((before.tempo, before.numerator, before.denominator), (130.0, 4, 4));
     }
 
     #[test]
