@@ -28,6 +28,7 @@ mod live;
 pub use io::managed;
 pub mod no_input;
 pub mod plugin_catalog;
+pub mod record_safe;
 pub mod score;
 mod selection_repeat;
 mod undo_options;
@@ -167,9 +168,26 @@ pub enum TransportRequest {
     Stop,
     TogglePlay,
     Record,
+    /// Record, into this edit selection: the one the Record had when it was asked. A command
+    /// after it (Return to Zero) moved the selection before the host started the pass.
+    RecordInto(soundcraft_time::Range),
+    /// Move the transport here. A move during a record pass (a loop pass too) ends the pass at
+    /// the moment of the move, and the transport plays on from here in a line, without recording.
     Locate(Samples),
-    /// Return to Zero: locate to sample 0 like `Locate(0)`. Unlike an ordinary locate, a host whose
-    /// transport is stopped once it reaches this request also brings the timeline start into view.
+    /// Rewind or Fast Forward: a step of the transport to here. One that ends a record pass also
+    /// stops the transport here; otherwise it is a locate.
+    Step(Samples),
+    /// Go to End: a locate to the end of the session. One that ends a loop pass also stops the
+    /// transport there; after a pass in a line the transport plays on, as on any locate.
+    GoToEnd(Samples),
+    /// Move the transport to the edit selection just moved here. During a record pass the
+    /// transport stays put and recording goes on; the selection applies once the transport stops.
+    Cue(Samples),
+    /// A locate to zero that also stops the transport when it ends a record pass (a loop pass
+    /// too). The host decides when it handles the request, so a pass that a Record queued just
+    /// before is ended too.
+    /// A host whose transport is stopped once it has handled this also brings the timeline start
+    /// into view.
     ReturnToZero,
     PlaySelection,
     /// Play this range the way `Play` plays the edit selection, also while playing: a running transport starts over with
@@ -187,6 +205,13 @@ pub enum TransportRequest {
         note: Option<u8>,
         velocity: u8,
     },
+}
+
+impl TransportRequest {
+    /// Whether it moves the playhead to a place of its own, as a locate does.
+    pub fn moves_playhead(&self) -> bool {
+        matches!(self, Self::Locate(_) | Self::Step(_) | Self::GoToEnd(_) | Self::Cue(_) | Self::ReturnToZero)
+    }
 }
 
 /// Snapshot of the transport reported back by the host (playback position etc.).
@@ -231,6 +256,8 @@ pub struct Clipboard {
     pub sources: Vec<CopiedSource>,
     /// The sample rate of the session the audio clips were copied from, which their positions count in.
     pub source_rate: Option<u32>,
+    /// The movies of the copied video clips, as the session they came from held them.
+    pub videos: Vec<soundcraft_model::VideoSource>,
 }
 
 /// A source of a copied clip: its entry in the session and its audio, if it was loaded.
@@ -283,14 +310,34 @@ impl PartialEq for CopiedSource {
 /// the folder of the session a paste goes into, so it is made absolute, loaded or not.
 fn anchored(src: &soundcraft_model::Source, s: &Session) -> soundcraft_model::Source {
     let mut source = src.clone();
-    if std::path::Path::new(&source.path).is_relative()
+    anchor(&mut source.path, s);
+    source
+}
+
+/// `path` as `s` holds it, made absolute when it is relative to `s`'s folder.
+fn anchor(path: &mut String, s: &Session) {
+    if std::path::Path::new(path.as_str()).is_relative()
         && let Some(folder) = &s.folder
     {
         // The folder itself is relative when the session was opened by a relative path.
-        let joined = folder.join(&source.path);
-        source.path = std::path::absolute(&joined).unwrap_or(joined).to_string_lossy().into_owned();
+        let joined = folder.join(&*path);
+        *path = std::path::absolute(&joined).unwrap_or(joined).to_string_lossy().into_owned();
     }
-    source
+}
+
+/// The movie `id` of `s` as the clipboard keeps it: with an absolute path, as in [`anchored`].
+fn anchored_video(id: soundcraft_model::SourceId, s: &Session) -> Option<soundcraft_model::VideoSource> {
+    let mut video = s.video(id)?.clone();
+    anchor(&mut video.path, s);
+    Some(video)
+}
+
+/// The number under which `s` holds the copied movie: its own, or that of another entry for the same
+/// file. Only the path says which file it is: what else an entry records about the movie, and whether
+/// the file was found, don't count.
+fn video_held_in(copied: &soundcraft_model::VideoSource, s: &Session) -> Option<soundcraft_model::SourceId> {
+    let same = |id: &soundcraft_model::SourceId| anchored_video(*id, s).is_some_and(|v| v.path == copied.path);
+    std::iter::once(copied.id).chain(s.videos.iter().map(|v| v.id)).find(same)
 }
 
 impl Clipboard {
@@ -344,6 +391,12 @@ impl Clipboard {
             let audio = s.pool.media(id).cloned();
             self.sources.push(CopiedSource { source: anchored(src, s), audio });
         }
+    }
+
+    /// Keep a copy of the movies that the copied video clips show, as `s` holds them.
+    pub fn keep_videos(&mut self, s: &Session) {
+        let shown: std::collections::BTreeSet<_> = self.tracks.iter().flatten().filter_map(Clip::video_source).collect();
+        self.videos = shown.into_iter().filter_map(|id| anchored_video(id, s)).collect();
     }
 
     /// The numbers of the copied sources whose audio `s` holds as it is ([`held_in`]).
@@ -449,6 +502,40 @@ impl Clipboard {
         }
     }
 
+    /// Before a paste onto `dest` tracks into `s`: point the copied video clips at movies that `s`
+    /// holds, as [`Clipboard::adopt_sources`] does for audio. A movie that `s` doesn't hold goes into
+    /// it under a new number when the paste places a clip that shows it, marked offline when `s`, the
+    /// session of the file `file`, would refuse to open its path again ([`crate::io::stored_path`], as
+    /// reopening does), so the paste doesn't make it playable until then.
+    pub fn adopt_videos(&mut self, s: &mut Session, file: Option<&str>, dest: usize, until: Samples) {
+        let placed: std::collections::BTreeSet<_> = self
+            .placed_tracks(dest)
+            .into_iter()
+            .flat_map(|i| self.tracks[i].iter().filter(|c| c.start < until).filter_map(Clip::video_source))
+            .collect();
+        let mut ids = std::collections::BTreeMap::new();
+        for copied in &mut self.videos {
+            let old = copied.id;
+            copied.id = video_held_in(copied, s).unwrap_or_else(|| {
+                let id = soundcraft_model::SourceId(s.alloc());
+                if placed.contains(&old) {
+                    let mut video = soundcraft_model::VideoSource { id, ..copied.clone() };
+                    if video.offline.is_none() {
+                        video.offline = crate::io::stored_path(&video.path, std::path::Path::new(file.unwrap_or_default())).err();
+                    }
+                    s.videos.push(video);
+                }
+                id
+            });
+            ids.insert(old, copied.id);
+        }
+        for c in self.tracks.iter_mut().flatten() {
+            if let soundcraft_model::ClipContent::Video { source, .. } = &mut c.content {
+                *source = *ids.entry(*source).or_insert_with(|| soundcraft_model::SourceId(s.alloc()));
+            }
+        }
+    }
+
     /// Before a paste into `s`: point the copied clips at schemes that `s` holds. A scheme that `s`
     /// holds with the same [`AutoName::id`](soundcraft_model::AutoName::id), name, zeros and suffix
     /// is used as it is, and its numbers count on. Any other goes into `s` under a new key, counting
@@ -485,6 +572,9 @@ struct HistoryEntry {
     /// Each setting spans the changes made by this step since its last manual override.
     before: undo_options::Options,
     after: undo_options::Options,
+    /// The tracks' MIDI settings the step itself changed, by name. Undo and Redo replace `before` and
+    /// `after` with what they found, so once one has run, the two no longer tell.
+    midi_moved: undo_options::MidiNames,
     /// The plugin-state generations that went with `doc` (see [`Engine::state_generations`]).
     gens: Arc<StateGenerations>,
     /// Tracks whose height edit separates this snapshot from its neighbor.
@@ -602,6 +692,8 @@ pub struct Engine {
     /// The document the tap series' undo step restores and the one its last change left: later taps join that step
     /// while it is the last one and the document hasn't changed since, apart from navigation.
     tap_step: Option<(Arc<Session>, Arc<Session>)>,
+    /// The notes being moved step by step (see `midi.notes_move`).
+    note_steps: Option<cmd::NoteSteps>,
     /// The tick of the tempo change the current tap series sets; a tap that lands on another one starts a new series.
     tap_event: Option<i64>,
     /// The undo label the running command chose for this call (see [`Engine::name_undo`]).
@@ -623,6 +715,8 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// A session read off the UI thread, waiting for its `session.open` (see `offer_session`).
+    offered_session: Option<io::LoadedSession>,
     /// The movie the app's import queue handed over for the `file.import_video` it runs next ([`Engine::offer_movie`]).
     movie: Option<MovieOffer>,
     /// Live plugin instances of the desktop player, when one is running. Empty for the CLI and MCP.
@@ -817,6 +911,7 @@ impl Engine {
             merge_backup: None,
             tap_times: Vec::new(),
             tap_step: None,
+            note_steps: None,
             tap_event: None,
             undo_name: None,
             merge_start: None,
@@ -826,6 +921,7 @@ impl Engine {
             messages_total: 0,
             last_selection: None,
             imports: Vec::new(),
+            offered_session: None,
             movie: None,
             live_plugins: None,
             temporary_plugins: true,
@@ -1073,6 +1169,7 @@ impl Engine {
         self.last_selection = None;
         self.tap_times.clear();
         self.tap_step = None;
+        self.note_steps = None;
         self.tap_event = None;
         self.zoom_fit = ZoomFit::default();
         self.file_audio.borrow_mut().clear();
@@ -1119,6 +1216,11 @@ impl Engine {
         let dirty = !same_document(&self.saved, &self.doc);
         self.dirty_at.set((self.revision, dirty));
         dirty
+    }
+    /// Whether the document changed since `before`, by [`Engine::is_dirty`]'s measure: selecting,
+    /// locating and zooming don't count.
+    pub fn edited_since(&self, before: &Arc<Session>) -> bool {
+        !Arc::ptr_eq(before, &self.doc) && !same_document(before, &self.doc)
     }
     /// Call after writing something other than this whole session to `file`. If that is the file
     /// this session was opened from or saved to, only a save brings the rest back.
@@ -1273,9 +1375,10 @@ impl Engine {
         self.undo.drain(..excess - from_redo);
     }
 
-    /// Restore the previous document while retaining current edit mode, tool, view, Options settings and live input flags.
+    /// Restore the previous document while retaining current edit mode, tool, view, Options settings, tracks' MIDI
+    /// settings and live input flags.
     pub fn undo(&mut self) -> bool {
-        let Some(h) = self.undo.pop() else { return false };
+        let Some(mut h) = self.undo.pop() else { return false };
         // The newest step is now another edit's: the gesture's next tick starts a step of its own.
         self.merge_key = None;
         self.merge_start = None;
@@ -1286,20 +1389,21 @@ impl Engine {
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
-        let (before, after) = self.keep_options(&cur, &h.before, &h.after);
+        let (before, after) = self.keep_options(&cur, &h.before, &h.after, &mut h.midi_moved);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
-        self.redo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after, height_boundaries: h.height_boundaries });
+        self.redo.push(HistoryEntry { doc: cur, gens, before, after, ..h });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
     }
 
-    /// Restore the next document while retaining current edit mode, tool, view, Options settings and live input flags.
+    /// Restore the next document while retaining current edit mode, tool, view, Options settings, tracks' MIDI
+    /// settings and live input flags.
     pub fn redo(&mut self) -> bool {
-        let Some(h) = self.redo.pop() else { return false };
+        let Some(mut h) = self.redo.pop() else { return false };
         // The newest step is now another edit's: the gesture's next tick starts a step of its own.
         self.merge_key = None;
         self.merge_start = None;
@@ -1308,12 +1412,12 @@ impl Engine {
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
-        let (after, before) = self.keep_options(&cur, &h.after, &h.before);
+        let (after, before) = self.keep_options(&cur, &h.after, &h.before, &mut h.midi_moved);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
-        self.undo.push(HistoryEntry { label: h.label, doc: cur, gens, before, after, height_boundaries: h.height_boundaries });
+        self.undo.push(HistoryEntry { doc: cur, gens, before, after, ..h });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -1349,9 +1453,11 @@ impl Engine {
         }
     }
 
-    /// The `options.*` commands make no undo step, so Undo and Redo keep each Options setting as
-    /// it is now, unless the step itself changed it (Create Click Track turns Click on) and it is
-    /// still as the step left it: then it moves with the step. The step goes from `from` to `to`.
+    /// The `options.*` commands, MIDI Track Offsets and MIDI Real-Time Properties make no undo step,
+    /// so Undo and Redo keep each of these settings as it is now, unless the step itself changed it
+    /// (Create Click Track turns Click on) and it is still as the step left it: then it moves with
+    /// the step. A track's MIDI setting the step changed always moves with it, also when it was set
+    /// since. The step goes from `from` to `to`; `midi_moved` collects the MIDI settings it changed.
     /// Return the actual destination and source so reversing this step only reverses settings
     /// it moved. A manual override preserved here must survive the return trip too.
     fn keep_options(
@@ -1359,9 +1465,10 @@ impl Engine {
         now: &Session,
         to: &undo_options::Options,
         from: &undo_options::Options,
+        midi_moved: &mut undo_options::MidiNames,
     ) -> (undo_options::Options, undo_options::Options) {
         let current = undo_options::Options::of(&now.edit);
-        let want = to.across(from, &current);
+        let want = to.across(from, &current, midi_moved, now, &self.doc);
         // Copy only when some setting has to change, so shared snapshots stay shared.
         if undo_options::Options::of(&self.doc.edit) != want {
             want.apply(&mut Arc::make_mut(&mut self.doc).edit);
@@ -1400,7 +1507,8 @@ impl Engine {
     }
 
     /// Undo and Redo must not restore live input states captured in document snapshots. A track
-    /// absent from the current document comes back safe rather than inheriting a historical arm.
+    /// absent from the current document comes back safe rather than inheriting a historical arm, and
+    /// one the restored document has in Record Safe leaves record.
     fn keep_runtime_track_states(&mut self, from: &Session) {
         let states: std::collections::HashMap<_, _> = from
             .tracks
@@ -1408,7 +1516,11 @@ impl Engine {
             .filter(|track| track.mixer.record_arm || track.mixer.input_monitor)
             .map(|track| (track.id, (track.mixer.record_arm, track.mixer.input_monitor)))
             .collect();
-        let state = |id| states.get(&id).copied().unwrap_or((false, false));
+        let safe: std::collections::HashSet<_> = states.keys().copied().filter(|id| record_safe::is_on(&self.doc, *id)).collect();
+        let state = |id| {
+            let (armed, monitored) = states.get(&id).copied().unwrap_or((false, false));
+            (armed && !safe.contains(&id), monitored)
+        };
         // Keep shared snapshots untouched when the restored flags already match.
         if self.doc.tracks.iter().all(|track| (track.mixer.record_arm, track.mixer.input_monitor) == state(track.id)) {
             return;
@@ -1454,7 +1566,15 @@ impl Engine {
         // The clips that the edit took out leave no Clip Effects behind. Undo has them in `before`.
         clip_effects::forget_gone(&before, &mut self.doc);
         let (from, to) = (undo_options::Options::of(&before.edit), undo_options::Options::of(&self.doc.edit));
-        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, gens, before: from, after: to, height_boundaries: Vec::new() });
+        self.undo.push(HistoryEntry {
+            label: label.to_string(),
+            doc: before,
+            gens,
+            before: from,
+            after: to,
+            midi_moved: Default::default(),
+            height_boundaries: Vec::new(),
+        });
         let excess = self.undo.len().saturating_sub(self.history_limit);
         if let Some(key) = self.merge_capture.take() {
             // A gesture's first step: keep what it displaces, for a cancel to put back.
@@ -1479,9 +1599,20 @@ impl Engine {
     /// tracks (New, Duplicate, Delete, Create Click Track, Split into Mono, Extract MIDI, Move to
     /// New Folder, Merge into Stereo, Commit, Bounce) wait for Stop. An import onto new tracks still adds tracks; none is taken away.
     /// An undo or redo that would take a track away waits for Stop too: it may be one being
-    /// recorded, or one whose take ended during the pass. Undoing an earlier step that leaves the
-    /// tracks, such as the previous take, goes on.
+    /// recorded, or one whose take ended during the pass. So does one that would change a track's
+    /// active playlist (New Playlist, an earlier loop take), and choosing another playlist, Toggle
+    /// Recent Playlist or Show Target Playlist: the take would land on the playlist shown then,
+    /// over what is there. New Playlist and Duplicate Playlist go on: the take lands on the new
+    /// playlist and the one before keeps what it holds. Any
+    /// track counts, as the engine doesn't know which tracks the pass records. Undoing an earlier
+    /// step that leaves the tracks and the playlist each one shows, such as the previous take, goes on.
+    /// Play Edit, Play Timeline and Half-Speed Playback wait as well: they start playback over at a selection, and the take
+    /// would stop at its end. They join the requests that still wait for the host, so a take that one of those ends doesn't
+    /// hold them up.
     pub fn blocked_while_recording(&self, id: &str) -> bool {
+        if matches!(id, "transport.play_selection" | "edit.play_timeline" | "transport.half_speed") {
+            return self.records_on();
+        }
         if !self.transport.recording {
             return false;
         }
@@ -1490,15 +1621,33 @@ impl Engine {
             "track.new" | "track.duplicate" | "track.delete" => true,
             "track.create_click" | "track.split_into_mono" | "track.extract_midi" | "track.move_to_new_folder" => true,
             "track.merge_to_stereo" | "track.commit" | "track.bounce" => true,
-            "edit.undo" => self.undo.last().is_some_and(|h| self.removes_a_track(&h.doc)),
-            "edit.redo" => self.redo.last().is_some_and(|h| self.removes_a_track(&h.doc)),
+            "track.playlist_select" | "track.toggle_recent_playlist" | "track.show_target_playlist" => true,
+            "edit.undo" => self.undo.last().is_some_and(|h| self.changes_a_take_target(&h.doc)),
+            "edit.redo" => self.redo.last().is_some_and(|h| self.changes_a_take_target(&h.doc)),
             _ => false,
         }
     }
 
-    /// Whether going to the document `to` would take away a track.
-    fn removes_a_track(&self, to: &Session) -> bool {
-        self.doc.tracks.iter().any(|t| to.track(t.id).is_none())
+    /// Whether a take runs once the requests already waiting for the host have run.
+    pub(crate) fn records_on(&self) -> bool {
+        use TransportRequest as R;
+        self.transport_requests.iter().fold(self.transport.recording, |recording, r| match r {
+            R::Record | R::RecordInto(_) => !recording,
+            R::Stop | R::Pause | R::TogglePlay | R::ResetSession => false,
+            // A jump ends the take. A cue leaves it running.
+            R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => false,
+            _ => recording,
+        })
+    }
+
+    /// Whether going to the document `to` would take away a track or change its active playlist.
+    /// A playlist keeps no id: one at another index with the same name and the same clips (clip
+    /// ids are unique) is the same playlist, moved by deleting an unused one before it.
+    fn changes_a_take_target(&self, to: &Session) -> bool {
+        self.doc.tracks.iter().any(|t| {
+            to.track(t.id)
+                .is_none_or(|x| x.active_playlist != t.active_playlist && x.playlists.get(x.active_playlist) != t.playlists.get(t.active_playlist))
+        })
     }
 
     /// Run a command by id. Never panics: escaped panics become `EngineError::Internal` and the
@@ -1553,13 +1702,11 @@ impl Engine {
         // then calls `end_merge`. Ending it here would put those points in the step after.
         let locates = !spec.undoable
             && self.merge_hold.is_some()
-            && self
-                .transport_requests
-                .get(side_effects.2.len()..)
-                .is_some_and(|new| new.iter().any(|r| matches!(r, TransportRequest::Locate(_) | TransportRequest::ReturnToZero)));
-        if copied && !locates {
+            && self.transport_requests.get(side_effects.2.len()..).is_some_and(|new| new.iter().any(|r| r.moves_playhead()));
+        if result.is_ok() && copied && !locates {
             // Only a command that asks for the document ends a gesture, so Stop doesn't split the pass it ends. One that
-            // left it equal does too: it is in the journal, and a cancel must not go back to before it.
+            // left it equal does too: it is in the journal, and a cancel must not go back to before it. One that fails
+            // doesn't: what it did is taken back below.
             self.merge_key = None;
             self.merge_start = None;
         }
@@ -1616,7 +1763,7 @@ impl Engine {
                 // Commands must not leave half-applied edits behind.
                 self.state_gens = gens;
                 if !Arc::ptr_eq(&before, &self.doc) {
-                    self.doc = before;
+                    self.doc = io::still_write_again(before, &self.doc);
                     self.revision = self.revision.wrapping_add(1);
                     self.dirty = dirty;
                 }
@@ -2386,6 +2533,21 @@ mod merge_tests {
         e.execute("mix.mute", &json!({"track": t.0})).unwrap();
         e.execute_merged("mix.volume", &json!({"track": t.0, "db": -3.0}), "fader").unwrap();
         assert_eq!(e.undo_history().len(), 3);
+    }
+
+    /// A command that is refused in the middle of a drag, an agent's for one, changes nothing: the
+    /// drag stays one step, and a cancel still takes the whole of it back.
+    #[test]
+    fn a_refused_command_does_not_end_a_gesture() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -1.0}), "fader").unwrap();
+        // Refused after it has edited: the first row's track is made before the second row is read.
+        assert!(e.execute("track.new", &json!({"rows": [{"kind": "audio"}, {"kind": "no such kind"}]})).is_err());
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
+        assert_eq!(e.undo_history().len(), 1, "the drag has become two steps");
+        assert!(e.cancel_merge("fader"), "the drag can no longer be cancelled");
+        assert_eq!(volume(&e, t), 0.0);
     }
 }
 
