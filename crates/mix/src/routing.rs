@@ -214,11 +214,15 @@ fn send_opens(s: &Session, t: &Track, slot: usize, send: &SendSlot, range: Range
     ever_opens(&[level], range)
 }
 
+/// The VCA Master `t` is a member of. An inactive one counts for nothing.
+pub(crate) fn active_vca<'a>(s: &'a Session, t: &Track) -> Option<&'a Track> {
+    let id = t.mixer.vca?;
+    s.tracks.iter().find(|v| v.id.0 == id && v.kind == TrackKind::Vca && !v.inactive)
+}
+
 /// Whether the fader of `t`, with its trim automation and its VCA master, is above silence anywhere in `range`.
-/// As in the mix, an inactive VCA master counts for nothing.
 fn fader_opens(s: &Session, t: &Track, range: Range) -> bool {
-    let vca = s.tracks.iter().find(|v| t.mixer.vca == Some(v.id.0) && v.kind == TrackKind::Vca && !v.inactive);
-    ever_opens(&[volume_level(t), trim_level(t), vca.map_or(Level::Fixed(0.0), volume_level)], range)
+    ever_opens(&[volume_level(t), trim_level(t), active_vca(s, t).map_or(Level::Fixed(0.0), volume_level)], range)
 }
 
 /// Implicit solo: an aux is not muted when a soloed track feeds its input bus.
@@ -235,7 +239,7 @@ fn feeds(from: &Track, to: &Track) -> bool {
 
 /// A track's own solo, or the solo of the active VCA master it belongs to: soloing a VCA solos its members.
 fn soloed(s: &Session, t: &Track) -> bool {
-    t.mixer.solo || t.mixer.vca.is_some_and(|vid| s.tracks.iter().any(|v| v.id.0 == vid && v.kind == TrackKind::Vca && !v.inactive && v.mixer.solo))
+    t.mixer.solo || active_vca(s, t).is_some_and(|v| v.mixer.solo)
 }
 
 /// `t` makes the solo: it plays and is soloed, by itself or through its VCA. A VCA passes no audio, so it is no source.

@@ -6,7 +6,7 @@ use super::{
 #[cfg(test)]
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
 use soundcraft_dsp::offline::LiveKernel;
-use soundcraft_mix::{LiveMidi, Parts, PartsMaker, midi_port_bit, midi_thru};
+use soundcraft_mix::{LiveMidi, Parts, PartsMaker, main_first_channel, midi_port_bit, midi_thru};
 use soundcraft_model::TrackKind;
 use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
 
@@ -671,6 +671,7 @@ impl AudioState {
         if rate_changed {
             publication.old_mix = Some(std::mem::replace(&mut self.mix, new_engine(self.session.sample_rate.as_f64() as f32)));
             if let Some(old) = &mut publication.old_mix {
+                self.mix.set_hardware_channels(old.hardware_channels());
                 self.mix.set_auditions(old.auditions());
                 self.mix.audition.append(&mut old.audition);
                 self.mix.audition_lost = old.audition_lost;
@@ -689,7 +690,11 @@ impl AudioState {
         let nch = main_channels(&self.session);
         if self.pending.len() != nch || layout_changed {
             publication.old_pending = Some(std::mem::replace(&mut self.pending, vec![vec![0.0; BLOCK]; nch]));
-            publication.old_line = Some(std::mem::replace(&mut self.line, line::Line::new(nch)));
+            let line = self.new_line(nch);
+            publication.old_line = Some(std::mem::replace(&mut self.line, line));
+            self.drop_waiting();
+        } else if publication.old_session.as_ref().is_some_and(|old| old.outputs != self.session.outputs) {
+            // What waits was rendered for the old channels.
             self.drop_waiting();
         }
         self.fold = fold_gains(&self.session);
@@ -1068,9 +1073,22 @@ impl AudioState {
     /// Add the first `n` frames of `pending` to those that wait, in place of those played.
     fn queue(&mut self, n: usize) {
         let played = (self.read as usize).min(self.pending_len);
-        self.line.push(&self.pending, n, self.pending_len, played);
+        self.line.push(self.pending.iter().chain(self.mix.hardware_output()), n, self.pending_len, played);
         self.read -= played as f64;
         self.pending_len = self.pending_len - played + n;
+    }
+
+    /// An empty line for a main mix of `main` channels and, behind them, the device's channels as the
+    /// output paths play on them.
+    fn new_line(&self, main: usize) -> line::Line {
+        line::Line::new(main + self.mix.hardware_output().len())
+    }
+
+    /// Tell the mix how many output channels the device has, before it plays or when it changes.
+    pub(crate) fn set_hardware_channels(&mut self, channels: usize) {
+        self.mix.set_hardware_channels(channels);
+        self.line = self.new_line(self.pending.len());
+        self.drop_waiting();
     }
 
     /// Let go of what was rendered and not played: the render goes on from the playhead.
@@ -1145,6 +1163,7 @@ impl AudioState {
             for c in &mut self.pending {
                 c.iter_mut().for_each(|x| *x = 0.0);
             }
+            self.mix.clear_hardware_output(BLOCK);
             self.queue(BLOCK);
             return;
         }
@@ -1362,6 +1381,7 @@ impl AudioState {
             self.publish_presentation(presentation, callback_frames, step);
             return;
         }
+        let first = main_first_channel(&self.session, channels);
         if !midi_live {
             self.drop_midi();
         }
@@ -1372,7 +1392,9 @@ impl AudioState {
                 self.line.aim(self.read, step, ahead);
                 self.read += step;
             }
-            write_frame(frame, channels, self.pending.len(), sounding, &self.fold, |c| self.line.sample(c));
+            // The output paths' channels wait behind the main mix's in the same line.
+            let nch = self.pending.len();
+            write_frame(frame, first..channels, nch, sounding, &self.fold, |c| self.line.sample(c), |c| self.line.sample(nch + c));
         }
         if self.playing {
             self.move_playhead();
@@ -1693,34 +1715,51 @@ impl TakeWriter<'_> {
     }
 }
 
-/// Write one device frame from `nch` rendered channels: fold surround to stereo (a mono device
-/// averages the two sides), or copy the channels straight through. `sample(c)` is channel `c`.
-fn write_frame(frame: &mut [f32], channels: usize, nch: usize, sounding: bool, fold: &[(f32, f32)], sample: impl Fn(usize) -> f32) {
-    if channels < nch {
+/// Write one device frame from `nch` rendered main-mix channels placed from device channel
+/// `main_range.start`: fold surround to stereo when `main_range` is narrower (a mono device
+/// averages the two sides), or copy the channels straight through. `sample(c)` is main channel
+/// `c`; `physical(c)`, the named output paths' signal on device channel `c`, is added to every
+/// channel.
+fn write_frame(
+    frame: &mut [f32],
+    main_range: std::ops::Range<usize>,
+    nch: usize,
+    sounding: bool,
+    fold: &[(f32, f32)],
+    sample: impl Fn(usize) -> f32,
+    physical: impl Fn(usize) -> f32,
+) {
+    if !sounding {
+        frame.fill(0.0);
+        return;
+    }
+    let first = main_range.start;
+    let channels = main_range.len();
+    if channels > 0 && channels < nch {
         // Fold surround to stereo first; a mono device averages the two sides.
         let (mut l, mut r) = (0.0f32, 0.0f32);
-        if sounding {
-            if nch == 2 {
-                (l, r) = (sample(0), sample(1));
-            } else {
-                for (c, (gl, gr)) in fold.iter().enumerate().take(nch) {
-                    let v = sample(c);
-                    l += v * gl;
-                    r += v * gr;
-                }
+        if nch == 2 {
+            (l, r) = (sample(0), sample(1));
+        } else {
+            for (c, (gl, gr)) in fold.iter().enumerate().take(nch) {
+                let v = sample(c);
+                l += v * gl;
+                r += v * gr;
             }
         }
         for (c, o) in frame.iter_mut().enumerate() {
-            *o = match c {
-                0 if channels == 1 => out_sample(0.5 * l + 0.5 * r),
-                0 => out_sample(l),
-                1 => out_sample(r),
+            let main = match c.checked_sub(first) {
+                Some(0) if channels == 1 => 0.5 * l + 0.5 * r,
+                Some(0) => l,
+                Some(1) => r,
                 _ => 0.0,
             };
+            *o = out_sample(main + physical(c));
         }
     } else {
         for (c, o) in frame.iter_mut().enumerate() {
-            *o = if c < nch.max(1) && sounding { out_sample(sample(c)) } else { 0.0 };
+            let main = c.checked_sub(first).filter(|&index| channels > 0 && index < nch).map_or(0.0, &sample);
+            *o = out_sample(main + physical(c));
         }
     }
 }
@@ -1752,6 +1791,8 @@ pub(crate) struct Side {
     rate: f32,
     /// Editor handles of the live instances.
     pub(crate) editors: HashMap<(TrackId, usize), Box<dyn PluginEditor>>,
+    /// When each editor's reports are edits (see [`Side::editor_edits`]).
+    pub(crate) heard: HashMap<(TrackId, usize), Heard>,
     /// State readers of the live instances.
     pub(crate) states: BTreeMap<(TrackId, usize), Box<dyn PluginStateReader>>,
     /// Instances that refused their stored state: saves keep that state until the plugin's editor
@@ -1780,6 +1821,64 @@ pub(crate) struct Side {
     /// the audio thread must stop playing the old one (see [`Side::take_failed`]).
     #[cfg(test)]
     failed: Vec<(TrackId, usize)>,
+    /// The transport runs, as of the last [`super::Player::idle`].
+    pub(crate) playing: bool,
+}
+
+/// How long after a plugin's window opens its reports are still the plugin's own.
+pub(crate) const OPENING: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long after a value is set from here the plugin may report others that moved with it.
+const AFTER_SET: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long after its first block a plugin may still report values it loaded with.
+const AFTER_START: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// What tells the edits made in one editor from what its plugin reports by itself.
+#[derive(Default)]
+pub(crate) struct Heard {
+    pub(crate) opened: Option<std::time::Instant>,
+    was_open: bool,
+    was_settled: bool,
+    pub(crate) set: Option<std::time::Instant>,
+    /// A value was set and nothing was read since: a frame can come later than `AFTER_SET`, and
+    /// where the plugin hands its edits over with a block, so can the first one while stopped.
+    /// Holds how many blocks had run by then: a bypassed plugin gets none, playing or not.
+    set_unread: Option<u64>,
+    /// The plugin has reported something: the values it announces after loading are behind it.
+    reported: bool,
+    /// The window closed without a last report, and the plugin hands its edits over with a block:
+    /// while the transport is stopped the next one can be a long time off. Opening the window
+    /// again keeps it, until a report comes.
+    /// Holds how many blocks had run by then: after the next one nothing is on its way any more.
+    closed_unread: Option<u64>,
+    /// The values the plugin had before its first block, read once an edit could be waiting for that
+    /// block: what it then reports with the same value is what it loaded with, not that edit. A value
+    /// leaves this list once the plugin reports another for it.
+    start: Option<HashMap<String, f32>>,
+    /// When the plugin is done reporting what it loaded with. Not set before its first block.
+    pub(crate) start_ends: Option<std::time::Instant>,
+}
+
+impl Heard {
+    /// Notes what `e`'s plugin has before its first block (see [`Heard::start`]).
+    fn note_start(&mut self, e: &dyn PluginEditor) {
+        let starting = !self.reported && self.start_ends.is_none_or(|at| std::time::Instant::now() < at);
+        if starting && self.start.is_none() && e.edits_come_with_a_block() {
+            self.start = Some(e.values().into_iter().collect());
+        }
+    }
+
+    /// Takes out of `edits` what the plugin loaded with.
+    fn drop_start_values(&mut self, edits: &mut Vec<(String, f32)>) {
+        let Some(start) = &mut self.start else { return };
+        edits.retain(|(id, v)| match start.get(id) {
+            Some(had) if (had - v).abs() <= 1e-4 * (1.0 + had.abs()) => false,
+            Some(_) => {
+                start.remove(id);
+                true
+            }
+            None => true,
+        });
+    }
 }
 
 impl Side {
@@ -1790,6 +1889,7 @@ impl Side {
             made_for: HashMap::new(),
             rate,
             editors: HashMap::new(),
+            heard: HashMap::new(),
             states: BTreeMap::new(),
             refused: HashSet::new(),
             garbage,
@@ -1804,6 +1904,7 @@ impl Side {
             may_retire: 0,
             #[cfg(test)]
             failed: Vec::new(),
+            playing: false,
         }
     }
 
@@ -1847,6 +1948,7 @@ impl Side {
         self.made_for.remove(&key);
         self.states.remove(&key);
         self.refused.remove(&key);
+        self.heard.remove(&key);
         if let Some(mut e) = self.editors.remove(&key) {
             e.close();
         }
@@ -1891,6 +1993,64 @@ impl Side {
         (read, failed)
     }
 
+    /// Services the editors; returns the parameter edits made in them since the last call. A plugin
+    /// also reports values nobody turned, as when it loads or builds its window, and taken as edits
+    /// those would replace the ones the session holds. So a report counts only from a window that has
+    /// been open for a moment (or closed since the last one), or just after a value was set from
+    /// here, which can move other parameters of the same plugin.
+    pub(crate) fn editor_edits(&mut self) -> Vec<super::EditorEdit> {
+        let mut out = Vec::new();
+        for (&key, e) in &mut self.editors {
+            // Before the reports are read: those of every block counted here are among them.
+            let blocks = e.blocks_run();
+            let mut edits = e.idle();
+            let heard = self.heard.entry(key).or_default();
+            let read_nothing = edits.is_empty();
+            let now = std::time::Instant::now();
+            // Not `playing`: a monitored input or a MIDI keyboard runs blocks while stopped.
+            if heard.start_ends.is_none() && blocks > 0 {
+                heard.start_ends = Some(now + AFTER_START);
+            }
+            let started = heard.start_ends.is_some_and(|at| at <= now);
+            if started {
+                heard.start = None;
+            }
+            heard.drop_start_values(&mut edits);
+            let settled = heard.opened.is_none_or(|at| at.elapsed() >= OPENING);
+            let is_open = e.is_open();
+            if is_open && settled {
+                // On the first look after `OPENING`: a block can run before the next one.
+                heard.note_start(e.as_ref());
+            }
+            // A slow first frame of the window can end after `OPENING`: what is read then came during it.
+            let settled = std::mem::replace(&mut heard.was_settled, settled) && settled;
+            let set_unread = heard.set_unread;
+            let set_here = set_unread.is_some() || heard.set.is_some_and(|at| at.elapsed() < AFTER_SET);
+            // A plugin that hands its edits over with a block has nothing to read until one runs. Its
+            // first report may be the values it loaded with: that one is waited for only when those
+            // are known, or behind it.
+            let past_start = started || heard.reported || heard.start.as_ref().is_some_and(|s| !s.is_empty());
+            let waits = set_unread.filter(|_| past_start && e.edits_come_with_a_block());
+            if waits.is_some_and(|at| at != blocks) {
+                // Its blocks run now: what moved with the value comes in the next moment.
+                heard.set = Some(std::time::Instant::now());
+            }
+            heard.set_unread = waits.filter(|&at| at == blocks && read_nothing);
+            heard.reported |= !read_nothing;
+            let unread = heard.closed_unread;
+            let from_window = ((is_open || heard.was_open) && settled) || unread.is_some();
+            // Kept while the window is open again: the report may still be due from before it closed.
+            // Once a block has run, what it handed over is read: the next report is the plugin's own.
+            let due = from_window && (unread.is_some() || !is_open) && read_nothing && e.edits_come_with_a_block();
+            heard.closed_unread = due.then(|| unread.unwrap_or(blocks)).filter(|&at| at == blocks);
+            if from_window || set_here {
+                out.extend(edits.into_iter().map(|(id, v)| (key.0, key.1, id, v)));
+            }
+            heard.was_open = is_open;
+        }
+        out
+    }
+
     pub(crate) fn changed_states(&mut self) -> Vec<(TrackId, usize)> {
         self.editors.iter_mut().filter_map(|(k, e)| e.state_changed().then_some(*k)).collect()
     }
@@ -1906,6 +2066,7 @@ impl Side {
     /// A plugin that marks its state changed while it loads or restores it hasn't changed.
     pub(crate) fn add_editor(&mut self, key: (TrackId, usize), mut e: Box<dyn PluginEditor>) {
         let _ = e.state_changed();
+        self.heard.remove(&key);
         self.editors.insert(key, e);
     }
 
@@ -1914,12 +2075,33 @@ impl Side {
     pub(crate) fn editor_set_param(&mut self, key: (TrackId, usize), id: &str, value: f32) -> bool {
         let Some(e) = self.editors.get_mut(&key) else { return false };
         e.set_param(id, value);
-        e.shows_host_values()
+        let shows = e.shows_host_values();
+        self.value_set(key);
+        shows
+    }
+
+    /// A value of the plugin at `key` was set from here: what it reports in the next moment moved with it.
+    pub(crate) fn value_set(&mut self, key: (TrackId, usize)) {
+        if let Some(e) = self.editors.get(&key) {
+            let heard = self.heard.entry(key).or_default();
+            heard.note_start(e.as_ref());
+            (heard.set, heard.set_unread) = (Some(std::time::Instant::now()), Some(e.blocks_run()));
+        }
     }
 
     pub(crate) fn open_editor(&mut self, key: (TrackId, usize)) -> Result<(), String> {
         let e = self.editors.get_mut(&key).ok_or_else(|| "this plugin has no editor (or it is not loaded)".to_string())?;
+        let was_open = e.is_open();
         e.open()?;
+        if !was_open {
+            let heard = self.heard.entry(key).or_default();
+            // An edit made before the window closed can still be on its way while no blocks run. Playing, it has come,
+            // and what is reported now is the window's own.
+            if self.playing {
+                heard.closed_unread = None;
+            }
+            (heard.opened, heard.was_settled) = (Some(std::time::Instant::now()), false);
+        }
         self.refused.remove(&key);
         Ok(())
     }
@@ -2023,6 +2205,8 @@ impl Side {
         let slot =
             Publication::new(session, self.revision, std::mem::take(&mut plan.instances), std::mem::take(&mut plan.failed), gone, auditions, ahead);
         let slot = Arc::new(Mutex::new(slot));
+        // On macOS a lock takes its memory when it is first taken: here, not on the audio thread.
+        drop(slot.lock());
         if tx.send(Cmd::Publish(Arc::clone(&slot))).is_err() {
             drop(plan);
             drop(slot);
