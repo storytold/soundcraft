@@ -1023,6 +1023,9 @@ impl SoundApp {
     /// the files that could not be deleted, if any.
     fn discard_recording(&mut self) -> Option<String> {
         let midi_pass = self.end_capture();
+        // The take is thrown away: no tail to wait for, and no punch range left for the next pass.
+        self.take_tail = None;
+        self.midi_punch = None;
         self.engine.transport.recording = false;
         // Nothing said about an earlier take is about this one.
         self.stop_note.clear();
@@ -5052,6 +5055,59 @@ mod tests {
             assert!(t.playlists.iter().all(|p| p.clips.is_empty()), "{os:?}: no take is kept");
             assert!(!take.exists(), "{os:?}");
             assert_eq!(app.engine.undo_history(), history, "{os:?}");
+            let _ = std::fs::remove_dir_all(take.parent().unwrap());
+        }
+    }
+
+    /// A punch cancelled inside its range leaves nothing behind for the next MIDI pass, which
+    /// keeps all its notes.
+    #[test]
+    fn a_midi_pass_after_a_cancelled_punch_keeps_its_notes() {
+        let mut kept = Vec::new();
+        for cancelled in [false, true] {
+            let mut app = midi_punch_pass();
+            if cancelled {
+                press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
+            } else {
+                app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+                app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+                app.run("mix.record_arm", json!({"value": true})).unwrap();
+                app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+            }
+            app.run("edit.select", json!({"start": 480_000, "end": 480_000})).unwrap();
+            app.run("transport.locate", json!({"at": 480_000})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            app.run("transport.record", json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            app.handle_transport(0.5);
+            assert!(app.engine.transport.recording);
+            play_note(&mut app, 484_800);
+            app.run("transport.stop", json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            kept.push((takes(&app), app.ui.status.clone()));
+        }
+        assert_eq!(kept[0].0.iter().map(|t| t.2).sum::<usize>(), 1, "{kept:?}");
+        assert_eq!(kept[1].0, kept[0].0, "{kept:?}");
+    }
+
+    /// Cancelling an audio punch whose input still owes its end leaves no tail to finish: the
+    /// status goes on saying that the take was cancelled.
+    #[test]
+    fn a_cancelled_punch_has_no_tail() {
+        for offset in [0, -4_800] {
+            let take = take_file("cancel-punch", 72_000);
+            let (mut app, track) = recording_into(&take, None);
+            app.ui.record_offset = offset;
+            app.punch = Some(Range::new(48_000, 96_000));
+            app.take_plan.as_mut().unwrap().punch = app.punch;
+            app.advance_test_clock(std::time::Duration::ZERO);
+            press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
+            let said = app.ui.status.clone();
+            let tail = app.take_tail.is_some();
+            app.advance_test_clock(std::time::Duration::from_secs(3));
+            assert!(app.poll_take_tail().is_none());
+            assert!(app.engine.session().track(track).unwrap().clips().is_empty());
+            assert_eq!((app.ui.status.clone(), tail), (said, false), "{offset}");
             let _ = std::fs::remove_dir_all(take.parent().unwrap());
         }
     }
