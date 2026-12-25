@@ -5,7 +5,7 @@ use super::{
 };
 use soundcraft_time::{Range, Samples};
 
-use super::more_util::{activate_playlist, toggle_flag};
+use super::more_util::{activate_playlist, new_playlist_name, toggle_flag};
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, cmd};
 use serde_json::{Value, json};
@@ -424,6 +424,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     }
     cb.keep_auto_names(e.session());
     cb.keep_sources(e.session());
+    cb.keep_videos(e.session());
     cb.markers = e
         .session()
         .markers
@@ -491,13 +492,15 @@ fn clear_lanes(s: &mut Session, t: TrackId, r: soundcraft_time::Range) {
 }
 
 /// The clipboard for a paste, with the Auto Rename schemes of its clips put into the session first
-/// ([`Clipboard::adopt_auto_names`]) and their audio sources ([`Clipboard::adopt_sources`]). A paste
-/// that succeeds stores it back in `e.clipboard`, so later pastes find its schemes and sources under
-/// their session keys; a refused paste leaves the clipboard as it was. `dest` is how many tracks the
-/// paste goes to, and it places the clips that start less than `until` after the paste point: only
-/// the audio it places counts, so only that audio is added to the session, and only that audio can
-/// make the paste refused ([`Clipboard::paste_refusal`]: another sample rate, or a linked file the
-/// session couldn't open again, that the Media Folders don't hold either when it has an identity).
+/// ([`Clipboard::adopt_auto_names`]), their audio sources ([`Clipboard::adopt_sources`]) and their
+/// movies ([`Clipboard::adopt_videos`]). A paste that succeeds stores it back in `e.clipboard`, so
+/// later pastes find its schemes, sources and movies under their session keys; a refused paste leaves
+/// the clipboard as it was. `dest` is how many tracks the paste goes to, and it places the clips that
+/// start less than `until` after the paste point: only the audio and movies it places are added to
+/// the session, and only that audio can make the paste refused ([`Clipboard::paste_refusal`]: another
+/// sample rate, or a linked file the session couldn't open again, that the Media Folders don't hold
+/// either when it has an identity). A movie the session couldn't open again is not refused: it goes
+/// in marked offline.
 pub(super) fn clipboard_for_paste(e: &mut Engine, id: &str, dest: usize, until: Samples) -> Result<Clipboard> {
     let mut cb = e.clipboard.clone();
     if let Some(why) = cb.paste_refusal(e.session(), e.path.as_deref(), dest, until, &|src| crate::io::media_folders_hold(e, src)) {
@@ -509,6 +512,10 @@ pub(super) fn clipboard_for_paste(e: &mut Engine, id: &str, dest: usize, until: 
     // Set when the clipboard holds audio clips, with or without source entries for them.
     if cb.source_rate.is_some() {
         cb.adopt_sources(e.session_mut(), dest, until);
+    }
+    if cb.tracks.iter().flatten().any(Clip::is_video) {
+        let file = e.path.clone();
+        cb.adopt_videos(e.session_mut(), file.as_deref(), dest, until);
     }
     Ok(cb)
 }
@@ -544,8 +551,21 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         cb.give_effects(s, clips, &ids);
         pasted += ids.len();
         let placed: std::collections::HashSet<_> = ids.into_iter().collect();
-        // Outside Shuffle, the curve over the copied range when Cut or Copy took one; every other
-        // automation paste writes the copied breakpoints as before.
+        // Copied automation on its own is what the paste is for: it lands whether or not automation
+        // follows edits, and the curve around it plays as it did.
+        if cb.automation_only {
+            for l in cb.automation.get(i).into_iter().flatten().filter(|l| !l.points.is_empty()) {
+                let Some(tr) = s.track_mut(*t) else { continue };
+                if super::not_automatable(tr, &l.param).is_some() {
+                    skipped_lanes += 1;
+                    continue;
+                }
+                ops::write_curve(tr, &l.param, at, cb.length, &l.points);
+            }
+            continue;
+        }
+        // Outside Shuffle, the curve over the copied range when Cut or Copy took one; a paste in
+        // Shuffle writes the copied breakpoints.
         let curve = !sh && !cb.automation_curves.is_empty();
         let from = if curve { &cb.automation_curves } else { &cb.automation };
         if follow && let Some(lanes) = from.get(i) {
@@ -606,7 +626,12 @@ fn holds(kind: TrackKind, c: &Clip) -> bool {
 /// out, and selected tracks without a copied track get nothing. Checked before anything changes, so a
 /// paste that would put clips on a track that can't hold them is refused whole, with the reason. Only
 /// the clips `placed` accepts count: Paste to Fill leaves out those that start past the end of its range.
-fn check_paste_targets(s: &Session, cb: &Clipboard, tracks: &[TrackId], placed: impl Fn(&Clip) -> bool) -> std::result::Result<(), String> {
+pub(super) fn check_paste_targets(
+    s: &Session,
+    cb: &Clipboard,
+    tracks: &[TrackId],
+    placed: impl Fn(&Clip) -> bool,
+) -> std::result::Result<(), String> {
     for (t, clips) in tracks.iter().zip(&cb.tracks) {
         let Some(tr) = s.track(*t) else { continue };
         if let Some(c) = clips.iter().filter(|c| placed(c)).find(|c| !holds(tr.kind, c)) {
@@ -1122,7 +1147,7 @@ fn copy_to_new_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
             fresh.push(c);
         }
         if let Some(tr) = s.track_mut(*t) {
-            let name = format!("{}.{:02}", tr.name, tr.playlists.len() + 1);
+            let name = new_playlist_name(tr);
             tr.playlists.push(soundcraft_model::Playlist { name, clips: fresh });
             let last = tr.playlists.len() - 1;
             activate_playlist(s, *t, last);

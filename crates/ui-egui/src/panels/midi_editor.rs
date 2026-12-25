@@ -879,7 +879,10 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     range::draw(app, &painter, &g, cid);
     draw_notes(app, &painter, &g, base);
     let tool = MidiEditorTool::current(&s);
-    note_pointer(app, ui, &g, (track, cid), tool, s.edit.tool == Tool::Pencil, &roll_label);
+    // The playhead's tick from the clip's start, while it plays inside the clip.
+    let playhead =
+        if app.is_playing() { playhead_tick(app.position(), (clip.start, clip.end()), |at| s.tempo.samples_to_ticks(at, sr)) } else { None };
+    note_pointer(app, ui, &g, (track, cid), tool, s.edit.tool == Tool::Pencil, (&roll_label, playhead));
     piano_keys(app, ui, &g, track);
     // A gesture or key that edits re-sorts the notes and remaps the selection, so each handler reads the notes as the
     // one before it left them.
@@ -890,7 +893,33 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-roll"), g.roll));
     clip_edges::show(app, ui, &g, cid);
     velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
+    // The playhead, over the roll and the velocity lane, while it is inside the clip.
+    if let Some(tick) = playhead {
+        let x = g.x_of(tick);
+        let colour = crate::edit_window::playhead_colour(&t, app.engine.transport.recording);
+        let (painter, line) = (ui.painter().with_clip_rect(roll.union(vel)), [pos2(x, roll.min.y), pos2(x, vel.max.y)]);
+        // Notes and stems are painted in the raw track colour, which can match the line: a dark edge
+        // on each side keeps it readable over them.
+        painter.line_segment(line, Stroke::new(3.5, Color32::from_black_alpha(160)));
+        painter.line_segment(line, Stroke::new(1.5, colour));
+    }
     properties::window(app, ui.ctx(), cid);
+}
+
+/// The playhead's tick from the start of the clip shown, or `None` while it is outside the clip.
+/// `position` and the clip's `start` and `end` are samples, compared before `ticks` converts them:
+/// the clip plays from its start up to, not including, its end, and a sample just outside it can
+/// round to the clip's first or last tick.
+fn playhead_tick<S: PartialOrd + Copy>(position: S, (start, end): (S, S), ticks: impl Fn(S) -> i64) -> Option<i64> {
+    (start <= position && position < end).then(|| ticks(position) - ticks(start))
+}
+
+/// The playhead's place in the clip as bar and beat, counted from 1 at the clip's start in 4/4 as
+/// the roll's grid is.
+fn playhead_text(tick: i64) -> String {
+    let (bar_ticks, beat_ticks) = (TICKS_PER_QUARTER * 4, TICKS_PER_QUARTER);
+    let (bar, beat) = (tick.div_euclid(bar_ticks) + 1, tick.rem_euclid(bar_ticks) / beat_ticks + 1);
+    crate::localized_format!("Playhead at bar {bar}, beat {beat} of the clip", bar = bar, beat = beat)
 }
 
 /// The reference tracks shown behind `edited_track`'s clip.
@@ -1437,13 +1466,18 @@ fn note_pointer(
     (track, cid): (TrackId, ClipId),
     tool: MidiEditorTool,
     edit_pencil: bool,
-    label: &str,
+    (label, playhead): (&str, Option<i64>),
 ) {
     let Roll { sequence, roll, px_per_tick, grid_ticks, .. } = *g;
     // Interaction.
     let resp = ui.interact(roll, ui.scope_id().with(("roll", cid.0)), Sense::click_and_drag());
     note_actions::menu(app, &resp, g, cid);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Canvas, true, label));
+    resp.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Canvas, true, label);
+        // The playhead is state of the roll, read from its node; it is never announced.
+        info.current_text_value = playhead.map(playhead_text);
+        info
+    });
     if tool == MidiEditorTool::Erase {
         // The tool changed during a Select move, trim or box: drop it, so it can't be committed later.
         app.midi.drag = None;
@@ -2513,6 +2547,27 @@ mod tests {
             assert!(2.0 * trim_zone(width) < width, "a {width} pt note has a middle outside its trim zones");
         }
         assert!(trim_zone(400.0) > trim_zone(3.0), "wide notes get a larger zone than narrow ones");
+    }
+
+    #[test]
+    fn the_playhead_shows_only_inside_the_clip() {
+        // Two samples a tick: the clip runs from tick 1920 up to, not including, tick 2880.
+        let (clip, ticks) = ((3_840_i64, 5_760_i64), |at: i64| at / 2);
+        assert!(playhead_tick(clip.0 - 1, clip, ticks).is_none(), "before the clip");
+        assert_eq!(playhead_tick(clip.0, clip, ticks), Some(0));
+        let mid = playhead_tick(4_800, clip, ticks).expect("inside the clip");
+        assert!(mid > 0 && mid < 960);
+        assert_eq!(playhead_tick(clip.1 - 1, clip, ticks), Some(959), "the last sample the clip plays");
+        assert!(playhead_tick(clip.1, clip, ticks).is_none(), "at the clip's end, which it does not play");
+    }
+
+    #[test]
+    fn the_roll_names_the_playhead_by_bar_and_beat() {
+        let q = TICKS_PER_QUARTER;
+        assert_eq!(playhead_text(0), playhead_text(q - 1), "one beat reads the same");
+        assert_ne!(playhead_text(0), playhead_text(q), "the next beat reads differently");
+        assert_ne!(playhead_text(0), playhead_text(q * 4), "the next bar reads differently");
+        assert_ne!(playhead_text(q), playhead_text(q * 5), "the same beat of another bar reads differently");
     }
 
     #[test]
