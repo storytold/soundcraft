@@ -165,11 +165,14 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localized_format!("Audio load: {} of {:.1} ms", load_pct(load.average), load.buffer_ms));
             let overload = load.peak > 1.0 || load.late > 0;
             let peak = if load.peak.is_finite() { load.peak.clamp(0.0, 1.0) } else { 0.0 };
-            let mut bar = egui::ProgressBar::new(peak).text(crate::localized_format!("peak {}", load_pct(load.peak)));
+            // Beside the bar, not on it: text over the fill cannot read against both the fill and the track.
+            // The bar is linked to the label so it keeps the label as its accessible name.
+            let peak_label = ui.label(crate::localized_format!("peak {}", load_pct(load.peak)));
+            let mut bar = egui::ProgressBar::new(peak);
             if overload {
                 bar = bar.fill(t.meter_red);
             }
-            ui.add(bar);
+            ui.add(bar).labelled_by(peak_label.id);
             let late = crate::localized_format!("Late callbacks (dropouts): {} · worst {}", load.late, load_pct(load.worst));
             ui.label(if load.late > 0 { egui::RichText::new(late).color(t.meter_red) } else { egui::RichText::new(late) });
             let xruns = match load.xruns {
