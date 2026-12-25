@@ -522,15 +522,8 @@ fn a_fader_never_runs_into_its_volume_readout() {
         h.run_steps(4);
         for track in ["Rhythm", "Drums", "Kick", "Snare", "Bass", "Keys"] {
             let fader = h.get_by_role_and_label(Role::Slider, &format!("{track} level")).rect();
-            // The readout's click area: the unnamed 15 pt row below the fader, in the same strip.
-            let readout = h
-                .root()
-                .children_recursive()
-                .filter(|n| n.accesskit_node().label().is_none())
-                .filter_map(|n| n.accesskit_node().bounding_box())
-                .find(|r| (r.x0..r.x1).contains(&f64::from(fader.center().x)) && (r.y1 - r.y0 - 15.0).abs() < 0.5 && r.y0 > f64::from(fader.min.y))
-                .expect("the volume readout");
-            assert!(f64::from(fader.max.y) <= readout.y0, "at {height} pt, {track}'s fader {fader:?} runs into its readout at {}", readout.y0);
+            let readout = h.get_by_role_and_label(Role::Button, &format!("Type {track} volume")).rect();
+            assert!(fader.max.y <= readout.min.y, "at {height} pt, {track}'s fader {fader:?} runs into its readout {readout:?}");
         }
     }
 }
@@ -548,14 +541,8 @@ fn showing_track_color_never_runs_a_fader_into_its_readout() {
     assert!(h.state().ui.mix_views.iter().any(|v| v == "color"), "Track Color is shown");
     for track in ["Rhythm", "Drums", "Kick", "Snare", "Bass", "Keys"] {
         let fader = h.get_by_role_and_label(Role::Slider, &format!("{track} level")).rect();
-        let readout = h
-            .root()
-            .children_recursive()
-            .filter(|n| n.accesskit_node().label().is_none())
-            .filter_map(|n| n.accesskit_node().bounding_box())
-            .find(|r| (r.x0..r.x1).contains(&f64::from(fader.center().x)) && (r.y1 - r.y0 - 15.0).abs() < 0.5 && r.y0 > f64::from(fader.min.y))
-            .expect("the volume readout");
-        assert!(f64::from(fader.max.y) <= readout.y0, "{track}'s fader {fader:?} runs into its readout at {}", readout.y0);
+        let readout = h.get_by_role_and_label(Role::Button, &format!("Type {track} volume")).rect();
+        assert!(fader.max.y <= readout.min.y, "{track}'s fader {fader:?} runs into its readout {readout:?}");
     }
 }
 
