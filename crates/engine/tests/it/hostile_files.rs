@@ -118,6 +118,8 @@ fn keys_engine() -> Engine {
     let clip = e.execute("midi.new_clip", &json!({"track": "Keys", "start": 0, "length": 96_000})).unwrap()["clip"].clone();
     e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": 960, "velocity": 100})).unwrap();
     e.execute("mix.insert", &json!({"track": "Keys", "plugin": "ir_reverb", "slot": "a"})).unwrap();
+    // All wet, so that a loaded response that gives nothing is silent and not the synth's dry signal.
+    e.execute("mix.insert_param", &json!({"track": "Keys", "slot": "a", "param": "mix", "value": 100.0})).unwrap();
     e
 }
 
