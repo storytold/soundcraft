@@ -10,8 +10,8 @@
 //!   (0..2, default 1) scales the output. `reset` leaves the note sounding.
 //!   No fixture activates at a sample rate above 768 kHz.
 //!
-//! - `org.soundcraft.test.wide16`, `.wide17ports`, `.wide65ch`: effects advertising wide layouts
-//!   (16 ports of 64 channels, 17 ports of 2 channels, one port of 65 channels per direction).
+//! - `org.soundcraft.test.wide16`, `.wide49ports`, `.wide65ports`, `.wide65ch`: effects advertising
+//!   wide layouts (16 ports of 64 channels, 49 and 65 ports of 2 channels, one port of 65 channels per direction).
 //!   `process` writes 1.0 into every output channel it was given when the host's buffers match the
 //!   advertised layout (2.0 once the host set the offline render mode through `clap.render`), -1.0
 //!   when they do not.
@@ -68,7 +68,8 @@ const fn wide_desc(id: &'static CStr, name: &'static CStr) -> clap_plugin_descri
 }
 
 static WIDE16_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide16", c"Fixture Wide 16x64");
-static WIDE17_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide17ports", c"Fixture Wide 17 ports");
+static WIDE49_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide49ports", c"Fixture Wide 49 ports");
+static WIDE65P_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide65ports", c"Fixture Wide 65 ports");
 static WIDE65_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide65ch", c"Fixture Wide 65 channels");
 
 static MONO_IN_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.mono_in", c"Fixture Mono In");
@@ -685,7 +686,7 @@ unsafe extern "C" fn on_main_thread(p: *const clap_plugin) {
 // ---- factory + entry ----
 
 unsafe extern "C" fn factory_count(_f: *const clap_plugin_factory) -> u32 {
-    8
+    9
 }
 
 unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
@@ -693,11 +694,12 @@ unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *co
         0 => &GAIN_DESC,
         1 => &SYNTH_DESC,
         2 => &WIDE16_DESC,
-        3 => &WIDE17_DESC,
+        3 => &WIDE65P_DESC,
         4 => &WIDE65_DESC,
         5 => &MONO_IN_DESC,
         6 => &MENU_ISOLATION_A_DESC,
         7 => &MENU_ISOLATION_B_DESC,
+        8 => &WIDE49_DESC,
         _ => std::ptr::null(),
     }
 }
@@ -714,8 +716,10 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         (&MENU_ISOLATION_B_DESC as *const _, true, None)
     } else if id == c"org.soundcraft.test.wide16" {
         (&WIDE16_DESC as *const _, false, Some((16, 64)))
-    } else if id == c"org.soundcraft.test.wide17ports" {
-        (&WIDE17_DESC as *const _, false, Some((17, 2)))
+    } else if id == c"org.soundcraft.test.wide49ports" {
+        (&WIDE49_DESC as *const _, false, Some((49, 2)))
+    } else if id == c"org.soundcraft.test.wide65ports" {
+        (&WIDE65P_DESC as *const _, false, Some((65, 2)))
     } else if id == c"org.soundcraft.test.wide65ch" {
         (&WIDE65_DESC as *const _, false, Some((1, 65)))
     } else if id == c"org.soundcraft.test.mono_in" {

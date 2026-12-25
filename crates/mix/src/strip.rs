@@ -819,6 +819,10 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
                 && (t.mixer.input_monitor
                     || (t.mixer.record_arm && (live.monitor_only || live.armed_input == ArmedInput::Input) && crate::monitors_armed_input(s))) =>
         {
+            // While playing, its clips are rendered under the input that replaces them, as below.
+            if !live.monitor_only {
+                render_audio_clips(s, t, strip, blk);
+            }
             monitor_input(t, strip, live, frames);
             ends_on_input = true;
         }
@@ -842,8 +846,12 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         }
         // Recording with no punch range, and the option off or no audio input: an armed track is
         // silent, never the take it replaces (as inside a punch); its input is only captured (#42).
-        // The strip is already zeroed.
-        TrackKind::Audio if t.mixer.record_arm && live.armed_input == ArmedInput::Input => {}
+        // Its clips are rendered all the same: recording can stop in any block, and a clip played
+        // from disk is only there at once if its audio was asked for before.
+        TrackKind::Audio if t.mixer.record_arm && live.armed_input == ArmedInput::Input => {
+            render_audio_clips(s, t, strip, blk);
+            silence_span(strip, 0, frames);
+        }
         // Stopped: only a track that plays live MIDI input sounds (and one that just stopped
         // doing so, to release its notes), and one the editor auditions a note on.
         TrackKind::Instrument | TrackKind::Midi
