@@ -378,11 +378,11 @@ impl Autosave {
 
     /// Makes the sources of `s` that play `audio` links to its original, when that can no longer be
     /// read ([`crate::io::links_to_unreadable`]); `session` has them as they were before this write.
-    fn link_unreadable(s: &mut Session, session: &Session, audio: &Arc<SourceAudio>) -> bool {
+    fn link_unreadable(s: &mut Session, session: &Session, audio: &Arc<SourceAudio>, failed: crate::io::Failed) -> bool {
         let Some(st) = soundcraft_mix::streamed(audio) else { return false };
         let plays = |src: &soundcraft_model::Source| session.pool.get(src.id).is_some_and(|a| Arc::ptr_eq(a, audio));
         let sources: Vec<_> = session.sources.iter().filter(|src| plays(src)).collect();
-        let Some(links) = crate::io::links_to_unreadable(&sources, &st) else { return false };
+        let Some(links) = crate::io::links_to_unreadable(&sources, &st, failed) else { return false };
         for link in links {
             if let Some(src) = s.sources.iter_mut().find(|src| src.id == link.id) {
                 *src = link;
@@ -417,6 +417,17 @@ impl Autosave {
         for src in &mut s.sources {
             let file = if Path::new(&src.path).is_absolute() { Some(PathBuf::from(&src.path)) } else { base.as_ref().map(|b| b.join(&src.path)) };
             let audio = s.pool.get(src.id);
+            // After Undo past a Save As a saved source still names the file in the folder saved in before, and plays
+            // the copy the save made. That copy is kept: the old folder may be deleted now.
+            let plays = audio.filter(|_| !src.unsaved && !crate::io::linked(src)).and_then(|a| soundcraft_mix::streamed(a));
+            let elsewhere = |p: &&Path| p.is_file() && !file.as_ref().is_some_and(|f| crate::io::same_path(p, f));
+            let copy = plays.as_ref().map(|st| st.path()).filter(elsewhere);
+            if let Some(full) = copy.and_then(Path::to_str).filter(|full| opens(full)) {
+                src.path = full.to_owned();
+                // The copy isn't the file this was the digest of.
+                src.reference.digest = None;
+                continue;
+            }
             if let Some(f) = &file
                 && (crate::io::linked(src) || audio.is_none() || !src.unsaved && f.is_file())
             {
@@ -457,13 +468,20 @@ impl Autosave {
         crate::io::session_size("the autosave", text.len() as u64, true)?;
         #[cfg(not(target_arch = "wasm32"))]
         let rate = s.sample_rate.hz();
+        // How far the copy that failed got: a copy that couldn't be written (a full volume) says nothing of its
+        // original, and one that couldn't be started not much, so it is not read through to ask.
+        let failed = std::cell::Cell::new(crate::io::Failed::Before);
         let copy = |name: &str, audio: &Arc<SourceAudio>| -> Result<()> {
+            failed.set(crate::io::Failed::Before);
             // An import still played from its original can be larger than memory: a block at a time.
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(st) = soundcraft_mix::streamed(audio) {
                 let path = audio_dir.join(name);
                 let f = create_folder(&audio_dir).and_then(|()| std::fs::File::create(&path)).map_err(|err| io_error(&path, err))?;
-                crate::io::write_streamed(f, &st, rate).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
+                crate::io::write_streamed(f, &st, rate).map_err(|err| {
+                    failed.set(if err.writing { crate::io::Failed::Writing } else { crate::io::Failed::Reading });
+                    EngineError::Io(format!("{}: {err}", path.display()))
+                })?;
                 crate::io::note_autosaved(audio, path);
                 return Ok(());
             }
@@ -484,7 +502,7 @@ impl Autosave {
             if let Err(err) = copy(name, audio) {
                 // An import whose original went away before it was copied must not cost the rest of
                 // the session its autosave: it is kept as a link to that original.
-                if Self::link_unreadable(&mut s, session, audio) {
+                if Self::link_unreadable(&mut s, session, audio, failed.get()) {
                     log::warn!("autosave without a copy of {name}: {err}");
                     let _ = std::fs::remove_file(audio_dir.join(name));
                     copies.retain(|_, (_, copy)| copy != name);
@@ -519,10 +537,16 @@ impl Autosave {
         write_atomically(&self.dir.join(ORIGIN), origin.unwrap_or_default().as_bytes())?;
         write_atomically(&self.dir.join(SESSION), text.as_bytes())?;
         self.anchor = Some(anchor);
-        for (_, name) in std::mem::replace(&mut self.copies, copies).into_values() {
-            if !self.copies.values().any(|(_, kept)| *kept == name) {
-                let _ = std::fs::remove_file(audio_dir.join(name));
+        for (id, (audio, name)) in std::mem::replace(&mut self.copies, copies) {
+            if self.copies.values().any(|(_, kept)| *kept == name) {
+                continue;
             }
+            // Redo can bring back an import that plays its original, and this copy may be all that is left of it.
+            if !self.copies.contains_key(&id) && audio.upgrade().is_some_and(|a| soundcraft_mix::streamed(&a).is_some()) {
+                self.copies.insert(id, (audio, name));
+                continue;
+            }
+            let _ = std::fs::remove_file(audio_dir.join(name));
         }
         if let Some(r) = recording {
             let plan = serde_json::to_string(r).map_err(|err| EngineError::Io(err.to_string()))?;
@@ -564,7 +588,10 @@ pub struct Leftover {
 }
 
 /// Leftover autosaves under `root`, newest first: folders no open session holds, written after the
-/// session file they came from or holding a recording. Empty and outdated ones are deleted.
+/// session file they came from or holding a recording. Empty and outdated ones are deleted. One
+/// whose session file's date can't be read stays, as does one that lost the file but holds anything
+/// else ([`holds_no_work`]), or is outdated but may hold a recording's plan that can't be checked:
+/// none of these is offered, but its audio or recording may be the only copy.
 pub fn leftovers(root: &Path) -> Vec<Leftover> {
     let mut out = Vec::new();
     for dir in std::fs::read_dir(root).into_iter().flatten().flatten().map(|d| d.path()) {
@@ -575,13 +602,23 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
         let origin = std::fs::read_to_string(dir.join(ORIGIN)).ok().filter(|o| !o.is_empty());
         let origin_saved = origin.as_ref().and_then(|o| std::fs::metadata(o).and_then(|m| m.modified()).ok());
         let saved = std::fs::metadata(dir.join(SESSION)).and_then(|m| m.modified());
-        let recording = dir.join(RECORDING).is_file();
+        let plan = std::fs::metadata(dir.join(RECORDING));
+        let recording = plan.as_ref().is_ok_and(|p| p.is_file());
         #[cfg(not(target_arch = "wasm32"))]
         drop(lock);
         match saved {
             Ok(saved) if recording || origin_saved.is_none_or(|o| saved > o) => {
                 let name = saved_name(&dir.join(SESSION)).unwrap_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
                 out.push(Leftover { dir, name, origin, saved, recording });
+            }
+            // Without its path: it names the session and the user's account.
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound || !holds_no_work(&dir) => {
+                log::warn!("kept a leftover autosave folder that can't be offered, as its session can't be read: {err}");
+            }
+            // Outdated, but a recording's plan may be in it. Not offered: recovering without the plan
+            // would delete it.
+            Ok(_) if plan.as_ref().is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound) => {
+                log::warn!("kept an outdated autosave folder, as whether it holds a recording can't be checked");
             }
             _ => {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -590,6 +627,29 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
     }
     out.sort_by_key(|l| std::cmp::Reverse(l.saved));
     out
+}
+
+/// The autosave folder `dir`, which has no session file, is certain to hold no work: only the files
+/// that say which session it was for and where its takes were going, and no audio. Anything else
+/// counts as work, such as the `session.tmp` a crash leaves just before it becomes the session
+/// file, and so does a folder that can't be listed.
+fn holds_no_work(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let name = entry.file_name();
+        let empty = match name.to_str() {
+            Some(LOCK | ORIGIN | ORIGIN_LEN | LINKS | TAKE_FOLDERS | "origin.tmp" | "origin-length.tmp" | "links.tmp" | "take-folders.tmp") => {
+                entry.file_type().is_ok_and(|t| t.is_file())
+            }
+            Some("Audio Files") => std::fs::read_dir(entry.path()).is_ok_and(|mut files| files.next().is_none()),
+            _ => false,
+        };
+        if !empty {
+            return false;
+        }
+    }
+    true
 }
 
 /// The name of the session saved in `file`, read without keeping the rest of it; `None` when the
@@ -2322,6 +2382,7 @@ mod tests {
         let mut e = Engine::default();
         let track =
             soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        e.session_mut().timecode_start = 100_000;
         let take = root.join(sanitize_name(&e.session().name)).join("Audio Files/Vox_01.wav");
         std::fs::create_dir_all(take.parent().unwrap()).unwrap();
         let audio = |n: usize| (0..n).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect::<Vec<u8>>();
@@ -2336,6 +2397,8 @@ mod tests {
         recover(&mut r, &leftovers(&root)[0]).unwrap();
         let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.name.clone(), c.start, c.length)).collect();
         assert_eq!(clips, [("Vox_01".into(), 48_000, 300), ("Vox_01-2".into(), 48_300, 300), ("Vox_01-3".into(), 48_600, 250)]);
+        let stamps: Vec<_> = r.session().sources.iter().map(|src| src.time_reference).collect();
+        assert_eq!(stamps, [148_000, 148_300, 148_600], "counted from the start of the recovered session");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2799,6 +2862,38 @@ mod tests {
         assert_eq!((copies, session), (0, None));
     }
 
+    /// A copy that can't be made again and again doesn't read the original through each time to ask whether it
+    /// is lost; one that is lost is still found, and linked.
+    #[test]
+    fn a_copy_that_cannot_be_made_does_not_read_the_original_through() {
+        let dir = Gone(folder("autosave-copy-blocked"));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let wav = dir.0.join("long.wav");
+        let tone = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 200_000]] };
+        std::fs::write(&wav, craft_audio::encode(&tone, &EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+        let _threshold = crate::io::StreamThreshold::set(10_000);
+        let mut e = Engine::default();
+        e.execute("file.import_audio", &json!({"path": wav.to_string_lossy()})).unwrap();
+        let blocked = |name: &str| {
+            let a = Autosave::create(&dir.0.join(name), "Song").unwrap();
+            // A file where the audio folder goes.
+            std::fs::write(a.dir.join("Audio Files"), b"in the way").unwrap();
+            a
+        };
+        let mut a = blocked("Blocked");
+        let reads = crate::io::lost_reads();
+        for _ in 0..3 {
+            let err = a.write(e.session(), None, None).unwrap_err().to_string();
+            assert!(err.contains("Audio Files"), "{err}");
+        }
+        assert_eq!(crate::io::lost_reads(), reads, "the original that reads well was not read through");
+        // Lost, it is found by its two ends and linked, as before.
+        std::fs::write(&wav, b"gone").unwrap();
+        let mut b = blocked("Lost");
+        b.write(e.session(), None, None).unwrap();
+        assert!(b.dir.join(SESSION).is_file());
+    }
+
     #[test]
     fn a_leftover_is_named_from_its_session_without_reading_a_huge_one() {
         // #892: the name is read on its own, and an autosave too large to open is not read.
@@ -2931,5 +3026,124 @@ mod tests {
             assert_eq!(levels(&r), [0.5, -0.25], "recovery {round}");
             e = r;
         }
+    }
+
+    /// Every file under `dir` with its bytes.
+    fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        for path in std::fs::read_dir(dir).into_iter().flatten().map(|d| d.unwrap().path()) {
+            if path.is_dir() {
+                out.extend(files(&path));
+            } else {
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                out.insert(path, bytes);
+            }
+        }
+        out
+    }
+
+    /// An autosave folder under `root` of a session with a take in memory and a recording running,
+    /// left behind by a crash.
+    fn crashed(root: &Path) -> PathBuf {
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        let plan = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: Vec::new() };
+        let mut a = Autosave::create(root, "Song").unwrap();
+        a.write(e.session(), None, Some(&plan)).unwrap();
+        a.dir.clone()
+    }
+
+    #[test]
+    fn a_folder_without_a_readable_session_keeps_whatever_work_it_holds() {
+        let dir = Gone(folder("autosave-unreadable"));
+        let remove = |file: PathBuf| std::fs::remove_file(file).unwrap();
+        let no_audio = |d: &Path| std::fs::remove_dir_all(d.join("Audio Files")).unwrap();
+        type Damage<'a> = &'a dyn Fn(&Path);
+        let cases: &[(&str, Damage)] = &[
+            ("only audio", &|d| {
+                remove(d.join(SESSION));
+                remove(d.join(RECORDING));
+            }),
+            ("only a recording's plan", &|d| {
+                remove(d.join(SESSION));
+                no_audio(d);
+            }),
+            ("a session cut off before its rename", &|d| {
+                std::fs::rename(d.join(SESSION), d.join("session.tmp")).unwrap();
+                remove(d.join(RECORDING));
+                no_audio(d);
+            }),
+            ("a file SoundCraft doesn't know", &|d| {
+                remove(d.join(SESSION));
+                remove(d.join(RECORDING));
+                no_audio(d);
+                std::fs::write(d.join("notes.txt"), "mine").unwrap();
+            }),
+            // Its date can't be read, though it is there.
+            #[cfg(unix)]
+            ("a session that fails to open", &|d| {
+                remove(d.join(SESSION));
+                remove(d.join(RECORDING));
+                no_audio(d);
+                std::os::unix::fs::symlink(SESSION, d.join(SESSION)).unwrap();
+            }),
+        ];
+        for (k, (case, damage)) in cases.iter().enumerate() {
+            let root = dir.0.join(k.to_string());
+            damage(&crashed(&root));
+            let before = files(&root);
+            for _ in 0..2 {
+                assert!(leftovers(&root).is_empty(), "{case}: nothing can be offered without a session");
+                assert_eq!(files(&root), before, "{case}: every file is left as it was");
+            }
+        }
+    }
+
+    /// The project was saved after the autosave, so only the recording's plan can keep the folder.
+    #[cfg(unix)]
+    #[test]
+    fn an_outdated_leftover_whose_recording_plan_cant_be_checked_is_kept() {
+        let dir = Gone(folder("autosave-plan-unknown"));
+        let left = crashed(&dir.0.join("Autosave"));
+        let project = dir.0.join("Song.scraft");
+        std::fs::write(&project, "saved since").unwrap();
+        let later = SystemTime::now() + Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&project).unwrap().set_modified(later).unwrap();
+        std::fs::write(left.join(ORIGIN), project.to_string_lossy().as_bytes()).unwrap();
+        std::fs::remove_file(left.join(RECORDING)).unwrap();
+        std::os::unix::fs::symlink(RECORDING, left.join(RECORDING)).unwrap();
+        let before = files(&left);
+        assert!(leftovers(&dir.0.join("Autosave")).is_empty());
+        assert_eq!(files(&left), before);
+    }
+
+    #[test]
+    fn a_leftover_whose_session_is_damaged_is_offered_and_survives_a_failed_recovery() {
+        let root = Gone(folder("autosave-damaged"));
+        let left = crashed(&root.0);
+        std::fs::write(left.join(SESSION), "{\"name\": \"So").unwrap();
+        let before = files(&root.0);
+        let offered = leftovers(&root.0);
+        assert_eq!(offered.len(), 1);
+        assert!(recover(&mut Engine::default(), &offered[0]).is_err());
+        assert_eq!(files(&root.0), before);
+    }
+
+    #[test]
+    fn a_folder_with_nothing_but_its_own_bookkeeping_is_deleted() {
+        let root = Gone(folder("autosave-empty"));
+        let started = Autosave::create(&root.0, "Song").unwrap().dir.clone();
+        let cut_off = crashed(&root.0);
+        for file in [SESSION, RECORDING] {
+            std::fs::remove_file(cut_off.join(file)).unwrap();
+        }
+        for file in std::fs::read_dir(cut_off.join("Audio Files")).unwrap() {
+            std::fs::remove_file(file.unwrap().path()).unwrap();
+        }
+        for file in ["origin.tmp", "links.tmp", TAKE_FOLDERS, "take-folders.tmp"] {
+            std::fs::write(cut_off.join(file), "").unwrap();
+        }
+        assert!(leftovers(&root.0).is_empty());
+        assert!(!started.exists() && !cut_off.exists());
     }
 }

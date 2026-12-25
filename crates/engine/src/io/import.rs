@@ -199,8 +199,8 @@ pub(crate) fn stamp_at_rate(stamp: u64, file_rate: u32, session_rate: u32) -> u6
 pub struct DecodedImport {
     pub(crate) key: PathBuf,
     pub(crate) rate: u32,
-    /// The file's format and its time stamp at `rate`.
-    metadata: (FileFormat, u64),
+    /// The file's format, its time stamp at `rate`, and the format of a new track made for it.
+    metadata: (FileFormat, u64, ChannelFormat),
     pub(crate) audio: Arc<SourceAudio>,
     /// The file the session plays from instead of holding its audio: the imported file itself
     /// ([`decode_link`]), or its copy in a Media Folder ([`decode_into`]).
@@ -501,17 +501,24 @@ pub fn decode_import_into(path: &str, rate: u32, large: Option<&LargeImport>) ->
 }
 
 /// Whether the file at `path` is long enough to play from disk in a session at `rate`, and can.
-#[cfg(any(unix, windows))]
 fn plays_from_disk(path: &Path, rate: u32) -> bool {
-    let Ok(file) = super::open_read(path) else { return false };
+    frames_on_disk(path, rate).is_some()
+}
+
+/// The length of the file at `path`, from its header alone, when a session at `rate` would play it from disk: an
+/// import into a saved session copies such a file a block at a time ([`decode_import_into`]).
+#[cfg(any(unix, windows))]
+pub fn frames_on_disk(path: &Path, rate: u32) -> Option<usize> {
+    let file = super::open_read(path).ok()?;
     let ext = path.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
-    craft_audio::Decoder::open(Arc::new(file), ext.as_deref(), &craft_audio::DecodeOptions::default())
-        .is_ok_and(|dec| soundcraft_mix::can_stream(&dec, rate, super::session::stream_min_samples()))
+    let dec = craft_audio::Decoder::open(Arc::new(file), ext.as_deref(), &craft_audio::DecodeOptions::default()).ok()?;
+    let streams = soundcraft_mix::can_stream(&dec, rate, super::session::stream_min_samples());
+    usize::try_from(dec.info().frames).ok().filter(|_| streams)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn plays_from_disk(_: &Path, _: u32) -> bool {
-    false
+pub fn frames_on_disk(_: &Path, _: u32) -> Option<usize> {
+    None
 }
 
 /// An import that plays the file at `path` from where it is until a save copies it into the
@@ -575,7 +582,7 @@ pub fn decode_into(path: &str, rate: u32, folders: &super::managed::Settings, fo
         Decoded::Failed(e) => e,
     })?;
     drop(bytes);
-    let time_reference = metadata(&info, rate).1;
+    let (_, time_reference, track_format) = metadata(&info, rate);
     let mut bwf = info.bwf.unwrap_or_default();
     bwf.time_reference = time_reference;
     let wave = craft_media_catalog::ManagedWave::new(file.file_stem().and_then(OsStr::to_str).unwrap_or("Audio"));
@@ -584,7 +591,7 @@ pub fn decode_into(path: &str, rate: u32, folders: &super::managed::Settings, fo
     Ok(DecodedImport {
         key: file_key(file),
         rate,
-        metadata: (FileFormat::Wav, time_reference),
+        metadata: (FileFormat::Wav, time_reference, track_format),
         audio,
         link: Some(link),
         copy: Some((folder.to_owned(), Arc::new(std::sync::Mutex::new(Some(copy))))),
@@ -620,8 +627,9 @@ pub fn decode_link(path: &str, rate: u32, folders: &super::managed::Settings) ->
     })
 }
 
-pub(super) fn metadata(info: &craft_audio::AudioInfo, rate: u32) -> (FileFormat, u64) {
-    (FileFormat::of(info), info.bwf.as_ref().map_or(0, |b| stamp_at_rate(b.time_reference, info.sample_rate, rate)))
+pub(super) fn metadata(info: &craft_audio::AudioInfo, rate: u32) -> (FileFormat, u64, ChannelFormat) {
+    let stamp = info.bwf.as_ref().map_or(0, |b| stamp_at_rate(b.time_reference, info.sample_rate, rate));
+    (FileFormat::of(info), stamp, file_track_format(info))
 }
 
 /// A movie read off the UI thread: what its picture is and its soundtrack decoded, resampled to a session rate and
@@ -1085,10 +1093,26 @@ pub(crate) fn new_track_format(channels: usize) -> ChannelFormat {
     }
 }
 
+/// The format of a new audio track made for a file: the one with exactly the speakers the file
+/// names, so that each channel plays on its own speaker, else the usual one for its channel count.
+///
+/// Seven channels named as 6.1 can be any seven: Export Clips and Save name a file's speakers from its
+/// channel count alone, and a file without names is read the same way.
+fn file_track_format(info: &craft_audio::AudioInfo) -> ChannelFormat {
+    let channels = usize::from(info.channels);
+    let named = info.layout.mask().and_then(|mask| {
+        // One pair of surrounds can be named as sides or as backs. The channels are in the same order
+        // either way, unless the file has a speaker that comes between the two (0x1C0).
+        let mask = if mask & 0x7F0 == 0x600 { mask ^ 0x630 } else { mask };
+        ChannelFormat::ALL.into_iter().find(|f| f.channels() == channels && f.channel_mask() == mask)
+    });
+    named.filter(|f| *f != ChannelFormat::Surround61).unwrap_or_else(|| new_track_format(channels))
+}
+
 fn place_import(
     e: &mut Engine,
     name: &str,
-    metadata: (FileFormat, u64),
+    (format, time_reference, track_format): (FileFormat, u64, ChannelFormat),
     audio: Arc<SourceAudio>,
     path: Option<&str>,
     target: Option<TrackId>,
@@ -1103,16 +1127,18 @@ fn place_import(
     {
         return Err(EngineError::BadParams("file.import_audio".into(), "audio files go on audio tracks".into()));
     }
-    let src = add_source_audio(s, name, audio, path, metadata.0);
+    let src = add_source_audio(s, name, audio, path, format);
     if let Some(sx) = s.sources.last_mut() {
-        sx.time_reference = metadata.1;
+        sx.time_reference = time_reference;
     }
     let frames = s.source(src).map_or(0, |x| i64::try_from(x.frames).unwrap_or(0));
     let track = match target {
         Some(t) => t,
         None => {
             let stem = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap_or("Audio").to_string();
-            let t = s.add_track(TrackKind::Audio, new_track_format(channels), Some(&stem));
+            // The clip plays the channels that were decoded, whatever the file's header says.
+            let format = if track_format.channels() == channels { track_format } else { new_track_format(channels) };
+            let t = s.add_track(TrackKind::Audio, format, Some(&stem));
             crate::no_input::assign_first_input(s, t)
         }
     };

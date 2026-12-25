@@ -89,6 +89,16 @@ impl RangeRender {
         self.eng.failed_plugins(s, self.bus, self.rendered())
     }
 
+    /// The tracks heard in the render so far ([`MixEngine::tracks_heard`]). The latency flush past the
+    /// range's end is no part of what is delivered, so it doesn't count.
+    pub fn tracks_heard(&self, s: &Session) -> std::collections::HashSet<TrackId> {
+        let delivered = Range::new(
+            self.start,
+            self.start.saturating_add(i64::try_from(self.done.min(self.total.saturating_sub(self.latency))).unwrap_or(i64::MAX)),
+        );
+        self.eng.tracks_heard(s, self.bus, delivered)
+    }
+
     /// Renders the main mix over `range`, or `bus` when one is named.
     pub fn new(s: &Session, bus: Option<BusId>, range: Range, block: usize) -> Self {
         let nch = source_channels(s, bus);
