@@ -1,8 +1,9 @@
 //! The mix doesn't pan a master fader or a VCA and takes no send from one, so neither shows a pan or a send slot.
 
+use egui::accesskit::Role;
 use egui::vec2;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
@@ -67,6 +68,9 @@ fn the_output_window_of_a_master_or_vca_has_no_pan() {
         h.state_mut().ui.output_window = Some(id);
         h.run_steps(4);
         assert!(h.query_by_label(&format!("{track} output level")).is_some(), "{track}'s window is open");
-        assert_eq!(h.query_all_by_label_contains(&format!("{track} output pan")).count(), knobs, "{track}");
+        // The knobs, not the numbers under them.
+        let label = format!("{track} output pan");
+        let pan = h.query_all_by_label_contains(&label).filter(|n| n.accesskit_node().role() == Role::Slider);
+        assert_eq!(pan.count(), knobs, "{track}");
     }
 }

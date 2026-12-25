@@ -575,6 +575,61 @@ fn shuffle_clear_by_clip_id_closes_each_gap() {
     }
 }
 
+/// Clear and Cut with `clips` take those clips alone: one that overlaps them on the same track stays whole,
+/// also when only a part of the clip is asked for, and Cut puts none of it on the clipboard.
+#[test]
+fn clear_and_cut_of_given_clips_leave_an_overlapping_clip_whole() {
+    for mode in ["slip", "shuffle"] {
+        for cmd in ["edit.clear", "edit.cut"] {
+            for (range, left) in [(json!({}), vec![]), (json!({"start": 6_000, "end": 8_000}), vec![(0, 6_000), (8_000, 2_000)])] {
+                let (mut e, t, ids) = long(mode, &[(0, 10_000, 0), (5_000, 10_000, 0)]);
+                run(&mut e, "edit.select", json!({"clips": [ids[0].0]}));
+                let mut params = range.clone();
+                params["clips"] = json!([ids[0].0]);
+                run(&mut e, cmd, params);
+                let (_, other) = e.session().find_clip(ids[1]).expect("the other clip stays");
+                assert_eq!(other.length, 10_000, "{mode} {cmd} {range}");
+                let mut kept = clips(&e, t);
+                kept.retain(|c| c.1 != 10_000);
+                if mode == "slip" {
+                    assert_eq!(kept, left, "{cmd} {range}");
+                }
+                assert_eq!(kept.iter().map(|c| c.1).sum::<i64>(), left.iter().map(|c| c.1).sum::<i64>(), "{mode} {cmd} {range}");
+                if cmd == "edit.cut" {
+                    let result = e.execute("edit.paste", &json!({"tracks": [t.0], "at": 50_000})).unwrap();
+                    assert_eq!(result["pasted"], 1, "{mode} {range}: only the clip that was cut");
+                }
+            }
+        }
+    }
+}
+
+/// Cut takes the automation under the clip with it, but not where another clip that stays overlaps it.
+#[test]
+fn cutting_a_clip_by_id_keeps_the_automation_under_an_overlapping_clip() {
+    for mode in ["slip", "shuffle"] {
+        let (mut e, t, ids) = long(mode, &[(0, 10_000, 0), (5_000, 10_000, 0)]);
+        set_points(&mut e, t, &[2_000, 7_000, 12_000]);
+        run(&mut e, "edit.cut", json!({"clips": [ids[1].0]}));
+        // Outside Shuffle the gap stays, with a line between the values at its edges.
+        let left: &[i64] = if mode == "slip" { &[2_000, 7_000, 10_000, 15_000] } else { &[2_000, 7_000] };
+        assert_eq!(points(&e, t), left, "{mode}");
+    }
+}
+
+/// A locked clip can't be cut, and what was copied before stays on the clipboard.
+#[test]
+fn cutting_a_locked_clip_by_id_keeps_the_clipboard() {
+    let (mut e, t, ids) = long("slip", &[(0, 10_000, 0), (5_000, 10_000, 0)]);
+    run(&mut e, "edit.copy", json!({"tracks": [t.0], "start": 12_000, "end": 15_000}));
+    e.session_mut().find_clip_mut(ids[0]).unwrap().edit_locked = true;
+    let before = clips(&e, t);
+    run(&mut e, "edit.select", json!({"clips": [ids[0].0]}));
+    assert!(e.execute("edit.cut", &json!({"clips": [ids[0].0]})).is_err());
+    assert_eq!(clips(&e, t), before);
+    assert_eq!(e.clipboard.length, 3_000);
+}
+
 #[test]
 fn relative_grid_pastes_land_on_grid_lines_at_any_tempo() {
     let (mut e, t, [a, _]) = engine("relative_grid");
@@ -1896,6 +1951,38 @@ fn moving_to_the_next_track_keeps_the_automation_under_a_locked_clip() {
     assert_eq!(e.session().find_clip(ids[0]).unwrap().0, second);
     // 500 and 499 pin the curve where the locked clip begins.
     assert_eq!(points(&e, second), [0, 300, 499, 500, 600, 1200]);
+}
+
+/// #3196: a locked clip plays at the levels it had in every Edit mode, on the track the clips leave and on the one they
+/// land on, also when the points that shaped its curve lie outside it and go.
+#[test]
+fn moving_to_the_next_track_keeps_the_levels_at_a_locked_clip() {
+    for mode in ["shuffle", "slip", "grid", "grid_relative", "spot"] {
+        for locked_on_source in [false, true] {
+            let (mut e, first, ids) = long(mode, &[(0, 1000, 0), (2000, 1000, 0)]);
+            let second = new_track(&mut e);
+            let s = e.session_mut();
+            let lock = s.new_clip_id();
+            let mut clip = Clip::audio(lock, "locked", SourceId(7), 0, 500, 2000);
+            clip.edit_locked = true;
+            let at = if locked_on_source { first } else { second };
+            s.track_mut(at).and_then(|t| t.playlist_mut()).unwrap().clips.push(clip);
+            s.edit.automation_follows_edit = true;
+            for (t, points) in [(first, [(100, -3.0), (2900, -9.0)]), (second, [(200, 0.0), (2800, -12.0)])] {
+                let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume);
+                points.into_iter().for_each(|(at, value)| lane.set_point(at, value));
+            }
+            let level = |e: &Engine, t, at| e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().value_at(at, 0.0);
+            let under_lock = |e: &Engine| [500, 1500, 2499].map(|t| level(e, at, t));
+            let (held, moved) = (under_lock(&e), level(&e, first, 300));
+            run(&mut e, "edit.move_clips_down", json!({"clips": [ids[0].0, ids[1].0]}));
+            assert_eq!(e.session().find_clip(ids[0]).unwrap().0, second);
+            for (now, was) in under_lock(&e).into_iter().zip(held) {
+                assert!((now - was).abs() < 0.01, "{mode}, locked on source: {locked_on_source}: {now} dB was {was} dB");
+            }
+            assert!((level(&e, second, 300) - moved).abs() < 0.01, "{mode}: the moved clip keeps its own level");
+        }
+    }
 }
 
 /// #1623: only the track changes, also for a clip a paste put partly before the session's start.
