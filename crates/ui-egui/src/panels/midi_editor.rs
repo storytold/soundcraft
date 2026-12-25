@@ -33,8 +33,8 @@ pub struct MidiEditorState {
     pub selected: Vec<usize>,
     pub drag: Option<NoteDrag>,
     pub scroll: f32,
-    /// When the wheel last moved in a run that began beside the notes.
-    pub(crate) wheel_beside: Option<f64>,
+    /// When the wheel last moved in a run that began beside the notes, and where the pointer was beside them.
+    pub(crate) wheel_beside: Option<(f64, egui::Pos2)>,
     pub clip: Option<ClipId>,
     /// The clip whose notes the piano roll last scrolled to. The other views open clips too.
     centred: Option<ClipId>,
@@ -717,6 +717,9 @@ impl<'a> Roll<'a> {
     }
 }
 
+/// How far, in points, the pointer may slip while the wheel turns and still count as resting.
+const POINTER_RESTS: f32 = 10.0;
+
 /// The smallest size the editor draws at; a smaller panel scrolls it. The piano roll scrolls its own rows, so it goes
 /// lower than the other views and its velocity lane stays in sight on a small screen.
 pub fn least_size(s: &Session) -> egui::Vec2 {
@@ -872,13 +875,21 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         craft_ui::runtime::access::announce(ui.ctx(), text, craft_ui::runtime::access::Politeness::Polite);
     }
     app.midi.reference = Some(shown);
-    let (now, moves) = ui.input(|i| (i.time, i.smooth_scroll_delta.y != 0.0));
-    if ui.rect_contains_pointer(roll) && app.midi.wheel_beside.is_none_or(|at| now - at > 0.4) {
-        // The wheel is the notes' here: a panel that scrolls the whole editor stays still. Not in a run that began beside
-        // the notes: the panel has moved them under the pointer.
+    let swipe =
+        |e: &egui::Event| matches!(e, egui::Event::MouseWheel { phase: egui::TouchPhase::Start, source: egui::MouseWheelSource::Trackpad, .. });
+    let (now, moves, begins, pointer) = ui.input(|i| (i.time, i.smooth_scroll_delta.y != 0.0, i.events.iter().any(swipe), i.pointer.latest_pos()));
+    let over_notes = ui.rect_contains_pointer(roll);
+    // The run lasts while the wheel moves on and the pointer rests where it began: then the panel has moved the notes
+    // under it. A pointer taken to the notes, or a new swipe, starts a run of its own. The momentum of the last swipe,
+    // which has a start too, goes on with that.
+    let rests = |at: egui::Pos2| pointer.is_some_and(|p| p.distance(at) <= POINTER_RESTS);
+    app.midi.wheel_beside = app.midi.wheel_beside.filter(|&(last, at)| !begins && now - last <= 0.4 && rests(at));
+    if over_notes && app.midi.wheel_beside.is_none() {
+        // The wheel is the notes' here: a panel that scrolls the whole editor stays still.
         app.midi.scroll -= ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
     } else if moves && ui.rect_contains_pointer(full) {
-        app.midi.wheel_beside = Some(now);
+        let at = app.midi.wheel_beside.filter(|_| over_notes).map(|(_, at)| at).or(pointer);
+        app.midi.wheel_beside = at.map(|at| (now, at));
     }
     app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * ROW_H - roll.height()).max(0.0));
     let scroll = app.midi.scroll;
