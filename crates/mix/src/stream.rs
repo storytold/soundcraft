@@ -57,8 +57,10 @@ const WORKER_PERIOD: std::time::Duration = std::time::Duration::from_millis(4);
 /// How long [`cue_streams`] reads cued blocks on the calling thread before it leaves the rest to
 /// the worker: every stream's first cued block is read whatever it takes.
 const CUE_READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(20);
-/// Times the audio thread tries the two views of a stream's cache before it plays silence.
-const VIEW_TRIES: usize = 8;
+/// Times the audio thread tries the two views of a stream's cache before it plays silence. It never
+/// waits: a try is one look at a lock and a fence, and all of them failing takes about 0.2 µs. The
+/// first one nearly always works.
+const VIEW_TRIES: usize = 32;
 
 type Block = Arc<Vec<Vec<f32>>>;
 
