@@ -392,6 +392,12 @@ impl PluginEditor for AuEditor {
         }
     }
 
+    /// A value set through the link is the unit's, and its view hears of it. For a unit without a view `set_param` sets
+    /// nothing.
+    fn shows_host_values(&self) -> bool {
+        self.windowed
+    }
+
     fn has_window(&self) -> bool {
         self.windowed
     }

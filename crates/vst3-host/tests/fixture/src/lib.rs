@@ -203,6 +203,12 @@ struct GainProcessor {
     _live: Live,
 }
 
+impl Drop for GainProcessor {
+    fn drop(&mut self) {
+        messages::gone(self as *const Self as usize);
+    }
+}
+
 impl Class for GainProcessor {
     type Interfaces = (IComponent, IAudioProcessor, IConnectionPoint);
 }
@@ -210,9 +216,10 @@ impl Class for GainProcessor {
 impl IPluginBaseTrait for GainProcessor {
     unsafe fn initialize(&self, context: *mut FUnknown) -> tresult {
         assert!(!context.is_null(), "host context");
+        messages::post(self as *const Self as usize);
         let Some(message) = host_message(context) else { return kResultFalse };
         *self.host_message.lock().unwrap() = Some(message);
-        kResultOk
+        if messages::fails(2) { kInternalError } else { kResultOk }
     }
     unsafe fn terminate(&self) -> tresult {
         *self.conn.lock().unwrap() = None;
@@ -274,6 +281,9 @@ impl IComponentTrait for GainProcessor {
         kResultOk
     }
     unsafe fn setActive(&self, state: TBool) -> tresult {
+        if state == 0 {
+            messages::post(self as *const Self as usize);
+        }
         log_call(if state != 0 { "setActive(true)" } else { "setActive(false)" });
         if state != 0 {
             if FAIL_NEXT_ACTIVATE.with(|c| c.replace(false)) {
@@ -491,6 +501,12 @@ impl IPlugViewTrait for View {
     }
 }
 
+impl Drop for GainController {
+    fn drop(&mut self) {
+        messages::gone(self as *const Self as usize);
+    }
+}
+
 impl Class for GainController {
     type Interfaces = (IEditController, IConnectionPoint, IMidiMapping);
 }
@@ -510,7 +526,8 @@ impl IPluginBaseTrait for GainController {
         assert!(!context.is_null(), "host context");
         let Some(message) = host_message(context) else { return kResultFalse };
         *self.hello.lock().unwrap() = Some(message);
-        kResultOk
+        messages::post(self as *const Self as usize);
+        if messages::fails(3) { kInternalError } else { kResultOk }
     }
     unsafe fn terminate(&self) -> tresult {
         *self.hello.lock().unwrap() = None;
@@ -1408,5 +1425,124 @@ extern "system" fn GetPluginFactory() -> *mut IPluginFactory {
     match ComWrapper::new(Factory { _live: Live::new(&FACTORIES) }).to_com_ptr::<IPluginFactory>() {
         Some(p) => p.into_raw(),
         None => std::ptr::null_mut(),
+    }
+}
+
+// ---- messages to itself --------------------------------------------------------------------
+
+/// One hidden window for all Fixture Gain objects, to which each posts work to finish on the main
+/// thread, as many plugins do on Windows. Off until a test turns it on for its thread.
+mod messages {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    thread_local! {
+        /// 0: off, 1: post when starting and stopping, 2 and 3: also fail to start after posting
+        /// (2 the component, 3 the controller).
+        static MODE: Cell<u32> = const { Cell::new(0) };
+    }
+    static HANDLED: AtomicU32 = AtomicU32::new(0);
+    static LATE: AtomicU32 = AtomicU32::new(0);
+
+    pub fn fails(mode: u32) -> bool {
+        MODE.with(|m| m.get()) == mode
+    }
+
+    /// Test hook: see `MODE`.
+    #[unsafe(no_mangle)]
+    extern "C" fn fixture_set_messages(mode: u32) {
+        MODE.with(|m| m.set(mode));
+    }
+
+    /// Test hook: how many messages arrived since the last call, and how many of them for an object
+    /// that was gone (in the upper half).
+    #[unsafe(no_mangle)]
+    extern "C" fn fixture_take_messages() -> u64 {
+        u64::from(HANDLED.swap(0, Ordering::Relaxed)) | (u64::from(LATE.swap(0, Ordering::Relaxed)) << 32)
+    }
+
+    pub fn post(_object: usize) {
+        #[cfg(windows)]
+        if !fails(0) {
+            window::post(_object);
+        }
+    }
+
+    pub fn gone(_object: usize) {
+        #[cfg(windows)]
+        window::gone(_object);
+    }
+
+    #[cfg(windows)]
+    mod window {
+        use super::{HANDLED, LATE};
+        use std::collections::HashSet;
+        use std::ffi::c_void;
+        use std::sync::atomic::Ordering;
+        use std::sync::{LazyLock, Mutex};
+
+        type Handle = *mut c_void;
+        type Procedure = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            #[rustfmt::skip]
+            fn CreateWindowExW(
+                ex: u32,
+                class: *const u16,
+                title: *const u16,
+                style: u32,
+                x: i32,
+                y: i32,
+                w: i32,
+                h: i32,
+                parent: Handle,
+                menu: Handle,
+                instance: Handle,
+                param: Handle,
+            ) -> Handle;
+            fn CallWindowProcW(old: isize, window: Handle, message: u32, w: usize, l: isize) -> isize;
+            fn SetWindowLongPtrW(window: Handle, index: i32, value: isize) -> isize;
+            fn PostMessageW(window: Handle, message: u32, w: usize, l: isize) -> i32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleExW(flags: u32, address: *const c_void, module: *mut Handle) -> i32;
+        }
+
+        const WM_APP: u32 = 0x8000;
+        const GWLP_WNDPROC: i32 = -4;
+
+        static ALIVE: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Mutex::default);
+        /// The window, and the procedure of the system class it is made from.
+        static WINDOW: LazyLock<(usize, isize)> = LazyLock::new(|| unsafe {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let null = std::ptr::null_mut();
+            let mut this = null;
+            // The module this code is in, found by an address, without counting a reference.
+            GetModuleHandleExW(4 | 2, procedure as Procedure as *const c_void, &mut this);
+            let h = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, null, null, this, null);
+            (h as usize, SetWindowLongPtrW(h, GWLP_WNDPROC, procedure as Procedure as isize))
+        });
+
+        unsafe extern "system" fn procedure(window: Handle, message: u32, w: usize, l: isize) -> isize {
+            if message == WM_APP {
+                HANDLED.fetch_add(1, Ordering::Relaxed);
+                if !ALIVE.lock().unwrap().contains(&w) {
+                    LATE.fetch_add(1, Ordering::Relaxed);
+                }
+                return 0;
+            }
+            unsafe { CallWindowProcW(WINDOW.1, window, message, w, l) }
+        }
+
+        pub fn post(object: usize) {
+            ALIVE.lock().unwrap().insert(object);
+            unsafe { PostMessageW(WINDOW.0 as Handle, WM_APP, object, 0) };
+        }
+
+        pub fn gone(object: usize) {
+            ALIVE.lock().unwrap().remove(&object);
+        }
     }
 }
