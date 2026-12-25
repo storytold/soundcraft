@@ -258,6 +258,15 @@ fn sidecar_stem(name: &str) -> String {
     stem
 }
 
+/// The path the AAF gives for a WAV file: the full one, which the writer turns into a `file:` URL.
+/// Other programs write that too, and some don't find a file by a path relative to the AAF. After a
+/// move, importers look for the file by its name. `relative` is for a path that can't be a URL.
+fn locator_path(dir: &str, relative: &str, name: &str) -> String {
+    let full = std::path::absolute(dir).ok().and_then(|dir| dir.join(name).into_os_string().into_string().ok());
+    // The writer reads a backslash as a separator, and only Windows has it as one.
+    full.filter(|full| cfg!(windows) || !full.contains('\\')).unwrap_or_else(|| relative.to_owned())
+}
+
 fn write_all(
     session: &Session,
     destination: Destination,
@@ -327,8 +336,7 @@ fn write_all(
             }
             std::io::Write::write_all(&mut file, &bytes).and_then(|()| file.sync_all()).map_err(|e| bad(format!("{}: {e}", created.display())))?;
             let name = created.file_name().and_then(|n| n.to_str()).ok_or_else(|| bad("audio file name is not valid text"))?;
-            // Relative to the AAF, so the two can be moved together.
-            source.path = Some(format!("{folder}/{name}"));
+            source.path = Some(locator_path(&dir, &format!("{folder}/{name}"), name));
         }
         // The WAVs and their directory entries must be durable before the AAF references them.
         #[cfg(unix)]
