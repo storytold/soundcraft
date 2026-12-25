@@ -3810,7 +3810,8 @@ fn keep_permissions(_file: &std::fs::File, _old: &Path, _replaced: Option<&Held>
 /// Both files are named by their open handles, so nothing put under their names meanwhile is
 /// touched. `old` is read from its end, so none of its bytes come along: there may be no room for
 /// them. As on any file made there, the entries the folder hands down are on the new file's list as
-/// well.
+/// well. Entries the old file was handed down by another folder, which it was moved out of, are lost:
+/// the system doesn't copy those, and no safe call shows that they are there.
 ///
 /// The copy sets the mode first and the list last. So all goes by way of a file without a name, which
 /// nobody else can open and which is made private in between: `file` stays private until it has the
