@@ -210,8 +210,11 @@ pub(super) fn interact(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor
     }
     // Alt held on a node solos its band until the button comes up: whenever no button is down,
     // so a release the window missed does not leave it held.
-    if !ui.input(|i| i.pointer.any_down()) && st.soloing.take().is_some() {
-        audition(app, cx, None);
+    if !ui.input(|i| i.pointer.any_down()) {
+        if st.soloing.take().is_some() {
+            audition(app, cx, None);
+        }
+        (st.drag, st.shortcut) = (None, None);
     }
 }
 
