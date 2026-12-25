@@ -150,7 +150,7 @@ fn header(app: &mut SoundApp, ui: &mut egui::Ui, p: &Picture) {
             app.ui.video_fullscreen = true;
         }
         let text = video_status_text(app, p.pic.as_ref());
-        ui.label(egui::RichText::new(text).font(regular(10.5)).color(crate::theme::Tokens::current().video.status));
+        ui.label(egui::RichText::new(text).font(regular(10.5)).color(crate::theme::Tokens::current().text_dim));
     });
 }
 

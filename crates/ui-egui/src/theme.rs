@@ -152,6 +152,9 @@ pub struct Tokens {
     pub marker_ruler: Color32,
     /// The small readouts and the clip gain fader (see [`ReadoutColours`]).
     pub readouts: ReadoutColours,
+    /// The label on a clip whose file is missing, and its text.
+    pub missing: Color32,
+    pub missing_text: Color32,
     /// The unlit dot on a track's Record button, from its top to its bottom.
     pub rec_light: Color32,
     pub rec_deep: Color32,
@@ -399,11 +402,9 @@ impl ScoreColours {
 /// both modes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoColours {
-    /// A message in place of the picture, and the status line above it.
+    /// A message in place of the picture, and one in the Video Universe window.
     pub message: Color32,
     pub status: Color32,
-    /// A message that a movie can't be shown, on a Video track.
-    pub missing: Color32,
     /// A frame that is still loading, on a Video track.
     pub thumb: Color32,
     /// The Video Universe window: its ground, a clip, the part the Edit window shows, and the playhead.
@@ -417,7 +418,6 @@ impl VideoColours {
     pub const DARK: VideoColours = VideoColours {
         message: Color32::from_gray(170),
         status: Color32::from_gray(150),
-        missing: Color32::from_rgb(220, 120, 120),
         thumb: Color32::from_rgb(24, 24, 26),
         strip: Color32::from_rgb(14, 14, 15),
         strip_clip: Color32::from_rgb(30, 30, 34),
@@ -654,6 +654,8 @@ impl Tokens {
         meter_ruler: Color32::from_rgb(44, 108, 140),
         marker_ruler: Color32::from_rgb(46, 46, 48),
         readouts: ReadoutColours::DARK,
+        missing: Color32::from_rgb(190, 42, 38),
+        missing_text: Color32::WHITE,
         rec_light: Color32::from_rgb(218, 112, 106),
         rec_deep: Color32::from_rgb(176, 76, 72),
         surround: SurroundColours::DARK,
@@ -768,6 +770,8 @@ impl Tokens {
         meter_ruler: Color32::from_rgb(80, 144, 172),
         marker_ruler: Color32::from_rgb(186, 189, 194),
         readouts: ReadoutColours::LIGHT,
+        missing: Color32::from_rgb(190, 42, 38),
+        missing_text: Color32::WHITE,
         rec_light: Color32::from_rgb(218, 112, 106),
         rec_deep: Color32::from_rgb(176, 76, 72),
         surround: SurroundColours::LIGHT,
@@ -1950,6 +1954,7 @@ mod tests {
                 ("a track's readout", t.readouts.text, t.readouts.ground),
                 ("a track's readout under the pointer", t.readouts.text, t.readouts.hover),
                 ("the tempo ruler", t.marker_text, t.tempo_ruler),
+                ("the label on a clip whose file is missing", t.missing_text, t.missing),
                 ("the Renderer window's text", t.surround.text, t.surround.room),
                 ("an object's name in the Renderer window", t.surround.object_text, t.surround.room),
                 ("the Video Universe window's message", t.video.status, t.video.strip),

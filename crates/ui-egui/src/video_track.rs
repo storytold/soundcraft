@@ -7,7 +7,7 @@
 //! threads, so the same worker runs inline on the UI thread with a per-frame budget.
 
 use crate::SoundApp;
-use crate::edit_window::{sample_at, x_of};
+use crate::edit_window::{missing_pill, sample_at, text_pill, x_of};
 use crate::theme::regular;
 use egui::{Color32, Painter, Rect, pos2};
 use soundcraft_model::{Clip, ClipContent, Session, SourceId};
@@ -1004,38 +1004,27 @@ pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&C
             let p = painter.with_clip_rect(vis);
             let colours = crate::theme::Tokens::current().video;
             let Some(v) = s.video(source) else {
-                p.text(
-                    vis.center(),
-                    egui::Align2::CENTER_CENTER,
-                    crate::localization::text("movie missing from session"),
-                    regular(10.0),
-                    colours.missing,
-                );
+                missing_pill(&p, vis, crate::localization::text("movie missing from session").to_owned());
                 break 'thumbs;
             };
             if !on {
-                p.text(vis.center(), egui::Align2::CENTER_CENTER, crate::localization::text("Video Track Offline"), regular(10.0), colours.message);
+                text_pill(
+                    &p,
+                    vis.center(),
+                    egui::Align2::CENTER_CENTER,
+                    crate::localization::text("Video Track Offline").to_owned(),
+                    regular(10.0),
+                    Color32::WHITE,
+                );
                 break 'thumbs;
             }
             if let Some(why) = &v.offline {
-                p.text(
-                    vis.center(),
-                    egui::Align2::CENTER_CENTER,
-                    crate::localized_format!("media offline: {why}", why = crate::localization::text(why)),
-                    regular(10.0),
-                    colours.missing,
-                );
+                missing_pill(&p, vis, crate::localized_format!("media offline: {why}", why = crate::localization::text(why)));
                 break 'thumbs;
             }
             let key = MovieKey::new(source, &v.path);
             if let Some(e) = app.video.status_error(key) {
-                p.text(
-                    vis.center(),
-                    egui::Align2::CENTER_CENTER,
-                    crate::localized_format!("media offline: {e}", e = crate::localization::text(e)),
-                    regular(10.0),
-                    colours.missing,
-                );
+                missing_pill(&p, vis, crate::localized_format!("media offline: {e}", e = crate::localization::text(e)));
                 app.video.retry_open(&ctx, key, &v.path);
                 break 'thumbs;
             }
