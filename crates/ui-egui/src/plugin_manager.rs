@@ -555,10 +555,14 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
     if asked != app.plugin_manager.announced {
         // The table changes away from the control that has the keyboard (the search, a chip): say how many match.
         // Not on the first frame, which keeps what opening the window said.
-        if app.plugin_manager.announced.is_some() {
-            app.plugin_manager.note = match_count(shown.len());
+        // What this window's own action just said (a scan's count) stays ahead of it.
+        let count = match_count(shown.len());
+        let m = &mut app.plugin_manager;
+        let keep = std::mem::take(&mut m.acted);
+        if m.announced.is_some() {
+            m.note = if keep && !m.note.is_empty() { format!("{} {count}", m.note) } else { count };
         }
-        app.plugin_manager.announced = asked;
+        m.announced = asked;
     }
     ui.horizontal(|ui| {
         let field = egui::TextEdit::singleline(&mut app.plugin_manager.search)
@@ -586,19 +590,20 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
     });
 
     // The live region: results and warnings are read out when they change.
-    // A running scan's count is drawn outside it, so it isn't read out at every file.
+    // A running scan's count is drawn over it, in a label of its own, so it isn't read out at every file.
     let m = &app.plugin_manager;
-    let drawn = if !scan.running {
-        m.note.clone()
-    } else {
-        let progress = crate::mix_window::scanning_text(scan.done, scan.total);
-        if m.note.is_empty() || m.note == m.scan_progress_said { progress } else { format!("{progress} · {}", m.note) }
-    };
-    let note = ui.label(egui::RichText::new(drawn).color(t.text_dim).font(regular(11.0)));
+    let line = |text: String| egui::RichText::new(text).color(t.text_dim).font(regular(11.0));
+    let note = ui.label(line(if scan.running { String::new() } else { m.note.clone() }));
     ui.ctx().accesskit_node_builder(note.id, |node| {
         node.set_value(m.note.as_str());
         node.set_live(egui::accesskit::Live::Polite);
     });
+    if scan.running {
+        let progress = crate::mix_window::scanning_text(scan.done, scan.total);
+        let drawn = if m.note.is_empty() || m.note == m.scan_progress_said { progress } else { format!("{progress} · {}", m.note) };
+        let row = egui::Rect::from_min_size(note.rect.min, vec2(ui.available_width(), note.rect.height()));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| ui.label(line(drawn)));
+    }
     if !app.plugin_manager.saved {
         ui.label(egui::RichText::new(crate::localization::text("Plugin settings are kept for this run only.")).color(t.text_dim).font(regular(11.0)));
     }
@@ -941,7 +946,7 @@ mod tests {
     /// what else the window says stays readable beside it. The table doesn't move when the scan ends.
     #[test]
     fn a_running_scan_shows_its_progress_and_isnt_started_twice() {
-        use egui_kittest::kittest::Queryable;
+        use egui_kittest::kittest::{NodeT, Queryable};
         let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         // Drawn without the app's own frame, which would take the engine's word that nothing runs.
         app.plugin_browser.scan = soundcraft_engine::plugin_scan::PluginScanStatus { running: true, done: 3, total: 10, ..Default::default() };
@@ -970,6 +975,14 @@ mod tests {
         h.run_steps(2);
         let both = format!("{progress} · {}", super::match_count(0));
         assert_eq!(drawn(&h, &both), 1, "a search's answer goes beside it");
+        // The live region's own text, and what lies in it, never holds the count that moves.
+        let live = h.get_all_by(|n| n.live() == egui::accesskit::Live::Polite);
+        let mut texts: Vec<String> = Vec::new();
+        for n in live {
+            let node = n.accesskit_node();
+            texts.extend(std::iter::once(node).chain(node.children()).flat_map(|n| [n.label(), n.value()]).flatten().map(|s| s.to_string()));
+        }
+        assert!(texts.contains(&super::match_count(0)) && !texts.iter().any(|s| s.contains(&progress)), "{texts:?}");
         h.state_mut().plugin_browser.scan.running = false;
         h.run_steps(2);
         assert_eq!(head(&h), during, "the table doesn't move when the scan ends");

@@ -1471,10 +1471,13 @@ fn act(app: &mut SoundApp, ask: Ask) {
             app.plugin_browser.note.clear();
             // Its result is said when it ends ([`follow_scan`]).
             let (result, warnings) = run_noted(app, "plugins.scan", json!({"background": true}));
-            app.plugin_browser.scan_warnings = warnings;
-            if let Err(e) = result {
-                app.plugin_browser.note = crate::localization::error_text(&e);
-                app.ui.status.clone_from(&app.plugin_browser.note);
+            match result {
+                Ok(_) => app.plugin_browser.scan_warnings = warnings,
+                // A refused scan's warnings are said with it, never with the result of another one.
+                Err(e) => {
+                    app.plugin_browser.note = with_warnings(crate::localization::error_text(&e), &warnings);
+                    app.ui.status.clone_from(&app.plugin_browser.note);
+                }
             }
         }
         Ask::Manager => {

@@ -768,11 +768,10 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
     let mut found = 0usize;
     let mut results = Vec::with_capacity(bundles.len());
     let mut entries = Vec::new();
-    let mut unread = HashSet::new();
+    let unread = left_unread(bundles, &outcomes);
     let (mut failed, mut crashed) = (0usize, 0usize);
     for ((bundle, outcome), stamp) in bundles.iter().zip(outcomes).zip(stamps) {
         let Some(outcome) = outcome else {
-            unread.insert(bundle);
             results.push(Err(format!("{} was not scanned", bundle.display())));
             continue;
         };
@@ -799,7 +798,6 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
                 let why = format!("CLAP plugin {} was not scanned: {e}", bundle.display());
                 log::warn!("{why}");
                 results.push(Err(why));
-                unread.insert(bundle);
                 continue;
             }
             Outcome::TimedOut => {
@@ -842,6 +840,17 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
         started.elapsed().as_secs_f64()
     );
     results
+}
+
+/// The files a scan didn't get to, as the app is quitting. One whose helper couldn't start for another reason isn't
+/// among them: an old answer kept for it (a crash, say) would stop later scans from reading the file again.
+fn left_unread<'a>(bundles: &'a [PathBuf], outcomes: &[Option<Outcome>]) -> HashSet<&'a PathBuf> {
+    let unread = |o: &Option<Outcome>| match o {
+        None => true,
+        Some(Outcome::NotStarted(why)) => why.ends_with(QUITTING),
+        Some(_) => false,
+    };
+    bundles.iter().zip(outcomes).filter(|(_, o)| unread(o)).map(|(b, _)| b).collect()
 }
 
 /// The entries on disk that stay after a scan of `bundles`: those of the files it left `unread` (the app quit, say), so
@@ -975,6 +984,25 @@ mod tests {
         let bundles = [read.clone(), unread.clone()];
         assert_eq!(kept(&bundles, true), std::slice::from_ref(&unread), "a file no longer there goes");
         assert_eq!(kept(&bundles, false), [gone.clone(), other.clone(), unread.clone()], "a scan of some files keeps the others");
+    }
+
+    /// A plugin that crashed once is read again after a rescan whose helper couldn't start: its old answer goes. Only a
+    /// quit keeps the answers of the files the scan didn't get to.
+    #[test]
+    fn a_helper_that_could_not_start_leaves_no_old_answer() {
+        let bundles = ["read", "no-helper", "stopped", "skipped"].map(|n| PathBuf::from(format!("{n}.clap")));
+        let on_disk: HashMap<PathBuf, CacheEntry> = bundles
+            .iter()
+            .map(|p| {
+                let outcome = Outcome::Crashed("signal 11".into());
+                (p.clone(), CacheEntry { path: NativePath(p.clone()), stamp: Stamp { size: 1, modified_ns: 2 }, outcome })
+            })
+            .collect();
+        let not_started = |why: &str| Some(Outcome::NotStarted(format!("{NOT_STARTED} {why}")));
+        let outcomes = [Some(Outcome::Found(Vec::new())), not_started("no such file"), not_started(QUITTING), None];
+        let mut kept: Vec<PathBuf> = kept_entries(on_disk, &bundles, &left_unread(&bundles, &outcomes), true).into_iter().map(|e| e.path.0).collect();
+        kept.sort();
+        assert_eq!(kept, [bundles[3].clone(), bundles[2].clone()]);
     }
 
     #[test]

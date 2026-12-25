@@ -20,7 +20,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Plugin Catalog",
             [],
             None,
-            "{search?, format?: builtin|clap|vst3|au, kind?: effect|instrument, category?, vendor?, favorites?: bool, hidden?: bool, recent?: bool, all?: bool, scan?: bool} → {plugins: [{id, name, vendor, format, kind, category, version, path?, status: new|scanned|disabled, favorite, hidden}], total, failures: [{format, path, reason}], saved: bool} — favorites first (recent: true lists the plugins mix.insert / mix.instrument put in lately, newest first, at most 20); hidden plugins only with hidden: true, every plugin (hidden and switched-off formats too) with all: true; total counts every plugin known; scan: true has each switched-on host scan for new and changed files (every file on its first scan), and reads the system's list of Audio Units again. Audio Units are macOS only, so format: au lists nothing on other systems. Every plugins.* reply may add warnings: [text] (a settings file that couldn't be read or saved) and warnings_dropped: count",
+            "{search?, format?: builtin|clap|vst3|au, kind?: effect|instrument, category?, vendor?, favorites?: bool, hidden?: bool, recent?: bool, all?: bool, scan?: bool} → {plugins: [{id, name, vendor, format, kind, category, version, path?, status: new|scanned|disabled, favorite, hidden}], total, failures: [{format, path, reason}], saved: bool} — favorites first (recent: true lists the plugins mix.insert / mix.instrument put in lately, newest first, at most 20); hidden plugins only with hidden: true, every plugin (hidden and switched-off formats too) with all: true; total counts every plugin known; scan: true has each switched-on host scan for new and changed files (every file on its first scan), and reads the system's list of Audio Units again (refused while a scan runs in the background). Audio Units are macOS only, so format: au lists nothing on other systems. Every plugins.* reply may add warnings: [text] (a settings file that couldn't be read or saved) and warnings_dropped: count",
             always,
             |e, p| warned(e, p, list)
         ),
@@ -74,7 +74,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Plugin Folder",
             [],
             None,
-            "{format: clap|vst3, path} — stop scanning an added folder; its plugins and failures leave the list now, with nothing read → {format, folders: [path], saved}",
+            "{format: clap|vst3, path} — stop scanning an added folder; its plugins and failures leave the list now, with nothing read; refused while a scan runs in the background → {format, folders: [path], saved}",
             always,
             |e, p| warned(e, p, |e, p| folder(e, p, false))
         ),
@@ -402,15 +402,18 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
     if background && let Some(why) = e.plugin_scan_blocked() {
         return Err(bad(ID, why.reason()));
     }
+    let started = background && (clap_on || vst3_on) && e.plugin_scan.start(all, clap_on, vst3_on).map_err(|why| bad(ID, why))?;
+    if background && !started {
+        // It scans here after all, and would wait.
+        not_while_scanning(e, ID, &scanned_formats(&policy))?;
+    }
+    // Only now: a refused scan changes nothing.
     e.plugin_marks.touch();
     // Reading the system's list of Audio Units loads none of them, so it is done here, also for a background scan.
     let units = if policy.format_on(Format::Au) && available(Format::Au) { audio_units_taken_in(all) } else { 0 };
-    if background {
-        if (clap_on || vst3_on) && e.plugin_scan.start(all, clap_on, vst3_on, units).map_err(|why| bad(ID, why))? {
-            return Ok(json!({"started": true}));
-        }
-        // It scans here after all, and would wait.
-        not_while_scanning(e, ID, &scanned_formats(&policy))?;
+    if started {
+        e.plugin_scan.count_units(units);
+        return Ok(json!({"started": true}));
     }
     // What this scan took in, not the whole catalog: a scan for new plugins that finds nothing new takes in nothing.
     let mode = if all { ScanMode::All } else { ScanMode::New };
@@ -438,14 +441,15 @@ fn rescan(e: &mut Engine, id: &str, format: Format, path: &std::path::Path, back
     if background && let Some(why) = e.plugin_scan_blocked() {
         return Err(bad(id, why.reason()));
     }
-    // Counted once the scan is going to run: a refused one changes nothing.
-    e.plugin_marks.touch();
-    if background {
-        if e.plugin_scan.start_file(format, path).map_err(|why| bad(id, why))? {
-            return Ok(json!({"started": true}));
-        }
+    let started = background && e.plugin_scan.start_file(format, path).map_err(|why| bad(id, why))?;
+    if background && !started {
         // It is read here after all, and would wait.
         not_while_scanning(e, id, &[format])?;
+    }
+    // Only now: a refused scan changes nothing.
+    e.plugin_marks.touch();
+    if started {
+        return Ok(json!({"started": true}));
     }
     let read = rescan_one(format, path);
     let mut reply = match &read {

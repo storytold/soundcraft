@@ -323,3 +323,22 @@ fn scans_started_here_say_their_result_here_once() {
     assert_eq!(live(&h, "Couldn't load the file"), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A search typed as a scan ends adds its count to what the scan found, instead of taking its place.
+#[test]
+fn a_search_typed_as_the_scan_ends_keeps_its_result() {
+    let _hosts = scanning_hosts();
+    let mut h = opened(soundcraft_engine::Engine::default());
+    // With VST3 off, the scan loads none of this machine's VST3 plugins.
+    h.state_mut().engine.execute("plugins.set_format", &json!({"format": "vst3", "on": false})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(plugin_manager::search_id()));
+    // The text reaches the search in one frame, and its count is said in the next, as the scan's result is.
+    h.event(egui::Event::Text("Fixture".into()));
+    h.step();
+    h.state_mut().engine.execute("plugins.scan", &json!({"background": true})).unwrap();
+    h.step();
+    let manager = &h.state().plugin_manager;
+    assert_eq!(manager.search, "Fixture");
+    assert!(manager.note.contains("Scan finished") && manager.note.contains("match"), "{}", manager.note);
+}
