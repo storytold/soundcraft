@@ -406,6 +406,17 @@ impl EditorLink {
         }
     }
 
+    /// What Program Change drives on each MIDI channel, read again from the controller. `None`
+    /// off the main thread and once the instance is gone.
+    pub fn program_params(&self) -> Option<super::instance::ProgramParams> {
+        if !window::on_main_thread() {
+            return None;
+        }
+        let g = self.lock();
+        // The instance clears the controller under this lock before it terminates.
+        g.controller.as_ref().map(super::instance::program_params_of)
+    }
+
     /// A timer-driven editor's timers, and the paints they ask for, are starved while the transport
     /// keeps the message queue busy (#1447). Main thread only.
     pub fn service_window(&self) {
