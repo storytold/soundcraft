@@ -118,3 +118,85 @@ fn repeat_to_fill_checks_only_the_clips_it_places() {
     assert!(got.is_err(), "a MIDI clip inside the range onto an audio track must be refused, got {got:?}");
     assert_eq!(r.e.session().tracks, before.tracks);
 }
+
+/// The pause between two copied clips is part of what was copied: pasted over other material, it is silent there too. What
+/// lies before the first pasted clip and after the last one stays, and so does a locked clip.
+#[test]
+fn a_paste_clears_the_gaps_between_its_clips() {
+    let mut s = Session::default();
+    let a = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A"));
+    let b = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("B"));
+    for (t, start, len) in [(a, 1_000, 1_000), (a, 4_000, 1_000), (b, 0, 100_000)] {
+        let id = s.new_clip_id();
+        ops::place_clip(&mut s, t, Clip::audio(id, "c", SourceId(1), 0, start, len));
+    }
+    let mut e = Engine::new(s);
+    let spans = |e: &Engine| e.session().track(b).unwrap().clips().iter().map(|c| (c.start, c.end())).collect::<Vec<_>>();
+    let whole = spans(&e);
+    e.execute("edit.copy", &json!({"tracks": [a.0], "start": 0, "end": 6_000})).unwrap();
+    e.execute("edit.paste", &json!({"tracks": [b.0], "at": 10_000})).unwrap();
+    assert_eq!(spans(&e), [(0, 11_000), (11_000, 12_000), (14_000, 15_000), (15_000, 100_000)]);
+    assert!(e.undo());
+    assert_eq!(spans(&e), whole);
+
+    // Two repeats: silent in the pause between them, and in the one after the last clip up to the end of the range.
+    e.execute("edit.paste_repeat_to_fill", &json!({"tracks": [b.0], "start": 10_000, "end": 22_000})).unwrap();
+    assert_eq!(spans(&e), [(0, 11_000), (11_000, 12_000), (14_000, 15_000), (17_000, 18_000), (20_000, 21_000), (22_000, 100_000)]);
+    assert!(e.undo());
+
+    // The range ends in the pause of the second repeat: silent up to there.
+    e.execute("edit.paste_repeat_to_fill", &json!({"tracks": [b.0], "start": 10_000, "end": 19_000})).unwrap();
+    assert_eq!(spans(&e), [(0, 11_000), (11_000, 12_000), (14_000, 15_000), (17_000, 18_000), (19_000, 100_000)]);
+    assert!(e.undo());
+
+    let id = e.session().track(b).unwrap().clips()[0].id;
+    e.execute("clip.time_lock", &json!({"clips": [id.0]})).unwrap();
+    e.execute("edit.paste", &json!({"tracks": [b.0], "at": 10_000})).unwrap();
+    assert!(spans(&e).contains(&whole[0]), "{:?}", spans(&e));
+}
+
+/// A clip that Repeat to Fill clears out of a pause, or before the end of the range, leaves the clip selection too.
+#[test]
+fn repeat_to_fill_drops_the_clips_it_clears_from_the_selection() {
+    let mut s = Session::default();
+    let a = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A"));
+    let b = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("B"));
+    for (t, start, len) in [(a, 1_000, 1_000), (a, 4_000, 1_000), (b, 0, 100_000)] {
+        let id = s.new_clip_id();
+        ops::place_clip(&mut s, t, Clip::audio(id, "c", SourceId(1), 0, start, len));
+    }
+    // Clips of B that lie in the pause between the repeats, and in the one after the last repeat.
+    let (mid, tail) = (s.new_clip_id(), s.new_clip_id());
+    ops::place_clip(&mut s, b, Clip::audio(mid, "m", SourceId(1), 0, 12_500, 500));
+    ops::place_clip(&mut s, b, Clip::audio(tail, "t", SourceId(1), 0, 21_500, 100));
+    let kept = s.track(b).unwrap().clips()[0].id;
+    s.edit.selected_clips = vec![kept, mid, tail];
+    let mut e = Engine::new(s);
+    e.execute("edit.copy", &json!({"tracks": [a.0], "start": 0, "end": 6_000})).unwrap();
+    e.execute("edit.paste_repeat_to_fill", &json!({"tracks": [b.0], "start": 10_000, "end": 22_000})).unwrap();
+    assert_eq!(e.session().edit.selected_clips, [kept]);
+}
+
+/// Paste Special > Merge MIDI follows the same rules as Paste, with or without a MIDI clip to merge into.
+#[test]
+fn merge_midi_maps_tracks_like_paste_and_refuses_the_wrong_kind() {
+    let mut r = rig();
+    for (from, onto) in [(r.a1, vec![r.keys.0]), (r.keys, vec![r.a1.0]), (r.keys, vec![r.aux.0])] {
+        r.e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 48_000})).unwrap();
+        // At 24_000 the target has a clip of its own, at 96_000 it is empty.
+        for at in [24_000, 96_000] {
+            let before = r.e.session_arc();
+            let undo = r.e.undo_label().map(str::to_string);
+            let got = r.e.execute("edit.paste_merge_midi", &json!({"tracks": onto, "at": at}));
+            assert!(got.is_err(), "{from:?} onto {onto:?} at {at} must be refused, got {got:?}");
+            assert!(std::sync::Arc::ptr_eq(&r.e.session_arc(), &before), "a refused paste never touches the session");
+            assert_eq!(r.e.undo_label().map(str::to_string), undo, "a refused paste adds no undo step");
+        }
+    }
+
+    let more = r.e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("More"));
+    r.e.execute("edit.copy", &json!({"tracks": [r.keys.0], "start": 0, "end": 48_000})).unwrap();
+    r.e.execute("edit.paste_merge_midi", &json!({"tracks": [r.keys.0, more.0], "at": 96_000})).unwrap();
+    assert_eq!(names_at(&r.e, r.keys, 96_000), ["m"]);
+    assert!(starts(&r.e, more).is_empty(), "one copied track goes only to the first selected track");
+}
