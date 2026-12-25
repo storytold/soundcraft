@@ -269,7 +269,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
             .checked_add(src.frames.saturating_mul(u64::from(src.channels)))
             .filter(|n| *n <= 1 << 27)
             .ok_or_else(|| bad("selected media exceeds the decoded import memory limit (512 MiB)"))?;
-        crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir))?;
+        crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir), true)?;
     }
     let media_dir = media_dir.to_owned();
     #[cfg(any(unix, windows))]
@@ -287,7 +287,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
                 continue;
             }
             // Confined again right before the read, in case the folder changed since the check above.
-            crate::io::check_in_media_dir(Path::new(&src.path), Path::new(&media_dir))?;
+            crate::io::check_in_media_dir(Path::new(&src.path), Path::new(&media_dir), true)?;
             let bytes = crate::io::read_interchange_file(Path::new(&src.path), 512 * 1024 * 1024)?;
             let info = craft_audio::probe(&bytes, Some("wav")).map_err(|e| bad(e.to_string()))?;
             if (info.sample_rate, info.channels, info.frames) != (src.sample_rate, src.channels, src.frames)
