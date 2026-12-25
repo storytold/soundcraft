@@ -227,7 +227,7 @@ impl Default for UiState {
             show_metadata: false,
             show_event_list: false,
             show_midi_keyboard: false,
-            midi_keyboard_computer_keys: true,
+            midi_keyboard_computer_keys: false,
             midi_keyboard_octave: 60,
             midi_keyboard_velocity: 100,
             show_workspace: false,

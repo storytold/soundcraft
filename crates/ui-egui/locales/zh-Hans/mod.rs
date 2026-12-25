@@ -225,7 +225,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Clear…" => "清除…",
         "Click" => "节拍器",
         "Click a take (or the selection) to promote it to the main playlist" => "单击一个版本（或选区）将其提升为主播放列表",
-        "Click and hold keys, or type them with Computer Keyboard on, to play the record-enabled or monitored instruments; outside a record pass, a key also step-enters the note into the selected MIDI clip at the insertion point." => "按住琴键，或在开启“电脑键盘”时用键盘输入，即可演奏已启用录音或正在监听的乐器；不在录音时，按键还会以步进方式在插入点向所选 MIDI 片段输入该音符。",
+        "Click and hold keys, or type them with Computer Keyboard on, to play the record-enabled or monitored instruments; while stopped, a key also step-enters the note into the selected MIDI clip at the insertion point." => "按住琴键，或在开启“电脑键盘”时用键盘输入，即可演奏已启用录音或正在监听的乐器；停止时，按键还会以步进方式在插入点向所选 MIDI 片段输入该音符。",
         "Click to add a MIDI clip to {name} at the insertion point." => "点击可在插入点向 {name} 添加 MIDI 片段。",
         "Click/Countoff..." => "节拍器/预备拍...",
         "Click: open instrument · right-click: change" => "单击：打开乐器 · 右键单击：更换",

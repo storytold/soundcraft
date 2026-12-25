@@ -938,6 +938,7 @@ fn a_scripted_key_plays_the_midi_keyboard_window() {
     crate::framework::install_headless(&ctx);
     a.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), Vec::new()));
     a.ui.show_midi_keyboard = true;
+    a.ui.midi_keyboard_computer_keys = true;
     a.advance_test_clock(Duration::ZERO);
     warm(&mut a, &ctx);
     let (req, reply) = ControlRequest::new("ui.key", json!({"key": "a"}));

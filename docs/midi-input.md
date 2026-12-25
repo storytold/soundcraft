@@ -73,8 +73,8 @@ Closing the window ends the notes it holds. A device whose own port is called *M
 stays a separate input; the track input menu then lists the window as *MIDI Keyboard window*.
 
 The window also plays from the computer keyboard while its **Computer Keyboard** switch is on (it
-is on when the window opens; **Shift+K** opens and closes the window). The switch is lit while it
-is on; while it is off the window says "Computer Keyboard off: keys go to shortcuts" and the
+is off at first, so opening the window changes no shortcut; **Shift+K** opens and closes the window).
+The switch is lit while it is on; while it is off the window says "Computer Keyboard off: keys go to shortcuts" and the
 letters are not drawn on the keys.
 
 - **A W S E D F T G Y H U J K** play one octave, from its C (A) to the next C (K): A is C, T is
@@ -93,7 +93,7 @@ letters are not drawn on the keys.
   Return), still run theirs. Switch it off to give the letters back to the shortcuts.
 - Held notes end when the switch goes off, the window closes, a text field or dialog takes the
   keyboard, or SoundCraft loses focus.
-- Outside a record pass a key also step-enters its note into the selected MIDI clip at the
+- While stopped a key also step-enters its note into the selected MIDI clip at the
   insertion point, as a click does. Keys held together go in as a chord, and the insertion point
   moves on when the last one comes up.
 

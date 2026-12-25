@@ -83,16 +83,16 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // an event's `repeat` flag from the physical key state, which says nothing about whether that
     // particular event was injected.
     let scripted = app.scripted_key_press_indices();
+    let playing = crate::panels::midi_keyboard_keys::listening(app, ctx);
     // The MIDI Keyboard window's computer keys play notes instead (#1209), auto-repeats included.
     let events: Vec<(Key, Option<Key>, Modifiers, bool)> = ctx.input(|i| {
         i.events
             .iter()
             .enumerate()
             .filter_map(|(index, e)| match e {
-                egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } => {
-                    (!crate::panels::midi_keyboard_keys::takes(app, *key, *physical_key, *modifiers))
-                        .then(|| (*key, *physical_key, *modifiers, *repeat && !scripted.contains(&index)))
-                }
+                egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } => (!(playing
+                    && crate::panels::midi_keyboard_keys::takes(*key, *physical_key, *modifiers)))
+                .then(|| (*key, *physical_key, *modifiers, *repeat && !scripted.contains(&index))),
                 _ => None,
             })
             .collect()

@@ -93,7 +93,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   pass records it, also with no MIDI device connected (#1752).
 - **Done (2026-11-29):** the MIDI Keyboard window also plays from the computer keyboard, as in Pro
   Tools (Reference Guide p.827–828): A to K play an octave from C, Z/X move it between C-2 and C8,
-  C/V change the velocity. Its Computer Keyboard switch (on by default) shows and toggles the mode;
+  C/V change the velocity. Its Computer Keyboard switch (off by default) shows and toggles the mode;
   while on, those keys play instead of running single-key shortcuts (#1209).
 - **Missing:** MIDI output (external synths, MIDI tracks without an instrument), MIDI clock/MTC
   out, loop and merge recording (a MIDI take replaces what it covers; a loop pass piles every

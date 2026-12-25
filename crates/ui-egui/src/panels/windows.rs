@@ -343,9 +343,10 @@ pub(crate) use soundcraft_playback::midi::KEYBOARD_PORT;
 const STEP_TICKS: i64 = soundcraft_time::TICKS_PER_QUARTER / 2;
 
 /// Step input: add `pitch` at the insertion point (relative to the clip) of the selected MIDI clip.
-/// Not during a record pass: that records what is played. Returns whether a note was added.
+/// Not while the transport runs: a record pass records what is played, and during playback a key only
+/// plays along. Returns whether a note was added.
 pub(crate) fn step_add(app: &mut SoundApp, pitch: u8) -> bool {
-    if app.engine.transport.recording {
+    if app.engine.transport.recording || app.engine.transport.playing {
         return false;
     }
     let Some(cid) = crate::midi_editor::target_clip(app) else { return false };
@@ -357,11 +358,11 @@ pub(crate) fn step_add(app: &mut SoundApp, pitch: u8) -> bool {
         .is_ok()
 }
 
-/// Step input: move the insertion point on by one step, after [`step_add`]. Not during a record
-/// pass: a key that step-entered before the pass started may come up during it, and the transport
-/// must not jump then.
+/// Step input: move the insertion point on by one step, after [`step_add`]. Not while the transport
+/// runs: a key that step-entered before Play or Record may come up after it, and the transport must
+/// not jump then.
 pub(crate) fn step_advance(app: &mut SoundApp) {
-    if app.engine.transport.recording {
+    if app.engine.transport.recording || app.engine.transport.playing {
         return;
     }
     let s = app.engine.session();
@@ -402,6 +403,11 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
     let quick_id = held_id.with("quick");
     let kept = ctx.data(|d| d.get_temp::<bool>(quick_id)).unwrap_or(false);
     let mut quick = false;
+    // A press the app lost the focus during: its button may come up in another app, so its note ends with the focus and
+    // the rest of the press plays nothing.
+    let cut_id = held_id.with("cut");
+    let mut cut = ctx.data(|d| d.get_temp::<bool>(cut_id)).unwrap_or(false)
+        || held.is_some() && ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(false)));
     keys::update(app, ctx);
     let typed = keys::held_notes(ctx);
     win(ctx, &mut open, "MIDI Keyboard", vec2(640.0, 150.0), |ui| {
@@ -459,11 +465,13 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
         }
         let under = resp.interact_pointer_pos().and_then(|q| keyboard_key_at(&rects, q));
         let down = resp.is_pointer_button_down_on();
-        let mut now = if down { under } else { None };
+        let clicked = resp.clicked() && !cut;
+        let mut now = if down && !cut { under } else { None };
+        cut &= down;
         // A press and release within one pass (a quick click on a slow frame) is a click with the
         // button already up: play the key until the next pass lets it go. A quick click or a
         // press on the next pass replaces the kept note (or plays the same key again).
-        if now.is_none() && (held.is_none() || kept) && resp.clicked() {
+        if now.is_none() && (held.is_none() || kept) && clicked {
             now = under;
             quick = now.is_some();
             ui.ctx().request_repaint();
@@ -479,7 +487,7 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
             held = now;
         }
         // Step input: a click adds the note at the insertion point and moves on.
-        if resp.clicked()
+        if clicked
             && let Some(p) = under
             && step_add(app, p)
         {
@@ -487,7 +495,7 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
         }
         ui.label(
             egui::RichText::new(crate::localization::text(
-                "Click and hold keys, or type them with Computer Keyboard on, to play the record-enabled or monitored instruments; outside a record pass, a key also step-enters the note into the selected MIDI clip at the insertion point.",
+                "Click and hold keys, or type them with Computer Keyboard on, to play the record-enabled or monitored instruments; while stopped, a key also step-enters the note into the selected MIDI clip at the insertion point.",
             ))
             .small(),
         );
@@ -498,6 +506,7 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
     ctx.data_mut(|d| {
         d.insert_temp(held_id, held);
         d.insert_temp(quick_id, quick);
+        d.insert_temp(cut_id, cut);
     });
     app.ui.show_midi_keyboard = open;
     if !keys::active(app) {

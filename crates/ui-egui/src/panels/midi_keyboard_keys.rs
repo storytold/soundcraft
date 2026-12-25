@@ -64,10 +64,16 @@ pub(crate) fn active(app: &SoundApp) -> bool {
     app.ui.show_midi_keyboard && app.ui.midi_keyboard_computer_keys
 }
 
-/// Whether the MIDI Keyboard window takes this key press instead of a shortcut. Keys with a
-/// modifier (Shift+K, Cmd+Z) and keys it does not use (Space, Return) still run their shortcuts.
-pub(crate) fn takes(app: &SoundApp, key: Key, physical: Option<Key>, mods: Modifiers) -> bool {
-    active(app) && mods.is_none() && is_mapped(position(key, physical))
+/// Whether the computer keys play now: they are on, and no widget or dialog has the keyboard.
+pub(crate) fn listening(app: &SoundApp, ctx: &egui::Context) -> bool {
+    active(app) && !crate::framework::widget_has_keyboard(ctx) && !crate::shortcuts::dialog_open(app)
+}
+
+/// Whether the MIDI Keyboard window, while it is [`listening`], takes this key press instead of a
+/// shortcut. Keys with a modifier (Shift+K, Cmd+Z) and keys it does not use (Space, Return) still
+/// run their shortcuts.
+pub(crate) fn takes(key: Key, physical: Option<Key>, mods: Modifiers) -> bool {
+    mods.is_none() && is_mapped(position(key, physical))
 }
 
 /// The lowest note of the octave the computer keys play.
@@ -104,7 +110,7 @@ pub(crate) fn release(app: &mut SoundApp, ctx: &egui::Context) {
 /// Play this pass's key presses and releases. Runs every pass, open or not, so a held note always
 /// ends.
 pub(crate) fn update(app: &mut SoundApp, ctx: &egui::Context) {
-    let listening = active(app) && !crate::framework::widget_has_keyboard(ctx) && !crate::shortcuts::dialog_open(app);
+    let listening = listening(app, ctx);
     // Losing focus ends the held notes: their keys may come up in another app. Keys still play
     // while unfocused, as shortcuts do, so a script's `ui.key` plays too.
     if !listening || !ctx.input(|i| i.focused) {

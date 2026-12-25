@@ -2,7 +2,7 @@
 //! p.827–828): A plays C and T plays F#/Gb, Z/X move the octave and C/V the velocity. While its
 //! Computer Keyboard switch is on, those keys play instead of running shortcuts; a note ends when
 //! its key comes up, when the switch goes off, when the window closes and when the app loses focus.
-use egui::{Event, Key, Modifiers, vec2};
+use egui::{Event, Key, Modifiers, accesskit::Role, vec2};
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
@@ -13,11 +13,12 @@ use soundcraft_ui_egui::{Services, SoundApp};
 
 type AppHarness = Harness<'static, SoundApp>;
 
-/// The app with no MIDI device and the MIDI Keyboard window open.
+/// The app with no MIDI device and the MIDI Keyboard window open, its Computer Keyboard switch on.
 fn harness() -> AppHarness {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), Vec::new()));
     app.ui.show_midi_keyboard = true;
+    app.ui.midi_keyboard_computer_keys = true;
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -344,6 +345,7 @@ fn hiding_the_app_ends_a_pitch_held_by_a_computer_key_and_a_click_once() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), Vec::new()));
     app.ui.show_midi_keyboard = true;
+    app.ui.midi_keyboard_computer_keys = true;
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
@@ -367,4 +369,109 @@ fn hiding_the_app_ends_a_pitch_held_by_a_computer_key_and_a_click_once() {
     let (after, status, note, _) = last(&h);
     assert_eq!((status, note), (0x80, a), "hiding ends the note");
     assert_eq!(after - before, 1, "with one note-off");
+}
+
+/// The session view has the keyboard focus here, as in the app after a click in the tracks: the computer keys still
+/// play, and X with everything selected in Commands Keyboard Focus cuts nothing.
+#[test]
+fn computer_keys_play_while_the_session_view_has_the_focus() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), Vec::new()));
+    app.ui.show_midi_keyboard = true;
+    app.ui.midi_keyboard_computer_keys = true;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    assert!(h.ctx.memory(|m| m.focused()).is_some(), "the session view has the focus");
+    let app = h.state_mut();
+    app.run("options.keyboard_focus", json!({"focus": "commands"})).unwrap();
+    app.run("edit.select_all", json!({})).unwrap();
+    let clips = |h: &AppHarness| h.state().engine.session().tracks.iter().map(|t| t.clips().len()).sum::<usize>();
+    let before = clips(&h);
+    tap(&mut h, Key::A);
+    assert_eq!(last(&h).0, 2, "A plays");
+    tap(&mut h, Key::X);
+    assert_eq!(clips(&h), before, "X moves the octave and leaves the clips alone");
+}
+
+/// Playing along: during playback a computer key only plays. It adds no note to the clip on the
+/// selected track and leaves the running playhead alone.
+#[test]
+fn a_computer_key_during_playback_only_plays() {
+    let mut h = harness();
+    let track = h.state_mut().run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].clone();
+    let clip = h.state_mut().run("midi.new_clip", json!({"track": track, "start": 0, "end": 96_000})).unwrap()["clip"].clone();
+    h.state_mut().run("edit.select", json!({"tracks": [track], "start": 0, "end": 0})).unwrap();
+    h.state_mut().run("transport.play", json!({"from": 480_000})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().engine.transport.playing && h.state().engine.transport.position >= 480_000);
+    tap(&mut h, Key::A);
+    assert_eq!(last(&h).0, 2, "the key played");
+    let position = h.state().engine.transport.position;
+    let notes = h.state_mut().run("midi.notes", json!({"clip": clip})).unwrap()["notes"].as_array().map_or(0, Vec::len);
+    assert!(position >= 480_000 && notes == 0, "the playhead is at {position}, the clip has {notes} new note(s)");
+}
+
+/// Opening the window only to look at it changes no shortcut: the keys play once the Computer Keyboard switch is
+/// switched on.
+#[test]
+fn the_window_leaves_the_shortcuts_alone_until_the_switch_is_on() {
+    let mut h = harness();
+    h.state_mut().ui = soundcraft_ui_egui::UiState { show_midi_keyboard: true, ..Default::default() };
+    h.run_steps(2);
+    let zoom = |h: &AppHarness| h.state().engine.session().edit.zoom.samples_per_px;
+    let before = zoom(&h);
+    tap(&mut h, Key::T);
+    assert!(zoom(&h) < before, "T zooms in");
+    assert_eq!(last(&h).0, 0, "and plays nothing");
+    h.get_by_label("Computer Keyboard").click();
+    h.run_steps(2);
+    let before = zoom(&h);
+    tap(&mut h, Key::T);
+    assert_eq!((zoom(&h), last(&h).0), (before, 2), "switched on, T plays instead");
+}
+
+/// Typing in a text field writes letters and plays nothing, and a note held when a field takes the keyboard ends.
+#[test]
+fn typing_in_a_text_field_plays_nothing() {
+    let mut h = harness();
+    down(&mut h, Key::A);
+    let (_, _, a, _) = last(&h);
+    h.get_by_role_and_label(Role::TextInput, "Find clips").focus();
+    h.run_steps(2);
+    assert_eq!(last(&h), (2, 0x80, a, 0), "the field taking the keyboard lets go");
+    up(&mut h, Key::A);
+    let octave = h.state().ui.midi_keyboard_octave;
+    for (k, text) in [(Key::A, "a"), (Key::S, "s"), (Key::Z, "z"), (Key::V, "v")] {
+        h.event(Event::Text(text.into()));
+        tap(&mut h, k);
+    }
+    assert_eq!(h.get_by_role_and_label(Role::TextInput, "Find clips").value().as_deref(), Some("aszv"));
+    assert_eq!((last(&h).0, h.state().ui.midi_keyboard_octave), (2, octave), "nothing played, the octave stayed");
+}
+
+/// A key of the window held with the mouse ends when the app loses focus, since the button may come up in another app,
+/// and the button coming up afterwards plays nothing more.
+#[test]
+fn a_clicked_key_ends_when_the_app_loses_focus() {
+    let mut h = harness();
+    let at = white_key(&h, 7.0);
+    h.event(Event::PointerMoved(at));
+    h.run_steps(1);
+    pointer(&mut h, at, true);
+    let (sent, status, note, _) = last(&h);
+    assert_eq!(status, 0x90, "held");
+    h.event(Event::WindowFocused(false));
+    h.input_mut().focused = false;
+    h.run_steps(3);
+    assert_eq!(last(&h), (sent + 1, 0x80, note, 0), "losing focus lets go, once");
+    h.input_mut().focused = true;
+    pointer(&mut h, at, false);
+    assert_eq!(last(&h).0, sent + 1, "the button coming up plays nothing more");
 }
