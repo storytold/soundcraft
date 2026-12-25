@@ -2093,6 +2093,45 @@ mod tests {
         let strict = std::env::var_os("SOUNDCRAFT_AU_REQUIRE_EVIDENCE").is_some();
         assert!(!strict || unverified.is_empty(), "SOUNDCRAFT_AU_REQUIRE_EVIDENCE is set and checks were left unverified: {unverified:?}");
     }
+
+    /// AUNewPitch has a layout on both buses and takes any channel count, which the matrix reverb
+    /// doesn't: the clear alone removes a stereo layout, `configure` makes that call, and no layout
+    /// is left at a wider format.
+    #[test]
+    fn a_stereo_layout_goes_from_both_buses_before_a_wider_format() {
+        use channel_layout::{BusLayout::*, TAG_MONO, TAG_STEREO};
+        const BUSES: [u32; 2] = [SCOPE_INPUT, SCOPE_OUTPUT];
+        let code = |s: &[u8; 4]| u32::from_be_bytes(*s);
+        let mut unit = Instance::new(code(b"aufx"), code(b"nutp"), code(b"appl"), true).expect("AUNewPitch ships with macOS");
+        let both = |u: &Instance| BUSES.map(|bus| u.channel_layout(bus));
+        let (mono, stereo) = (Ok(Layout { tag: TAG_MONO, channels: 1 }), Ok(Layout { tag: TAG_STEREO, channels: 2 }));
+        assert_eq!(BUSES.map(|bus| unit.format(bus, 48_000.0, 2)), [0; 2]);
+        assert_eq!(BUSES.map(|bus| unit.set_channel_layout(bus, 2)), [true; 2]);
+        assert_eq!(both(&unit), [stereo; 2]);
+        assert_eq!(BUSES.map(|bus| unit.clear_channel_layout(bus)), [ClearOutcome::Cleared; 2]);
+        assert_eq!(both(&unit), [Ok(Empty); 2], "gone by the clear alone, the format is still stereo");
+
+        // `kAudioChannelLayoutTag_Quadraphonic`. Setting the same format again would keep it.
+        let quad = AudioChannelLayout::from_tag((108 << 16) | 4);
+        let set_quad = |bus| {
+            let (layout, size) = ((&quad as *const AudioChannelLayout).cast(), TAG_LAYOUT_SIZE as u32);
+            // SAFETY: as in `set_channel_layout`: a live layout named by its tag, which the unit copies.
+            unsafe { AudioUnitSetProperty(unit.unit, PROP_AUDIO_CHANNEL_LAYOUT, bus, 0, layout, size) }
+        };
+        assert_eq!(BUSES.map(|bus| unit.format(bus, 48_000.0, 4)), [0; 2]);
+        assert_eq!(BUSES.map(set_quad), [0; 2]);
+        assert_eq!(unit.configure(48_000.0, 512, 4), Ok(4));
+        assert_eq!(both(&unit), [Ok(Empty); 2], "`configure` clears before it sets a format");
+
+        for wide in [4, 6, 8] {
+            assert_eq!(unit.configure(48_000.0, 512, 2), Ok(2));
+            assert_eq!(both(&unit), [stereo; 2]);
+            assert_eq!(unit.configure(48_000.0, 512, wide), Ok(wide));
+            assert_eq!(both(&unit), [Ok(Empty); 2], "no layout is left at {wide} channels");
+        }
+        assert_eq!(unit.configure(48_000.0, 512, 1), Ok(1));
+        assert_eq!(both(&unit), [mono; 2]);
+    }
 }
 
 #[cfg(test)]
