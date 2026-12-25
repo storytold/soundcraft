@@ -17,6 +17,7 @@ mod automation;
 mod clips;
 mod drag;
 pub(crate) mod file_drop;
+mod folder_block;
 mod gain_line;
 mod header;
 mod input;
@@ -42,6 +43,7 @@ pub use drag::ClipDrag;
 use drag::drive_drag;
 #[cfg(test)]
 use drag::fade_drag_range;
+pub use folder_block::BlockDrag;
 pub(crate) use header::arrow;
 #[cfg(test)]
 use header::{header_column, header_selector};
@@ -57,8 +59,8 @@ pub use layout::{
 };
 use overlay::overlay;
 pub(crate) use overlay::playhead_colour;
-pub(crate) use rulers::DEFAULT_MARKER_COLOR;
 pub use rulers::ruler_height;
+pub(crate) use rulers::{DEFAULT_MARKER_COLOR, marker_has_keyboard};
 #[cfg(test)]
 use rulers::{arrow_half, selection_marker_colour, selection_markers};
 use rulers::{column_titles, draw_rulers, views_button};

@@ -189,6 +189,10 @@ pub struct Tokens {
     pub auto_write: Color32,
     pub auto_touch: Color32,
     pub auto_latch: Color32,
+    /// Write, Touch and Latch while the pointer is on their selector, whose face is lighter then.
+    pub auto_write_hover: Color32,
+    pub auto_touch_hover: Color32,
+    pub auto_latch_hover: Color32,
     pub meter_green: Color32,
     pub meter_yellow: Color32,
     pub meter_red: Color32,
@@ -614,6 +618,15 @@ impl Tokens {
         bg.lerp_to_gamma(ink, hi)
     }
 
+    /// The text of an error message on a window: the meter red, mixed toward the text colour just
+    /// enough to read at 4.5:1 on `panel_bg2`.
+    pub(crate) fn error_ink(&self) -> Color32 {
+        (0..=20u8)
+            .map(|i| self.meter_red.lerp_to_gamma(self.text, f32::from(i) / 20.0))
+            .find(|c| contrast_ratio(*c, self.panel_bg2) >= 4.5)
+            .unwrap_or(self.text)
+    }
+
     /// The scroll gutter beside the Tracks and Groups lists: a step off the panel, toward the dim text.
     pub fn list_gutter(&self) -> Color32 {
         self.panel_bg.lerp_to_gamma(self.text_dim, 0.15)
@@ -683,6 +696,9 @@ impl Tokens {
         auto_write: Color32::from_rgb(255, 150, 138),
         auto_touch: Color32::from_rgb(230, 170, 50),
         auto_latch: Color32::from_rgb(190, 160, 242),
+        auto_write_hover: Color32::from_rgb(255, 172, 162),
+        auto_touch_hover: Color32::from_rgb(240, 188, 84),
+        auto_latch_hover: Color32::from_rgb(206, 182, 248),
         meter_green: Color32::from_rgb(60, 200, 80),
         meter_yellow: Color32::from_rgb(230, 210, 60),
         meter_red: Color32::from_rgb(230, 50, 40),
@@ -808,6 +824,9 @@ impl Tokens {
         auto_write: Color32::from_rgb(160, 30, 26),
         auto_touch: Color32::from_rgb(116, 72, 0),
         auto_latch: Color32::from_rgb(98, 62, 150),
+        auto_write_hover: Color32::from_rgb(160, 30, 26),
+        auto_touch_hover: Color32::from_rgb(116, 72, 0),
+        auto_latch_hover: Color32::from_rgb(98, 62, 150),
         meter_green: Color32::from_rgb(36, 160, 58),
         meter_yellow: Color32::from_rgb(190, 162, 20),
         meter_red: Color32::from_rgb(195, 42, 35),
@@ -1394,6 +1413,13 @@ mod tests {
         drop(app);
         // Other tests compete for the lock too, and some hold it for seconds: allow for a queue.
         assert!(rx.recv_timeout(std::time::Duration::from_secs(120)).is_ok(), "the palette lock must be released when every holder drops it");
+    }
+
+    #[test]
+    fn error_text_reads_on_a_window_in_both_palettes() {
+        for t in [Tokens::DARK, Tokens::LIGHT] {
+            assert!(contrast_ratio(t.error_ink(), t.panel_bg2) >= 4.5, "{:?}", t.error_ink());
+        }
     }
 
     #[test]
@@ -2023,6 +2049,9 @@ mod tests {
             for mode in [t.auto_read, t.auto_write, t.auto_touch, t.auto_latch] {
                 pairs.extend([("an automation mode in Edit", mode, slot), ("an automation mode in Mix", mode, t.button)]);
             }
+            for mode in [t.auto_read, t.auto_write_hover, t.auto_touch_hover, t.auto_latch_hover] {
+                pairs.push(("an automation mode under the pointer", mode, t.button_hi));
+            }
             for lit in [t.solo, t.mute, t.input, t.accent] {
                 pairs.push(("a lit key", t.text_on(lit), lit));
             }
@@ -2058,6 +2087,30 @@ mod tests {
             let ratio = contrast_ratio(t.on_selection, composite(t.accent, t.panel_bg));
             assert!(ratio >= 4.5, "{mode:?} {accent}: {ratio:.2} to 1");
         }
+    }
+
+    /// A lit "a-z" or "PRE" key is filled with the accent, and a see-through one shows the panel behind it.
+    #[test]
+    fn a_lit_keys_letters_read_on_a_translucent_accent() {
+        let _palette = lock_test_palette();
+        for (light, mode) in [(false, Mode::Dark), (true, Mode::Light)] {
+            for accent in ["#3e74b440", "#3e74b480", "#fadc3c80", "#000000a0", "#ffffff60"] {
+                let mut look = crate::look::CustomLook::default();
+                look.set(mode, ColorToken::AccentSolid, crate::look::parse_color(accent));
+                set_custom_look(&look);
+                let shapes = painted(light, |ui| {
+                    crate::widgets::text_toggle(ui, egui::vec2(24.0, 16.0), "a-z", true, Tokens::current().accent, "Focus");
+                });
+                let t = Tokens::current();
+                let ink = shapes.iter().find_map(|s| if let egui::Shape::Text(s) = s { Some(s.fallback_color) } else { None });
+                let fill = composite(t.accent, t.panel_bg);
+                let ratio = contrast_ratio(ink.expect("the key's letters"), fill);
+                let best = [t.text, t.text_dark, t.mode_on_text].map(|c| contrast_ratio(c, fill)).into_iter().fold(0.0, f32::max);
+                set_custom_look(&crate::look::CustomLook::default());
+                assert!(ratio >= best, "{mode:?} {accent}: {ratio:.2} to 1, and {best:.2} is possible");
+            }
+        }
+        apply(&egui::Context::default(), false);
     }
 
     /// Selected rows in a window show the accent over the window's fill, not the panel's. With the two far apart no ink

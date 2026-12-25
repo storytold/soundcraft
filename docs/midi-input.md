@@ -97,6 +97,14 @@ this. An audio callback that runs late takes what arrived meanwhile as that much
 place it up to its lateness early, but never before what was played ahead of it: the take keeps the
 order things were played in.
 
+While the pass records, each of those tracks shows a record clip that grows with the playhead,
+with the notes played so far drawn in it as the take will hold them; a key still held reaches the
+playhead. In Loop Record, or when recording starts while a loop plays, the clip runs from where
+recording started (or from the start of the loop after a pre-roll) to the playhead in the first
+round and covers the whole loop once it has gone round, with the notes of every round. With Input
+Quantize on, the notes show where they were played and go to the grid when the pass ends. In Blocks view the clip is drawn without its notes, as other
+clips are there; another track view shows them. Nothing is in the session until the pass stops.
+
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
 recordings. Choose **All** to record every recordable kind, **Only** to record only the checked
 kinds, or **All Except** to record every recordable kind except those checked. The choice is saved
@@ -115,10 +123,14 @@ next one starts. Notes of one pitch that sounded together may still share a line
 Operations › Restore Performance…** puts the notes of the take back as they were played; do that
 before you trim or split the clip or record over part of it. As with any clip that keeps its
 performance, Duplicate and Repeat refuse a selection that covers only part of it, and Heal Separation
-doesn't join its pieces again. Input Quantize has no window yet
-([#1818](https://github.com/storytold/soundcraft/issues/1818)): switch it on with
-`event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. It is saved
-with the session, and a change during recording applies to the next pass.
+doesn't join its pieces again.
+
+Switch it with the **Input Quantize** key in the Edit toolbar. The grid under the key opens the
+settings: Grid, Strength and Swing. Where the window is too narrow for the key it only shows while
+Input Quantize is on, after the transport buttons; **Event › MIDI Operations › Input Quantize…** opens the same settings
+anywhere. Scripts and agents use
+`event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. The settings
+are saved with the session, and a change during recording applies to the next pass.
 
 ## If something is lost
 

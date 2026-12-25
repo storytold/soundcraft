@@ -161,11 +161,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 state.report = Some(v);
                 state.open = false;
                 let offline = offline(state.report.as_ref()).len();
-                app.ui.status = if offline > 0 {
+                app.ui.say(if offline > 0 {
                     crate::localized_format!("AAF imported, with {n} recording(s) offline.", n = offline)
                 } else {
                     "AAF imported as new editable tracks. Save the session to collect copied media.".into()
-                };
+                });
             }
             Err(e) => state.error = Some(e),
         }
