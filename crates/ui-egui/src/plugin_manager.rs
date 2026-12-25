@@ -203,6 +203,8 @@ pub struct PluginManager {
     opening: bool,
     /// Put the keyboard in the search field when the window is next drawn.
     focus_search: bool,
+    /// Opened on request while docked behind another tab: the dock brings it to the front once.
+    pub(crate) reveal: bool,
     saved: bool,
     /// A folder typed in, where the app has no folder picker.
     folder: String,
@@ -237,7 +239,13 @@ impl PluginManager {
     /// The window was opened: read everything afresh.
     pub fn opened(&mut self) {
         self.reopened();
+        self.come_forward();
+    }
+
+    /// Asked for while it is open already: to the front, with the keyboard in the search. What it shows stays.
+    pub(crate) fn come_forward(&mut self) {
         self.focus_search = true;
+        self.reveal = true;
     }
 
     /// The window was put back by docking: read everything afresh, as an opening does (the new markers start again
@@ -261,7 +269,7 @@ impl PluginManager {
 
 /// Whether the CLAP and VST3 hosts can scan here: not in the web build, where they are stubs.
 const SCAN_AVAILABLE: bool = !cfg!(target_arch = "wasm32");
-const SCAN_UNAVAILABLE: &str = "Scanning for CLAP and VST3 plugins isn't available in this version of SoundCraft.";
+pub(crate) const SCAN_UNAVAILABLE: &str = "Scanning for CLAP and VST3 plugins isn't available in this version of SoundCraft.";
 
 /// The search field's id.
 pub fn search_id() -> egui::Id {
