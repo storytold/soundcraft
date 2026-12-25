@@ -412,17 +412,11 @@ impl Player {
     /// Input width at the selected rate without opening a recording stream: the width the
     /// recorder would open, for the routing menus.
     pub fn input_channels(&self, cfg: &AudioConfig) -> usize {
-        #[cfg(not(target_os = "freebsd"))]
-        return devices::candidates(cfg, false)
+        devices::candidates(cfg, false)
             .0
             .into_iter()
             .find_map(|device| record::input_config(&device, cfg).ok())
-            .map_or(0, |config| usize::from(config.channels()));
-        #[cfg(target_os = "freebsd")]
-        {
-            let _ = cfg;
-            0
-        }
+            .map_or(0, |config| usize::from(config.channels()))
     }
 
     /// How much of each device callback's time the render takes, and how many were late
