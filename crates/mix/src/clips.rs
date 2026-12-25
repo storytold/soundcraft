@@ -10,7 +10,19 @@ pub(crate) struct ClipFx {
     gain_db: f32,
     sr: f32,
     ch: usize,
+    /// Where on the timeline the clip's audio goes on: up to here the modules have heard it. None
+    /// after a reset.
+    fed: Option<Samples>,
+    /// Where the clip lay when it was read last.
+    place: Option<Range>,
 }
+
+/// The longest a clip's effects can read ahead ([`ClipFx::render`]), in seconds: the top of the
+/// compressor's Lookahead.
+const MAX_LOOKAHEAD_SECONDS: f64 = 0.010;
+
+/// How much of the audio before a block the EQ hears again when it has heard past that block, in seconds.
+const EQ_SETTLE_SECONDS: f64 = 0.1;
 
 /// Clip-effect parameters of a clip, or None when it has none or they are bypassed.
 pub(crate) fn clip_fx_params(s: &Session, clip: u64) -> Option<impl Iterator<Item = (&str, f32)> + Clone> {
@@ -32,6 +44,13 @@ pub(crate) fn stored_clip_fx_params(s: &Session, clip: u64) -> Option<impl Itera
         .peekable();
     params.peek()?;
     Some(params)
+}
+
+/// Whether `clip` starts so soon after `end` that its effects, if it has any, may have to read it
+/// now ([`ClipFx::lookahead`] says how far they do).
+pub(crate) fn within_lookahead(s: &Session, clip: &Clip, end: Samples) -> bool {
+    let ahead = s.sample_rate.samples(MAX_LOOKAHEAD_SECONDS).saturating_add(1);
+    clip.start >= end && clip.start.saturating_sub(end) <= ahead
 }
 
 /// A short key formatted on the stack: lookups made on the audio thread must not allocate.
@@ -65,10 +84,11 @@ impl std::fmt::Write for Key {
 
 impl ClipFx {
     pub(crate) fn new(sr: f32, ch: usize) -> ClipFx {
-        ClipFx { eq: None, comp: None, gain_db: 0.0, sr, ch }
+        ClipFx { eq: None, comp: None, gain_db: 0.0, sr, ch, fed: None, place: None }
     }
     /// Clear filter, detector and lookahead history (transport stop / locate).
     pub(crate) fn reset(&mut self) {
+        (self.fed, self.place) = (None, None);
         for p in self.eq.iter_mut().chain(self.comp.iter_mut()) {
             p.reset();
         }
@@ -126,6 +146,55 @@ impl ClipFx {
     pub(crate) fn has_smoothed_modules(&self) -> bool {
         self.eq.is_some() || self.comp.is_some()
     }
+    /// How many samples ahead of what they put out the modules need the clip's audio.
+    pub(crate) fn lookahead(&self) -> Samples {
+        self.comp.as_ref().map_or(0, |c| c.latency() as Samples)
+    }
+    /// Put the `frames` of `clip` from `pos` into `buf` (replacing what it holds), through the
+    /// effects. The clip is read ahead by the compressor's lookahead, so it is heard where it
+    /// lies on the timeline, from its first sample to its last.
+    pub(crate) fn render(&mut self, s: &Session, clip: &Clip, pos: Samples, frames: usize, buf: &mut [Vec<f32>]) {
+        let ahead = pos.saturating_add(self.lookahead());
+        // At a start, after a jump and when Lookahead was changed the modules haven't heard all that
+        // comes before `ahead` yet.
+        let mut at = self.fed.filter(|fed| (pos..=ahead).contains(fed)).unwrap_or(pos);
+        // With a shorter Lookahead than before they have heard more, and of a clip that ends or starts elsewhere now
+        // what isn't there any more. The EQ would carry that into what comes earlier, so it starts over a little
+        // before `pos`. The compressor keeps its gain reduction.
+        let read = Range { start: pos, end: self.fed.unwrap_or(pos) };
+        let edited = self.place.replace(clip.range()).is_some_and(|before| before.intersect(&read) != clip.range().intersect(&read));
+        let max = s.sample_rate.samples(MAX_LOOKAHEAD_SECONDS).saturating_add(1);
+        if self.fed.is_some_and(|fed| fed > pos && fed.saturating_sub(pos) <= max && (edited || fed > ahead)) {
+            at = pos;
+            if let Some(eq) = &mut self.eq {
+                eq.reset();
+                at = pos.saturating_sub(s.sample_rate.samples(EQ_SETTLE_SECONDS));
+            }
+        }
+        while at < ahead {
+            let until = if at < pos { pos } else { ahead };
+            let n = buf.first().map_or(0, Vec::len).min(usize::try_from(until - at).unwrap_or(0));
+            if n == 0 {
+                break;
+            }
+            if at < pos {
+                render_silenced(s, clip, at, n, buf, false);
+                if let Some(eq) = &mut self.eq {
+                    eq.process(buf, n);
+                }
+            } else {
+                self.feed(s, clip, at, n, buf, false);
+            }
+            at = at.saturating_add(n as i64);
+        }
+        // One read-ahead slot a block, and like a playing clip: also one about to start needs its audio now.
+        self.feed(s, clip, ahead, frames, buf, true);
+        self.fed = Some(ahead.saturating_add(frames as i64));
+    }
+    fn feed(&mut self, s: &Session, clip: &Clip, at: Samples, frames: usize, buf: &mut [Vec<f32>], hint: bool) {
+        render_silenced(s, clip, at, frames, buf, hint);
+        self.process(buf, frames);
+    }
     pub(crate) fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         if let Some(eq) = &mut self.eq {
             eq.process(io, frames);
@@ -143,6 +212,19 @@ impl ClipFx {
 }
 
 pub(crate) fn render_clip(s: &Session, clip: &Clip, pos: Samples, frames: usize, buf: &mut [Vec<f32>], _scratch: &mut [f32]) {
+    render_clip_hinted(s, clip, pos, frames, buf, true);
+}
+
+/// [`render_clip_hinted`] into the first `frames` of `buf`, in place of what they hold.
+fn render_silenced(s: &Session, clip: &Clip, pos: Samples, frames: usize, buf: &mut [Vec<f32>], hint: bool) {
+    for c in buf.iter_mut() {
+        c.iter_mut().take(frames).for_each(|x| *x = 0.0);
+    }
+    render_clip_hinted(s, clip, pos, frames, buf, hint);
+}
+
+/// [`render_clip`], asking for read-ahead of a clip that plays from disk only with `hint`.
+fn render_clip_hinted(s: &Session, clip: &Clip, pos: Samples, frames: usize, buf: &mut [Vec<f32>], hint: bool) {
     let ClipContent::Audio { source, offset } = clip.content else { return };
     let block = Range { start: pos, end: pos.saturating_add(frames as i64) };
     let Some(isect) = clip.range().intersect(&block) else { return };
@@ -163,7 +245,7 @@ pub(crate) fn render_clip(s: &Session, clip: &Clip, pos: Samples, frames: usize,
                 span.mix(dst, |x| at(ch % nsrc, x));
             }
         },
-        first,
+        hint.then_some(first),
     );
     if streamed {
         return;

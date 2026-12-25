@@ -1045,13 +1045,18 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
         t.playlist_alt = selected_lane(t.playlist_bg, t.text, mode);
     }
     // Text on the accent has no token the look sets, so on a custom accent it is black or white where SoundCraft's own
-    // colour stops reading.
-    if contrast_ratio(t.on_selection, t.accent) < 4.5 {
-        let ink = |c| contrast_ratio(c, t.accent);
+    // colour stops reading. A see-through accent shows what is behind it: the panel, or the window's own fill, so the
+    // text is measured against the accent over both and has to read on the worse of the two.
+    let fills = [composite(t.accent, t.panel_bg), composite(t.accent, t.panel_bg2)];
+    let ink = |c| fills.iter().map(|&fill| contrast_ratio(c, fill)).fold(f32::INFINITY, f32::min);
+    if ink(t.on_selection) < 4.5 {
         t.on_selection = if ink(Color32::BLACK) > ink(Color32::WHITE) { Color32::BLACK } else { Color32::WHITE };
     }
     if t.accent != table.accent {
-        t.accent_dark = dark_accent(t.accent, if mode == Mode::Light { t.panel_bg } else { Color32::WHITE });
+        // A see-through accent shows the panel behind it. Links are read on panels and, in windows, on raised ones.
+        let accent = composite(t.accent, t.panel_bg);
+        let pages = [t.panel_bg, t.panel_bg2];
+        t.accent_dark = dark_accent(accent, if mode == Mode::Light { &pages } else { &[] });
     }
     let failing = crate::look::failing_pairs(&resolved);
     (t, failing)
@@ -1059,12 +1064,12 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
 
 /// The dark shade of a custom accent, which no theme token carries: about as far below it as SoundCraft's own is, and
 /// further where white text would not read on it (the open tab under the tracks, the copy badge) or it would not read as
-/// a link on `page`.
-fn dark_accent(accent: Color32, page: Color32) -> Color32 {
+/// a link on one of `pages`.
+fn dark_accent(accent: Color32, pages: &[Color32]) -> Color32 {
     let shades = || (30..=100u8).map(|i| accent.lerp_to_gamma(Color32::BLACK, f32::from(i) / 100.0));
     let on_white = |c: &Color32| contrast_ratio(Color32::WHITE, *c) >= 4.5;
-    // On a page picked darker than any link can be, the tab's text still counts.
-    let link = shades().find(|c| on_white(c) && contrast_ratio(page, *c) >= 4.5);
+    // On pages picked darker than any link can be, the tab's text still counts.
+    let link = shades().find(|c| on_white(c) && pages.iter().all(|page| contrast_ratio(*page, *c) >= 4.5));
     link.or_else(|| shades().find(on_white)).unwrap_or(Color32::BLACK)
 }
 
@@ -1457,6 +1462,27 @@ mod tests {
                 assert!(mode == Mode::Dark || link >= 4.5, "{accent:?}: a link must read on the light panels ({link:.2} to 1)");
             }
         }
+    }
+
+    #[test]
+    fn the_open_tab_and_links_read_with_a_see_through_accent_and_picked_windows() {
+        let with = |mode, picks: &[(ColorToken, &str)]| {
+            let mut look = crate::look::CustomLook::default();
+            for (token, color) in picks {
+                look.set(mode, *token, crate::look::parse_color(color));
+            }
+            resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0
+        };
+        for accent in ["#3e74b440", "#fadc3c80", "#ffffff80"] {
+            for mode in [Mode::Dark, Mode::Light] {
+                let t = with(mode, &[(ColorToken::AccentSolid, accent)]);
+                let ratio = contrast_ratio(Color32::WHITE, composite(t.accent_dark, t.panel_bg2));
+                assert!(ratio >= 4.5, "{mode:?} {accent}: white on the open tab is {ratio:.2}");
+            }
+        }
+        let t = with(Mode::Light, &[(ColorToken::AccentSolid, "#00c83c"), (ColorToken::SurfaceRaised, "#a0a0a0")]);
+        let ratio = contrast_ratio(t.accent_dark, t.panel_bg2);
+        assert!(ratio >= 4.5, "a link in a window is {ratio:.2}");
     }
 
     #[test]
@@ -2019,6 +2045,36 @@ mod tests {
                 assert!(ratio >= 4.5, "{mode:?} {accent:?}: {ratio:.2} to 1");
             }
         }
+    }
+
+    /// An accent the picker made see-through: what shows is the accent over the panel.
+    #[test]
+    fn text_on_a_translucent_accent_reads() {
+        for (mode, accent) in [(Mode::Light, "#3e74b440"), (Mode::Light, "#3e74b480"), (Mode::Light, "#fadc3c80"), (Mode::Dark, "#4084c480")] {
+            let mut look = crate::look::CustomLook::default();
+            look.set(mode, ColorToken::AccentSolid, crate::look::parse_color(accent));
+            let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
+            assert!(t.accent.a() < 255, "{mode:?} {accent}: the accent stays see-through");
+            let ratio = contrast_ratio(t.on_selection, composite(t.accent, t.panel_bg));
+            assert!(ratio >= 4.5, "{mode:?} {accent}: {ratio:.2} to 1");
+        }
+    }
+
+    /// Selected rows in a window show the accent over the window's fill, not the panel's. With the two far apart no ink
+    /// reads on both, so the text takes the one that reads better on the worse of them.
+    #[test]
+    fn text_on_a_translucent_accent_reads_on_the_window_fill_too() {
+        let mode = Mode::Light;
+        let mut look = crate::look::CustomLook::default();
+        look.set(mode, ColorToken::AccentSolid, crate::look::parse_color("#b2b2b280"));
+        look.set(mode, ColorToken::SurfacePanel, crate::look::parse_color("#000000"));
+        look.set(mode, ColorToken::SurfaceRaised, crate::look::parse_color("#ffffff"));
+        let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
+        assert_eq!((t.panel_bg, t.panel_bg2), (Color32::BLACK, Color32::WHITE), "the look's surfaces apply");
+        let worst =
+            |ink| [t.panel_bg, t.panel_bg2].map(|behind| contrast_ratio(ink, composite(t.accent, behind))).into_iter().fold(f32::INFINITY, f32::min);
+        assert!(worst(t.on_selection) >= worst(Color32::BLACK).max(worst(Color32::WHITE)), "{:?}", t.on_selection);
+        assert_eq!(t.on_selection, Color32::BLACK, "white reads on the panel but not in a window");
     }
 
     /// The text colour on the accent is close to the panels' own, so the focused field is not outlined in it.
