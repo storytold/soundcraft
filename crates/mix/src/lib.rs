@@ -62,7 +62,7 @@ use soundcraft_model::{
     AutoParam, BusId, ChannelFormat, Clip, ClipContent, Route, Session, SourceAudio, Speaker, SurroundPan, Track, TrackId, TrackKind,
 };
 use soundcraft_time::{Range, Samples, TICKS_PER_QUARTER};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -99,7 +99,7 @@ pub use live_midi::{
     MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input,
 };
 pub use meter::{Late, Loudness, StripMeter};
-pub use midi::{delayed_tick, rtp_delay};
+pub use midi::{delayed_tick, midi_offset, rtp_delay};
 use midi::{sync_impulse, sync_sample};
 pub use offline::{
     MAX_RENDER_SAMPLES, PreFader, RangeRender, fold_down_stereo, render_bus, render_clips, render_one_clip, render_range, render_track_pre_fader,
@@ -117,9 +117,9 @@ pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_kept, open_streamed_mono};
 pub use stream::{
-    OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, StreamedAudio, cue_streams, open_streamed, open_streamed_until, read_failures,
-    read_failures_by_source, read_failures_in, read_failures_since, registry_misses, source_frames, source_span, streamed, track_read_failures,
-    whole,
+    OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, STREAM_CACHE_DEFAULT, STREAM_CACHE_MAX, STREAM_CACHE_MIN, StreamedAudio, cue_streams,
+    open_streamed, open_streamed_until, read_failures, read_failures_by_source, read_failures_in, read_failures_since, registry_misses,
+    set_stream_cache_limit, source_frames, source_span, stream_cache_limit, stream_cache_used, streamed, track_read_failures, whole,
 };
 use strip::{
     ArmedInput, Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
@@ -775,6 +775,33 @@ impl MixEngine {
                 strip.clip_fx.retain(|_, fx| fx.channels() == ch);
             }
         }
+    }
+
+    /// The tracks of `s` that are heard over `range` in the main mix, or in `bus` when one is
+    /// named, muted as in the last block played.
+    pub fn tracks_heard(&self, s: &Session, bus: Option<BusId>, range: Range) -> HashSet<TrackId> {
+        let muted = |t: &Track| self.strips.get(&t.id).is_some_and(|strip| strip.muted);
+        routing::tracks_heard_in(s, bus.map_or(Route::Main, Route::Bus), range, muted)
+    }
+
+    /// The plugins of `s` that are out of the signal path since they put out NaN or infinity, each
+    /// as its track and slot (an insert index or [`INSTRUMENT_SLOT`]), in track order. Only those
+    /// that are heard over `range` in the main mix, or in `bus` when one is named.
+    pub fn failed_plugins(&self, s: &Session, bus: Option<BusId>, range: Range) -> Vec<(TrackId, usize)> {
+        let failed = |p: &Option<strip::PluginSlot>| p.as_ref().is_some_and(|p| p.failed);
+        if !self.strips.values().any(|strip| failed(&strip.instrument) || strip.plugins.iter().any(failed)) {
+            return Vec::new();
+        }
+        let heard = self.tracks_heard(s, bus, range);
+        let mut out = Vec::new();
+        for t in s.tracks.iter().filter(|t| heard.contains(&t.id)) {
+            let Some(strip) = self.strips.get(&t.id) else { continue };
+            if failed(&strip.instrument) {
+                out.push((t.id, INSTRUMENT_SLOT));
+            }
+            out.extend(strip.plugins.iter().enumerate().filter(|(_, p)| failed(p)).map(|(i, _)| (t.id, i)));
+        }
+        out
     }
 
     /// Where record-armed tracks hear their input in the block of `frames` at `pos`.

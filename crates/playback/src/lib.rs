@@ -833,6 +833,12 @@ impl Player {
         self.side().generation((track, slot))
     }
 
+    /// Whether this slot's live instance can give its state at all: a plugin without a state
+    /// reader (a CLAP plugin without the state extension) never does, so a failed read says nothing.
+    pub fn reads_state(&self, track: TrackId, slot: usize) -> bool {
+        self.side().states.contains_key(&(track, slot))
+    }
+
     /// Whether this slot's live instance refused its stored state, which saves keep until [`Player::open_editor`].
     pub fn state_refused(&self, track: TrackId, slot: usize) -> bool {
         self.side().refused.contains(&(track, slot))
@@ -1275,7 +1281,7 @@ impl Drop for Player {
         // (CoreAudio's device monitors briefly hold the stream): wait for it, so the receiver is
         // still here. The wasm player renders on this thread and cannot block.
         if had_output && !came_back && cfg!(not(target_arch = "wasm32")) && !drop_returned(&self.returned, RETURN_TIMEOUT) {
-            log::warn!("audio state not handed back in time; its plugins may be released off the main thread");
+            log::warn!("audio state not handed back in time; its plugins are released once it is");
         }
         self.returned.try_iter().for_each(drop);
     }

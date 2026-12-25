@@ -1,7 +1,8 @@
 use super::bundle::save_session_bundle;
 #[cfg(test)]
 use super::import::add_source;
-use super::import::{MAX_IMPORT_SAMPLES, at_rate, relink_videos};
+use super::import::{MAX_IMPORT_SAMPLES, at_rate, relink_videos_saved_to};
+use super::open::{LoadedSession, OpenProgress, weight};
 use super::overviews::Overviews;
 use super::{
     Arc, Engine, EngineError, OsStr, Path, PathBuf, Result, Session, Source, SourceAudio, file_key, read_file, read_session_text, stored_path,
@@ -206,43 +207,77 @@ pub(crate) fn save_session_copy_to(e: &Engine, file: PathBuf) -> Result<usize> {
 /// not fatal).
 pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String>> {
     let path = path.as_ref();
-    open_session_linked(e, path, path)
+    if let Some(opened) = e.open_offered(path) {
+        return opened;
+    }
+    open_session_linked(e, path, path, None)
 }
 
 /// [`open_session`], following the media paths in it as if they were stored in the session file
 /// `links` (crash recovery: the session written beside the autosave, its paths from the original).
-pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path) -> Result<Vec<String>> {
-    let text = read_session_text(path)?;
-    let mut s = Session::from_json(&text).map_err(|err| EngineError::Io(err.to_string()))?;
-    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    let mut missing = Vec::new();
-    let samples: std::collections::HashSet<_> = s.tracks.iter().flat_map(crate::plugin_sources).collect();
-    let mut reader = SourceReader::new(e, s.sample_rate.hz());
+/// `origin` is the session file it is saved to, for the full paths [`followed_from`] takes from it.
+pub(crate) fn open_session_linked(e: &mut Engine, path: &Path, links: &Path, origin: Option<&Path>) -> Result<Vec<String>> {
+    let mut reader = SourceReader::new(e, 0);
     // A recovered session is saved elsewhere, and its autosave folder goes away.
     if path == links {
         reader.overviews = Overviews::of_session(path, e);
     }
+    let loaded = load_session(reader, path, links, origin, &OpenProgress::default())?;
+    Ok(install_session(e, loaded))
+}
+
+/// Read the session at `path` and the audio it names with `reader`, changing nothing.
+pub(super) fn load_session(
+    mut reader: SourceReader,
+    path: &Path,
+    links: &Path,
+    origin: Option<&Path>,
+    progress: &OpenProgress,
+) -> Result<LoadedSession> {
+    let text = read_session_text(path)?;
+    let mut s = Session::from_json(&text).map_err(|err| EngineError::Io(err.to_string()))?;
+    let mut missing = Vec::new();
+    let samples: std::collections::HashSet<_> = s.tracks.iter().flat_map(crate::plugin_sources).collect();
+    reader.rate = s.sample_rate.hz();
+    progress.begin(&s);
     let mut order: Vec<_> = s.sources.iter_mut().collect();
     order.sort_by_key(|x| !samples.contains(&x.id));
     for src in order {
-        match reader.read(src, links, samples.contains(&src.id)) {
+        progress.check()?;
+        let from = followed_from(&src.path, links, origin);
+        match reader.read(src, from, samples.contains(&src.id)) {
             Ok(audio) => {
                 missing.extend(cut_short(src, &audio));
                 s.pool.insert(src.id, audio);
             }
             Err(err) => missing.push(err),
         }
+        progress.read(weight(src));
     }
-    missing.extend(relink_videos(&mut s, links));
-    s.folder = Some(dir);
-    e.replace_session(s);
+    progress.check()?;
+    missing.extend(relink_videos_saved_to(&mut s, links, origin));
+    s.folder = Some(path.parent().map(Path::to_path_buf).unwrap_or_default());
+    Ok(LoadedSession { session: s, path: path.to_path_buf(), missing })
+}
+
+/// Make a session [`load_session`] read the open one. Returns the media that couldn't be loaded.
+pub(super) fn install_session(e: &mut Engine, loaded: LoadedSession) -> Vec<String> {
+    let LoadedSession { session, path, missing } = loaded;
+    e.replace_session(session);
     // Save writes back to `e.path`, which is text: a session at a name that isn't valid Unicode
     // opens as if never saved, rather than saving to a name with replacement characters.
     e.path = path.to_str().map(str::to_owned);
     for m in &missing {
         e.message(format!("missing media: {m}"));
     }
-    Ok(missing)
+    missing
+}
+
+/// The session file to follow the stored path `stored` from: `links`, or `origin` for a full path that
+/// only opens from there. Full paths are followed onto the network share of the session file alone, and
+/// after Undo past a Save As the session being saved to can be on another share than `links`.
+pub(crate) fn followed_from<'a>(stored: &str, links: &'a Path, origin: Option<&'a Path>) -> &'a Path {
+    origin.filter(|o| Path::new(stored).is_absolute() && stored_path(stored, links).is_err() && stored_path(stored, o).is_ok()).unwrap_or(links)
 }
 
 /// Decode one source's audio file at the session rate.
@@ -297,9 +332,12 @@ pub(crate) struct SourceReader {
     rate: u32,
     files: DecodedFiles,
     /// Where the overviews of takes played from disk are kept; `None` builds them each time.
-    overviews: Option<Overviews>,
+    pub(super) overviews: Option<Overviews>,
     #[cfg(any(unix, windows))]
     finder: super::managed::Finder,
+    /// This computer's Media Folders, also where `finder` leaves the search for later.
+    #[cfg(any(unix, windows))]
+    folders: super::managed::Settings,
     /// The verified recordings read so far, by the path and digest saved for them.
     #[cfg(any(unix, windows))]
     recordings: std::collections::HashMap<(String, Option<[u8; 32]>), Vec<(Source, Found)>>,
@@ -318,6 +356,8 @@ impl SourceReader {
             overviews: None,
             #[cfg(any(unix, windows))]
             finder: super::managed::Finder::new(e),
+            #[cfg(any(unix, windows))]
+            folders: e.media_catalog.clone(),
             #[cfg(any(unix, windows))]
             recordings: Default::default(),
         }
@@ -368,6 +408,8 @@ impl SourceReader {
             return Err("unverified MXF recording: scan Media Folders to resolve it".into());
         }
         let why = match &saved {
+            // The session's own audio beside it is used wherever it is; a linked recording was on the drive.
+            Ok(path) if linked(src) && self.folders.left_behind(path) => format!("{}: its drive isn't connected", path.display()),
             Ok(path) => match if unresolved { self.finder.load_candidate(src, path, None, want) } else { load_source(src, path, want) } {
                 Ok(loaded) => {
                     if unresolved && let Some(identity) = &src.media_identity {
@@ -2093,7 +2135,7 @@ mod save_tests {
 
 #[cfg(test)]
 mod open_tests {
-    use super::super::{AudioBuffer, ChannelFormat, Clip, EncodeOptions, Engine, FileFormat, SourceId, TrackKind};
+    use super::super::{AudioBuffer, ChannelFormat, Clip, EncodeOptions, Engine, FileFormat, SourceId, TrackKind, relink_videos};
     use super::*;
     use serde_json::json;
 

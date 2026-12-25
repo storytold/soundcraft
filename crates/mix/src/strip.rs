@@ -1,4 +1,4 @@
-use super::automation::{FaderEnd, Level, apply_gain, fader_ramp, transport_at, volume_level};
+use super::automation::{FaderEnd, Level, apply_gain, fader_ramp, transport_at, trim_level, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
@@ -846,13 +846,7 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
 
 /// Fader gain (volume, trim and VCA automation), read at every sample of the block.
 fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, frames: usize) {
-    // Trim automation (an offset on top of the volume curve).
-    let trim = t
-        .automation
-        .iter()
-        .find(|l| matches!(&l.param, AutoParam::Plugin { slot: u8::MAX, param } if param == "trim"))
-        .filter(|l| !l.points.is_empty())
-        .map_or(Level::Fixed(0.0), |l| Level::Lane(l, 0.0));
+    let trim = trim_level(t);
     // An active VCA master: its fader offsets the member's, and its mute mutes the member.
     let mut vca_level = Level::Fixed(0.0);
     if let Some(vid) = t.mixer.vca
@@ -927,6 +921,10 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
                 && (t.mixer.input_monitor
                     || (t.mixer.record_arm && (live.monitor_only || live.armed_input == ArmedInput::Input) && crate::monitors_armed_input(s))) =>
         {
+            // While playing, its clips are rendered under the input that replaces them, as below.
+            if !live.monitor_only {
+                render_audio_clips(s, t, strip, blk);
+            }
             monitor_input(t, strip, live, frames);
             ends_on_input = true;
         }
@@ -950,8 +948,12 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         }
         // Recording with no punch range, and the option off or no audio input: an armed track is
         // silent, never the take it replaces (as inside a punch); its input is only captured (#42).
-        // The strip is already zeroed.
-        TrackKind::Audio if t.mixer.record_arm && live.armed_input == ArmedInput::Input => {}
+        // Its clips are rendered all the same: recording can stop in any block, and a clip played
+        // from disk is only there at once if its audio was asked for before.
+        TrackKind::Audio if t.mixer.record_arm && live.armed_input == ArmedInput::Input => {
+            render_audio_clips(s, t, strip, blk);
+            silence_span(strip, 0, frames);
+        }
         // Stopped: only a track that plays live MIDI input sounds (and one that just stopped
         // doing so, to release its notes), and one the editor auditions a note on.
         TrackKind::Instrument | TrackKind::Midi

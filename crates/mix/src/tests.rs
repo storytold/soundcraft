@@ -673,6 +673,29 @@ fn fades_shorter_than_a_gain_step_keep_their_length() {
 }
 
 #[test]
+fn short_fades_and_close_gain_points_play_as_drawn() {
+    use soundcraft_model::{Fade, FadeShape};
+    let fades = FadeShape::ALL.into_iter().flat_map(|shape| {
+        [(0, 0.0), (10, 0.0), (100, 0.0), (100, 0.5), (480, 0.0)].map(|(len, curvature)| (Fade { len, shape, curvature }, Vec::new()))
+    });
+    let dip = |at: i64, width: i64| vec![(at, 0.0), (at + width / 2, -40.0), (at + width, 0.0)];
+    let points = [dip(1003, 8), dip(1003, 32), dip(1003, 300), vec![(1003, -6.0), (1003, -20.0), (4000, -3.0)], vec![(4800, -1.0), (0, 0.0)]];
+    for (fade, points) in fades.chain(points.map(|p| (Fade { len: 20, ..Fade::default() }, p))) {
+        let (mut s, t) = session_with_dc(1.0, 4800);
+        let c = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0];
+        (c.fade_in, c.fade_out, c.gain_env) = (fade, fade, points);
+        let clip = c.clone();
+        for block in [1024, 512, 100, 37] {
+            let out = render_range(&s, Range::new(0, 4800), block);
+            for (k, v) in out[0].iter().enumerate() {
+                let drawn = clip.gain_at(k as i64) * std::f32::consts::FRAC_1_SQRT_2;
+                assert!((v - drawn).abs() < 2e-3, "{fade:?} {:?}, block {block}, sample {k}: {v} instead of {drawn}", clip.gain_env);
+            }
+        }
+    }
+}
+
+#[test]
 fn sends_feed_aux_via_bus() {
     let (mut s, t) = session_with_dc(0.5, 4800);
     let bus = s.add_bus("Verb", ChannelFormat::Stereo);
@@ -1475,10 +1498,74 @@ fn nan_from_an_instrument_or_a_master_insert_is_contained() {
     assert_eq!(eng.meters[&b].plugin_failures, PluginFailures::default());
     let m = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
     s.track_mut(m).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.nan"));
+    let failed = |eng: &MixEngine, s: &Session, bus| eng.failed_plugins(s, bus, Range::new(0, 4096));
     eng.adopt(nan(m, 0, 2));
     assert_eq!(render_block(&mut eng, &s, 512), 0.0);
     assert_eq!(eng.meters[&m].plugin_failures, PluginFailures { count: 1, last: 0 });
     assert_eq!(render_block(&mut eng, &s, 1024), only_b);
+    assert_eq!(failed(&eng, &s, None), [(synth, INSTRUMENT_SLOT), (m, 0)]);
+    // Muted, the synth is heard only by a send before its fader.
+    s.track_mut(synth).unwrap().mixer.mute = true;
+    render_block(&mut eng, &s, 1536);
+    assert_eq!(failed(&eng, &s, None), [(m, 0)]);
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    s.track_mut(synth).unwrap().mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+    let send = |s: &mut Session, change: fn(&mut soundcraft_model::SendSlot)| change(s.track_mut(synth).unwrap().mixer.sends[0].as_mut().unwrap());
+    send(&mut s, |x| x.pre_fader = true);
+    render_block(&mut eng, &s, 2048);
+    assert_eq!(failed(&eng, &s, Some(bus)), [], "a new send is all the way down");
+    send(&mut s, |x| x.level_db = 0.0);
+    assert_eq!(failed(&eng, &s, None), [(m, 0)], "nothing plays the bus");
+    assert_eq!(failed(&eng, &s, Some(bus)), [(synth, INSTRUMENT_SLOT)], "the master fader comes after the busses");
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    render_block(&mut eng, &s, 2560);
+    assert_eq!(failed(&eng, &s, None), [(synth, INSTRUMENT_SLOT), (m, 0)]);
+    s.track_mut(aux).unwrap().mixer.volume_db = -144.0;
+    assert_eq!(failed(&eng, &s, None), [(m, 0)], "a fader all the way down");
+    // Its VCA master and trim automation add to it before silence is decided.
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.vca = Some(vca.0);
+    s.track_mut(vca).unwrap().mixer.volume_db = 12.0;
+    let all = [(synth, INSTRUMENT_SLOT), (m, 0)];
+    assert_eq!(failed(&eng, &s, None), all, "the VCA lifts it");
+    for t in [aux, vca] {
+        s.track_mut(t).unwrap().mixer.volume_db = -80.0;
+    }
+    assert_eq!(failed(&eng, &s, None), [(m, 0)], "-160 dB together");
+    let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
+    s.track_mut(aux).unwrap().lane_mut(&trim).points =
+        [(0, 0.0), (100, 30.0), (200, 0.0)].map(|(at, value)| soundcraft_model::AutomationPoint { at, value }).into();
+    assert_eq!(failed(&eng, &s, None), all, "trim lifts it for a while");
+    for (range, heard) in [((200, 4096), &all[1..]), ((0, 40), &all[1..]), ((60, 90), &all[..]), ((110, 4096), &all[..])] {
+        assert_eq!(eng.failed_plugins(&s, None, Range::new(range.0, range.1)), heard, "{range:?}");
+    }
+    s.track_mut(vca).unwrap().inactive = true;
+    s.track_mut(aux).unwrap().lane_mut(&trim).points.clear();
+    assert_eq!(failed(&eng, &s, None), all, "the mixer leaves an inactive VCA out");
+    // A master turned all the way down lets nothing through, and doesn't touch the busses.
+    s.track_mut(m).unwrap().mixer.volume_db = -144.0;
+    assert_eq!((failed(&eng, &s, None), failed(&eng, &s, Some(bus))), (vec![], vec![(synth, INSTRUMENT_SLOT)]));
+    s.track_mut(m).unwrap().mixer.volume_db = 0.0;
+    s.track_mut(vca).unwrap().mixer.volume_db = 0.0;
+    s.track_mut(aux).unwrap().mixer.volume_db = 0.0;
+    s.track_mut(aux).unwrap().mixer.mute = true;
+    render_block(&mut eng, &s, 3072);
+    assert_eq!(failed(&eng, &s, None), [(m, 0)]);
+    // A muted send counts again once a mute lane is read, and not by a lane the mixer skips.
+    let heard = [(synth, INSTRUMENT_SLOT)];
+    send(&mut s, |x| x.mute = true);
+    assert_eq!(failed(&eng, &s, Some(bus)), []);
+    s.track_mut(synth).unwrap().lane_mut(&AutoParam::SendMute(0)).points.push(soundcraft_model::AutomationPoint { at: 0, value: 0.0 });
+    assert_eq!(failed(&eng, &s, Some(bus)), heard);
+    s.busses.iter_mut().find(|b| b.id == bus).unwrap().format = ChannelFormat::Ambisonics(1);
+    assert_eq!(failed(&eng, &s, Some(bus)), [], "the mixer reads no mute lane into an ambisonic bus");
+    s.busses.iter_mut().find(|b| b.id == bus).unwrap().format = ChannelFormat::Stereo;
+    s.track_mut(synth).unwrap().mixer.automation_mode = soundcraft_model::AutomationMode::Off;
+    assert_eq!(failed(&eng, &s, Some(bus)), []);
+    // The mixer plays no send to the main mix.
+    send(&mut s, |x| (x.mute, x.target) = (false, Route::Main));
+    assert_eq!(failed(&eng, &s, None), [(m, 0)]);
 }
 
 #[test]
@@ -3192,6 +3279,34 @@ fn offline_renders_follow_a_latency_reported_after_the_first_block() {
         let out = render(&s);
         assert!(out.iter().flatten().all(|x| x.abs() < 1e-6), "{kind:?}: the tracks line up");
     }
+}
+
+/// A fader that opens only after the range ends doesn't make its track heard in the range, even when another
+/// track's latency makes the render run on past the range's end.
+#[test]
+fn a_fader_that_opens_in_the_latency_flush_is_not_heard() {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    let n = 4096;
+    s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; n]; 2] })));
+    let mut tracks = Vec::new();
+    for _ in 0..2 {
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let cid = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "tone", SourceId(903), 0, 0, n as i64));
+        tracks.push(t);
+    }
+    let (late, shut) = (tracks[0], tracks[1]);
+    s.track_mut(late).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.late"));
+    let point = |at: i64, value: f32| soundcraft_model::AutomationPoint { at, value };
+    s.track_mut(shut).unwrap().lane_mut(&AutoParam::Volume).points = vec![point(0, -144.0), point(n as i64 - 1, -144.0), point(n as i64, 0.0)];
+    let mut r = RangeRender::new(&s, None, Range::new(0, n as i64), 512);
+    r.engine().set_external_instances(true);
+    r.engine().adopt(vec![PreparedInstance { track: late, slot: 0, id: "clap:test.late".into(), ch: 2, plugin: Box::new(LateLatency::new(240)) }]);
+    while r.next_block(&s).is_some() {}
+    assert!(r.rendered().end > n as i64, "the render runs on past the range");
+    let heard = r.tracks_heard(&s);
+    assert!(heard.contains(&late) && !heard.contains(&shut), "{heard:?}");
 }
 
 /// A delay whose length changes while it plays, as `latency` says: like a look-ahead being turned.

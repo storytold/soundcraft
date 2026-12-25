@@ -68,6 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |e, p| engine_settings(e, p, "setup.playback_engine")
         ),
         cmd!(noundo "setup.disk_allocation", "Disk Allocation...", ["Setup"], None, "{path?, track?} — the record folder for the session, or for one track", always, disk_allocation),
+        cmd!(noundo "setup.disk_cache", "Disk Cache", [], None, "{limit_mb?: 128..=65536, or null for the default} — the most memory all files played from disk may keep together; kept for the app, not the session. Returns limit_mb, used_mb and, after a change, saved", always, crate::disk_cache::command),
         cmd!(noundo "setup.peripherals", "Peripherals...", ["Setup"], None, "{settings?: {name: number|bool|string}} — control surface / sync device settings", always, peripherals),
         cmd!(
             "setup.io",
@@ -729,7 +730,11 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
             crate::edit::drop_collapsed_at_rate(&mut pl.clips, from, sr);
             for c in &mut pl.clips {
                 let effects = crate::ClipEffects::of(&other, c.id);
-                c.id = s.new_clip_id();
+                let donor_clip = std::mem::replace(&mut c.id, s.new_clip_id());
+                // The performance that Restore Performance goes back to is kept beside the clip, by its number.
+                if let Some(played) = other.midi_originals.get(&donor_clip.0) {
+                    s.midi_originals.insert(c.id.0, played.clone());
+                }
                 effects.give(s, c.id);
                 if let ClipContent::Audio { source, .. } = &mut c.content
                     && let Some(n) = map.get(&source.0)
