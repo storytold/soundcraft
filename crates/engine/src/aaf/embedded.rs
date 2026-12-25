@@ -10,7 +10,7 @@ use craft_aaf::{
 };
 use level::{Kept, Level, Levels};
 use serde_json::{Value, json};
-use soundcraft_interchange::{HandleReport, Imported, Rational, Report, aaf::mob_urn_from_hex};
+use soundcraft_interchange::{HandleReport, Imported, Rational, Report, aaf::mob_urn_from_hex, note_long_names, shorten_name, shorten_names};
 use soundcraft_model::{
     ChannelFormat, Clip, ClipId, Fade, FadeShape, FileFormat, MAX_COMMENT_CHARS, MAX_NAME_CHARS, MarkerId, MarkerKind, MemoryLocation, Session,
     Source, SourceAudio, SourceId, Track, TrackId, TrackKind,
@@ -418,7 +418,10 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
         }
         return Ok(Analysis::External(c.aaf_mob_id.as_deref().and_then(mob_urn_from_hex)));
     }
-    let s = session(c, &mut opened.warnings)?;
+    let mut s = session(c, &mut opened.warnings)?;
+    // The names the import shortens.
+    let mut long = usize::from(shorten_name(&mut s.name));
+    let mut named = HashSet::new();
     opened.token["composition"] = json!(c.aaf_mob_id);
     // The sources this composition's sound edits use, as the external preview counts them.
     let mut used = HashSet::new();
@@ -435,10 +438,15 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
             used.extend(leaves.iter().copied());
             let channels = leaves.iter().map(|&i| doc.sources[i].channels).max();
             // The checks the import makes, from the file's metadata: no audio is read here.
-            let name = track_name(t);
+            let mut name = track_name(t);
+            let long_name = shorten_name(&mut name);
             match check_track(&opened.preview, s.sample_rate.hz(), t) {
                 Ok(checked) => {
                     lines.add(&checked);
+                    let too_long = |name: &str| name.chars().nth(MAX_NAME_CHARS).is_some();
+                    let clips_named = checked.edits.iter().filter(|edit| too_long(clip_name(&opened.preview, edit))).count();
+                    let sources = checked.edits.iter().map(|edit| edit.leaf.index).filter(|&i| named.insert(i) && too_long(&doc.sources[i].name));
+                    long += usize::from(long_name) + clips_named + sources.count();
                     json!({"index":index,"name":name,"channels":channels,"clips":clips.count(),"importable":true})
                 }
                 Err(e) => {
@@ -465,6 +473,7 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
     }
     approximations(&opened.preview, c.tracks.iter().filter(|t| t.kind == CKind::Sound), &mut opened.warnings);
     lines.warn(&mut opened.warnings);
+    note_long_names(long, &mut opened.warnings);
     omissions(c, true, &mut opened.warnings);
     let format = if matches!(opened.preview, Media::Omf { .. }) { "omf" } else { "aaf" };
     Ok(Analysis::Embedded(
@@ -585,8 +594,10 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
         ));
     }
     // All selected edits and the aggregate pool size are checked; no audio has been read yet.
-    let Builder { session, sources, handles, .. } = builder;
-    let Opened { preview, stamp, .. } = opened;
+    let Builder { mut session, sources, handles, .. } = builder;
+    let Opened { preview, stamp, warnings, .. } = opened;
+    let mut report = Report { warnings, handles };
+    shorten_names(&mut session, &mut report);
     let read_audio: super::Decode = Box::new(move |incoming: &mut Session| {
         for (index, id) in sources {
             let buffer = decode(&preview, index)?;
@@ -596,7 +607,7 @@ pub(super) fn import(token: &Value, params: &Value) -> Result<(Imported, super::
         // the caller then discards the staged audio.
         stamp.check_unchanged()
     });
-    Ok((Imported { session, report: Report { warnings: opened.warnings, handles } }, read_audio))
+    Ok((Imported { session, report }, read_audio))
 }
 
 /// One edit of a sound track that the import supports, as [`check_track`] found it.

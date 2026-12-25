@@ -1,5 +1,5 @@
 //! Track menu commands.
-use super::more_util::{activate_playlist, midi_settings_of_copy};
+use super::more_util::{activate_playlist, midi_settings_of_copy, new_playlist_name};
 use super::{
     CommandSpec, always, bad, bool_or, comments_param, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param,
     tracks_required, validate_automation_target,
@@ -1930,7 +1930,7 @@ fn new_playlist(e: &mut Engine, p: &Value, dup: bool) -> Result<Value> {
             c.id = crate::clip_effects::id_for_copy(s, c.id);
         }
         if let Some(tr) = s.track_mut(*t) {
-            let n = name.clone().unwrap_or_else(|| format!("{}.{:02}", tr.name, tr.playlists.len() + 1));
+            let n = name.clone().unwrap_or_else(|| new_playlist_name(tr));
             tr.playlists.push(Playlist { name: n, clips });
             let last = tr.playlists.len() - 1;
             activate_playlist(s, *t, last);
@@ -2940,5 +2940,26 @@ mod tests {
         });
         assert_eq!(first.0, second.0, "the same number");
         assert_ne!(first.1, second.1, "another instrument");
+    }
+
+    #[test]
+    fn a_new_playlist_never_gets_the_name_of_another_one() {
+        for (add, range) in [
+            ("track.playlist_new", json!({})),
+            ("track.playlist_duplicate", json!({})),
+            ("edit.copy_to_new_playlist", json!({"start": 0, "end": 100})),
+            ("edit.move_to_new_playlist", json!({"start": 0, "end": 100})),
+        ] {
+            let mut e = Engine::default();
+            e.execute("track.new", &json!({"kind": "audio", "name": "A"})).unwrap();
+            for _ in 0..3 {
+                e.execute("track.playlist_new", &json!({})).unwrap();
+            }
+            // With an earlier playlist gone, the count is the number of the last one.
+            e.execute("track.playlist_delete_unused", &json!({"playlists": [{"track": "A", "index": 0}]})).unwrap();
+            e.execute(add, &range).unwrap();
+            let names: Vec<_> = e.session().tracks[0].playlists.iter().map(|p| p.name.clone()).collect();
+            assert_eq!(names.iter().collect::<std::collections::BTreeSet<_>>().len(), 4, "{add}: {names:?}");
+        }
     }
 }

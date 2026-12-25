@@ -1648,6 +1648,50 @@ mod tests {
         assert!(want.len() <= STREAM_CACHE_BLOCKS);
     }
 
+    /// An audio track hears its input instead of its clips while it records without a punch range,
+    /// or while its input is monitored. A clip behind that is read ahead all the same, so it sounds
+    /// from the first sample after a punch-out on the fly.
+    #[test]
+    fn a_clip_behind_a_punch_out_is_read_before_it_is_heard() {
+        // (built anew on each attempt)
+        let silent_after = |armed: bool, option: bool, monitor: bool| {
+            on_audio_thread(move || {
+                let stub = open_streamed_mono(Path::new("take.mxf"), 48_000, 12 * STREAM_BLOCK as u64, |_, n| Ok(vec![0.5; n]), None).unwrap();
+                let st = streamed(&stub).unwrap();
+                let mut s = Session::default();
+                s.pool.insert(SourceId(7), stub);
+                s.edit.click = false;
+                let t = one_clip_tracks(&mut s, &[(0, 0)])[0];
+                s.edit.set_flag(crate::MONITOR_ARMED_INPUT, option);
+                let track = s.track_mut(t).unwrap();
+                track.playlist_mut().unwrap().clips[0].length = block_offset(12);
+                (track.mixer.record_arm, track.mixer.input_monitor) = (armed, monitor);
+                let mut eng = crate::MixEngine::new(48_000.0, 512);
+                let mut out = vec![vec![0.0; 512]; 2];
+                (eng.recording, eng.input) = (armed, vec![vec![0.0; 512]]);
+                let punch_out = block_offset(5);
+                // (again until the block behind the punch-out was read, for as long as a slow disk may take)
+                for _ in 0..500 {
+                    eng.render(&s, punch_out - 512, 512, &mut out);
+                    if st.cached(5).is_some() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let replaced = armed || monitor;
+                assert!(!replaced || out[0].iter().all(|v| *v == 0.0), "the input replaces the clip until then");
+                eng.recording = false;
+                s.track_mut(t).unwrap().mixer.input_monitor = false;
+                eng.render(&s, punch_out, 512, &mut out);
+                out[0].iter().filter(|v| **v == 0.0).count()
+            })
+        };
+        assert_eq!(silent_after(false, false, false), 0, "an unarmed track plays on");
+        for (armed, option, monitor) in [(true, false, false), (true, true, false), (false, false, true)] {
+            assert_eq!(silent_after(armed, option, monitor), 0, "armed {armed}, option {option}, monitored {monitor}");
+        }
+    }
+
     /// A short loop renders the same position on every pass. Each pass is still a new round, so
     /// a clip moved into the loop between passes gets its read-ahead.
     #[test]
