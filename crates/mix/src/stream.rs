@@ -4,7 +4,7 @@ use craft_audio::{AudioBuffer, CodecId, Container, DecodeOptions, Decoder};
 use soundcraft_model::SourceAudio;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, TryLockError, Weak};
 
 /// Frames per block a streamed source is read and cached in.
@@ -57,8 +57,10 @@ const WORKER_PERIOD: std::time::Duration = std::time::Duration::from_millis(4);
 /// How long [`cue_streams`] reads cued blocks on the calling thread before it leaves the rest to
 /// the worker: every stream's first cued block is read whatever it takes.
 const CUE_READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(20);
-/// Times the audio thread tries the two views of a stream's cache before it plays silence.
-const VIEW_TRIES: usize = 8;
+/// Times the audio thread tries the two views of a stream's cache before it plays silence. It never
+/// waits: a try is one look at a lock and a fence, and all of them failing takes about 0.2 µs. The
+/// first one nearly always works.
+const VIEW_TRIES: usize = 32;
 
 type Block = Arc<Vec<Vec<f32>>>;
 
@@ -500,6 +502,8 @@ impl StreamedAudio {
         let front = self.front.load(Ordering::Acquire) & 1;
         for (n, slot) in [1 - front, front].into_iter().enumerate() {
             let Some(view) = self.view.get(slot) else { continue };
+            // Pairs with the fence in `reader`: a reader that finds this view busy sees the other one free.
+            fence(Ordering::SeqCst);
             {
                 let mut v = view.write().unwrap_or_else(PoisonError::into_inner);
                 v.clear();
@@ -694,6 +698,12 @@ impl StreamedAudio {
             // view busy being written means the other one is readable.
             let front = self.front.load(Ordering::Acquire);
             for n in 0..VIEW_TRIES {
+                if n > 0 {
+                    // Without this a processor may look at the views in any order, and all the tries at
+                    // one moment (as on ARM). With it, each try sees at least what the publisher did
+                    // before the last one failed.
+                    fence(Ordering::SeqCst);
+                }
                 let slot = (front + n) & 1;
                 if let Some(view) = self.try_view(slot) {
                     return Reader::Live { st: self, view, slot, last: usize::MAX };
@@ -2239,17 +2249,14 @@ mod tests {
     /// The audio thread reads a stream's views while a publisher writes them back to back: a
     /// cached block is found whichever view is being written. The reads start once the publisher
     /// runs and go on until it has published many times beside them, so a busy machine cannot run
-    /// them without a race.
+    /// them without a race. Miri (`cargo miri test`, with `-Zmiri-disable-isolation` and
+    /// `-Zmiri-many-seeds`) runs it with the reordering of an ARM processor, and fewer reads.
     #[test]
     fn a_reader_racing_publications_always_finds_a_cached_block() {
-        let dir = Scratch::new("race");
-        let (path, decoded) = write_wav(&dir.0, BitDepth::Int16, "wav", EncodeFormat::Wav);
-        let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
+        let stub = open_streamed_mono(Path::new("race.wav"), 48_000, 16, |_, n| Ok(vec![0.5; n]), None).unwrap();
         let st = streamed(&stub).unwrap();
         let _paused = lock(&st.gate);
-        assert!(st.load(1).is_some());
-        let x = STREAM_BLOCK as i64 + 5;
-        let want = decoded.buffer.channels[0][x as usize];
+        assert!(st.load(0).is_some());
         let stop = Arc::new(AtomicBool::new(false));
         let published = Arc::new(AtomicU64::new(0));
         let publisher = {
@@ -2266,17 +2273,18 @@ mod tests {
         while published.load(Ordering::Relaxed) == 0 && !publisher.is_finished() {
             std::thread::yield_now();
         }
+        let (least_reads, step, least_raced) = if cfg!(miri) { (300, 10, 20) } else { (200_000, 1_000, 1_000) };
         let first = published.load(Ordering::Relaxed);
         let before = st.misses();
         let (mut reads, mut wrong, mut raced) = (0, 0, 0);
-        while (reads < 200_000 || raced < 1_000) && !publisher.is_finished() {
-            wrong += (0..1_000).filter(|_| st.reader(true).at(0, x) != want).count();
-            reads += 1_000;
+        while (reads < least_reads || raced < least_raced) && !publisher.is_finished() {
+            wrong += (0..step).filter(|_| st.reader(true).at(0, 5) != 0.5).count();
+            reads += step;
             raced = published.load(Ordering::Relaxed) - first;
         }
         stop.store(true, Ordering::Relaxed);
         publisher.join().unwrap();
-        assert!(reads >= 200_000 && raced >= 1_000, "{reads} reads raced {raced} publications");
+        assert!(reads >= least_reads && raced >= least_raced, "{reads} reads raced {raced} publications");
         assert_eq!((wrong, st.misses() - before), (0, 0), "every read found the block");
     }
 
