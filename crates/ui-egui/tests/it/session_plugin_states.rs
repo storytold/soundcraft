@@ -450,6 +450,27 @@ fn a_width_change_waits_for_plugin_settings_that_can_be_read() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A plugin that never gives its settings, and has none in the session, has none to lose.
+#[test]
+fn a_plugin_that_never_gives_its_settings_does_not_hold_a_width_change_back() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-never-{}", std::process::id()));
+    let (mut app, [first, _]) = two_sessions(&dir);
+    app.run("session.open", json!({"path": first})).unwrap();
+    app.run("mix.insert", json!({"track": "Vox", "slot": "b", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    next_frame(&app);
+    let vox = app.engine.session().tracks[0].id;
+    let player = app.player().unwrap();
+    player.set_state_reader(vox, 0, Box::new(|| Some(gain_state(1.5))));
+    player.set_state_reader(vox, 1, Box::new(|| None));
+    assert_eq!(app.engine.session().tracks[0].mixer.inserts[1].as_ref().unwrap().state_bytes(), None);
+    app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
+    next_frame(&app);
+    assert_eq!(app.engine.session().tracks[0].format, soundcraft_model::ChannelFormat::Mono);
+    let beside = app.player().unwrap().capture_states().into_iter().find(|(_, slot, _)| *slot == 0).unwrap();
+    assert_eq!(beside.2, gain_state(1.5), "the plugin beside it keeps its settings");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A plugin that makes a mono aux stereo has the aux's other plugins made again, as a width change does.
 #[test]
 fn a_plugin_that_refuses_its_own_settings_on_a_widened_aux_goes_back_to_the_stored_ones() {
