@@ -1,4 +1,4 @@
-use egui::{Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, os::OperatingSystem, pos2, vec2};
+use egui::{Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, TouchPhase, os::OperatingSystem, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 use soundcraft_model::{ClipContent, ClipId};
@@ -151,6 +151,24 @@ fn click_note(h: &mut Harness<'_, SoundApp>, pitch: u8, start: i64) {
     h.step();
     h.event(button(point, false));
     h.step();
+}
+
+/// A finger in a browser, which first reports the button alone and then again with the touch.
+pub(crate) fn finger(h: &mut Harness<'_, SoundApp>, phase: TouchPhase, pos: Pos2) {
+    let touch = Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(0), phase, pos, force: None };
+    let inputs = match phase {
+        TouchPhase::Start => vec![vec![button(pos, true)], vec![button(pos, true), touch]],
+        TouchPhase::Move => vec![vec![Event::PointerMoved(pos), touch]],
+        TouchPhase::End => vec![vec![button(pos, false)], vec![button(pos, false), Event::PointerGone, touch]],
+        TouchPhase::Cancel => vec![vec![touch]],
+    };
+    for events in inputs {
+        let (ctx, mut raw) = (h.ctx.clone(), std::mem::take(h.input_mut()));
+        raw.events.extend(events);
+        h.state_mut().raw_input_hook(&ctx, &mut raw);
+        *h.input_mut() = raw;
+        h.step();
+    }
 }
 
 fn history_key(h: &mut Harness<'_, SoundApp>, key: Key, modifiers: Modifiers) {
@@ -644,6 +662,23 @@ fn the_selection_stays_on_its_voice_when_another_takes_its_old_value() {
     h.state_mut().run("event.transpose", json!({"semitones": 2})).unwrap();
     assert_eq!(note_order(h.state(), clip), [(60, 0), (64, 300), (68, 500)]);
     assert_eq!(selected_notes(h.state(), clip), [(64, 300)]);
+}
+
+#[test]
+fn a_box_whose_finger_the_system_takes_back_adds_no_notes_to_the_next_drag() {
+    let (mut h, clip) = midi_history_harness();
+    let (rect, scroll) = (panel(&h.ctx), h.state().midi.scroll);
+    let at = |pitch: u8, tick: f32| {
+        pos2(rect.left() + 48.0 + tick / 1920.0 * (rect.width() - 52.0), rect.top() + 26.5 + f32::from(127 - pitch) * 9.0 - scroll)
+    };
+    let (above_the_last, below_the_second) = (at(68, 700.0), at(60, 250.0));
+    for (phase, pos) in [(TouchPhase::Start, above_the_last), (TouchPhase::Move, below_the_second), (TouchPhase::Cancel, below_the_second)] {
+        finger(&mut h, phase, pos);
+    }
+    for (phase, pos) in [(TouchPhase::Start, at(58, 70.0)), (TouchPhase::Move, at(56, 70.0)), (TouchPhase::End, at(56, 70.0))] {
+        finger(&mut h, phase, pos);
+    }
+    assert_eq!(note_order(h.state(), clip), [(56, 0), (62, 300), (66, 500)]);
 }
 
 /// A command that changes the notes without saying where they went leaves no note identifiable:

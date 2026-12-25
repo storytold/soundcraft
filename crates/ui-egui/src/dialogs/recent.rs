@@ -90,7 +90,7 @@ impl SoundApp {
     }
 }
 
-/// The File › Open Recent submenu.
+/// The File › Open Recent submenu. During a pass its sessions are greyed out, as Open Session is.
 pub fn menu(app: &mut SoundApp, ui: &mut egui::Ui) {
     ui.menu_button(crate::localization::text("Open Recent"), |ui| {
         if app.ui.recent_sessions.is_empty() {
@@ -98,14 +98,17 @@ pub fn menu(app: &mut SoundApp, ui: &mut egui::Ui) {
             return;
         }
         let exists = app.recent_exists();
+        let waits = app.engine.blocked_while_recording("session.open");
         let mut open = None;
         for (i, path) in app.ui.recent_sessions.iter().enumerate() {
             let here = exists.get(i).copied().unwrap_or(true);
             let text = if here { label(path) } else { crate::localized_format!("{}  (missing)", label(path)) };
-            let r = ui
-                .add_enabled(here, egui::Button::new(text))
-                .on_hover_text(path.as_str())
-                .on_disabled_hover_text(crate::localized_format!("{path}\nnot found", path = path));
+            let why_not = if here {
+                format!("{path}\n{}", crate::localization::text("stop recording first"))
+            } else {
+                crate::localized_format!("{path}\nnot found", path = path)
+            };
+            let r = ui.add_enabled(here && !waits, egui::Button::new(text)).on_hover_text(path.as_str()).on_disabled_hover_text(why_not);
             if r.clicked() {
                 open = Some(path.clone());
             }
@@ -130,6 +133,7 @@ pub(crate) fn entries(app: &mut SoundApp) -> Vec<crate::menus::dynamic::Entry> {
         return vec![Entry::disabled(crate::localization::text("No Recent Sessions"))];
     }
     let exists = app.recent_exists();
+    let waits = app.engine.blocked_while_recording("session.open");
     let mut out: Vec<Entry> = app
         .ui
         .recent_sessions
@@ -138,7 +142,7 @@ pub(crate) fn entries(app: &mut SoundApp) -> Vec<crate::menus::dynamic::Entry> {
         .map(|(i, path)| {
             let here = exists.get(i).copied().unwrap_or(true);
             let text = if here { label(path) } else { crate::localized_format!("{}  (missing)", label(path)) };
-            Entry::Item { label: text, enabled: here, checked: false, action: Some(Action::OpenRecent(path.clone())) }
+            Entry::Item { label: text, enabled: here && !waits, checked: false, action: Some(Action::OpenRecent(path.clone())) }
         })
         .collect();
     out.push(Entry::Separator);
@@ -152,8 +156,12 @@ pub(crate) fn clear(app: &mut SoundApp) {
     app.recent_changed = true;
 }
 
-/// Opens a recent session through the dialog layer, so unsaved changes are asked about first.
+/// Opens a recent session through the dialog layer, so unsaved changes are asked about first. During a pass it is
+/// refused before that question, which would stop the take: a host's menu can still show the entry as enabled.
 pub(crate) fn open_session(app: &mut SoundApp, path: &str) {
+    if crate::menus::refuse_while_recording(app, "session.open").is_some() {
+        return;
+    }
     if let Err(e) = crate::dialogs::run_or_ask(app, "session.open", json!({"path": path})) {
         log::warn!("{path}: {e}");
         app.ui.say(crate::localized_format!("Could not open {path}: {e}", path = path, e = crate::localization::error_text(&e)));
