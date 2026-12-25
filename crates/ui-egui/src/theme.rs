@@ -799,9 +799,10 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
         t.playlist_alt = selected_lane(t.playlist_bg, t.text, mode);
     }
     // Text on the accent has no token the look sets, so on a custom accent it is black or white where SoundCraft's own
-    // colour stops reading.
-    if contrast_ratio(t.on_selection, t.accent) < 4.5 {
-        let ink = |c| contrast_ratio(c, t.accent);
+    // colour stops reading. A see-through accent shows the panel behind it, so the text is measured against that.
+    let fill = composite(t.accent, t.panel_bg);
+    if contrast_ratio(t.on_selection, fill) < 4.5 {
+        let ink = |c| contrast_ratio(c, fill);
         t.on_selection = if ink(Color32::BLACK) > ink(Color32::WHITE) { Color32::BLACK } else { Color32::WHITE };
     }
     let failing = crate::look::failing_pairs(&resolved);
@@ -1723,6 +1724,19 @@ mod tests {
                 let ratio = contrast_ratio(t.on_selection, t.accent);
                 assert!(ratio >= 4.5, "{mode:?} {accent:?}: {ratio:.2} to 1");
             }
+        }
+    }
+
+    /// An accent the picker made see-through: what shows is the accent over the panel.
+    #[test]
+    fn text_on_a_translucent_accent_reads() {
+        for (mode, accent) in [(Mode::Light, "#3e74b440"), (Mode::Light, "#3e74b480"), (Mode::Light, "#fadc3c80"), (Mode::Dark, "#4084c480")] {
+            let mut look = crate::look::CustomLook::default();
+            look.set(mode, ColorToken::AccentSolid, crate::look::parse_color(accent));
+            let t = resolve_palette(&crate::look::theme_with(builtin_theme(), &look), mode).0;
+            assert!(t.accent.a() < 255, "{mode:?} {accent}: the accent stays see-through");
+            let ratio = contrast_ratio(t.on_selection, composite(t.accent, t.panel_bg));
+            assert!(ratio >= 4.5, "{mode:?} {accent}: {ratio:.2} to 1");
         }
     }
 
