@@ -1700,6 +1700,20 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The name in a session file can be anything: with a path in it, it is never looked up on the disk.
+    #[test]
+    fn a_session_name_with_a_path_in_it_is_no_file_name() {
+        let dir = Scratch::new("name-with-a-path");
+        let backups = dir.0.join("Backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let file = backups.join("Song backup 1.scraft");
+        std::fs::write(&file, "{}").unwrap();
+        assert!(super::super::is_named(&file, "Song backup 1"));
+        for name in ["../Backups/Song backup 1".to_owned(), backups.join("Song backup 1").to_string_lossy().into_owned()] {
+            assert!(!super::super::is_named(&file, &name), "{name}");
+        }
+    }
+
     /// The Mac's panels give a name with its accents split, whatever way it is stored: with the original gone, that is
     /// still a backup's name.
     #[cfg(target_os = "macos")]

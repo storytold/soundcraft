@@ -2230,7 +2230,10 @@ fn is_named(path: &Path, name: &str) -> bool {
     let (Some(stem), Some(ext)) = (path.file_stem().and_then(OsStr::to_str), path.extension().and_then(OsStr::to_str)) else {
         return false;
     };
-    stem.eq_ignore_ascii_case(name) || same_path(&path.with_file_name(format!("{name}.{ext}")), path)
+    // (the name comes from a session file: one with a path in it must not lead to another folder)
+    let file = format!("{name}.{ext}");
+    let plain = Path::new(&file).file_name() == Some(OsStr::new(&file));
+    stem.eq_ignore_ascii_case(name) || (plain && same_path(&path.with_file_name(&file), path))
 }
 
 /// Writes the next backup with `write`, given its number, and returns the backups to prune now that
