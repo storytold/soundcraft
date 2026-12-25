@@ -1705,6 +1705,51 @@ fn fill(block: &mut Vec<Vec<f32>>, chunk: &[Vec<f32>], n: usize, fold: Option<Ch
 
 /// Command ID for bulk file export, shared by non-UI dispatchers.
 pub const BOUNCE_STEMS_ID: &str = "file.bounce_stems";
+/// Whether the mix may still play a send of the muted track `t` from `start` on: one before the fader that is on at
+/// some point and turned up at some point, there or by automation, into a bus an aux or folder listens to. Only a
+/// first look, before [`plays_sound`]: the two may never be so at the same time, or only after what is bounced.
+fn may_send_while_muted(s: &Session, t: &soundcraft_model::Track, start: Samples) -> bool {
+    use soundcraft_model::{AutoParam, Route};
+    let lane = |param| t.lane(&param).filter(|l| t.mixer.automation_mode.reads() && !l.points.is_empty());
+    t.mixer.sends.iter().zip(0u8..).any(|(send, slot)| {
+        let Some(send) = send.as_ref().filter(|send| send.pre_fader) else { return false };
+        let Route::Bus(bus) = send.target else { return false };
+        // The mixer doesn't follow a send's mute automation from or to an ambisonic format.
+        let ambisonic = t.format.is_ambisonic() || s.bus(bus).is_some_and(|b| b.format.is_ambisonic());
+        let mute = lane(AutoParam::SendMute(slot)).filter(|_| !ambisonic);
+        let level = lane(AutoParam::SendLevel(slot));
+        // Between two points a mute stays as it is and a level only rises or falls: the start and the points after it
+        // show all there is.
+        let ever = |l: &soundcraft_model::AutomationLane, base: f32, is: fn(f32) -> bool| {
+            is(l.value_at(start, base)) || l.points.iter().any(|p| p.at >= start && is(p.value))
+        };
+        let up: fn(f32) -> bool = |db| soundcraft_dsp::db_to_gain(db) > 0.0;
+        let heard = |o: &soundcraft_model::Track| matches!(o.kind, TrackKind::Aux | TrackKind::Folder) && !o.inactive && o.mixer.input == send.target;
+        mute.map_or(!send.mute, |l| ever(l, 0.0, |v| v < 0.5))
+            && level.map_or_else(|| up(send.level_db), |l| ever(l, send.level_db, up))
+            && s.tracks.iter().any(heard)
+    })
+}
+
+/// Whether the main mix of `s` plays anything at all over `r`. Renders it up to the first sound. A part that can't be
+/// read plays as silence, so silence with a failed read is an error, which names `stem`. Silence for want of a missing
+/// file or of a plugin that dropped out is noted in `out`, as there is no stem to name them with.
+fn plays_sound(s: &Session, r: Range, stem: &str, out: &mut Stems) -> Result<bool> {
+    let before = soundcraft_mix::read_failures_by_source(s);
+    let mut render = soundcraft_mix::RangeRender::new(s, None, r, 1024);
+    while let Some((block, n)) = render.next_block(s) {
+        if block.iter().any(|c| c.iter().take(n).any(|v| *v != 0.0)) {
+            return Ok(true);
+        }
+    }
+    if soundcraft_mix::read_failures_since(s, render.rendered(), &before) > 0 {
+        return Err(EngineError::Io(format!("{stem}: a streamed source could not be read")));
+    }
+    note_failed_plugins(&mut out.failed_plugins, s, &render.failed_plugins(s));
+    out.missing_audio.extend(missing_audio(s, &render.tracks_heard(s), r));
+    Ok(false)
+}
+
 /// How the system identifies the file at `path`: the same whichever of the file's names is asked for, and `None` when
 /// there is no such file. Compare two right away: some disks give a file a new number after a while.
 #[cfg(unix)]
@@ -1719,7 +1764,8 @@ fn file_id(path: &Path) -> Option<PathBuf> {
 }
 
 /// Bounce one file per audio/instrument track (each soloed, so its sends and auxes are included)
-/// into `dir`. Returns the written paths.
+/// into `dir`. A muted track gets one only when the mix still plays its pre-fader sends, holding
+/// just those. Returns the written paths.
 pub fn bounce_stems(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions) -> Result<Vec<String>> {
     bounce_stems_with(e, dir, r, opts, false).map(|stems| stems.files)
 }
@@ -1744,18 +1790,24 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
     let ext = opts.format.extension();
     let mut out = Stems::default();
     let mut written: Vec<PathBuf> = Vec::new();
-    let stems: Vec<(TrackId, String)> = s
+    let stems: Vec<(TrackId, String, bool)> = s
         .tracks
         .iter()
-        .filter(|t| matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !t.inactive && !t.mixer.mute)
-        .map(|t| (t.id, t.name.clone()))
+        .filter(|t| matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) && !t.inactive)
+        .filter(|t| !t.mixer.mute || may_send_while_muted(s, t, r.start))
+        .map(|t| (t.id, t.name.clone(), t.mixer.mute))
         .collect();
-    for (id, name) in stems {
+    for (id, name, muted) in stems {
         let mut solo = s.clone();
         for t in &mut solo.tracks {
             t.mixer.solo = t.id == id;
             // Solo Safe keeps a return in the stem of what feeds it. Another track that is Solo Safe has a stem of its own.
             t.mixer.solo_safe &= matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
+            // Nor does a bus as their input keep them: only an aux or folder plays it, but the solo would let the
+            // track's own clips through.
+            if matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) {
+                t.mixer.input = soundcraft_model::Route::None;
+            }
         }
         // A pre-fader send keeps sending when its track is soloed out, so another track's
         // send would put its signal into this stem through a shared return. Clearing the
@@ -1776,6 +1828,9 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             .collect();
         for t in solo.tracks.iter_mut().filter(|t| cleared.contains(&t.id)) {
             t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
+        }
+        if muted && !plays_sound(&solo, r, &name, &mut out)? {
+            continue;
         }
         let name = render::stem_name(&s.name, &name);
         let mut path = Path::new(dir).join(format!("{name}.{ext}"));
