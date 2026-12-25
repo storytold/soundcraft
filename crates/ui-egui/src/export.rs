@@ -60,8 +60,15 @@ impl SoundApp {
     }
 
     pub(crate) fn export_engine(&self) -> Engine {
-        let states = self.export_states();
-        let mut copy = detached_engine(&self.engine, states);
+        self.export_engine_checked().0
+    }
+
+    /// The engine an export runs on, and the slots whose live state it doesn't hold: their instance failed to give it,
+    /// or it couldn't be stored.
+    fn export_engine_checked(&self) -> (Engine, Vec<(TrackId, usize)>) {
+        let (states, mut unread) = self.export_states();
+        let (mut copy, refused) = detached_engine(&self.engine, states);
+        unread.extend(refused);
         let mut instruments = Vec::new();
         for report in self.export_edits.iter().filter(|e| e.current(self)) {
             let (track, slot, ref param, value) = report.edit;
@@ -75,7 +82,7 @@ impl SoundApp {
             }
         }
         self.overlay_held_params(&mut copy, &instruments);
-        copy
+        (copy, unread)
     }
 
     // The plugin state alone does not include parameters still held by the session: these
@@ -106,26 +113,32 @@ impl SoundApp {
         }
     }
 
-    fn export_states(&self) -> soundcraft_playback::PluginStates {
+    /// The live plugins' states, and the slots whose instance failed to give one.
+    fn export_states(&self) -> (soundcraft_playback::PluginStates, Vec<(TrackId, usize)>) {
         #[cfg(test)]
         if let Some(states) = &self.captured_states_for_test {
-            return current_states(&self.engine, states.clone(), |track, slot| {
+            let states = current_states(&self.engine, states.clone(), |track, slot| {
                 self.captured_generation_for_test.filter(|&(t, s, _)| t == track && s == slot).map(|(_, _, generation)| generation)
             });
+            return (states, Vec::new());
         }
-        self.player
-            .as_ref()
-            .map_or_else(Vec::new, |player| current_states(&self.engine, player.capture_states(), |track, slot| player.state_generation(track, slot)))
+        let Some(player) = &self.player else { return Default::default() };
+        let (states, mut unread) = player.capture_states_checked();
+        // As for a save of the open session: an instance the slot was since given another state for holds nothing needed.
+        unread.retain(|&(track, slot)| player.state_generation(track, slot).is_none_or(|g| g == self.engine.state_generation(track, slot)));
+        (current_states(&self.engine, states, |track, slot| player.state_generation(track, slot)), unread)
     }
 
     pub(crate) fn run_detached_export(&mut self, id: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         self.take_editor_edits_for_export();
-        let result = self.export_engine().execute(id, params).map_err(|error| error.to_string());
-        match &result {
+        let (mut copy, unread) = self.export_engine_checked();
+        let mut result = copy.execute(id, params).map_err(|error| error.to_string());
+        match &mut result {
             Ok(reply) => {
                 // (a copy that had to link an import's lost original says so)
                 self.say_warning(id, reply);
                 crate::bounce::explain_what_is_missing(self, reply);
+                self.report_settings_not_saved(id, &unread, reply);
             }
             Err(error) => {
                 self.ui.say(crate::localization::error_text(error));
@@ -146,7 +159,9 @@ fn current_states(
     states
 }
 
-fn detached_engine(original: &Engine, states: Vec<(TrackId, usize, Vec<u8>)>) -> Engine {
+/// A copy of `original` with `states` stored in it, and the slots whose state couldn't be stored.
+fn detached_engine(original: &Engine, states: Vec<(TrackId, usize, Vec<u8>)>) -> (Engine, Vec<(TrackId, usize)>) {
+    let mut refused = Vec::new();
     let mut copy = Engine::new(original.session().clone());
     copy.path = original.path.clone();
     #[cfg(any(unix, windows))]
@@ -158,15 +173,18 @@ fn detached_engine(original: &Engine, states: Vec<(TrackId, usize, Vec<u8>)>) ->
     for (track, slot, bytes) in states {
         if bytes.len() > soundcraft_model::b64::MAX_DECODED_BYTES {
             log::warn!("export: oversized live plug-in state skipped; retaining saved state");
+            refused.push((track, slot));
             continue;
         }
+        let key = (track, slot);
         let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) };
         if let Err(error) = copy.execute("mix.insert_state", &json!({"track": track.0, "slot": slot, "state": soundcraft_model::b64::encode(&bytes)}))
         {
             log::warn!("export: live plug-in state skipped; retaining saved state: {error}");
+            refused.push(key);
         }
     }
-    copy
+    (copy, refused)
 }
 
 #[cfg(test)]

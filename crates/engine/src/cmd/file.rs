@@ -256,7 +256,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clip Groups...",
             ["File", "Import"],
             None,
-            "{path, track?: first target track (default: the selected one; new tracks when it can't play the clips), at?}",
+            "{path, track?: first target track (default: the selected one; new tracks when it can't play the clips), at?}. `shortened` counts the MIDI clips whose last notes aren't heard at this tempo, because the next clip starts there",
             always,
             |e, p| {
                 let id = "file.import_clip_groups";
@@ -264,12 +264,20 @@ pub fn specs() -> Vec<CommandSpec> {
                 let at = position_param(e, id, p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
                 let tracks = tracks_param(e, id, p)?;
                 let named = ["track", "tracks"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null()));
-                let placed = crate::clip_group_file::import(e, &path, &tracks, named, at)?;
+                let (placed, shortened) = crate::clip_group_file::import(e, &path, &tracks, named, at)?;
                 // A group with nothing to place changes nothing: no dirty session, no undo step, the selection stays.
                 if !placed.is_empty() {
                     e.session_mut().edit.selected_clips.clone_from(&placed);
                 }
-                Ok(json!({"clips": placed.iter().map(|c| c.0).collect::<Vec<_>>()}))
+                let mut out = json!({"clips": placed.iter().map(|c| c.0).collect::<Vec<_>>()});
+                if shortened > 0 {
+                    out["shortened"] = json!(shortened);
+                    let clips = if shortened == 1 { "1 MIDI clip has" } else { &format!("{shortened} MIDI clips have") };
+                    e.message(format!(
+                        "{clips} no room for the last notes at this tempo, because the next clip starts there. Pull out the end to hear them"
+                    ));
+                }
+                Ok(out)
             }
         ),
         cmd!(query "file.get_info", "Get Info...", ["File"], None, "{}", always, |e, _| Ok(crate::inspect::session(e, false))),

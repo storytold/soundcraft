@@ -80,6 +80,13 @@ pub struct PreparedInstance {
     pub plugin: Box<dyn Plugin>,
 }
 
+/// The channel count the instance in `slot` of `t` (an insert index or [`INSTRUMENT_SLOT`]) is made for. An instrument
+/// has a stereo output on a mono track too.
+pub fn instance_channels(t: &soundcraft_model::Track, main_ch: usize, slot: usize) -> usize {
+    let ch = strip_channels(t, main_ch);
+    if slot == INSTRUMENT_SLOT { ch.max(2) } else { ch }
+}
+
 /// Every slot of a session whose instance is made off the audio thread in realtime use (hosted
 /// inserts and instruments, and built-in inserts with an impulse response), with the channel count
 /// [`MixEngine::sync`] prepares it for. Inactive and master tracks are included (they have strips).
@@ -106,7 +113,7 @@ pub fn instance_specs(s: &Session) -> Vec<InstanceSpec> {
                 track: t.id,
                 slot: INSTRUMENT_SLOT,
                 id: ins.plugin.clone(),
-                ch: ch.max(2),
+                ch: instance_channels(t, main_ch, INSTRUMENT_SLOT),
                 state: ins.state_bytes(),
                 impulse: None,
             });

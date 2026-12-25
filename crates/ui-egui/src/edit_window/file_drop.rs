@@ -204,10 +204,14 @@ fn landing_at(app: &SoundApp, p: Pos2, time: Option<Samples>, flip: bool) -> Opt
 /// taken for its soundtrack (the audio decoder reads these too).
 const MOVIE_CONTAINERS: [&str; 5] = ["mp4", "mov", "m4v", "mkv", "webm"];
 
+/// Whether `path` is named as a movie, in any case.
+pub(crate) fn is_movie(path: &Path) -> bool {
+    path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| MOVIE_CONTAINERS.iter().any(|m| e.eq_ignore_ascii_case(m)))
+}
+
 /// A file this app can place from its path: audio by its name, named in full. Movies are left to the shell.
 fn placeable(path: &Path) -> bool {
-    let movie = path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| MOVIE_CONTAINERS.iter().any(|m| e.eq_ignore_ascii_case(m)));
-    path.is_absolute() && !movie && crate::sampler_window::is_audio_name(path)
+    path.is_absolute() && !is_movie(path) && crate::sampler_window::is_audio_name(path)
 }
 
 /// Place the dropped audio file at `path`, released at `pos`, where [`landing`] says. False when

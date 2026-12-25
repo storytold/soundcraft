@@ -7,7 +7,7 @@ use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
 use soundcraft_model::FileFormat;
 use soundcraft_model::{Clip, ClipContent, EditState, Session, SourceId, Track, TrackId};
-use soundcraft_time::Samples;
+use soundcraft_time::{Range, Samples};
 
 /// Toggle (or set from `value`) a flag in `edit.flags`; returns the new state. Toggles only when
 /// `value` is left out: any other non-boolean (`"false"`, `0`, `null`) is an error that changes nothing.
@@ -229,6 +229,15 @@ pub fn render_stretched(s: &mut Session, cmd: &str, c: &Clip, out_len: Samples) 
     Ok(Some(crate::io::add_source(s, &format!("{}-TCE", c.name), buf, None, FileFormat::Wav)))
 }
 
+/// Whether a clip at `c` is the other half of a crossfade with one at `was`, and stays so when that one goes to `to`: it
+/// overlaps `was` across one edge only, starting before `was` and ending inside it, or starting inside it and ending
+/// after it, and `to` does not reach past that edge. A clip inside `was`, or covering all of it, shares no crossfade.
+pub fn keeps_crossfade(c: Range, was: Range, to: Range) -> bool {
+    let earlier = c.start < was.start && c.end < was.end && to.start >= was.start;
+    let later = c.start > was.start && c.end > was.end && to.end <= was.end;
+    c.overlaps(&was) && (earlier || later)
+}
+
 /// Replace clip `old` on track `t` with `new`, overwriting whatever `new` covers, except a clip that
 /// overlapped `old` across one edge that `new` does not reach past: the other half of a crossfade keeps
 /// its overlap and its fade, so processing a clip in place does not turn the crossfade into a dip.
@@ -237,16 +246,7 @@ pub fn replace_clip(s: &mut Session, t: TrackId, old: soundcraft_model::ClipId, 
         Some(pl) => {
             let was = pl.clips.iter().find(|c| c.id == old).map(Clip::range);
             let to = new.range();
-            // The other half of a crossfade: it overlaps `old` across one edge only, starting before `old` and ending
-            // inside it, or starting inside it and ending after it, and `new` does not reach past that edge. A clip
-            // inside `old`, or covering all of it, shares no crossfade with it and is overwritten as usual.
-            let keep = |c: &Clip| {
-                was.is_some_and(|w| {
-                    let earlier = c.start < w.start && c.end() < w.end && to.start >= w.start;
-                    let later = c.start > w.start && c.end() > w.end && to.end <= w.end;
-                    c.range().intersect(&w).is_some() && (earlier || later)
-                })
-            };
+            let keep = |c: &Clip| was.is_some_and(|w| keeps_crossfade(c.range(), w, to));
             let (kept, rest) = std::mem::take(&mut pl.clips).into_iter().filter(|c| c.id != old).partition(keep);
             pl.clips = rest;
             kept

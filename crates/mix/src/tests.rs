@@ -3,7 +3,7 @@
 //! adopts a fake under a clap:test.* id via MixEngine::adopt.
 
 use super::*;
-use crate::automation::send_level;
+use crate::automation::{apply_gain, send_level};
 use craft_audio::AudioBuffer;
 use soundcraft_model::{AutomationMode, Insert, Mixer, SourceAudio, SourceId};
 use std::sync::Arc;
@@ -49,7 +49,8 @@ fn the_pan_of_a_mono_instrument_track_places_its_sound() {
 
 #[test]
 fn delay_line_change_keeps_buffers_and_history() {
-    // #889: a latency change must not reallocate or zero the delay line in the callback.
+    // #889: a latency change must not reallocate or zero the delay line in the callback (coming
+    // back from zero is covered by `a_delay_line_back_from_zero_touches_no_more_than_its_new_length`).
     let mut d = DelayLine::default();
     d.set(480, 2);
     let ptrs: Vec<_> = d.bufs.iter().map(|b| b.as_ptr()).collect();
@@ -70,6 +71,42 @@ fn delay_line_change_keeps_buffers_and_history() {
     d.set(480, 2);
     let after: Vec<_> = d.bufs.iter().map(|b| b.as_ptr()).collect();
     assert_eq!(ptrs, after, "delay line reallocated going back to its size");
+}
+
+#[test]
+fn a_delay_line_back_from_zero_does_not_replay_old_audio() {
+    // A track's compensation goes to zero while it monitors its input, and back after (#1754).
+    let mut d = DelayLine::default();
+    d.set(4, 1);
+    let mut io = vec![vec![1.0f32; 8]];
+    d.process(&mut io, 8);
+    d.set(0, 1);
+    let mut io = vec![vec![0.0f32; 8]];
+    d.process(&mut io, 8);
+    d.set(4, 1);
+    let mut io = vec![vec![0.0f32; 8]];
+    d.process(&mut io, 8);
+    assert_eq!(io[0], vec![0.0; 8], "audio from before the bypass came back");
+}
+
+#[test]
+fn a_delay_line_back_from_zero_touches_no_more_than_its_new_length() {
+    // #889: coming back from zero must not zero the whole ring in the audio callback.
+    let mut d = DelayLine::default();
+    d.set(1000, 1);
+    let mut io = vec![vec![1.0f32; 4096]];
+    d.process(&mut io, 4096);
+    d.set(0, 1);
+    // A monitored input leaves nothing to play a second time.
+    d.clear();
+    let before = d.bufs.clone();
+    d.set(4, 1);
+    let touched = d.bufs[0].iter().zip(&before[0]).filter(|(a, b)| a != b).count();
+    assert!(touched <= 4, "set() touched {touched} samples of the ring for a 4-sample delay");
+    // It still starts from silence and then delays the new input.
+    let mut io = vec![(1..=8).map(|v| v as f32).collect::<Vec<f32>>()];
+    d.process(&mut io, 8);
+    assert_eq!(io[0], vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0]);
 }
 
 #[test]
@@ -1563,9 +1600,9 @@ fn nan_from_an_instrument_or_a_master_insert_is_contained() {
     s.busses.iter_mut().find(|b| b.id == bus).unwrap().format = ChannelFormat::Stereo;
     s.track_mut(synth).unwrap().mixer.automation_mode = soundcraft_model::AutomationMode::Off;
     assert_eq!(failed(&eng, &s, Some(bus)), []);
-    // The mixer plays no send to the main mix.
+    // A send can also go to the main mix, where a bus doesn't hear it.
     send(&mut s, |x| (x.mute, x.target) = (false, Route::Main));
-    assert_eq!(failed(&eng, &s, None), [(m, 0)]);
+    assert_eq!((failed(&eng, &s, None), failed(&eng, &s, Some(bus))), (all.to_vec(), vec![]));
 }
 
 #[test]
@@ -2031,6 +2068,334 @@ fn delay_compensation_aligns_an_aux_insert() {
     s.track_mut(aux).unwrap().mixer.inserts[0].as_mut().unwrap().params.insert("lookahead".into(), 0.0);
     let zero = render(&s, 0, n as i64);
     assert_eq!(impulse_at(&zero[0]), impulse_at(&control[0]));
+}
+
+/// A track routed straight to a named output and an aux returning onto the same output line up,
+/// as they do on the main mix; with no aux latency nothing is delayed.
+#[test]
+fn delay_compensation_aligns_an_aux_return_on_a_named_output() {
+    let mut s = Session::default();
+    let n = 4096;
+    let mut imp = vec![0.0f32; n];
+    imp[1000] = 0.25;
+    s.pool.insert(SourceId(902), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![imp] })));
+    s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 2, format: ChannelFormat::Mono });
+    let bus = s.add_bus("Cue Bus", ChannelFormat::Mono);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Cue Return"));
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    s.track_mut(aux).unwrap().mixer.output = Route::Hardware("Cue".into());
+    for output in [Route::Hardware("cue".into()), Route::Bus(bus)] {
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let cid = s.new_clip_id();
+        let tr = s.track_mut(t).unwrap();
+        tr.playlist_mut().unwrap().clips.push(Clip::audio(cid, "i", SourceId(902), 0, 0, n as i64));
+        tr.mixer.output = output;
+    }
+    let cue = |s: &Session| {
+        let mut mix = MixEngine::new(48_000.0, 512);
+        mix.set_hardware_channels(4);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let mut cue = Vec::new();
+        for pos in (0..n).step_by(512) {
+            mix.render(s, pos as i64, 512, &mut out);
+            cue.extend_from_slice(&mix.hardware_output()[2][..512]);
+        }
+        cue
+    };
+    assert_eq!(impulse_at(&cue(&s)), vec![1000], "no aux latency: no extra delay");
+
+    let mut comp = Insert::new("compressor");
+    comp.params.insert("lookahead".into(), 5.0);
+    comp.params.insert("ratio".into(), 1.0);
+    s.track_mut(aux).unwrap().mixer.inserts[0] = Some(comp);
+    let latent = cue(&s);
+    let at = impulse_at(&latent);
+    assert_eq!(at.len(), 1, "the direct and aux signals must arrive together: {at:?}");
+    assert!(at[0] > 1000);
+    assert!(latent[at[0]] > 0.26, "both paths sum at one frame: {}", latent[at[0]]);
+}
+
+/// The overlap closure runs on every block: a chain of paths each overlapping the next, listed
+/// from the far end, still takes one look at each path, not a pass per link (#1768 review).
+#[test]
+fn the_overlap_closure_looks_at_each_path_once() {
+    use std::cell::Cell;
+    let n = 512;
+    // Path 0 is the main mix at [0, 2); path i (from 1) is stereo at channel n + 1 - i, so path n
+    // at [1, 3) links to the main mix and each earlier path to the next.
+    let range = |i: usize| if i == 0 { Some(0..2) } else { Some(n + 1 - i..n + 3 - i) };
+    let looks = Cell::new(0usize);
+    let mut paths = vec![0];
+    crate::Overlaps::default().close(
+        n + 1,
+        |i| {
+            looks.set(looks.get() + 1);
+            range(i)
+        },
+        &mut paths,
+    );
+    paths.sort_unstable();
+    assert_eq!(paths, (0..=n).collect::<Vec<_>>(), "the whole chain joins");
+    assert!(looks.get() <= 2 * (n + 1), "{} range lookups for {} paths", looks.get(), n + 1);
+    // Paths that only touch (end == start) share no channel; a path without a range links none.
+    let range = |i: usize| [Some(0..2), Some(2..4), None, Some(1..3), Some(5..5)][i].clone();
+    let mut paths = vec![0];
+    crate::Overlaps::default().close(5, range, &mut paths);
+    paths.sort_unstable();
+    assert_eq!(paths, [0, 1, 3], "1 joins through 3");
+    let mut paths = vec![1];
+    crate::Overlaps::default().close(2, range, &mut paths);
+    assert_eq!(paths, [1], "touching is not sharing");
+    // An empty range inside a longer one shares no channel with it either way.
+    let range = |i: usize| [Some(0..4), Some(2..2)][i].clone();
+    for start in [0, 1] {
+        let mut paths = vec![start];
+        crate::Overlaps::default().close(2, range, &mut paths);
+        assert_eq!(paths, [start], "an empty range links none");
+    }
+}
+
+/// A track routed to a path that shares a physical channel with an aux-fed path waits for the aux
+/// returns too, even through a chain of overlapping paths; with no aux latency nothing is delayed.
+#[test]
+fn delay_compensation_aligns_overlapping_named_outputs() {
+    let mut s = Session::default();
+    let n = 4096;
+    let mut imp = vec![0.0f32; n];
+    imp[1000] = 0.25;
+    s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![imp] })));
+    s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 2, format: ChannelFormat::Mono });
+    s.outputs.push(soundcraft_model::OutputPath { name: "Wide".into(), first_channel: 2, format: ChannelFormat::Stereo });
+    s.outputs.push(soundcraft_model::OutputPath { name: "Alias".into(), first_channel: 3, format: ChannelFormat::Mono });
+    let bus = s.add_bus("Cue Bus", ChannelFormat::Mono);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Cue Return"));
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    s.track_mut(aux).unwrap().mixer.output = Route::Hardware("Cue".into());
+    for output in [Route::Hardware("Wide".into()), Route::Hardware("Alias".into()), Route::Bus(bus)] {
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let cid = s.new_clip_id();
+        let tr = s.track_mut(t).unwrap();
+        tr.playlist_mut().unwrap().clips.push(Clip::audio(cid, "i", SourceId(903), 0, 0, n as i64));
+        tr.mixer.output = output;
+    }
+    // Channel 2 carries the aux return and the "Wide" track; channel 3 carries the "Wide" track
+    // and the "Alias" track, which overlaps "Wide" only.
+    let channels = |s: &Session| {
+        let mut mix = MixEngine::new(48_000.0, 512);
+        mix.set_hardware_channels(4);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let (mut two, mut three) = (Vec::new(), Vec::new());
+        for pos in (0..n).step_by(512) {
+            mix.render(s, pos as i64, 512, &mut out);
+            two.extend_from_slice(&mix.hardware_output()[2][..512]);
+            three.extend_from_slice(&mix.hardware_output()[3][..512]);
+        }
+        (two, three)
+    };
+    let (two, three) = channels(&s);
+    assert_eq!(impulse_at(&two), vec![1000], "no aux latency: no extra delay");
+    assert_eq!(impulse_at(&three), vec![1000], "no aux latency: no extra delay");
+
+    let mut comp = Insert::new("compressor");
+    comp.params.insert("lookahead".into(), 5.0);
+    comp.params.insert("ratio".into(), 1.0);
+    s.track_mut(aux).unwrap().mixer.inserts[0] = Some(comp);
+    let (two, three) = channels(&s);
+    let at = impulse_at(&two);
+    assert_eq!(at.len(), 1, "the overlapping direct and aux signals must arrive together: {at:?}");
+    assert!(at[0] > 1000);
+    assert_eq!(impulse_at(&three), at, "a path chained through an overlap waits as well");
+}
+
+/// Tracks routed to `outputs` (one each) carrying an impulse at frame 1000 of a `n`-frame source.
+fn impulse_tracks(s: &mut Session, n: usize, src: u64, outputs: Vec<Route>) {
+    let mut imp = vec![0.0f32; n];
+    imp[1000] = 0.25;
+    s.pool.insert(SourceId(src), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![imp] })));
+    for output in outputs {
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let cid = s.new_clip_id();
+        let tr = s.track_mut(t).unwrap();
+        tr.playlist_mut().unwrap().clips.push(Clip::audio(cid, "i", SourceId(src), 0, 0, n as i64));
+        tr.mixer.output = output;
+    }
+}
+
+/// Renders `n` frames on a device of `channels` outputs: the main mix's first channel, then each
+/// physical channel.
+fn render_device(s: &Session, n: usize, channels: usize) -> (Vec<f32>, Vec<Vec<f32>>) {
+    let mut mix = MixEngine::new(48_000.0, 512);
+    mix.set_hardware_channels(channels);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let (mut main, mut physical) = (Vec::new(), vec![Vec::new(); channels]);
+    for pos in (0..n).step_by(512) {
+        mix.render(s, pos as i64, 512, &mut out);
+        main.extend_from_slice(&out[0][..512]);
+        for (dst, src) in physical.iter_mut().zip(mix.hardware_output()) {
+            dst.extend_from_slice(&src[..512]);
+        }
+    }
+    (main, physical)
+}
+
+fn lookahead() -> Insert {
+    let mut comp = Insert::new("compressor");
+    comp.params.insert("lookahead".into(), 5.0);
+    comp.params.insert("ratio".into(), 1.0);
+    comp
+}
+
+/// When the main mix's path does not fit the device, playback puts it on channel 0
+/// ([`main_first_channel`]): a path on channel 0 then shares its channel and waits for the aux
+/// returns as the main mix does.
+#[test]
+fn delay_compensation_uses_the_main_mix_channels_playback_uses() {
+    let mut s = Session::default();
+    let n = 4096;
+    s.outputs[0].first_channel = 2;
+    s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+    s.track_mut(aux).unwrap().mixer.inserts[0] = Some(lookahead());
+    impulse_tracks(&mut s, n, 904, vec![Route::Main, Route::Hardware("Cue".into())]);
+    assert_eq!(main_first_channel(&s, 2), 0);
+    assert_eq!(main_first_channel(&s, 4), 2);
+
+    let (main, physical) = render_device(&s, n, 2);
+    let at = impulse_at(&main);
+    assert_eq!(at.len(), 1, "{at:?}");
+    assert!(at[0] > 1000);
+    assert_eq!(impulse_at(&physical[0]), at, "the cue path shares channel 0 with the main mix");
+
+    // On a device the main mix fits, it stays on channels 2-3 and the cue path does not wait.
+    let (main, physical) = render_device(&s, n, 4);
+    assert_eq!(impulse_at(&main), at);
+    assert_eq!(impulse_at(&physical[0]), vec![1000]);
+}
+
+/// A path that does not fit the device plays nothing, so it links no paths: one that overlaps it
+/// but not the main mix does not wait for the aux returns. Once it fits, it does.
+#[test]
+fn delay_compensation_skips_paths_that_do_not_fit_the_device() {
+    let mut s = Session::default();
+    let n = 4096;
+    s.outputs.push(soundcraft_model::OutputPath { name: "Wide".into(), first_channel: 1, format: ChannelFormat::Surround51 });
+    s.outputs.push(soundcraft_model::OutputPath { name: "Far".into(), first_channel: 3, format: ChannelFormat::Mono });
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+    s.track_mut(aux).unwrap().mixer.inserts[0] = Some(lookahead());
+    impulse_tracks(&mut s, n, 906, vec![Route::Main, Route::Hardware("Far".into())]);
+
+    // "Wide" (channels 1-6) does not fit 4 channels.
+    let (main, physical) = render_device(&s, n, 4);
+    let at = impulse_at(&main);
+    assert_eq!(at.len(), 1, "{at:?}");
+    assert!(at[0] > 1000);
+    assert_eq!(impulse_at(&physical[3]), vec![1000], "no played path links the far path to the main mix");
+
+    // On 8 channels "Wide" plays and shares channel 1 with the main mix and channel 3 with "Far".
+    let (main, physical) = render_device(&s, n, 8);
+    assert_eq!(impulse_at(&main), at);
+    assert_eq!(impulse_at(&physical[3]), at, "a path chained through a played overlap waits");
+}
+
+/// A path that shares a channel with the main mix waits for the master faders' inserts too, both
+/// for tracks and for an aux routed to it; a path apart from the main mix does not.
+#[test]
+fn delay_compensation_lines_paths_on_the_main_channels_up_with_master_inserts() {
+    let mut s = Session::default();
+    let n = 4096;
+    s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+    s.outputs.push(soundcraft_model::OutputPath { name: "Far".into(), first_channel: 3, format: ChannelFormat::Mono });
+    let bus = s.add_bus("Cue Bus", ChannelFormat::Mono);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Cue Return"));
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    s.track_mut(aux).unwrap().mixer.output = Route::Hardware("Cue".into());
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    impulse_tracks(&mut s, n, 905, vec![Route::Main, Route::Hardware("Cue".into()), Route::Bus(bus), Route::Hardware("Far".into())]);
+
+    let (main, physical) = render_device(&s, n, 4);
+    assert_eq!(impulse_at(&main), vec![1000], "no master latency: no extra delay");
+    assert_eq!(impulse_at(&physical[0]), vec![1000]);
+    assert_eq!(impulse_at(&physical[3]), vec![1000]);
+
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+    let (main, physical) = render_device(&s, n, 4);
+    let at = impulse_at(&main);
+    assert_eq!(at.len(), 1, "{at:?}");
+    assert!(at[0] > 1000);
+    assert_eq!(impulse_at(&physical[0]), at, "the cue track and the cue return line up with the main mix");
+    assert!(physical[0][at[0]] > 0.26, "both cue signals sum at one frame: {}", physical[0][at[0]]);
+    assert_eq!(impulse_at(&physical[3]), vec![1000], "a path apart from the main mix does not wait");
+}
+
+/// Tracks carrying an impulse at frame 1000 with no output of their own, each sending at 0 dB to
+/// one of `sends`; `pre` makes the sends pre-fader.
+fn impulse_senders(s: &mut Session, n: usize, src: u64, sends: Vec<(Route, bool)>) {
+    let before: Vec<TrackId> = s.tracks.iter().map(|t| t.id).collect();
+    impulse_tracks(s, n, src, vec![Route::None; sends.len()]);
+    let added = s.tracks.iter_mut().filter(|t| !before.contains(&t.id));
+    for (t, (target, pre)) in added.zip(sends) {
+        let mut send = soundcraft_model::SendSlot::new(target);
+        send.level_db = 0.0;
+        send.pre_fader = pre;
+        t.mixer.sends[0] = Some(send);
+    }
+}
+
+/// A send to an output path waits as a track output to that path does: dry sends to a cue path,
+/// pre- and post-fader, stay in step with a latent aux returning onto it and with a track output
+/// there. With no aux latency nothing waits.
+#[test]
+fn sends_to_an_output_path_line_up_with_an_aux_returning_there() {
+    let mut s = Session::default();
+    let n = 4096;
+    s.outputs.push(soundcraft_model::OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Mono });
+    let bus = s.add_bus("Verb Bus", ChannelFormat::Mono);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Verb"));
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    s.track_mut(aux).unwrap().mixer.output = Route::Hardware("Phones".into());
+    let phones = Route::Hardware("phones".into());
+    impulse_senders(&mut s, n, 907, vec![(phones.clone(), false), (phones.clone(), true), (Route::Bus(bus), false)]);
+    impulse_tracks(&mut s, n, 907, vec![phones]);
+
+    let (_, physical) = render_device(&s, n, 4);
+    assert_eq!(impulse_at(&physical[2]), vec![1000], "no aux latency: no extra delay");
+    let together = physical[2][1000];
+
+    s.track_mut(aux).unwrap().mixer.inserts[0] = Some(lookahead());
+    let (_, physical) = render_device(&s, n, 4);
+    let at = impulse_at(&physical[2]);
+    assert_eq!(at.len(), 1, "the sends, the aux return and the track output must arrive together: {at:?}");
+    assert!(at[0] > 1000);
+    assert!((physical[2][at[0]] - together).abs() < 1e-3, "all four sum at one frame: {} vs {together}", physical[2][at[0]]);
+}
+
+/// A send to a path that shares the main mix's channels waits for the master faders' inserts as
+/// the main mix does, and a send to the main path waits for the aux returns as a track output to
+/// it does.
+#[test]
+fn sends_to_the_main_channels_line_up_with_the_main_mix() {
+    let mut s = Session::default();
+    let n = 4096;
+    s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+    impulse_tracks(&mut s, n, 908, vec![Route::Main]);
+    impulse_senders(&mut s, n, 908, vec![(Route::Hardware("Cue".into()), false)]);
+    let (main, physical) = render_device(&s, n, 4);
+    let at = impulse_at(&main);
+    assert_eq!(at.len(), 1, "{at:?}");
+    assert!(at[0] > 1000);
+    assert_eq!(impulse_at(&physical[0]), at, "the send to the cue path lines up with the main mix");
+
+    let mut s = Session::default();
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+    s.track_mut(aux).unwrap().mixer.inserts[0] = Some(lookahead());
+    impulse_tracks(&mut s, n, 909, vec![Route::Main]);
+    impulse_senders(&mut s, n, 909, vec![(Route::Main, false)]);
+    let (main, _) = render_device(&s, n, 2);
+    let at = impulse_at(&main);
+    assert_eq!(at.len(), 1, "the send and the track output reach the main mix together: {at:?}");
+    assert!(at[0] > 1000);
 }
 
 #[test]
@@ -2708,7 +3073,12 @@ fn parts_made_ahead_sound_like_the_engines_own() {
     });
     let mut maker = PartsMaker::default();
     let mut second = None;
-    for step in 0..60_i64 {
+    let third = add(&mut s);
+    let clip = s.track(first).unwrap().clips()[0].id.0;
+    let set = |s: &mut Session, param: &str, value: f64| {
+        s.edit.values.insert(format!("clip_fx.{clip}.{param}"), value);
+    };
+    for step in 0..80_i64 {
         match step {
             10 => s.track_mut(first).unwrap().mixer.inserts[0] = Some(Insert::new("compressor")),
             15 => second = Some(add(&mut s)),
@@ -2716,6 +3086,17 @@ fn parts_made_ahead_sound_like_the_engines_own() {
             25 => s.track_mut(aux).unwrap().mixer.inserts[2] = Some(Insert::new("room_reverb")),
             35 => s.track_mut(first).unwrap().mixer.inserts[0] = Some(Insert::new("pitch_shifter")),
             45 => s.tracks.retain(|t| Some(t.id) != second),
+            // Clip effects: a gain, an EQ next to it, a compressor, the EQ gone, all of them gone.
+            50 => set(&mut s, "gain", -6.0),
+            52 => set(&mut s, "eq.output_gain", 6.0),
+            54 => set(&mut s, "comp.threshold", -30.0),
+            56 => s.edit.values.retain(|k, _| !k.contains(".eq.")),
+            // Another width, also of the clip's effects, while the track waits for a later one.
+            58 => s.track_mut(first).unwrap().mixer.inserts[0] = None,
+            60 => s.track_mut(third).unwrap().mixer.inserts[0] = Some(Insert::new("pitch_shifter")),
+            62 => s.track_mut(first).unwrap().format = ChannelFormat::Mono,
+            66 => s.track_mut(first).unwrap().format = ChannelFormat::Stereo,
+            70 => s.edit.values.clear(),
             _ => {}
         }
         if let Some((parts, now)) = maker.parts(&s, 48_000.0, 512, &[], &[]) {
@@ -2733,6 +3114,53 @@ fn parts_made_ahead_sound_like_the_engines_own() {
     }
     assert_eq!(engines[0].parts_made_here(), 0);
     assert!(engines[1].parts_made_here() > 0);
+}
+
+/// Edits that are taken back before the audio thread sees them change nothing, also not what a clip's effects are in the
+/// middle of.
+#[test]
+fn an_edit_taken_back_within_a_block_leaves_the_clip_effects_playing() {
+    type Edit = fn(&mut Session, TrackId);
+    let edits: [(&str, Edit); 4] = [
+        ("another width", |s, t| s.track_mut(t).unwrap().format = ChannelFormat::Stereo),
+        ("no effects", |s, _| s.edit.values.clear()),
+        ("no clip", |s, t| s.track_mut(t).unwrap().playlist_mut().unwrap().clips.clear()),
+        ("no track", |s, t| s.tracks.retain(|x| x.id != t)),
+    ];
+    for (what, edit) in edits {
+        let mut s = Session::default();
+        s.pool.insert(SourceId(906), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] })));
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let clip = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "x", SourceId(906), 0, 0, 48_000));
+        for (param, value) in [("eq.output_gain", -20.0), ("comp.threshold", -40.0)] {
+            s.edit.values.insert(format!("clip_fx.{}.{param}", clip.0), value);
+        }
+        let mut other = s.clone();
+        edit(&mut other, t);
+        let [plain, edited] = [false, true].map(|with_edit| {
+            let mut eng = MixEngine::new(48_000.0, 512);
+            eng.set_external_instances(true);
+            let mut maker = PartsMaker::default();
+            let mut out = vec![vec![0.0; 512]; 2];
+            for block in 0..20 {
+                let there_and_back = [&other, &s];
+                let sent = if with_edit && block == 19 { &there_and_back[..] } else { &there_and_back[1..] };
+                for s in sent {
+                    if let Some((parts, now)) = maker.parts(s, 48_000.0, 512, &[], &[]) {
+                        assert!(eng.offer(parts).is_none());
+                        maker = now;
+                    }
+                }
+                eng.render(&s, block * 512, 512, &mut out);
+                eng.take_offered(&mut offers());
+            }
+            assert_eq!(eng.parts_made_here(), 0, "{what}");
+            out
+        });
+        assert!(plain[0].iter().any(|x| *x != 0.0));
+        assert_eq!(edited, plain, "{what}");
+    }
 }
 
 /// An engine that was offered more than it keeps gives the parts back and goes on with its own.
@@ -3246,6 +3674,38 @@ fn a_fader_that_opens_in_the_latency_flush_is_not_heard() {
     assert!(heard.contains(&late) && !heard.contains(&shut), "{heard:?}");
 }
 
+/// A track that gets into a bounce of the main mix only by a send, or by the main path's name, is heard in it, so its
+/// missing file is named. One that goes to another output path is neither.
+#[test]
+fn a_track_is_heard_in_a_bounce_when_a_send_takes_it_there() {
+    let path = |name: &str, first_channel| soundcraft_model::OutputPath { name: name.into(), format: ChannelFormat::Stereo, first_channel };
+    let named = |name: &str| Route::Hardware(name.into());
+    let routes = [
+        (Route::None, Route::Main),
+        (Route::None, named("speakers")),
+        (named("Speakers"), Route::None),
+        (Route::None, named("Cue")),
+        (named("Cue"), Route::None),
+    ];
+    for (output, sent) in routes {
+        let mut s = Session { outputs: vec![path("Speakers", 0), path("Cue", 2)], ..Session::default() };
+        s.pool.insert(SourceId(903), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4096]; 2] })));
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let clip = s.new_clip_id();
+        let track = s.track_mut(t).unwrap();
+        track.playlist_mut().unwrap().clips.push(Clip::audio(clip, "tone", SourceId(903), 0, 0, 4096));
+        track.mixer.output = output.clone();
+        track.mixer.sends[0] = Some(soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(sent.clone()) });
+        let mut r = RangeRender::new(&s, None, Range::new(0, 4096), 512);
+        let mut sounds = false;
+        while let Some((chunk, n)) = r.next_block(&s) {
+            sounds |= chunk.iter().any(|c| c[..n].iter().any(|x| *x != 0.0));
+        }
+        assert_eq!(r.tracks_heard(&s).contains(&t), sounds, "output {output:?}, send {sent:?}");
+        assert_eq!(sounds, output != named("Cue") && sent != named("Cue"), "output {output:?}, send {sent:?}");
+    }
+}
+
 /// A delay whose length changes while it plays, as `latency` says: like a look-ahead being turned.
 struct MovingDelay {
     inner: Box<dyn Plugin>,
@@ -3705,6 +4165,176 @@ fn a_note_at_the_start_of_a_render_waits_for_no_instrument() {
         }
         assert_eq!(out.len(), 9600, "latency {latency}");
         assert_eq!(out.iter().position(|x| x.abs() > 0.1), Some(0), "latency {latency}: where the note starts");
+    }
+}
+
+/// A [`SlowStart`] that asks to be restarted when it processes, `asks` times, like a CLAP plugin: the
+/// next `idle` prepares it again, which makes it cold, with the same latency.
+struct Restarts {
+    inner: SlowStart,
+    asks: usize,
+    asked: bool,
+    done: usize,
+}
+
+impl Plugin for Restarts {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn note_on(&mut self, at: usize, note: u8, velocity: u8) {
+        self.inner.note_on(at, note, velocity);
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.asked = self.done < self.asks;
+        self.inner.process(io, frames);
+    }
+    fn latency(&self) -> usize {
+        self.inner.latency()
+    }
+    fn idle(&mut self) {
+        if std::mem::take(&mut self.asked) {
+            self.done += 1;
+            self.inner.note = false;
+            self.inner.prepare(48_000.0, 512, 2);
+        }
+        self.inner.idle();
+    }
+    fn restarts(&self) -> usize {
+        self.done
+    }
+}
+
+/// An instrument that asks to be restarted once it processes, and maybe again after that, is
+/// restarted and warm again before the first block, so a note there sounds from its start.
+#[test]
+fn a_restart_an_instrument_asks_for_does_not_cut_off_the_first_note() {
+    for asks in [1, 2] {
+        let mut s = Session::default();
+        let inst = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        s.track_mut(inst).unwrap().instrument = Some(Insert::new("clap:test.restarts"));
+        let cid = s.new_clip_id();
+        let mut notes = soundcraft_midi::Sequence::default();
+        notes.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 9600 });
+        s.track_mut(inst).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "note", 0, 96_000, notes));
+        let inner = SlowStart { inner: LateLatency::new(0), need: 6144, ran: 0, first: None, note: false };
+        let plugin = Restarts { inner, asks, asked: false, done: 0 };
+        let mut r = RangeRender::new(&s, None, Range::new(0, 9600), 512);
+        r.engine().set_external_instances(true);
+        r.engine().adopt(vec![PreparedInstance {
+            track: inst,
+            slot: INSTRUMENT_SLOT,
+            id: "clap:test.restarts".into(),
+            ch: 2,
+            plugin: Box::new(plugin),
+        }]);
+        let mut out = Vec::new();
+        while let Some((chunk, k)) = r.next_block(&s) {
+            out.extend_from_slice(&chunk[0][..k]);
+        }
+        assert_eq!(out.len(), 9600);
+        assert_eq!(out.iter().position(|x| x.abs() < 0.1), None, "where the note stops, asked {asks} times");
+    }
+}
+
+/// Plays 1.0 while a note is held. It reports a latency of 64 samples as soon as it processes, or
+/// already in the `idle` before that, but only delays by it once prepared again.
+struct LatencyFromRestart {
+    inner: Box<dyn Plugin>,
+    reported: usize,
+    in_idle: bool,
+    line: std::collections::VecDeque<f32>,
+    /// Frame in the next block where the note starts.
+    on: Option<usize>,
+    held: bool,
+}
+
+impl Plugin for LatencyFromRestart {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, _: f32, _: usize, _: usize) {
+        self.line = std::iter::repeat_n(0.0, self.reported).collect();
+    }
+    fn reset(&mut self) {
+        self.line.iter_mut().for_each(|x| *x = 0.0);
+        (self.on, self.held) = (None, false);
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn note_on(&mut self, at: usize, _: u8, _: u8) {
+        self.on = Some(at);
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.reported = 64;
+        for i in 0..frames {
+            self.held |= self.on == Some(i);
+            self.line.push_back(if self.held { 1.0 } else { 0.0 });
+            let x = self.line.pop_front().unwrap();
+            io.iter_mut().for_each(|c| c[i] = x);
+        }
+        self.on = None;
+    }
+    fn latency(&self) -> usize {
+        self.reported
+    }
+    fn idle(&mut self) {
+        if self.in_idle {
+            self.reported = 64;
+        }
+    }
+}
+
+/// A latency reported while the instrument warms up starts the render over, like one reported on
+/// the first block: a note keeps its place.
+#[test]
+fn a_latency_reported_during_the_warm_up_keeps_a_note_in_its_place() {
+    for in_idle in [false, true] {
+        let mut s = Session::default();
+        s.edit.delay_compensation = true;
+        let inst = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        s.track_mut(inst).unwrap().instrument = Some(Insert::new("clap:test.latency"));
+        let cid = s.new_clip_id();
+        let mut notes = soundcraft_midi::Sequence::default();
+        notes.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 9600 });
+        s.track_mut(inst).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "note", 1000, 96_000, notes));
+        let plugin = LatencyFromRestart {
+            inner: soundcraft_dsp::create("gain").unwrap(),
+            reported: 0,
+            in_idle,
+            line: Default::default(),
+            on: None,
+            held: false,
+        };
+        let mut r = RangeRender::new(&s, None, Range::new(0, 4096), 512);
+        r.engine().set_external_instances(true);
+        r.engine().adopt(vec![PreparedInstance {
+            track: inst,
+            slot: INSTRUMENT_SLOT,
+            id: "clap:test.latency".into(),
+            ch: 2,
+            plugin: Box::new(plugin),
+        }]);
+        let mut out = Vec::new();
+        while let Some((chunk, k)) = r.next_block(&s) {
+            out.extend_from_slice(&chunk[0][..k]);
+        }
+        assert_eq!(out.iter().position(|x| x.abs() > 0.1), Some(1000), "where the note starts, reported before the warm-up: {in_idle}");
     }
 }
 
@@ -4317,6 +4947,7 @@ fn a_master_or_vca_fader_move_between_blocks_ramps_too() {
         let unity = out[0][511];
         assert!(unity > 0.1, "{kind:?}: {unity}");
         s.track_mut(fader).unwrap().mixer.volume_db = -12.0;
+        mixer.adopt(Vec::new()); // The player hands every edit over like this, and the mixer syncs to it.
         mixer.render(&s, 512, 512, &mut out);
         let quiet = unity * db_to_gain(-12.0);
         assert!((out[0][0] - unity).abs() < 1e-5, "{kind:?}: {}", out[0][0]);
@@ -4888,6 +5519,33 @@ fn a_release_reaches_an_audition_on_a_track_made_inactive() {
     assert!(audition_peak(&mut eng, &s, &[], 400) < 1e-4, "the note came back with the track");
 }
 
+/// The reverb is on an aux that returns to a named output path, so the main mix doesn't have it.
+#[test]
+fn a_reverb_on_an_output_path_rings_out_after_an_audition() {
+    let mut s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    s.outputs.push(soundcraft_model::OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Stereo });
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let mixer = &mut s.track_mut(aux).unwrap().mixer;
+    (mixer.input, mixer.output) = (Route::Bus(bus), Route::Hardware("Phones".into()));
+    let mut plate = Insert::new("plate_reverb");
+    plate.params.insert("decay".into(), 10.0);
+    plate.params.insert("mix".into(), 100.0);
+    mixer.inserts[0] = Some(plate);
+    s.track_mut(t).unwrap().mixer.sends[0] = Some(soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Bus(bus)) });
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_hardware_channels(4);
+    audition_peak(&mut eng, &s, &[Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } }], 40);
+    audition_peak(&mut eng, &s, &[Audition { track: t, event: AuditionEvent::Off { note: 60 } }], 1);
+    let mut last = 1.0;
+    while eng.auditioning() {
+        audition_peak(&mut eng, &s, &[], 1);
+        last = peak(&eng.hardware_output()[2]);
+    }
+    assert!(last <= AUDITION_SILENT, "the reverb is cut at {last}");
+}
+
 #[test]
 fn live_midi_honours_the_track_input_device_and_channel() {
     let mut s = synth_session(-6.0);
@@ -5380,6 +6038,521 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 80])], "the clip's volume, not the default");
 }
 
+/// A send taken off and put back while the song plays starts with what plays now.
+#[test]
+fn a_send_put_back_plays_nothing_from_before_it_was_removed() {
+    let (mut s, t) = session_with_dc(0.5, 512);
+    s.edit.delay_compensation = true;
+    s.outputs.push(soundcraft_model::OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Mono });
+    let bus = s.add_bus("Verb", ChannelFormat::Mono);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
+    let aux = s.track_mut(aux).unwrap();
+    aux.mixer.input = Route::Bus(bus);
+    aux.mixer.output = Route::Hardware("Phones".into());
+    let mut late = Insert::new("compressor");
+    late.params.insert("lookahead".into(), 5.0);
+    aux.mixer.inserts[0] = Some(late);
+    let mut send = soundcraft_model::SendSlot::new(Route::Hardware("Phones".into()));
+    send.level_db = 0.0;
+    s.track_mut(t).unwrap().mixer.sends[0] = Some(send.clone());
+    let mut mix = MixEngine::new(48_000.0, 128);
+    mix.set_hardware_channels(4);
+    let mut main = vec![vec![0.0f32; 128]; 2];
+    let mut loudest = |s: &Session, blocks: std::ops::Range<i64>| {
+        blocks.fold(0.0f32, |peak, block| {
+            mix.render(s, block * 128, 128, &mut main);
+            mix.hardware_output()[2].iter().fold(peak, |peak, x| peak.max(x.abs()))
+        })
+    };
+    assert!(loudest(&s, 0..4) > 0.1);
+    s.track_mut(t).unwrap().mixer.sends[0] = None;
+    loudest(&s, 4..24);
+    s.track_mut(t).unwrap().mixer.sends[0] = Some(send);
+    assert_eq!(loudest(&s, 24..28), 0.0, "the song is silent here");
+}
+
+/// Sends go to output paths as well as busses: a send to a named output path sums into that
+/// path's hardware channels
+/// in the path's width (a mono send to a stereo path is panned; a mono path is fed as a mono bus
+/// is), and a send to the main path joins the main mix.
+#[test]
+fn a_send_to_an_output_path_sums_into_its_hardware_channels() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    s.outputs.push(soundcraft_model::OutputPath { name: "Out 9-10".into(), first_channel: 8, format: ChannelFormat::Stereo });
+    s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 4, format: ChannelFormat::Mono });
+    {
+        let tr = s.track_mut(t).unwrap();
+        tr.mixer.output = Route::None;
+        let mut pair = soundcraft_model::SendSlot::new(Route::Hardware("out 9-10".into()));
+        pair.level_db = 0.0;
+        tr.mixer.sends[0] = Some(pair);
+        let mut cue = soundcraft_model::SendSlot::new(Route::Hardware("Cue".into()));
+        cue.level_db = -6.0;
+        tr.mixer.sends[1] = Some(cue);
+    }
+    let render = |s: &Session| {
+        let mut mix = MixEngine::new(48_000.0, 512);
+        mix.set_hardware_channels(12);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        for pos in (0..2048).step_by(512) {
+            mix.clear_hardware_output(512);
+            mix.render(s, pos as i64, 512, &mut out);
+        }
+        (out, mix.hardware_output().iter().map(|channel| channel[100]).collect::<Vec<f32>>())
+    };
+    let (main, hw) = render(&s);
+    let centre = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+    assert!((hw[8] - centre).abs() < 1e-3 && (hw[9] - centre).abs() < 1e-3, "a centred mono send on Out 9-10: {hw:?}");
+    assert!((hw[4] - centre * db_to_gain(-6.0)).abs() < 1e-3, "the mono path takes the send as a mono bus does: {hw:?}");
+    for (channel, sample) in hw.iter().enumerate().filter(|(channel, _)| ![4, 8, 9].contains(channel)) {
+        assert!(sample.abs() < 1e-6, "channel {channel} stays silent: {hw:?}");
+    }
+    assert!(main[0][100].abs() < 1e-6, "the track's output is off, so the main mix is silent");
+
+    // The send's pan places a mono track on the pair, as on a stereo bus.
+    if let Some(Some(send)) = s.track_mut(t).unwrap().mixer.sends.get_mut(0) {
+        send.pan = -1.0;
+    }
+    let (_, hw) = render(&s);
+    assert!(hw[8] > 0.49 && hw[9].abs() < 1e-4, "hard left: {hw:?}");
+
+    // Muted, the send plays nothing; to the main path, it joins the main mix.
+    if let Some(Some(send)) = s.track_mut(t).unwrap().mixer.sends.get_mut(1) {
+        send.mute = true;
+    }
+    if let Some(Some(send)) = s.track_mut(t).unwrap().mixer.sends.get_mut(0) {
+        send.target = Route::Main;
+    }
+    let (main, hw) = render(&s);
+    assert!(hw.iter().all(|sample| sample.abs() < 1e-6), "{hw:?}");
+    assert!(main[0][100] > 0.49 && main[1][100].abs() < 1e-4, "the send to the main path plays on the main mix");
+
+    // A send to a path that does not fit the device is silent, as a track output there is.
+    if let Some(Some(send)) = s.track_mut(t).unwrap().mixer.sends.get_mut(0) {
+        send.target = Route::Hardware("Out 9-10".into());
+    }
+    let mut mix = MixEngine::new(48_000.0, 512);
+    mix.set_hardware_channels(8);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    mix.render(&s, 0, 512, &mut out);
+    assert!(mix.hardware_output().iter().all(|channel| channel[100].abs() < 1e-6));
+}
+
+/// A bounce of the main mix (File › Bounce Mix, `soundcraft-cli run --bounce`) takes the main path
+/// as its source: only what is routed to the main path is in it. What is routed to another output
+/// path is left out, even a path that shares the main path's channels.
+#[test]
+fn a_main_mix_bounce_leaves_out_what_is_routed_to_other_output_paths() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    if s.outputs.is_empty() {
+        s.outputs.push(soundcraft_model::OutputPath { name: "Out 1-2".into(), first_channel: 0, format: ChannelFormat::Stereo });
+    }
+    let main_name = s.outputs[0].name.clone();
+    s.outputs.push(soundcraft_model::OutputPath { name: "Speakers".into(), first_channel: 0, format: ChannelFormat::Stereo });
+    s.outputs.push(soundcraft_model::OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Stereo });
+    let peak = |s: &Session| render_range(s, Range::new(0, 4800), 512).iter().flat_map(|c| c.iter()).fold(0.0f32, |m, x| m.max(x.abs()));
+    for main in [Route::Main, Route::Hardware(main_name)] {
+        s.track_mut(t).unwrap().mixer.output = main.clone();
+        assert!(peak(&s) > 0.3, "a track on the main path ({main:?}) is in the bounce");
+    }
+    for other in ["Speakers", "Phones"] {
+        s.track_mut(t).unwrap().mixer.output = Route::Hardware(other.into());
+        assert!(peak(&s) < 1e-6, "a track on {other} is not in the main mix bounce");
+        let tr = s.track_mut(t).unwrap();
+        tr.mixer.output = Route::None;
+        let mut send = soundcraft_model::SendSlot::new(Route::Hardware(other.into()));
+        send.level_db = 0.0;
+        tr.mixer.sends[0] = Some(send);
+        assert!(peak(&s) < 1e-6, "a send to {other} is not in the main mix bounce");
+        s.track_mut(t).unwrap().mixer.sends[0] = None;
+    }
+}
+
+/// Low latency monitoring during recording (#1754): a track that is record-enabled,
+/// TrackInput-enabled or punched in has its delay compensation suspended automatically, with no
+/// option, so a latent plugin on *another* track does not delay what the performer hears.
+/// Options › Low Latency Monitoring is the hardware-mixer feature and changes nothing here.
+/// Without delay compensation nothing waits anyway.
+#[test]
+fn a_monitored_input_is_kept_out_of_delay_compensation_without_any_option() {
+    let monitored_delay = |low_latency: bool| {
+        let mut s = Session::default();
+        s.edit.delay_compensation = true;
+        s.edit.set_flag("options.low_latency_monitoring", low_latency);
+        let latent = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(latent).unwrap().mixer.inserts[0] = Some(Insert::new("maximizer"));
+        let mon = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let t = s.track_mut(mon).unwrap();
+        t.mixer.input = Route::Hardware("In 1".into());
+        t.mixer.input_monitor = true;
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let mut found = None;
+        for b in 0..8 {
+            let mut input = vec![0.0f32; 512];
+            if b == 2 {
+                input[100] = 0.5;
+            }
+            eng.input = vec![input];
+            eng.monitor_only = true;
+            let mut out = vec![vec![0.0f32; 512]; 2];
+            eng.render(&s, b * 512, 512, &mut out);
+            if found.is_none()
+                && let Some(i) = out[0].iter().position(|x| x.abs() > 0.05)
+            {
+                found = Some(b as usize * 512 + i);
+            }
+        }
+        (found.expect("the impulse comes through") as i64 - (2 * 512 + 100), eng.latency)
+    };
+    let (waits, latency) = monitored_delay(false);
+    assert!(latency > 0, "the Maximizer adds latency to compensate");
+    assert_eq!(waits, 0, "the monitored input does not wait for the latent track");
+    assert_eq!(monitored_delay(true).0, 0, "Low Latency Monitoring changes nothing here");
+}
+
+/// A singer hears their input without waiting in a headphone mix as well: on a path that a latent
+/// aux returns to, and on one that shares the main mix's channels, as a track output and as a send.
+#[test]
+fn a_monitored_input_does_not_wait_on_an_output_path() {
+    for first in [2u16, 0] {
+        for send in [false, true] {
+            let mut s = Session::default();
+            s.edit.delay_compensation = true;
+            s.outputs.push(soundcraft_model::OutputPath { name: "Phones".into(), first_channel: first, format: ChannelFormat::Mono });
+            let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+            s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+            let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
+            s.track_mut(aux).unwrap().mixer.output = Route::Hardware("Phones".into());
+            s.track_mut(aux).unwrap().mixer.inserts[0] = Some(lookahead());
+            let mon = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let m = &mut s.track_mut(mon).unwrap().mixer;
+            m.input = Route::Hardware("In 1".into());
+            m.input_monitor = true;
+            m.output = if send { Route::None } else { Route::Hardware("Phones".into()) };
+            if send {
+                let mut slot = soundcraft_model::SendSlot::new(Route::Hardware("Phones".into()));
+                slot.level_db = 0.0;
+                m.sends[0] = Some(slot);
+            }
+            let mut eng = MixEngine::new(48_000.0, 512);
+            eng.set_hardware_channels(4);
+            let mut heard = Vec::new();
+            for b in 0..6 {
+                let mut input = vec![0.0f32; 512];
+                if b == 2 {
+                    input[100] = 0.5;
+                }
+                eng.input = vec![input];
+                eng.monitor_only = true;
+                eng.clear_hardware_output(512);
+                eng.render(&s, b * 512, 512, &mut [vec![0.0f32; 512], vec![0.0f32; 512]]);
+                heard.extend_from_slice(&eng.hardware_output()[usize::from(first)][..512]);
+            }
+            assert!(eng.latency > 0);
+            assert_eq!(impulse_at(&heard), vec![2 * 512 + 100], "channel {first}, send: {send}");
+        }
+    }
+}
+
+/// As above when the punch-out falls inside a block: on a named output path, by the track's output
+/// or a send, the input plays up to that sample without a wait, and none of it plays again after.
+#[test]
+fn an_input_up_to_a_punch_out_inside_a_block_does_not_wait_on_an_output_path() {
+    for first in [2u16, 0] {
+        for send in [false, true] {
+            let mut s = Session::default();
+            s.edit.delay_compensation = true;
+            s.edit.click = false;
+            s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+            s.outputs.push(soundcraft_model::OutputPath { name: "Phones".into(), first_channel: first, format: ChannelFormat::Mono });
+            let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+            s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+            let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
+            s.track_mut(aux).unwrap().mixer.output = Route::Hardware("Phones".into());
+            s.track_mut(aux).unwrap().mixer.inserts[0] = Some(lookahead());
+            let armed = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let m = &mut s.track_mut(armed).unwrap().mixer;
+            m.input = Route::Hardware("In 1".into());
+            m.record_arm = true;
+            m.output = if send { Route::None } else { Route::Hardware("Phones".into()) };
+            if send {
+                let mut slot = soundcraft_model::SendSlot::new(Route::Hardware("Phones".into()));
+                slot.level_db = 0.0;
+                m.sends[0] = Some(slot);
+            }
+            let mut eng = MixEngine::new(48_000.0, 512);
+            eng.set_hardware_channels(4);
+            eng.recording = true;
+            let out_at = 4 * 512 + 128;
+            eng.punch = Some(Range::new(0, out_at as i64));
+            let mut heard = Vec::new();
+            for b in 0..8 {
+                eng.input = vec![vec![0.5; 512]];
+                eng.clear_hardware_output(512);
+                eng.render(&s, b * 512, 512, &mut [vec![0.0f32; 512], vec![0.0f32; 512]]);
+                heard.extend_from_slice(&eng.hardware_output()[usize::from(first)][..512]);
+            }
+            let level = heard[out_at - 129];
+            assert!(level > 0.05, "channel {first}, send: {send}: the input is heard inside the punch");
+            let wrong = |(i, x): (usize, &f32)| (x - if i < out_at { level } else { 0.0 }).abs() > 1e-6;
+            let at = heard.iter().enumerate().skip(4 * 512).position(wrong);
+            assert_eq!(at, None, "channel {first}, send: {send}: samples from the block of the punch-out");
+        }
+    }
+}
+
+/// The monitored input's exemption is its own: a track playing back during the same pass still
+/// waits for the latent track (#1766 review).
+#[test]
+fn playback_still_waits_for_a_latent_track_while_an_input_is_monitored() {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    s.edit.click = false;
+    let mut imp = vec![0.0f32; 48_000];
+    imp[1000] = 1.0;
+    s.pool.insert(SourceId(900), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![imp] })));
+    let latent = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(latent).unwrap().mixer.inserts[0] = Some(Insert::new("maximizer"));
+    let played = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let cid = s.new_clip_id();
+    let t = s.track_mut(played).unwrap();
+    t.playlist_mut().unwrap().clips.push(Clip::audio(cid, "i", SourceId(900), 0, 0, 48_000));
+    t.mixer.pan = vec![-1.0];
+    let mon = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let t = s.track_mut(mon).unwrap();
+    t.mixer.input = Route::Hardware("In 1".into());
+    t.mixer.input_monitor = true;
+    t.mixer.pan = vec![1.0];
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let (mut left, mut right) = (None, None);
+    for b in 0..16 {
+        let mut input = vec![0.0f32; 512];
+        if b == 2 {
+            input[100] = 0.5;
+        }
+        eng.input = vec![input];
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        eng.render(&s, b * 512, 512, &mut out);
+        let at = |c: &[f32]| c.iter().position(|x| x.abs() > 0.05).map(|i| b as usize * 512 + i);
+        left = left.or(at(&out[0]));
+        right = right.or(at(&out[1]));
+    }
+    let lat = soundcraft_dsp::create("maximizer").unwrap().latency();
+    assert!(lat > 0, "test needs a latent plugin");
+    assert_eq!(left, Some(1000 + lat), "the played track waits for the latent track");
+    assert_eq!(right, Some(2 * 512 + 100), "the monitored input does not");
+}
+
+/// The input heard inside a punch did not wait. After the punch-out the track waits for the latent
+/// ones again, and must not play the last of that input a second time.
+#[test]
+fn an_input_heard_in_a_punch_is_not_heard_twice_after_it() {
+    for latent_aux in [false, true] {
+        let mut s = Session::default();
+        s.edit.delay_compensation = true;
+        s.edit.click = false;
+        s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+        let latent = s.add_track(if latent_aux { TrackKind::Aux } else { TrackKind::Audio }, ChannelFormat::Mono, None);
+        s.track_mut(latent).unwrap().mixer.inserts[0] = Some(Insert::new("maximizer"));
+        let armed = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let t = s.track_mut(armed).unwrap();
+        t.mixer.input = Route::Hardware("In 1".into());
+        t.mixer.record_arm = true;
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.recording = true;
+        eng.punch = Some(Range::new(0, 4 * 512));
+        let mut loudest = [0.0f32; 2];
+        for b in 0..8 {
+            eng.input = vec![vec![0.5; 512]];
+            let mut out = vec![vec![0.0f32; 512]; 2];
+            eng.render(&s, b * 512, 512, &mut out);
+            let max = &mut loudest[usize::from(b >= 4)];
+            *max = out[0].iter().fold(*max, |m, x| m.max(x.abs()));
+        }
+        assert!(loudest[0] > 0.05, "the input is heard inside the punch");
+        assert_eq!(loudest[1], 0.0, "and again after it (latent aux: {latent_aux})");
+    }
+}
+
+/// An armed track plays its clips before a punch-in: there it waits for the latent track like any
+/// other. Its input, heard inside the punch, does not wait.
+#[test]
+fn an_armed_track_waits_for_a_latent_track_until_it_hears_its_input() {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    s.edit.click = false;
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    let mut imp = vec![0.0f32; 48_000];
+    imp[1000] = 1.0;
+    s.pool.insert(SourceId(900), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![imp] })));
+    let latent = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(latent).unwrap().mixer.inserts[0] = Some(Insert::new("maximizer"));
+    let armed = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let cid = s.new_clip_id();
+    let t = s.track_mut(armed).unwrap();
+    t.playlist_mut().unwrap().clips.push(Clip::audio(cid, "i", SourceId(900), 0, 0, 48_000));
+    t.mixer.input = Route::Hardware("In 1".into());
+    t.mixer.record_arm = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.recording = true;
+    eng.punch = Some(Range::new(8 * 512, 12 * 512));
+    let mut heard = Vec::new();
+    for b in 0..12 {
+        let mut input = vec![0.0f32; 512];
+        if b == 10 {
+            input[100] = 0.5;
+        }
+        eng.input = vec![input];
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        eng.render(&s, b * 512, 512, &mut out);
+        heard.extend(out[0].iter().enumerate().filter(|(_, x)| x.abs() > 0.05).map(|(i, _)| b as usize * 512 + i));
+    }
+    let lat = soundcraft_dsp::create("maximizer").unwrap().latency();
+    assert!(lat > 0, "test needs a latent plugin");
+    assert_eq!(heard, [1000 + lat, 10 * 512 + 100], "the clip waits, the input does not");
+}
+
+/// A punch-out need not fall on a block edge. The input up to the punch-out sample plays as it
+/// comes in, with no wait, as the input before it in the punch did: the block it falls in does
+/// not hold that input back for the latent track. After the punch-out the track waits again, and
+/// none of that input plays a second time.
+#[test]
+fn an_input_heard_up_to_a_punch_out_inside_a_block_plays_without_a_wait() {
+    let lat = soundcraft_dsp::create("maximizer").unwrap().latency();
+    assert!(lat > 0, "test needs a latent plugin");
+    for latent_aux in [false, true] {
+        let mut s = Session::default();
+        s.edit.delay_compensation = true;
+        s.edit.click = false;
+        s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+        let latent = s.add_track(if latent_aux { TrackKind::Aux } else { TrackKind::Audio }, ChannelFormat::Mono, None);
+        s.track_mut(latent).unwrap().mixer.inserts[0] = Some(Insert::new("maximizer"));
+        let armed = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let t = s.track_mut(armed).unwrap();
+        t.mixer.input = Route::Hardware("In 1".into());
+        t.mixer.record_arm = true;
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.recording = true;
+        let out_at = 4 * 512 + 128;
+        eng.punch = Some(Range::new(0, out_at as i64));
+        let mut heard = Vec::new();
+        for b in 0..8 {
+            eng.input = vec![vec![0.5; 512]];
+            let mut out = vec![vec![0.0f32; 512]; 2];
+            eng.render(&s, b * 512, 512, &mut out);
+            heard.extend_from_slice(&out[0]);
+        }
+        let level = heard[out_at - 129];
+        assert!(level > 0.05, "the input is heard inside the punch");
+        for (i, x) in heard.iter().enumerate().take(out_at).skip(4 * 512) {
+            assert!((x - level).abs() < 1e-6, "sample {i}, before the punch-out: {x}, want the input's {level} (latent aux: {latent_aux})");
+        }
+        let again: Vec<_> = heard.iter().enumerate().skip(out_at).filter(|(_, x)| x.abs() > 1e-6).map(|(i, _)| i).collect();
+        assert!(again.is_empty(), "after the punch-out the input plays again at {again:?} (latent aux: {latent_aux})");
+    }
+}
+
+/// A punch-in need not fall on a block edge either. Up to the punch-in sample the armed track plays
+/// its clip lined up with the latent track, as in the blocks before; from it, its input with no
+/// wait.
+#[test]
+fn a_punch_in_inside_a_block_keeps_the_clip_lined_up_until_the_input_starts() {
+    let lat = soundcraft_dsp::create("maximizer").unwrap().latency();
+    assert!(lat > 0, "test needs a latent plugin");
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    s.edit.click = false;
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    // A ramp, so a clip sample heard early or late shows.
+    let ramp: Vec<f32> = (0..48_000).map(|i| i as f32 / 48_000.0).collect();
+    s.pool.insert(SourceId(901), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![ramp.clone()] })));
+    let latent = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(latent).unwrap().mixer.inserts[0] = Some(Insert::new("maximizer"));
+    let armed = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let cid = s.new_clip_id();
+    let t = s.track_mut(armed).unwrap();
+    t.playlist_mut().unwrap().clips.push(Clip::audio(cid, "ramp", SourceId(901), 0, 0, 48_000));
+    t.mixer.input = Route::Hardware("In 1".into());
+    t.mixer.record_arm = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.recording = true;
+    let in_at = 4 * 512 + 128;
+    eng.punch = Some(Range::new(in_at as i64, 8 * 512));
+    let mut heard = Vec::new();
+    for b in 0..8 {
+        eng.input = vec![vec![-0.5; 512]];
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        eng.render(&s, b * 512, 512, &mut out);
+        heard.extend_from_slice(&out[0]);
+    }
+    // The track's gain into the left side, from a clip sample before the punch.
+    let gain = heard[3 * 512] / ramp[3 * 512 - lat];
+    assert!(gain > 0.1, "the clip is heard before the punch");
+    for (i, x) in heard.iter().enumerate().take(in_at).skip(4 * 512) {
+        let want = gain * ramp[i - lat];
+        assert!((x - want).abs() < 1e-5, "sample {i}, before the punch-in: {x}, want the clip lined up, {want}");
+    }
+    let input = heard[in_at + 300];
+    assert!(input < -0.05, "the input is heard in the punch");
+    for (i, x) in heard.iter().enumerate().take(8 * 512).skip(in_at) {
+        assert!((x - input).abs() < 1e-6, "sample {i}, in the punch: {x}, want the input's {input} without a wait");
+    }
+}
+
+/// In a block a punch-out splits, the input frames play without a wait, so what is read after the
+/// alignment follows them at their own time, as in a block that is all input: the track's pan on
+/// its output, and its send's level. Both move at the same sample inside those frames.
+#[test]
+fn the_pan_and_sends_of_an_input_up_to_a_punch_out_inside_a_block_move_at_its_own_time() {
+    let lat = soundcraft_dsp::create("maximizer").unwrap().latency();
+    assert!(lat > 0, "test needs a latent plugin");
+    let moves_at = 4 * 512 + 128;
+    let out_at = 4 * 512 + 448;
+    for by_send in [false, true] {
+        let mut s = Session::default();
+        s.edit.delay_compensation = true;
+        s.edit.click = false;
+        s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+        let latent = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(latent).unwrap().mixer.inserts[0] = Some(Insert::new("maximizer"));
+        let armed = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let bus = s.add_bus("B", ChannelFormat::Stereo);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+        let t = s.track_mut(armed).unwrap();
+        t.mixer.input = Route::Hardware("In 1".into());
+        t.mixer.record_arm = true;
+        if by_send {
+            // The send goes silent where it moves.
+            t.mixer.output = Route::None;
+            t.mixer.sends[0] = Some(soundcraft_model::SendSlot::new(Route::Bus(bus)));
+            let l = t.lane_mut(&AutoParam::SendLevel(0));
+            l.set_point(0, 0.0);
+            l.set_point(moves_at as i64 - 1, 0.0);
+            l.set_point(moves_at as i64, -144.0);
+        } else {
+            // The pan goes from hard left to hard right where it moves.
+            let l = t.lane_mut(&AutoParam::Pan(0));
+            l.set_point(0, -1.0);
+            l.set_point(moves_at as i64 - 1, -1.0);
+            l.set_point(moves_at as i64, 1.0);
+        }
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.recording = true;
+        eng.punch = Some(Range::new(512, out_at as i64));
+        let mut left = Vec::new();
+        for b in 0..6 {
+            eng.input = vec![vec![0.5; 512]];
+            let mut out = vec![vec![0.0f32; 512]; 2];
+            eng.render(&s, b * 512, 512, &mut out);
+            left.extend_from_slice(&out[0]);
+        }
+        assert!(left[moves_at - 1].abs() > 0.05, "before the move the input is heard on the left (by send: {by_send})");
+        let late: Vec<_> = (moves_at..out_at).filter(|&i| left[i].abs() > 1e-6).collect();
+        assert!(late.is_empty(), "by send: {by_send}: the move comes late, at {:?}..{:?} ({} samples)", late.first(), late.last(), late.len());
+    }
+}
+
 const fn unsorted_param(id: &'static str) -> soundcraft_dsp::ParamInfo {
     soundcraft_dsp::ParamInfo {
         id,
@@ -5625,6 +6798,22 @@ fn the_lfe_low_pass_does_not_ring_into_a_mute_automation_gate() {
     }
 }
 
+/// The mute automation of the track's VCA Master silences the filtered LFE feed too.
+#[test]
+fn the_lfe_low_pass_does_not_ring_into_the_mute_automation_of_a_vca_master() {
+    let (mut s, t) = surround_session_with_sine(60.0, 4_800);
+    s.track_mut(t).unwrap().mixer.surround = Some(SurroundPan { lfe_db: 0.0, ..SurroundPan::default() });
+    s.edit.values.insert(LFE_LOWPASS_KEY.to_string(), 120.0);
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().mixer.vca = Some(vca.0);
+    let lane = s.track_mut(vca).unwrap().lane_mut(&AutoParam::Mute);
+    lane.set_point(999, 0.0);
+    lane.set_point(1_000, 1.0);
+    let lfe = render_range(&s, Range::new(0, 4_800), 512).swap_remove(3);
+    assert!(lfe[..1_000].iter().any(|x| x.abs() > 0.1), "the tone reaches the LFE");
+    assert!(lfe[1_000..].iter().all(|x| *x == 0.0), "silent while muted");
+}
+
 /// The Mute key silences the filtered LFE feed with the rest of the track: the low-pass does not
 /// ring on into the muted block.
 #[test]
@@ -5847,6 +7036,289 @@ fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
     assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
 }
 
+/// A hosted gain that glides to a new value. Its state is the value it was last given. With `relayed`
+/// a new value only reaches the sound through the main thread.
+struct Glider {
+    inner: Box<dyn Plugin>,
+    relayed: bool,
+    given: f32,
+    target: f32,
+    now: f32,
+}
+
+impl Plugin for Glider {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, _: f32, _: usize, _: usize) {}
+    fn reset(&mut self) {}
+    fn set_param(&mut self, _: &str, v: f32) -> bool {
+        self.given = v;
+        if !self.relayed {
+            self.target = v;
+        }
+        true
+    }
+    fn param(&self, _: &str) -> Option<f32> {
+        Some(self.given)
+    }
+    fn idle(&mut self) {
+        self.target = self.given;
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        for i in 0..frames {
+            self.now += (self.target - self.now) * 0.005;
+            for c in io.iter_mut() {
+                c[i] *= self.now;
+            }
+        }
+    }
+    fn save_state(&mut self) -> Option<Vec<u8>> {
+        Some(self.given.to_le_bytes().to_vec())
+    }
+    fn load_state(&mut self, d: &[u8]) -> bool {
+        self.given = f32::from_le_bytes(d.try_into().unwrap());
+        self.target = self.given;
+        self.now = self.given;
+        true
+    }
+}
+
+#[test]
+fn a_bounce_starts_the_same_wherever_playback_left_a_knob() {
+    const START: i64 = 4_800;
+    let lane = |points: &[(i64, f32)]| {
+        let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: 1, param: "gain".into() });
+        points.iter().for_each(|&(at, v)| lane.set_point(at, v));
+        Some(lane)
+    };
+    for (id, relayed) in [("clap:test.glider", false), ("clap:test.relayed-glider", true)] {
+        instances::register_test_plugin(id, move || {
+            Box::new(Glider { inner: soundcraft_dsp::create("gain").unwrap(), relayed, given: 1.0, target: 1.0, now: 1.0 })
+        });
+        // A lane that moves, one that jumps where the bounce starts, and a knob without a lane.
+        for lane in [lane(&[(0, 0.35), (24_000, 0.65)]), lane(&[(0, 0.9), (START - 1, 0.9), (START, 0.35)]), None] {
+            let (mut s, t) = session_with_dc(0.5, 24_000);
+            let track = s.track_mut(t).unwrap();
+            // Something before it that makes the sound late.
+            track.mixer.inserts[0] = Some(Insert::new("maximizer"));
+            let stored = lane.is_none();
+            track.automation.extend(lane);
+            // The knob's place in the saved state: where the bounce wants it, and where two stops left it.
+            let [there, high, low] = [0.35f32, 0.65, 0.1].map(|knob| {
+                let mut ins = Insert::new(id);
+                ins.set_state_bytes(&knob.to_le_bytes());
+                if stored {
+                    ins.params.insert("gain".into(), 0.35);
+                }
+                s.track_mut(t).unwrap().mixer.inserts[1] = Some(ins);
+                render_range(&s, Range::new(START, 24_000), 512)
+            });
+            let peak = there[0].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(peak > 0.05, "{id} plays: {peak}");
+            for other in [&high, &low] {
+                let apart = there[0].iter().zip(&other[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(apart < peak * 1e-3, "{id}, stored {stored}: {apart} apart at a peak of {peak}");
+            }
+        }
+        instances::unregister_test_plugin(id);
+    }
+}
+
+/// At a jump right where the bounce starts, the glide doesn't start from the value before the jump.
+#[test]
+fn a_bounce_that_starts_at_a_jump_starts_with_the_new_value() {
+    const ID: &str = "clap:test.jump-glider";
+    instances::register_test_plugin(ID, || {
+        Box::new(Glider { inner: soundcraft_dsp::create("gain").unwrap(), relayed: false, given: 1.0, target: 1.0, now: 1.0 })
+    });
+    let (mut s, t) = session_with_dc(0.5, 24_000);
+    let track = s.track_mut(t).unwrap();
+    track.mixer.inserts[0] = Some(Insert::new("maximizer"));
+    track.mixer.inserts[1] = Some(Insert::new(ID));
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: 1, param: "gain".into() });
+    [(0, 0.9), (4_799, 0.9), (4_800, 0.35)].into_iter().for_each(|(at, v)| lane.set_point(at, v));
+    track.automation.push(lane);
+    let mut render = RangeRender::new(&s, None, Range::new(4_800, 24_000), 512);
+    render.next_block(&s).unwrap();
+    let latency = render.engine().latency;
+    let out = render_range(&s, Range::new(4_800, 24_000), 512);
+    instances::unregister_test_plugin(ID);
+    assert!(latency > 0, "nothing makes the sound late");
+    let (first, last) = (out[0][0], out[0][19_000]);
+    assert!((first - last).abs() < last.abs() * 1e-2, "starts at {first}, stays at {last}");
+}
+
+/// A hosted plugin that takes a knob change only on the thread that made it, as plugins do that
+/// pass one they get on another thread on to a message loop. Its level is the knob, and as an
+/// instrument also the last controller. Its latency shows once it ran, so a bounce starts it over.
+struct KnobsOnMainThread {
+    inner: Box<dyn Plugin>,
+    made_on: std::thread::ThreadId,
+    level: f32,
+    next: f32,
+    ran: bool,
+    latency: usize,
+}
+
+impl Plugin for KnobsOnMainThread {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, _: f32, _: usize, _: usize) {
+        self.level = 1.0;
+    }
+    fn latency(&self) -> usize {
+        self.latency
+    }
+    fn idle(&mut self) {
+        self.latency = usize::from(self.ran);
+    }
+    fn reset(&mut self) {}
+    fn set_param(&mut self, _: &str, v: f32) -> bool {
+        self.next = v;
+        true
+    }
+    fn param(&self, _: &str) -> Option<f32> {
+        Some(self.next)
+    }
+    fn midi(&mut self, _: usize, msg: [u8; 3]) {
+        self.next = f32::from(msg[2]) / 127.0;
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.ran = true;
+        if std::thread::current().id() == self.made_on {
+            self.level = self.next;
+        }
+        for x in io.iter_mut().flat_map(|c| c.iter_mut().take(frames)) {
+            *x = (*x + 0.1) * self.level;
+        }
+    }
+}
+
+/// The bounce of `s`, which must stay the same with seven more tracks.
+fn bounce_with_more_tracks(mut s: Session) -> Vec<Vec<f32>> {
+    const ID: &str = "clap:test.knobs-on-main-thread";
+    instances::register_test_plugin(ID, || {
+        let inner = soundcraft_dsp::create("gain").unwrap();
+        Box::new(KnobsOnMainThread { inner, made_on: std::thread::current().id(), level: 1.0, next: 1.0, ran: false, latency: 0 })
+    });
+    let bounce = |s: &Session| render_range(s, Range::new(0, 4096), 256);
+    let alone = bounce(&s);
+    for _ in 0..7 {
+        s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    }
+    assert!(bounce(&s) == alone, "seven empty tracks change nothing");
+    instances::unregister_test_plugin(ID);
+    alone
+}
+
+#[test]
+fn a_bounce_moves_hosted_knobs_however_many_tracks_there_are() {
+    let knob = soundcraft_dsp::create("gain").unwrap().info().params[0].id;
+    let plain = || {
+        let (mut s, t) = session_with_dc(0.5, 4096);
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.knobs-on-main-thread"));
+        (s, t)
+    };
+    let untouched = bounce_with_more_tracks(plain().0);
+
+    let (mut s, t) = plain();
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: 0, param: knob.into() });
+    lane.set_point(0, 1.0);
+    lane.set_point(4095, 0.0);
+    s.track_mut(t).unwrap().automation.push(lane);
+    let moved = bounce_with_more_tracks(s);
+    assert_ne!(moved[0][100], moved[0][4000], "the lane is heard");
+
+    let (mut s, t) = plain();
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().params.insert(knob.into(), 0.25);
+    assert_ne!(bounce_with_more_tracks(s)[0][4000], untouched[0][4000], "the stored knob is heard");
+}
+
+#[test]
+fn a_bounce_sends_a_hosted_instrument_its_controllers_however_many_tracks_there_are() {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.knobs-on-main-thread"));
+    let id = s.new_clip_id();
+    let ctrls = [(0, 100), (40, 20)].map(|(tick, value)| soundcraft_midi::CtrlEvent { tick, channel: 0, kind: CtrlKind::Cc(1), value }).to_vec();
+    let clip = Clip::midi(id, "wheel", 0, 4096, soundcraft_midi::Sequence { ctrls, ..Default::default() });
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(clip);
+    let out = bounce_with_more_tracks(s);
+    assert_ne!(out[0][100], out[0][4000], "the wheel is heard");
+}
+
+/// A clip plays through its EQ and a compressor with Lookahead while the two other clips of its track lose their
+/// effects within a block. It goes on as if nothing was edited.
+#[test]
+fn edits_of_other_clips_effects_leave_a_running_lookahead_alone() {
+    let mut s = Session::default();
+    let noise = (0..30_000_u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 16) as f32 / 65_536.0 - 0.5).collect();
+    s.pool.insert(SourceId(906), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![noise] })));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    for at in [0, 100_000, 200_000] {
+        let clip = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "x", SourceId(906), 0, at, 30_000));
+        for (param, value) in [("eq.low_mid_gain", 9.0), ("comp.threshold", -40.0), ("comp.lookahead", 5.0)] {
+            s.edit.values.insert(format!("clip_fx.{}.{param}", clip.0), value);
+        }
+    }
+    let [plain, edited] = [false, true].map(|with_edits| {
+        let mut s = s.clone();
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        let (mut maker, mut heard) = (PartsMaker::default(), Vec::new());
+        for block in 0..40 {
+            for edit in 0..3 {
+                if with_edits && block == 20 && edit > 0 {
+                    let other = format!("clip_fx.{}.", s.tracks[0].clips()[edit].id.0);
+                    s.edit.values.retain(|k, _| !k.starts_with(&other));
+                }
+                if let Some((parts, now)) = maker.parts(&s, 48_000.0, 512, &[], &[]) {
+                    assert!(eng.offer(parts).is_none());
+                    maker = now;
+                }
+            }
+            let mut out = vec![vec![0.0; 512]; 2];
+            eng.render(&s, block * 512, 512, &mut out);
+            eng.take_offered(&mut offers());
+            heard.extend_from_slice(&out[0]);
+        }
+        heard
+    });
+    assert!(plain[10_240..].iter().any(|x| *x != 0.0));
+    assert!(edited == plain, "the clip that plays sounds different after the edits");
+}
+
+/// A track is deleted and comes back without the EQ of its clip, both within a block. An EQ the clip gets later starts
+/// afresh, not with what the old one held.
+#[test]
+fn a_track_back_within_a_block_without_clip_effects_holds_none() {
+    let mut s = Session::default();
+    s.pool.insert(SourceId(906), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] })));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let clip = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "x", SourceId(906), 0, 0, 48_000));
+    let (without_eq, mut without_track) = (s.clone(), s.clone());
+    without_track.tracks.clear();
+    s.edit.values.insert(format!("clip_fx.{}.eq.output_gain", clip.0), -20.0);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let mut maker = PartsMaker::default();
+    let mut out = vec![vec![0.0; 512]; 2];
+    for (block, sent) in [&[&s][..], &[&without_track, &without_eq]].into_iter().enumerate() {
+        for s in sent {
+            let (parts, now) = maker.parts(s, 48_000.0, 512, &[], &[]).unwrap();
+            assert!(eng.offer(parts).is_none());
+            maker = now;
+        }
+        eng.render(sent[sent.len() - 1], block as i64 * 512, 512, &mut out);
+        eng.take_offered(&mut offers());
+        assert_eq!(eng.strips[&t].clip_fx.len(), 1 - block);
+    }
+}
+
 /// The Master's strip shows how much its dynamics turn the mix down, as a track's does.
 #[test]
 fn the_master_meter_shows_the_gain_reduction_of_its_inserts() {
@@ -5891,4 +7363,74 @@ fn a_master_made_inactive_shows_no_level_and_no_gain_reduction() {
     assert!(peak > 0.0 && reduction > 0.0, "{peak} {reduction}");
     s.track_mut(master).unwrap().inactive = true;
     assert_eq!(shown(&s), (0.0, 0.0));
+}
+
+/// Playback stops within the few milliseconds before a clip with an EQ. When the clip plays next, its EQ is as after any
+/// other Stop: there from the first sample.
+#[test]
+fn a_stop_just_before_a_clip_leaves_its_eq_ready() {
+    let (mut s, t) = session_with_dc(0.5, 9600);
+    s.edit.click = false;
+    let clip = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0];
+    clip.start = 900;
+    let key = format!("clip_fx.{}.eq.output_gain", clip.id.0);
+    s.edit.values.insert(key, -20.0);
+    let heard = |stops: &[i64]| {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let mut out = vec![vec![0.0; 512]; 2];
+        for at in stops {
+            eng.render(&s, *at, 512, &mut out);
+            eng.reset();
+        }
+        eng.render(&s, 900, 512, &mut out);
+        out
+    };
+    // Stopped once while the clip played, and once 388 samples before it.
+    assert_eq!(heard(&[0])[0][0], heard(&[1024])[0][0]);
+}
+
+/// An input heard on a bus did not wait, but the aux there still reads its automation with the tracks that did.
+#[test]
+fn a_monitored_input_leaves_its_aux_automation_with_the_played_tracks() {
+    for (way, returned) in [("send", false), ("output", false), ("output", true)] {
+        let falls_at = |monitored: bool| {
+            let mut s = Session::default();
+            s.edit.click = false;
+            s.pool.insert(SourceId(900), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 9000]] })));
+            let [bus, other] = ["Verb", "Echo"].map(|name| s.add_bus(name, ChannelFormat::Mono));
+            let [played, input, latent] = [(); 3].map(|()| s.add_track(TrackKind::Audio, ChannelFormat::Mono, None));
+            let clip = Clip::audio(s.new_clip_id(), "dc", SourceId(900), 0, 0, 9000);
+            s.track_mut(played).unwrap().playlist_mut().unwrap().clips.push(clip);
+            for t in [played, input] {
+                let mixer = &mut s.track_mut(t).unwrap().mixer;
+                let send = |b| Some(soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Bus(b)) });
+                mixer.output = if way == "output" { Route::Bus(bus) } else { Route::None };
+                mixer.sends[0] = if way == "send" { send(bus) } else { None };
+                mixer.sends[1] = if returned { send(other) } else { None };
+            }
+            s.track_mut(input).unwrap().mixer.input_monitor = monitored;
+            s.track_mut(latent).unwrap().mixer.inserts[0] = Some(Insert::new("maximizer"));
+            let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
+            s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+            let points = [(4000, 0.0), (4001, -144.0)].map(|(at, value)| soundcraft_model::AutomationPoint { at, value });
+            s.track_mut(aux).unwrap().lane_mut(&AutoParam::Volume).points = points.to_vec();
+            if returned {
+                let echo = s.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
+                let mixer = &mut s.track_mut(echo).unwrap().mixer;
+                (mixer.input, mixer.output) = (Route::Bus(other), Route::Bus(bus));
+                mixer.inserts[0] = Some(Insert::new("maximizer"));
+            }
+            let mut eng = MixEngine::new(48_000.0, 512);
+            eng.input = vec![vec![0.0; 512]];
+            let mut heard = Vec::new();
+            for b in 0..12 {
+                let mut out = vec![vec![0.0f32; 512]; 2];
+                eng.render(&s, b * 512, 512, &mut out);
+                heard.extend_from_slice(&out[0]);
+            }
+            let start = heard.iter().position(|x| x.abs() > 0.1).unwrap();
+            start + heard[start..].iter().position(|x| x.abs() < 0.1).unwrap()
+        };
+        assert_eq!(falls_at(true), falls_at(false), "{way}, another aux returns onto the bus: {returned}");
+    }
 }

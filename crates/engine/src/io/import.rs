@@ -375,7 +375,7 @@ impl LargeImport {
             Some(d) => (d.to_path_buf(), false),
             None => (unsaved_dir?.to_path_buf(), true),
         };
-        let named = super::named_files(e.session(), &dir);
+        let named = super::named_files(e, &dir);
         Some(LargeImport { dir: dir.join("Audio Files"), owner_only, cancel: Arc::default(), named })
     }
 }
@@ -607,12 +607,22 @@ pub struct PreparedMovie {
     pub(crate) stamp: Option<super::MovieStamp>,
     pub(crate) picture: std::result::Result<soundcraft_video::MovieInfo, String>,
     pub(crate) audio: Result<(craft_audio::AudioInfo, Arc<SourceAudio>)>,
+    /// Whether the audio is missing because it is too long to hold in memory.
+    pub(crate) too_long: bool,
 }
 
 impl PreparedMovie {
     /// Whether the file has neither a readable picture nor audio: importing it fails.
     pub fn is_empty(&self) -> bool {
         self.picture.is_err() && self.audio.is_err()
+    }
+
+    /// Why the file at `path` has no usable picture, when all there is to import from it is sound too long to hold in
+    /// memory: a movie import places nothing of such a file, and [`decode_import_into`] converts it to one played from
+    /// disk. `None` also for a file written since it was read, which can be a whole movie by now.
+    pub fn only_long_sound(&self, path: &Path) -> Option<&str> {
+        let why = self.picture.as_ref().err()?;
+        (self.too_long && self.read_from_the_file_as_it_is(path)).then_some(why.as_str())
     }
 
     /// Whether the file at `path` still has the stamp it had before this was read from it. A file that can no
@@ -645,8 +655,9 @@ pub fn prepare_movie(path: &str, rate: u32) -> Result<PreparedMovie> {
 pub(crate) fn prepare_movie_bytes(path: &str, bytes: Vec<u8>, rate: u32) -> PreparedMovie {
     let bytes: Arc<[u8]> = bytes.into();
     let picture = soundcraft_video::Movie::open(Arc::clone(&bytes)).map(|m| m.info().clone()).map_err(|e| e.to_string());
-    let audio = decode_import_bytes(&soundtrack_name(path), &bytes, rate);
-    PreparedMovie { key: file_key(Path::new(path)), rate, stamp: None, picture, audio }
+    let audio = decode_in_memory(&soundtrack_name(path), &bytes, rate);
+    let too_long = matches!(audio, Err(Decoded::TooLarge(_)));
+    PreparedMovie { key: file_key(Path::new(path)), rate, stamp: None, picture, audio: audio.map_err(EngineError::from), too_long }
 }
 
 /// Place a prepared movie's soundtrack on a new audio track, as `import_audio_bytes` does.

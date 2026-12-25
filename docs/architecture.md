@@ -52,7 +52,8 @@ report.
 `soundcraft_mix::MixEngine::render(session, pos, frames, out)` renders one block: clips (gain,
 fades, clip effects) → trim → inserts → pre-fader sends → fader/mute (automation, VCA, trim
 automation) → post-fader sends → pan → busses → aux inputs → master faders. Independent strips
-process in parallel; plugin delay compensation aligns every path, the master faders' inserts included. The same engine renders
+process in parallel (in a bounce, a strip whose hosted plugin gets knob changes stays on the calling thread, as some plugins take them only there); plugin delay compensation aligns every path, the master faders' inserts included, except a monitored input,
+which is heard without waiting for the slowest track (as Pro Tools suspends compensation on it). The same engine renders
 bounces offline (`RangeRender`, streamed to the file block by block) and realtime playback
 (`soundcraft_playback::Player`, which owns it on the audio thread and receives new session
 snapshots through a channel).
@@ -64,12 +65,16 @@ they differ. There is no device or buffer-size selection, no ASIO, and no MIDI d
 rate play from disk, a few blocks at a time in memory; other sources are decoded whole into the
 `SourcePool`. Recordings are written to disk as they record, a long take going on in a new file.
 
-Files played from disk (`crates/mix/src/stream.rs`) share one memory limit for the whole app, 1 GB
-unless `setup.disk_cache` or *Setup › Playback Engine* says otherwise. When it is full, blocks
+Files played from disk (`crates/mix/src/stream.rs`) share one memory limit for the whole app:
+about an eighth of the computer's memory (2 GB with 16 GB) unless `setup.disk_cache` or
+*Setup › Playback Engine* says otherwise. That starting size is one the menu offers, from 256 MB
+to 32 GB, goes by what a Linux cgroup (a container, a systemd scope or slice) lets the app use,
+and is 1 GB when the system doesn't say how much memory there is. When the limit is full, blocks
 nothing plays go first, then the read-ahead furthest from playing. The block a clip plays and the
 next one are always read, even over the limit, for up to eight clips of one file playing at once
-(a ninth at another place in the file is not followed, so its block may not be there). The
-waveform overviews are not counted.
+(a ninth at another place in the file is not followed, so its block may not be there). A bounce
+reads the block it renders from in the same way, so the memory in use can pass the limit by the
+blocks being played or bounced at that moment. The waveform overviews are not counted.
 
 `soundcraft-video` holds our own H.264, ProRes and Motion JPEG decoders and the ISO-BMFF demuxer
 for the video track. Hosted plugins (`clap-host`, `vst3-host`, `au-host`) are scanned, created and
