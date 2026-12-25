@@ -911,6 +911,23 @@ mod tests {
             h.run_steps(2);
             assert_eq!(h.state().engine.session().edit.value("song.start", -1.0), 0.0);
             assert_eq!(h.state().ui.status.contains("Undo"), tempo_change, "{}", h.state().ui.status);
+            if tempo_change {
+                // Undo brings the changes back: the warning goes, and a status about something else stays.
+                h.state_mut().run("edit.undo", json!({})).unwrap();
+                assert!(h.state().ui.status.is_empty(), "{}", h.state().ui.status);
+                h.state_mut().run("edit.redo", json!({})).unwrap();
+                h.state_mut().ui.status = "Something else".into();
+                h.state_mut().run("edit.undo", json!({})).unwrap();
+                assert_eq!(h.state().ui.status, "Something else");
+                // A later move that loses nothing clears the warning.
+                h.state_mut().run("edit.redo", json!({})).unwrap();
+                h.state_mut().ui.status = crate::localization::text(
+                    "The time taken away had tempo, meter, key or automation changes in it, and they went with it. Undo brings them back.",
+                )
+                .into();
+                h.state_mut().run("event.move_song_start", json!({"to": 0})).unwrap();
+                assert!(h.state().ui.status.is_empty(), "{}", h.state().ui.status);
+            }
         }
     }
 

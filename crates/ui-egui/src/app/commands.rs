@@ -425,6 +425,7 @@ impl SoundApp {
                     "mix.record_arm" => self.report_record_safe(&v),
                     "mix.record_safe" => self.report_record_safe_switch(&v),
                     "event.move_song_start" => self.report_song_start(&v),
+                    "edit.undo" | "edit.redo" => self.forget_song_start_warning(),
                     "track.split_into_mono" => self.report_split(&v),
                     _ => {}
                 }
@@ -539,13 +540,25 @@ impl SoundApp {
     /// Says when moving the song start back took changes away with the time before the new start.
     fn report_song_start(&mut self, v: &Value) {
         if v["changes_lost"] == true {
-            self.ui.status = crate::localization::text(
-                "The time taken away had tempo, meter, key or automation changes in it, and they went with it. Undo brings them back.",
-            )
-            .to_string();
+            self.ui.status = song_start_changes_lost().to_string();
             self.ui.announce_status();
+        } else {
+            self.forget_song_start_warning();
         }
     }
+
+    /// Clears the changes-lost warning when it no longer applies (Undo or Redo moved the history, or a later move
+    /// lost nothing), and leaves any other status alone.
+    fn forget_song_start_warning(&mut self) {
+        if self.ui.status == song_start_changes_lost() {
+            self.ui.status.clear();
+        }
+    }
+}
+
+/// What the status line says when moving the song start back took changes away.
+fn song_start_changes_lost() -> &'static str {
+    crate::localization::text("The time taken away had tempo, meter, key or automation changes in it, and they went with it. Undo brings them back.")
 }
 
 /// What the status line says of the automation a paste, move or copy left out (`skipped_lanes`).
