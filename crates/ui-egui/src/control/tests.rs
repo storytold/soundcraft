@@ -1156,6 +1156,74 @@ fn a_timed_out_track_drag_cancels_without_dropping_and_the_next_drag_works() {
     assert!(!ctx.input(|i| i.pointer.any_down()));
 }
 
+/// Windows and macOS report which mouse buttons are really down, and none is during a scripted drag.
+#[test]
+fn a_scripted_drag_lasts_until_its_release_where_the_system_reports_no_button_down() {
+    use craft_window::system::{FakeSystem, HeldButtons};
+    let (mut a, ctx) = (app(), egui::Context::default());
+    let system = Arc::new(FakeSystem::new());
+    system.set_buttons_held(Some(HeldButtons::NONE));
+    crate::framework::install_with(&ctx, craft_host::target::ShellInfo::default(), system).unwrap();
+    a.advance_test_clock(Duration::ZERO);
+    warm(&mut a, &ctx);
+    // A frame as the desktop app runs it: the runtime reads the system's buttons in `before_input`.
+    let app_frame = |a: &mut SoundApp, ctx: &egui::Context, mut raw: RawInput| {
+        a.raw_input_hook(ctx, &mut raw);
+        a.before_input(ctx, &raw);
+        let mut out = ctx.run_ui(raw, |ui| {
+            a.logic(ui.ctx());
+            a.ui(ui);
+        });
+        out.textures_delta.clear();
+    };
+    let order = |a: &SoundApp| a.engine.session().tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+    let before = order(&a);
+    let (first, third) = (a.edit_layout.rows[0].1, a.edit_layout.rows[2].1);
+    let params = json!({"x": first[0] + 40.0, "y": first[1] + 12.0, "to_x": first[0] + 40.0, "to_y": third[1], "steps": 6});
+
+    let (req, reply) = ControlRequest::new("ui.drag", params.clone());
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    for _ in 0..4 {
+        app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    assert!(ctx.input(|i| i.pointer.primary_down()), "the press holds while the pointer moves");
+    a.advance_test_clock(Duration::from_secs(16));
+    for _ in 0..3 {
+        app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    assert_eq!(reply.try_recv().unwrap()["ok"], false);
+    assert!(!ctx.input(|i| i.pointer.any_down()), "a timed-out drag leaves no button held");
+    assert_eq!(order(&a), before, "and drops nothing");
+
+    let (req, reply) = ControlRequest::new("ui.drag", params);
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    // Bounded like `deliver_gestures`: the frozen clock never expires a gesture that stays pending.
+    for _ in 0..MAX_SYNTHETIC_EVENTS + 16 {
+        if !gesture_pending(&a) {
+            break;
+        }
+        app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    let mut moved = before;
+    moved.swap(0, 1);
+    assert_eq!(order(&a), moved, "the track lands where the drag let go");
+
+    // Once the script is done, a press whose release the window missed ends as before.
+    let press =
+        egui::Event::PointerButton { pos: pos2(300.0, 300.0), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    let mut raw = raw_input(800.0, 600.0, 8192);
+    raw.events.push(press);
+    // The scripted gesture's grace, in which real pointer events are ignored, runs out first.
+    for _ in 0..8 {
+        app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    app_frame(&mut a, &ctx, raw);
+    assert!(ctx.input(|i| i.pointer.primary_down()));
+    app_frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    assert!(!ctx.input(|i| i.pointer.primary_down()));
+}
+
 /// Wheel scrolls use line units and report `wheel`; point scrolls use trackpad phases and report `trackpad`, both
 /// only after delivery.
 #[test]
@@ -1496,6 +1564,29 @@ fn a_stems_bounce_runs_over_frames_and_answers_after_the_last_file() {
     assert_eq!(later_reply.try_recv().unwrap()["ok"], true);
 }
 
+/// The answer and the status line name both the audio and the plugins that the stems were rendered without.
+#[test]
+fn a_stems_bounce_over_frames_names_everything_it_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, req, reply) = stems_request(dir.path());
+    let ctx = egui::Context::default();
+    let s = a.engine.session_mut();
+    let (kick, lead) = (s.tracks[0].clips()[0].source().unwrap(), s.tracks[1].id);
+    s.pool.remove(kick);
+    let source = s.track(lead).unwrap().clips()[0].source().unwrap();
+    let huge = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![f32::MAX; 4_800]] };
+    s.pool.insert(source, Arc::new(soundcraft_model::SourceAudio::new(huge)));
+    a.engine.execute("mix.insert", &json!({"track": lead.0, "slot": 0, "plugin": "gain", "params": {"gain": 24.0}})).unwrap();
+    run_request(&mut a, &ctx, &req);
+    step_stems(&mut a, &ctx, &reply, |a| a.bounce.is_none());
+    let answer = reply.try_recv().expect("one reply");
+    let result = &answer["result"];
+    assert_eq!(result["missing_audio"], json!([{"audio": "Kick", "track": "Kick"}]), "{answer}");
+    assert_eq!(result["failed_plugins"][0]["track"], "Lead", "{answer}");
+    let status = &a.ui.status;
+    assert!(status.contains("The audio file of Kick on Kick is missing") && status.contains("Gain on Lead"), "{status}");
+}
+
 /// Without a track there is nothing to write: the request is refused, not answered with no files, and leaves no folder.
 #[test]
 fn a_stems_bounce_of_an_empty_session_is_refused() {
@@ -1527,6 +1618,28 @@ fn a_stopped_stems_bounce_answers_and_keeps_its_finished_files() {
     assert_eq!(reply.try_recv().expect("one reply")["ok"], false);
     assert!(a.bounce.is_none() && a.stems.is_none() && !a.bounce_close_pending);
     assert!(first.exists() && !second.exists());
+}
+
+/// Closing the window during a stems bounce waits for all of its files: whoever asked for them over the control channel
+/// would otherwise get some, and no answer.
+#[test]
+fn a_close_during_a_stems_bounce_waits_for_its_last_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, req, reply) = stems_request(dir.path());
+    let ctx = egui::Context::default();
+    run_request(&mut a, &ctx, &req);
+    assert!(!crate::bounce::publishing(&a), "the first stem still renders");
+    assert!(crate::bounce::defer_close(&mut a));
+    let mut closed = false;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while a.stems.is_some() {
+        assert!(Instant::now() < deadline && !closed, "{}", a.ui.status);
+        let out = ctx.run_logic(&RawInput::default(), |ctx| crate::bounce::step(&mut a, ctx));
+        closed |= out.viewport_commands.get(&ViewportId::ROOT).is_some_and(|v| v.contains(&ViewportCommand::Close));
+    }
+    assert!(closed, "the close is asked for again after the last file");
+    let answer = reply.try_recv().expect("one reply");
+    assert_eq!(answer["result"]["files"].as_array().map(Vec::len), Some(2), "{answer}");
 }
 
 /// Every stem of an agent's request stays inside its folders, not only the one started while the request ran.

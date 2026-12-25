@@ -1030,10 +1030,10 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
     // The file as it is just before its code is loaded: that is the copy this process then keeps.
     let at_load = stamp(&desc.path);
     let bundle = Bundle::load(&desc.path);
-    let made = bundle.and_then(|b| {
+    let made = bundle.clone().and_then(|b| {
         b.instantiate(&cid).or_else(|e| {
             // Perhaps for a copy that still waits for its messages.
-            if !crate::ffi::release_waiting() {
+            if !crate::ffi::release_waiting(&b) {
                 return Err(e);
             }
             b.instantiate(&cid)
@@ -1071,7 +1071,7 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
         }
         Err(e) => {
             // Perhaps refused for a copy that still waits, which only the UI thread can end: not for good then.
-            if !crate::ffi::any_waiting() {
+            if !bundle.is_ok_and(|b| crate::ffi::any_waiting(&b)) {
                 r.failed.insert(id.to_string(), desc.path.clone());
             }
             Err(e)

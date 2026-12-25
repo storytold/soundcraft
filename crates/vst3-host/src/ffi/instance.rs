@@ -618,18 +618,23 @@ pub(crate) enum Release {
     All,
 }
 
-/// Whether a plugin that was let go of is still there.
-pub(crate) fn any_waiting() -> bool {
-    !dropped().is_empty()
+/// Whether a plugin of `bundle` that was let go of is still there.
+pub(crate) fn any_waiting(bundle: &Arc<Bundle>) -> bool {
+    dropped().iter().any(|d| Arc::ptr_eq(&d.inst.bundle, bundle))
 }
 
-/// Terminates every plugin let go of, when there are any and this is the UI thread. Whether it did.
-pub(crate) fn release_waiting() -> bool {
-    let any = super::window::on_main_thread() && !dropped().is_empty();
-    if any {
-        release_dropped(Release::All);
+/// Terminates the plugins of `bundle` that were let go of, when this is the UI thread, to make room for a new one. The
+/// others keep waiting for their messages. Whether there were any.
+pub(crate) fn release_waiting(bundle: &Arc<Bundle>) -> bool {
+    if !super::window::on_main_thread() {
+        return false;
     }
-    any
+    let goes = |d: &Dropped| Arc::ptr_eq(&d.inst.bundle, bundle) && !d.inst.editor.busy();
+    // Not under the lock: a plugin may take its time.
+    let all = std::mem::take(&mut *dropped());
+    let (gone, wait): (Vec<_>, Vec<_>) = all.into_iter().partition(goes);
+    dropped().extend(wait);
+    !gone.is_empty()
 }
 
 /// Terminates the plugins that were let go of and waited for the UI thread. UI thread only (no-op elsewhere).

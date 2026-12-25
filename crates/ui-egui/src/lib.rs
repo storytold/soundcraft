@@ -37,6 +37,7 @@ pub mod media_catalog;
 pub mod menus;
 pub mod mix_window;
 mod name_fit;
+pub mod opening;
 pub mod os_window;
 pub mod palette;
 pub mod panels;
@@ -603,6 +604,12 @@ pub struct SoundApp {
     /// Punch range to trim the take to (pre/post-roll recordings), or the loop range the passes
     /// start at when loop recording.
     punch: Option<Range>,
+    /// The edit selection was moved during the record pass (a marker recall, Tab): Stop leaves
+    /// the insertion there instead of where the transport stopped.
+    selection_cued: bool,
+    /// The edit selection when the record pass started. One changed by the end of the pass (a
+    /// drag in the track area) counts as moved: Stop leaves it there too.
+    record_selection: Option<Range>,
     recorder_failed: bool,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
@@ -833,6 +840,9 @@ pub struct SoundApp {
     write_pass: WritePass,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
+    /// Plugins whose edit left their editor but whose state the session doesn't hold: the plugin gave
+    /// none, or the session couldn't store it. Opening another session asks about them (see `opening`).
+    editor_states_unread: Vec<(TrackId, usize)>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
     /// Source controls updated by the panel since the last editor poll.
@@ -872,6 +882,8 @@ pub struct SoundApp {
     pub(crate) stems: Option<bounce::StemsExport>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    /// The session being read in the background, to open next.
+    pub opening: opening::Opening,
     #[cfg(any(unix, windows))]
     pub media: media_catalog::MediaCatalog,
     /// Test-only: owns the process-wide palette lock while this app exists, so frames painted

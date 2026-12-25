@@ -14,6 +14,11 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
         app.ui.say(crate::localization::text("A bounce is already running").into());
         return false;
     }
+    // The session being read couldn't take over while the bounce runs. The menu bar of macOS still gets here.
+    if app.opening.busy() {
+        app.ui.say(crate::opening::wait_for_it().into());
+        return false;
+    }
     // Publication refuses to run during a take.
     if app.engine.transport.recording {
         app.ui.say(crate::localization::text("Finish recording before bouncing").to_owned());
@@ -48,6 +53,11 @@ pub(crate) struct StemsExport {
 pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::mpsc::Sender<Value>) -> Result<(), String> {
     if app.bounce.is_some() {
         app.ui.say(crate::localization::text("A bounce is already running").to_owned());
+        return Err(app.ui.status.clone());
+    }
+    // As in [`start`]: the session being read couldn't take over while the stems render.
+    if app.opening.busy() {
+        app.ui.say(crate::opening::wait_for_it().into());
         return Err(app.ui.status.clone());
     }
     if app.engine.transport.recording {
@@ -99,7 +109,7 @@ fn stem_done(app: &mut SoundApp, mut export: StemsExport, path: std::path::PathB
         }
         Ok(None) => {
             let reply = export.stems.reply();
-            explain_failed_plugins(app, &reply);
+            explain_what_is_missing(app, &reply);
             let _ = export.reply.send(crate::control::ok(reply));
             Ok(true)
         }
@@ -130,8 +140,15 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     // Control commands run before this slice, but their transport requests are applied later
-    // in the frame. Do not start a publication while a new take is about to be recorded.
-    if !publishing && app.engine.transport_requests.iter().any(|r| matches!(r, soundcraft_engine::TransportRequest::Record)) {
+    // in the frame. Do not start a publication while a new take is about to be recorded, whether the
+    // request is a plain Record or a RecordInto that Return to Zero made of it.
+    if !publishing
+        && app
+            .engine
+            .transport_requests
+            .iter()
+            .any(|r| matches!(r, soundcraft_engine::TransportRequest::Record | soundcraft_engine::TransportRequest::RecordInto(_)))
+    {
         stop(app, "Finish or cancel the bounce before recording");
         return;
     }
@@ -165,12 +182,10 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
                 done.peak_db,
                 done.lufs
             );
+            let missing: Vec<(&str, &str)> = done.missing_audio.iter().map(|m| (m.audio.as_str(), m.track.as_str())).collect();
             let failed: Vec<(&str, &str)> = done.failed_plugins.iter().map(|f| (f.plugin.as_str(), f.track.as_str())).collect();
-            Some(match failed_plugins(&failed) {
-                // First, so a narrow window doesn't cut it off.
-                Some(failed) => format!("{failed} {bounced}"),
-                None => bounced,
-            })
+            // First, so a narrow window doesn't cut it off.
+            Some([missing_audio(&missing), failed_plugins(&failed), Some(bounced)].into_iter().flatten().collect::<Vec<_>>().join(" "))
         }
         Err(e) => {
             if let Some(export) = app.stems.take() {
@@ -208,8 +223,12 @@ pub(crate) fn refuse_during_publication(app: &mut SoundApp) -> bool {
     true
 }
 
+/// Holds a close back while a bounce is published, and for all of a stems bounce: whoever asked for it over a control
+/// channel waits for its files. Its window can cancel it.
 pub(crate) fn defer_close(app: &mut SoundApp) -> bool {
-    if !refuse_during_publication(app) {
+    if app.stems.is_some() {
+        app.ui.say(crate::localization::text("Finish or cancel the bounce first").to_owned());
+    } else if !refuse_during_publication(app) {
         return false;
     }
     app.bounce_close_pending = true;
@@ -265,23 +284,58 @@ fn failed_plugins(failed: &[(&str, &str)]) -> Option<String> {
     }
 }
 
-/// Puts the plugins that a command's `reply` says dropped out of what it rendered on the status line.
-pub(crate) fn explain_failed_plugins(app: &mut SoundApp, reply: &Value) {
-    let named = reply["failed_plugins"].as_array().into_iter().flatten();
-    let failed: Vec<(&str, &str)> = named.filter_map(|f| Some((f["plugin"].as_str()?, f["track"].as_str()?))).collect();
-    if let Some(status) = failed_plugins(&failed) {
-        app.ui.say(status);
+/// The status line about audio (each with its track) that a bounce was rendered without.
+fn missing_audio(missing: &[(&str, &str)]) -> Option<String> {
+    match missing {
+        [] => None,
+        [(name, track)] => Some(crate::localized_format!(
+            "The audio file of {name} on {track} is missing, so this was rendered without it.",
+            name = name,
+            track = track
+        )),
+        many => {
+            let named = many.iter().take(soundcraft_engine::io::NAMED_MISSING_AUDIO);
+            let names: Vec<String> = named.map(|(name, track)| crate::localized_format!("{name} on {track}", name = name, track = track)).collect();
+            let more = many.len().saturating_sub(names.len());
+            let mut names = names.join(", ");
+            if more > 0 {
+                names = crate::localized_format!("{names} and {count} more", names = names, count = more);
+            }
+            Some(crate::localized_format!(
+                "{count} audio files are missing, so this was rendered without them: {names}.",
+                count = many.len(),
+                names = names
+            ))
+        }
     }
 }
 
-/// Refuses to replace the session while a bounce holds its own copy: two large sessions could run
-/// out of memory. True when refused; the status line says why.
+/// Puts what a command's `reply` says is missing from what it rendered on the status line.
+pub(crate) fn explain_what_is_missing(app: &mut SoundApp, reply: &Value) {
+    let listed = |list: &str, name: &str| -> Vec<(&str, &str)> {
+        let all = reply[list].as_array().into_iter().flatten();
+        all.filter_map(|x| Some((x[name].as_str()?, x["track"].as_str()?))).collect()
+    };
+    let missing = missing_audio(&listed("missing_audio", "audio"));
+    let failed = failed_plugins(&listed("failed_plugins", "plugin"));
+    let status: Vec<String> = [missing, failed].into_iter().flatten().collect();
+    if !status.is_empty() {
+        app.ui.say(status.join(" "));
+    }
+}
+
+/// Refuses to replace the session while a bounce holds its own copy, or another session is being
+/// opened: two large sessions could run out of memory. A control request is also refused while one
+/// that is read waits for an answer. True when refused; the status line says why.
 pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
+    let opening = app.opening.busy() || (app.remote_request && app.opening.pending());
     if let Some(job) = &app.bounce {
         let message = if job.is_publishing() { "Wait for the bounce to finish publishing" } else { "Finish or cancel the bounce first" };
         app.ui.say(crate::localization::text(message).into());
+    } else if opening {
+        app.ui.say(crate::opening::wait_for_it().into());
     }
-    app.bounce.is_some()
+    app.bounce.is_some() || opening
 }
 
 /// Whether to render another block in this call: for 30 ms.
