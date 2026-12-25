@@ -1614,4 +1614,39 @@ mod tests {
         assert_eq!(level_after_picking(true, SendsDefault::Unity, "Aux"), Some(-9.0));
         assert_eq!(level_after_picking(true, SendsDefault::NegativeInfinity, "Aux"), Some(-9.0));
     }
+
+    /// A muted pre-fader send's letter stands on a black field, also where a light panel makes the slot light.
+    #[test]
+    fn a_muted_pre_fader_letter_reads_beside_a_light_panel() {
+        use egui::{Color32, Shape};
+        let _palette = crate::theme::lock_test_palette();
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.ui.theme = crate::theme::ThemeMode::Dark;
+        app.ui.window = crate::MainWindow::Mix;
+        for (token, color) in [("surface.panel", "#f3e3c3"), ("text.normal", "#33220f"), ("text.muted", "#33220f")] {
+            app.run("ui.theme.color", json!({"token": token, "color": color, "mode": "dark"})).unwrap();
+        }
+        let kick = app.engine.session().track_by_name("Kick").unwrap().id.0;
+        app.run("mix.new_bus", json!({"name": "Verb"})).unwrap();
+        app.run("mix.send", json!({"track": kick, "slot": 0, "bus": "Verb"})).unwrap();
+        app.run("mix.send_level", json!({"track": kick, "slot": 0, "pre_fader": true, "mute": true})).unwrap();
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        let slot = h.get_by_label("a, Send A for Kick").rect();
+        let ink = h.output().shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "a" && slot.contains(t.visual_bounding_rect().center()) => {
+                Some(t.override_text_color.unwrap_or(t.galley.job.sections[0].format.color))
+            }
+            _ => None,
+        });
+        crate::theme::set_custom_look(&crate::look::CustomLook::default());
+        let ratio = crate::theme::contrast_ratio(ink.expect("the letter"), Color32::BLACK);
+        assert!(ratio >= 4.5, "the letter is {ratio:.2} to 1 on its black field");
+    }
 }
