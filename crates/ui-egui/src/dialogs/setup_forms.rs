@@ -705,8 +705,8 @@ fn answer_position(app: &mut SoundApp, id: DialogId, fields: &DialogFields) {
         if let Some(form) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id) {
             form.answer_ok(Err(crate::mix_window::drop_notice::reason(&e).into()));
         }
-        // The line under the row is not a live region; the status line, where `run` put the error, is.
-        app.ui.announce_status();
+        // The line under the row is not a live region; the status line is, and not every refusal is on it yet.
+        app.ui.say(crate::localization::error_text(&e));
         app.dialogs.refused = app.dialogs.hosted.map(|form| (form, app.ui.status.clone()));
         return;
     }
