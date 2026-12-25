@@ -20,7 +20,8 @@ fn grid_ticks(per_whole: i64) -> i64 {
 
 /// The grid in effect, by name, or in ticks when a command set one that is not on the list.
 fn grid_label(s: &Session) -> String {
-    let ticks = s.edit.value("midi.input_quantize.grid_ticks", grid_ticks(16) as f64).clamp(1.0, 61_440.0) as i64;
+    // Within what the engine records with (`quantize_opts`): a longer grid shows as the one it is cut to.
+    let ticks = s.edit.value("midi.input_quantize.grid_ticks", grid_ticks(16) as f64).clamp(1.0, (16 * TICKS_PER_QUARTER) as f64) as i64;
     GRIDS.iter().find(|g| grid_ticks(g.1) == ticks).map_or_else(|| crate::localized_format!("{n} ticks", n = ticks), |g| g.0.to_string())
 }
 
@@ -61,7 +62,7 @@ pub fn window(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    egui::Window::new(crate::localization::text("Input Quantize"))
+    let shown = egui::Window::new(crate::localization::text("Input Quantize"))
         .id(egui::Id::unique("Input Quantize"))
         .open(&mut open)
         .resizable(false)
@@ -74,6 +75,8 @@ pub fn window(app: &mut SoundApp, ctx: &egui::Context) {
                     .small(),
             );
         });
+    // Escape closes it like the other floating tool windows, when it is the topmost.
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_input_quantize = open;
 }
 
@@ -100,6 +103,13 @@ impl Shown {
         let shown = ctx.data(|d| d.get_temp::<Self>(egui::Id::unique("input_quantize_menu"))).unwrap_or_default();
         if shown.pass + 1 < ctx.cumulative_pass_nr() { Self::default() } else { shown }
     }
+}
+
+/// Whether the toolbar's menu was open when this pass drew it. egui's popup memory does not know it, so the floating
+/// windows' Escape asks here, as it asks that memory about menus and lists.
+pub(crate) fn menu_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Shown>(egui::Id::unique("input_quantize_menu")))
+        .is_some_and(|shown| shown.open && shown.pass == ctx.cumulative_pass_nr())
 }
 
 /// Whether the group fits beside the rest of the toolbar (`others` wide) in a window `width` wide.

@@ -216,3 +216,53 @@ fn opening_the_settings_changes_nothing() {
     assert!(h.query_by_label(SWITCH).is_some());
     assert_eq!(value(&h, "strength"), 33.4);
 }
+
+#[test]
+fn escape_closes_only_the_menu_when_a_floating_window_is_open() {
+    let mut h = harness(2000.0);
+    h.state_mut().ui.show_transport = true;
+    h.run_steps(4);
+    click(&mut h, "1/16, Input Quantize settings");
+    assert!(h.query_by_label(SWITCH).is_some());
+    press(&mut h, Key::Escape);
+    assert!(h.query_by_label(SWITCH).is_none(), "Escape closes the menu");
+    assert!(h.state().ui.show_transport, "and not the window behind it");
+    press(&mut h, Key::Escape);
+    assert!(!h.state().ui.show_transport, "the next one closes the window");
+}
+
+#[test]
+fn escape_closes_the_settings_window_before_the_window_behind_it() {
+    let mut h = harness(2000.0);
+    h.state_mut().ui.show_transport = true;
+    h.run_steps(4);
+    menus::invoke_menu(h.state_mut(), "event.input_quantize", "Event > MIDI Operations > Input Quantize...");
+    h.run_steps(4);
+    assert!(h.query_by_label(SWITCH).is_some());
+    press(&mut h, Key::Escape);
+    assert!(!h.state().ui.show_input_quantize, "Escape closes the settings window, which is on top");
+    assert!(h.state().ui.show_transport, "and leaves Transport open");
+    press(&mut h, Key::Escape);
+    assert!(!h.state().ui.show_transport);
+}
+
+#[test]
+fn hide_floating_windows_closes_the_settings_window() {
+    let mut h = harness(2000.0);
+    menus::invoke_menu(h.state_mut(), "event.input_quantize", "Event > MIDI Operations > Input Quantize...");
+    h.run_steps(4);
+    assert!(h.query_by_label(SWITCH).is_some());
+    h.state_mut().run("window.hide_floating", json!({})).unwrap();
+    h.run_steps(4);
+    assert!(h.query_by_label(SWITCH).is_none());
+}
+
+#[test]
+fn a_grid_longer_than_the_engine_records_with_shows_the_one_it_uses() {
+    let mut h = harness(2000.0);
+    let reported = h.state_mut().run("event.input_quantize", json!({"grid": 40_000})).unwrap();
+    h.run_steps(4);
+    let ticks = reported["grid_ticks"].as_f64().unwrap();
+    assert_eq!(ticks, 15_360.0, "the command reports what a take uses");
+    assert!(h.query_by_label("15360 ticks, Input Quantize settings").is_some(), "the toolbar shows it too");
+}

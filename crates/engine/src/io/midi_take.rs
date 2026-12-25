@@ -573,18 +573,29 @@ mod tests {
         let mut e = Engine::default();
         let keys = armed(&mut e, "Keys", "none");
         let range = Range::new(0, 96_000);
-        let events = [ev(25_000, 0, 0x90, 60, 100), ev(30_000, 0, 0x80, 60, 0)];
+        // 1,100 ticks: the 1/4 grid puts it at 960, the 1/16 grid that it would fall back to at 1,200.
+        let events = [ev(27_500, 0, 0x90, 60, 100), ev(32_500, 0, 0x80, 60, 0)];
         add_midi_recording(&mut e, range, &events, &[], false);
-        e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4"})).unwrap();
+        e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4", "strength": 80, "swing": 20})).unwrap();
         for option in ["options.click", "options.countoff", "options.midi_merge", "options.loop_record"] {
             e.execute(option, &json!({"value": true})).unwrap();
         }
+        let kept = |e: &Engine| {
+            let ed = &e.session().edit;
+            let quantize = ["grid_ticks", "strength", "swing"].map(|k| ed.value(&format!("midi.input_quantize.{k}"), -1.0));
+            (ed.click && ed.countoff && ed.midi_merge && ed.loop_record, ed.flag("midi.input_quantize"), quantize)
+        };
+        let set = (true, true, [960.0, 80.0, 20.0]);
+        assert_eq!(kept(&e), set);
         e.run("edit.undo").unwrap();
-        let ed = &e.session().edit;
-        assert!(ed.click && ed.countoff && ed.midi_merge && ed.loop_record, "these stay as set");
+        assert_eq!(kept(&e), set, "Undo leaves them as set");
+        e.run("edit.redo").unwrap();
+        assert_eq!(kept(&e), set, "and so does Redo");
+        e.run("edit.undo").unwrap();
+        e.execute("event.input_quantize", &json!({"strength": 100, "swing": 0})).unwrap();
         add_midi_recording(&mut e, range, &events, &[], false);
         let start = sequence(&e, keys, range).notes[0].start;
-        assert_eq!((e.session().edit.flag("midi.input_quantize"), start), (true, 960));
+        assert_eq!(start, 960, "the new take is on the 1/4 grid");
     }
 
     /// The release of a note silences the next one of its pitch when it comes after its start.
