@@ -389,7 +389,7 @@ fn remove_range(s: &mut Session, track: TrackId, range: Range, shuffle: bool, ke
     // Like Shuffle's ripple, a locked clip still in the range keeps the clips after it where they are.
     if shuffle && !holds_locked(s, track, range) {
         let moved = ripple(s, track, range.end, -range.len());
-        follow_automation(s, track, range.end, moved);
+        close_up_automation(s, track, range.end, moved);
     }
     removed
 }
@@ -471,7 +471,7 @@ fn take_out_clips(s: &mut Session, ids: &[ClipId], shuffle: bool) -> usize {
     let mut n = 0;
     for track in s.tracks.iter().map(|t| t.id).collect::<Vec<_>>() {
         if shuffle {
-            n += lift_all(s, track, &ids, &HashSet::new()).len();
+            n += lift_all(s, track, &ids, Lifted::Deleted).len();
         }
         if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
             let before = pl.clips.len();
@@ -615,6 +615,28 @@ pub fn cut_time_from_lane(l: &mut AutomationLane, range: Range) {
     }
 }
 
+/// [`cut_time_from_lane`] for a Shuffle ripple: what comes after `range` moves up only as far as `lock`, and from there
+/// on the lane stays as it was.
+fn close_up_lane(l: &mut AutomationLane, range: Range, lock: Samples) {
+    let behind = l.points.split_off(l.points.partition_point(|p| p.at < lock));
+    if let (Some(next), Some(last)) = (behind.first().copied(), l.points.last().copied())
+        && next.value != last.value
+    {
+        // Read off the whole lane, as the point after the lock shapes the curve before it.
+        l.points.push(next);
+        let edge = lock.saturating_sub(1).max(range.end);
+        let (before, after) = (l.value_at(edge, 0.0), l.value_at(lock, 0.0));
+        l.points.pop();
+        l.set_point(edge, before);
+        cut_time_from_lane(l, range);
+        l.set_point(lock, after);
+    } else {
+        cut_time_from_lane(l, range);
+    }
+    let end = l.points.last().map_or(Samples::MIN, |p| p.at);
+    l.points.extend(behind.into_iter().filter(|p| p.at > end));
+}
+
 /// Puts the time `range` into a lane, as Insert Time does with the clips: what was at its start or later moves to its
 /// end, and what is heard on either side keeps its values. The new time has the value there was at its start.
 pub fn insert_time_in_lane(l: &mut AutomationLane, range: Range) {
@@ -699,6 +721,17 @@ fn follow_automation(s: &mut Session, track: TrackId, from: Samples, (by, lock):
         }
         l.points.sort_by_key(|p| p.at);
         l.points.dedup_by_key(|p| p.at);
+    }
+}
+
+/// [`follow_automation`] for material that is deleted: what closes up keeps its values, and so does what stays.
+fn close_up_automation(s: &mut Session, track: TrackId, from: Samples, (by, lock): (Samples, Samples)) {
+    if !s.edit.automation_follows_edit || by >= 0 {
+        return;
+    }
+    let Some(t) = s.track_mut(track) else { return };
+    for l in &mut t.automation {
+        close_up_lane(l, Range::new(from.saturating_add(by), from), lock);
     }
 }
 
@@ -1703,17 +1736,39 @@ pub fn shuffle_slot(s: &Session, track: TrackId, at: Samples, moving: &[ClipId])
     nearest_slot(&shuffle_slots(s, track, moving), at)
 }
 
+/// Why [`lift_all`] takes clips off their track.
+#[derive(Clone, Copy)]
+enum Lifted<'a> {
+    /// To put them down elsewhere. The lanes named here keep their automation.
+    Moved(&'a HashSet<AutoParam>),
+    /// For good: what closes up plays at the levels it had.
+    Deleted,
+}
+
 /// Lift the movable `moving` clips off a track the Shuffle way (see [`lift_plan`]); with
-/// Automation Follows Edit their automation leaves with them, but for the lanes in `stay` (where later clips close up
+/// Automation Follows Edit their automation leaves with them, but for the lanes that stay (where later clips close up
 /// over that time, it goes with the time, as on any lane). Returns the clips, each with the automation that was under
 /// it, timed from its start.
-fn lift_all(s: &mut Session, track: TrackId, moving: &HashSet<ClipId>, stay: &HashSet<AutoParam>) -> Vec<(Clip, Vec<(AutoParam, AutomationPoint)>)> {
+fn lift_all(s: &mut Session, track: TrackId, moving: &HashSet<ClipId>, why: Lifted<'_>) -> Vec<(Clip, Vec<(AutoParam, AutomationPoint)>)> {
     let Some(clips) = s.track(track).map(|t| spans(t.clips())) else { return Vec::new() };
     let (lifts, staying) = lift_plan(clips, moving);
     let mut points: HashMap<ClipId, Vec<(AutoParam, AutomationPoint)>> = HashMap::new();
     for l in &lifts {
-        points.insert(l.id, take_automation(s, track, (l.from, l.from.saturating_add(l.shift)), l.start, stay));
-        follow_automation(s, track, l.from.saturating_add(l.shift), (l.by, l.lock));
+        let end = l.from.saturating_add(l.shift);
+        let taken = match why {
+            Lifted::Moved(stay) => {
+                let taken = take_automation(s, track, (l.from, end), l.start, stay);
+                follow_automation(s, track, end, (l.by, l.lock));
+                taken
+            }
+            Lifted::Deleted => {
+                // Time that doesn't close up stays, without its points.
+                flatten_automation(s, track, l.from, end.saturating_add(l.by), &HashSet::new());
+                close_up_automation(s, track, end, (l.by, l.lock));
+                Vec::new()
+            }
+        };
+        points.insert(l.id, taken);
     }
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return Vec::new() };
     let starts: HashMap<ClipId, Samples> = staying.iter().map(|c| (c.id, c.start)).collect();
@@ -1766,7 +1821,7 @@ pub fn shuffle_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(T
         let d = lands(dest, t);
         // What the other track can't take isn't lifted off this one. Nothing is looked up unless automation follows.
         let stay = if d != t && s.edit.automation_follows_edit { refused_lanes(s, (t, d)) } else { HashSet::new() };
-        lifted.extend(lift_all(s, t, &moving, &stay).into_iter().map(|(c, points)| (t, d, c, points)));
+        lifted.extend(lift_all(s, t, &moving, Lifted::Moved(&stay)).into_iter().map(|(c, points)| (t, d, c, points)));
     }
     let mut left_out = LeftOut::new();
     for (d, first, at) in groups {

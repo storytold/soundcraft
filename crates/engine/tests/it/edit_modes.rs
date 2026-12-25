@@ -611,8 +611,8 @@ fn cutting_a_clip_by_id_keeps_the_automation_under_an_overlapping_clip() {
         let (mut e, t, ids) = long(mode, &[(0, 10_000, 0), (5_000, 10_000, 0)]);
         set_points(&mut e, t, &[2_000, 7_000, 12_000]);
         run(&mut e, "edit.cut", json!({"clips": [ids[1].0]}));
-        // Outside Shuffle the gap stays, with a line between the values at its edges.
-        let left: &[i64] = if mode == "slip" { &[2_000, 7_000, 10_000, 15_000] } else { &[2_000, 7_000] };
+        // What's before and after the part that went keeps its level, so there is a point at each edge.
+        let left: &[i64] = if mode == "slip" { &[2_000, 7_000, 10_000, 15_000] } else { &[2_000, 7_000, 9_999, 15_000] };
         assert_eq!(points(&e, t), left, "{mode}");
     }
 }
@@ -1310,6 +1310,79 @@ fn event_time_edits_keep_the_automation_around_them() {
                 assert_eq!(after.points.len(), 1, "a level that never changes needs no more points");
             }
         }
+    }
+}
+
+/// Clear and Cut in Shuffle close the gap, and what closes up keeps its automation, whether a range or a clip goes. A locked
+/// clip further on stays where it is, and so does its automation.
+#[test]
+fn deleting_in_shuffle_keeps_the_automation_of_what_closes_up() {
+    let curves: [&[(i64, f64)]; 3] = [
+        &[(0, 0.0), (100_000, -20.0)],
+        &[(0, 0.0), (15_000, 0.0), (16_000, -20.0)],
+        &[(0, 0.0), (15_000, -20.0), (30_000, -20.0), (45_000, 0.0), (55_000, -10.0)],
+    ];
+    for points in curves {
+        for locked in [false, true] {
+            for (command, select) in
+                [("edit.clear", "range"), ("edit.clear", "clip"), ("edit.cut", "range"), ("edit.cut", "clip"), ("edit.cut", "named")]
+            {
+                let (mut e, t, ids) = long("shuffle", &[(0, 10_000, 0), (10_000, 10_000, 0), (20_000, 20_000, 0), (50_000, 10_000, 0)]);
+                if locked {
+                    run(&mut e, "clip.edit_lock", json!({"clips": [ids[3].0]}));
+                }
+                for (at, value) in points {
+                    run(&mut e, "automation.set_point", json!({"track": t.0, "param": "volume", "at": at, "value": value}));
+                }
+                let before = e.session().track(t).unwrap().automation[0].clone();
+                match select {
+                    "range" => run(&mut e, command, json!({"tracks": [t.0], "start": 10_000, "end": 20_000})),
+                    "named" => run(&mut e, command, json!({"clips": [ids[1].0]})),
+                    _ => {
+                        run(&mut e, "edit.select", json!({"clips": [ids[1].0]}));
+                        run(&mut e, command, json!({}))
+                    }
+                };
+                let last = if locked { 50_000 } else { 40_000 };
+                assert_eq!(clips(&e, t), [(0, 10_000), (10_000, 20_000), (last, 10_000)], "{command} {select}");
+                let after = &e.session().track(t).unwrap().automation[0];
+                let same = |old: i64, new: i64| {
+                    let (old_level, level) = (before.value_at(old, 0.0), after.value_at(new, 0.0));
+                    assert!(
+                        (old_level - level).abs() < 1e-3,
+                        "{points:?} locked {locked}, {command} {select}: {old} at {old_level}, now {new} at {level}"
+                    );
+                };
+                for at in (0..10_000).step_by(500).chain([9_999]) {
+                    same(at, at);
+                }
+                for at in (20_000..40_000).step_by(500).chain([39_999]) {
+                    same(at, at - 10_000);
+                }
+                for at in (50_000..60_000).step_by(500) {
+                    same(at, last + at - 50_000);
+                }
+            }
+        }
+    }
+}
+
+/// Cutting the end of the last clip in Shuffle leaves the level before the cut, and pasting it back leaves a fade-out as
+/// it was up to its last point.
+#[test]
+fn cutting_the_end_in_shuffle_and_pasting_it_back_keeps_the_fade() {
+    let (mut e, t, _) = long("shuffle", &[(0, 48_000, 0)]);
+    for (at, value) in [(10_000, 0.0), (40_000, -60.0)] {
+        run(&mut e, "automation.set_point", json!({"track": t.0, "param": "volume", "at": at, "value": value}));
+    }
+    let level = |e: &Engine, at: i64| e.session().track(t).unwrap().automation[0].value_at(at, 0.0);
+    run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": 30_000, "end": 48_000}));
+    for at in (0..30_000).step_by(1_000) {
+        assert!((level(&e, at) - (at - 10_000).max(0) as f32 * -0.002).abs() < 0.01, "after Cut, at {at}: {}", level(&e, at));
+    }
+    run(&mut e, "edit.paste", json!({"tracks": [t.0], "at": 30_000}));
+    for at in (0..48_000).step_by(1_000) {
+        assert!((level(&e, at) - ((at - 10_000).max(0) as f32 * -0.002).max(-60.0)).abs() < 0.01, "after Paste, at {at}: {}", level(&e, at));
     }
 }
 
@@ -2088,4 +2161,17 @@ fn moving_to_the_next_track_keeps_a_linked_timeline_selection_in_step() {
         assert_eq!(edit.selection, e.session().find_clip(b).unwrap().1.range());
         assert_eq!(edit.timeline_selection, if linked { edit.selection } else { before }, "linked: {linked}");
     }
+}
+
+/// Cut in Shuffle over an audio track and an aux: the aux doesn't close up, so after the range it plays as before.
+#[test]
+fn cut_in_shuffle_leaves_the_level_of_an_aux_after_the_range() {
+    let (mut e, t, _) = long("shuffle", &[(0, 100_000, 0)]);
+    let aux = TrackId(e.execute("track.new", &json!({"kind": "aux"})).unwrap()["tracks"][0].as_u64().unwrap());
+    for (at, value) in [(0, 0.0), (49_999, 0.0), (50_000, -20.0)] {
+        run(&mut e, "automation.set_point", json!({"track": aux.0, "param": "volume", "at": at, "value": value}));
+    }
+    run(&mut e, "edit.cut", json!({"tracks": [t.0, aux.0], "start": 40_000, "end": 60_000}));
+    let level = |at| e.session().track(aux).unwrap().automation[0].value_at(at, 0.0);
+    assert_eq!((level(39_999), level(60_000), level(90_000)), (0.0, -20.0, -20.0));
 }
