@@ -142,7 +142,10 @@ fn whole_audio_files_are_read_and_heard() {
             let mut e = keys_engine();
             let read = read_audio(&mut e, command, &path);
             assert!(read.is_ok(), "{ext}, {command}: {read:?}");
-            assert!(render(&e) != before, "{ext}, {command}: the file is not heard");
+            let heard = render(&e);
+            assert!(heard != before, "{ext}, {command}: the file is not heard");
+            // The Sampler replaces the synth, so a file read as silence would also differ from `before`.
+            assert!(heard.iter().flatten().any(|x| *x != 0.0), "{ext}, {command}: the file is read as silence");
         }
     }
 }
