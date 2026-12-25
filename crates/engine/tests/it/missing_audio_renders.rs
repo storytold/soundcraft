@@ -63,6 +63,23 @@ fn consolidate_still_works_beside_a_clip_whose_file_is_missing() {
     assert_eq!(e.execute("edit.consolidate", &range).unwrap()["consolidated"], 1);
 }
 
+/// Strip Silence leaves a locked clip as it is, so it doesn't need that clip's file to strip the others.
+#[test]
+fn strip_silence_still_works_beside_a_locked_clip_whose_file_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut e, track, gone) = with_missing_audio(dir.path());
+    let s = e.session_mut();
+    s.find_clip_mut(gone).unwrap().time_locked = true;
+    let buf = AudioBuffer { sample_rate: 48_000, channels: vec![[vec![0.25; 24_000], vec![0.0; 24_000]].concat()] };
+    let source = io::add_source(s, "Riff", buf, None, FileFormat::Wav);
+    let id = s.new_clip_id();
+    soundcraft_engine::edit::place_clip(s, TrackId(track), Clip::audio(id, "Riff", source, 0, 48_000, 48_000));
+    let params = json!({"tracks": [track], "start": 0, "end": 96_000, "pad_before_ms": 0, "pad_after_ms": 0});
+    e.execute("edit.strip_silence", &params).unwrap();
+    let left: Vec<_> = e.session().track(TrackId(track)).unwrap().clips().iter().map(|c| (c.start, c.end())).collect();
+    assert_eq!(left, [(0, 48_000), (48_000, 72_000)], "the locked clip is whole, and the silence of the other one is gone");
+}
+
 /// The preview changes nothing, so one missing file doesn't take it away from the other tracks.
 #[test]
 fn the_strip_silence_preview_still_shows_the_clips_that_can_be_read() {
