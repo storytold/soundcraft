@@ -13,7 +13,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context, esc_taken: bool) {
         return;
     };
     let mut open = true;
-    let mut seen = !esc_taken && crate::framework::escape_pressed(ctx);
+    // Taken, so the question a waiting session may ask in this pass doesn't get the same Escape.
+    let mut seen = !esc_taken && crate::framework::take_escape(ctx);
     egui::Window::new(egui::RichText::new(crate::localization::text("SoundCraft Closed Unexpectedly")).font(bold(13.0)))
         .id(egui::Id::unique("SoundCraft Closed Unexpectedly"))
         .open(&mut open)
