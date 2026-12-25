@@ -208,6 +208,15 @@ enum Ask {
     Close,
 }
 
+/// Where the panel was drawn: the window and the pass, so a closed panel is not taken for an open one.
+type Shown = (egui::ViewportId, u64, Rect);
+
+/// Where the panel is in this pass of the current window, if it is on show there.
+pub(crate) fn shown_at(ctx: &egui::Context) -> Option<Rect> {
+    let (viewport, pass, rect) = ctx.data(|d| d.get_temp::<Shown>(egui::Id::unique("plugin_slot_shown")))?;
+    (viewport == ctx.viewport_id() && pass == ctx.cumulative_pass_nr()).then_some(rect)
+}
+
 /// The panel's contents.
 pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
@@ -215,6 +224,8 @@ pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     refresh(app);
     let mut asks: Vec<Ask> = Vec::new();
     let rect = ui.available_rect_before_wrap();
+    let shown: Shown = (ui.ctx().viewport_id(), ui.ctx().cumulative_pass_nr(), rect);
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("plugin_slot_shown"), shown));
     let header = Rect::from_min_size(rect.min, vec2(rect.width(), 40.0));
     let footer = Rect::from_min_max(pos2(rect.min.x, rect.max.y - 52.0), rect.max);
     let body = Rect::from_min_max(pos2(rect.min.x, header.max.y), pos2(rect.max.x, footer.min.y));
