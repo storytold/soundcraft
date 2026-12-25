@@ -646,11 +646,37 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "audio.health" => match &app.player {
             Some(player) => {
                 let h = if p.get("reset").and_then(Value::as_bool) == Some(true) { player.take_health() } else { player.health() };
+                // Whether the input delivered a signal since it opened ("waiting", "heard", "silent"), its
+                // callbacks and frames since then (never reset), and, while a take records, each recorded
+                // input with how long it has delivered only exact zeros.
+                let input = app.recorder.as_ref().map(|r| {
+                    // One reading of the recorder gives both lists, so `silent_inputs` is always the
+                    // subset of `recorded` at `SILENT_AFTER` or more, even as the callback runs on.
+                    let silence = r.input_silence();
+                    let recorded: Vec<_> = silence
+                        .iter()
+                        .map(|(channel, silent)| json!({"input": format!("In {}", channel + 1), "silent_ms": silent.as_millis() as u64}))
+                        .collect();
+                    let silent_inputs: Vec<_> = silence
+                        .iter()
+                        .filter(|(_, silent)| *silent >= soundcraft_playback::record::SILENT_AFTER)
+                        .map(|(channel, _)| format!("In {}", channel + 1))
+                        .collect();
+                    json!({
+                        "signal": r.signal().name(),
+                        "callbacks": r.input_callbacks(),
+                        "frames": r.input_frames(),
+                        "channels": r.channels,
+                        "recorded": recorded,
+                        "silent_inputs": silent_inputs,
+                    })
+                });
                 ok(json!({
                     "device": player.device_name,
                     "silent": player.silent,
                     // The device has not answered yet; the silent clock runs until it does.
                     "pending": player.output_pending(),
+                    "input": input,
                     "sample_rate": player.device_rate,
                     // On the device default, the size the open stream runs at.
                     "buffer_frames": player.device_buffer.or(player.device_buffer_running),

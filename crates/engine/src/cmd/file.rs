@@ -14,18 +14,17 @@ use std::collections::BTreeSet;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(noundo "session.new", "New...", ["File"], Some("Cmd+N"), "{name?: 'Untitled', sample_rate?: 48000, bit_depth?: 24, template?: blank|demo|<path of a saved template> (a template keeps its tracks, routing and settings, but no clips, at its own sample rate: a different `sample_rate` is refused; it keeps its own bit depth unless `bit_depth` is given)}", always, new_session),
+        cmd!(noundo "session.new", "New...", ["File"], Some("Cmd+N"), "{name?: 'Untitled', sample_rate?: 48000, bit_depth?: 24, template?: blank|demo|<path of a saved template> (a template keeps its tracks, routing and settings, but no clips, at its own sample rate: a different `sample_rate` is refused; it keeps its own bit depth unless `bit_depth` is given), replace?: false}", always, new_session),
         cmd!(noundo "session.open", "Open Session...", ["File"], Some("Cmd+O"), "{path, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.open", "`path` required"))?.to_string();
             // Root confinement first, so a path outside the read root is refused as such (craft-contrib automation roots).
             crate::file_access::check_read(&path).map_err(|err| bad("session.open", err))?;
-            if e.is_dirty() && !cmd::flag_param(p, "session.open", "replace")? {
-                return Err(bad("session.open", "the open session has unsaved changes: pass `replace: true` to discard them"));
-            }
+            refuse_discarding(e, "session.open", p)?;
             let missing = crate::io::open_session(e, &path)?;
             Ok(json!({"name": e.session().name, "tracks": e.session().tracks.len(), "missing": missing}))
         }),
-        cmd!(noundo "session.close", "Close Session", ["File"], Some("Cmd+Shift+W"), "{}", always, |e, _| {
+        cmd!(noundo "session.close", "Close Session", ["File"], Some("Cmd+Shift+W"), "{replace?: false}", always, |e, p| {
+            refuse_discarding(e, "session.close", p)?;
             let mut s = Session::default();
             crate::new_session_view(&mut s);
             e.replace_session(s);
@@ -87,6 +86,21 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             import_audio
         ),
+        cmd!(
+            query "file.preview_audio",
+            "Preview Audio File",
+            [],
+            None,
+            "{path, at?, download?: true (false leaves a file kept online, as in OneDrive or iCloud, alone)} — plays an audio file that is not in the session, from second `at` of it on, without importing it; playback, `file.preview_stop` or another preview ends it",
+            always,
+            preview_audio
+        ),
+        cmd!(query "file.preview_stop", "Stop Preview", [], None, "{}", always, |e, _| {
+            if e.live_audio {
+                e.transport_requests.push(crate::TransportRequest::PreviewStop);
+            }
+            Ok(json!({}))
+        }),
         cmd!(
             "file.import_midi",
             "MIDI...",
@@ -444,6 +458,15 @@ fn read_ltc(e: &mut Engine, p: &Value) -> Result<Value> {
     }))
 }
 
+/// Refuses `id`, which puts another session in place of the open one, while the open one has
+/// unsaved changes, unless `replace: true` says to discard them.
+fn refuse_discarding(e: &Engine, id: &str, p: &Value) -> Result<()> {
+    if e.is_dirty() && !cmd::flag_param(p, id, "replace")? {
+        return Err(bad(id, "the open session has unsaved changes: save it first, or pass `replace: true` to discard them"));
+    }
+    Ok(())
+}
+
 fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
     let name = str_param(p, "name").unwrap_or("Untitled").to_string();
     let sr =
@@ -472,6 +495,7 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(bit_depth) = bit_depth {
         s.bit_depth = bit_depth;
     }
+    refuse_discarding(e, "session.new", p)?;
     e.replace_session(s);
     e.path = None;
     Ok(json!({"name": e.session().name, "sample_rate": e.session().sample_rate.hz()}))
@@ -523,7 +547,7 @@ fn keep_used_media(s: &mut Session) {
     let schemes: BTreeSet<_> = s.all_clips().filter_map(|c| c.auto_name).collect();
     let movies: BTreeSet<_> = s.all_clips().filter_map(|c| c.video_source()).collect();
     // A warped clip plays a rendered file and goes back to the one it was rendered from.
-    let unwarped = s.all_clips().filter_map(|c| super::clip::warp_original(s, c.id)).map(|(src, ..)| src);
+    let unwarped = s.all_clips().filter_map(|c| super::clip::warp_original(s, c.id)).map(|orig| orig.source);
     let played = s.all_clips().filter_map(|c| c.source()).chain(s.tracks.iter().flat_map(crate::plugin_sources));
     let audio: BTreeSet<_> = played.chain(unwarped).collect();
     for src in s.sources.iter().filter(|src| !audio.contains(&src.id)) {
@@ -620,6 +644,56 @@ fn decode_for(e: &Engine, path: &str, to: ImportTo<'_>) -> Result<crate::io::Dec
         #[cfg(not(any(unix, windows)))]
         _ => Err(bad("file.import_audio", "the browser has no files to link")),
     }
+}
+
+/// `file.preview_audio`: hands the file to the host to play, which opens and reads it on a thread of
+/// its own and says on the status line when it can't be played. For automation it is opened here,
+/// under the folders it may read, and the reply says when that fails. Without an audio output nothing is
+/// sent, and the reply says so.
+#[cfg(not(target_arch = "wasm32"))]
+fn preview_audio(e: &mut Engine, p: &Value) -> Result<Value> {
+    let path = str_param(p, "path").ok_or_else(|| bad("file.preview_audio", "`path` required"))?;
+    let at = match p.get("at") {
+        None | Some(Value::Null) => 0.0,
+        Some(v) => v.as_f64().filter(|at| *at >= 0.0).ok_or_else(|| bad("file.preview_audio", "`at` must be a number of seconds, 0 or more"))?,
+    };
+    let download = match p.get("download") {
+        None | Some(Value::Null) => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad("file.preview_audio", "`download` must be true or false"))?,
+    };
+    // Judged by where the transport will be once the requests before this one have run.
+    use crate::TransportRequest as R;
+    let runs = e.transport_requests.iter().fold(e.transport.recording, |runs, r| match r {
+        // (a second Record ends the take, and playback goes on)
+        R::HalfSpeed | R::Record | R::RecordInto(_) => true,
+        R::Stop | R::Pause | R::TogglePlay | R::ResetSession => false,
+        _ => runs,
+    });
+    if super::midi::plays_on(e) || runs {
+        return Err(bad("file.preview_audio", "stop playback first"));
+    }
+    let file = std::path::Path::new(path);
+    let now = !e.live_audio || crate::file_access::current().is_some();
+    let source = if now { crate::io::PreviewSource::open(file)? } else { crate::io::PreviewSource::later(file) };
+    let source = source.downloading(download);
+    // A stalled output plays nothing either, until it asks for audio again.
+    let heard = e.live_audio && !e.output_stalled;
+    let mut reply = json!({"path": path, "sent": heard});
+    if heard {
+        e.preview = Some(source);
+        // Only the newest is played: the host takes one file for one request.
+        e.transport_requests.retain(|r| !matches!(r, crate::TransportRequest::Preview { .. }));
+        e.transport_requests.push(crate::TransportRequest::Preview { path: path.to_owned(), at });
+    } else {
+        reply["reason"] = json!("no_audio_output");
+        reply["message"] = json!("there is no audio output to play the file on (the CLI and headless MCP have none)");
+    }
+    Ok(reply)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn preview_audio(_: &mut Engine, _: &Value) -> Result<Value> {
+    Err(bad("file.preview_audio", "the browser has no files to play"))
 }
 
 /// What `file.import_audio` is to do with its files.
@@ -863,8 +937,7 @@ pub fn stems_job(e: &Engine, p: &Value) -> Result<crate::io::StemBounce> {
     let r = bounce_range(e, id, p)?;
     let opts = encode_options(id, p, p.get("format"))?.with_dither(bool_or(p, "dither", true));
     let fold = fold_down_param(p, id)?;
-    // It renders a block to measure the plugins, and one of them can panic.
-    crate::io::caught(id, || crate::io::StemBounce::new(e, dir, r, &opts, fold))
+    crate::io::StemBounce::new(e, dir, r, &opts, fold)
 }
 
 /// The bounce `file.bounce_mix` runs for `p`, not rendered yet.

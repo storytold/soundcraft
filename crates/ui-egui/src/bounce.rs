@@ -55,8 +55,9 @@ pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::
         app.ui.say(crate::localization::text("A bounce is already running").to_owned());
         return Err(app.ui.status.clone());
     }
-    // As in [`start`]: the session being read couldn't take over while the stems render.
-    if app.opening.busy() {
+    // As in [`start`]: the session being read couldn't take over while the stems render. Nor could one that is read and
+    // waits for the answer about unsaved changes, and only a control request gets past that question.
+    if app.opening.pending() {
         app.ui.say(crate::opening::wait_for_it().into());
         return Err(app.ui.status.clone());
     }
@@ -71,9 +72,11 @@ pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::
             app.bounce = Some(job.with_background_publication());
             app.stems = Some(StemsExport { stems, reply, roots: file_access::current() });
         }
-        // Every track is muted or inactive.
+        // Every track is inactive, or muted and sends nothing the mix still plays.
         Ok((None, stems)) => {
-            let _ = reply.send(crate::control::ok(stems.reply()));
+            let done = stems.reply();
+            explain_what_is_missing(app, &done);
+            let _ = reply.send(crate::control::ok(done));
         }
         Err(error) => {
             app.ui.say(crate::localization::error_text(&error.to_string()));

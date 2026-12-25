@@ -25,6 +25,7 @@ mod file;
 pub mod folder_block;
 mod health;
 pub(crate) mod impulse;
+mod insert_sections;
 mod instrument;
 mod midi;
 pub(crate) mod midi_clipboard;
@@ -50,6 +51,7 @@ mod tab;
 pub(crate) mod track;
 pub(crate) mod track_more;
 mod track_paths;
+mod track_rename;
 mod transport;
 mod video;
 pub(crate) mod view;
@@ -97,8 +99,10 @@ pub use clip::elastic_ratio;
 pub use clip_more::is_looped;
 pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS};
 pub use file::{bounce_job, stems_job};
+pub use insert_sections::{INSERT_SECTIONS, InsertSection, SECTION_SLOTS};
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
+pub(crate) use midi::sort_edited_notes;
 pub use midi::{
     MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, midi_editor_note_names, midi_reference_tracks, scientific_note_name,
 };
@@ -186,6 +190,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(folder_block::specs());
         v.extend(view::specs());
         v.extend(track::specs());
+        v.extend(track_rename::specs());
         v.extend(clip::specs());
         v.extend(event::specs());
         v.extend(mix::specs());
