@@ -6,6 +6,8 @@ use crate::keymap::keeps_default;
 use crate::{MainWindow, SoundApp};
 use egui::{Key, Modifiers};
 use serde_json::json;
+use soundcraft_model::{ClipId, TrackId};
+use soundcraft_time::Range;
 
 /// Parse "Cmd+Shift+X" style strings. Returns None for descriptive ones ("F1-F4", "Plus/Minus").
 pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
@@ -201,7 +203,7 @@ fn text_has_keyboard(ctx: &egui::Context) -> bool {
 
 /// Whether a dialog that holds back the shortcuts is open.
 fn dialog_open(app: &SoundApp) -> bool {
-    app.dialogs.open.is_some() || app.ui.show_preferences || app.ui.show_shortcuts
+    app.dialogs.open.is_some() || app.ui.show_preferences || app.ui.show_shortcuts || app.opening.busy()
 }
 
 /// Whether a menu, a list, a dialog or Search is open over the window: it keeps every chord. The framework's own menus
@@ -217,14 +219,15 @@ fn covered(app: &SoundApp, ctx: &egui::Context) -> bool {
 }
 
 /// Whether an open dialog holds back every shortcut: one that does not float, Preferences, or Keyboard Shortcuts, where
-/// keys pressed are keys to give.
-fn shortcuts_held(app: &SoundApp) -> bool {
-    app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences || app.ui.show_shortcuts
+/// keys pressed are keys to give, or the progress of a session being opened.
+pub(crate) fn shortcuts_held(app: &SoundApp) -> bool {
+    app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences || app.ui.show_shortcuts || app.opening.busy()
 }
 
-/// Whether Tab has something to do in the focused session view: the shortcuts run and `edit.tab` has a stop ahead.
-pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
-    !dialog_open(app) && soundcraft_engine::cmd::tab_stop_ahead(app.engine.session())
+/// Whether Tab, or with `shift` Shift+Tab, has something to do in the focused session view: the shortcuts run and
+/// `edit.tab` has a stop ahead.
+pub(crate) fn tab_has_work(app: &SoundApp, shift: bool) -> bool {
+    !dialog_open(app) && soundcraft_engine::cmd::tab_stop_ahead(app.engine.session(), shift)
 }
 
 /// Dispatch global keyboard shortcuts once no text field or dialog wants input, ignoring non-scripted auto-repeats
@@ -250,6 +253,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     app.dialogs.focus_elsewhere = floating && crate::framework::widget_has_keyboard(ctx) && !in_window;
     app.dialogs.focus_before = ctx.memory(|m| m.focused());
     if shortcuts_held(app) {
+        if app.opening.busy() && !app.ui.show_preferences && app.dialogs.open.as_ref().is_none_or(Dialog::floats) {
+            stop_or_quit(app, ctx);
+        }
         return;
     }
     let wants_keys = crate::framework::widget_has_keyboard(ctx) && !in_window;
@@ -404,6 +410,42 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
+/// What still works while a session is being opened: the keys that stop playback stop it, and Quit asks as ever.
+/// Each press names its command the way [`handle`] does: by the keys the person set, else by the defaults.
+fn stop_or_quit(app: &mut SoundApp, ctx: &egui::Context) {
+    let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+    // A scripted press can arrive marked as a repeat (see [`handle`]).
+    let scripted = app.scripted_key_press_indices();
+    let pressed: Vec<(Key, Option<Key>, Modifiers)> = ctx.input(|i| {
+        let press = |(index, e): (usize, &egui::Event)| match e {
+            egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } if !*repeat || scripted.contains(&index) => {
+                Some((*key, *physical_key, *modifiers))
+            }
+            _ => None,
+        };
+        i.events.iter().enumerate().filter_map(press).collect()
+    });
+    for (key, physical, mods) in pressed {
+        let key = rebound_key(key, physical, mods, mac);
+        let id = rebound_for(key, mods, mac)
+            .or_else(|| if key == Key::Space { space_command(mods, mac) } else { None })
+            .or_else(|| command_for(key, mods, mac));
+        match id {
+            Some("transport.toggle" | "transport.stop") => {
+                // (on the focused Cancel button Space is a press)
+                if app.engine.transport.playing && !crate::framework::widget_has_keyboard(ctx) {
+                    let _ = app.run("transport.stop", json!({}));
+                }
+            }
+            Some("app.quit") => {
+                let _ = crate::dialogs::run_or_ask(app, "app.quit", json!({}));
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// A key press [`handle`] read from this pass's events.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Press {
@@ -446,8 +488,8 @@ fn dispatch(app: &mut SoundApp, Press { key, physical, mods }: Press, mac: bool,
         return true;
     }
     if let Some(id) = legacy_clipboard_command(key, mods, windows) {
-        if !notes_take_clipboard(app, key, mods, windows, mac) && !crate::menus::invoke_shortcut_dialog(app, id) {
-            let _ = app.run(id, json!({}));
+        if !notes_take_clipboard(app, key, mods, windows, mac) {
+            run_shortcut(app, id);
         }
         return true;
     }
@@ -575,9 +617,7 @@ fn take_key(ctx: &egui::Context, key: Key, mods: Modifiers, kept: usize) {
 /// Run the registry or UI command whose shortcut is this chord. Returns whether one matched.
 fn registered(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool {
     if let Some(id) = command_for(key, mods, mac) {
-        if !crate::menus::invoke_shortcut_dialog(app, id) {
-            let _ = app.run(id, json!({}));
-        }
+        run_shortcut(app, id);
         true
     } else if let Some(id) = ui_command_for(key, mods, mac) {
         let _ = app.run(id, json!({}));
@@ -585,6 +625,76 @@ fn registered(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool 
     } else {
         false
     }
+}
+
+/// Run the registry command a shortcut stands for, or open its dialog.
+fn run_shortcut(app: &mut SoundApp, id: &str) {
+    if !edit_open_midi_clip(app, id) && !crate::menus::invoke_shortcut_dialog(app, id) {
+        // A key bound to Revert to Saved reads the session on a worker, like its menu entry.
+        let _ = crate::opening::run(app, id, json!({}));
+    }
+}
+
+/// Select All, Clear and Cut with the pointer over a MIDI editor, or a Step Sequencer cell or fret focused, stay inside the clip it has open,
+/// whatever else is selected: the other clips are out of sight there. With no clip open, Clear and Cut take
+/// nothing and say so. False when `id` is another command, or no editor is under the pointer.
+fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
+    use crate::panels::midi_editor::target_clip;
+    if !matches!(id, "edit.select_all" | "edit.clear" | "edit.cut") {
+        return false;
+    }
+    // (the MIDI Event List can float over the docked editor)
+    let listed = event_list_has_pointer(app);
+    let on_screen = app.ui.mix_separate || app.ui.window == MainWindow::Edit;
+    let grid = app.docking_context.as_ref().is_some_and(|c| crate::panels::step_grid_has_keyboard(c) || crate::panels::fret_has_keyboard(c));
+    let docked = !listed && on_screen && midi_dock_drawn(app) && (grid || midi_dock_has_pointer(app));
+    if !docked && !listed {
+        return false;
+    }
+    let Some(open) = target_clip(app) else {
+        if id == "edit.select_all" {
+            return false;
+        }
+        // Nothing is open here, and what is selected in the tracks isn't what the pointer is on.
+        app.ui.status = crate::localization::text("Select a MIDI clip.").into();
+        return true;
+    };
+    if id == "edit.select_all" {
+        let _ = app.run("edit.select", json!({"clips": [open]}));
+        if docked && piano_roll_shown(app) {
+            app.midi.select_all_notes(app.engine.session(), open);
+        }
+        return true;
+    }
+    let Some((track, part)) = selected_part(app, open) else { return true };
+    let s = app.engine.session();
+    if s.edit.selection != part || s.edit.selected_tracks != [track] {
+        let whole = s.find_clip(open).is_some_and(|(_, c)| c.range() == part);
+        let only = if whole { json!({"clips": [open]}) } else { json!({"tracks": [track], "start": part.start, "end": part.end, "exact": true}) };
+        let _ = app.run("edit.select", only);
+    }
+    let done = app.run(id, json!({"clips": [open], "start": part.start, "end": part.end}));
+    // A locked clip stays, and stays selected.
+    if !done.is_ok_and(|r| r["removed"] != 0) {
+        return true;
+    }
+    // In Shuffle the next clip moves into the gap: the next Delete must not take it as well.
+    if target_clip(app).is_some_and(|next| selected_part(app, next).is_some()) {
+        let _ = app.run("edit.select", json!({"start": part.start}));
+    }
+    true
+}
+
+/// The part of `clip` that is selected, with its track.
+fn selected_part(app: &SoundApp, clip: ClipId) -> Option<(TrackId, Range)> {
+    let s = app.engine.session();
+    let (track, c) = s.find_clip(clip)?;
+    let (range, selection) = (c.range(), s.edit.selection);
+    if selection.is_empty() {
+        return s.edit.selected_clips.contains(&clip).then_some((track, range));
+    }
+    let part = Range::new(range.start.max(selection.start), range.end.min(selection.end));
+    range.overlaps(&selection).then_some((track, part))
 }
 
 fn ui_command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
@@ -638,9 +748,7 @@ fn history_key(key: Key, mods: Modifiers, mac: bool) -> bool {
 /// Run the command a shortcut the person set names for this press. Returns true when there is one.
 fn rebound(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool {
     let Some(id) = rebound_for(key, mods, mac) else { return false };
-    if !crate::menus::invoke_shortcut_dialog(app, id) {
-        let _ = app.run(id, json!({}));
-    }
+    run_shortcut(app, id);
     true
 }
 
@@ -769,7 +877,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             if midi_editor_drawn(app) && !app.midi.selected.is_empty() {
                 return false;
             }
-            let _ = app.run("edit.clear", json!({}));
+            run_shortcut(app, "edit.clear");
             true
         }
         // The MIDI editor's own copy, cut, paste, duplicate, split and join run instead of the clip ones.
@@ -1068,7 +1176,9 @@ fn commands_focus(app: &mut SoundApp, key: Key, shift: bool) -> bool {
         }
         _ => return false,
     };
-    let _ = app.run(id, json!({}));
+    if !edit_open_midi_clip(app, id) {
+        let _ = app.run(id, json!({}));
+    }
     true
 }
 
@@ -1085,8 +1195,9 @@ fn move_selection_track(app: &mut SoundApp, dir: i64) {
     }
 }
 
-/// Tab to the previous/next clip boundary on the selected tracks (L / ').
-fn tab_clip(app: &mut SoundApp, back: bool) {
+/// Tab to the previous/next clip boundary on the selected tracks (L / '). It moves the insertion as
+/// Tab does: during a record pass recording goes on, and the insertion applies after Stop.
+pub(crate) fn tab_clip(app: &mut SoundApp, back: bool) {
     let s = app.engine.session();
     let at = s.edit.selection.start;
     let mut edges: Vec<i64> =
@@ -1094,7 +1205,7 @@ fn tab_clip(app: &mut SoundApp, back: bool) {
     edges.sort_unstable();
     let next = if back { edges.iter().rev().find(|e| **e < at).copied() } else { edges.iter().find(|e| **e > at).copied() };
     if let Some(n) = next {
-        let _ = app.run("transport.locate", json!({"at": n}));
+        let _ = app.run("transport.locate", json!({"at": n, "cue": true}));
     }
 }
 
@@ -1126,6 +1237,12 @@ fn midi_editor_drawn(app: &SoundApp) -> bool {
     piano_roll_shown(app)
         // The Mix window has no MIDI Editor, and leaves the rect as it was.
         && (app.ui.mix_separate || app.ui.window == MainWindow::Edit)
+        && midi_dock_drawn(app)
+}
+
+/// [`midi_editor_drawn`] in any of its views.
+fn midi_dock_drawn(app: &SoundApp) -> bool {
+    app.ui.show_midi_editor
         && app.ui.docking.layout().panel_state(&crate::docking::Panel::Midi) == craft_behavior::dock::PanelState::Front
         && app.docking_context.as_ref().is_some_and(|c| c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).is_some())
 }
@@ -1157,10 +1274,23 @@ fn roll_has_pointer(app: &SoundApp) -> bool {
 
 /// Whether the pointer is over the MIDI editor, whose piano roll moves the selected notes with the arrow keys.
 fn piano_roll_has_pointer(app: &SoundApp) -> bool {
-    piano_roll_shown(app)
+    piano_roll_shown(app) && midi_dock_has_pointer(app)
+}
+
+/// Whether the pointer is over the docked MIDI editor, in any of its views.
+fn midi_dock_has_pointer(app: &SoundApp) -> bool {
+    app.ui.show_midi_editor
         && app.docking_context.as_ref().is_some_and(|c| {
             let body = c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body")));
             c.pointer_hover_pos().zip(body).is_some_and(|(p, r)| r.contains(p))
+        })
+}
+
+/// Whether the pointer is over the MIDI Event List window.
+fn event_list_has_pointer(app: &SoundApp) -> bool {
+    app.ui.show_event_list
+        && app.docking_context.as_ref().is_some_and(|c| {
+            c.pointer_hover_pos().and_then(|p| c.layer_id_at(p)).is_some_and(|l| l.id == egui::Id::unique(crate::panels::windows::EVENT_LIST))
         })
 }
 
