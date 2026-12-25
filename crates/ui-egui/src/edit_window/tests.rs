@@ -1243,6 +1243,28 @@ fn playback_scrolls_the_view_only_once_no_button_is_held_on_the_timeline() {
     assert_eq!(scroll(&h), 0, "a click on a ruler takes the playhead to a place in view");
 }
 
+/// The release of a held button may never reach a window that lost its focus, so the view follows playback again.
+#[test]
+fn playback_follows_once_the_window_loses_focus_with_a_button_held_on_the_timeline() {
+    let scroll = |h: &Harness<SoundApp>| h.state().engine.session().edit.zoom.scroll;
+    let (mut h, from, _) = drag_for("a clip");
+    h.hover_at(from);
+    h.drag_at(from);
+    h.step();
+    let beyond = sample_at(h.state().engine.session(), timeline(&h), timeline(&h).max.x + 5.0);
+    let transport = &mut h.state_mut().engine.transport;
+    (transport.playing, transport.position) = (true, beyond);
+    h.run_steps(3);
+    assert_eq!(scroll(&h), 0, "held");
+    h.input_mut().focused = false;
+    h.input_mut().events.push(egui::Event::WindowFocused(false));
+    h.step();
+    h.input_mut().focused = true;
+    h.input_mut().events.push(egui::Event::WindowFocused(true));
+    h.run_steps(3);
+    assert!(scroll(&h) > 0, "the window lost its focus while the button was held");
+}
+
 /// After Playback scrolls once, after playback stops, which may be in the very frame of a press.
 #[test]
 fn after_playback_shows_where_it_stopped_once_no_button_is_held_on_the_timeline() {

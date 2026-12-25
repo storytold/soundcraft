@@ -117,12 +117,18 @@ impl EditLayout {
         self.middle_pan_frame = false;
     }
 
-    pub(super) fn note_press(&mut self, ui: &Ui, s: &Session, area: Rect) {
-        // The frame of the release counts too: a click on a ruler moves the playhead only in the next one.
-        let held = ui.input(|i| (i.pointer.any_down() || i.pointer.any_released()) && !crate::app::starts_gesture(i));
-        if !held {
+    /// Drops the press once no button is held any more: a drag goes on while any button is down, also one pressed
+    /// elsewhere. The frame of a release counts too: a click on a ruler moves the playhead only in the next one. A new
+    /// gesture and a window that lost its focus end the press: the release of a button may never reach the window.
+    pub(crate) fn release_presses(&mut self, input: &egui::InputState) {
+        let lost_focus = !input.focused || input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)));
+        if lost_focus || !(input.pointer.any_down() || input.pointer.any_released()) || crate::app::starts_gesture(input) {
             self.press_view = None;
         }
+    }
+
+    pub(super) fn note_press(&mut self, ui: &Ui, s: &Session, area: Rect) {
+        ui.input(|i| self.release_presses(i));
         let pressed = ui.input(|i| i.pointer.press_origin().filter(|_| i.pointer.any_pressed()));
         let on_top = |p: Pos2| ui.clip_rect().contains(p) && ui.ctx().layer_id_at(p).is_none_or(|layer| layer == ui.layer_id());
         if pressed.is_some_and(|p| area.contains(p) && on_top(p)) {

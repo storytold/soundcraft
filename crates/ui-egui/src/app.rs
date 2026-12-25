@@ -567,9 +567,7 @@ impl SoundApp {
         crate::waveform::sweep(&ctx);
         // With the Mix window in its own native window, the main window keeps Edit.
         if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
-            if !self.pointer_down {
-                self.edit_layout.press_view = None;
-            }
+            ctx.input(|i| self.edit_layout.release_presses(i));
             edit_window::show_stopped(self, ui);
             self.edit_layout.cancel_middle_pan();
         }
