@@ -3,6 +3,7 @@
 
 use craft_audio::AudioBuffer;
 use serde_json::json;
+use soundcraft_engine::file_access::{AutomationRoots, confine};
 use soundcraft_engine::{Engine, io};
 use soundcraft_model::{ChannelFormat, FileFormat, TrackKind};
 use std::path::{Path, PathBuf};
@@ -334,4 +335,39 @@ fn a_missing_file_keeps_its_name_in_a_folder_reached_through_a_link() {
     add(&mut e, "Vox", -0.25);
     save(&mut e, &link.join("Song.scraft"));
     assert_eq!(e.session().sources[1].path, "Audio Files/Vox_01.wav");
+    // A bare file name and one directly in the root are in different folders: neither decides for the other.
+    let rooted = dir.0.join("Rooted");
+    std::fs::create_dir(&rooted).unwrap();
+    std::os::unix::fs::symlink("/", rooted.join("Audio Files")).unwrap();
+    let mut r = Engine::default();
+    *r.session_mut() = with_a_missing_file(&real.join("Song.scraft"), "Vox").session().clone();
+    r.path = Some(rooted.join("Song.scraft").to_string_lossy().into_owned());
+    let missing = r.session().sources[0].clone();
+    r.session_mut().sources[0].path = "/Vox.wav".into();
+    for bare in ["a.wav", "b.wav", "c.wav", "d.wav", "e.wav", "f.wav"] {
+        let mut src = missing.clone();
+        src.path = bare.into();
+        r.session_mut().sources.push(src);
+    }
+    for _ in 0..4 {
+        assert!(io::LargeImport::for_session(&r, None).unwrap().named.contains("vox.wav"));
+    }
+    // The folder a version Undo brings back names, and the person didn't, is looked up beyond its text
+    // only where the automation roots allow reading it.
+    let elsewhere = dir.0.join("Elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let mut e = Engine::default();
+    *e.session_mut() = with_a_missing_file(&real.join("Song.scraft"), "Vox").session().clone();
+    e.path = Some(real.join("Song.scraft").to_string_lossy().into_owned());
+    // Only the version Undo brings back names the file, by the link.
+    e.session_mut().sources[0].path = link.join("Audio Files/Vox.wav").to_string_lossy().into_owned();
+    let before = e.session_arc();
+    e.session_mut().sources.clear();
+    e.push_undo("Clear", before);
+    let named = |root: &Path| {
+        let roots = AutomationRoots::new(&[root], &[]).unwrap();
+        confine(roots.as_ref(), || io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav"))
+    };
+    assert!(named(&dir.0), "inside the read root");
+    assert!(!named(&elsewhere), "outside the read root");
 }
