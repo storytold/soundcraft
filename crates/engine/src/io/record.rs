@@ -623,7 +623,7 @@ pub fn live_span(start: Samples, pass: Option<Samples>, punch: Option<Range>, le
 
 #[cfg(test)]
 mod record_tests {
-    use super::super::plan_takes;
+    use super::super::{plan_takes, track_beyond_input};
     use super::*;
     use serde_json::json;
 
@@ -639,6 +639,31 @@ mod record_tests {
         bytes.extend((0..frames).flat_map(|i| (i as f32 / frames as f32 - 0.5).to_le_bytes()));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
+    }
+
+    /// A replacement input (a fallback) must be refused for a track on a channel it does not have,
+    /// which `plan_takes` would wrap into the device's range (a mono input records its one channel
+    /// for a track on "In 3").
+    #[test]
+    fn a_track_on_a_channel_the_input_lacks_is_found() {
+        let mut e = Engine::default();
+        assert_eq!(track_beyond_input(&e, 1), None, "no track is armed");
+        let vox = armed(&mut e, "Vox", "mono", "In 3");
+        assert_eq!(plan_takes(&e, &std::env::temp_dir(), 1).unwrap()[0].1, vec![0], "wrapped onto the one channel");
+        assert_eq!(track_beyond_input(&e, 1), Some(("Vox".to_string(), 3)));
+        assert_eq!(track_beyond_input(&e, 2), Some(("Vox".to_string(), 3)));
+        assert_eq!(track_beyond_input(&e, 3), None, "exactly the channels it needs");
+        // A stereo track on In 2-3 needs three channels too.
+        e.execute("mix.record_arm", &json!({"tracks": [vox.0], "value": false})).unwrap();
+        armed(&mut e, "Gtr", "stereo", "In 2-3");
+        assert_eq!(track_beyond_input(&e, 2), Some(("Gtr".to_string(), 3)));
+        assert_eq!(track_beyond_input(&e, 3), None);
+        // A track with no input records silence and needs no channel.
+        let silent = armed(&mut e, "Quiet", "mono", "In 1");
+        let gtr = e.session().tracks[1].id;
+        e.execute("mix.record_arm", &json!({"tracks": [gtr.0], "value": false})).unwrap();
+        e.execute("track.input", &json!({"tracks": [silent.0], "input": "none"})).unwrap();
+        assert_eq!(track_beyond_input(&e, 1), None);
     }
 
     #[test]

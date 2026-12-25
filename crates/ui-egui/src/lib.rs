@@ -30,6 +30,7 @@ pub mod framework;
 pub mod icons;
 pub mod import;
 pub mod keymap;
+mod knob;
 pub mod localization;
 pub mod look;
 #[cfg(any(unix, windows))]

@@ -56,8 +56,13 @@ pub use record::{
     take_file_samples, take_header, take_into, take_part,
 };
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
-pub use render::{FailedPlugin, commit_track, consolidate, merge_to_stereo, name_part, refuse_longer, render_clip_gain, render_limit, sanitize_name};
-pub(crate) use render::{note_failed_plugins, refuse_missing_audio, refuse_missing_clip, render_track_checked, report_failed_plugins};
+pub use render::{
+    FailedPlugin, MissingAudio, NAMED_MISSING_AUDIO, commit_track, consolidate, merge_to_stereo, name_part, refuse_longer, render_clip_gain,
+    render_limit, sanitize_name,
+};
+pub(crate) use render::{
+    missing_audio, note_failed_plugins, refuse_missing_audio, refuse_missing_clip, render_track_checked, report_failed_plugins, report_missing_audio,
+};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::save_session_copy_to;
@@ -733,6 +738,8 @@ pub struct Bounce {
     reads: Vec<(soundcraft_model::SourceId, u64)>,
     /// The plugins that dropped out in a pass already done.
     failed_plugins: Vec<FailedPlugin>,
+    /// The audio that is missing from the passes already done.
+    missing_audio: Vec<MissingAudio>,
     /// The error that stopped the bounce. A later `step` returns it again instead of finishing a file that is
     /// missing the block that failed.
     failed: Option<EngineError>,
@@ -804,6 +811,8 @@ pub struct Bounced {
     pub loudness: Option<LoudnessOutcome>,
     /// The plugins missing from part of it.
     pub failed_plugins: Vec<FailedPlugin>,
+    /// The audio it was rendered without, because the file is missing.
+    pub missing_audio: Vec<MissingAudio>,
 }
 
 /// Settings for the delivered mix; rendering and plugins stay at the session rate.
@@ -907,6 +916,7 @@ impl Bounce {
             integer: opts.bit_depth != craft_audio::BitDepth::Float32,
             reads,
             failed_plugins: Vec::new(),
+            missing_audio: Vec::new(),
             failed: None,
             #[cfg(not(target_arch = "wasm32"))]
             background_publication: false,
@@ -1015,6 +1025,10 @@ impl Bounce {
                         }
                     }
                     note_failed_plugins(&mut self.failed_plugins, &self.session, &self.render.failed_plugins(&self.session));
+                    // (without the latency flush past the end)
+                    let start = self.render.rendered().start;
+                    let range = Range::new(start, start.saturating_add(i64::try_from(self.source_frames).unwrap_or(i64::MAX)));
+                    self.missing_audio = missing_audio(&self.session, &self.render.tracks_heard(&self.session), range);
                     if !self.measuring {
                         return self.finish(live);
                     }
@@ -1205,6 +1219,7 @@ impl Bounce {
             gain_db: self.gain_db,
             loudness: self.outcome,
             failed_plugins: std::mem::take(&mut self.failed_plugins),
+            missing_audio: std::mem::take(&mut self.missing_audio),
         };
         let Some(enc) = self.enc.take() else { return Ok(Some(done)) };
         crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
@@ -1499,7 +1514,16 @@ mod bounce_publication_tests {
         job.publication = Some(std::thread::spawn(move || {
             gate.recv_timeout(std::time::Duration::from_secs(5)).map_err(|err| bounce_error(&err.to_string()))?;
             copy_new_bounce(&mut &b"completed mix"[..], &output, 13).map_err(|err| EngineError::Io(err.to_string()))?;
-            Ok(Bounced { bytes: 13, peak_db: 0.0, lufs: 0.0, true_peak_db: 0.0, gain_db: 0.0, loudness: None, failed_plugins: Vec::new() })
+            Ok(Bounced {
+                bytes: 13,
+                peak_db: 0.0,
+                lufs: 0.0,
+                true_peak_db: 0.0,
+                gain_db: 0.0,
+                loudness: None,
+                failed_plugins: Vec::new(),
+                missing_audio: Vec::new(),
+            })
         }));
         assert!(job.step(|| false).unwrap().is_none());
         assert!(job.is_publishing());
@@ -1692,19 +1716,28 @@ fn file_id(path: &Path) -> Option<PathBuf> {
 /// Bounce one file per audio/instrument track (each soloed, so its sends and auxes are included)
 /// into `dir`. Returns the written paths.
 pub fn bounce_stems(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions) -> Result<Vec<String>> {
-    bounce_stems_with(e, dir, r, opts, false).map(|(files, _)| files)
+    bounce_stems_with(e, dir, r, opts, false).map(|stems| stems.files)
 }
 
-/// [`bounce_stems`] in the main format, or folded down to stereo when `fold_stereo`. Also names the
-/// plugins missing from part of a stem, and those stems.
-pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool) -> Result<(Vec<String>, Vec<FailedPlugin>)> {
+/// The files of [`bounce_stems_with`], and what is missing from them.
+#[derive(Debug, Default)]
+pub struct Stems {
+    pub files: Vec<String>,
+    /// The plugins missing from part of a stem, and those stems.
+    pub failed_plugins: Vec<FailedPlugin>,
+    /// The audio a stem was rendered without, because the file is missing.
+    pub missing_audio: Vec<MissingAudio>,
+}
+
+/// [`bounce_stems`] in the main format, or folded down to stereo when `fold_stereo`.
+pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, fold_stereo: bool) -> Result<Stems> {
     let s = e.session();
     if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
         return Err(EngineError::BadParams("file.bounce_stems".into(), "bounces are limited to 4 hours".into()));
     }
     make_dir(dir)?;
     let ext = opts.format.extension();
-    let (mut out, mut failed) = (Vec::new(), Vec::<FailedPlugin>::new());
+    let mut out = Stems::default();
     let mut written: Vec<PathBuf> = Vec::new();
     let stems: Vec<(TrackId, String)> = s
         .tracks
@@ -1769,18 +1802,22 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         let file = path.file_name().unwrap_or_default().to_string_lossy();
         for mut f in done.failed_plugins {
             // An aux is in every stem that feeds it.
-            match failed.iter_mut().find(|known| known.place == f.place) {
+            match out.failed_plugins.iter_mut().find(|known| known.place == f.place) {
                 Some(known) => known.files.push(file.to_string()),
                 None => {
                     f.files.push(file.to_string());
-                    failed.push(f);
+                    out.failed_plugins.push(f);
                 }
             }
         }
-        out.push(path.to_string_lossy().into_owned());
+        out.missing_audio.extend(done.missing_audio);
+        out.files.push(path.to_string_lossy().into_owned());
         written.push(path);
     }
-    Ok((out, failed))
+    // (an aux with a sample is in every stem that feeds it)
+    let mut seen = std::collections::HashSet::new();
+    out.missing_audio.retain(|m| seen.insert(m.place));
+    Ok(out)
 }
 
 impl From<StripNames> for soundcraft_model::AutoName {
@@ -3538,6 +3575,27 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
     .map_err(|error| EngineError::Io(error.to_string()))
 }
 
+/// The zero-based input channel the take of `t` starts at: the one its hardware input route names, else 0.
+fn input_start(t: &soundcraft_model::Track) -> usize {
+    match &t.mixer.input {
+        soundcraft_model::Route::Hardware(h) => crate::no_input::hardware_input_start(h).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// The first record-enabled audio track whose input channels do not all exist on a device with
+/// `input_channels` ([`plan_takes`] would wrap them into its range), with its name and the number
+/// of input channels it needs ("In 3" on a mono track needs 3). A track with no input records
+/// silence and needs none.
+pub fn track_beyond_input(e: &Engine, input_channels: usize) -> Option<(String, usize)> {
+    e.session()
+        .tracks
+        .iter()
+        .filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive && t.mixer.input != soundcraft_model::Route::None)
+        .map(|t| (t.name.clone(), input_start(t).saturating_add(t.channels())))
+        .find(|(_, needed)| *needed > input_channels)
+}
+
 /// The record-enabled audio tracks, each with the input channels it records (those its input
 /// route names, "In 3" → 2, wrapped to the device's `input_channels`; with no input,
 /// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
@@ -3558,10 +3616,7 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     let mut chosen: Vec<String> = Vec::new();
     let mut plan = Vec::new();
     for t in s.tracks.iter().filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive) {
-        let first = match &t.mixer.input {
-            soundcraft_model::Route::Hardware(h) => crate::no_input::hardware_input_start(h).unwrap_or(0),
-            _ => 0,
-        };
+        let first = input_start(t);
         let inputs = if t.mixer.input == soundcraft_model::Route::None {
             vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
         } else {
