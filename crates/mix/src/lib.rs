@@ -879,6 +879,14 @@ impl MixEngine {
         self.auditions
     }
 
+    /// While nothing is rendered: instruments take in what was edited in their own windows
+    /// ([`Plugin::flush_edits`]).
+    pub fn flush_edits(&mut self) {
+        for i in self.strips.values_mut().filter_map(|s| s.instrument.as_mut()).filter(|i| !i.failed) {
+            i.plugin.flush_edits();
+        }
+    }
+
     /// Hold `a` over the instances it names until the next call. No allocation.
     pub fn set_auditions(&mut self, a: Auditions) {
         self.auditions = a;

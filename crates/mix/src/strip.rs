@@ -1214,7 +1214,12 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
                 && !midi_thru(t)
                 && !strip.live.touched()
                 && !strip.live.auditioning()
-                && !live.audition.iter().any(|a| a.track == t.id) => {}
+                && !live.audition.iter().any(|a| a.track == t.id) =>
+        {
+            if let Some(i) = strip.instrument.as_mut().filter(|i| !i.failed) {
+                i.plugin.flush_edits();
+            }
+        }
         TrackKind::Audio => render_audio_clips(s, t, strip, blk),
         TrackKind::Aux | TrackKind::Folder if crate::plays_live_input(t) => {
             monitor_input(t, strip, live, frames);

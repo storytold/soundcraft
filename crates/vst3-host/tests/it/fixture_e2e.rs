@@ -633,7 +633,10 @@ fn an_edit_in_the_plugins_window_reaches_the_processor() {
     let mut state = p.state_reader().unwrap();
     assert_eq!(block(&mut p), 0.5, "before the window's edits are read");
     // The fixture's controller reports an edit of its gain to 1.8 when it is set up.
-    assert_eq!(p.editor().unwrap().idle(), [("7".to_string(), 1.8)]);
+    let mut editor = p.editor().unwrap();
+    assert_eq!(editor.idle(), [("7".to_string(), 1.8)]);
+    assert_eq!(block(&mut p), 0.5, "until the host passes it on");
+    editor.pass_on("7", 1.8);
     assert_eq!(block(&mut p), 1.8);
     assert_eq!(p.param("7"), Some(1.8));
     let mut reopened = fixture_gain();
@@ -651,7 +654,9 @@ fn an_edit_in_the_plugins_window_does_not_undo_what_the_host_does_after_it() {
     let state = p.save_state().unwrap();
     for load in [false, true] {
         let mut p = fixture_gain();
-        assert_eq!(p.editor().unwrap().idle().len(), 1);
+        let mut editor = p.editor().unwrap();
+        assert_eq!(editor.idle().len(), 1);
+        editor.pass_on("7", 1.8);
         if load {
             assert!(p.load_state(&state));
         } else {

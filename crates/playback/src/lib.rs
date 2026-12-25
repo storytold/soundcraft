@@ -1001,6 +1001,13 @@ impl Player {
         self.side().value_set((track, slot));
     }
 
+    /// Passes an edit made in the plugin's window on to its live instance (`PluginEditor::pass_on`).
+    pub fn editor_pass_on(&self, track: TrackId, slot: usize, id: &str, value: f32) {
+        if let Some(e) = self.side().editors.get_mut(&(track, slot)) {
+            e.pass_on(id, value);
+        }
+    }
+
     /// The plugin's own text for a parameter value when SoundCraft's format would be wrong for it
     /// (see `PluginEditor::value_text`). Main thread only.
     pub fn editor_value_text(&self, track: TrackId, slot: usize, id: &str, value: f32) -> Option<String> {

@@ -628,6 +628,34 @@ impl Plugin for Vst3Plugin {
         self.controls.clear();
     }
 
+    fn flush_edits(&mut self) {
+        if !self.edits.any.load(Ordering::Acquire) || !self.inst.is_active() || self.max_block == 0 {
+            return;
+        }
+        self.apply_edits();
+        for c in 0..self.inputs.channels(0) {
+            if let Some(x) = self.inputs.channel_mut(0, c).and_then(|d| d.first_mut()) {
+                *x = 0.0;
+            }
+        }
+        // One sample nobody hears: parameters reach the processor only with a block.
+        let r = self.inst.process(ProcessInput {
+            frames: 1,
+            inputs: &mut self.inputs,
+            outputs: &mut self.outputs,
+            params: &self.pending,
+            controls: &[],
+            notes: &[],
+            offset: 0,
+            project_time: self.position,
+            transport: self.transport.as_ref(),
+        });
+        self.pending.clear();
+        if let Err(e) = r {
+            log::debug!("{}: {e}", self.info.id);
+        }
+    }
+
     fn latency(&self) -> usize {
         self.latency
     }
@@ -830,7 +858,6 @@ impl PluginEditor for Vst3Editor {
         for (vid, n) in self.host.take_edits() {
             let Some(i) = self.ids.iter().position(|&x| x == vid) else { continue };
             if let (Some(p), Some(v)) = (self.info.params.get(i), self.plain(i, n)) {
-                self.edits.put(i, v);
                 out.push((p.id.to_string(), v));
             }
         }
@@ -845,6 +872,12 @@ impl PluginEditor for Vst3Editor {
         let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return };
         if let (Some(&vid), Some(n)) = (self.ids.get(i), self.normalized(i, value)) {
             self.link.set_normalized(vid, n);
+        }
+    }
+
+    fn pass_on(&mut self, id: &str, value: f32) {
+        if let Some(&i) = self.index.get(id) {
+            self.edits.put(i, value);
         }
     }
 
