@@ -8,9 +8,10 @@ use crate::widgets::{
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
+use soundcraft_engine::cmd::INSERT_SECTIONS;
 use soundcraft_model::{AutoParam, ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
-mod drop_notice;
+pub(crate) mod drop_notice;
 mod insert_drag;
 mod instrument_drag;
 mod modifiers;
@@ -26,7 +27,7 @@ pub(crate) use output::{output_window, toggle_output_window};
 pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
-pub(crate) use routing::{input_name, route_name, route_popup};
+pub(crate) use routing::{free_bus_name, input_name, output_name, route_popup};
 #[cfg(test)]
 use sends::dragged_send_db;
 pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
@@ -72,6 +73,8 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         show(app, ui);
+        // Read here, while egui is in this window: its focus is kept per window.
+        app.text_focused_in_other_window = ui.ctx().input(|i| i.focused) && ui.ctx().text_edit_focused();
         // Embedded Mix shares the root pass and its floating controls. Only a native Mix
         // viewport has its own accessibility tree and needs to flush here.
         if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
@@ -97,6 +100,7 @@ pub(crate) fn separate_viewport() -> egui::ViewportId {
 /// The separate Mix window was closed: Mix goes back into the main window.
 pub fn separate_closed(app: &mut SoundApp) {
     app.ui.mix_separate = false;
+    app.text_focused_in_other_window = false;
     app.ui.window = crate::MainWindow::Mix;
 }
 
@@ -475,6 +479,7 @@ fn output_format(app: &SoundApp, track: &Track) -> ChannelFormat {
     match &track.mixer.output {
         Route::Main => s.main_format(),
         Route::Bus(b) => s.bus(*b).map_or(ChannelFormat::Stereo, |b| b.format),
+        Route::Hardware(name) => s.outputs.iter().find(|path| path.name.eq_ignore_ascii_case(name)).map_or(ChannelFormat::Stereo, |path| path.format),
         _ => ChannelFormat::Stereo,
     }
 }
@@ -501,9 +506,10 @@ fn panner_speakers(fmt: ChannelFormat) -> Vec<PannerSpeaker> {
 
 /// Pro Tools' names for sections in narrow strips, and in any strip too narrow for the full ones.
 fn short_label(text: &str) -> &str {
+    if let Some(section) = INSERT_SECTIONS.iter().find(|s| s.title == text) {
+        return section.short_title;
+    }
     match text {
-        "INSERTS A-E" => "I A-E",
-        "INSERTS F-J" => "I F-J",
         "SENDS A-E" => "S A-E",
         "SENDS F-J" => "S F-J",
         "INSTRUMENT" => "INST",
@@ -834,12 +840,8 @@ pub(crate) fn midi_instrument_insert_name(track: &Track) -> Option<String> {
 fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, narrow, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
-    for (key, title, off, is_send) in [
-        ("inserts_ae", "INSERTS A-E", 0usize, false),
-        ("inserts_fj", "INSERTS F-J", 5, false),
-        ("sends_ae", "SENDS A-E", 0, true),
-        ("sends_fj", "SENDS F-J", 5, true),
-    ] {
+    let inserts = INSERT_SECTIONS.iter().map(|s| (s.id, s.title, s.first, false));
+    for (key, title, off, is_send) in inserts.chain([("sends_ae", "SENDS A-E", 0, true), ("sends_fj", "SENDS F-J", 5, true)]) {
         if !cx.shows(key) {
             continue;
         }
@@ -1076,7 +1078,7 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
             path_context_menu(app, &resp, id, true);
         }
         let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-output", id.0)).max_rect(out_r));
-        let output = route_name(app, &track.mixer.output);
+        let output = output_name(app, &track.mixer.output);
         let resp = selector_box_named(
             &mut c,
             out_r.width(),
