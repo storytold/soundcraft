@@ -391,10 +391,14 @@ mod tests {
         s.exit();
         let song = file.with_file_name("Song.scraft");
         std::fs::write(&song, b"{}").unwrap();
+        // Finder's own file is nobody's work, so it alone doesn't keep the folder.
+        let finders = file.with_file_name(".DS_Store");
+        std::fs::write(&finders, b"a view").unwrap();
         assert_eq!(s.clean(), 0);
-        assert!(file.exists() && song.exists());
+        assert!(file.exists() && song.exists() && finders.exists());
         std::fs::remove_file(&song).unwrap();
         assert_eq!(s.clean(), 1);
+        assert!(!file.parent().unwrap().exists());
     }
 
     /// A mark that can't be taken off is reported, and what was held stays held.

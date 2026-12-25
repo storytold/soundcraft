@@ -1291,7 +1291,9 @@ fn remove_import(u: &UnusedImport) -> bool {
     // Only what the import put there: with anything else in it, saved there by the user, say, the
     // folder stays as it is.
     let Ok(entries) = std::fs::read_dir(&u.dir).and_then(Iterator::collect::<std::io::Result<Vec<_>>>) else { return false };
-    let mut files: Vec<_> = entries.into_iter().filter(|f| f.path() != u.mark).collect();
+    // Finder leaves this file in every folder it has shown.
+    let is_finders = |f: &std::fs::DirEntry| f.file_name() == ".DS_Store" && f.file_type().is_ok_and(|t| t.is_file());
+    let (finders, mut files): (Vec<_>, Vec<_>) = entries.into_iter().filter(|f| f.path() != u.mark).partition(is_finders);
     let file = files.pop();
     let is_audio = |f: &std::fs::DirEntry| f.file_type().is_ok_and(|t| t.is_file()) && f.path().extension().is_some_and(|x| x == "wav");
     if !files.is_empty() || !file.as_ref().is_none_or(is_audio) {
@@ -1308,6 +1310,9 @@ fn remove_import(u: &UnusedImport) -> bool {
     {
         log::warn!("{}: {e}", file.path().display());
         return false;
+    }
+    for f in finders {
+        let _ = std::fs::remove_file(f.path());
     }
     let _ = std::fs::remove_file(&going);
     let _ = std::fs::remove_dir(&u.dir);
