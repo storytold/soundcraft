@@ -546,14 +546,17 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
     true
 }
 
-/// Insert `clips` (positions relative to 0) at `at`. Overwrites what's underneath unless
-/// `shuffle`, which first makes room for `length` (see [`make_room`], whose refusal it returns).
+/// Insert `clips` (positions relative to 0) at `at`. Overwrites what's underneath, from the first
+/// clip to the last with the gaps between them, unless `shuffle`, which first makes room for
+/// `length` (see [`make_room`], whose refusal it returns).
 /// Returns the ids of the new clips, in the order of `clips`: what `clips` have by their ids, such
 /// as Clip Effects, is for the caller to give them.
 pub fn paste(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip], length: Samples, shuffle: bool) -> Result<Vec<ClipId>, &'static str> {
     let length = length.max(clips.iter().map(Clip::end).max().unwrap_or(0));
     if shuffle {
         make_room(s, track, at, length)?;
+    } else if let (Some(first), Some(last)) = (clips.iter().map(|c| c.start).min(), clips.iter().map(Clip::end).max()) {
+        clear_range(s, track, Range::new(at + first, at + last), false);
     }
     let mut ids = Vec::new();
     let mut placed = Vec::new();
@@ -1818,6 +1821,18 @@ pub fn trim_clip(s: &mut Session, id: ClipId, start: Option<Samples>, end: Optio
 /// The clip [`trim_clip`] would leave, without changing the session, so a trim drag can draw it
 /// before release. None for a missing or edit-locked clip.
 pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option<Samples>, shuffle: bool) -> Option<Clip> {
+    trimmed_with(s, id, start, end, shuffle, &[])
+}
+
+/// [`trimmed_clip`] for one of the clips `together`, which are trimmed to the same place: they don't stop one another.
+pub(crate) fn trimmed_with(
+    s: &Session,
+    id: ClipId,
+    start: Option<Samples>,
+    end: Option<Samples>,
+    shuffle: bool,
+    together: &[ClipId],
+) -> Option<Clip> {
     let (track, old) = s.find_clip(id).filter(|(_, c)| !c.edit_locked)?;
     let (mut lo, mut hi) = (Samples::MIN, Samples::MAX);
     if shuffle {
@@ -1825,7 +1840,7 @@ pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option
         lo = old.start.saturating_sub(room);
         hi = old.end().saturating_add(room);
     } else {
-        let others = s.track(track).map(|t| t.clips()).unwrap_or_default().iter().filter(|c| c.id != id);
+        let others = s.track(track).map(|t| t.clips()).unwrap_or_default().iter().filter(|c| c.id != id && !together.contains(&c.id));
         if let Some(prev) = others.clone().filter(|c| c.start < old.start).map(Clip::end).max() {
             lo = lo.max(prev.min(old.start));
         }
