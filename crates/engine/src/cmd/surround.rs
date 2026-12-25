@@ -168,9 +168,10 @@ fn main_format(e: &mut Engine, p: &Value) -> Result<Value> {
     if !(2..=16).contains(&fmt.channels()) {
         return Err(bad(id, format!("the main output must have 2 to 16 channels (`{}` has {})", fmt.label(), fmt.channels())));
     }
-    let s = e.session_mut();
-    set_main_format(s, fmt);
-    Ok(json!({"format": fmt.label(), "channels": fmt.channels(), "output": s.outputs.first().map(|o| o.name.clone())}))
+    let before = e.session_arc();
+    set_main_format(e.session_mut(), fmt);
+    e.replace_rewidened_states(&before);
+    Ok(json!({"format": fmt.label(), "channels": fmt.channels(), "output": e.session().outputs.first().map(|o| o.name.clone())}))
 }
 
 #[cfg(test)]
