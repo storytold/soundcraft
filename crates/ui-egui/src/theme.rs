@@ -1169,6 +1169,11 @@ fn surfaces_follow_panel(t: &mut Tokens) {
     let picker = [t.slot_face[0], t.slot_face[1], t.button];
     [t.auto_read, t.auto_write, t.auto_touch, t.auto_latch] =
         [base.auto_read, base.auto_write, base.auto_touch, base.auto_latch].map(|ink| legible(ink, &picker, 4.5));
+    // Under the pointer the button is lighter.
+    let hovered = [t.slot_face[0], t.slot_face[1]].map(|c| crate::widgets::shade(c, KEY_TOP));
+    let hovered = [hovered[0], hovered[1], t.button_hi];
+    [t.auto_write_hover, t.auto_touch_hover, t.auto_latch_hover] =
+        [base.auto_write_hover, base.auto_touch_hover, base.auto_latch_hover].map(|ink| legible(ink, &hovered, 4.5));
     t.knob_bg = step(base.knob_bg);
     t.knob_ring = legible(base.knob_ring, &[t.knob_bg, t.strip_bg], 3.0);
     t.knob_pointer = legible(base.knob_pointer, &[t.knob_bg, t.slot_face[0]], 4.5);
@@ -1730,6 +1735,15 @@ mod tests {
                 for (what, ink, on) in control_pairs(&t) {
                     let ratio = contrast_ratio(ink, on);
                     assert!(ratio >= 4.5, "{name} in {mode:?}, {what}: {ink:?} on {on:?} is {ratio:.2}");
+                }
+                // One ink serves all three faces, and on a mid-grey panel none reaches 4.5 on each. Then the name reads as
+                // well as the picked text does there.
+                let faces = [t.button_hi, crate::widgets::shade(t.slot_face[0], KEY_TOP), crate::widgets::shade(t.slot_face[1], KEY_TOP)];
+                for on in faces {
+                    for ink in [t.auto_write_hover, t.auto_touch_hover, t.auto_latch_hover] {
+                        let (ratio, goal) = (contrast_ratio(ink, on), contrast_ratio(t.text, on).min(4.5));
+                        assert!(ratio >= goal, "{name} in {mode:?}, automation mode under the pointer: {ink:?} on {on:?} is {ratio:.2}");
+                    }
                 }
             }
         }
