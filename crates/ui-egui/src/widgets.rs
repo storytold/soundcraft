@@ -226,6 +226,17 @@ pub(crate) fn named_text_field(resp: egui::Response, name: &str) -> egui::Respon
     resp
 }
 
+/// Give the slider `resp` the value the window shows for it ("On", "-6 dB"): without it a screen reader reads the bare
+/// number.
+pub(crate) fn say_value(resp: &Response, shown: impl FnOnce() -> String) {
+    let _ = resp.ctx.accesskit_node_builder(resp.id, |node| {
+        // While its number box has the focus, `resp` is that box, which says what is typed in it.
+        if node.role() == egui::accesskit::Role::Slider {
+            node.set_value(shown());
+        }
+    });
+}
+
 /// A toolbar button with an icon; `on` draws the blue selected state.
 pub fn icon_button(ui: &mut Ui, size: egui::Vec2, icon: &str, on: bool, tip: &str) -> Response {
     let t = Tokens::current();
@@ -274,7 +285,8 @@ pub fn text_toggle(ui: &mut Ui, size: egui::Vec2, text: &str, on: bool, on_color
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, tip));
     key(ui.painter(), r, &resp, if on { on_color } else { key_fill(&resp) });
-    let col = if on { t.text_on(on_color) } else { t.text };
+    // A see-through accent shows the panel behind the key.
+    let col = if on { t.text_on(crate::theme::composite(on_color, t.panel_bg)) } else { t.text };
     ui.painter().text(r.center(), Align2::CENTER_CENTER, text, bold((size.y * 0.62).clamp(8.0, 13.0)), col);
     resp.on_hover_text(tip)
 }
@@ -329,6 +341,11 @@ pub(crate) struct SelectorLabels<'a> {
 /// A selector whose accessible name is unique (for example per track), with its current value
 /// published separately in the accessibility tree.
 pub(crate) fn selector_box_named(ui: &mut Ui, width: f32, height: f32, text: &str, color: Color32, labels: SelectorLabels<'_>) -> Response {
+    selector_box_hovering(ui, width, height, text, [color; 2], labels)
+}
+
+/// [`selector_box_named`] whose text is `colors[0]`, or `colors[1]` while the pointer is on it.
+pub(crate) fn selector_box_hovering(ui: &mut Ui, width: f32, height: f32, text: &str, colors: [Color32; 2], labels: SelectorLabels<'_>) -> Response {
     let t = Tokens::current();
     // `text` and `value` can be user-defined route or group names (a bus called "Read"), so they
     // are shown unchanged. Callers pass every label already translated.
@@ -342,6 +359,7 @@ pub(crate) fn selector_box_named(ui: &mut Ui, width: f32, height: f32, text: &st
         info
     });
     key(ui.painter(), r, &resp, key_fill(&resp));
+    let color = colors[usize::from(resp.hovered())];
     let tr = Rect::from_min_max(pos2(r.max.x - height * 0.8, r.min.y), r.max);
     icons::draw(ui.painter(), tr.shrink(height * 0.15), "triangle_down", t.text_dim);
     let text_rect = Rect::from_min_max(r.min + vec2(3.0, 1.0), pos2(tr.left() - 2.0, r.bottom() - 1.0));

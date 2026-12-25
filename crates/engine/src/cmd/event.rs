@@ -60,10 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             quantize
         ),
-        cmd!("event.transpose", "Transpose...", ["Event", "MIDI Operations"], Some("Alt+T"), "{semitones, clips?}", has_selection, |e, p| {
-            let st = i64_or(p, "semitones", 0).clamp(-127, 127) as i32;
-            midi_op(e, p, move |n| soundcraft_midi::ops::transpose(n, st))
-        }),
+        cmd!("event.transpose", "Transpose...", ["Event", "MIDI Operations"], Some("Alt+T"), "{semitones, clips?}", has_selection, transpose),
         cmd!(
             "event.change_velocity",
             "Change Velocity...",
@@ -461,7 +458,7 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn midi_op(e: &mut Engine, p: &Value, f: impl Fn(&mut [soundcraft_midi::Note])) -> Result<Value> {
-    midi_op_in_clip(e, p, |notes, _| f(notes))
+    midi_op_in_clip(e, p, false, |notes, _| f(notes))
 }
 
 /// Where a clip is on the timeline, and the real-time delay its track plays it with, in ticks.
@@ -477,8 +474,10 @@ impl ClipPlace {
     }
 }
 
-/// [`midi_op`] for an operation that also needs to know where the clip plays.
-fn midi_op_in_clip(e: &mut Engine, p: &Value, mut f: impl FnMut(&mut [soundcraft_midi::Note], ClipPlace)) -> Result<Value> {
+/// [`midi_op`] for an operation that also needs to know where the clip plays. With `louder_last` (Quantize), notes that
+/// only come together through the operation go in the order of the velocity heard at their old places, the louder
+/// last; without it every note keeps its place in the clip's list, as after any other edit.
+fn midi_op_in_clip(e: &mut Engine, p: &Value, louder_last: bool, mut f: impl FnMut(&mut [soundcraft_midi::Note], ClipPlace)) -> Result<Value> {
     let mut ids = clip_ids_param(e, p);
     // Each clip once: a clip the selection names twice would otherwise get the operation twice.
     let mut seen = std::collections::HashSet::new();
@@ -491,13 +490,36 @@ fn midi_op_in_clip(e: &mut Engine, p: &Value, mut f: impl FnMut(&mut [soundcraft
         if let Some(c) = s.find_clip_mut(id)
             && let ClipContent::Midi { sequence } = &mut c.content
         {
+            let was: Vec<_> = sequence.notes.iter().map(|n| (n.start, n.pitch)).collect();
             f(&mut sequence.notes, place);
-            let new_of = super::midi::sort_tracked(sequence);
+            let new_of = if louder_last { super::midi::sort_moved(sequence, &was) } else { super::midi::sort_tracked(sequence) };
             maps.push(super::midi::note_map(id, new_of.into_iter().map(Some)));
             n += sequence.notes.len();
         }
     }
     Ok(json!({"notes": n, "note_map": maps}))
+}
+
+fn transpose(e: &mut Engine, p: &Value) -> Result<Value> {
+    let st = i64_or(p, "semitones", 0).clamp(-127, 127);
+    let clips: std::collections::HashSet<_> = clip_ids_param(e, p).into_iter().collect();
+    // The notes as they are, in the order the transposition goes over them.
+    let before: Vec<_> = clips
+        .into_iter()
+        .filter_map(|id| match e.session().find_clip(id).map(|(_, c)| &c.content) {
+            Some(ClipContent::Midi { sequence }) => Some((id, sequence.notes.clone())),
+            _ => None,
+        })
+        .collect();
+    let reply = midi_op(e, p, |notes| soundcraft_midi::ops::transpose(notes, st as i32))?;
+    // Polyphonic aftertouch goes with the key it belongs to.
+    for (id, before) in before {
+        let Some(ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) else { continue };
+        let mut after = before.clone();
+        soundcraft_midi::ops::transpose(&mut after, st as i32);
+        super::midi::pressure_transposes(&mut sequence.ctrls, &before, &after, st);
+    }
+    Ok(reply)
 }
 
 fn grid_ticks(p: &Value) -> i64 {
@@ -528,7 +550,7 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let (tempo, sr) = (e.session().tempo.clone(), e.session().sample_rate);
     let mut stayed = 0;
-    let mut reply = midi_op_in_clip(e, p, |notes, clip| stayed += quantize_in_clip(notes, clip, &tempo, sr, &opts))?;
+    let mut reply = midi_op_in_clip(e, p, true, |notes, clip| stayed += quantize_in_clip(notes, clip, &tempo, sr, &opts))?;
     if stayed > 0 {
         reply["left_in_place"] = json!(stayed);
     }
