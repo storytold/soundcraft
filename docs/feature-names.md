@@ -1,0 +1,8 @@
+# Feature names
+
+Checks of user-visible feature names under [standards/naming.md](https://github.com/storytold/craft-contrib/blob/main/standards/naming.md) rule 4. Each row gives the date, what was searched, what was found and the decision. Finding nothing doesn't mean a name is free.
+
+| Name | Where | Checked | Sources and findings | Decision |
+| --- | --- | --- | --- | --- |
+| Transcribe Clips (menu Clip › Transcription) | Speech to text on the selected clips (G-18) | 2026-12-15 | US marks through Justia's copy of the USPTO records: the plain word mark TRANSCRIBE has two cancelled registrations (2037973, 2812998); TRANSCRIBE+ is a pending application; TRANSCRIBE-IT (3511021) is registered with "TRANSCRIBE" disclaimed as descriptive. Descriptive use by unrelated products: Adobe Premiere Pro's *Transcribe Sequence* button, Microsoft Word's *Home › Dictate › Transcribe*, DaVinci Resolve's *Audio Transcription › Transcribe* and its *Transcribe Audio* button. Not run: USPTO Trademark Search directly, EUIPO eSearch or TMview, WIPO Global Brand Database. | Kept: an ordinary verb and noun for what the command does. Adobe's feature name *Speech to Text* is not used as a label. |
+| Speech Models (menu Setup) | The window that downloads and removes speech models | 2026-12-15 | No mark for the phrase turned up in the same search. Similar descriptive labels in unrelated apps: OpenWhispr's *Speech Recognition › Local* models, VoiceInk's *Transcription Models*, jvosk's *Models* menu; no product was found using the exact label. Not run: the same direct register searches as above. | Kept for now: describes the window's content in ordinary words. Asked a Craft owner to confirm on the pull request. |

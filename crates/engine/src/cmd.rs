@@ -48,6 +48,7 @@ mod tab;
 pub(crate) mod track;
 pub(crate) mod track_more;
 mod track_paths;
+pub mod transcript;
 mod transport;
 mod video;
 pub(crate) mod view;
@@ -186,6 +187,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(options::specs());
         v.extend(transport::specs());
         v.extend(tab::specs());
+        v.extend(transcript::specs());
         v.extend(query::specs());
         v.extend(health::specs());
         v.extend(audiosuite::specs());

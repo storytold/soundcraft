@@ -1787,6 +1787,61 @@ impl From<StripNames> for soundcraft_model::AutoName {
     }
 }
 
+/// Delete the regular files `names` in `dir` (a link or folder of that name is left alone), then
+/// `dir` itself if nothing else is left in it. Returns the bytes freed. `dir` is checked
+/// against the write roots before anything in it is looked at, so a refusal does not say what is
+/// there, and each file again before it goes.
+pub(crate) fn remove_named_files(dir: &Path, names: &[&str]) -> Result<u64> {
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    let mut freed = 0;
+    for name in names {
+        let path = dir.join(name);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(EngineError::Io(format!("{}: {err}", path.display()))),
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        crate::file_access::check_write(&path).map_err(EngineError::Io)?;
+        std::fs::remove_file(&path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
+        freed += meta.len();
+    }
+    // the folder too, once empty; a folder that is not empty stays
+    let _ = std::fs::remove_dir(dir);
+    Ok(freed)
+}
+
+/// Delete the regular files in `dir` whose names `leftover` accepts: what a download that was cut
+/// off left there. A running download holds the lock file `lock` in `dir`, so this takes it first
+/// and leaves everything alone when it can't. Returns the bytes freed. `dir` is checked against the
+/// write roots before anything in it is looked at.
+pub(crate) fn remove_leftovers(dir: &Path, lock: &str, leftover: impl Fn(&str) -> bool) -> Result<u64> {
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", dir.display()));
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(err(e)),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        if let Ok(name) = entry.map_err(err)?.file_name().into_string()
+            && leftover(&name)
+        {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        return Ok(0);
+    }
+    // a download that ended since the listing has renamed or removed its own files, which are
+    // skipped as missing; whatever is there while the lock is held here belongs to none
+    let Some(_held) = try_lock_file(dir.join(lock))? else { return Ok(0) };
+    remove_named_files(dir, &names.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
 /// Write each clip as a file named after it into `dir` (in the browser, delivered by name
 /// through [`write_file`]). Returns how many were written, and how many an integer depth cut off at full scale.
 pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str, opts: &EncodeOptions) -> Result<(usize, usize)> {

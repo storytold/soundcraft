@@ -20,6 +20,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("app.checkForUpdates", "Check for Updates…", "", None),
     ("ui.dock", "Arrange Panel", "", None),
     ("ui.dock.reset", "Reset Panel Layout", "Window > Reset Panel Layout", None),
+    ("window.speech_models", "Speech Models...", "", None),
+    ("ui.transcribe_clips", "Transcribe Clips", "Clip > Transcription > Transcribe Clips", None),
     ("window.mix", "Mix", "Window > Mix", Some("Cmd+=")),
     ("window.edit", "Edit", "Window > Edit", Some("Cmd+=")),
     ("window.toggle_mix_edit", "Toggle Mix/Edit", "", Some("Cmd+=")),
@@ -336,6 +338,8 @@ pub fn tree() -> Vec<MenuNode> {
         let at = track.children.iter().position(|n| n.path == "Track > Split into Mono").map_or(track.children.len(), |i| i + 1);
         track.children.insert(at, MenuNode { label: label.into(), path: format!("Track > {label}"), children: Vec::new() });
     }
+    // Not in the incumbent catalog: speech to text on the selected clips (gap G-18).
+    insert_path(&mut roots, "Clip > Transcription > Transcribe Clips");
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
     }
@@ -618,7 +622,8 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
             Some(i)
                 if i.starts_with("window.")
                     || i.starts_with("view.mix_section")
-                    || matches!(i, "audiosuite.process" | "ui.dock" | "ui.dock.reset") =>
+                    || matches!(i, "audiosuite.process" | "ui.dock" | "ui.dock.reset")
+                    || (i == "ui.transcribe_clips" && !app.transcription.transcribing()) =>
             {
                 true
             }
@@ -784,6 +789,7 @@ pub(crate) const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Playback Engine...", "window.playback_engine"),
     ("Setup > MIDI > MIDI Input Devices...", "window.playback_engine"),
     ("Setup > I/O...", "window.io_setup"),
+    ("Setup > Speech Models...", "window.speech_models"),
     ("Setup > Keyboard Shortcuts...", "window.shortcuts"),
     ("Setup > Session", "setup.session"),
     ("Event > Beat Detective", "window.beat_detective"),
@@ -1046,7 +1052,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id, p));
     }
-    if let Some(result) = crate::look::command(app, id, p) {
+    if let Some(result) = crate::look::command(app, id, p).or_else(|| crate::transcription::run(app, id, p)) {
         return Some(result);
     }
     if id == "window.ui_customization" {

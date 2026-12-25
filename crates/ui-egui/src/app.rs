@@ -183,6 +183,7 @@ impl SoundApp {
             last_meter_block: f64::NEG_INFINITY,
             video: video_track::VideoPool::default(),
             bounce: None,
+            transcription: Default::default(),
             imports: import::Imports::default(),
             #[cfg(any(unix, windows))]
             media: Default::default(),
@@ -352,6 +353,7 @@ impl SoundApp {
         // polling are per host frame.
         if ctx.current_pass_index() == 0 {
             bounce::step(self, ctx);
+            crate::transcription::step(self);
             import::step(self, ctx);
             #[cfg(any(unix, windows))]
             crate::media_catalog::step(self, ctx);
