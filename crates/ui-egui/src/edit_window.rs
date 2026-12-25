@@ -56,8 +56,7 @@ pub use layout::{
     track_height, x_of,
 };
 use overlay::overlay;
-#[cfg(test)]
-use overlay::playhead_colour;
+pub(crate) use overlay::playhead_colour;
 pub(crate) use rulers::DEFAULT_MARKER_COLOR;
 pub use rulers::ruler_height;
 #[cfg(test)]
@@ -100,7 +99,12 @@ fn dock_tabs(app: &mut SoundApp, ui: &mut Ui) {
             ui.painter().rect_filled(tr, 3.0, t.accent_dark);
         }
         ui.painter().galley(pos2(tr.min.x + 8.0, tr.center().y - g.size().y * 0.5), g, Color32::WHITE);
-        if ui.interact(tr, ui.scope_id().with(("dock", label)), Sense::click()).clicked() {
+        let resp = ui.interact(tr, ui.scope_id().with(("dock", label)), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, crate::localization::text(label)));
+        if resp.has_focus() {
+            ui.painter().rect_stroke(tr, 3.0, Stroke::new(1.5, if on { Color32::WHITE } else { t.text }), StrokeKind::Inside);
+        }
+        if resp.clicked() {
             let _ = app.run(id, json!({}));
         }
         x = tr.max.x + 6.0;
