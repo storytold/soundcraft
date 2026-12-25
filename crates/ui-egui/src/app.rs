@@ -176,6 +176,7 @@ impl SoundApp {
             linked_echoes: LinkEchoes::default(),
             history_moves: Vec::new(),
             plugin_turn: None,
+            instrument_panel_step: None,
             panel_corrections: std::collections::HashSet::new(),
             editor_poll_due: true,
             export_edits: Vec::new(),

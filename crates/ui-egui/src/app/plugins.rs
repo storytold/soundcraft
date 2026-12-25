@@ -273,11 +273,15 @@ impl SoundApp {
     fn store_instrument_turn(&mut self, id: &str, params: &Value, t: TrackId, param: &str) -> bool {
         // A step open only because a control has the keyboard has nothing to do with it. The instrument's own panel does:
         // turning a knob there can move other values, which are part of that step.
-        let own_panel = format!("instrument_param:{}:", t.0);
-        if !self.pointer_down && self.engine.merge_key().is_some_and(|key| !key.starts_with(&own_panel)) {
+        // While a track may write automation every step has the same key, and only its number tells.
+        let own_key = format!("instrument_param:{}:", t.0);
+        let own_step = self.engine.merge_step().is_some_and(|step| self.instrument_panel_step == Some((t, step)));
+        let own_panel = own_step || self.engine.merge_key().is_some_and(|key| key.starts_with(&own_key));
+        if !self.pointer_down && !own_panel {
             self.end_idle_merge();
         }
-        if self.engine.merge_key().is_some() && !self.plugin_turn.as_ref().is_some_and(|turn| turn.in_window && self.holds_step(turn)) {
+        let in_window = || self.plugin_turn.as_ref().is_some_and(|turn| turn.in_window && self.holds_step(turn));
+        if own_panel || (self.engine.merge_key().is_some() && !in_window()) {
             return self.execute_in_gesture(id, params);
         }
         let now = self.clock_now();
@@ -555,7 +559,10 @@ impl SoundApp {
 
     /// A value of `t`'s instrument was set in SoundCraft's own panel: the others the plugin reports
     /// as a result are edits (inserts say so through [`Self::correct_editor`]).
-    pub(crate) fn instrument_value_set(&self, t: TrackId) {
+    pub(crate) fn instrument_value_set(&mut self, t: TrackId) {
+        self.instrument_panel_step = self.engine.merge_step().map(|step| (t, step));
+        // A turn in a plugin's window before it is over.
+        self.plugin_turn = None;
         if let Some(p) = self.player.as_ref() {
             p.value_set(t, soundcraft_mix::INSTRUMENT_SLOT);
         }

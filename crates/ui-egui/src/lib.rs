@@ -866,6 +866,8 @@ pub struct SoundApp {
     history_moves: Vec<app::HistoryMove>,
     /// The turn of a plugin's knob that its newest undo step holds.
     plugin_turn: Option<app::PluginTurn>,
+    /// The instrument last set in its own panel in SoundCraft, with the undo step that edit is in.
+    instrument_panel_step: Option<(TrackId, u64)>,
     /// Source controls updated by the panel since the last editor poll.
     panel_corrections: std::collections::HashSet<(TrackId, usize, String)>,
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.

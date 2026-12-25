@@ -4908,6 +4908,49 @@ fn an_instruments_turn_leaves_the_step_of_a_control_with_the_keyboard() {
     assert_eq!(app.engine.undo_history().len(), steps + 1, "the panel's knob and what moved with it");
 }
 
+/// The same while a track in Touch plays, when every step has the key of the automation pass: also after a turn in the
+/// instrument's window.
+#[test]
+fn an_instruments_panel_keeps_its_step_during_an_automation_pass() {
+    let (mut app, _, _) = kick_ride("touch");
+    app.advance_test_clock(std::time::Duration::ZERO);
+    let (keys, param) = keys_with_a_value(&mut app);
+    app.wants_keyboard = true;
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 2);
+    let held = |app: &SoundApp| app.engine.session().track(keys).unwrap().instrument.as_ref().unwrap().params[param.id];
+    let turn = |app: &mut SoundApp, share: f32| {
+        let value = param.min + (param.max - param.min) * share;
+        app.store_editor_changes(vec![(keys, soundcraft_mix::INSTRUMENT_SLOT, param.id.into(), value)], Vec::new());
+        app.take_waiting_edits();
+        assert_eq!(held(app), value);
+    };
+    // As the panel's field does with a typed value.
+    let other = &soundcraft_dsp::plugin_info(&app.engine.session().track(keys).unwrap().instrument.as_ref().unwrap().plugin).unwrap().params[1];
+    let typed = |app: &mut SoundApp, value: f32| {
+        app.engine.end_merge();
+        let set = json!({"track": keys.0, "param": other.id, "value": value});
+        app.engine.execute_merged("mix.instrument_param", &set, &format!("instrument_param:{}:{}", keys.0, other.id)).unwrap();
+        app.instrument_value_set(keys);
+    };
+    turn(&mut app, 0.2);
+    let steps = |app: &SoundApp| app.engine.undo_history().len();
+    let before = steps(&app);
+    typed(&mut app, other.max);
+    turn(&mut app, 0.4);
+    assert_eq!(steps(&app), before + 1, "the typed value and what moved with it");
+
+    // A text box's step is not the panel's, though the panel was used before it.
+    typed(&mut app, other.min);
+    app.engine.end_merge();
+    app.store_track_comments(keys, "Soft");
+    let before = steps(&app);
+    turn(&mut app, 0.6);
+    assert_eq!(steps(&app), before + 1, "a turn in the window after typing elsewhere");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.engine.session().track(keys).unwrap().comments, "Soft");
+}
+
 /// A press in the separate Mix window ends a turn in a plugin's window as one in the main window does. With a track in
 /// Touch what is dragged there would otherwise join the turn's step.
 #[test]

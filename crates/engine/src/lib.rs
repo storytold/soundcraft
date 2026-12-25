@@ -702,6 +702,8 @@ pub struct Engine {
     /// What the current gesture's step displaced; dropped when the gesture ends or the history
     /// changes otherwise.
     merge_start: Option<MergeStart>,
+    /// How many gestures had an undo step so far (see [`Engine::merge_step`]).
+    merge_steps: u64,
     /// While a gesture's first tick runs, its key: the step that tick pushes records what it
     /// displaced, in `merge_start`.
     merge_capture: Option<String>,
@@ -918,6 +920,7 @@ impl Engine {
             tap_event: None,
             undo_name: None,
             merge_start: None,
+            merge_steps: 0,
             merge_capture: None,
             journaled: 0,
             messages: Vec::new(),
@@ -1882,6 +1885,7 @@ impl Engine {
         // A gesture goes on only once it has a step: a first tick that changed nothing leaves the
         // next one a first tick too, so that one's step is its own and not merged into an earlier one.
         self.merge_key = (continuing || pushed).then_some(key);
+        self.merge_steps += u64::from(pushed);
         Ok(r)
     }
 
@@ -1891,6 +1895,12 @@ impl Engine {
         if self.merge_hold.as_deref() != key {
             self.merge_hold = key.map(str::to_string);
         }
+    }
+
+    /// The number of the open gesture's undo step, if any: no two gestures have the same, also when both
+    /// have the held key (see [`Engine::hold_merge`]).
+    pub fn merge_step(&self) -> Option<u64> {
+        self.merge_key.as_ref().map(|_| self.merge_steps)
     }
 
     /// The gesture `execute_merged` is continuing, if any.
