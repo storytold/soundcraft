@@ -135,6 +135,16 @@ pub(crate) fn clip_at_rate(c: &mut Clip, from: u32, s: &Session) -> Samples {
     end
 }
 
+/// Move the start edge of `c` to `at`, as [`Clip::trim_start_to`] does, but keep the clip gain points that this leaves
+/// before the clip, as an end trim keeps those past its end: pulling the edge back out brings them back.
+pub(crate) fn trim_start(c: &mut Clip, at: Samples) {
+    let was = c.start;
+    let points = std::mem::take(&mut c.gain_env);
+    c.trim_start_to(at);
+    let by = c.start.saturating_sub(was);
+    c.gain_env = points.into_iter().map(|(at, db)| (at.saturating_sub(by), db)).collect();
+}
+
 /// Split `clip` at absolute position `at` (strictly inside). Returns (left, right) where right gets `new_id`.
 pub fn split_clip(clip: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) -> Option<(Clip, Clip)> {
     if at <= clip.start || at >= clip.end() {
@@ -144,7 +154,7 @@ pub fn split_clip(clip: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) -> O
     let mut right = clip.clone();
     right.id = new_id;
     left.trim_end_to(at);
-    right.trim_start_to(at);
+    trim_start(&mut right, at);
     left.fade_out = Fade::default();
     right.fade_in = Fade::default();
     if let (ClipContent::Midi { sequence: ls }, ClipContent::Midi { sequence: rs }) = (&mut left.content, &mut right.content) {
@@ -250,13 +260,14 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
     count
 }
 
-/// Split every clip on a track's active playlist at each of `points`, in one pass over the
-/// playlist: [`separate_at_if`] once per point with `|_| false` (no piece takes an Auto Rename
-/// name here), without rebuilding the playlist per point. Returns the number of splits.
+/// Split every audio clip on a track's active playlist at each of `points`, except time- or
+/// edit-locked ones, in one pass over the playlist: [`separate_at_if`] once per point with
+/// `|_| false` (no piece takes an Auto Rename name here), without rebuilding the playlist per
+/// point. Returns the number of splits.
 /// `points` are sorted and deduplicated first, so the source offsets of stretched audio can differ
 /// from per-point calls given in another order (each trim rounds its own adjustment).
 pub fn separate_at_points(s: &mut Session, track: TrackId, points: &[Samples]) -> usize {
-    split_at_points(s, track, points, |_| false)
+    split_at_points(s, track, points, |c| !c.is_audio() || locked(c))
 }
 
 /// [`separate_at`] at each of `points`, in one pass over the playlist: the new pieces take their Auto
@@ -481,7 +492,7 @@ pub fn copy_range(s: &Session, track: TrackId, range: Range) -> Vec<Clip> {
         let mut part = c.clone();
         if isect.start > part.start {
             let old = part.start;
-            part.trim_start_to(isect.start);
+            trim_start(&mut part, isect.start);
             rebase_midi_start(&mut part, old, t);
             part.fade_in = Fade::default();
         }
@@ -535,14 +546,17 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
     true
 }
 
-/// Insert `clips` (positions relative to 0) at `at`. Overwrites what's underneath unless
-/// `shuffle`, which first makes room for `length` (see [`make_room`], whose refusal it returns).
+/// Insert `clips` (positions relative to 0) at `at`. Overwrites what's underneath, from the first
+/// clip to the last with the gaps between them, unless `shuffle`, which first makes room for
+/// `length` (see [`make_room`], whose refusal it returns).
 /// Returns the ids of the new clips, in the order of `clips`: what `clips` have by their ids, such
 /// as Clip Effects, is for the caller to give them.
 pub fn paste(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip], length: Samples, shuffle: bool) -> Result<Vec<ClipId>, &'static str> {
     let length = length.max(clips.iter().map(Clip::end).max().unwrap_or(0));
     if shuffle {
         make_room(s, track, at, length)?;
+    } else if let (Some(first), Some(last)) = (clips.iter().map(|c| c.start).min(), clips.iter().map(Clip::end).max()) {
+        clear_range(s, track, Range::new(at + first, at + last), false);
     }
     let mut ids = Vec::new();
     let mut placed = Vec::new();
@@ -584,6 +598,42 @@ pub fn shift_from(s: &mut Session, track: TrackId, from: Samples, by: Samples) {
         for c in pl.clips.iter_mut().filter(|c| c.start >= from) {
             c.start = c.start.saturating_add(by);
         }
+    }
+}
+
+/// Takes the time `range` out of a lane, as Cut Time does with the clips: what comes after it moves up to its start,
+/// and what is heard on either side keeps its values. The points inside go.
+pub fn cut_time_from_lane(l: &mut AutomationLane, range: Range) {
+    let edges = (!steady_over(l, range)).then(|| (l.value_at(range.start.saturating_sub(1), 0.0), l.value_at(range.end, 0.0)));
+    l.clear_range(range.start, range.end);
+    l.shift_from(range.end, -range.len());
+    if let Some((before, after)) = edges {
+        if range.start > 0 {
+            l.set_point(range.start - 1, before);
+        }
+        l.set_point(range.start, after);
+    }
+}
+
+/// Puts the time `range` into a lane, as Insert Time does with the clips: what was at its start or later moves to its
+/// end, and what is heard on either side keeps its values. The new time has the value there was at its start.
+pub fn insert_time_in_lane(l: &mut AutomationLane, range: Range) {
+    let held = (!steady_over(l, Range::new(range.start, range.start))).then(|| l.value_at(range.start, 0.0));
+    l.shift_from(range.start, range.len());
+    if let Some(held) = held {
+        l.set_point(range.start, held);
+        l.set_point(range.end, held);
+    }
+}
+
+/// Whether a lane has no points in `range` and keeps one value from the point before it to the one after it.
+fn steady_over(l: &AutomationLane, range: Range) -> bool {
+    let before = l.points.iter().rev().find(|p| p.at < range.start);
+    let after = l.points.iter().find(|p| p.at >= range.start);
+    match (before, after) {
+        (_, Some(after)) if after.at < range.end => false,
+        (Some(before), Some(after)) => before.value == after.value,
+        _ => true,
     }
 }
 
@@ -913,7 +963,7 @@ pub fn trim_to(s: &mut Session, track: TrackId, range: Range) -> usize {
             && i != c.range()
         {
             let old = c.start;
-            c.trim_start_to(i.start);
+            trim_start(c, i.start);
             rebase_midi_start(c, old, tc);
             c.trim_end_to(i.end);
             n += 1;
@@ -935,7 +985,7 @@ pub fn trim_start_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
         }
         if c.range().contains(at) && at > c.start {
             let old = c.start;
-            c.trim_start_to(at);
+            trim_start(c, at);
             rebase_midi_start(c, old, tc);
             n += 1;
         }
@@ -1771,6 +1821,18 @@ pub fn trim_clip(s: &mut Session, id: ClipId, start: Option<Samples>, end: Optio
 /// The clip [`trim_clip`] would leave, without changing the session, so a trim drag can draw it
 /// before release. None for a missing or edit-locked clip.
 pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option<Samples>, shuffle: bool) -> Option<Clip> {
+    trimmed_with(s, id, start, end, shuffle, &[])
+}
+
+/// [`trimmed_clip`] for one of the clips `together`, which are trimmed to the same place: they don't stop one another.
+pub(crate) fn trimmed_with(
+    s: &Session,
+    id: ClipId,
+    start: Option<Samples>,
+    end: Option<Samples>,
+    shuffle: bool,
+    together: &[ClipId],
+) -> Option<Clip> {
     let (track, old) = s.find_clip(id).filter(|(_, c)| !c.edit_locked)?;
     let (mut lo, mut hi) = (Samples::MIN, Samples::MAX);
     if shuffle {
@@ -1778,7 +1840,7 @@ pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option
         lo = old.start.saturating_sub(room);
         hi = old.end().saturating_add(room);
     } else {
-        let others = s.track(track).map(|t| t.clips()).unwrap_or_default().iter().filter(|c| c.id != id);
+        let others = s.track(track).map(|t| t.clips()).unwrap_or_default().iter().filter(|c| c.id != id && !together.contains(&c.id));
         if let Some(prev) = others.clone().filter(|c| c.start < old.start).map(Clip::end).max() {
             lo = lo.max(prev.min(old.start));
         }
@@ -1797,7 +1859,8 @@ pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option
     let t = TimeCtx::of(s);
     let mut c = old.clone();
     if let Some(at) = start {
-        c.trim_start_to(at.max(file(&c).map_or(lo, |(f, _)| lo.max(f))));
+        let at = at.max(file(&c).map_or(lo, |(f, _)| lo.max(f)));
+        trim_start(&mut c, at);
         rebase_midi_start(&mut c, old.start, t);
         if shuffle {
             c.start = old.start;
@@ -1892,7 +1955,7 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
                 .rev()
                 .find(|&e| {
                     let mut t = b.clone();
-                    t.trim_start_to(b.start - e);
+                    trim_start(&mut t, b.start - e);
                     inside(&t, &b)
                 })
                 .unwrap_or(0);
@@ -1913,7 +1976,7 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
             }
             if let Some(cb) = pl.clips.get_mut(i + 1) {
                 let old = cb.start;
-                cb.trim_start_to(old - ext_b);
+                trim_start(cb, old - ext_b);
                 cb.fade_in = Fade { len: len.min(cb.length), shape, curvature: 0.0 };
             }
             out.made += 1;
@@ -1957,7 +2020,7 @@ pub fn delete_fades(s: &mut Session, track: TrackId, range: Range) -> usize {
                 a.trim_end_to(mid);
             }
             if let Some(b) = pl.clips.get_mut(i + 1) {
-                b.trim_start_to(mid);
+                trim_start(b, mid);
             }
         }
     }

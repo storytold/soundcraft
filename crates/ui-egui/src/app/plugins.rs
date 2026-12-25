@@ -514,6 +514,14 @@ impl SoundApp {
         self.correct_editor(t, slot, param, held);
     }
 
+    /// A value of `t`'s instrument was set in SoundCraft's own panel: the others the plugin reports
+    /// as a result are edits (inserts say so through [`Self::correct_editor`]).
+    pub(crate) fn instrument_value_set(&self, t: TrackId) {
+        if let Some(p) = self.player.as_ref() {
+            p.value_set(t, soundcraft_mix::INSTRUMENT_SLOT);
+        }
+    }
+
     /// Shows `held` in the editor of insert `slot` on `t`. False when that editor can't show it.
     pub(crate) fn correct_editor(&mut self, t: TrackId, slot: usize, param: &str, held: f32) -> bool {
         #[cfg(test)]
@@ -727,7 +735,11 @@ mod tests {
         // The player is up to date; a change that leaves every state generation as it is follows.
         app.last_rev = app.engine.revision;
         app.last_gen_count = app.engine.state_generation_count();
-        app.run("track.change_width", json!({"tracks": [t], "format": "mono"})).unwrap();
+        // A new audio track is mono, so this is a real width change: it moves the revision, not the generations.
+        assert_eq!(app.engine.session().track(soundcraft_model::TrackId(t)).unwrap().format, soundcraft_model::ChannelFormat::Mono);
+        app.run("track.change_width", json!({"tracks": [t], "format": "stereo"})).unwrap();
+        assert_ne!(app.last_rev, app.engine.revision, "the width change reached the document");
+        assert_eq!(app.last_gen_count, app.engine.state_generation_count());
         app.run("window.plugin", json!({"track": t, "slot": 0})).unwrap();
         assert!(app.plugin_window_role((soundcraft_model::TrackId(t), 0)).is_some());
         assert!(!open[0].load(std::sync::atomic::Ordering::Relaxed), "the editor of the instance the player is about to replace stays closed");
