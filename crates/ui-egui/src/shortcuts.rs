@@ -224,9 +224,10 @@ pub(crate) fn shortcuts_held(app: &SoundApp) -> bool {
     app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences || app.ui.show_shortcuts
 }
 
-/// Whether Tab has something to do in the focused session view: the shortcuts run and `edit.tab` has a stop ahead.
-pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
-    !dialog_open(app) && soundcraft_engine::cmd::tab_stop_ahead(app.engine.session())
+/// Whether Tab, or with `shift` Shift+Tab, has something to do in the focused session view: the shortcuts run and
+/// `edit.tab` has a stop ahead.
+pub(crate) fn tab_has_work(app: &SoundApp, shift: bool) -> bool {
+    !dialog_open(app) && soundcraft_engine::cmd::tab_stop_ahead(app.engine.session(), shift)
 }
 
 /// Dispatch global keyboard shortcuts once no text field or dialog wants input, ignoring non-scripted auto-repeats

@@ -65,16 +65,24 @@ pub fn no_plugin(id: &str) -> String {
     let name = hosted_plugin_name(id);
     // The name for people, the id for scripts.
     let plugin = if name == id { format!("`{id}`") } else { format!("{name} (`{id}`)") };
-    // Its try can have ended since the caller asked: then it can be used now.
-    if soundcraft_mix::plugin_trying(id) || plugin_info(id).is_some() {
-        return format!("cannot use plugin {plugin} yet: it is still being tried or loaded before its first use");
+    let reason = soundcraft_clap_host::failure_reason(id).or_else(|| soundcraft_vst3_host::failure_reason(id));
+    if let Some(why) = why_not(soundcraft_mix::plugin_trying(id), reason, plugin_info(id).is_some()) {
+        return format!("cannot use plugin {plugin}{why}");
     }
     if id.starts_with(soundcraft_au_host::ID_PREFIX) {
         return format!("cannot use plugin {plugin}: the Audio Unit isn't installed here or couldn't be loaded");
     }
-    soundcraft_clap_host::failure_reason(id)
-        .or_else(|| soundcraft_vst3_host::failure_reason(id))
-        .map_or_else(|| format!("unknown plugin `{id}`"), |why| format!("cannot use plugin {plugin}: {why}"))
+    format!("unknown plugin `{id}`")
+}
+
+/// The end of [`no_plugin`]'s message for a plugin that is being tried, that failed for `reason`, or that is `known`.
+fn why_not(trying: bool, reason: Option<String>, known: bool) -> Option<String> {
+    match reason {
+        // Also when it is known: it worked before, and then refused another instance.
+        Some(why) if !trying => Some(format!(": {why}")),
+        // Known with no reason: its try ended since the caller asked, so it can be used now.
+        _ => (trying || known).then(|| " yet: it is still being tried or loaded before its first use".to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -100,6 +108,17 @@ mod tests {
         assert!(r.is_err());
         assert!(super::plugin_info("eq_7band").is_some());
         assert!(super::plugin_info("clap:no.such.plugin").is_none());
+    }
+
+    /// A plugin that is known but refused another instance is named with that reason, not as one still being tried.
+    #[test]
+    fn a_plugin_that_refused_another_instance_says_why() {
+        let refused = || Some("only one at a time".to_string());
+        let said = |trying, reason, known| super::why_not(trying, reason, known).unwrap();
+        assert!(said(false, refused(), true).contains("only one at a time"));
+        assert!(said(true, refused(), false).contains("still being tried"), "a new try is on");
+        assert!(said(false, None, true).contains("still being tried"));
+        assert!(super::why_not(false, None, false).is_none(), "not known at all");
     }
 
     /// Apple's own Audio Units ship with every Mac, so `mix.insert` can be checked against one.

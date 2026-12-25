@@ -414,6 +414,13 @@ pub(crate) fn gesture_holds_merge(engine: &soundcraft_engine::Engine) -> bool {
     engine.merge_key().is_some_and(|k| k.starts_with(GESTURE_KEY) || k.starts_with(super::PANNER_KEY))
 }
 
+/// Whether such a gesture is being made in the separate Mix window right now. The arrow keys leave a surround panner's
+/// undo step open for as long as it has the focus: with no key or button down, nothing is under way.
+pub(crate) fn gesture_under_way(ctx: &egui::Context, engine: &soundcraft_engine::Engine) -> bool {
+    let panner = engine.merge_key().is_some_and(|k| k.starts_with(super::PANNER_KEY));
+    gesture_holds_merge(engine) && (!panner || ctx.input_for(super::separate_viewport(), |i| i.pointer.any_down() || !i.keys_down.is_empty()))
+}
+
 /// Each viewport (the main window, the separate Mix window) runs its own gesture.
 fn seen_id(ctx: &egui::Context) -> egui::Id {
     egui::Id::unique(("insert_bypass_seen", ctx.viewport_id()))

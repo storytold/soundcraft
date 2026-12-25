@@ -1349,7 +1349,7 @@ fn hang(named: &str) {
 
 /// For the tests of plugins tried in a helper process: a process that makes a plugin adds its process id to the
 /// file `PLUGIN_FIXTURE_LOG` names, and the synth crashes the process making it while `PLUGIN_FIXTURE_CRASH` is set.
-/// While `PLUGIN_FIXTURE_GATE` names a file that isn't there, making a plugin waits for it (for half a minute at most).
+/// While `PLUGIN_FIXTURE_GATE` names a file that isn't there, making a plugin waits for it (a helper is ended after a while).
 /// While `PLUGIN_FIXTURE_HANG` is set, making a plugin hangs (see [`hang`]). Loading the file does with `PLUGIN_FIXTURE_LOAD_HANG`.
 fn note_made(synth: bool) {
     if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_LOG") {
@@ -1357,10 +1357,7 @@ fn note_made(synth: bool) {
         writeln!(log, "{}", std::process::id()).expect("fixture log");
     }
     if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_GATE") {
-        for _ in 0..3000 {
-            if std::path::Path::new(&path).exists() {
-                break;
-            }
+        while !std::path::Path::new(&path).exists() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }

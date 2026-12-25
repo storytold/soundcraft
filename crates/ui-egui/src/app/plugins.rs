@@ -297,7 +297,14 @@ impl SoundApp {
     /// Whether `plugin` is being tried in a helper process, started now when it is due. A pick still waiting for `slot`
     /// gives way to this one.
     fn begin_try(&mut self, plugin: &str, slot: Option<(TrackId, usize)>) -> bool {
-        self.waiting_picks.retain(|p| slot.is_none() || p.slot != slot);
+        self.waiting_picks.retain(|p| {
+            let stays = slot.is_none() || p.slot != slot;
+            if !stays {
+                // What was asked for after it was meant to have it.
+                let _ = p.lost.set(slot_changed_note().to_string());
+            }
+            stays
+        });
         self.settle_try_notes("");
         due_a_try(plugin)
     }
@@ -330,6 +337,15 @@ impl SoundApp {
     pub(crate) fn drop_waiting_picks(&mut self) {
         self.waiting_picks.clear();
         self.settle_try_notes(taken_back_note());
+    }
+
+    /// The next new track gets the id of one that Undo took away: nothing that still waits may reach it.
+    pub(super) fn drop_picks_of_undone_tracks(&mut self, command: &str, before: &soundcraft_model::Session) {
+        let gone = |t: &soundcraft_model::Track| self.engine.session().track(t.id).is_none();
+        if command == "edit.undo" && !self.waiting_picks.is_empty() && before.tracks.iter().any(gone) {
+            self.drop_waiting_picks();
+            self.ui.say(taken_back_note().to_string());
+        }
     }
 
     /// Once no pick (or no render) waits any more, a status line or plugin panel that still says one does says `outcome`
@@ -519,7 +535,7 @@ impl SoundApp {
             return;
         }
         // Going in during a drag, a pick would cut the drag's Undo step in two.
-        let in_mix_window = self.ui.mix_separate && crate::mix_window::gesture_holds_merge(&self.engine);
+        let in_mix_window = self.ui.mix_separate && crate::mix_window::gesture_under_way(ctx, &self.engine);
         if self.pointer_down || in_mix_window {
             ctx.request_repaint_after_secs(0.1);
             return;
@@ -551,7 +567,7 @@ impl SoundApp {
                     || (pick.held.is_some() && self.engine.state_generation(t, s) != pick.generation)
             };
             if pick.slot.is_some_and(changed) {
-                outcome = crate::localization::text("The slot changed while the plugin was tried: choose the plugin again");
+                outcome = slot_changed_note();
                 self.ui.say(outcome.to_string());
                 let _ = pick.lost.set(outcome.to_string());
                 continue;
@@ -651,6 +667,8 @@ impl SoundApp {
         if !std::mem::take(&mut self.editor_poll_due) {
             return;
         }
+        // Here rather than in the player: the one that let go of them may be gone itself.
+        soundcraft_engine::release_dropped_plugins();
         let mut reports = self.take_export_edits();
         #[cfg(test)]
         if let Some(poll) = self.editor_poll_fixture.as_mut() {
@@ -853,6 +871,10 @@ fn not_rendered(why: &str) -> String {
     crate::localized_format!("Not rendered, because a plugin picked before it didn't go in: {why}", why = why)
 }
 
+fn slot_changed_note() -> &'static str {
+    crate::localization::text("The slot changed while the plugin was tried: choose the plugin again")
+}
+
 /// What they say once such a pick was taken back.
 fn taken_back_note() -> &'static str {
     crate::localization::text("Taken back before it was done: the plugin is still being tried")
@@ -953,6 +975,33 @@ mod tests {
         app.doc_epoch += 1;
         app.run_tried_picks(|_| false);
         assert_eq!(held(&app, 3), None, "another session is open");
+    }
+
+    /// A surround panner in the separate Mix window that keeps the focus after an arrow key holds no pick back. A drag of
+    /// it does.
+    #[test]
+    fn a_pick_waits_for_a_drag_in_the_mix_window_but_not_for_its_focus() {
+        let mix = crate::mix_window::separate_viewport();
+        for dragging in [false, true] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let t = soundcraft_model::TrackId(app.run("track.new", json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap());
+            app.ui.mix_separate = true;
+            app.engine.execute_merged("mix.surround_pan", &json!({"track": t.0, "x": 0.1}), &format!("span:{}", t.0)).unwrap();
+            let insert = move |app: &mut crate::SoundApp| drop(app.run("mix.insert", json!({"track": t.0, "slot": 0, "plugin": "gain"})));
+            app.queue_pick("gain", Some((t, 0)), Box::new(insert));
+            app.picks_due = true;
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput { viewport_id: mix, ..Default::default() };
+            input.viewports.insert(mix, egui::ViewportInfo::default());
+            if dragging {
+                let (pos, modifiers) = (egui::pos2(5.0, 5.0), egui::Modifiers::NONE);
+                input.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers });
+            }
+            ctx.run_ui(input, |_| {}).textures_delta.clear();
+            assert_eq!(ctx.input_for(mix, |i| i.pointer.any_down()), dragging);
+            app.follow_tries(&ctx);
+            assert_eq!(crate::plugin_windows::slot_plugin(&app, (t, 0)).is_none(), dragging);
+        }
     }
 
     /// Undo while a pick waits takes back the pick, not the edit before it, and Redo survives.
@@ -1066,6 +1115,27 @@ mod tests {
         app.run_tried_picks(|_| false);
         assert!(app.bounce.is_none() && app.waiting_picks.is_empty());
         assert!(app.ui.status.contains("it crashed"), "{}", app.ui.status);
+
+        app.queue_pick("clap:tried", Some((t, 4)), Box::new(|_| {}));
+        crate::bounce::start(&mut app, &json!({"path": std::env::temp_dir().join("Replaced.wav"), "start": 0, "end": 64}));
+        app.pick_tried("gain", Some((t, 4)), move |app| drop(app.run("mix.insert", json!({"track": t.0, "slot": 4, "plugin": "gain"}))));
+        app.run_tried_picks(|_| false);
+        assert!(app.bounce.is_none(), "another plugin was picked for the slot since");
+        assert!(app.engine.session().track(t).unwrap().mixer.inserts[4].is_some());
+    }
+
+    /// Undo from a script can take a track away while a command waits for it, and the next new track gets its id.
+    #[test]
+    fn a_waiting_render_never_gets_a_later_track() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let new_track = |app: &mut crate::SoundApp| app.run("track.new", json!({"kind": "audio"})).unwrap()["tracks"][0].clone();
+        let first = new_track(&mut app);
+        app.run_after("track.commit", json!({"tracks": [first]}), Some("clap:tried".into()));
+        app.ui.status = "Something else since".into();
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.ui.status, super::taken_back_note(), "it says that the command won't come");
+        assert_eq!(new_track(&mut app), first, "the id is used again");
+        assert!(app.waiting_picks.is_empty());
     }
 
     /// A pick is carried out with the folders of whoever made it, whoever has the turn when its plugin is ready.
