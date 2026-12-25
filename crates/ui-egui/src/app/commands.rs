@@ -158,6 +158,25 @@ impl SoundApp {
         }
     }
 
+    /// Say on the status line, and through its live region, how many of the tracks have no such send. When all have one,
+    /// the line is cleared if it still shows how an earlier copy went; any other message stays.
+    fn announce_copy_to_send(&mut self, result: &Value) {
+        let n = result["skipped"].as_array().map_or(0, Vec::len);
+        let which = char::from(b'A' + result["slot"].as_u64().unwrap_or(0) as u8);
+        let earlier = self.copy_to_send_status.take();
+        match n {
+            0 => {
+                if earlier.is_some_and(|status| status == self.ui.status) {
+                    self.ui.status.clear();
+                }
+                return;
+            }
+            1 => self.ui.say(crate::localized_format!("1 track skipped: it has no Send {which}", which = which)),
+            _ => self.ui.say(crate::localized_format!("{n} tracks skipped: they have no Send {which}", n = n, which = which)),
+        }
+        self.copy_to_send_status = Some(self.ui.status.clone());
+    }
+
     /// After command `id` succeeded, forget the plugin edits a save couldn't read, and let go of the autosave of a session it replaced (`replacing`;
     /// kept when `keep_take`), or of one a save made unneeded, unless a take Stop couldn't read
     /// still waits in its plan.
@@ -482,6 +501,7 @@ impl SoundApp {
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
                     "track.group_suspend_all" => self.announce_group_suspension(),
                     "edit.consolidate" => self.explain_video_only_consolidate(&params, &v),
+                    "automation.copy_to_send" => self.announce_copy_to_send(&v),
                     "edit.fades_create" => self.report_fades(&v),
                     "mix.record_arm" => self.report_record_safe(&v),
                     "mix.record_safe" => self.report_record_safe_switch(&v),

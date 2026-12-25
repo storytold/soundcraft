@@ -75,6 +75,7 @@ impl SoundApp {
             take_unsaved: false,
             ui: UiState::default(),
             document_command_status: None,
+            copy_to_send_status: None,
             save_note: None,
             audio_health_report: None,
             services,

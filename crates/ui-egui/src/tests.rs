@@ -61,6 +61,32 @@ fn video_only_consolidate_explains_the_zero_result_without_an_edit() {
     assert_eq!(app.engine.undo_history(), headless.undo_history());
 }
 
+/// The status line says how many of the tracks have no send for the volume's curve, and screen readers hear it. When all
+/// have one, it says nothing, not even what an earlier copy left out, and leaves an unrelated message alone.
+#[test]
+fn copy_to_send_says_how_many_tracks_it_left_out() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    for (tracks, said) in [
+        (json!(["Snare", "Kick"]), "1 track skipped: it has no Send A"),
+        (json!(["Snare"]), ""),
+        (json!(["Snare", "Kick", "Bass"]), "2 tracks skipped: they have no Send A"),
+        (json!(["Kick", "Bass"]), "none of the tracks has a send in slot A"),
+    ] {
+        let before = app.ui.announcements;
+        let _ = app.run("automation.copy_to_send", json!({"tracks": tracks}));
+        assert!(app.ui.status.ends_with(said) && app.ui.status.is_empty() == said.is_empty(), "{said:?}: {}", app.ui.status);
+        assert_eq!(app.ui.announcements > before, !said.is_empty(), "{said:?}: heard when there is something to say");
+        if !said.is_empty() {
+            assert_eq!(app.ui.announcement, app.ui.status);
+        }
+    }
+
+    // A message that has nothing to do with the copy stays when no track is skipped.
+    app.ui.status = "Recording stopped: the disk is full".into();
+    let _ = app.run("automation.copy_to_send", json!({"tracks": ["Snare"]}));
+    assert_eq!(app.ui.status, "Recording stopped: the disk is full");
+}
+
 /// Opening a session, or going back to the saved one, says how many of its files are missing or cut off, if any are
 /// (#2920).
 #[test]
