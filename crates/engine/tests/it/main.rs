@@ -49,6 +49,7 @@ mod session_transport;
 mod split_into_mono;
 mod step_grid;
 mod sysex_import;
+mod take_with_an_old_header;
 mod tap_tempo;
 mod time_key_signatures;
 mod track_name_collisions;

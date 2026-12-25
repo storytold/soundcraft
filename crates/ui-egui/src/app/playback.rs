@@ -433,6 +433,7 @@ impl SoundApp {
         // below, so where it is now is the end, not where it is after that.
         let pressed_at = cut.then(|| super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position));
         self.engine.transport.recording = false;
+        self.stop_note.clear();
         // A selection made during the pass (a drag in the track area) stays after Stop.
         if self.record_selection.take().is_some_and(|at_start| at_start != self.engine.session().edit.selection) {
             self.selection_cued = true;
@@ -514,7 +515,7 @@ impl SoundApp {
             }
         } else if ids.is_empty() && midi_clips == 0 && plan.punch.is_some_and(|p| stopped_at < p.start) {
             crate::localization::text("Stopped before the punch-in point: nothing was recorded").to_string()
-        } else if ids.is_empty() && midi_clips == 0 {
+        } else if ids.is_empty() && midi_clips == 0 && placed.load_errors.is_empty() {
             crate::localization::text("Nothing was recorded: the record-enabled tracks received no input").to_string()
         } else {
             crate::localized_format!("Recorded {} clip(s)", ids.len() + midi_clips)
@@ -522,6 +523,14 @@ impl SoundApp {
         // A take that lost MIDI input, or whose end was not confirmed, is not reported as complete.
         if let Some(p) = midi_problem {
             self.ui.status = format!("{} ({p})", self.ui.status);
+        }
+        // Each with the words that tell it is in a status already.
+        let unread = placed.load_errors.first().map(|err| (format!("({err})"), err.clone()));
+        let failed = problem.as_ref().map(|p| (format!("({p})"), p.clone()));
+        self.stop_note = unread.into_iter().chain(failed).chain(unkept.clone().map(|note| (note.clone(), note))).collect();
+        // Nor is one that isn't in the session whole (a loop take that wasn't placed is named already).
+        if let Some(err) = placed.load_errors.first().filter(|err| !self.ui.status.contains(err.as_str())) {
+            self.ui.status = format!("{} ({err})", self.ui.status);
         }
         if let Some(p) = problem {
             log::warn!("recording: {p}");
@@ -2550,6 +2559,62 @@ mod tests {
         assert!(status.starts_with(not_loaded), "{status}");
         assert!(!status.contains("discarded"), "{status}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A punch take whose old header Stop can't bring up to date: the status names the file, which stays, and doesn't
+    /// say that the track received no input. It names it as well when the take ended because its writer failed.
+    #[test]
+    fn a_punch_take_whose_header_stays_old_is_named_in_the_status() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-old-header-status-{}", std::process::id()));
+        let stopped = |writer_failed: bool| {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("Vox_01.wav");
+            // 1 s in a header that isn't quite the recorder's, 1.9 s in the file.
+            let mut header = soundcraft_engine::io::take_header(&path, 48_000, 1, 48_000).unwrap();
+            header[20] = 1;
+            std::fs::write(&path, [header, vec![0; 4 * 91_200]].concat()).unwrap();
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            app.take_plan = Some(soundcraft_engine::io::Recording {
+                start: 0,
+                pass: None,
+                punch: Some(Range { start: 72_000, end: 120_000 }),
+                rate: 48_000,
+                takes: vec![soundcraft_engine::io::Take { track, path: path.clone(), channels: 1 }],
+            });
+            app.engine.transport.recording = true;
+            app.engine.transport.position = 91_200;
+            if writer_failed {
+                app.input_failed(crate::app::Trouble::Bug("writing the take hit an internal error".into()));
+            } else {
+                app.finish_recording(None);
+            }
+            let there = path.exists();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(there, "the file is kept");
+            assert!(!app.engine.transport.recording);
+            app.ui.status.clone()
+        };
+        let status = stopped(false);
+        assert!(status.contains("Vox_01.wav") && !status.contains("received no input"), "{status}");
+        let status = stopped(true);
+        assert!(status.starts_with("Recording stopped: writing the take hit an internal error"), "{status}");
+        assert!(status.contains("Vox_01.wav"), "{status}");
+    }
+
+    /// A stop the app makes on its own (the output device failed) says what Stop found wrong, once: also a failure the
+    /// writer met that wasn't reported yet.
+    #[test]
+    fn an_automatic_stop_says_what_stop_found_once() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.stop_note = vec![("(a.wav: unreadable)".into(), "a.wav: unreadable".into()), ("(disk full)".into(), "disk full".into())];
+        let status = app.with_stop_note("Recording stopped: the device is gone. The take is kept up to there.".into());
+        assert_eq!(status, "Recording stopped: the device is gone. The take is kept up to there. (a.wav: unreadable) (disk full)");
+        app.stop_note = vec![("(disk full)".into(), "disk full".into())];
+        assert_eq!(app.with_stop_note("Recording stopped: disk full The take is kept.".into()), "Recording stopped: disk full The take is kept.");
+        assert!(app.stop_note.is_empty());
     }
 
     /// A take as long as the engine plays from disk (2^23 samples) does so once Stop places it,
