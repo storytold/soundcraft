@@ -306,7 +306,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Sequencer cell and a fret do the same, so Space plays and stops while notes are written and Enter toggles the step
     // or writes the fret; they leave Undo and Redo working too, as they have no text of their own to undo. So does a
     // surround panner, where they take back what its arrow keys did.
-    let note_grid = wants_keys && (crate::panels::step_grid_has_keyboard(ctx) || crate::panels::fret_has_keyboard(ctx));
+    // A click on a file in the Workspace window gives its list the keyboard: the same goes for it.
+    let note_grid = wants_keys
+        && (crate::panels::step_grid_has_keyboard(ctx) || crate::panels::fret_has_keyboard(ctx) || crate::panels::workspace_list_has_keyboard(ctx));
     let panner = wants_keys && crate::widgets::surround_panner_has_keyboard(ctx);
     let transport = note_grid || panner || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
     // Every focused control keeps the keys it could use itself and leaves the chords (Undo, Save, a window's
@@ -703,7 +705,7 @@ fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
             return false;
         }
         // Nothing is open here, and what is selected in the tracks isn't what the pointer is on.
-        app.ui.status = crate::localization::text("Select a MIDI clip.").into();
+        app.ui.say(crate::localization::text("Select a MIDI clip.").into());
         return true;
     };
     if id == "edit.select_all" {
@@ -1947,6 +1949,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn batch_rename_shortcut_maps_on_mac_and_pc() {
+        let mods = Modifiers { alt: true, shift: true, ..Modifiers::NONE };
+        assert_eq!(command_for(Key::R, mods, true), Some("track.batch_rename"));
+        assert_eq!(command_for(Key::R, mods, false), Some("track.batch_rename"));
     }
 
     #[test]

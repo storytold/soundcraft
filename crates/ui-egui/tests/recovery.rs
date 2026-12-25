@@ -164,7 +164,12 @@ fn closing_the_session_or_quitting_drops_its_autosave() {
         let left = next.leftovers[0].clone();
         next.recover(&left);
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "{end}");
-        next.run(end, json!({})).unwrap();
+        if end == "session.close" {
+            // A script or agent that closes without `replace` keeps the session and its autosave (#3446).
+            next.run(end, json!({})).unwrap_err();
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "{end} was refused");
+        }
+        next.run(end, json!({"replace": true})).unwrap();
         next.close_autosave();
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "{end}");
     }
@@ -290,82 +295,6 @@ fn a_panic_in_a_frame_autosaves_and_the_app_carries_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Recovering a session loads its plugins again, so the one that was running at the crash is named first.
-#[test]
-fn the_plugin_that_was_running_at_a_crash_is_named_before_recovery_is_offered() {
-    use soundcraft_dsp::plugin_activity::{Action, Note};
-    let _one = one_at_a_time();
-    let dir = folder("recovery-plugin");
-    let root = dir.join("Autosave");
-    let mut first = launch(&root);
-    first.run("track.new", json!({"name": "Vocal"})).unwrap();
-    first.close_autosave();
-    drop(first);
-
-    let mut app = launch(&root);
-    assert!(!app.leftovers.is_empty());
-    let note = Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::OpenWindow };
-    app.engine.plugin_crashes = vec![note.clone()];
-    let second = Note { plugin: "Bad Delay".into(), format: "CLAP".into(), action: Action::SetUp };
-    app.plugin_crash_notices = vec![note, second];
-    // A session given at launch or dropped on the window may hold the same plugin.
-    let song = dir.join("Song.scraft");
-    let mut other = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-    other.run("session.save_as", json!({"path": song})).unwrap();
-    soundcraft_ui_egui::dialogs::open_path(&mut app, &song);
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
-    h.run_steps(3);
-    assert!(h.query_by_label_contains("Bad Reverb").is_some() && h.query_by_label("Recover").is_none());
-    h.key_press(egui::Key::Escape);
-    h.run_steps(3);
-    assert!(h.query_by_label_contains("Bad Reverb").is_none(), "Escape closes a notice");
-    assert!(h.query_by_label_contains("Bad Delay").is_some() && h.query_by_label("Recover").is_none(), "and only that one");
-    assert_eq!(h.state().engine.path, None, "nothing is opened before every notice was seen");
-    // An agent's click, whose folders don't hold the session: the person gave it at launch.
-    let elsewhere = folder("recovery-plugin-agent");
-    std::fs::create_dir_all(&elsewhere).unwrap();
-    let roots = soundcraft_engine::file_access::AutomationRoots::new(&[elsewhere.as_path()], &[]).unwrap();
-    soundcraft_engine::file_access::confine(roots.as_ref(), || {
-        h.get_by_label("OK").click();
-        h.run_steps(3);
-    });
-    // The session is read on a thread of its own, which can take a while.
-    for _ in 0..500 {
-        if h.state().engine.path.is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        h.run_steps(2);
-    }
-    let _ = std::fs::remove_dir_all(&elsewhere);
-    assert!(h.query_by_label_contains("Bad Delay").is_none() && h.query_by_label("Recover").is_some());
-    assert_eq!(h.state().engine.path, Some(song.to_string_lossy().into_owned()));
-    let told = h.state_mut().run("plugins.last_crash", json!({})).unwrap();
-    assert_eq!(told["plugins"], json!([{"plugin": "Bad Reverb", "format": "VST3", "action": "open_window"}]), "still told to automation");
-    drop(h);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A session opened while a crash notice is up is the later choice: closing the notice doesn't open the launch file over it.
-#[test]
-fn a_session_opened_before_the_crash_notice_is_closed_stays_open() {
-    let _one = one_at_a_time();
-    let dir = folder("recovery-later-choice");
-    let mut app = launch(&dir.join("Autosave"));
-    app.open_after_crash_notice = vec![(dir.join("Launch.scraft"), None)];
-    app.run("session.new", json!({})).unwrap();
-    assert!(app.open_after_crash_notice.is_empty());
-    drop(app);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// A launch that finds an unsaved change from an earlier run, as the first test leaves it.
 fn launch_with_a_leftover(name: &str) -> (PathBuf, PathBuf, Harness<'static, SoundApp>) {
     let dir = folder(name);
@@ -472,7 +401,7 @@ fn a_held_enter_answers_one_question_only() {
         h.event(enter(true));
         h.run_steps(1);
     }
-    assert!(!h.state().ui.status.contains("Other"), "its repeats don't answer the next one: {}", h.state().ui.status);
+    assert_eq!(h.state().leftovers.len(), 1, "its repeats don't answer the next one");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -510,8 +439,9 @@ fn space_after_a_recovery_leaves_the_next_question_alone() {
     h.run_steps(3);
     h.key_press(egui::Key::Space);
     h.run_steps(3);
+    let asked = h.state().leftovers.len();
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(!h.state().ui.status.contains("Other"), "Space must not press the next Recover: {}", h.state().ui.status);
+    assert_eq!(asked, 1, "Space must not answer the next question");
 }
 
 /// A file dropped on the window is the session's from the start, also while it is still being read.
@@ -525,6 +455,31 @@ fn space_while_a_dropped_file_is_read_keeps_the_session_beside_the_question() {
     soundcraft_ui_egui::dialogs::open_path(h.state_mut(), &wav);
     h.key_press(egui::Key::Space);
     h.run_steps(3);
+    let asked = h.state().leftovers.len();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(asked, 1, "Space must not answer the question");
+}
+
+#[derive(Debug)]
+struct Dropped(PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        Err("read from its path".into())
+    }
+}
+
+/// A key pressed in the very frame a file is dropped is the session's as well.
+#[test]
+fn space_in_the_frame_of_a_drop_leaves_the_question_alone() {
+    let _one = one_at_a_time();
+    let (dir, _, mut h) = launch_with_a_leftover("recovery-drop-frame");
+    h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped(dir.join("Door.wav"))));
+    h.event(egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(1);
     let asked = h.state().leftovers.len();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(asked, 1, "Space must not answer the question");
@@ -551,4 +506,119 @@ fn space_during_a_take_leaves_the_next_question_alone() {
     h.state_mut().engine.transport.recording = false;
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(asked, 1, "Space must not press Discard");
+}
+
+/// Recovering a session loads its plugins again, so the one that was running at the crash is named first.
+#[test]
+fn the_plugin_that_was_running_at_a_crash_is_named_before_recovery_is_offered() {
+    use soundcraft_dsp::plugin_activity::{Action, Note};
+    let _one = one_at_a_time();
+    let dir = folder("recovery-plugin");
+    let root = dir.join("Autosave");
+    let mut first = launch(&root);
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.close_autosave();
+    drop(first);
+
+    let mut app = launch(&root);
+    assert!(!app.leftovers.is_empty());
+    let note = Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::OpenWindow };
+    app.engine.plugin_crashes = vec![note.clone()];
+    let second = Note { plugin: "Bad Delay".into(), format: "CLAP".into(), action: Action::SetUp };
+    app.plugin_crash_notices = vec![note, second];
+    // A session given at launch or dropped on the window may hold the same plugin.
+    let song = dir.join("Song.scraft");
+    let mut other = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    other.run("session.save_as", json!({"path": song})).unwrap();
+    soundcraft_ui_egui::dialogs::open_path(&mut app, &song);
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Bad Reverb").is_some() && h.query_by_label("Recover").is_none());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Bad Reverb").is_none(), "Escape closes a notice");
+    assert!(h.query_by_label_contains("Bad Delay").is_some() && h.query_by_label("Recover").is_none(), "and only that one");
+    assert_eq!(h.state().engine.path, None, "nothing is opened before every notice was seen");
+    // An agent's click, whose folders don't hold the session: the person gave it at launch.
+    let elsewhere = folder("recovery-plugin-agent");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let roots = soundcraft_engine::file_access::AutomationRoots::new(&[elsewhere.as_path()], &[]).unwrap();
+    soundcraft_engine::file_access::confine(roots.as_ref(), || {
+        h.get_by_label("OK").click();
+        h.run_steps(3);
+    });
+    // The session is read on a thread of its own, which can take a while.
+    for _ in 0..500 {
+        if h.state().engine.path.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.run_steps(2);
+    }
+    let _ = std::fs::remove_dir_all(&elsewhere);
+    assert!(h.query_by_label_contains("Bad Delay").is_none() && h.query_by_label("Recover").is_some());
+    assert_eq!(h.state().engine.path, Some(song.to_string_lossy().into_owned()));
+    let told = h.state_mut().run("plugins.last_crash", json!({})).unwrap();
+    assert_eq!(told["plugins"], json!([{"plugin": "Bad Reverb", "format": "VST3", "action": "open_window"}]), "still told to automation");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A session opened while a crash notice is up is the later choice: closing the notice doesn't open the launch file over it.
+#[test]
+fn a_session_opened_before_the_crash_notice_is_closed_stays_open() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-later-choice");
+    let mut app = launch(&dir.join("Autosave"));
+    app.open_after_crash_notice = vec![(dir.join("Launch.scraft"), None)];
+    app.run("session.new", json!({})).unwrap();
+    assert!(app.open_after_crash_notice.is_empty());
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Recover used to delete the note about an unfinished recording when it couldn't read it, without
+/// a word. Now it says so, and the take is placed once the note can be read.
+#[test]
+fn a_recording_note_that_can_not_be_read_is_kept_and_reported() {
+    use soundcraft_engine::{autosave, io};
+    let _one = one_at_a_time();
+    let dir = folder("recovery-damaged-note");
+    for (case, damage) in [("cut-off", &b"{\"start\": 4"[..]), ("empty", &b""[..])] {
+        let root = dir.join(case).join("Autosave");
+        let mut first = launch(&root);
+        first.run("track.new", json!({"name": "Vocal", "format": "mono"})).unwrap();
+        let path = root.join("Untitled").join("Audio Files").join("Vocal_01.wav");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let take = io::Take { track: first.engine.session().tracks[0].id, path: path.clone(), channels: 1 };
+        std::fs::write(&path, [io::take_header(&path, 48_000, 1, 480).unwrap(), vec![0; 1_920]].concat()).unwrap();
+        let plan = io::Recording { start: 1_000, pass: None, punch: None, rate: 48_000, takes: vec![take] };
+        let writer = autosave::Autosaver::new(root.clone());
+        writer.write(first.engine.session_arc(), None, Some(plan));
+        writer.flush().unwrap();
+        drop(writer);
+        let left = leftovers(&root).remove(0);
+        let note = left.dir.join("recording.json");
+        let whole = std::fs::read(&note).unwrap();
+        std::fs::write(&note, damage).unwrap();
+        // A Save As while it recorded: the session would record elsewhere now, the take is where it was.
+        let saved_as = autosave::Leftover { origin: Some(dir.join(case).join("Moved/Song.scraft").display().to_string()), ..left.clone() };
+        let mut next = launch(&root);
+        next.recover(&saved_as);
+        assert!(next.engine.session().track_by_name("Vocal").is_some());
+        assert!(next.ui.status.contains(&path.parent().unwrap().display().to_string()), "{case}: {}", next.ui.status);
+        assert_eq!(std::fs::read(&note).unwrap(), damage, "{case}");
+        std::fs::write(&note, whole).unwrap();
+        next.recover(&left);
+        assert_eq!(next.engine.session().tracks[0].clips().len(), 1, "{case}: {}", next.ui.status);
+        assert!(!note.exists(), "{case}: nothing is left to recover");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

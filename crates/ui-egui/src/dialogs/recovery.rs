@@ -1,7 +1,7 @@
 //! The offer to recover unsaved work an earlier run left in the autosave folder.
 
 use crate::SoundApp;
-use crate::theme::{Tokens, bold};
+use crate::theme::bold;
 use egui::{Align2, vec2};
 
 /// Offer the newest leftover autosave, one at a time.
@@ -46,8 +46,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 if answers(ui, &discard) {
                     recover = Some(false);
                 }
-                let recover_button =
-                    egui::Button::new(egui::RichText::new(crate::localization::text("Recover")).strong()).fill(Tokens::current().accent);
+                let recover_button = crate::widgets::primary_button(crate::localization::text("Recover"));
                 let can_recover = !app.engine.transport.recording;
                 let recover_resp =
                     ui.add_enabled(can_recover, recover_button).on_disabled_hover_text(crate::localization::text("Stop recording first"));
@@ -104,6 +103,7 @@ fn begun(app: &SoundApp) -> bool {
         || app.engine.path.is_some()
         || app.imports.busy()
         || app.opening.pending()
+        || !app.pending_drops.is_empty()
         || app.has_unsaved_changes()
 }
 
