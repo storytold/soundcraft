@@ -1531,6 +1531,33 @@ fn the_preview_labels_a_track_by_the_clips_that_come_in() {
     assert_eq!(p["tracks"][0]["channels"], json!(1), "{p}");
 }
 
+/// A track that nothing comes in on, and that has no mono or stereo clip to take its format from, comes in as mono,
+/// and the preview says so.
+#[test]
+fn the_preview_labels_a_track_that_nothing_comes_in_on_as_mono() {
+    use craft_aaf::model::{CItem, CTransition, Document};
+    use craft_aaf::time::{FrameRate, Tick};
+    let fade = CItem::Transition(CTransition { len: Tick::from_units(20, 25), cut: Tick::ZERO, effect: "constant_power".into() });
+    let f = DocAaf::new();
+    let mut surround = f.source("Surround", 48000, true);
+    (surround.channels, surround.file_channels) = (6, 6);
+    surround.embedded = Some((0..6 * 48000).flat_map(|n| (n as i16).to_le_bytes()).collect());
+    // Two clips that cover each other are both left out.
+    let items = vec![CItem::Filler(Tick::from_units(10, 25)), cut(0, 0, 10), fade, cut(0, 0, 10)];
+    let mut composition = sound_composition("Nothing", FrameRate::FPS_25, items);
+    let mut empty = composition.tracks[0].clone();
+    (empty.number, empty.items) = (2, vec![CItem::Filler(Tick::from_units(10, 25))]);
+    composition.tracks.push(empty);
+    f.write(&Document { compositions: vec![composition], sources: vec![surround], ..Default::default() });
+    let mut e = Engine::default();
+    let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1]})).unwrap();
+    for (track, preview) in e.session().tracks.iter().zip(p["tracks"].as_array().unwrap()) {
+        assert_eq!(track.format, soundcraft_model::ChannelFormat::Mono);
+        assert_eq!(preview["channels"], json!(track.channels()), "{p}");
+    }
+}
+
 /// A hard cut in place of a fade takes as many samples off the clip as its start moves by, also where a frame isn't
 /// a whole number of samples: what is left of the clip plays where it did.
 #[test]

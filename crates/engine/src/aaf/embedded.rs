@@ -462,13 +462,7 @@ pub(super) fn analyze(path: &str, dir: &str, id: Option<&str>) -> Result<Analysi
                     let clips_named = checked.edits.iter().filter(|edit| too_long(clip_name(&opened.preview, edit))).count();
                     let sources = checked.edits.iter().map(|edit| edit.leaf.index).filter(|&i| named.insert(i) && too_long(&doc.sources[i].name));
                     long += usize::from(long_name) + clips_named + sources.count();
-                    // The track comes in with the layout of the clips that come in, not of any that are left out.
-                    let channels = match checked.layout {
-                        Some(ChannelFormat::Mono) => Some(1),
-                        Some(ChannelFormat::Stereo) => Some(2),
-                        _ => channels,
-                    };
-                    json!({"index":index,"name":name,"channels":channels,"clips":checked.edits.len(),"importable":true})
+                    json!({"index":index,"name":name,"channels":checked.format().channels(),"clips":checked.edits.len(),"importable":true})
                 }
                 Err(e) => {
                     let problem = e.to_string();
@@ -782,6 +776,12 @@ struct CheckedTrack<'a> {
     layout: Option<ChannelFormat>,
     edits: Vec<Edit<'a>>,
 }
+impl CheckedTrack<'_> {
+    /// The format the import creates the track with, which the preview states.
+    fn format(&self) -> ChannelFormat {
+        self.layout.unwrap_or(ChannelFormat::Mono)
+    }
+}
 
 /// Whether the import supports every edit of a sound track at the session's sample rate `sr`,
 /// judged from the AAF's metadata alone (no audio is read): the timeline range, nested edits, the
@@ -905,6 +905,7 @@ impl Builder<'_> {
     fn track(&mut self, t: &CTrack) -> Result<()> {
         let checked = check_track(self.reader, self.session.sample_rate.hz(), t)?;
         self.lines.add(&checked);
+        let format = checked.format();
         let mut clips = Vec::with_capacity(checked.edits.len());
         for edit in checked.edits {
             let id = self.source_for_edit(&edit)?;
@@ -917,13 +918,7 @@ impl Builder<'_> {
             clip.fade_out = edit.fade_out;
             clips.push(clip);
         }
-        let mut track = Track::new(
-            TrackId(self.session.alloc()),
-            track_name(t),
-            TrackKind::Audio,
-            checked.layout.unwrap_or(ChannelFormat::Mono),
-            self.session.next_track_color(),
-        );
+        let mut track = Track::new(TrackId(self.session.alloc()), track_name(t), TrackKind::Audio, format, self.session.next_track_color());
         track.playlist_mut().ok_or_else(|| bad("missing playlist"))?.clips = clips;
         self.session.tracks.push(track);
         Ok(())
