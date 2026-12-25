@@ -1,7 +1,10 @@
 //! VST3 editors on the process main thread (`harness = false`: the standard harness never runs
 //! tests there). Opening a real window would flash on screen, so this only checks what the
 //! main thread changes without one: the view probe and the parameter round trip through the
-//! controller. The window itself is exercised manually (see `installed_plugins_smoke`).
+//! controller. On macOS one real window opens briefly to check that a hidden editor (as AppKit
+//! hides it while the app is inactive) stays open and a closed one doesn't; set
+//! `SOUNDCRAFT_SKIP_GUI_TESTS=1` to skip that (it is skipped anyway without a screen). The window
+//! is otherwise exercised manually (see `installed_plugins_smoke`).
 
 mod common;
 
@@ -50,13 +53,79 @@ fn main() {
     assert!((editor_back - back).abs() < 1e-6, "{shown} -> {editor_back}");
     assert_eq!(ed.value_from_text("13", "bad"), None);
     assert!((ed.param("7").unwrap_or(-1.0) - 1.5).abs() < 1e-6);
+    #[cfg(target_os = "macos")]
+    hidden_is_not_closed(&mut *ed);
     drop(p);
     assert_eq!(ed.value_text("13", 0.375), None, "the plugin is gone");
     assert_eq!(ed.param("7"), None, "the plugin is gone");
     assert_eq!(ed.value_from_text("13", "-6.0 dB"), None, "the plugin is gone");
     assert!(!ed.is_open());
     assert!(ed.open().is_err(), "the plugin is gone");
+    #[cfg(windows)]
+    a_plugin_that_goes_leaves_no_message_behind(&gain);
+    // Stays last: it shuts the host down, and no plugin starts after that.
+    a_plugin_dropped_on_another_thread_goes_on_this_one(&gain);
     println!("editor_main_thread: ok");
+}
+
+/// The fixture posts to a window its objects share, when it starts and when it stops. None of it may
+/// arrive for an object that is gone, also when the component or the controller fails to start.
+#[cfg(windows)]
+#[allow(unsafe_code)] // this thread's own message queue
+fn a_plugin_that_goes_leaves_no_message_behind(gain: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+    for (mode, starts, posted) in [(1, true, 3), (3, true, 3), (2, false, 1)] {
+        common::set_fixture_messages(mode);
+        let p = soundcraft_vst3_host::instantiate_plugin(gain);
+        assert_eq!(p.is_ok(), starts, "mode {mode}");
+        if let Ok(mut p) = p {
+            soundcraft_dsp::Plugin::prepare(&mut p, 48_000.0, 64, 2);
+        }
+        common::set_fixture_messages(0);
+        // SAFETY: all zeros is a valid `MSG`, and `msg` is writable. Only this thread's messages are taken.
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+        let (all, late) = common::take_fixture_messages();
+        assert!(all >= posted, "mode {mode}: {all} messages");
+        assert_eq!(late, 0, "mode {mode}: messages for an object that is gone");
+    }
+    // One that failed to start is not tried again until its file is read again.
+    let file = soundcraft_vst3_host::cached().into_iter().flatten().find(|d| d.id == gain).expect("fixture").path;
+    soundcraft_vst3_host::rescan_file(&file).expect("read again");
+}
+
+/// Another thread lets go of a playing plugin (the audio device's thread, of its callback). Its
+/// handles find it gone at once, but it waits for the UI thread to stop and terminate it.
+fn a_plugin_dropped_on_another_thread_goes_on_this_one(gain: &str) {
+    use soundcraft_dsp::Plugin as _;
+    let end = |calls: Vec<String>| calls.iter().any(|c| c == "setActive(false)");
+    for at_exit in [false, true] {
+        let mut p = soundcraft_vst3_host::instantiate_plugin(gain).expect("instantiate");
+        p.prepare(48_000.0, 64, 2);
+        p.process(&mut [vec![0.5; 64], vec![0.5; 64]], 64);
+        let mut ed = p.editor().expect("editor handle");
+        common::take_fixture_calls();
+        let there = std::thread::spawn(move || {
+            drop(p);
+            soundcraft_vst3_host::release_dropped();
+            common::take_fixture_calls()
+        });
+        let there = there.join().expect("no panic");
+        assert!(there.is_empty(), "stopped on another thread: {there:?}");
+        assert_eq!(ed.param("7"), None, "the plugin is gone");
+        assert!(ed.open().is_err(), "the plugin is gone");
+        assert!(!end(common::take_fixture_calls()), "it waits for the UI thread to come by");
+        if at_exit {
+            soundcraft_vst3_host::shutdown();
+        } else {
+            soundcraft_vst3_host::release_dropped();
+        }
+        assert!(end(common::take_fixture_calls()), "stopped here, at exit: {at_exit}");
+    }
 }
 
 /// The view's size is probed without a window, and a resize is negotiated with the view.
@@ -84,4 +153,39 @@ fn choice_labels_off_the_main_thread_are_replaced(gain: &str) {
     assert_eq!(mode_labels(), ["A", "B", "C"], "the main thread reads the plugin's choice text");
     let again = std::thread::scope(|s| s.spawn(mode_labels).join().expect("off-main lookup"));
     assert_eq!(again, ["A", "B", "C"], "once read on the main thread, every thread gets the real labels");
+}
+
+/// Hiding the window (AppKit does when the app deactivates) keeps the editor; the user closing it
+/// frees it.
+#[cfg(target_os = "macos")]
+fn hidden_is_not_closed(ed: &mut dyn soundcraft_dsp::PluginEditor) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSScreen};
+    if std::env::var_os("SOUNDCRAFT_SKIP_GUI_TESTS").is_some_and(|v| !v.is_empty() && v != "0") {
+        return;
+    }
+    let mtm = MainThreadMarker::new().expect("main thread");
+    if NSScreen::mainScreen(mtm).is_none() {
+        println!("editor_main_thread: no screen; window checks skipped");
+        return;
+    }
+    objc2::rc::autoreleasepool(|_| {
+        // By title only: this process may never be the active app, and AppKit then keeps the window hidden.
+        let window = || NSApplication::sharedApplication(mtm).windows().iter().find(|w| w.title().to_string() == "Fixture Gain");
+        ed.open().expect("open");
+        let w = window().expect("the editor window");
+        w.orderOut(None);
+        let _ = ed.idle();
+        assert!(ed.is_open(), "a hidden editor stays open");
+        ed.open().expect("raise");
+        assert!(ed.is_open(), "raised");
+        w.performClose(None);
+        assert!(!ed.is_open(), "closed by the user");
+        let _ = ed.idle();
+        assert!(!w.isVisible());
+        ed.open().expect("reopen");
+        assert!(ed.is_open());
+        ed.close();
+        assert!(!ed.is_open());
+    });
 }

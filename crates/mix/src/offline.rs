@@ -1,6 +1,7 @@
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::pan::itu_stereo_fold;
 use super::send_automation::SignalAge;
+use super::strip::strip_channels;
 use super::{AutoParam, BusId, ChannelFormat, MixEngine, Range, Route, Samples, Session, TrackId, main_channels};
 
 /// Ceiling on one in-memory offline render (samples summed over channels): 2^29 f32 = 2 GiB, about
@@ -87,6 +88,16 @@ impl RangeRender {
     /// The plugins that dropped out of the render so far ([`MixEngine::failed_plugins`]).
     pub fn failed_plugins(&self, s: &Session) -> Vec<(TrackId, usize)> {
         self.eng.failed_plugins(s, self.bus, self.rendered())
+    }
+
+    /// The tracks heard in the render so far ([`MixEngine::tracks_heard`]). The latency flush past the
+    /// range's end is no part of what is delivered, so it doesn't count.
+    pub fn tracks_heard(&self, s: &Session) -> std::collections::HashSet<TrackId> {
+        let delivered = Range::new(
+            self.start,
+            self.start.saturating_add(i64::try_from(self.done.min(self.total.saturating_sub(self.latency))).unwrap_or(i64::MAX)),
+        );
+        self.eng.tracks_heard(s, self.bus, delivered)
     }
 
     /// Renders the main mix over `range`, or `bus` when one is named.
@@ -313,7 +324,7 @@ fn render_selected_clips(s: &Session, track: TrackId, range: Range, only: Option
 
 /// The audio of [`render_track_pre_fader`], and how it lies against the timeline.
 pub struct PreFader {
-    /// Planar, in the track's channel format.
+    /// Planar, in the format of the track's strip ([`super::strip_processing_format`]).
     pub audio: Vec<Vec<f32>>,
     /// `(from, by)`: from sample `from` of the audio on, it is `by` samples behind the timeline. The first is at 0 and
     /// each further one is a change of the delay of the instrument and inserts. With Delay Compensation off `by` is
@@ -341,8 +352,8 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> PreF
             late.push((Samples::try_from(before.saturating_sub(render.latency)).unwrap_or(Samples::MAX), by));
         }
     });
-    // Mono tracks: fold back to one channel (undo the centre pan law).
-    if s.track(track).is_some_and(|t| t.channels() == 1)
+    // Mono strips: fold back to one channel (undo the centre pan law).
+    if s.track(track).is_some_and(|t| strip_channels(t, 2) == 1)
         && let Some(l) = audio.first().cloned()
     {
         let g = std::f32::consts::SQRT_2;
