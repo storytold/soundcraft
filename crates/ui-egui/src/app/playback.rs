@@ -1474,6 +1474,7 @@ mod tests {
         model12(app.recorder.as_ref().unwrap(), 0.0, 1);
         app.watch_signal();
         assert_eq!(app.ui.status, said);
+        assert_eq!(app.ui.announcement, said, "a screen reader hears it too");
         model12(app.recorder.as_ref().unwrap(), 0.25, 1);
         app.watch_signal();
         assert_eq!(app.ui.status, "", "the signal returned");

@@ -428,7 +428,7 @@ impl SoundApp {
             )
         };
         self.signal.quiet_shown = Some(status.clone());
-        self.ui.status = status;
+        self.ui.say(status);
     }
 
     /// Say that the inputs (device channels) `silent` recorded only exact zeros into the take just
@@ -495,7 +495,7 @@ impl SoundApp {
             crate::localized_format!("Audio input: {what} {then}", what = what, then = then)
         };
         self.signal.shown = Some(status.clone());
-        self.ui.status = status;
+        self.ui.say(status);
     }
 
     /// Say that the audio take just recorded (the status line says how it went) is silent: the
@@ -969,6 +969,7 @@ mod signal_tests {
         assert_eq!(app.silent_input(), Some((DEV.to_string(), dead)));
         app.watch_signal();
         assert_eq!(app.ui.status, silence_status(dead, session), "the session's rate is the one to try");
+        assert_eq!(app.ui.announcement, app.ui.status, "a screen reader hears it too");
         assert_eq!(app.ui.audio.sample_rate, None, "no rate is known to work: the choice stays the user's");
         // Said once: news shown since stays.
         app.ui.status = "Saved".into();
