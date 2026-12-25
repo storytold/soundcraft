@@ -474,7 +474,8 @@ impl SoundApp {
         if let Some(p) = midi_problem {
             self.ui.status = format!("{} ({p})", self.ui.status);
         }
-        self.stop_note = placed.load_errors.first().cloned();
+        let unread = placed.load_errors.first().map(|err| format!("({err})"));
+        self.stop_note = unread.into_iter().chain(unkept.clone()).reduce(|a, b| format!("{a} {b}"));
         // Nor is one that isn't in the session whole (a loop take that wasn't placed is named already).
         if let Some(err) = placed.load_errors.first().filter(|err| !self.ui.status.contains(err.as_str())) {
             self.ui.status = format!("{} ({err})", self.ui.status);
@@ -1772,35 +1773,46 @@ mod tests {
     }
 
     /// A punch take whose old header Stop can't bring up to date: the status names the file, which stays, and doesn't
-    /// say that the track received no input.
+    /// say that the track received no input. It names it as well when the take ended because its writer failed.
     #[test]
     fn a_punch_take_whose_header_stays_old_is_named_in_the_status() {
         let dir = std::env::temp_dir().join(format!("soundcraft-old-header-status-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("Vox_01.wav");
-        // 1 s in a header that isn't quite the recorder's, 1.9 s in the file.
-        let mut header = soundcraft_engine::io::take_header(&path, 48_000, 1, 48_000).unwrap();
-        header[20] = 1;
-        std::fs::write(&path, [header, vec![0; 4 * 91_200]].concat()).unwrap();
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
-        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
-        let track = app.engine.session().tracks[0].id;
-        app.take_plan = Some(soundcraft_engine::io::Recording {
-            start: 0,
-            pass: None,
-            punch: Some(Range { start: 72_000, end: 120_000 }),
-            rate: 48_000,
-            takes: vec![soundcraft_engine::io::Take { track, path: path.clone(), channels: 1 }],
-        });
-        app.engine.transport.recording = true;
-        app.engine.transport.position = 91_200;
-        app.finish_recording(None);
-        let there = path.exists();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(there, "the file is kept");
-        let status = &app.ui.status;
+        let stopped = |writer_failed: bool| {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("Vox_01.wav");
+            // 1 s in a header that isn't quite the recorder's, 1.9 s in the file.
+            let mut header = soundcraft_engine::io::take_header(&path, 48_000, 1, 48_000).unwrap();
+            header[20] = 1;
+            std::fs::write(&path, [header, vec![0; 4 * 91_200]].concat()).unwrap();
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            app.take_plan = Some(soundcraft_engine::io::Recording {
+                start: 0,
+                pass: None,
+                punch: Some(Range { start: 72_000, end: 120_000 }),
+                rate: 48_000,
+                takes: vec![soundcraft_engine::io::Take { track, path: path.clone(), channels: 1 }],
+            });
+            app.engine.transport.recording = true;
+            app.engine.transport.position = 91_200;
+            if writer_failed {
+                app.input_failed(crate::app::Trouble::Bug("writing the take hit an internal error".into()));
+            } else {
+                app.finish_recording(None);
+            }
+            let there = path.exists();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(there, "the file is kept");
+            assert!(!app.engine.transport.recording);
+            app.ui.status.clone()
+        };
+        let status = stopped(false);
         assert!(status.contains("Vox_01.wav") && !status.contains("received no input"), "{status}");
+        let status = stopped(true);
+        assert!(status.starts_with("Recording stopped: writing the take hit an internal error"), "{status}");
+        assert!(status.contains("Vox_01.wav"), "{status}");
     }
 
     /// A take as long as the engine plays from disk (2^23 samples) does so once Stop places it,

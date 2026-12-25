@@ -604,7 +604,7 @@ pub struct SoundApp {
     /// start at when loop recording.
     punch: Option<Range>,
     recorder_failed: bool,
-    /// What the last Stop found wrong with a take's files: a stop the app makes on its own says it too.
+    /// What the last Stop found wrong with a take's files, for the status of a stop the app makes on its own.
     stop_note: Option<String>,
     /// Key presses of this pass that wait for the panels (`shortcuts::run_after_panels`).
     presses_after_panels: Vec<shortcuts::Press>,

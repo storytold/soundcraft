@@ -81,7 +81,8 @@ impl SoundApp {
             self.stop_play_unasked();
         }
         self.ui.status = if recording {
-            crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then)
+            let stopped = crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then);
+            self.with_stop_note(stopped)
         } else if playing {
             crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then)
         } else {
@@ -102,6 +103,12 @@ impl SoundApp {
             }
             return;
         };
+        self.input_failed(trouble);
+    }
+
+    /// Ends a take whose input, disk or writer failed, keeping it, and says why.
+    pub(super) fn input_failed(&mut self, trouble: Trouble) {
+        let recording = self.engine.transport.recording;
         if recording {
             self.stop_play_unasked();
         }
@@ -115,13 +122,18 @@ impl SoundApp {
             Trouble::Bug(what) => (what, crate::localization::text("Save the session, then record again.")),
         };
         self.ui.status = if recording {
-            crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then)
+            let stopped = crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then);
+            self.with_stop_note(stopped)
         } else {
             crate::localized_format!("Audio input: {what} {then}", what = what, then = then)
         };
-        // What Stop found wrong with a take's files stays in the status next to the advice.
-        if recording && let Some(note) = self.stop_note.take().filter(|note| !self.ui.status.contains(note.as_str())) {
-            self.ui.status = format!("{} ({note})", self.ui.status);
+    }
+
+    /// `stopped`, the status of a stop the app made on its own, with what that Stop found wrong with a take's files.
+    fn with_stop_note(&mut self, stopped: String) -> String {
+        match self.stop_note.take() {
+            Some(note) => format!("{stopped} {note}"),
+            None => stopped,
         }
     }
 
