@@ -6668,6 +6668,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "raw-window-handle",
  "rfd",
  "serde_json",
  "soundcraft-automation",
@@ -6880,11 +6881,13 @@ dependencies = [
 name = "soundcraft-ui-egui"
 version = "0.21.0"
 dependencies = [
+ "chrono",
  "craft-audio",
  "craft-automation",
  "craft-behavior",
  "craft-control",
  "craft-host",
+ "craft-i18n",
  "craft-keymap",
  "craft-menu",
  "craft-mime",

@@ -1022,7 +1022,7 @@ mod tests {
         settle(&mut app, &ctx);
         assert_eq!(app.ui.status, "Imported after-c.wav", "it was said");
         app.imports.warnings.push((app.engine.session_serial(), "old.wav couldn't be copied.".into()));
-        app.run("session.new", json!({})).unwrap();
+        app.run("session.new", json!({"replace": true})).unwrap();
         start(&mut app, json!({"path": tone_wav("after-d.wav")}));
         settle(&mut app, &ctx);
         assert_eq!(app.ui.status, "Imported after-d.wav", "that was about another session");

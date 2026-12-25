@@ -115,7 +115,7 @@ fn paint_folder_shape(ui: &Ui, head: Rect, strip_right: f32, head_bg: egui::Colo
     ui.painter().add(egui::Shape::convex_polygon(tab, crate::widgets::shade(head_bg, FOLDER_TAB_LIGHTEN), Stroke::NONE));
     let corner = vec![pos2(tab_end, head.min.y), pos2(head.max.x, head.min.y), pos2(head.max.x, body), outline[3]];
     ui.painter().add(egui::Shape::convex_polygon(corner, t.border, Stroke::NONE));
-    let ink = t.text.lerp_to_gamma(t.text_dim, 0.4);
+    let ink = t.text.lerp_to_gamma(t.text_dim, 0.2);
     ui.painter().add(egui::Shape::closed_line(outline.to_vec(), Stroke::new(1.0, ink)));
 }
 
@@ -620,7 +620,7 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
             && resp.drag_started_by(egui::PointerButton::Primary)
             && let Some(p) = ui.input(|i| i.pointer.press_origin())
         {
-            let from = sample_at(&s, tl, p.x).max(0);
+            let from = sample_at(&app.edit_layout.at_press(&app.engine).0, tl, p.x).max(0);
             let (main, clips, anchor) = (track.active_playlist, pl.clips.iter().map(|c| c.id).collect(), snap(&s, from));
             app.gesture = Some(Gesture::Comp { track: track.id, main, playlist: i, clips, from_x: Some(p.x), from, anchor, to: None });
         }
@@ -768,6 +768,38 @@ pub(crate) fn track_menu_item_enabled(app: &SoundApp, cmd: &str, selection: &[u6
         && (cmd != "track.merge_to_stereo" || soundcraft_engine::cmd::can_merge_to_stereo(app.engine.session(), selection))
 }
 
+/// The outputs a headphone mix of the tracks in `selection` can go to: every output path but the main one. Not on a
+/// selection of tracks that have no sound of their own.
+fn headphone_mix_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
+    let s = app.engine.session();
+    let has_sound = |t: &Track| match t.kind {
+        TrackKind::Midi => t.instrument.is_some(),
+        kind => !matches!(kind, TrackKind::Master | TrackKind::Vca | TrackKind::Video),
+    };
+    if !s.tracks.iter().any(|t| selection.contains(&t.id.0) && has_sound(t)) {
+        return;
+    }
+    let outputs: Vec<String> = s.outputs.iter().skip(1).map(|path| path.name.clone()).collect();
+    let label = crate::localization::text("Headphone Mix");
+    if outputs.is_empty() {
+        ui.add_enabled(false, egui::Button::new(label))
+            .on_disabled_hover_text(crate::localization::text("Make an output path for the headphones first, in Setup > I/O"));
+        return;
+    }
+    let menu = ui.menu_button(label, |ui| {
+        egui::ScrollArea::vertical().id_salt("headphone-mix-outputs").max_height(420.0).show(ui, |ui| {
+            for output in &outputs {
+                let shown = crate::mix_window::output_name(app, &soundcraft_model::Route::Hardware(output.clone()));
+                if ui.button(shown).clicked() {
+                    let _ = app.run("mix.headphone_mix", json!({"tracks": selection, "output": output}));
+                    ui.close();
+                }
+            }
+        });
+    });
+    ui.ctx().accesskit_node_builder(menu.response.id, |node| node.set_expanded(menu.inner.is_some()));
+}
+
 /// A track's right-click menu. `opener` is the control it was opened from, which takes the keyboard focus back when
 /// a dialog this menu opens closes.
 pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, opener: egui::Id) {
@@ -814,6 +846,10 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
                 let _ = app.run(cmd, json!({"tracks": selection}));
             }
         }
+        // After the single-track Rename, which stays the first item a keyboard-opened menu focuses.
+        if cmd == "ui.rename_track" {
+            crate::batch_rename::context_menu(app, ui, id, opener);
+        }
     }
     let folders: Vec<(u64, String)> = app
         .engine
@@ -838,6 +874,7 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
         let _ = app.run("track.remove_from_folder", json!({"tracks": selection}));
     }
     vca_menu(app, ui, &selection);
+    headphone_mix_menu(app, ui, &selection);
     // Only the track clicked: the command has one target, and the selection stays as it is.
     if ui.button(crate::localization::text("Scroll Into View")).clicked() {
         let _ = app.run("view.scroll_into_view", json!({"track": id.0}));

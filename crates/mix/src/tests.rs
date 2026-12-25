@@ -2674,6 +2674,76 @@ fn a_track_with_no_input_monitors_nothing() {
     assert!((out[0][100] - 0.5 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3, "In 2 is heard: {}", out[0][100]);
 }
 
+/// An aux or folder whose input is a hardware input plays it, stopped or not, without a monitor or record button (#1960):
+/// a stereo one from the channel its input names and the next, a mono one from that channel alone.
+#[test]
+fn an_aux_or_folder_plays_its_hardware_input() {
+    let pan = std::f32::consts::FRAC_1_SQRT_2;
+    for kind in [TrackKind::Aux, TrackKind::Folder] {
+        for (format, want) in [(ChannelFormat::Stereo, [0.3, 0.4]), (ChannelFormat::Mono, [0.3 * pan, 0.3 * pan])] {
+            let mut s = Session::default();
+            s.edit.click = false;
+            let t = s.add_track(kind, format, None);
+            // A script can write the name with spaces around the numbers.
+            for name in ["In 3", "In 3 ", "In 3 - 4"] {
+                s.track_mut(t).unwrap().mixer.input = Route::Hardware(name.into());
+                let mut eng = MixEngine::new(48_000.0, 512);
+                eng.input = [0.1, 0.2, 0.3, 0.4].iter().map(|x| vec![*x; 512]).collect();
+                let mut out = vec![vec![0.0; 512]; 2];
+                for stopped in [true, false] {
+                    eng.monitor_only = stopped;
+                    eng.render(&s, 0, 512, &mut out);
+                    let got = [out[0][100], out[1][100]];
+                    assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-3), "{kind:?} {format:?} on {name:?}, stopped {stopped}: {got:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A session or a command can give an aux or folder a hardware name that is no audio input, such as a MIDI input's.
+#[test]
+fn an_aux_or_folder_on_a_name_that_is_no_audio_input_plays_nothing() {
+    for kind in [TrackKind::Aux, TrackKind::Folder] {
+        for name in ["MIDI:1:*", "Mic", "3 mic", "In 3 mic", "In 3-x"] {
+            let mut s = Session::default();
+            s.edit.click = false;
+            let t = s.add_track(kind, ChannelFormat::Stereo, None);
+            s.track_mut(t).unwrap().mixer.input = Route::Hardware(name.into());
+            let mut eng = MixEngine::new(48_000.0, 512);
+            eng.input = vec![vec![0.5; 512]; 2];
+            let mut out = vec![vec![0.0; 512]; 2];
+            eng.render(&s, 0, 512, &mut out);
+            assert!(out.iter().flatten().all(|x| *x == 0.0) && !hears_audio_input(&s), "{kind:?} on {name}");
+        }
+    }
+}
+
+/// Live input that delay compensation holds for an aux is heard without gaps while the aux hears it, and is not
+/// played once the aux has another input.
+#[test]
+fn an_aux_given_another_input_does_not_play_out_the_old_one() {
+    let mut s = Session::default();
+    s.edit.click = false;
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Hardware("In 1".into());
+    let latent = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let mut comp = Insert::new("compressor");
+    comp.params.insert("lookahead".into(), 5.0);
+    s.track_mut(latent).unwrap().mixer.inserts[0] = Some(comp);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.monitor_only = true;
+    eng.input = vec![vec![0.25; 512]; 2];
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    for _ in 0..4 {
+        eng.render(&s, 0, 512, &mut out);
+    }
+    assert!(eng.latency > 0 && out[0].iter().all(|x| *x > 0.2), "the input is heard through the alignment delay");
+    s.track_mut(aux).unwrap().mixer.input = Route::None;
+    eng.render(&s, 0, 512, &mut out);
+    assert!(out.iter().flatten().all(|x| x.abs() < 1e-6), "the delayed input is not played out");
+}
+
 #[test]
 fn a_punch_plays_the_clips_in_the_pre_and_post_roll() {
     let (mut s, t) = session_with_dc(0.5, 4800);
@@ -3081,6 +3151,12 @@ fn parts_made_ahead_sound_like_the_engines_own() {
     for step in 0..80_i64 {
         match step {
             10 => s.track_mut(first).unwrap().mixer.inserts[0] = Some(Insert::new("compressor")),
+            // Sends that wait as a track output does: a first one, another next to it, in both widths below, and none.
+            12 => s.track_mut(first).unwrap().mixer.sends[1] = Some(soundcraft_model::SendSlot::new(Route::Main)),
+            40 => s.track_mut(first).unwrap().mixer.sends[3] = Some(soundcraft_model::SendSlot::new(Route::Main)),
+            64 => s.track_mut(first).unwrap().mixer.sends[1] = None,
+            68 => s.track_mut(first).unwrap().mixer.sends.truncate(2),
+            74 => s.track_mut(first).unwrap().mixer.sends[1] = Some(soundcraft_model::SendSlot::new(Route::Main)),
             15 => second = Some(add(&mut s)),
             20 => s.track_mut(first).unwrap().mixer.output = Route::Bus(bus),
             25 => s.track_mut(aux).unwrap().mixer.inserts[2] = Some(Insert::new("room_reverb")),
