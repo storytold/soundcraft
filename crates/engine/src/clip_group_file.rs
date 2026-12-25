@@ -41,6 +41,10 @@ struct Beside {
     effects: BTreeMap<String, f64>,
     #[serde(default)]
     effects_bypassed: bool,
+    /// The tempo that Conform to Tempo recorded for the clip's audio. A warped clip has none here: its audio in the file was
+    /// rendered at another speed.
+    #[serde(default)]
+    tempo: Option<f64>,
     /// The performance that Restore Performance goes back to.
     #[serde(default)]
     performance: Option<soundcraft_midi::Sequence>,
@@ -87,9 +91,11 @@ impl Beside {
     fn of(s: &Session, c: &Clip, origin: Samples) -> Beside {
         let prefix = format!("clip_fx.{}.", c.id.0);
         let effects = s.edit.values.range(prefix.clone()..).map_while(|(key, value)| Some((key.strip_prefix(&prefix)?.to_string(), *value)));
+        let warped = s.edit.values.contains_key(&format!("elastic.{}.src", c.id.0));
         Beside {
             effects: effects.collect(),
             effects_bypassed: s.edit.flag(&format!("clip_fx.bypass.{}", c.id.0)),
+            tempo: s.edit.values.get(&format!("clip.bpm.{}", c.id.0)).copied().filter(|_| !warped),
             performance: s.midi_originals.get(&c.id.0).cloned(),
             ticks: matches!(c.content, ClipContent::Midi { .. }).then(|| Beats::of(s, c, origin)),
         }
@@ -109,6 +115,9 @@ impl Beside {
         s.edit.values.extend(usable.map(|(setting, value)| (format!("clip_fx.{}.{setting}", clip.0), capped(&setting, value))));
         if self.effects_bypassed {
             s.edit.set_flag(&format!("clip_fx.bypass.{}", clip.0), true);
+        }
+        if let Some(bpm) = self.tempo.filter(|bpm| c.is_audio() && bpm.is_normal() && *bpm > 0.0) {
+            s.edit.values.insert(format!("clip.bpm.{}", clip.0), bpm);
         }
         if let Some(sequence) = self.performance {
             // From a file, so it gets the same bounds as the notes of a clip.
