@@ -424,6 +424,7 @@ fn elastic_properties_without_an_audio_clip_says_so_and_runs_nothing() {
     for clips in [vec![], vec![midi]] {
         app.run("edit.select_none", json!({})).unwrap();
         app.run("edit.select", json!({"clips": clips})).unwrap();
+        assert!(menus::item_state(&app, "Clip > Elastic Properties", Some("clip.elastic_properties")).0, "the item stays enabled: {clips:?}");
         for shortcut in [false, true] {
             app.ui.status.clear();
             let before = app.engine.session().to_json().unwrap();

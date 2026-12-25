@@ -632,6 +632,8 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
         match id {
             Some("setup.preferences") => preferences_menu_enabled(app),
             Some(CLIP_GAIN_DIALOG_COMMAND) => crate::dialogs::selected_audio_clip(&app.engine).is_some(),
+            // Chosen with nothing selected it says "Select an audio clip." (see `menu_only`), as with some other clips selected.
+            Some(i @ "clip.elastic_properties") => !app.engine.blocked_while_recording(i),
             Some(i)
                 if i.starts_with("window.")
                     || i.starts_with("view.mix_section")
