@@ -124,7 +124,7 @@ fn record_on_new_track(app: &mut SoundApp) -> Result<(), String> {
     // Part of the same gesture: record-enable changes the session, which would otherwise end it.
     let started =
         app.engine.execute_merged("mix.record_arm", &json!({"tracks": tracks, "value": true}), GESTURE).map_err(|e| e.to_string()).map(|_| {
-            app.start_recording();
+            app.start_recording(None);
             app.engine.transport.recording
         });
     if started == Ok(true) {
