@@ -71,7 +71,15 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         if std::mem::take(&mut app.focus_mix) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        // This window's own wheel, unless it is drawn inside the main window.
+        let native = ui.ctx().viewport_id() == id;
+        if native {
+            app.begin_wheel(ui.ctx());
+        }
         show(app, ui);
+        if native {
+            app.end_wheel(ui.ctx());
+        }
         // Embedded Mix shares the root pass and its floating controls. Only a native Mix
         // viewport has its own accessibility tree and needs to flush here.
         if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
@@ -98,6 +106,9 @@ pub(crate) fn separate_viewport() -> egui::ViewportId {
 pub fn separate_closed(app: &mut SoundApp) {
     app.ui.mix_separate = false;
     app.ui.window = crate::MainWindow::Mix;
+    if app.wheel_holds == Some(separate_viewport()) {
+        app.wheel_holds = None;
+    }
 }
 
 /// A `Move to` or `Copy to` list of destinations, scrolled when it is taller than the window

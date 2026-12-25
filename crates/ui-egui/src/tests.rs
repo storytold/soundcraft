@@ -1328,6 +1328,27 @@ fn preferences_saved_before_the_window_was_remembered_keep_full_scale() {
     assert_eq!(ui.reduce_visual_effects, crate::preferences::ReduceVisualEffects::Never);
     assert_eq!(ui.undo_levels, 64);
     assert_eq!(ui.sends_default, crate::preferences::SendsDefault::NegativeInfinity);
+    assert!(!ui.wheel_controls, "the wheel leaves the mix alone until it is asked to turn it");
+}
+
+/// A press takes over from a wheel that held a fader over a loop wrap, and its own fader is written; a
+/// fader the mouse itself held over the wrap still writes nothing until it is let go.
+#[test]
+fn a_press_after_a_wheel_turn_over_a_loop_wrap_starts_a_new_ride() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let ctx = egui::Context::default();
+    let at = egui::pos2(5.0, 5.0);
+    let press = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    let pass = |app: &mut SoundApp, events| {
+        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.begin_wheel(ui.ctx())).textures_delta.clear();
+    };
+    app.wheel_holds = Some(crate::mix_window::separate_viewport());
+    app.write_pass.held_over_wrap = true;
+    pass(&mut app, vec![egui::Event::PointerMoved(at), press]);
+    assert!(!app.write_pass.held_over_wrap);
+    app.write_pass.held_over_wrap = true;
+    pass(&mut app, Vec::new());
+    assert!(app.write_pass.held_over_wrap, "the button is still down");
 }
 
 #[test]

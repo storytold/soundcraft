@@ -186,10 +186,12 @@ struct PreferencesDraft {
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
     sends_default: SendsDefault,
+    wheel_controls: bool,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
     sends_default_edited: bool,
+    wheel_controls_edited: bool,
 }
 
 impl PreferencesDraft {
@@ -200,10 +202,12 @@ impl PreferencesDraft {
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
             sends_default: app.ui.sends_default,
+            wheel_controls: app.ui.wheel_controls,
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
             sends_default_edited: false,
+            wheel_controls_edited: false,
         }
     }
 
@@ -221,6 +225,9 @@ impl PreferencesDraft {
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
         }
+        if !self.wheel_controls_edited {
+            self.wheel_controls = app.ui.wheel_controls;
+        }
     }
 
     /// Remembers which values the user changed during the current UI frame.
@@ -229,6 +236,7 @@ impl PreferencesDraft {
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
         self.sends_default_edited |= self.sends_default != before.sends_default;
+        self.wheel_controls_edited |= self.wheel_controls != before.wheel_controls;
     }
 }
 
@@ -262,6 +270,7 @@ enum Control {
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
+    WheelControls,
 }
 
 impl Control {
@@ -278,6 +287,7 @@ impl Control {
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
+            Self::WheelControls => "Mouse Wheel Turns Faders and Pan Knobs",
         }
     }
 
@@ -288,6 +298,7 @@ impl Control {
             Self::ReduceVisualEffects => Some("Reduce optional animation and decoration during playback or all the time."),
             Self::UndoLevels => Some("Set how many recent edits can be undone."),
             Self::SendsDefault => Some("Choose the starting level for new sends in the Mix window."),
+            Self::WheelControls => Some("Turn the fader or pan knob under the pointer with the mouse wheel; hold Ctrl or Command for fine steps."),
             _ => None,
         }
     }
@@ -537,6 +548,7 @@ const MIXING: &[Section] = &[
         title: "Setup",
         controls: &[
             Control::SendsDefault,
+            Control::WheelControls,
             Control::Check("Send Pans Default to Follow Main Pan"),
             Control::Check("Use Absolute Pan Linking"),
             Control::Check("Allow Sends to Persist During Low-Latency Monitoring"),
@@ -935,6 +947,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
+            let _ = app.run("ui.wheel_controls", json!({"enabled": draft.wheel_controls}));
             open = false;
             discard_drafts(app);
         }
@@ -1199,6 +1212,9 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                     }
                 },
             );
+        }
+        Control::WheelControls => {
+            ui.checkbox(&mut draft.wheel_controls, label("Mouse Wheel Turns Faders and Pan Knobs"));
         }
         Control::Check(text) => {
             let mut value = false;
@@ -1797,6 +1813,20 @@ mod tests {
             harness.run_steps(2);
             assert_eq!(harness.state().ui.sends_default, expected, "after {button}");
             assert!(!harness.state().ui.show_preferences);
+        }
+    }
+
+    #[test]
+    fn wheel_controls_applies_on_ok_and_not_on_cancel() {
+        for (button, expected) in [("OK", true), ("Cancel", false)] {
+            let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+            harness.state_mut().ui.preferences_page = PreferencesPage::Mixing;
+            harness.run_steps(4);
+            harness.get_by_label(Control::WheelControls.label()).click();
+            harness.run_steps(2);
+            harness.get_by_label(button).click();
+            harness.run_steps(2);
+            assert_eq!(harness.state().ui.wheel_controls, expected, "after {button}");
         }
     }
 

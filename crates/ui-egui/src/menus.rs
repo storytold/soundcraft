@@ -115,6 +115,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.wheel_controls", "Mouse Wheel Turns Faders and Pan Knobs", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
 ];
 
@@ -1051,6 +1052,17 @@ fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Valu
         .or_else(|| (id == "ui.shortcut").then(|| crate::keymap::command(app, p)))
 }
 
+/// `ui.wheel_controls`. As for `ui.sends_default`, no `enabled` reads the value back, and a wrong type
+/// is an error.
+fn wheel_controls(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    match p.get("enabled") {
+        None => {}
+        Some(Value::Bool(on)) => app.ui.wheel_controls = *on,
+        Some(other) => return Err(format!("`enabled` must be true or false, not {other}")),
+    }
+    Ok(json!({"enabled": app.ui.wheel_controls}))
+}
+
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == "ui.agent_settings" {
         return Some(agent_settings(app, p));
@@ -1392,6 +1404,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.sends_default = level;
             json!({"level": level.id()})
         }
+        "ui.wheel_controls" => return Some(wheel_controls(app, p)),
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {
                 if let (Some(obj), Some(patch)) = (cur.as_object_mut(), p.as_object()) {
@@ -1541,6 +1554,16 @@ mod tests {
         let result = app.run("ui.set", json!({"undo_levels": 100})).unwrap();
         assert_eq!(result["ui"]["undo_levels"], 64);
         assert_eq!((app.ui.undo_levels, app.engine.history_limit), (64, 64));
+    }
+
+    /// Reads back, switches, and refuses a value that is not a bool instead of seeming to take it.
+    #[test]
+    fn wheel_controls_sets_reads_and_rejects_other_types() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        assert_eq!(app.run("ui.wheel_controls", json!({"enabled": true})).unwrap(), json!({"enabled": true}));
+        assert!(app.run("ui.wheel_controls", json!({"enabled": "false"})).is_err());
+        assert_eq!(app.run("ui.wheel_controls", json!({})).unwrap(), json!({"enabled": true}));
+        assert_eq!(app.run("ui.wheel_controls", json!({"enabled": false})).unwrap(), json!({"enabled": false}));
     }
 
     /// The Sends Default to preference reads back, takes -inf or 0, and rejects anything else.

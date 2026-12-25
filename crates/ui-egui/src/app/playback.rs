@@ -567,7 +567,7 @@ impl SoundApp {
         let may_write =
             playing && self.engine.session().tracks.iter().any(|t| matches!(t.mixer.automation_mode, M::Write | M::Touch | M::Latch | M::TouchLatch));
         self.engine.hold_merge(may_write.then_some(PASS));
-        if !self.pointer_down {
+        if !self.control_held() {
             self.write_pass.held_over_wrap = false;
         }
         if !playing && self.touched.is_empty() && self.touched_sends.is_empty() && !self.write_pass.wrote {
@@ -716,12 +716,45 @@ impl SoundApp {
         }
     }
 
+    /// Whether the fader in `gesture` can be held now: a mouse button is down, or a wheel turns it.
+    fn control_held(&self) -> bool {
+        self.pointer_down || self.wheel_holds.is_some()
+    }
+
+    /// Before the faders and knobs of a window's pass: follows its wheel, and lets go of what a run
+    /// that ended was turning.
+    pub(crate) fn begin_wheel(&mut self, ctx: &egui::Context) {
+        let ended = crate::widgets::begin_wheel(ctx, self.ui.wheel_controls);
+        if ended && self.wheel_holds == Some(ctx.viewport_id()) {
+            self.wheel_holds = None;
+            self.write_pass.held_over_wrap = false;
+        }
+        if ctx.input(|i| i.pointer.any_down()) && self.wheel_holds.take().is_some() {
+            // A fader held from here on is held by the mouse, and was not over a wrap the wheel's was.
+            self.write_pass.held_over_wrap = false;
+        }
+        // A drag in the main window, or a turn in the other window, has a step of its own by now.
+        let other = if ctx.viewport_id() == egui::ViewportId::ROOT { crate::mix_window::separate_viewport() } else { egui::ViewportId::ROOT };
+        let other_turns = self.ui.mix_separate && crate::widgets::wheel_turning(ctx, other);
+        if ended && !self.pointer_down && !other_turns {
+            self.end_idle_merge();
+        }
+    }
+
+    /// After them: notes whether this window's wheel is turning one, and which wheel holds the fader.
+    pub(crate) fn end_wheel(&mut self, ctx: &egui::Context) {
+        self.wheel_turning |= crate::widgets::wheel_turning(ctx, ctx.viewport_id());
+        if crate::widgets::wheel_moved_fader(ctx) {
+            self.wheel_holds = Some(ctx.viewport_id());
+        }
+    }
+
     /// The lanes this pass writes now, each with its track's level and mode, by the rules of
     /// [`Self::write_automation`]. Marks them touched, so Latch keeps writing them.
     fn pass_points(&mut self) -> Vec<(TrackId, String, f32, soundcraft_model::AutomationMode)> {
         use soundcraft_model::AutomationMode as M;
         // The gesture state cached from the known UI phase, never hidden-tick stale input.
-        let dragging = self.pointer_down && !self.write_pass.held_over_wrap;
+        let dragging = self.control_held() && !self.write_pass.held_over_wrap;
         let fader_track = match &self.gesture {
             Some(Gesture::Fader { track, .. }) => Some(*track),
             _ => None,
@@ -947,7 +980,7 @@ impl SoundApp {
         let s = self.engine.session();
         self.touched.retain(|t| mode(s, *t) == Some(M::Write));
         self.touched_sends.retain(|(t, _)| mode(s, *t) == Some(M::Write));
-        self.write_pass.held_over_wrap = self.pointer_down && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. }));
+        self.write_pass.held_over_wrap = self.control_held() && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. }));
     }
 
     /// The playhead leaves `at` while playing (a locate, Play From, or Play Edit or Half-Speed
