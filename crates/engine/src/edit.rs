@@ -532,10 +532,36 @@ fn fade_to_gain_line(c: &mut Clip, from: Samples, to: Samples, gain: impl Fn(Sam
     at.extend(c.gain_env.iter().map(|&(t, _)| t).filter(|t| (from..=to).contains(t)));
     at.sort_unstable();
     at.dedup();
-    let points: Vec<(Samples, f32)> = at.into_iter().map(|t| (t, (c.env_db_at(t) + db(t)).max(SILENT_DB))).collect();
+    let points: Vec<(Samples, f32)> = {
+        let env_at = env_lookup(c);
+        at.into_iter().map(|t| (t, (env_at(t) + db(t)).max(SILENT_DB))).collect()
+    };
     c.gain_env.retain(|(t, _)| !(from..=to).contains(t));
     c.gain_env.extend(points);
     c.gain_env.sort_by_key(|&(t, _)| t);
+}
+
+/// The value in dB of the gain line `env` at an offset, as [`Clip::env_db_at`] gives it. A line in time order is
+/// searched, so a line of many points costs one pass here and a logarithmic search per offset, not a pass per
+/// offset; any other line is read the way `env_db_at` reads it.
+fn env_lookup(c: &Clip) -> impl Fn(Samples) -> f32 + '_ {
+    let env = c.gain_env.as_slice();
+    let sorted = env.windows(2).all(|w| matches!((w.first(), w.get(1)), (Some(a), Some(b)) if a.0 <= b.0));
+    move |at| {
+        if !sorted {
+            return c.env_db_at(at);
+        }
+        let next = env.partition_point(|p| p.0 < at);
+        match (next.checked_sub(1).and_then(|i| env.get(i)), env.get(next)) {
+            (Some(&(pt, pv)), Some(&(t, v))) if t > pt => {
+                let elapsed = i128::from(at).saturating_sub(i128::from(pt));
+                let span = i128::from(t).saturating_sub(i128::from(pt));
+                pv + (v - pv) * (elapsed as f32 / span as f32)
+            }
+            (_, Some(&(_, v))) => v,
+            (prev, None) => prev.map_or(0.0, |p| p.1),
+        }
+    }
 }
 
 /// Copy the material inside `range` (clips trimmed to the range), relative to `range.start`. A crossfade that an
