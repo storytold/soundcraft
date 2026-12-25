@@ -186,7 +186,7 @@ where
     let mut owed = 0;
     let (frame, hz) = (usize::from(config.channels).max(1), config.sample_rate);
     #[cfg(not(target_arch = "wasm32"))]
-    let mut priority = crate::priority::AskOnce::new();
+    let (mut priority, give_back) = crate::priority::AskOnce::new();
     device.build_input_stream(
         config,
         move |data: &[T], info: &cpal::InputCallbackInfo| {
@@ -212,6 +212,8 @@ where
         move |e: cpal::Error| {
             // Possibly the audio thread (see `crate::mark_audio_thread`).
             crate::mark_audio_thread();
+            #[cfg(not(target_arch = "wasm32"))]
+            give_back.on_error(&e);
             // cpal 0.18 reports every operation through one error type; a device that went away
             // or a stream that must be rebuilt (`StreamInvalidated`) stops capture.
             // `DeviceChanged` (a rerouted default device) and an xrun are not faults.

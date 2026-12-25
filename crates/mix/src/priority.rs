@@ -1,4 +1,4 @@
-use thread_priority::{Error, RealtimeThreadSchedulePolicy, ThreadPriority, ThreadSchedulePolicy};
+use thread_priority::{Error, NormalThreadSchedulePolicy, RealtimeThreadSchedulePolicy, ThreadPriority, ThreadSchedulePolicy};
 
 /// Why Linux gave a thread no realtime priority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +20,9 @@ impl std::fmt::Display for PriorityRefused {
 
 /// Above every ordinary program, below what audio servers use for their own threads.
 const PRIORITY: u8 = 10;
+const REALTIME: ThreadSchedulePolicy = ThreadSchedulePolicy::Realtime(RealtimeThreadSchedulePolicy::RoundRobin);
+/// The crate's number for an ordinary thread's usual place (nice 0).
+const ORDINARY: u8 = 49;
 
 /// Gives the calling thread realtime priority, where the user's limits allow it, so that a busy
 /// computer doesn't hold it up. A thread that already has it (an audio server's own) keeps what it
@@ -34,14 +37,31 @@ pub fn raise_audio_priority() -> Result<(), PriorityRefused> {
     if !matches!(thread_priority::thread_schedule_policy(), Ok(ThreadSchedulePolicy::Normal(_))) {
         return Ok(());
     }
-    let policy = ThreadSchedulePolicy::Realtime(RealtimeThreadSchedulePolicy::RoundRobin);
     let priority = PRIORITY.try_into().map(ThreadPriority::Crossplatform).map_err(|_| PriorityRefused::Failed(0))?;
-    thread_priority::set_thread_priority_and_policy(thread, priority, policy).map_err(|e| match e {
+    thread_priority::set_thread_priority_and_policy(thread, priority, REALTIME).map_err(|e| match e {
         // EPERM
         Error::OS(1) => PriorityRefused::NotAllowed,
         Error::OS(code) => PriorityRefused::Failed(code),
         _ => PriorityRefused::Failed(0),
     })
+}
+
+/// Takes back what [`raise_audio_priority`] gave the calling thread; true if it had it. Another
+/// thread, and realtime priority from somewhere else, stay as they are. A few system calls and no
+/// allocation.
+pub fn lower_audio_priority() -> bool {
+    let thread = thread_priority::thread_native_id();
+    let ours =
+        |(policy, param): (ThreadSchedulePolicy, thread_priority::ScheduleParams)| policy == REALTIME && param.sched_priority == i32::from(PRIORITY);
+    if !thread_priority::thread_schedule_policy_param(thread).is_ok_and(ours) {
+        return false;
+    }
+    let ordinary = ThreadSchedulePolicy::Normal(NormalThreadSchedulePolicy::Other);
+    if let Ok(usual) = ORDINARY.try_into().map(ThreadPriority::Crossplatform) {
+        // An error here is about its place among ordinary threads, which it already is by then.
+        let _ = thread_priority::set_thread_priority_and_policy(thread, usual, ordinary);
+    }
+    !thread_priority::thread_schedule_policy_param(thread).is_ok_and(ours)
 }
 
 #[cfg(test)]
@@ -77,10 +97,20 @@ mod tests {
             let now = || thread_schedule_policy_param(thread_native_id()).unwrap();
             let before = now();
             raise_audio_priority().unwrap();
+            assert!(!lower_audio_priority(), "it isn't ours to take back");
             Some((before, now()))
         });
         if let Some((before, after)) = changed {
             assert_eq!(after, before);
         }
+    }
+
+    #[test]
+    fn a_thread_gives_the_priority_back() {
+        let (before, raised, lowered, after) = on_a_thread(|| {
+            let now = || thread_schedule_policy_param(thread_native_id()).unwrap();
+            (now(), raise_audio_priority().is_ok(), lower_audio_priority(), now())
+        });
+        assert_eq!((lowered, after), (raised, before));
     }
 }

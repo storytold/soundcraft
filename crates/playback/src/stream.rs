@@ -111,7 +111,7 @@ where
     let host = device.id().ok().map(|id| id.host().name());
     let hz = config.sample_rate;
     #[cfg(not(target_arch = "wasm32"))]
-    let mut priority = super::priority::AskOnce::new();
+    let (mut priority, give_back) = super::priority::AskOnce::new();
     device.build_output_stream(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
@@ -142,6 +142,8 @@ where
         // broken): marked, so the logger hands the record off instead of writing it.
         move |e: cpal::Error| {
             mark_audio_thread();
+            #[cfg(not(target_arch = "wasm32"))]
+            give_back.on_error(&e);
             // cpal 0.18 uses one error type for every operation. A device that went away, or a
             // stream that must be rebuilt (`StreamInvalidated`), stops playback until the user
             // reconnects; a rerouted default device (`DeviceChanged`) keeps playing on the new
