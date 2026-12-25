@@ -104,8 +104,8 @@ pub struct PluginEntry {
 }
 
 /// Every plugin the engine knows about now: the built-in ones, then hosted ones. Hosted lists
-/// come from the hosts' last scan; with `scan` a host that hasn't scanned yet scans (the first scan loads every
-/// plugin binary, so it can take a while), and one that has keeps its list.
+/// come from the hosts' last scan; with `scan` each host reads its new and changed files first (the first scan loads
+/// every plugin binary, so it can take a while).
 pub fn entries(scan: bool) -> Vec<PluginEntry> {
     entries_with(scan, true, |_| true)
 }
@@ -135,7 +135,7 @@ pub fn entries_with(scan: bool, every: bool, on: impl Fn(Format) -> bool) -> Vec
     if scan_clap || scan_vst3 {
         guard_hosts();
     }
-    let clap = if scan_clap { soundcraft_clap_host::scan() } else { soundcraft_clap_host::cached().unwrap_or_default() };
+    let clap = if scan_clap { soundcraft_clap_host::scan_new() } else { soundcraft_clap_host::cached().unwrap_or_default() };
     out.extend(clap.into_iter().map(|d| PluginEntry {
         id: d.id,
         name: d.name,
@@ -146,7 +146,7 @@ pub fn entries_with(scan: bool, every: bool, on: impl Fn(Format) -> bool) -> Vec
         version: d.version,
         path: Some(d.path.display().to_string()),
     }));
-    let vst3 = if scan_vst3 { soundcraft_vst3_host::scan() } else { soundcraft_vst3_host::cached().unwrap_or_default() };
+    let vst3 = if scan_vst3 { soundcraft_vst3_host::scan_new() } else { soundcraft_vst3_host::cached().unwrap_or_default() };
     out.extend(vst3.into_iter().map(|d| PluginEntry {
         id: d.id,
         name: d.name,

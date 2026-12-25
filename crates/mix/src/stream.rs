@@ -40,6 +40,9 @@ const TRIM_PASSES: u32 = 64;
 const STALE_ROUNDS: u64 = 1024;
 const AHEAD: u64 = 6;
 const CUED: u64 = 2;
+/// Blocks the worker reads from one file before it goes to the next, when that many are missing.
+/// On a hard disk going to another file takes longer than reading a block.
+const RUN: u64 = 4;
 /// Playback positions read ahead of in one render round: one per clip of the source that plays
 /// (or starts) in the block being rendered. A source played by more clips at once than this
 /// reads ahead for the first ones only.
@@ -248,8 +251,8 @@ pub fn stream_cache_limit() -> u64 {
     BUDGET.limit.load(Ordering::Relaxed)
 }
 
-/// The memory they keep now, in bytes. It passes the limit only while the blocks that play at
-/// this moment need more.
+/// The memory they keep now, in bytes. It passes the limit only while the blocks that play or
+/// are bounced at this moment need more.
 pub fn stream_cache_used() -> u64 {
     BUDGET.used.load(Ordering::Relaxed)
 }
@@ -703,6 +706,12 @@ impl StreamedAudio {
         missing
     }
 
+    /// The rank of block `idx`, when it is wanted and not cached.
+    fn missing_rank(&self, idx: u64) -> Option<u64> {
+        let (rank, _) = self.wanted_ranked().into_iter().find(|w| w.1 == idx)?;
+        lock(&self.cache).find(idx).is_none().then_some(rank)
+    }
+
     /// Keeps the blocks from `frame` cached while the stream plays elsewhere: where playback
     /// starts, or a loop starts again. Takes the next free of [`CUES`] slots unless the block is
     /// cued already; false when it is, or every slot is taken. [`cue_streams`] clears the slots
@@ -1119,9 +1128,10 @@ fn worker_step() {
         .filter(|(w, s)| w.strong_count() > 0 && Arc::ptr_eq(&s.budget, &budget))
         .map(|(_, s)| Arc::clone(s))
         .collect();
-    // Tier by tier: every stream's most urgent missing block is read before any stream's next
-    // one, so many streams starting at once each get their next block in time. Each tier asks
-    // again what is wanted, so a stream that starts or moves meanwhile is served in the next.
+    // Tier by tier: every stream's most urgent missing block is read, with up to [`RUN`] in a
+    // row, before any stream is served again, so many streams starting at once each get their
+    // next block in time. Each tier asks again what is wanted, so a stream that starts or moves
+    // meanwhile is served in the next.
     // A pass reads at most a cache's worth of tiers, then looks at the registry again, so a disk
     // slower than playback never keeps new streams waiting or dropped ones alive.
     let mut tried: Vec<Vec<u64>> = live.iter().map(|st| st.waiting_blocks()).collect();
@@ -1132,20 +1142,30 @@ fn worker_step() {
         for (st, tried) in live.iter().zip(tried.iter_mut()) {
             #[cfg(test)]
             let Ok(_gate) = st.gate.try_lock() else { continue };
-            let Some((rank, idx)) = st.next_missing(tried, no_room) else { continue };
-            tried.push(idx);
+            let Some((mut rank, first)) = st.next_missing(tried, no_room) else { continue };
             read_any = true;
-            let size = st.size_of_block(idx);
-            let Some(room) = st.budget.take(size, rank) else {
-                no_room = Some((rank, size));
-                continue;
-            };
-            READING.store(true, Ordering::Relaxed);
-            if let Some(b) = st.read_block(idx) {
-                st.store(idx, b, room);
-            } else {
-                st.playback_error.store(true, Ordering::Relaxed);
-                st.note_failed(idx);
+            for idx in first..first.saturating_add(RUN) {
+                let size = st.size_of_block(idx);
+                if idx > first {
+                    let may_fit = |rank| no_room.is_none_or(|(r, s)| rank < r || size < s);
+                    match st.missing_rank(idx) {
+                        Some(next) if may_fit(next) && !tried.contains(&idx) => rank = next,
+                        _ => break,
+                    }
+                }
+                tried.push(idx);
+                let Some(room) = st.budget.take(size, rank) else {
+                    no_room = Some((rank, size));
+                    break;
+                };
+                READING.store(true, Ordering::Relaxed);
+                if let Some(b) = st.read_block(idx) {
+                    st.store(idx, b, room);
+                } else {
+                    st.playback_error.store(true, Ordering::Relaxed);
+                    st.note_failed(idx);
+                    break;
+                }
             }
         }
         if !read_any {
@@ -2181,6 +2201,30 @@ mod tests {
         assert!(essential.len() > STREAM_CACHE_BLOCKS, "{}", essential.len());
         essential.iter().for_each(|&idx| assert!(st.load(idx).is_some()));
         assert!(essential.iter().all(|&idx| st.cached(idx).is_some()));
+    }
+
+    /// Going to another file is what takes long on a hard disk.
+    #[test]
+    fn missing_blocks_of_a_file_are_read_in_a_row() {
+        let _own = own_budget(STREAM_CACHE_DEFAULT);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let streams: Vec<_> = (0..4)
+            .map(|n| {
+                let order = Arc::clone(&order);
+                let samples = move |_, len| {
+                    lock(&order).push(n);
+                    Ok(vec![0.5; len])
+                };
+                open_streamed_mono(Path::new("take.mxf"), 48_000, 40 * STREAM_BLOCK as u64, samples, None).unwrap()
+            })
+            .collect();
+        lock(&order).clear();
+        streams.iter().for_each(|a| streamed(a).unwrap().hint(10 * STREAM_BLOCK as u64, true));
+        worker_step();
+        let order = lock(&order);
+        assert!(streams.iter().all(|a| streamed(a).unwrap().cached(10).is_some()));
+        let moves = order.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(moves * 2 < order.len(), "{moves} moves for {} blocks", order.len());
     }
 
     /// A loop that starts just before a block's end needs the next block at once, so other files'
