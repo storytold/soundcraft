@@ -61,8 +61,41 @@ fn main() {
     assert_eq!(ed.value_from_text("13", "-6.0 dB"), None, "the plugin is gone");
     assert!(!ed.is_open());
     assert!(ed.open().is_err(), "the plugin is gone");
+    #[cfg(windows)]
+    a_plugin_that_goes_leaves_no_message_behind(&gain);
+    // Stays last: it shuts the host down, and no plugin starts after that.
     a_plugin_dropped_on_another_thread_goes_on_this_one(&gain);
     println!("editor_main_thread: ok");
+}
+
+/// The fixture posts to a window its objects share, when it starts and when it stops. None of it may
+/// arrive for an object that is gone, also when the component or the controller fails to start.
+#[cfg(windows)]
+#[allow(unsafe_code)] // this thread's own message queue
+fn a_plugin_that_goes_leaves_no_message_behind(gain: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+    for (mode, starts, posted) in [(1, true, 3), (3, true, 3), (2, false, 1)] {
+        common::set_fixture_messages(mode);
+        let p = soundcraft_vst3_host::instantiate_plugin(gain);
+        assert_eq!(p.is_ok(), starts, "mode {mode}");
+        if let Ok(mut p) = p {
+            soundcraft_dsp::Plugin::prepare(&mut p, 48_000.0, 64, 2);
+        }
+        common::set_fixture_messages(0);
+        // SAFETY: all zeros is a valid `MSG`, and `msg` is writable. Only this thread's messages are taken.
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+        let (all, late) = common::take_fixture_messages();
+        assert!(all >= posted, "mode {mode}: {all} messages");
+        assert_eq!(late, 0, "mode {mode}: messages for an object that is gone");
+    }
+    // One that failed to start is not tried again until its file is read again.
+    let file = soundcraft_vst3_host::cached().into_iter().flatten().find(|d| d.id == gain).expect("fixture").path;
+    soundcraft_vst3_host::rescan_file(&file).expect("read again");
 }
 
 /// Another thread lets go of a playing plugin (the audio device's thread, of its callback). Its

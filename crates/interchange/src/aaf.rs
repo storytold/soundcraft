@@ -1163,7 +1163,6 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
                 continue;
             }
             let (item, level) = b.through_gain(item, &name)?;
-            let level = levels.line(level, rr)?;
             if !item.is(CLASS_SOURCE_CLIP) {
                 return Err(fail(format!("Unsupported component in {name}: {}", item.kind())));
             }
@@ -1173,6 +1172,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
                 cursor = cursor.checked_add(len).ok_or_else(|| fail("length overflow"))?;
                 continue;
             }
+            let level = levels.line(level, rr)?;
             let source = b.sources.iter().find(|s| s.key == sid).ok_or_else(|| fail("source missing"))?;
             if !formats.contains(&source.channels) {
                 formats.push(source.channels);
@@ -1228,7 +1228,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
     }
     Ok(Plan {
         schema_version: 1,
-        name: comp.string(PID_MOB_NAME).unwrap_or_else(|| options.default_name.to_string()),
+        name: comp.string(PID_MOB_NAME).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| options.default_name.to_string()),
         sample_rate: *sample_rate,
         timecode_start,
         frame_rate,
@@ -1371,7 +1371,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
     };
     Ok(Plan {
         schema_version: 1,
-        name: cut.name.unwrap_or_else(|| options.default_name.into()),
+        name: cut.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| options.default_name.into()),
         sample_rate,
         timecode_start,
         frame_rate,

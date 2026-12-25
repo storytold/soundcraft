@@ -2,12 +2,14 @@
 
 mod armed_input_monitoring;
 mod automation_follows_slip;
+mod autosave_kill;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod big_session_memory;
 mod bounce;
 mod clap_e2e;
 mod cleanq_solo;
 mod clip_effects;
+mod clip_group_round_trip;
 mod commit_mix;
 mod commit_multichannel;
 mod consolidate_selection;
@@ -34,11 +36,17 @@ mod missing_audio_names;
 mod missing_audio_renders;
 mod mix_required_params;
 mod muted_clip_audio;
+mod muted_midi_export;
 mod new_track_rows;
 mod paste_tracks;
+mod playlist_copies;
 mod plugin_presets;
+#[cfg(windows)]
+mod preview_online;
 mod processing_keeps_crossfades;
 mod random_edits;
+mod random_session;
+mod record_safe;
 mod recording;
 mod selection_repeat;
 mod session_inspect;
@@ -46,8 +54,11 @@ mod session_transport;
 mod split_into_mono;
 mod step_grid;
 mod sysex_import;
+mod take_with_an_old_header;
 mod tap_tempo;
 mod time_key_signatures;
 mod track_name_collisions;
 mod track_palette_color;
 mod trim_to_selection;
+mod undo_midi_settings;
+mod width_pan;
