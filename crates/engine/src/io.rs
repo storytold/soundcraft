@@ -917,6 +917,17 @@ pub(crate) fn make_export_dir(dir: &str, mode: u32) -> Result<(bool, bool)> {
     }
 }
 
+/// The full path of the export folder `dir`, without a `..` in it. Windows takes those out by itself; elsewhere the
+/// folder before one can be a link, so the disk is asked.
+pub(crate) fn full_export_dir(dir: &str) -> Option<PathBuf> {
+    let full = std::path::absolute(dir).ok()?;
+    if !full.components().any(|c| c == std::path::Component::ParentDir) {
+        return Some(full);
+    }
+    crate::file_access::check_write(&full).ok()?;
+    std::fs::canonicalize(full).ok()
+}
+
 /// Best-effort removal of a folder this process has just created, only while it is empty.
 fn remove_empty_dir(dir: &str) {
     let _ = std::fs::remove_dir(dir);

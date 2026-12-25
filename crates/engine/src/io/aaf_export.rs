@@ -4,7 +4,7 @@
 use super::{
     ClipNames,
     aaf_output::{Destination, destination, publish},
-    create_clip_file, make_export_dir, remove_created, remove_empty_dir, sanitize_name,
+    create_clip_file, full_export_dir, make_export_dir, remove_created, remove_empty_dir, sanitize_name,
 };
 use crate::{Engine, EngineError, Result};
 use craft_audio::{AudioBuffer, BitDepth, BwfInfo, EncodeFormat, EncodeOptions};
@@ -262,7 +262,8 @@ fn sidecar_stem(name: &str) -> String {
 /// Other programs write that too, and some don't find a file by a path relative to the AAF. After a
 /// move, importers look for the file by its name. `relative` is for a path that can't be a URL.
 fn locator_path(dir: &str, relative: &str, name: &str) -> String {
-    let full = std::path::absolute(dir).ok().and_then(|dir| dir.join(name).into_os_string().into_string().ok());
+    // Importers refuse a path with `..` in it.
+    let full = full_export_dir(dir).and_then(|dir| dir.join(name).into_os_string().into_string().ok());
     // The writer reads a backslash as a separator, and only Windows has it as one.
     full.filter(|full| cfg!(windows) || !full.contains('\\')).unwrap_or_else(|| relative.to_owned())
 }
@@ -358,4 +359,16 @@ fn write_all(
         }
     }
     Ok((bytes.len(), changed))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_drives_and_network_folders_are_named_in_full() {
+        for dir in [r"C:\Musik\Größe #1 50% Audio Files", r"\\server\folder\Größe #1 50% Audio Files"] {
+            assert_eq!(locator_path(dir, "Größe #1 50% Audio Files/a b.wav", "a b.wav"), format!(r"{dir}\a b.wav"));
+        }
+    }
 }
