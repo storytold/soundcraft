@@ -110,7 +110,7 @@ impl Default for GuiLink {
 unsafe impl Send for GuiInner {}
 
 impl GuiLink {
-    fn lock(&self) -> std::sync::MutexGuard<'_, GuiInner> {
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, GuiInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -134,6 +134,9 @@ impl GuiLink {
             return Err("plugin editors must be opened on the main thread".into());
         }
         let mut g = self.lock();
+        if !g.alive {
+            return Err("the plugin instance is gone".into());
+        }
         if g.closing {
             GuiLink::close_gui(&mut g);
             if g.closing {
@@ -141,9 +144,10 @@ impl GuiLink {
             }
         }
         let vt = GuiLink::vt(&g).ok_or_else(|| "this plugin has no editor".to_string())?;
-        // The user closed the editor's host window since the last `idle` (which took the plugin
-        // off resizes): free it and open a fresh one rather than reviving a closed window.
-        if g.created && g.window.as_ref().is_some_and(|w| !w.is_open()) {
+        // The user closed the editor (its host window, or the plugin's floating window) since the
+        // last `idle`: free it and open a fresh one rather than reviving a closed window.
+        if g.created && (g.window.as_ref().is_some_and(|w| !w.is_open()) || self.host.gui_closed.swap(false, Ordering::Relaxed)) {
+            self.host.gui_destroyed.store(false, Ordering::Relaxed);
             GuiLink::close_gui(&mut g);
             if g.closing {
                 return Err("the editor is still closing".into());
@@ -169,7 +173,7 @@ impl GuiLink {
             if hostwin::SUPPORTED && unsafe { supported(g.plugin, api.as_ptr(), false) } {
                 return self.open_embedded(&mut g, vt, api, title);
             }
-            return Err("this plugin offers only an embedded editor, which SoundCraft hosts on Windows and X11 (Linux, BSDs) only".into());
+            return Err("this plugin offers only an embedded editor, which SoundCraft hosts on macOS, Windows and X11 (Linux, BSDs) only".into());
         }
         self.host.gui_closed.store(false, Ordering::Relaxed);
         self.host.gui_destroyed.store(false, Ordering::Relaxed);
@@ -246,8 +250,10 @@ impl GuiLink {
             return Err("the plugin could not create its editor".into());
         }
         g.created = true;
-        if let Some(f) = vt.set_scale {
-            // SAFETY: live plugin with a created GUI.
+        if !cfg!(target_os = "macos")
+            && let Some(f) = vt.set_scale
+        {
+            // SAFETY: live plugin with a created GUI. (Cocoa uses logical pixels: not called.)
             unsafe { f(g.plugin, 1.0) };
         }
         let (mut w, mut h) = (640u32, 480u32);
@@ -290,23 +296,27 @@ impl GuiLink {
         let resizable = vt.can_resize.is_some_and(|f| unsafe { f(g.plugin) });
         let sizer = Arc::new(GuiSizer::new(w, h));
         let target = SizeTarget {
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, target_os = "macos", test))]
             plugin: g.plugin,
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, target_os = "macos", test))]
             adjust_size: vt.adjust_size,
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, target_os = "macos", test))]
             set_size: vt.set_size,
         };
         sizer.set_target(Some(target), resizable);
-        #[cfg(any(windows, test))]
+        #[cfg(any(windows, target_os = "macos", test))]
         sizer.set_host(Arc::clone(&self.host));
         if let Some(win) = &mut g.window {
             win.set_sizer(&sizer);
             // The frame change of the new sizing border is not a user resize: the window gives
             // the client area back to the plugin's size, with nothing negotiated meanwhile.
-            let _applying = sizer.applying();
+            let applying = sizer.applying();
             win.set_resizable(resizable);
+            // macOS shortens a resizable window that is taller than its screen as it shows it: the
+            // plugin has to hear of that size.
+            let applying = (!cfg!(target_os = "macos")).then_some(applying);
             win.raise();
+            drop(applying);
         }
         g.sizer = Some(sizer);
         g.visible = true;
@@ -369,7 +379,11 @@ impl GuiLink {
         if !on_main_thread() {
             return;
         }
-        GuiLink::close_gui(&mut self.lock());
+        let mut g = self.lock();
+        // Once the instance is gone its GUI is the teardown's to destroy (see `kill`).
+        if g.alive {
+            GuiLink::close_gui(&mut g);
+        }
     }
 
     pub fn is_open(&self) -> bool {
@@ -427,7 +441,7 @@ impl GuiLink {
             {
                 let (w, h) = ((resize >> 32) as u32, resize as u32);
                 // The window notifications this resize causes are not user resizes.
-                let _applying = g.sizer.as_ref().map(|s| s.applying());
+                let applying = g.sizer.as_ref().map(|s| s.applying());
                 hostwin::resize(win.raw(), f64::from(w), f64::from(h));
                 if let Some(s) = &g.sizer {
                     s.requested(w, h);
@@ -440,6 +454,13 @@ impl GuiLink {
                     // the plugin's own request, which it may already have applied and so decline
                     // here: its answer changes nothing.
                     self.host.tell_size(w, h, false, || unsafe { f(g.plugin, w, h) });
+                }
+                drop(applying);
+                // macOS may have given the window less than the plugin asked for (it is kept on its
+                // screen): the plugin follows the window, as after a user resize.
+                #[cfg(target_os = "macos")]
+                if let Some(s) = &g.sizer {
+                    win.settle(s);
                 }
             }
             if g.window.as_ref().is_some_and(|w| !w.is_open()) {
@@ -536,6 +557,23 @@ impl GuiLink {
             }
         }
         wait
+    }
+
+    /// The instance was dropped on the main thread. Whether it must wait all the same: it was let go of from inside
+    /// a call of its own (a plugin can run a nested event loop while it negotiates a user resize or destroys its
+    /// GUI), and nothing of it may be destroyed until that call returned.
+    pub(super) fn leave_if_busy(&self) -> bool {
+        let mut g = match self.inner.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(g)) => g.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return true,
+        };
+        let Some(s) = g.sizer.clone().filter(|s| s.negotiating_here()) else { return false };
+        // Its handles find it gone from now on, and the resize it is in tells it nothing more.
+        s.set_target(None, false);
+        g.alive = false;
+        g.closing = g.created;
+        true
     }
 
     /// Whether a call into the plugin is still going, so it can't be destroyed yet: this thread negotiates

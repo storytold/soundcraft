@@ -1,6 +1,6 @@
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 use super::host::HostState;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 use super::{Arc, clap_plugin};
 use super::{AtomicBool, AtomicU32, AtomicU64, Mutex, Ordering, PoisonError};
 
@@ -15,8 +15,8 @@ use super::{AtomicBool, AtomicU32, AtomicU64, Mutex, Ordering, PoisonError};
 /// `request_resize`, or a user resize being constrained and handed to `set_size`), the window
 /// notifications that this causes are ignored rather than negotiated again.
 ///
-/// User resizes come from the Windows host window only; elsewhere only the plugin's own
-/// `request_resize` goes through here.
+/// User resizes come from the Windows and macOS host windows only; elsewhere only the plugin's
+/// own `request_resize` goes through here.
 pub(crate) struct GuiSizer {
     target: Mutex<Option<SizeTarget>>,
     /// The thread inside a call into the plugin under `target`'s lock (see `with_target`).
@@ -31,7 +31,7 @@ pub(crate) struct GuiSizer {
     last: AtomicU64,
     /// The plugin's host state: a `request_resize` echoed from a user resize's `set_size` is
     /// dropped there (see `HostState::tell_size`).
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     host: std::sync::OnceLock<Arc<HostState>>,
     /// Tests: told once when a `set_target` from another thread is about to wait for the lock.
     #[cfg(test)]
@@ -42,11 +42,11 @@ pub(crate) struct GuiSizer {
 /// negotiated: see [`GuiSizer`]).
 #[derive(Clone, Copy)]
 pub(super) struct SizeTarget {
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(super) plugin: *const clap_plugin,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(super) adjust_size: Option<unsafe extern "C" fn(*const clap_plugin, *mut u32, *mut u32) -> bool>,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(super) set_size: Option<unsafe extern "C" fn(*const clap_plugin, u32, u32) -> bool>,
 }
 
@@ -66,7 +66,7 @@ impl Drop for Applying<'_> {
 }
 
 /// A host-window size in whole pixels (non-finite or out-of-range sizes are clamped).
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn px(v: f64) -> u32 {
     if v.is_finite() { v.round().clamp(1.0, 16_384.0) as u32 } else { 1 }
 }
@@ -80,7 +80,7 @@ impl GuiSizer {
             resizable: AtomicBool::new(false),
             applying: AtomicU32::new(0),
             last: AtomicU64::new(0),
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, target_os = "macos", test))]
             host: std::sync::OnceLock::new(),
             #[cfg(test)]
             on_wait: Mutex::new(None),
@@ -99,7 +99,7 @@ impl GuiSizer {
 
     /// Names the plugin's host state, for dropping the echo of a `request_resize` made from
     /// inside a user resize's `set_size`.
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(super) fn set_host(&self, host: Arc<HostState>) {
         let _ = self.host.set(host);
     }
@@ -107,7 +107,7 @@ impl GuiSizer {
     /// Runs `f` on the plugin under the target lock (`None` without one). A target change
     /// requested from inside `f` on this thread (a plugin pumping a nested event loop that closes
     /// the editor) is deferred until `f` returns instead of deadlocking on the lock.
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     fn with_target<R>(&self, f: impl FnOnce(&SizeTarget) -> R) -> Option<R> {
         let mut g = self.target.lock().unwrap_or_else(PoisonError::into_inner);
         *self.holder() = Some(std::thread::current().id());
@@ -122,7 +122,7 @@ impl GuiSizer {
     /// Whether the target was replaced (the editor closed, or closed and reopened) from inside the
     /// call running under `with_target`: the target that call holds is then stale, and its GUI
     /// may already be destroyed.
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     fn target_replaced(&self) -> bool {
         self.pending().is_some()
     }
@@ -153,7 +153,7 @@ impl GuiSizer {
         *self.holder() == Some(std::thread::current().id())
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub fn resizable(&self) -> bool {
         self.resizable.load(Ordering::Relaxed)
     }
@@ -164,7 +164,7 @@ impl GuiSizer {
         Applying(&self.applying)
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     fn is_applying(&self) -> bool {
         self.applying.load(Ordering::Relaxed) > 0
     }
@@ -180,7 +180,7 @@ impl GuiSizer {
         self.set_last(w, h);
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     fn last(&self) -> (u32, u32) {
         let v = self.last.load(Ordering::Relaxed);
         ((v >> 32) as u32, v as u32)
@@ -188,13 +188,20 @@ impl GuiSizer {
 
     /// The size the plugin accepts instead of `w`×`h` (`adjust_size`), or `None` when no resize
     /// should be negotiated (it can't resize, is gone, or a resize is being applied).
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub fn constrain(&self, w: f64, h: f64) -> Option<(f64, f64)> {
         if !self.resizable() || self.is_applying() {
             return None;
         }
         let _guard = self.applying();
-        let (w, h) = self.with_target(|t| adjust(t, px(w), px(h)))?;
+        // Once the editor went during `adjust_size` (closed, or its instance dropped), the
+        // answer is stale and the window is left to the teardown: no size is proposed.
+        let (w, h) = self
+            .with_target(|t| {
+                let size = adjust(t, px(w), px(h));
+                (!self.target_replaced()).then_some(size)
+            })
+            .flatten()?;
         Some((f64::from(w), f64::from(h)))
     }
 
@@ -202,7 +209,7 @@ impl GuiSizer {
     /// settles on the plugin's adjusted size, makes the window follow it through `set_window`
     /// when it differs, and tells the plugin with `set_size`. Ignored while the host applies a
     /// resize itself.
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub fn user_resized(&self, w: f64, h: f64, set_window: impl FnOnce(f64, f64)) {
         if !self.resizable() || self.is_applying() {
             return;
@@ -248,7 +255,7 @@ impl GuiSizer {
 }
 
 /// `adjust_size` for a proposed `w`×`h`; the proposal stands when the plugin can't adjust it.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn adjust(t: &SizeTarget, w: u32, h: u32) -> (u32, u32) {
     let Some(f) = t.adjust_size else { return (w, h) };
     let (mut aw, mut ah) = (w, h);
