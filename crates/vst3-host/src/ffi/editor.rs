@@ -1,3 +1,4 @@
+use super::host::ConnProxy;
 use super::instance::Instance;
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::run_loop;
@@ -132,6 +133,9 @@ pub(super) struct EditorInner {
     pub(super) view: Option<ComPtr<sb::IPlugView>>,
     pub(super) frame: Option<ComWrapper<PlugFrame>>,
     pub(super) window: Option<window::HostWindow>,
+    /// Queued `component ↔ controller` messages (`IConnectionPoint` proxies, drained per frame
+    /// on the main thread so a sender never runs its peer's `notify` on its own thread — #1358).
+    pub(super) conn: Option<(ComWrapper<ConnProxy>, ComWrapper<ConnProxy>)>,
     /// The editor was closed while the view was inside a call negotiating a user resize: it is
     /// torn down once that call returns (by the next `idle`).
     pub(super) closing: bool,
@@ -212,7 +216,7 @@ impl EditorLink {
         }
         let platform = window::PLATFORM_TYPE.ok_or_else(|| "VST3 editors are not hosted on this platform yet".to_string())?;
         let mut g = self.lock();
-        if g.window.as_ref().is_some_and(|w| w.is_visible()) && !g.closing {
+        if g.window.as_ref().is_some_and(|w| w.is_open()) && !g.closing {
             if let Some(w) = &g.window {
                 w.raise();
             }
@@ -366,19 +370,31 @@ impl EditorLink {
             return false;
         }
         match &g.window {
-            Some(w) if window::on_main_thread() => w.is_visible(),
+            Some(w) if window::on_main_thread() => w.is_open(),
             Some(_) => true,
             None => false,
         }
     }
 
-    /// Main-thread housekeeping: tears the view down when the user closed its window.
+    /// Hides the editor's window while SoundCraft asks something, or shows it again. Main thread only.
+    pub fn set_aside(&self, aside: bool) {
+        let g = self.lock();
+        if !g.closing
+            && let Some(w) = &g.window
+        {
+            w.set_aside(aside);
+        }
+    }
+
+    /// Main-thread housekeeping: delivers queued `component ↔ controller` messages (#1358)
+    /// and tears the view down when the user closed its window.
     pub fn idle(&self) {
         if !window::on_main_thread() {
             return;
         }
+        self.deliver_conn();
         let mut g = self.lock();
-        if g.closing || g.window.as_ref().is_some_and(|w| !w.is_visible()) {
+        if g.closing || g.window.as_ref().is_some_and(|w| !w.is_open()) {
             EditorLink::close_view(&mut g);
         } else {
             // a timer-driven editor's WM_TIMERs and the paints they invalidate are starved while
@@ -390,6 +406,31 @@ impl EditorLink {
                 f.dispatch();
             }
         }
+    }
+
+    /// Delivers queued `component ↔ controller` messages (#1358), on the main thread only:
+    /// `IConnectionPoint::notify` is a UI-thread call in the VST3 interface contract, offline
+    /// rendering included. SoundCraft's offline renders are driven on the main thread, where
+    /// this runs between blocks; called from any other thread the messages stay queued for the
+    /// next main-thread `idle` rather than breaking the plugin's thread contract.
+    pub fn deliver_conn(&self) {
+        if !window::on_main_thread() {
+            return;
+        }
+        let g = self.lock();
+        if let Some((to_ctrl, to_comp)) = &g.conn {
+            EditorLink::deliver_conn_pair(to_ctrl, to_comp);
+        }
+    }
+
+    /// One delivery round over a pair of connection proxies.
+    pub(super) fn deliver_conn_pair(to_ctrl: &ConnProxy, to_comp: &ConnProxy) {
+        to_ctrl.deliver();
+        to_comp.deliver();
+        // Delivering to the component can make it answer the controller immediately; carry
+        // that answer in the same idle rather than leaving it one frame (or, offline, the
+        // rest of the render) behind.
+        to_ctrl.deliver();
     }
 
     /// Normalized → plain through the controller (main thread).
@@ -468,6 +509,41 @@ impl EditorLink {
         if let Some(c) = &g.controller {
             // SAFETY: valid controller, main thread.
             unsafe { c.setParamNormalized(id, n.clamp(0.0, 1.0)) };
+        }
+    }
+
+    /// Takes the connection proxies out so the instance can disconnect them: a `None` left
+    /// behind keeps a later `idle` from delivering to dead plugin objects.
+    pub(super) fn take_conn(&self) -> Option<(ComWrapper<ConnProxy>, ComWrapper<ConnProxy>)> {
+        self.lock().conn.take()
+    }
+
+    /// The instance was dropped on another thread. Whether it must wait for the UI thread to be
+    /// terminated: it was made there, or has its editor there. If so, its handles find it gone from
+    /// now on.
+    pub(super) fn leave_for_main(&self, made_on_ui: bool) -> bool {
+        let mut g = self.lock();
+        let open = g.view.is_some() || g.window.is_some();
+        let wait = made_on_ui || open;
+        if wait {
+            g.component = None;
+            g.controller = None;
+            g.closing = open;
+            if let Some(f) = &g.frame {
+                f.sizer.revoke();
+            }
+        }
+        wait
+    }
+
+    /// Whether a call into the plugin is still going, so it can't be terminated yet: this thread negotiates
+    /// a resize with its view, or its editor is in use (the plugin can run a nested event loop while its
+    /// view is removed, and that can get here: waiting for the lock would never end).
+    pub(super) fn busy(&self) -> bool {
+        match self.inner.try_lock() {
+            Ok(g) => g.frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()),
+            Err(std::sync::TryLockError::Poisoned(g)) => g.into_inner().frame.as_ref().is_some_and(|f| f.sizer.negotiating_here()),
+            Err(std::sync::TryLockError::WouldBlock) => true,
         }
     }
 

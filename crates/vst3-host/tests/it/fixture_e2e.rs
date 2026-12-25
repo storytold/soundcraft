@@ -2,7 +2,7 @@
 //! install it as a `.vst3` bundle in a temp folder, then scan → instantiate → process → params →
 //! notes.
 
-use soundcraft_dsp::{Category, Taper, Unit};
+use soundcraft_dsp::{Category, ParamAdmission, Taper, Unit};
 
 use crate::common::{fixture_dir, set_fixture_activation_mode, set_fixture_echo_memory, take_fixture_calls};
 
@@ -79,18 +79,23 @@ fn identity_mapped_param_text_is_read_on_the_main_thread_only() {
     assert_eq!((level.min, level.max, level.unit), (0.0, 1.0, Unit::Db));
     let mut p = soundcraft_vst3_host::instantiate_plugin(&id).unwrap();
     let mut ed = soundcraft_dsp::Plugin::editor(&mut p).expect("editor handle");
-    if cfg!(any(target_os = "macos", windows, unix)) {
-        assert_eq!(ed.value_text("13", 0.375), None, "test threads are not the main thread");
-        assert_eq!(soundcraft_dsp::Plugin::value_text(&mut p, "13", 0.375), None, "the engine path too");
-        assert_eq!(soundcraft_dsp::Plugin::value_from_text(&mut p, "13", "\u{2212}6.0 dB"), None);
-    } else {
-        assert_eq!(ed.value_text("13", 0.375).as_deref(), Some("\u{2212}6.0 dB"));
-        let shown = soundcraft_dsp::Plugin::value_text(&mut p, "13", 0.375).expect("level text");
-        let back = soundcraft_dsp::Plugin::value_from_text(&mut p, "13", &shown).expect("round trip");
-        assert!((back - 0.375).abs() < 1e-6, "{shown} -> {back}");
-    }
+    // libtest workers are never the registered UI thread, on any platform (registration is
+    // process-wide, so this binary must not register one); the positive case runs on the real
+    // main thread in `editor_main_thread`.
+    assert_eq!(ed.value_text("13", 0.375), None, "test threads are not the registered UI thread");
+    assert_eq!(soundcraft_dsp::Plugin::value_text(&mut p, "13", 0.375), None, "the engine path too");
+    assert_eq!(soundcraft_dsp::Plugin::value_from_text(&mut p, "13", "\u{2212}6.0 dB"), None);
     assert_eq!(soundcraft_dsp::Plugin::value_from_text(&mut p, "13", &"x".repeat(257)), None, "over 256 scalars is refused before the plugin parse");
     assert_eq!(ed.value_from_text("13", &"x".repeat(257)), None, "over 256 scalars is refused before the editor parse");
+}
+
+/// The halves introduce themselves by message as they are connected; the controller has no parameters before that.
+#[test]
+fn a_controller_introduced_by_a_message_has_its_parameters() {
+    let id = id_of("Fixture Gain");
+    let mut p = soundcraft_vst3_host::create(&id).unwrap();
+    assert!(p.set_param("7", 1.5), "a value the song stores reaches the plugin");
+    assert_eq!(soundcraft_vst3_host::plugin_info(&id).unwrap().params.len(), 5);
 }
 
 #[test]
@@ -132,7 +137,8 @@ fn gain_processes_audio_and_follows_params() {
     let mut io = vec![vec![0.5f32; 256], vec![-0.25f32; 256]];
     p.process(&mut io, 256);
     assert!(io[0].iter().all(|&x| (x - 0.25).abs() < 1e-6), "{:?}", &io[0][..4]);
-    assert!(p.set_param("7", 2.0));
+    assert_eq!(p.admit_param("not-a-param", 1.0), ParamAdmission::Rejected);
+    assert_eq!(p.admit_param("7", 2.0), ParamAdmission::Accepted);
     assert!(!p.set_param("9", 1.0), "hidden params are not exposed");
     assert!(!p.set_param("Gain", 1.0), "ids are VST3 ParamIDs");
     assert!(p.set_param("7", 5.0), "clamped");
