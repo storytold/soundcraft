@@ -637,12 +637,17 @@ impl Drop for Hosted {
 
 impl Drop for Instance {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        self.bundle.deliver_waiting_messages();
         // Close any editor and cut its handles off before the controller goes away.
         let conn = self.editor.take_conn();
         if self.editor.kill() {
             self.bundle.mark_leaked();
         }
         self.shutdown();
+        // Stopping can make it post more; it is still whole here.
+        #[cfg(windows)]
+        self.bundle.deliver_waiting_messages();
         if let Some((a, b)) = self.connections.take()
             && let Some((pa, pb)) =
                 conn.as_ref().and_then(|(x, y)| x.as_com_ref::<sv::IConnectionPoint>().zip(y.as_com_ref::<sv::IConnectionPoint>()))
