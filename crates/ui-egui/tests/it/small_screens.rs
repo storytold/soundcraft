@@ -95,6 +95,10 @@ fn q(h: &Harness<'_, SoundApp>) -> f32 {
     h.state().engine.session().tracks[0].mixer.inserts[4].as_ref().unwrap().params["b01_q"]
 }
 
+fn q_of(h: &Harness<'_, SoundApp>, band: &str) -> f32 {
+    h.state().engine.session().tracks[0].mixer.inserts[4].as_ref().unwrap().params[band]
+}
+
 fn wheel(h: &Harness<'_, SoundApp>, unit: egui::MouseWheelUnit, delta: egui::Vec2) {
     h.event(egui::Event::MouseWheel {
         unit,
@@ -303,4 +307,67 @@ fn a_notch_on_a_node_does_not_scroll_after_the_pointer_left_it() {
     h.hover_at(at + vec2(-80.0, 0.0));
     h.run_steps(20);
     assert_eq!(node(&h), at);
+}
+
+/// A swipe's first points are held back from the view: one that turns the Q doesn't scroll it.
+#[test]
+fn a_swipe_that_turns_the_q_does_not_scroll_cleanq_by_its_first_points() {
+    let mut h = cleanq_with_a_band(0.0);
+    let (at, before) = (node(&h), q(&h));
+    h.hover_at(at);
+    h.run_steps(1);
+    wheel(&h, egui::MouseWheelUnit::Point, vec2(0.0, -1.0));
+    h.run_steps(1);
+    wheel(&h, egui::MouseWheelUnit::Point, vec2(0.0, -49.0));
+    h.run_steps(20);
+    assert_ne!(q(&h), before);
+    assert_eq!(node(&h), at, "the graph stays");
+}
+
+/// Movement short of a way over one band doesn't count toward another.
+#[test]
+fn a_swipes_first_points_on_one_band_do_not_turn_the_next() {
+    let mut h = harness(SMALL, |app| {
+        let track = app.engine.session().tracks[0].id;
+        let params = json!({"b01_on": 2.0, "b01_freq": 200.0, "b01_q": 1.0, "b02_on": 2.0, "b02_freq": 4000.0, "b02_q": 1.0});
+        app.engine.execute("mix.insert", &json!({"track": track.0, "slot": 4, "plugin": "cleanq", "params": params})).unwrap();
+        app.ui.plugin_windows = vec![(track, 4)];
+    });
+    let band = |h: &Harness<'_, SoundApp>, n: &str| h.get_by_role_and_label(Role::Slider, n).rect().center();
+    let (a, b) = (band(&h, "Band 1"), band(&h, "Band 2"));
+    h.hover_at(a);
+    h.run_steps(1);
+    wheel(&h, egui::MouseWheelUnit::Point, vec2(0.0, -4.0));
+    h.run_steps(1);
+    h.hover_at(b);
+    h.run_steps(1);
+    wheel(&h, egui::MouseWheelUnit::Point, vec2(0.0, -49.0));
+    h.run_steps(1);
+    assert_eq!(q_of(&h, "b02_q"), 1.0, "short of a notch on its own");
+}
+
+/// A run that turned a Q and goes on over the ground scrolls: the next band it crosses keeps its Q.
+#[test]
+fn a_run_that_scrolled_beside_a_band_does_not_turn_the_next_one() {
+    let mut h = harness(SMALL, |app| {
+        let track = app.engine.session().tracks[0].id;
+        let params = json!({"b01_on": 2.0, "b01_freq": 200.0, "b01_q": 1.0, "b02_on": 2.0, "b02_freq": 4000.0, "b02_q": 1.0});
+        app.engine.execute("mix.insert", &json!({"track": track.0, "slot": 4, "plugin": "cleanq", "params": params})).unwrap();
+        app.ui.plugin_windows = vec![(track, 4)];
+    });
+    let band = |h: &Harness<'_, SoundApp>, n: &str| h.get_by_role_and_label(Role::Slider, n).rect().center();
+    let (a, b) = (band(&h, "Band 1"), band(&h, "Band 2"));
+    h.hover_at(a);
+    h.run_steps(1);
+    wheel(&h, egui::MouseWheelUnit::Line, vec2(0.0, -1.0));
+    h.run_steps(1);
+    h.hover_at(pos2((a.x + b.x) / 2.0, a.y - 100.0));
+    h.run_steps(1);
+    wheel(&h, egui::MouseWheelUnit::Line, vec2(0.0, -1.0));
+    h.run_steps(1);
+    h.hover_at(b);
+    h.run_steps(1);
+    wheel(&h, egui::MouseWheelUnit::Line, vec2(0.0, -1.0));
+    h.run_steps(2);
+    assert_eq!(q_of(&h, "b02_q"), 1.0);
 }

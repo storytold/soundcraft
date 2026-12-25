@@ -4,10 +4,10 @@
 use egui::{CursorIcon, EventFilter, Key, Mesh, Painter, Response, Role, Shape, WidgetInfo};
 
 use super::{
-    Align2, BAND_FREQ_MAX, BandCurve, BandV, Btn, Color32, CornerRadius, Cx, Editor, FREQ_MAX, FREQ_MIN, NodeDrag, Pos2, RANGES, Rect, SCALE_H,
-    Sense, SoundApp, Stroke, StrokeKind, Ui, Vec2, WHEEL_PAUSE, add_band, al, audition, band_name, bp, button, choice, cq, db_step, end_gesture,
-    format_freq, format_gain, format_q, glyphs, norm_freq, params, params_merged, pos2, pv, q, regular, remove_band, select, step_ending_sweep,
-    toggle_dyn, toggle_sweep, tr, vec2, wheel_key, widgets,
+    Align2, BAND_FREQ_MAX, BandCurve, BandV, Begun, Btn, Color32, CornerRadius, Cx, Editor, FREQ_MAX, FREQ_MIN, NodeDrag, Pos2, RANGES, Rect,
+    SCALE_H, Sense, SoundApp, Stroke, StrokeKind, Ui, Vec2, WHEEL_PAUSE, add_band, al, audition, band_name, bp, button, choice, cq, db_step,
+    end_gesture, format_freq, format_gain, format_q, glyphs, norm_freq, params, params_merged, pos2, pv, q, regular, remove_band, select,
+    step_ending_sweep, toggle_dyn, toggle_sweep, tr, vec2, wheel_key, widgets,
 };
 
 /// The hit square around a node, and the node's radius.
@@ -210,7 +210,7 @@ pub(super) fn interact(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor
     }
     // A run of the wheel that no node took scrolls the view, and may carry a node under the pointer.
     let now = ui.input(|i| i.time);
-    let unclear = st.begun.is_some_and(|(way, at)| at == now && way.length() < CLEAR_WAY);
+    let unclear = st.begun.is_some_and(|b| b.at == now && b.way.length() < CLEAR_WAY);
     // So does one that goes on beside the node whose Q it turned.
     if st.wheel.is_none_or(|(_, at)| at < now) && !unclear && wheel_moved(ui) != Vec2::ZERO {
         st.scrolled = Some(now);
@@ -311,6 +311,39 @@ fn node_text(b: &BandV) -> String {
     s
 }
 
+/// A run of the wheel begins on the node in `slot` with `wheel`: it adds to the movement already made there, not on
+/// another band. Returns the movement so far and the scrolling held back before this frame's.
+fn begin_run(ui: &Ui, st: &mut Editor, slot: usize, now: f64, wheel: Vec2) -> (Vec2, Vec2) {
+    let before = st.begun.take().filter(|b| now - b.at <= WHEEL_PAUSE);
+    let (way, held) = match before {
+        Some(b) if b.slot == slot => (b.way, b.held),
+        other => {
+            // What another band held back goes to the view.
+            if let Some(b) = other {
+                ui.ctx().input_mut(|i| i.smooth_scroll_delta += b.held);
+            }
+            (Vec2::ZERO, Vec2::ZERO)
+        }
+    };
+    let wheel = wheel + way;
+    let smooth = ui.input(|i| i.smooth_scroll_delta);
+    st.begun = Some(Begun { slot, way: wheel, held: held + smooth, at: now });
+    (wheel, held)
+}
+
+/// What a run that began this frame comes to: the Q takes it, or the view does (with the scrolling held back), or its
+/// way is not clear yet and the view waits.
+fn settle_run(ui: &Ui, st: &mut Editor, turns: bool, wheel: Vec2, held: Vec2) {
+    if turns {
+        st.begun = None;
+    } else if wheel.length() >= CLEAR_WAY {
+        st.begun = None;
+        ui.ctx().input_mut(|i| i.smooth_scroll_delta += held);
+    } else {
+        ui.ctx().input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+    }
+}
+
 /// A band's node: press and drag it (Shift for fine, Ctrl or Cmd to keep to one axis, Alt to
 /// solo it while held), turn its Q with the wheel, double-click it to make it dynamic,
 /// right-click it to remove it. With the focus it is the selected band and the keys edit it.
@@ -397,17 +430,21 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
     }
     // The wheel over the node turns its Q; a run of turns over one node is one undo step.
     // A run that began beside the node scrolls until it rests (a trackpad's momentum included), and so does one that
-    // begins sideways.
+    // begins sideways, or one that went on beside the node the Q was last turned on.
     let now = ui.input(|i| i.time);
     let mut wheel = wheel_moved(ui);
     let turned = wheel != Vec2::ZERO;
-    let scrolls = st.wheel.is_none() && st.scrolled.is_some_and(|at| now - at <= WHEEL_PAUSE);
+    let scrolls = st.scrolled.is_some_and(|at| now - at <= WHEEL_PAUSE && st.wheel.is_none_or(|(_, turned_at)| at > turned_at));
     if resp.hovered() && !scrolls {
-        if st.wheel.is_none() && turned {
-            wheel += st.begun.filter(|(_, at)| now - at <= WHEEL_PAUSE).map_or(Vec2::ZERO, |(way, _)| way);
-            st.begun = Some((wheel, now));
+        let begins = st.wheel.is_none() && turned;
+        let mut held = Vec2::ZERO;
+        if begins {
+            (wheel, held) = begin_run(ui, st, slot, now, wheel);
         }
         let turns = st.wheel.is_some() || wheel.length() >= CLEAR_WAY && wheel.y.abs() >= wheel.x.abs();
+        if begins {
+            settle_run(ui, st, turns, wheel, held);
+        }
         let moved = if turns { wheel.y } else { 0.0 };
         if moved != 0.0 {
             // Movement short of a notch over another node does not count toward this one.
