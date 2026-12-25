@@ -112,8 +112,8 @@ use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
 pub use pan::{itu_stereo_fold, mono_instrument_pan};
 pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
 use parts::{Offered, bus_channels, new_bus, structure_key};
-pub use routing::{hears_audio_input, plays_live_input, reads_bus, solo_mutes};
 use routing::{active_vca, processing_order, solo_muted_tracks};
+pub use routing::{hears_audio_input, plays_live_input, reads_bus, solo_mutes};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_kept, open_streamed_mono};
