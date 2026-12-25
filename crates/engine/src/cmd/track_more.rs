@@ -12,8 +12,7 @@ use soundcraft_model::{
 };
 use soundcraft_time::Samples;
 
-/// Trim automation lives in a lane addressed past the last insert slot, so the mixer ignores it
-/// until it is coalesced into the volume lane.
+/// The mixer adds this reserved offset lane to volume in dB until it is cleared or coalesced.
 pub fn trim_param() -> AutoParam {
     AutoParam::Plugin { slot: u8::MAX, param: "trim".into() }
 }
@@ -22,6 +21,24 @@ const PRESET_FORMAT: &str = "soundcraft-track-preset";
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        cmd!(
+            "mix.volume_trim",
+            "Enable Volume Trim",
+            [],
+            None,
+            "{tracks?, enabled: bool} — use the volume offset fader; exiting folds the lane under the exit policy",
+            has_selection,
+            volume_trim
+        ),
+        cmd!(
+            "mix.trim_coalesce",
+            "Trim Coalescing Policy",
+            [],
+            None,
+            "{policy: exit|pass|manual} — when this session folds volume trim into the ride",
+            super::always,
+            trim_policy
+        ),
         cmd!(
             "track.object",
             "Object / Bed",
@@ -788,7 +805,7 @@ fn write_rtp(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn trim_write(e: &mut Engine, p: &Value) -> Result<Value> {
-    let id = "track.trim_automation_write";
+    let id = super::TRIM_RANGE_WRITE;
     let tracks = tracks_required(e, id, p)?;
     let r = range_param(e, id, p)?;
     if r.is_empty() {
@@ -827,18 +844,107 @@ fn add_to_volume(tr: &mut Track, offset: &AutomationLane, offset_default: f32) {
     }
 }
 
+pub fn trim_policy_name(s: &Session) -> &'static str {
+    if s.edit.flag("mix.trim_coalesce=pass") {
+        "pass"
+    } else if s.edit.flag("mix.trim_coalesce=manual") {
+        "manual"
+    } else {
+        "exit"
+    }
+}
+
+fn trim_policy(e: &mut Engine, p: &Value) -> Result<Value> {
+    let Some(policy @ ("pass" | "manual" | "exit")) = str_param(p, "policy") else {
+        return Err(bad("mix.trim_coalesce", "expected exit, pass or manual"));
+    };
+    super::more_util::set_text(&mut e.session_mut().edit, "mix.trim_coalesce", Some(policy));
+    Ok(json!({"policy":policy}))
+}
+
+fn volume_trim(e: &mut Engine, p: &Value) -> Result<Value> {
+    let cmd = "mix.volume_trim";
+    let tracks = tracks_required(e, cmd, p)?;
+    let enabled = p.get("enabled").and_then(Value::as_bool).ok_or_else(|| bad(cmd, "enabled must be boolean"))?;
+    if enabled && tracks.iter().any(|id| !e.session().track(*id).is_some_and(soundcraft_model::supports_volume_trim)) {
+        return Err(bad(cmd, "volume trim requires an audio, aux or instrument track"));
+    }
+    let fold = !enabled && trim_policy_name(e.session()) == "exit";
+    if fold {
+        check_trim_fold(e, cmd, &tracks, true)?;
+    }
+    let s = e.session_mut();
+    for id in tracks {
+        let key = format!("{}{}", soundcraft_model::VOLUME_TRIM_PREFIX, id.0);
+        let leaving = !enabled && s.track(id).is_some_and(|t| soundcraft_model::volume_trim_enabled(s, t));
+        if leaving && let Some(t) = s.track_mut(id) {
+            if fold {
+                fold_trim(t);
+            }
+            // As at Stop, leave the next pass reading the ride until a grab.
+            if t.mixer.automation_mode == soundcraft_model::AutomationMode::Write {
+                t.mixer.automation_mode = soundcraft_model::AutomationMode::Latch;
+            }
+        }
+        s.edit.set_flag(&key, enabled);
+        if let Some(t) = s.track_mut(id)
+            && t.mixer.automation_mode == soundcraft_model::AutomationMode::Trim
+        {
+            t.mixer.automation_mode = soundcraft_model::AutomationMode::Read;
+        }
+    }
+    Ok(json!({"enabled":enabled}))
+}
+
+// Linear lanes reach their extrema at the union of their breakpoints.
+// Check every selected track before removing any offsets, before VCA gain.
+fn check_trim_fold(e: &Engine, cmd: &str, ids: &[soundcraft_model::TrackId], enabled_only: bool) -> Result<()> {
+    let s = e.session();
+    let (_, max, _) = AutoParam::Volume.range();
+    for id in ids {
+        let Some(t) = s.track(*id) else { continue };
+        if enabled_only && !soundcraft_model::volume_trim_enabled(s, t) {
+            continue;
+        }
+        let Some(trim) = t.lane(&trim_param()).filter(|l| !l.points.is_empty()) else { continue };
+        let base = t.lane(&AutoParam::Volume);
+        let fader = t.mixer.volume_db;
+        for p in trim.points.iter().chain(base.into_iter().flat_map(|l| &l.points)) {
+            let value = base.map_or(fader, |l| l.value_at(p.at, fader)) + trim.value_at(p.at, 0.0);
+            // The lane floor already represents silence. Only the upper limit loses audible gain.
+            if !value.is_finite() || value > max {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "Cannot combine Trim on {} at sample {}: the result is outside the volume lane range. Offset kept separate.",
+                        t.name, p.at
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fold_trim(tr: &mut Track) -> bool {
+    let Some(trim) = tr.lane(&trim_param()).cloned() else { return false };
+    if !trim.points.is_empty() {
+        add_to_volume(tr, &trim, 0.0);
+    }
+    tr.automation.retain(|l| l.param != trim_param());
+    !trim.points.is_empty()
+}
+
 fn coalesce_trim(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.coalesce_trim", p)?;
+    check_trim_fold(e, "track.coalesce_trim", &tracks, false)?;
     let s = e.session_mut();
     let mut n = 0;
     for t in &tracks {
         let Some(tr) = s.track_mut(*t) else { continue };
-        let Some(trim) = tr.lane(&trim_param()).cloned() else { continue };
-        if !trim.points.is_empty() {
-            add_to_volume(tr, &trim, 0.0);
+        if fold_trim(tr) {
             n += 1;
         }
-        tr.automation.retain(|l| l.param != trim_param());
     }
     Ok(json!({"tracks": n}))
 }

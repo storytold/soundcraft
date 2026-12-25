@@ -222,7 +222,7 @@ pub(crate) fn active_vca<'a>(s: &'a Session, t: &Track) -> Option<&'a Track> {
 
 /// Whether the fader of `t`, with its trim automation and its VCA master, is above silence anywhere in `range`.
 fn fader_opens(s: &Session, t: &Track, range: Range) -> bool {
-    ever_opens(&[volume_level(t), trim_level(t), active_vca(s, t).map_or(Level::Fixed(0.0), volume_level)], range)
+    ever_opens(&[crate::automation::track_volume_level(s, t), trim_level(t), active_vca(s, t).map_or(Level::Fixed(0.0), volume_level)], range)
 }
 
 /// Implicit solo: an aux is not muted when a soloed track feeds its input bus.

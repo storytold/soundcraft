@@ -852,7 +852,13 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut names: std::collections::BTreeMap<u64, u64> = Default::default();
     let rate = s.sample_rate.as_f64() / other.sample_rate.as_f64().max(1.0);
     for mut tr in picked {
+        // The switch belongs to the source ID. A missing switch would arm
+        // ordinary Write over the imported base ride on the next Play.
+        let trim = soundcraft_model::volume_trim_enabled(&other, &tr);
         let donor_id = std::mem::replace(&mut tr.id, TrackId(s.alloc()));
+        if trim {
+            s.edit.set_flag(&format!("{}{}", soundcraft_model::VOLUME_TRIM_PREFIX, tr.id.0), true);
+        }
         s.edit.values.extend(midi_settings_of_copy(&other.edit, donor_id, tr.id, rate));
         crate::record_safe::set(s, tr.id, crate::record_safe::is_on(&other, donor_id));
         tr.name = s.unique_track_name(&tr.name);

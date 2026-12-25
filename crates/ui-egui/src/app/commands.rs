@@ -10,6 +10,109 @@ fn stores_plugin_settings(id: &str) -> bool {
 }
 
 impl SoundApp {
+    pub(super) fn reset_trim_offset(&mut self, id: TrackId) {
+        if let Some(db) = self.volume_trim.get_mut(&id) {
+            *db = 0.0;
+            self.trim_entries.remove(&id);
+            self.trim_dirty = true;
+        }
+    }
+
+    /// Resolve the same track selection as the command, before it can remove a lane.
+    fn trim_targets(&self, id: &str, params: &Value) -> Result<Vec<TrackId>, String> {
+        let clear = id == "track.clear_trim_automation";
+        let fold = id == "track.coalesce_trim";
+        let lane_clear = id == "automation.clear" && matches!(params["param"].as_str(), None | Some("volume_trim" | "plugin:255:trim"));
+        let writer = soundcraft_engine::cmd::edits_trim_lane(id, params);
+        if !writer && !matches!(id, "mix.volume_trim" | "mix.automation_mode") && !clear && !fold && !lane_clear {
+            return Ok(Vec::new());
+        }
+        let mut tracks = soundcraft_engine::cmd::tracks_required(&self.engine, id, params).map_err(|e| e.to_string())?;
+        if id == "mix.automation_mode" {
+            tracks = tracks.into_iter().flat_map(|t| soundcraft_engine::cmd::grouped_ids(self.engine.session(), t, "automation_mode")).collect();
+        }
+        if clear || fold || lane_clear {
+            let range = lane_clear.then(|| soundcraft_engine::cmd::range_param(&self.engine, id, params)).transpose().map_err(|e| e.to_string())?;
+            let param = super::volume_trim_param();
+            tracks.retain(|id| {
+                self.engine.session().track(*id).and_then(|t| t.lane(&param)).is_some_and(|lane| {
+                    clear || lane.points.iter().any(|pt| range.is_none_or(|r| r.is_empty() || (r.start <= pt.at && pt.at < r.end)))
+                })
+            });
+        }
+        if tracks.iter().any(|t| {
+            if writer || clear || (lane_clear && params["param"].is_string()) {
+                self.trim_lane_owned(*t)
+            } else {
+                (id != "mix.automation_mode" || self.volume_trim.contains_key(t) || params["mode"] == "trim") && self.trim_locked(*t)
+            }
+        }) {
+            return Err(crate::localization::text("Finish the automation pass before changing this track").into());
+        }
+        Ok(tracks)
+    }
+
+    fn refresh_trim_after_command(&mut self, id: &str, targets: Vec<TrackId>) {
+        if matches!(id, "track.coalesce_trim" | "track.clear_trim_automation" | "automation.clear") {
+            for &track in &targets {
+                self.reset_trim_offset(track);
+            }
+        }
+        if matches!(
+            id,
+            "mix.volume_trim" | "mix.automation_mode" | "edit.undo" | "edit.redo" | "track.delete" | "track.duplicate" | "file.import_session_data"
+        ) {
+            if matches!(id, "edit.undo" | "edit.redo" | "track.delete") {
+                // Undo can rewind the allocator. Retire missing participants now,
+                // before a new track can claim their IDs on the next command.
+                let s = self.engine.session();
+                let alive = |id: TrackId| s.track(id).is_some();
+                let pass = &mut self.write_pass;
+                pass.writing.retain(|(id, _), _| alive(*id));
+                pass.began.retain(|(id, _), _| alive(*id));
+                pass.levels.retain(|(id, _), _| alive(*id));
+                pass.returning.retain(|((id, _), _, _)| alive(*id));
+                pass.send_gens.retain(|(id, _), _| alive(*id));
+                pass.restored_trim.retain(|id| alive(*id));
+                pass.parked.retain(|(id, _, _), _| alive(*id));
+                self.touched.retain(|id| alive(*id));
+                self.touched_sends.retain(|(id, _)| alive(*id));
+                if matches!(self.gesture, Some(crate::Gesture::Fader { track, .. } | crate::Gesture::SendFader { track, .. }) if !alive(track)) {
+                    self.gesture = None;
+                }
+            }
+            if matches!(id, "edit.undo" | "edit.redo") {
+                // History has restored the saved curves. A previous Latch grab,
+                // return glide or pending fold must not write into that snapshot.
+                let pass = &mut self.write_pass;
+                if self.engine.transport.playing {
+                    pass.restored_trim.extend(pass.began.keys().filter(|(_, p)| p == "volume_trim").map(|(id, _)| *id));
+                }
+                pass.writing.retain(|(_, p), _| p != "volume_trim");
+                pass.began.retain(|(_, p), _| p != "volume_trim");
+                pass.returning.retain(|((_, p), _, _)| p != "volume_trim");
+                self.touched.retain(|t| !self.volume_trim.contains_key(t));
+                self.cancel_trim_audition();
+                if matches!(self.gesture, Some(crate::Gesture::Fader { track, .. }) if self.volume_trim.contains_key(&track)) {
+                    self.gesture = None;
+                }
+                self.trim_entries.clear();
+                self.volume_trim.values_mut().for_each(|db| *db = 0.0);
+            }
+            let old: super::HashSet<_> = self.volume_trim.keys().copied().collect();
+            self.reset_trim_pass();
+            for track in targets {
+                if id == "mix.automation_mode" {
+                    self.trim_entries.remove(&track);
+                }
+                if old.contains(&track) != self.volume_trim.contains_key(&track) {
+                    self.touched.remove(&track);
+                }
+            }
+            self.trim_dirty = true;
+        }
+    }
+
     /// Say on the status line, and through its live region, how many clips a move or copy
     /// placed, so a drop away from focus is heard, and how much automation didn't come along.
     fn announce_clip_move(&mut self, v: &Value) {
@@ -363,9 +466,11 @@ impl SoundApp {
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         #[cfg(any(unix, windows))]
         let sources_before = self.engine.session().sources.len();
+        let trim_targets = self.trim_targets(id, &params).inspect_err(|message| self.ui.say(message.clone()))?;
         match self.engine.execute(id, &params) {
             Ok(mut v) => {
                 self.hand_off_audition(id, &mut v);
+                self.refresh_trim_after_command(id, trim_targets);
                 self.dialogs.session_changed(self.engine.session());
                 self.note_fingering(id, &params, &v);
                 if let Some((target, before)) = pre_fader_before {

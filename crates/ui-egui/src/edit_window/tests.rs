@@ -29,7 +29,7 @@ fn lane_line(s: &Session, track: soundcraft_model::TrackId, param: &AutoParam) -
     let lane = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0));
     let h = Harness::builder()
         .with_context_setup(|ctx| crate::fonts::install(ctx, true))
-        .build_ui(|ui| super::draw_automation(ui.painter(), s, s.track(track).unwrap(), param, lane, lane));
+        .build_ui(|ui| super::draw_automation(ui.painter(), s, s.track(track).unwrap(), param, lane, lane, false));
     let lines = h.output().shapes.iter().filter_map(|x| if let egui::Shape::Path(line) = &x.shape { Some(&line.points) } else { None });
     let heights: Vec<f32> = lines.flatten().map(|p| p.y).collect();
     assert!(heights.iter().all(|y| *y == heights[0]), "{param:?}: {heights:?}");
@@ -8757,4 +8757,33 @@ fn undo_while_a_tempo_change_is_held_ends_the_drag() {
     h.step();
     assert_eq!(tempos(&h.state().engine), before, "the drag is over");
     assert!(!h.state().ui.status.contains("tempo_move"), "{}", h.state().ui.status);
+}
+
+#[test]
+fn trim_breakpoint_drag_during_a_live_pass_preserves_the_point() {
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let id = e.session().track_by_name("Kick").unwrap().id;
+    let param = crate::app::volume_trim_param();
+    e.execute("edit.tool", &json!({"tool":"grabber"})).unwrap();
+    e.execute("mix.automation_mode", &json!({"track":id.0,"mode":"write"})).unwrap();
+    e.execute("mix.volume_trim", &json!({"track":id.0,"enabled":true})).unwrap();
+    e.execute("track.view", &json!({"track":id.0,"view":"plugin:255:trim"})).unwrap();
+    let mut h = harness_with(e);
+    let tl = timeline(&h);
+    let at = sample_at(h.state().engine.session(), tl, tl.min.x + 400.0);
+    h.state_mut().run("automation.set_point", json!({"track":id.0,"param":"volume_trim","at":at,"value":-18.0})).unwrap();
+    h.state_mut().run("transport.locate", json!({"at":0})).unwrap();
+    h.state_mut().run("transport.play", json!({})).unwrap();
+    h.run_steps(5);
+    assert!(h.state().trim_writing(id));
+    let s = h.state().engine.session_arc();
+    let track = s.track(id).unwrap();
+    let i = h.state().edit_layout.rows.iter().position(|(t, _)| *t == id.0).unwrap();
+    let tl = timeline(&h);
+    let lane = lane_rect(&s, track, row(&h, i), tl);
+    let (lo, hi) = super::automation::lane_range(track, &param);
+    let grab = pos2(x_of(&s, tl, at), lane.max.y - 4.0 - (-18.0 - lo) / (hi - lo) * (lane.height() - 8.0));
+    drag(&mut h, grab, grab + vec2(60.0, 0.0));
+    assert!(h.state().ui.status.contains("Finish the automation pass"), "{}", h.state().ui.status);
+    assert!(h.state().engine.session().track(id).unwrap().lane(&param).unwrap().points.iter().any(|p| p.at == at && p.value == -18.0));
 }

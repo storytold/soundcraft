@@ -365,22 +365,18 @@ fn view_selector(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, ins
             _ => t.text_dim,
         };
         let mode_name = crate::localized_format!("Automation mode for {}", track.name);
+        let trim = app.volume_trim_active(track).then(|| crate::mix_window::trim_label(mode, true));
         let aresp = header_selector(
             ui,
             at(17.0 + inset, 39.0, 105.0 - inset, 17.0),
             ui.scope_id().with(("auto_mode", id.0)),
-            crate::localization::text(mode.label()),
+            trim.as_deref().unwrap_or_else(|| crate::localization::text(mode.label())),
             col,
             true,
             &mode_name,
         );
-        egui::Popup::menu(&aresp).show(|ui| {
-            for m in soundcraft_model::AutomationMode::ALL {
-                if ui.selectable_label(m == mode, crate::localization::text(m.label())).clicked() {
-                    let _ = app.run("mix.automation_mode", json!({"track": id.0, "mode": m.label()}));
-                }
-            }
-        });
+        crate::mix_window::trim_outline(app, ui, aresp.rect, track);
+        egui::Popup::menu(&aresp).show(|ui| crate::mix_window::automation_menu(app, ui, track));
     }
 }
 
@@ -436,10 +432,11 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: 
             _ => t.text_dim,
         };
         let mode_name = crate::localized_format!("Automation mode for {}", track.name);
-        let shown = crate::localization::text(mode.label());
+        let trim = app.volume_trim_active(track).then(|| crate::mix_window::trim_label(mode, true));
+        let shown = trim.as_deref().unwrap_or_else(|| crate::localization::text(mode.label()));
         let key = at(63.0, 57.0, 59.0, 17.0);
         let aresp = header_selector_frame(ui, key, ui.scope_id().with(("auto_mode", id.0)), shown, true, &mode_name);
-        if mode == soundcraft_model::AutomationMode::TouchLatch {
+        if trim.is_none() && mode == soundcraft_model::AutomationMode::TouchLatch {
             // Too long for the key: the Mix window's short form, with the whole name on hover and
             // for screen readers.
             header_selector_text(ui, key, crate::localization::text("t/l"), col, true);
@@ -447,13 +444,8 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: 
         } else {
             header_selector_text(ui, key, shown, col, true);
         }
-        egui::Popup::menu(&aresp).show(|ui| {
-            for m in soundcraft_model::AutomationMode::ALL {
-                if ui.selectable_label(m == mode, crate::localization::text(m.label())).clicked() {
-                    let _ = app.run("mix.automation_mode", json!({"track": id.0, "mode": m.label()}));
-                }
-            }
-        });
+        crate::mix_window::trim_outline(app, ui, aresp.rect, track);
+        egui::Popup::menu(&aresp).show(|ui| crate::mix_window::automation_menu(app, ui, track));
     }
 }
 
@@ -879,14 +871,20 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         let vol_row = Rect::from_x_y_ranges(vr.x_range(), vr.min.y + 1.5..=vr.min.y + 14.0).shrink2(vec2(1.5, 0.0));
         let pan_row = Rect::from_x_y_ranges(vr.x_range(), vr.min.y + 15.0..=vr.max.y - 1.5).shrink2(vec2(1.5, 0.0));
         let display_db = crate::mix_window::mixer_display_volume_db(app, track, id);
-        let vol_text = crate::widgets::db_text(display_db);
+        let trimming = app.volume_trim_active(track);
+        let vol_text = if trimming { format!("Δ {}", crate::widgets::db_text(display_db)) } else { crate::widgets::db_text(display_db) };
+        let vol_name = if trimming { crate::localized_format!("{} trim level", track.name) } else { format!("{} volume", track.name) };
         let vol = readout_button(
             &ui,
             vol_row,
             ui.scope_id().with(("vol", id.0)),
-            &format!("{} volume", track.name),
+            &vol_name,
             &vol_text,
-            "Volume: click for a fader, Alt-click for 0 dB",
+            if trimming {
+                crate::localization::text("Trim: click for the offset fader. Use Mix for numeric entry or reset.")
+            } else {
+                "Volume: click for a fader, Alt-click for 0 dB"
+            },
         );
         let pan_resp = pannable.then(|| {
             readout_button(
@@ -899,7 +897,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             )
         });
         let alt = ui.input(|i| i.modifiers.alt);
-        if vol.clicked() && alt && (display_db.abs() > f32::EPSILON || m.volume_db.abs() > f32::EPSILON) {
+        if vol.clicked() && alt && !trimming && (display_db.abs() > f32::EPSILON || m.volume_db.abs() > f32::EPSILON) {
             crate::mix_window::commit_volume(app, id, 0.0);
         }
         if let Some(resp) = &pan_resp
@@ -1028,26 +1026,34 @@ fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     let db = crate::mix_window::mixer_display_volume_db(app, track, id);
     let (well, _) = ui.allocate_exact_size(vec2(56.0, 16.0), Sense::hover());
     crate::widgets::inset(ui.painter(), well, t.counter_bg);
-    let readout_id = ui.scope_id().with(("io-vol", id.0));
-    let (_, typed) = crate::mix_window::editable_readout(
-        ui,
-        well,
-        readout_id,
-        crate::mix_window::Readout {
-            name: &crate::localized_format!("{} volume", track.name),
-            display: &crate::widgets::db_text(db),
-            edit_initial: &format!("{db:.1}"),
-            parse: crate::mix_window::parse_db,
-            reset: 0.0,
-        },
-    );
-    if let Some(db) = typed {
-        crate::mix_window::commit_volume(app, id, db);
+    let trimming = app.volume_trim_active(track);
+    if trimming {
+        crate::mix_window::trim_readout(app, track, ui, well, db);
+    } else {
+        let readout_id = ui.scope_id().with(("io-vol", id.0));
+        let (_, typed) = crate::mix_window::editable_readout(
+            ui,
+            well,
+            readout_id,
+            crate::mix_window::Readout {
+                name: &crate::localized_format!("{} volume", track.name),
+                display: &crate::widgets::db_text(db),
+                edit_initial: &format!("{db:.1}"),
+                parse: crate::mix_window::parse_db,
+                reset: 0.0,
+            },
+        );
+        if let Some(db) = typed {
+            crate::mix_window::commit_volume(app, id, db);
+        }
     }
     ui.add_space(4.0);
     // ponytail: the fader is drawn, not focusable, so the keyboard sets the volume in the readout above it. Upgrade: arrow keys in `widgets::fader`.
     let (slot, _) = ui.allocate_exact_size(vec2(56.0, 170.0), Sense::hover());
-    if let Some(moved) = crate::widgets::fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name)) {
+    if let Some(moved) =
+        crate::widgets::volume_fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name), app.trim_lit(track))
+        && (!trimming || ui.input(|i| i.pointer.primary_down()))
+    {
         crate::mix_window::move_track_fader(app, id, db, moved);
     }
 }

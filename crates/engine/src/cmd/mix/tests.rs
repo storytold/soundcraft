@@ -3443,6 +3443,73 @@ fn live_toggles_can_leave_mix_groups_out() {
 }
 
 #[test]
+fn trim_points_offset_a_ride_and_coalescing_preserves_audio() {
+    let (mut e, t) = tone_session(&[(0, -10.0), (3500, -6.0), (8192, -8.0)]);
+    e.execute("track.view", &json!({"tracks":[t.0],"view":"plugin:255:trim"})).unwrap();
+    assert_eq!(soundcraft_model::parse_auto_param(&e.session().track(t).unwrap().view), Some(crate::cmd::trim_param()));
+    let before = rendered(e.session());
+    for (at, value) in [(0, 2.0), (4096, 2.0), (6144, -1.0), (8192, -1.0)] {
+        e.execute("automation.set_point", &json!({"track":t.0, "param":"volume_trim", "at":at, "value":value})).unwrap();
+    }
+    let trimmed = rendered(e.session());
+    assert!((rms_db(&before[..4096], &trimmed[..4096]) - 2.0).abs() < 0.02);
+    assert!((rms_db(&before[6144..], &trimmed[6144..]) + 1.0).abs() < 0.02);
+    let tr = e.session().track(t).unwrap();
+    assert_eq!(tr.lane(&AutoParam::Volume).unwrap().value_at(3500, 0.0), -6.0);
+    e.execute("track.coalesce_trim", &json!({"tracks":[t.0]})).unwrap();
+    let after = rendered(e.session());
+    assert!(e.session().track(t).unwrap().lane(&crate::cmd::trim_param()).is_none());
+    assert!(after.iter().zip(&trimmed).all(|(a, b)| (a - b).abs() < 1e-5));
+    e.undo();
+    e.execute("automation.clear", &json!({"track":t.0,"param":"volume_trim","start":0,"end":8193})).unwrap();
+    assert_eq!(before, rendered(e.session()));
+}
+
+#[test]
+fn automation_off_ignores_trim_in_the_rendered_mix() {
+    let (mut e, id) = tone_session(&[(0, -10.0)]);
+    e.execute("mix.automation_mode", &json!({"track":id.0,"mode":"off"})).unwrap();
+    let dry = rendered(e.session());
+    e.execute("automation.set_point", &json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+    assert!(rms_db(&dry, &rendered(e.session())).abs() < 0.01);
+}
+
+#[test]
+fn write_trim_renders_the_original_ride_and_exits_in_one_edit() {
+    let (mut e, id) = tone_session(&[(0, -10.0), (4096, -6.0), (8192, -9.0)]);
+    let base = rendered(e.session());
+    e.execute("mix.automation_mode", &json!({"track":id.0,"mode":"write"})).unwrap();
+    e.execute("mix.volume_trim", &json!({"track":id.0,"enabled":true})).unwrap();
+    e.execute("automation.set_point", &json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+    assert_eq!(crate::inspect::track(&e, id).unwrap()["volume_trim_enabled"], true);
+    assert_eq!(crate::inspect::session(&e, false)["trim_coalesce"], "exit");
+    let ride = rendered(e.session());
+    assert!((rms_db(&base, &ride) - 3.0).abs() < 0.01);
+    e.execute("mix.volume_trim", &json!({"track":id.0,"enabled":false})).unwrap();
+    assert!(rendered(e.session()).iter().zip(&ride).all(|(a, b)| (a - b).abs() < 1e-6));
+    assert!(e.session().track(id).unwrap().lane(&crate::cmd::trim_param()).is_none());
+    assert!(e.undo());
+    assert_eq!(crate::inspect::track(&e, id).unwrap()["volume_trim_enabled"], true);
+    assert_eq!(rendered(e.session()), ride);
+}
+
+#[test]
+fn trim_vca_attenuation_does_not_make_a_clipped_fold_safe() {
+    let max = soundcraft_model::AutoParam::Volume.range().1;
+    let (mut e, id) = tone_session(&[(0, 0.0), (4096, max), (8192, 0.0)]);
+    e.execute("track.new", &json!({"name":"Control","kind":"vca"})).unwrap();
+    let v = e.session().track_by_name("Control").unwrap().id;
+    e.session_mut().track_mut(id).unwrap().mixer.vca = Some(v.0);
+    e.session_mut().track_mut(v).unwrap().mixer.volume_db = -10.0;
+    e.execute("mix.volume_trim", &json!({"track":id.0,"enabled":true})).unwrap();
+    e.execute("automation.set_point", &json!({"track":id.0,"param":"volume_trim","at":0,"value":3.0})).unwrap();
+    let before = rendered(e.session());
+    assert!(e.execute("mix.volume_trim", &json!({"track":id.0,"enabled":false})).is_err());
+    assert_eq!(rendered(e.session()), before);
+    assert!(e.session().track(id).unwrap().lane(&crate::cmd::trim_param()).is_some());
+}
+
+#[test]
 fn remove_point_takes_a_plugin_parameter_by_name_like_the_other_lane_commands() {
     let mut e = Engine::default();
     e.execute("track.new", &json!({})).unwrap();
@@ -3470,4 +3537,18 @@ fn remove_point_preserves_legacy_lanes_when_another_track_cannot_resolve() {
     let removed = e.execute("automation.remove_point", &json!({"track": a.0, "param": "plugin:a:LegacyParam", "at": 10})).unwrap();
     assert_eq!(removed["removed"], 1);
     assert_eq!(e.session().track(a).and_then(|tr| tr.lane(&stored)).map(|l| l.points.len()), Some(0));
+}
+
+#[test]
+fn trim_fold_down_to_silence_preserves_rendered_audio() {
+    for command in ["mix.volume_trim", "track.coalesce_trim"] {
+        let (mut e, id) = tone_session(&[(0, -10.0), (4096, -144.0), (8192, -10.0)]);
+        e.execute("mix.volume_trim", &json!({"track":id.0,"enabled":true})).unwrap();
+        e.execute("automation.set_point", &json!({"track":id.0,"param":"volume_trim","at":0,"value":-2.0})).unwrap();
+        let before = rendered(e.session());
+        e.execute(command, &json!({"track":id.0,"enabled":false})).unwrap();
+        let after = rendered(e.session());
+        assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() < 0.00025));
+        assert!(e.session().track(id).unwrap().lane(&crate::cmd::trim_param()).is_none());
+    }
 }

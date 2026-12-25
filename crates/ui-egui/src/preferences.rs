@@ -179,9 +179,36 @@ impl PreferencesPage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TrimCoalesce {
+    Pass,
+    #[default]
+    Exit,
+    Manual,
+}
+
+impl TrimCoalesce {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Manual => "manual",
+            Self::Exit => "exit",
+        }
+    }
+    fn current(app: &SoundApp) -> Self {
+        match soundcraft_engine::cmd::trim_policy_name(app.engine.session()) {
+            "pass" => Self::Pass,
+            "manual" => Self::Manual,
+            _ => Self::Exit,
+        }
+    }
+}
+
 /// Values edited in the window before the user applies or cancels them.
 #[derive(Debug, Clone, Copy)]
 struct PreferencesDraft {
+    coalesce: TrimCoalesce,
+    coalesce_edited: bool,
     theme: ThemeMode,
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
@@ -193,9 +220,11 @@ struct PreferencesDraft {
 }
 
 impl PreferencesDraft {
-    /// Starts a clean draft from the current live, per-machine settings.
+    /// Start with the session’s trim policy and the live per-machine settings.
     fn from_live(app: &SoundApp) -> Self {
         Self {
+            coalesce: TrimCoalesce::current(app),
+            coalesce_edited: false,
             theme: app.ui.theme,
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
@@ -209,6 +238,9 @@ impl PreferencesDraft {
 
     /// Pulls in scripted setting changes while retaining fields edited in this window.
     fn sync_unedited_from_live(&mut self, app: &SoundApp) {
+        if !self.coalesce_edited {
+            self.coalesce = TrimCoalesce::current(app);
+        }
         if !self.theme_edited {
             self.theme = app.ui.theme;
         }
@@ -241,6 +273,12 @@ pub struct PreferencesState {
 }
 
 impl PreferencesState {
+    pub(crate) fn forget_session_policy(&mut self) {
+        if let Some(draft) = &mut self.draft {
+            draft.coalesce_edited = false;
+        }
+    }
+
     /// Drops unapplied values and search text when the window is closed by any route.
     pub(crate) fn discard_draft(&mut self) {
         self.draft = None;
@@ -282,8 +320,9 @@ impl Control {
     }
 
     /// Only settings with working behaviour have a description.
-    const fn description(self) -> Option<&'static str> {
+    fn description(self) -> Option<&'static str> {
         match self {
+            Self::Radios("Coalesce Trim Automation", _) => Some("Choose when to combine volume trim with the original ride in this session."),
             Self::Theme => Some("Choose the app's light or dark appearance, or follow the system setting."),
             Self::ReduceVisualEffects => Some("Reduce optional animation and decoration during playback or all the time."),
             Self::UndoLevels => Some("Set how many recent edits can be undone."),
@@ -292,7 +331,7 @@ impl Control {
         }
     }
 
-    const fn visible(self, show_unavailable: bool) -> bool {
+    fn visible(self, show_unavailable: bool) -> bool {
         show_unavailable || self.description().is_some()
     }
 
@@ -931,6 +970,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             app.preferences.search = search;
         }
         Some(Action::Apply) => {
+            if draft.coalesce != TrimCoalesce::current(app) {
+                let _ = app.run("mix.trim_coalesce", json!({"policy":draft.coalesce.id()}));
+            }
             let _ = app.run("ui.theme", json!({"mode": draft.theme.id()}));
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
@@ -1227,6 +1269,14 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
         Control::Button(text) => {
             ui.add_enabled(false, egui::Button::new(label(text)))
                 .on_disabled_hover_text(crate::localization::text("This preference is not available yet."));
+        }
+        Control::Radios(text @ "Coalesce Trim Automation", values) => {
+            ui.label(label(text));
+            ui.indent(id, |ui| {
+                for (choice, caption) in [TrimCoalesce::Pass, TrimCoalesce::Exit, TrimCoalesce::Manual].into_iter().zip(values) {
+                    draft.coalesce_edited |= ui.radio_value(&mut draft.coalesce, choice, crate::localization::text(caption)).changed();
+                }
+            });
         }
         Control::Radios(text, values) => {
             ui.add_enabled_ui(false, |ui| {
@@ -1782,6 +1832,35 @@ mod tests {
     }
 
     /// Choosing 0 dB for Sends Default to applies on OK and is discarded on Cancel (#1423).
+    #[test]
+    fn trim_policy_draft_does_not_follow_a_new_session() {
+        let mut h = preferences_harness(egui::vec2(1280.0, 1000.0));
+        h.state_mut().ui.preferences_page = PreferencesPage::Mixing;
+        h.run_steps(4);
+        h.get_by_label("Manually").click();
+        h.run_steps(2);
+        h.state_mut().run("session.new", serde_json::json!({})).unwrap();
+        h.run_steps(3);
+        h.get_by_label("OK").click();
+        h.run_steps(2);
+        assert_eq!(soundcraft_engine::cmd::trim_policy_name(h.state().engine.session()), "exit");
+    }
+
+    #[test]
+    fn trim_policy_is_available_in_mixing_and_applies_only_on_ok() {
+        for (button, expected) in [("OK", "manual"), ("Cancel", "exit")] {
+            let mut h = preferences_harness(egui::vec2(1280.0, 1000.0));
+            h.state_mut().ui.preferences_page = PreferencesPage::Mixing;
+            h.run_steps(4);
+            h.get_by_label("Manually").click();
+            h.run_steps(2);
+            assert_eq!(soundcraft_engine::cmd::trim_policy_name(h.state().engine.session()), "exit");
+            h.get_by_label(button).click();
+            h.run_steps(2);
+            assert_eq!(soundcraft_engine::cmd::trim_policy_name(h.state().engine.session()), expected);
+        }
+    }
+
     #[test]
     fn sends_default_choice_applies_on_ok_and_not_on_cancel() {
         for (button, expected) in [("OK", SendsDefault::Unity), ("Cancel", SendsDefault::NegativeInfinity)] {

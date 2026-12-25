@@ -76,12 +76,12 @@ impl Level<'_> {
     }
 }
 
-/// What the faders that act on a strip, its own and its VCA master's, left its level at when a block ended.
+/// What the faders that act on a strip, its own, its trim and its VCA master's, left its level at when a block ended.
 #[derive(Clone, Copy)]
 pub(crate) struct FaderEnd {
     /// The level of each in dB. `None` while automation drives it.
-    set: [Option<f32>; 2],
-    /// The level of both together on the frame after the block, had nobody moved them.
+    set: [Option<f32>; 3],
+    /// The combined level on the frame after the block, had nobody moved them.
     next: f32,
 }
 
@@ -89,7 +89,7 @@ pub(crate) struct FaderEnd {
 /// previous block (a fader drag during playback), the level doesn't step at the block boundary: it goes on from what the
 /// faders stood at before the move, linearly in dB, and is back at the faders at the end of this one. A fresh strip
 /// (every offline bounce) has no previous level and renders as before.
-pub(crate) fn fader_ramp(before: &mut Option<FaderEnd>, faders: [Level<'_>; 2], clock: Clock, frames: usize) -> Level<'static> {
+pub(crate) fn fader_ramp(before: &mut Option<FaderEnd>, faders: [Level<'_>; 3], clock: Clock, frames: usize) -> Level<'static> {
     // An empty block renders nothing, so it must not consume a pending ramp.
     let Some(last) = frames.checked_sub(1) else { return Level::Fixed(0.0) };
     let db = |frame: usize| faders.iter().map(|l| l.at(frame, clock.at(frame))).sum::<f32>();
@@ -113,12 +113,24 @@ pub(crate) fn volume_level(t: &Track) -> Level<'_> {
     Level::Fixed(t.mixer.volume_db)
 }
 
+/// In Write Trim only the offset is replaced. Offline rendering must read the
+/// underlying ride just like the player, including when the session opens in Write.
+pub(crate) fn track_volume_level<'a>(s: &Session, t: &'a Track) -> Level<'a> {
+    if t.mixer.automation_mode == soundcraft_model::AutomationMode::Write
+        && soundcraft_model::volume_trim_enabled(s, t)
+        && let Some(lane) = t.lane(&AutoParam::Volume).filter(|l| !l.points.is_empty())
+    {
+        return Level::Lane(lane, t.mixer.volume_db);
+    }
+    volume_level(t)
+}
+
 /// A track's trim automation: an offset on top of its volume.
 pub(crate) fn trim_level(t: &Track) -> Level<'_> {
     t.automation
         .iter()
         .find(|l| matches!(&l.param, AutoParam::Plugin { slot: u8::MAX, param } if param == "trim"))
-        .filter(|l| !l.points.is_empty())
+        .filter(|l| t.mixer.automation_mode.reads() && !l.points.is_empty())
         .map_or(Level::Fixed(0.0), |l| Level::Lane(l, 0.0))
 }
 

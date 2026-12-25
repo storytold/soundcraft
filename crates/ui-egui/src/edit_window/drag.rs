@@ -198,6 +198,13 @@ fn follow_pointer(app: &mut SoundApp, ctx: &egui::Context, p: Pos2, held: bool) 
         return;
     }
     let inside = pos2(p.x.max(tl.min.x).min(tl.max.x), p.y.max(tl.min.y).min(tl.max.y));
+    if let Some(Gesture::Breakpoint { track, param, .. }) = &app.gesture
+        && *param == crate::app::volume_trim_param()
+        && app.trim_lane_owned(*track)
+    {
+        app.ui.say(crate::localization::text("Finish the automation pass before changing this track").into());
+        return;
+    }
     let rows = &app.edit_layout.rows;
     let to_track = track_under(rows, tl, p);
     let mut invalid_fade = false;
@@ -365,6 +372,10 @@ fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
         Some(Gesture::MidiClip { track, from, to }) => new_midi_clip(app, s, track, from, to),
         Some(Gesture::Pencil { track, points }) => {
             if let Some(param) = s.track(track).and_then(|t| soundcraft_model::parse_auto_param(&t.view)) {
+                if param == crate::app::volume_trim_param() && app.trim_lane_owned(track) {
+                    app.ui.say(crate::localization::text("Finish the automation pass before changing this track").into());
+                    return;
+                }
                 write_stroke(app, track, &automation_id(&param), &points);
             }
         }

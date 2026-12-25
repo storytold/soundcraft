@@ -6776,3 +6776,21 @@ fn a_master_made_inactive_shows_no_level_and_no_gain_reduction() {
     s.track_mut(master).unwrap().inactive = true;
     assert_eq!(shown(&s), (0.0, 0.0));
 }
+
+#[test]
+fn trim_live_fader_ramps_across_the_block() {
+    let (mut s, id, _) = session_under(TrackKind::Vca);
+    let param = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
+    s.edit.set_flag(&format!("{}{}", soundcraft_model::VOLUME_TRIM_PREFIX, id.0), true);
+    s.track_mut(id).unwrap().lane_mut(&param).set_point(0, 0.0);
+    let mut mixer = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0; 512]; 2];
+    mixer.render(&s, 0, 512, &mut out);
+    let before = out[0][511];
+    assert!(before > 0.01);
+    s.track_mut(id).unwrap().lane_mut(&param).set_point(0, -12.0);
+    mixer.render(&s, 512, 512, &mut out);
+    assert!((out[0][0] - before).abs() < 1e-5);
+    assert!((out[0][511] / before - 10f32.powf(-12.0 / 20.0)).abs() < 1e-4);
+    assert!(out[0].windows(2).all(|w| w[0] >= w[1]));
+}

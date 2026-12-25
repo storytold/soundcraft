@@ -417,6 +417,8 @@ impl MeterDisplay {
 /// pass wrote it, to step or glide back to, and the levels the pass started with.
 #[derive(Default)]
 pub(crate) struct WritePass {
+    /// A restored Trim lane reads its saved curve until the next grab or pass.
+    pub(crate) restored_trim: std::collections::HashSet<TrackId>,
     /// Lanes being written now, by track and lane id, with the curve they had before.
     pub(crate) writing: std::collections::HashMap<(TrackId, String), soundcraft_model::AutomationLane>,
     /// Each track's fader and send levels when the pass started: what a lane with no points played.
@@ -705,6 +707,11 @@ pub struct SoundApp {
     /// Tracks whose static fader value should remain visible while stopped. Playback clears
     /// these so Read automation takes control again.
     pub(crate) stopped_volume_overrides: HashSet<TrackId>,
+    /// Tracks armed for relative rides, with the held offset in dB.
+    pub(crate) volume_trim: HashMap<TrackId, f32>,
+    trim_dirty: bool,
+    /// Numeric entries wait for a write tick even when no pointer is held.
+    pub(crate) trim_entries: HashSet<TrackId>,
     pub edit_layout: edit_window::EditLayout,
     pub midi: midi_editor::MidiEditorState,
     pub ops: ops_windows::OpsState,

@@ -544,6 +544,10 @@ pub fn fader_slot(r: Rect) -> Rect {
 /// A fader: returns the new dB value when dragged. `db` in -144..12. `name` is its accessible
 /// name; it must be unique enough that a label query picks one strip's control.
 pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<f32> {
+    volume_fader(ui, r, db, id, name, false)
+}
+
+pub(crate) fn volume_fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str, trim: bool) -> Option<f32> {
     let t = Tokens::current();
     let resp = ui.interact(r, id, Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(db), name));
@@ -570,6 +574,7 @@ pub fn fader(ui: &mut Ui, r: Rect, db: f32, id: egui::Id, name: &str) -> Option<
     let g = Color32::from_gray;
     p.rect_filled(cap, 3.0, g(34));
     let face = cap.shrink(1.0);
+    let g = |v: u8| if trim && v > 40 { t.meter_yellow.gamma_multiply(f32::from(v) / 210.0) } else { Color32::from_gray(v) };
     rounded_vgradient(p, face, 2.0, g(236), g(104));
     vgradient(p, Rect::from_x_y_ranges(face.x_range(), y + 1.0..=face.max.y - 2.0), g(214), g(150));
     p.hline(face.min.x + 2.0..=face.max.x - 2.0, face.min.y + 1.5, Stroke::new(1.0, Color32::from_white_alpha(110)));

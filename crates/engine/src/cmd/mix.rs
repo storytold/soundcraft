@@ -237,7 +237,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Automation Breakpoint",
             [],
             None,
-            "{track?, param: volume|pan|pan2 (a stereo track's right panner)|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, at, value, from?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
+            "{track?, param: volume|volume_trim|pan|pan2 (a stereo track's right panner)|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, at, value, from?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
             has_selection,
             set_point
         ),
@@ -247,7 +247,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Write Automation",
             [],
             None,
-            "{track?, param: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?, value}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
+            "{track?, param: volume|volume_trim|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?, value}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
             has_selection,
             write_range
         ),
@@ -256,7 +256,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clear Automation",
             [],
             None,
-            "{track?, param?: volume|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
+            "{track?, param?: volume|volume_trim|pan|mute|send_a_level|plugin:a:<id or name>|plugin:instrument:<id or name>, start?, end?}. Plugin keys: id, number, or name (case-insensitive; ids win), at most 200 characters. A known plugin stores the id. An empty slot, or a plugin whose parameters aren't known here (not installed), keeps the key as given (case and inner spacing kept).",
             has_selection,
             clear_lane
         ),
@@ -409,7 +409,7 @@ pub(crate) fn attributes_param(p: &Value, cmd: &str) -> Result<Option<Vec<String
 }
 
 /// `t` plus the members of its active mix groups that share `attr`.
-fn grouped_ids(s: &Session, t: TrackId, attr: &str) -> Vec<TrackId> {
+pub fn grouped_ids(s: &Session, t: TrackId, attr: &str) -> Vec<TrackId> {
     let mut ids = vec![t];
     for g in &s.groups {
         if g.active && g.mix && g.members.contains(&t) && g.attributes.iter().any(|a| a == attr) {
@@ -2190,7 +2190,22 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"send": out}))
 }
 
+/// Range writers that are available to scripts alongside interactive edits.
+pub const AUTOMATION_RANGE_WRITE: &str = "automation.write_range";
+pub const TRIM_RANGE_WRITE: &str = "track.trim_automation_write";
+
+/// Does the command edit the reserved offset lane? Use the same lane parser
+/// as the writer so the named and plugin-slot forms have identical ownership.
+pub fn edits_trim_lane(cmd: &str, p: &Value) -> bool {
+    cmd == TRIM_RANGE_WRITE
+        || (matches!(cmd, "automation.set_point" | "automation.remove_point" | AUTOMATION_RANGE_WRITE)
+            && parsed_lane(p, cmd).is_ok_and(|lane| lane == super::trim_param()))
+}
+
 fn parsed_lane(p: &Value, cmd: &str) -> Result<AutoParam> {
+    if str_param(p, "param") == Some("volume_trim") {
+        return Ok(super::trim_param());
+    }
     str_param(p, "param")
         .map_or(Ok(AutoParam::Volume), |s| soundcraft_model::parse_auto_param(s).ok_or_else(|| bad(cmd, format!("unknown automation param `{s}`"))))
 }
@@ -2230,6 +2245,9 @@ pub(super) fn stored_view(tr: &soundcraft_model::Track, view: &str, cmd: &str) -
         Err(_) if tr.lane(&param).is_some() => param,
         resolved => resolved?,
     };
+    if lane == super::trim_param() {
+        return Ok("plugin:255:trim".into());
+    }
     Ok(match lane {
         AutoParam::Plugin { slot: soundcraft_model::INSTRUMENT_AUTO_SLOT, param } => format!("plugin:instrument:{param}"),
         AutoParam::Plugin { slot, param } => format!("plugin:{}:{param}", char::from(b'a'.saturating_add(slot))),
@@ -2297,7 +2315,7 @@ fn set_point(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// A plug-in parameter id the plug-in doesn't have is an error, and no track is written.
 fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
-    let cmd = "automation.write_range";
+    let cmd = AUTOMATION_RANGE_WRITE;
     let tracks = tracks_required(e, cmd, p)?;
     let parsed = parsed_lane(p, cmd)?;
     let r = range_param(e, cmd, p)?;
@@ -2317,6 +2335,9 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// The static (non-automated) value of a parameter on a track.
 pub(crate) fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> f32 {
+    if *param == super::trim_param() {
+        return 0.0;
+    }
     match param {
         AutoParam::Volume => tr.mixer.volume_db,
         AutoParam::Pan(i) => tr.mixer.pan.get(usize::from(*i)).copied().unwrap_or(0.0),

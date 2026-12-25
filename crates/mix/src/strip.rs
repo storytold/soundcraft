@@ -890,8 +890,13 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
 }
 
 /// Fader gain (volume, trim and VCA automation), read at every sample of the block. `vca` is the active VCA Master.
-fn apply_fader(t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize) {
-    let trim = trim_level(t);
+fn apply_fader(s: &Session, t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize) {
+    // The live Trim projection carries a single held value. Smooth moves
+    // like a static fader, leaving a timed curve sample-accurate.
+    let trim = match trim_level(t) {
+        Level::Lane(lane, _) if lane.points.len() == 1 && soundcraft_model::volume_trim_enabled(s, t) => Level::Fixed(lane.points[0].value),
+        level => level,
+    };
     // An active VCA master: its fader offsets the member's, and its mute mutes the member.
     let mut vca_level = Level::Fixed(0.0);
     if let Some(vca) = vca {
@@ -900,8 +905,8 @@ fn apply_fader(t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize)
             strip.muted = true;
         }
     }
-    let volume = volume_level(t);
-    let ramp = fader_ramp(&mut strip.fader_db, [volume, vca_level], strip.clock, frames);
+    let volume = crate::automation::track_volume_level(s, t);
+    let ramp = fader_ramp(&mut strip.fader_db, [volume, trim, vca_level], strip.clock, frames);
     let levels =
         if strip.muted { [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0), Level::Fixed(0.0)] } else { [volume, trim, vca_level, ramp] };
     apply_gain(&levels, strip.clock, frames, 12.0, &mut strip.buf);
@@ -1033,7 +1038,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     }
     strip.clock = blk.clock(strip.send_post_age);
     let vca = active_vca(s, t);
-    apply_fader(t, vca, strip, frames);
+    apply_fader(s, t, vca, strip, frames);
     gate_mute_automation(t, vca, strip, frames);
 }
 

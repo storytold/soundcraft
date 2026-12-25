@@ -149,6 +149,14 @@ A track preset (`track.save_preset`) holds no audio. For the sampler's sample (`
 
 The `setup.click_countoff` command accepts a `note_value` denominator of 1, 2, 4, 8, 16, 32 or 64, including whole-number JSON values such as `4.0`. The command rejects unsupported denominators and non-boolean `dotted` values before changing any setting. For example, `{"note_value":4,"dotted":true}` selects a dotted-quarter click, giving two clicks per 6/8 bar. Omit `note_value` to keep the stored denominator or pass `null` to restore the meter-denominator click. The separate `dotted` flag remains stored and is used when an explicit note value is selected again. When a session contains an unsupported stored denominator, readback reports `null` to match the meter-based playback fallback.
 
+## Volume Trim
+
+Use `mix.volume_trim` with `{"track":"Vocal","enabled":true}` to move an audio, aux or instrument fader relative to its volume ride. Use `mix.automation_mode` to select Read, Touch, Latch or Write. Off bypasses both rides. Read auditions are temporary. For a scripted offset, use `automation.set_point` with `"param":"volume_trim"` or `track.trim_automation_write` over a range.
+
+`mix.trim_coalesce` accepts `{"policy":"exit"}` (the default), `{"policy":"pass"}` or `{"policy":"manual"}`. These combine the offset with volume on leaving Trim, after each pass or only on `track.coalesce_trim`. Use `track.clear_trim_automation` to discard the offset. The session saves both settings. Check `trim_coalesce` and each track's `volume_trim_enabled` in `session.inspect`.
+
+Leaving Write Trim switches to Latch so the next pass reads the existing ride until a fader grab. Values below the lane floor fold to silence. A fold above the maximum volume fails for the whole selection and keeps the separate offsets, even if VCA attenuation would bring the output in range. During a live pass, finish writing before scripting edits to its Trim lane or changing a linked automation mode.
+
 ## Positions and references
 
 - Tracks: id (number) or name (`"Kick"`).
