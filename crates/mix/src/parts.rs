@@ -424,7 +424,7 @@ pub(crate) fn bus_channels(b: &Bus) -> usize {
 }
 
 pub(crate) fn new_bus(b: &Bus, max_block: usize) -> BusBuf {
-    BusBuf { fmt: b.format, buf: vec![vec![0.0; max_block]; bus_channels(b)], age: SignalAge::Empty }
+    BusBuf { fmt: b.format, buf: vec![vec![0.0; max_block]; bus_channels(b)], age: SignalAge::Empty, resting_age: SignalAge::Empty, fed: false }
 }
 
 impl Larger {

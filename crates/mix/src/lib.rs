@@ -130,7 +130,7 @@ pub use stream::{
     source_frames, source_span, stream_cache_default, stream_cache_limit, stream_cache_used, streamed, track_read_failures, whole,
 };
 use strip::{
-    ArmedInput, Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
+    ArmedInput, Block, BusAge, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
     strip_format,
 };
 #[cfg(test)]
@@ -547,10 +547,7 @@ impl MixEngine {
             s.chase = true;
             s.forget_faders();
             s.live.clear();
-            s.align.clear();
-            s.align_pre.clear();
-            s.out_extra.clear();
-            s.send_extra.iter_mut().for_each(strip::DelayLine::clear);
+            s.forget_delay();
             s.lfe.reset();
             for fx in s.clip_fx.values_mut() {
                 fx.reset();
@@ -1087,7 +1084,7 @@ impl MixEngine {
             }
         }
         for b in self.busses.values_mut() {
-            b.age = send_automation::SignalAge::Empty;
+            (b.age, b.resting_age, b.fed) = (send_automation::SignalAge::Empty, send_automation::SignalAge::Empty, false);
             for c in b.buf.iter_mut() {
                 c.iter_mut().take(frames).for_each(|x| *x = 0.0);
             }
@@ -1380,7 +1377,7 @@ impl MixEngine {
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
         // Mute automation gates the strip before its alignment delays; the filtered LFE feeds
         // are gated at the same frames, or the low-pass would ring on into the mute.
-        let track_muted = (lfe_hz > 0.0).then(|| strip::mute_automation_at(t, active_vca(s, t))).flatten();
+        let track_muted = strip::mute_automation_at(t, active_vca(s, t));
         let gate = strip.clock;
         let muted_at = |delay: usize| {
             let clock = gate.delayed(delay);
@@ -1422,8 +1419,11 @@ impl MixEngine {
         else {
             return;
         };
-        if let Some(dst_age) = dst_age {
-            dst_age.include(strip.send_post_age.delayed(out_delay + skipped));
+        if let Some(mut dst_age) = dst_age {
+            // Silenced for the whole block by the track's mute lane, nothing goes in that the bus could play later.
+            let open = nonempty(&spans)
+                .any(|(span, live)| !muted_at(if live { 0 } else { strip.align.len + out_delay }).is_some_and(|muted| span.clone().all(muted)));
+            dst_age.include(strip.send_post_age.delayed(out_delay + skipped), strip.resting, open);
         }
         let lined_up = blk.clock(strip.send_post_age.delayed(out_delay));
         // The input frames of a split block passed both delays.
@@ -1469,12 +1469,14 @@ impl MixEngine {
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
-        let track_muted = (lfe_hz > 0.0).then(|| strip::mute_automation_at(t, active_vca(s, t))).flatten();
+        let track_muted = strip::mute_automation_at(t, active_vca(s, t));
         let gate = strip.clock;
         let muted_at = |delay: usize| {
             let clock = gate.delayed(delay);
             track_muted.as_ref().map(|muted| move |i: usize| muted(clock.at(i)))
         };
+        // Whether the track's mute lane silences every frame of `span`, as they are `delay` frames after the gate.
+        let shut_by_lane = |span: &std::ops::Range<usize>, delay: usize| muted_at(delay).is_some_and(|muted| span.clone().all(muted));
         let frames = blk.frames;
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             // For every slot, also one that isn't heard now: its fader may move meanwhile.
@@ -1517,7 +1519,6 @@ impl MixEngine {
             // Send pan and mute automation is read on bus sends (docs/send-automation.md); a send
             // to an output path keeps its static controls.
             let ordinary = dst_age.is_some() && !src_fmt.is_ambisonic() && !dst_fmt.is_ambisonic();
-            let mut aged = false;
             for (span, live) in nonempty(spans) {
                 let clock = blk.clock(if live { age.sooner(aligned_by) } else { waited });
                 let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(span.start))).flatten();
@@ -1528,11 +1529,13 @@ impl MixEngine {
                 if gain <= 0.0 {
                     continue;
                 }
-                if !aged {
-                    aged = true;
-                    if let Some(dst_age) = dst_age.as_deref_mut() {
-                        dst_age.include(waited.delayed(skipped));
-                    }
+                // Held shut for the whole span by its mute lane, or after the fader by the track's, nothing goes in
+                // that the return could play later. A pre-fader send taps the strip before the track's mute lane.
+                if let Some(dst_age) = &mut dst_age {
+                    let track_delay = if live { 0 } else { strip.align.len + if delayed { wait } else { 0 } };
+                    let open =
+                        mute.as_ref().is_none_or(|mute| mute.opens(clock, span.clone())) && (snd.pre_fader || !shut_by_lane(&span, track_delay));
+                    dst_age.include(waited.delayed(skipped), strip.resting, open);
                 }
                 let src = with_level(moving, clock, span.clone(), tap, &mut self.send_buf);
                 let pan = (ordinary && src.len() == 1 && dst_fmt == ChannelFormat::Stereo)
@@ -1618,11 +1621,14 @@ fn destination<'a>(
     main_fmt: ChannelFormat,
     busses: &'a mut HashMap<BusId, BusBuf>,
     physical: &'a mut [Vec<f32>],
-) -> Option<(&'a mut [Vec<f32>], ChannelFormat, Option<&'a mut send_automation::SignalAge>)> {
+) -> Option<(&'a mut [Vec<f32>], ChannelFormat, Option<BusAge<'a>>)> {
     match route {
         Route::Main => Some((main, main_fmt, None)),
         Route::Hardware(name) if s.outputs.first().is_some_and(|path| path.name.eq_ignore_ascii_case(name)) => Some((main, main_fmt, None)),
-        Route::Bus(b) => busses.get_mut(b).map(|d| (d.buf.as_mut_slice(), d.fmt, Some(&mut d.age))),
+        Route::Bus(b) => busses.get_mut(b).map(|d| {
+            let (buf, fmt, age) = d.parts();
+            (buf, fmt, Some(age))
+        }),
         Route::Hardware(name) => {
             if physical.is_empty() {
                 return None;

@@ -22,6 +22,34 @@ pub(crate) struct BusBuf {
     pub(crate) buf: Vec<Vec<f32>>,
     /// Age shared by the routed contributions in this block, or Mixed when they differ.
     pub(crate) age: SignalAge,
+    /// The same for the Auxes that nothing goes into ([`Strip::resting`]). It counts while nothing else goes into the bus.
+    pub(crate) resting_age: SignalAge,
+    /// Whether any of them lets sound in: a send that its mute lane holds shut doesn't.
+    pub(crate) fed: bool,
+}
+
+impl BusBuf {
+    /// The buffers, their format and the notes on how late their sound is, borrowed apart.
+    pub(crate) fn parts(&mut self) -> (&mut [Vec<f32>], ChannelFormat, BusAge<'_>) {
+        let age = BusAge { age: &mut self.age, resting_age: &mut self.resting_age, fed: &mut self.fed };
+        (self.buf.as_mut_slice(), self.fmt, age)
+    }
+}
+
+/// [`BusBuf`]'s notes on how late its sound is.
+pub(crate) struct BusAge<'a> {
+    age: &'a mut SignalAge,
+    resting_age: &'a mut SignalAge,
+    fed: &'a mut bool,
+}
+
+impl BusAge<'_> {
+    /// Takes note of how late the sound is that a strip, `resting` or not, puts on the bus, or would if it were `open`.
+    pub(crate) fn include(&mut self, age: SignalAge, resting: bool, open: bool) {
+        let ages = if resting { &mut self.resting_age } else { &mut self.age };
+        ages.include(age);
+        *self.fed |= open;
+    }
 }
 
 /// One unstored parameter an automation lane is driving.
@@ -211,6 +239,10 @@ pub(crate) struct Strip {
     /// Sample ages of the selected send taps after their actual applied alignment.
     /// How late the sound was that the inserts got in the last block.
     pub(crate) input_age: SignalAge,
+    /// How late the sound was that went into an Aux last. It may still play that.
+    pub(crate) fed_age: SignalAge,
+    /// An Aux that nothing goes into in this block: all it can play is what went in before.
+    pub(crate) resting: bool,
     pub(crate) send_pre_age: SignalAge,
     pub(crate) send_post_age: SignalAge,
     /// Delay compensation: align this strip with the slowest one (post- and pre-fader paths),
@@ -406,7 +438,9 @@ impl Strip {
     }
 
     /// Empty the delay-compensation lines (no allocation), so what they hold is never played: the live input of a track that stopped hearing it.
+    /// Nothing that came in late is left then.
     pub(crate) fn forget_delay(&mut self) {
+        (self.input_age, self.fed_age) = (SignalAge::Known(0), SignalAge::Known(0));
         self.align.clear();
         self.align_pre.clear();
         self.out_extra.clear();
@@ -463,6 +497,8 @@ impl Strip {
             clipbuf: Vec::new(),
             latency: 0,
             input_age: SignalAge::Known(0),
+            fed_age: SignalAge::Known(0),
+            resting: false,
             send_pre_age: SignalAge::Known(0),
             send_post_age: SignalAge::Known(0),
             align: DelayLine::default(),
@@ -715,7 +751,11 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
     if let Route::Bus(b) = &t.mixer.input
         && let Some(src) = busses.get(b)
     {
-        let input_age = src.age.input();
+        strip.resting = src.age == SignalAge::Empty;
+        let input_age = src.age.input(src.resting_age.input(strip.fed_age));
+        if src.fed {
+            strip.fed_age = input_age;
+        }
         let (ns, nd) = (src.buf.len(), strip.buf.len());
         let dst_fmt = strip_format(t, nd);
         let m = if src.fmt == dst_fmt && ns == nd {
@@ -733,7 +773,9 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
         apply_matrix(&src.buf, frames, &mut strip.buf, &m, 1.0);
         return input_age;
     }
-    SignalAge::Known(0)
+    // Without an input, it may still play what went in before.
+    strip.resting = true;
+    strip.fed_age
 }
 
 /// Render the track's instrument into the strip.
@@ -1030,6 +1072,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     // The frames that are live input, set with it.
     let mut heard = 0..0;
     let mut input_age = SignalAge::Known(0);
+    strip.resting = false;
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
     match t.kind {
         // Record-enable alone is heard only with Options > Monitor Input on Record-Enabled Tracks (#42).
