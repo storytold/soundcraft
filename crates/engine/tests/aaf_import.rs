@@ -372,6 +372,17 @@ fn a_logic_pro_export_imports_its_tracks_and_edits() {
     assert_eq!(tracks, [edits.clone(), edits]);
 }
 
+/// An edit whose recording is missing doesn't play, so its level isn't counted among those that are left out.
+#[test]
+fn the_levels_left_out_of_a_logic_pro_export_are_those_of_the_edits_that_play() {
+    let f = LogicFolder::new();
+    std::fs::remove_file(f.dir.join("Synthetic door.R.wav")).unwrap();
+    let preview = f.preview().unwrap();
+    let warnings: Vec<_> = preview["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+    assert!(warnings.iter().any(|w| w.starts_with("Clip levels are not transferred: 1 edit(s)")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.starts_with("Missing media: ") && w.ends_with("; 2 edit(s) skipped")), "{warnings:?}");
+}
+
 /// Only the gain effect Logic Pro puts on each edit is looked through: an edit inside any other
 /// effect is still refused, by name.
 #[test]
