@@ -28,6 +28,7 @@ mod live;
 pub use io::managed;
 pub mod no_input;
 pub mod plugin_catalog;
+pub mod record_safe;
 pub mod score;
 mod selection_repeat;
 mod undo_options;
@@ -1502,7 +1503,8 @@ impl Engine {
     }
 
     /// Undo and Redo must not restore live input states captured in document snapshots. A track
-    /// absent from the current document comes back safe rather than inheriting a historical arm.
+    /// absent from the current document comes back safe rather than inheriting a historical arm, and
+    /// one the restored document has in Record Safe leaves record.
     fn keep_runtime_track_states(&mut self, from: &Session) {
         let states: std::collections::HashMap<_, _> = from
             .tracks
@@ -1510,7 +1512,11 @@ impl Engine {
             .filter(|track| track.mixer.record_arm || track.mixer.input_monitor)
             .map(|track| (track.id, (track.mixer.record_arm, track.mixer.input_monitor)))
             .collect();
-        let state = |id| states.get(&id).copied().unwrap_or((false, false));
+        let safe: std::collections::HashSet<_> = states.keys().copied().filter(|id| record_safe::is_on(&self.doc, *id)).collect();
+        let state = |id| {
+            let (armed, monitored) = states.get(&id).copied().unwrap_or((false, false));
+            (armed && !safe.contains(&id), monitored)
+        };
         // Keep shared snapshots untouched when the restored flags already match.
         if self.doc.tracks.iter().all(|track| (track.mixer.record_arm, track.mixer.input_monitor) == state(track.id)) {
             return;
