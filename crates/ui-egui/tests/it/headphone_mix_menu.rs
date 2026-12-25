@@ -75,4 +75,11 @@ fn the_track_menu_makes_a_headphone_mix_of_the_selected_tracks() {
     let mut h = harness(MainWindow::Edit);
     open_menu(&mut h, "Sum");
     assert!(h.query_by_label_contains("Headphone Mix").is_none(), "a Master Fader has no sends");
+    h.state_mut().run("track.new", json!({"name": "Keys", "kind": "midi"})).unwrap();
+    h.run_steps(4);
+    open_menu(&mut h, "Keys");
+    assert!(h.query_by_label_contains("Headphone Mix").is_none(), "no instrument, no sound");
+    h.state_mut().run("mix.instrument", json!({"track": "Keys", "plugin": "subtractive_synth"})).unwrap();
+    open_menu(&mut h, "Keys");
+    assert!(h.query_by_label_contains("Headphone Mix").is_some(), "a MIDI track with an instrument sounds");
 }

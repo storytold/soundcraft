@@ -711,7 +711,10 @@ pub(crate) fn track_menu_item_enabled(app: &SoundApp, cmd: &str, selection: &[u6
 /// selection of tracks that have no sound of their own.
 fn headphone_mix_menu(app: &mut SoundApp, ui: &mut Ui, selection: &[u64]) {
     let s = app.engine.session();
-    let has_sound = |t: &Track| !matches!(t.kind, TrackKind::Master | TrackKind::Vca | TrackKind::Midi | TrackKind::Video);
+    let has_sound = |t: &Track| match t.kind {
+        TrackKind::Midi => t.instrument.is_some(),
+        kind => !matches!(kind, TrackKind::Master | TrackKind::Vca | TrackKind::Video),
+    };
     if !s.tracks.iter().any(|t| selection.contains(&t.id.0) && has_sound(t)) {
         return;
     }

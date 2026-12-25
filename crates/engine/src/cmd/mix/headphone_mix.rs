@@ -11,7 +11,8 @@ const CMD: &str = "mix.headphone_mix";
 /// Gives each track a pre-fader send to an output path other than the main one, starting at the level, pan and mute the
 /// track has in the main mix at the playhead. From then on the main faders leave that output alone. A track that already
 /// sends there keeps its send, which only becomes pre-fader, unless `reset` asks for the main mix's levels again. A
-/// track that can't get a send is named in `left_out` with the reason, and the others still get theirs.
+/// track that can't get a send is named in `left_out` with the reason, and the others still get theirs. A
+/// solo is only for the moment, so it mutes no send.
 pub(super) fn headphone_mix(e: &mut Engine, p: &Value) -> Result<Value> {
     let output = str_param(p, "output").ok_or_else(|| bad(CMD, "`output` required: the name of an output path in I/O Setup"))?;
     let reset = flag_param(p, CMD, "reset")?;
@@ -98,9 +99,18 @@ fn send_to(t: &Track, target: &Route) -> Option<usize> {
     t.mixer.sends.iter().position(|x| x.as_ref().is_some_and(|x| x.target == *target))
 }
 
+/// Whether `t` has a sound to send: a MIDI track does when it holds an instrument.
+fn has_sound(t: &Track) -> bool {
+    match t.kind {
+        TrackKind::Midi => t.instrument.is_some(),
+        TrackKind::Video => false,
+        kind => soundcraft_mix::has_pan_and_sends(kind),
+    }
+}
+
 /// Why `t` gets no send of its own in a headphone mix of the `chosen` tracks.
 fn refusal(s: &Session, t: &Track, chosen: &[&Track], target: &Route) -> Option<String> {
-    if !soundcraft_mix::has_pan_and_sends(t.kind) || matches!(t.kind, TrackKind::Midi | TrackKind::Video) {
+    if !has_sound(t) {
         return Some("this kind of track has no sound of its own to send".into());
     }
     if t.inactive {
@@ -109,44 +119,99 @@ fn refusal(s: &Session, t: &Track, chosen: &[&Track], target: &Route) -> Option<
     if t.mixer.output == *target {
         return Some("it already plays on that output".into());
     }
-    // A submix of tracks that get their own send would play them twice.
-    chosen
-        .iter()
-        .find(|o| o.id != t.id && !o.inactive && submixes(s, o).any(|submix| submix.id == t.id))
-        .map(|o| format!("it carries {}, which gets a send of its own", o.name))
-}
-
-/// The aux and folder tracks `t`'s output runs through on its way out, nearest first.
-fn submixes<'a>(s: &'a Session, t: &'a Track) -> impl Iterator<Item = &'a Track> {
-    let next = move |t: &&'a Track| {
-        let Route::Bus(bus) = &t.mixer.output else { return None };
-        s.tracks.iter().find(|x| matches!(x.kind, TrackKind::Aux | TrackKind::Folder) && !x.inactive && x.mixer.input == Route::Bus(*bus))
+    // Beside a submix that plays there, a send of its own would play it twice.
+    if let Some(submix) = submixes(s, t).into_iter().find(|x| x.mixer.output == *target || send_to(x, target).is_some()) {
+        return Some(format!("it is already heard there through {}", submix.name));
+    }
+    if send_to(t, target).is_some() {
+        return None;
+    }
+    // The same for a submix of tracks that have a send there, or get one now.
+    let sends_there = |o: &Track| {
+        let gets_one = chosen.iter().any(|c| c.id == o.id) && o.mixer.sends.iter().any(Option::is_none);
+        has_sound(o) && !o.inactive && (gets_one || send_to(o, target).is_some())
     };
-    // Busses can be routed in a circle.
-    std::iter::successors(next(&t), next).take(s.tracks.len())
+    s.tracks
+        .iter()
+        .find(|o| o.id != t.id && sends_there(o) && submixes(s, o).iter().any(|submix| submix.id == t.id))
+        .map(|o| format!("it carries {}, which has a send of its own", o.name))
 }
 
-/// The level at which `t` is heard in the main mix at `at`, and whether it is muted there: its own fader and its VCA
-/// master's, and those of the submixes it runs through.
+/// The aux and folder tracks that `t`'s output plays into.
+fn readers<'a>(s: &'a Session, t: &Track) -> impl Iterator<Item = &'a Track> {
+    let bus = match t.mixer.output {
+        Route::Bus(bus) => Some(bus),
+        _ => None,
+    };
+    let reads = move |x: &&Track| bus.is_some_and(|bus| x.mixer.input == Route::Bus(bus));
+    s.tracks.iter().filter(|x| matches!(x.kind, TrackKind::Aux | TrackKind::Folder) && !x.inactive).filter(reads)
+}
+
+/// The aux and folder tracks `t`'s output runs through on its way out.
+fn submixes<'a>(s: &'a Session, t: &Track) -> Vec<&'a Track> {
+    let mut found: Vec<&Track> = readers(s, t).collect();
+    let mut next = 0;
+    while let Some(submix) = found.get(next).copied() {
+        for reader in readers(s, submix) {
+            // Busses can be routed in a circle.
+            if !found.iter().any(|x| x.id == reader.id) {
+                found.push(reader);
+            }
+        }
+        next += 1;
+    }
+    found
+}
+
+/// The level at which `t` is heard in the main mix at `at`, and whether it is muted there.
 fn heard_at(s: &Session, t: &Track, at: Samples) -> (f32, bool) {
-    let vca = |t: &Track| t.mixer.vca.and_then(|id| s.track(TrackId(id))).filter(|v| v.kind == TrackKind::Vca && !v.inactive);
-    // As the mixer reads them (`apply_fader`): a fader being written plays where it stands, and the volume trim lane
-    // plays in every mode.
-    let fader = |t: &Track| match t.mixer.automation_mode {
+    let heard = gain_to_main(s, t, at, false, &mut Vec::new());
+    // A muted track's send keeps the level it has once it's unmuted.
+    let gain = heard.or_else(|| gain_to_main(s, t, at, true, &mut Vec::new())).unwrap_or(0.0);
+    ((20.0 * gain.max(1e-9).log10()).clamp(-144.0, 12.0), heard.is_none())
+}
+
+/// The gain from `t`'s fader to the main mix at `at`: its own fader and its VCA master's, those of the submixes it runs
+/// through and of the Master faders. `None` when it is muted on every way there; `unmuted` passes over the mutes.
+/// `way` holds the tracks on the way, so busses in a circle end.
+fn gain_to_main(s: &Session, t: &Track, at: Samples, unmuted: bool, way: &mut Vec<TrackId>) -> Option<f32> {
+    if way.contains(&t.id) {
+        return None;
+    }
+    let vca = t.mixer.vca.and_then(|id| s.track(TrackId(id))).filter(|v| v.kind == TrackKind::Vca && !v.inactive);
+    let muted = |t: &Track| t.mixer.mute || control_at(t, &AutoParam::Mute, 0.0, at) >= 0.5;
+    if !unmuted && (muted(t) || vca.is_some_and(muted)) {
+        return None;
+    }
+    let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
+    let level = fader_at(t, at) + t.lane(&trim).map_or(0.0, |l| l.value_at(at, 0.0)) + vca.map_or(0.0, |vca| fader_at(vca, at));
+    // The mixer plays a track no louder than this.
+    let own = gain(level.min(12.0));
+    if t.mixer.output == Route::Main {
+        let masters = s.tracks.iter().filter(|m| m.kind == TrackKind::Master && !m.inactive);
+        return Some(own * masters.map(|m| gain(fader_at(m, at))).product::<f32>());
+    }
+    if readers(s, t).next().is_none() {
+        return Some(own);
+    }
+    way.push(t.id);
+    // An aux read by its input trim: the send starts after the track's own.
+    let ways = readers(s, t).filter_map(|x| Some(gain(x.mixer.trim_db) * gain_to_main(s, x, at, unmuted, way)?));
+    let sum = ways.reduce(|a, b| a + b);
+    way.pop();
+    Some(own * sum?)
+}
+
+/// Where the mixer has `t`'s fader at `at`: a fader being written plays where it stands.
+fn fader_at(t: &Track, at: Samples) -> f32 {
+    match t.mixer.automation_mode {
         AutomationMode::Write => t.mixer.volume_db,
         _ => control_at(t, &AutoParam::Volume, t.mixer.volume_db, at),
-    };
-    let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
-    let (mut level, mut mute) = (0.0, false);
-    for t in std::iter::once(t).chain(submixes(s, t)) {
-        level += fader(t) + t.lane(&trim).map_or(0.0, |l| l.value_at(at, 0.0));
-        mute |= t.mixer.mute || control_at(t, &AutoParam::Mute, 0.0, at) >= 0.5;
-        if let Some(vca) = vca(t) {
-            level += fader(vca);
-            mute |= vca.mixer.mute;
-        }
     }
-    (level.clamp(-144.0, 12.0), mute)
+}
+
+fn gain(db: f32) -> f32 {
+    10.0f32.powf(db / 20.0)
 }
 
 /// The value of one of `t`'s controls at `at`: on its automation where the mixer reads that, else `set`.
@@ -248,6 +313,47 @@ mod tests {
         assert!(!send(&e, "Vox", 0).mute && send(&e, "Bass", 0).mute);
     }
 
+    /// What else is on the way to the speakers counts too: a bus two submixes read, a submix's input trim, the loudest
+    /// a track can play, and the Master fader. A solo doesn't: it is only for the moment.
+    #[test]
+    fn the_headphones_start_at_the_level_of_every_way_to_the_speakers() {
+        let mut e = song();
+        for name in ["Dry", "Wide"] {
+            e.execute("track.new", &json!({"name": name, "kind": "aux"})).unwrap();
+        }
+        e.execute("track.new", &json!({"name": "Out", "kind": "master"})).unwrap();
+        e.execute("track.new", &json!({"name": "All", "kind": "vca"})).unwrap();
+        e.execute("track.route_to_track", &json!({"track": "Vox", "destination": "Dry"})).unwrap();
+        let (all, input) = (id(&e, "All").0, e.session().track_by_name("Dry").unwrap().mixer.input.clone());
+        e.execute("track.vca", &json!({"tracks": ["Vox"], "vca": all})).unwrap();
+        let s = e.session_mut();
+        for (name, fader, trim) in [("Vox", 6.0, 0.0), ("All", 10.0, 0.0), ("Dry", -20.0, -3.0), ("Wide", -14.0, 0.0), ("Out", -2.0, 0.0)] {
+            let id = s.track_by_name(name).unwrap().id;
+            let mixer = &mut s.track_mut(id).unwrap().mixer;
+            (mixer.volume_db, mixer.trim_db) = (fader, trim);
+        }
+        let wide = s.track_by_name("Wide").unwrap().id;
+        s.track_mut(wide).unwrap().mixer.input = input;
+        let start = |e: &mut Engine| {
+            e.execute("mix.headphone_mix", &json!({"tracks": ["Vox", "Bass"], "output": "Singer", "reset": true})).unwrap();
+            heard(e)
+        };
+        let (main, phones) = start(&mut e);
+        assert!(main[0] > 0.05 && close(main, phones), "{main:?} {phones:?}");
+        // One of the two ways muted, then both.
+        e.execute("mix.mute", &json!({"tracks": ["Wide"], "value": true})).unwrap();
+        let (one, phones) = start(&mut e);
+        assert!(one[0] < main[0] && close(one, phones), "{one:?} {phones:?}");
+        let lane = e.session_mut().track_mut(TrackId(all)).unwrap().lane_mut(&AutoParam::Mute);
+        lane.set_point(0, 1.0);
+        let (none, phones) = start(&mut e);
+        assert!(none[0] < one[0] && close(none, phones), "{none:?} {phones:?}");
+        assert!(send(&e, "Vox", 0).mute && !send(&e, "Bass", 0).mute);
+        e.execute("mix.solo", &json!({"tracks": ["Vox"], "value": true})).unwrap();
+        start(&mut e);
+        assert!(!send(&e, "Bass", 0).mute);
+    }
+
     /// Done again with one track more, the levels set by hand stay. `reset` takes the main mix's again. One Undo each.
     #[test]
     fn levels_set_by_hand_stay_unless_reset() {
@@ -301,5 +407,69 @@ mod tests {
             assert!(e.execute("mix.headphone_mix", &json!({"tracks": ["Vox"], "output": output})).is_err(), "{output}");
         }
         assert_eq!(e.session().tracks, before.tracks);
+    }
+
+    /// The song with Bass in a folder called Drums, which it plays through.
+    fn drums() -> Engine {
+        let mut e = song();
+        e.execute("track.new", &json!({"name": "Drums", "kind": "folder"})).unwrap();
+        e.execute("track.move_to_folder", &json!({"tracks": ["Bass"], "folder": "Drums"})).unwrap();
+        e
+    }
+
+    /// A folder and a track in it, one after the other or together, never play the track twice.
+    #[test]
+    fn a_track_is_heard_once_beside_its_submix() {
+        for picks in [&[&["Drums"][..], &["Bass"]][..], &[&["Bass"], &["Drums"]], &[&["Drums"], &["Drums", "Bass"]]] {
+            let mut e = drums();
+            e.execute("mix.headphone_mix", &json!({"tracks": picks[0], "output": "Singer"})).unwrap();
+            let once = heard(&e).1;
+            assert!(once[0] > 0.05, "{once:?}");
+            let again = e.execute("mix.headphone_mix", &json!({"tracks": picks[1], "output": "Singer"}));
+            let now = heard(&e).1;
+            assert!(close(once, now), "{picks:?}: {once:?}, then {now:?}, {again:?}");
+        }
+    }
+
+    /// A submix gives way only to a track that gets a send: not to one without a free slot, nor to a MIDI track with no
+    /// instrument.
+    #[test]
+    fn a_submix_is_kept_when_its_track_gets_no_send() {
+        let mut e = drums();
+        e.execute("track.new", &json!({"name": "Notes", "kind": "midi"})).unwrap();
+        e.execute("track.move_to_folder", &json!({"tracks": ["Notes"], "folder": "Drums"})).unwrap();
+        e.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();
+        for slot in 0..SEND_SLOTS {
+            e.execute("mix.send", &json!({"track": "Bass", "slot": slot, "bus": "Verb"})).unwrap();
+        }
+        let r = e.execute("mix.headphone_mix", &json!({"tracks": ["Bass", "Notes", "Drums"], "output": "Singer"})).unwrap();
+        assert_eq!(r["sends"][0]["track"], json!(id(&e, "Drums")), "{r}");
+        let (main, phones) = heard(&e);
+        assert!(phones[0] > 0.05 && phones[0] < main[0], "{main:?} {phones:?}");
+    }
+
+    /// A MIDI track with an instrument sounds like an instrument track, and gets its send.
+    #[test]
+    fn a_midi_track_with_an_instrument_joins() {
+        let mut e = song();
+        e.execute("track.new", &json!({"name": "Keys", "kind": "midi"})).unwrap();
+        e.execute("mix.instrument", &json!({"track": "Keys", "plugin": "subtractive_synth"})).unwrap();
+        let r = e.execute("mix.headphone_mix", &json!({"tracks": ["Vox", "Keys"], "output": "Singer"})).unwrap();
+        assert_eq!(r["left_out"], json!([]));
+    }
+
+    /// What a VCA master's mute automation and the trim of a submix do in the main mix counts too.
+    #[test]
+    fn a_vcas_mute_automation_and_a_submixs_trim_count() {
+        let mut e = drums();
+        let (vox, folder) = (id(&e, "Vox"), id(&e, "Drums"));
+        e.execute("track.new", &json!({"name": "All", "kind": "vca"})).unwrap();
+        let all = id(&e, "All");
+        e.execute("track.vca", &json!({"tracks": [vox.0], "vca": all.0})).unwrap();
+        e.session_mut().track_mut(all).unwrap().lane_mut(&AutoParam::Mute).set_point(0, 1.0);
+        e.session_mut().track_mut(folder).unwrap().mixer.trim_db = -6.0;
+        e.execute("mix.headphone_mix", &json!({"tracks": ["Vox", "Bass"], "output": "Singer"})).unwrap();
+        assert!(send(&e, "Vox", 0).mute, "the VCA mutes Vox at the playhead");
+        assert!((send(&e, "Bass", 0).level_db + 6.0).abs() < 1e-3, "{}", send(&e, "Bass", 0).level_db);
     }
 }
