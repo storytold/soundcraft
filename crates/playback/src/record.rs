@@ -713,7 +713,8 @@ impl Drop for Recorder {
 }
 
 /// Write the armed takes until the recording stops. Returns them, and the device channels that
-/// recorded only exact zeros into a take that holds frames (sorted, each once).
+/// recorded only exact zeros into every take that records them and holds frames (sorted, each
+/// once).
 fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> (Takes, Vec<usize>) {
     let (mut block, mut header_written, mut reported) = (Vec::new(), Instant::now(), false);
     loop {
@@ -737,11 +738,13 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let (mut done, mut problem, mut silent) = (Vec::new(), None, Vec::new());
+    let (mut done, mut problem, mut silent, mut heard) = (Vec::new(), None, Vec::new(), Vec::new());
     for mut t in takes {
         t.guarded(TakeWriter::write_header);
         if t.frames > 0 || t.before > 0 {
-            silent.extend(t.inputs.iter().zip(&t.heard).filter(|(_, heard)| !**heard).map(|(&channel, _)| channel));
+            for (&channel, &was_heard) in t.inputs.iter().zip(&t.heard) {
+                if was_heard { heard.push(channel) } else { silent.push(channel) }
+            }
         }
         done.extend(t.full.drain(..).map(|path| (t.id, path)));
         if t.frames == 0 {
@@ -751,6 +754,8 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         }
         problem = problem.or(t.error);
     }
+    // A channel that any take kept a signal from is not silent, whatever another take of it holds.
+    silent.retain(|channel| !heard.contains(channel));
     silent.sort_unstable();
     silent.dedup();
     ((done, problem), silent)

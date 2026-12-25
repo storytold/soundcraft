@@ -639,10 +639,17 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 // callbacks and frames since then (never reset), and, while a take records, each recorded
                 // input with how long it has delivered only exact zeros.
                 let input = app.recorder.as_ref().map(|r| {
-                    let recorded: Vec<_> = r
-                        .input_silence()
-                        .into_iter()
+                    // One reading of the recorder gives both lists, so `silent_inputs` is always the
+                    // subset of `recorded` at `SILENT_AFTER` or more, even as the callback runs on.
+                    let silence = r.input_silence();
+                    let recorded: Vec<_> = silence
+                        .iter()
                         .map(|(channel, silent)| json!({"input": format!("In {}", channel + 1), "silent_ms": silent.as_millis() as u64}))
+                        .collect();
+                    let silent_inputs: Vec<_> = silence
+                        .iter()
+                        .filter(|(_, silent)| *silent >= soundcraft_playback::record::SILENT_AFTER)
+                        .map(|(channel, _)| format!("In {}", channel + 1))
                         .collect();
                     json!({
                         "signal": r.signal().name(),
@@ -650,7 +657,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                         "frames": r.input_frames(),
                         "channels": r.channels,
                         "recorded": recorded,
-                        "silent_inputs": r.silent_inputs().iter().map(|c| format!("In {}", c + 1)).collect::<Vec<_>>(),
+                        "silent_inputs": silent_inputs,
                     })
                 });
                 ok(json!({

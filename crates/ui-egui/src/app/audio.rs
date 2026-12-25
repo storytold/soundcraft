@@ -553,9 +553,11 @@ impl SoundApp {
 }
 
 /// The inputs (device channels) that recorded only exact zeros into what the take keeps: those
-/// `whole_take` names (exact zeros from the take's first frame to its last), and those whose every
-/// sample in the placed clips `ids` is exactly zero, though the take around them was not (a
-/// punch keeps its range, not the pre- and post-roll). `inputs` are each track's take's device
+/// `whole_take` names (exact zeros from the take's first frame to its last) unless a placed clip
+/// holds a signal from that input, and those whose every sample in the placed clips `ids` is
+/// exactly zero, though the take around them was not (a punch keeps its range, not the pre- and
+/// post-roll). An input with a clip that plays from its file is named only by `whole_take`, since
+/// the session holds none of that clip's samples. `inputs` are each track's take's device
 /// channels, file channel `k` being input `k` (see `Recorder::take_inputs`); channels past the
 /// device's `channels` (a track with no input) are left out, as they record silence by design, and so
 /// are inputs that no placed clip holds, as when their take couldn't be read.
@@ -566,8 +568,9 @@ pub(super) fn silent_where_kept(
     channels: usize,
     whole_take: Vec<usize>,
 ) -> Vec<usize> {
-    // Each recorded input the kept clips hold, and whether any of its kept samples is not zero.
-    let mut kept: Vec<(usize, bool)> = Vec::new();
+    // Each recorded input the kept clips hold: whether any of its kept samples in memory is not
+    // zero, and whether some clip of it plays from its file, so that its samples are not known.
+    let mut kept: Vec<(usize, bool, bool)> = Vec::new();
     // The placed clips, found in one pass over every track's playlists (loop recording puts the
     // passes on playlists of their own), not one search per clip: a loop take places up to 1000
     // passes on each armed track.
@@ -582,16 +585,22 @@ pub(super) fn silent_where_kept(
             // A long take plays from its file and the pool holds none of its samples, so there may be a signal in it: only
             // `whole_take`, from the take writer, can name its input, not another clip of the same take that is silent.
             let range = from.min(samples.len())..to.min(samples.len());
-            let heard = samples.is_empty() || samples.get(range).unwrap_or_default().iter().any(|x| x.to_bits() << 1 != 0);
-            match kept.iter_mut().find(|(c, _)| *c == input) {
-                Some((_, any)) => *any |= heard,
-                None => kept.push((input, heard)),
+            let from_file = samples.is_empty();
+            let heard = samples.get(range).unwrap_or_default().iter().any(|x| x.to_bits() << 1 != 0);
+            match kept.iter_mut().find(|(c, _, _)| *c == input) {
+                Some((_, any, file)) => {
+                    *any |= heard;
+                    *file |= from_file;
+                }
+                None => kept.push((input, heard, from_file)),
             }
         }
     }
+    // A signal in a kept clip of an input (another track's, say, from the same channel) outweighs a
+    // `whole_take` that names it; an input that plays from its file has no samples to say so.
     let mut silent = whole_take;
-    silent.retain(|input| kept.iter().any(|(c, _)| c == input));
-    silent.extend(kept.into_iter().filter(|(_, heard)| !heard).map(|(c, _)| c));
+    silent.retain(|input| kept.iter().any(|(c, heard, _)| c == input && !heard));
+    silent.extend(kept.into_iter().filter(|(_, heard, file)| !heard && !file).map(|(c, _, _)| c));
     silent.sort_unstable();
     silent.dedup();
     silent
