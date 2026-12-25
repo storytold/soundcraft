@@ -63,7 +63,7 @@ pub(super) fn to_mono(tr: &mut Track) -> Vec<f32> {
     times.sort_unstable();
     times.dedup();
     let mut points = Vec::with_capacity(times.len());
-    for at in times {
+    for (n, &at) in times.iter().enumerate() {
         // Two points at one time are a jump: the values on both sides of it stay.
         let ends = [0, 1].map(|i| match &lanes[i] {
             Some(lane) => {
@@ -79,6 +79,24 @@ pub(super) fn to_mono(tr: &mut Track) -> Vec<f32> {
         });
         let [(left, left_after), (right, right_after)] = ends;
         let (before, after) = (middle(left, right), middle(left_after, right_after));
+        // What the two panners are read at `at` itself: a lane whose first time holds a jump gives the value before it.
+        let read = middle(
+            lanes[0].as_ref().map_or(still[0], |lane| lane.value_at(at, still[0])),
+            lanes[1].as_ref().map_or(still[1], |lane| lane.value_at(at, still[1])),
+        );
+        if n > 0 && read.to_bits() != after.to_bits() {
+            // The joined lane starts earlier, so it gives the value after a jump at `at`. The jump moves to the next
+            // sample instead, which keeps `read` at `at`. A point already at the next sample carries on from there.
+            if before.to_bits() != read.to_bits() {
+                points.push(AutomationPoint { at, value: before });
+            }
+            points.push(AutomationPoint { at, value: read });
+            let next = at.saturating_add(1);
+            if next > at && times.get(n + 1) != Some(&next) {
+                points.push(AutomationPoint { at: next, value: after });
+            }
+            continue;
+        }
         if before.to_bits() != after.to_bits() {
             points.push(AutomationPoint { at, value: before });
         }

@@ -125,3 +125,22 @@ fn a_jump_at_the_first_point_of_a_lane_is_kept_in_mono() {
     // The right panner stands at 1.0: the middle jumps from 0.0 to 1.0 at 100.
     assert_eq!(values, [(100, 0.0), (100, 1.0), (200, 1.0)]);
 }
+
+/// A jump at the first time of one lane, with the other lane starting earlier: the mixer reads the value before the jump
+/// at that sample, and the joined lane gives the same there. The jump follows at the next sample.
+#[test]
+fn a_jump_at_the_first_time_of_a_lane_that_starts_later_reads_the_same_in_mono() {
+    let (mut e, t) = track(TrackKind::Audio, ChannelFormat::Stereo);
+    {
+        let tr = e.session_mut().track_mut(t).unwrap();
+        for (index, points) in [(0, vec![(64, -1.0), (64, 1.0), (128, 1.0)]), (1, vec![(0, 1.0)])] {
+            let points = points.into_iter().map(|(at, value)| AutomationPoint { at, value }).collect();
+            tr.automation.push(soundcraft_model::AutomationLane { param: AutoParam::Pan(index), points, enabled: true });
+        }
+    }
+    width(&mut e, t, "mono");
+    let mono = e.session().track(t).unwrap();
+    let values: Vec<_> = lane(mono, 0).iter().map(|p| (p.at, p.value)).collect();
+    assert_eq!(values, [(0, 0.0), (64, 0.0), (65, 1.0), (128, 1.0)]);
+    assert_eq!((pan_at(mono, 0, 64), pan_at(mono, 0, 128)), (0.0, 1.0));
+}
