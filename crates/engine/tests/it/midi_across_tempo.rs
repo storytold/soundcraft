@@ -494,3 +494,41 @@ fn a_midi_clip_ends_where_it_was_asked_to_at_another_tempo() {
         }
     }
 }
+
+/// Clips on bars and beats that touch still do at another tempo, wherever their edges were rounded to samples, and the ride of
+/// the first one still gets to its last value.
+#[test]
+fn touching_midi_clips_still_touch_at_a_slower_tempo_on_a_bars_and_beats_track() {
+    for how in ["move", "copy", "paste"] {
+        for bpm in 90..=200 {
+            let mut e = Engine::default();
+            e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+            e.execute("track.timebase", &json!({"tracks": ["Keys"], "ticks": true})).unwrap();
+            e.execute("options.automation_follows_edit", &json!({"value": true})).unwrap();
+            e.execute("event.tempo", &json!({"bpm": bpm, "at": 0})).unwrap();
+            let bar = |e: &Engine, n: i64| e.session().tempo.tick_to_samples(n * 3840, e.session().sample_rate);
+            let slow = bar(&e, 8);
+            e.execute("event.tempo", &json!({"bpm": 60, "at": slow})).unwrap();
+            let edges = [1, 2, 3].map(|n| bar(&e, n));
+            for (start, end) in [(edges[0], edges[1]), (edges[1], edges[2])] {
+                e.execute("midi.new_clip", &json!({"track": "Keys", "start": start, "end": end})).unwrap();
+            }
+            for (at, db) in [(edges[0], 0.0), (edges[1] - 1, -12.0), (edges[1], -24.0)] {
+                e.execute("automation.set_point", &json!({"track": "Keys", "param": "volume", "at": at, "value": db})).unwrap();
+            }
+            let to = bar(&e, 9);
+            if how == "paste" {
+                e.execute("edit.copy", &json!({"tracks": ["Keys"], "start": edges[0], "end": edges[2]})).unwrap();
+                e.execute("edit.paste", &json!({"tracks": ["Keys"], "at": to})).unwrap();
+            } else {
+                let ids: Vec<ClipId> = clips(&e, 0).iter().map(|c| c.id).collect();
+                e.execute("edit.move_clips", &json!({"clips": ids, "to": to, "copy": how == "copy"})).unwrap();
+            }
+            let there = clips(&e, slow);
+            assert_eq!(there[0].end(), there[1].start, "{how}, {bpm} bpm");
+            let track = e.session().track_by_name("Keys").unwrap();
+            let volume = track.automation.iter().find(|l| l.param == AutoParam::Volume).unwrap();
+            assert_eq!(volume.value_at(there[0].end() - 10, 0.0).round(), -12.0, "{how}, {bpm} bpm: the end of the ride");
+        }
+    }
+}

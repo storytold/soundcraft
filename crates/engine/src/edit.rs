@@ -38,24 +38,29 @@ impl<'a> TimeCtx<'a> {
     }
 }
 
-/// Where a clip lies in musical time: its start, counted from a point of the caller's, and its length, in ticks.
+/// Where a clip lies in musical time: its start and end, counted from a point of the caller's, and its length, in ticks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TickSpan {
     start: f64,
+    end: f64,
     length: f64,
 }
 
 impl TickSpan {
     /// The place of a clip that covers `range`, counted from `origin`.
     pub fn of(s: &Session, range: Range, origin: Samples) -> TickSpan {
-        let ticks = |at| s.tempo.samples_to_ticks_f(at, s.sample_rate);
-        TickSpan { start: ticks(range.start) - ticks(origin), length: whole_ticks(ticks(range.end) - ticks(range.start), range) }
+        TickSpan::from(TimeCtx::of(s), range, origin)
+    }
+
+    /// [`Self::of`] at the tempos of `t`.
+    fn from(t: TimeCtx<'_>, range: Range, origin: Samples) -> TickSpan {
+        let from_origin = |at| ticks_between(t, origin, at);
+        TickSpan { start: from_origin(range.start), end: from_origin(range.end), length: ticks_between(t, range.start, range.end) }
     }
 
     /// The place of `range` at the tempos of `t`, counted from its start.
     pub(crate) fn between(t: TimeCtx<'_>, range: Range) -> TickSpan {
-        let ticks = |at| t.tempo.samples_to_ticks_f(at, t.sr);
-        TickSpan { start: 0.0, length: whole_ticks(ticks(range.end) - ticks(range.start), range) }
+        TickSpan::from(t, range, range.start)
     }
 
     /// How long it is in samples from `at` on, or `length` where that is the same but for a sample of rounding.
@@ -93,25 +98,26 @@ impl TickSpan {
         // Not for a sample of rounding.
         let unless_same = |new: Samples, old: Samples| if new.abs_diff(old) <= 1 { old } else { new };
         // Both edges are placed the same way, so clips that touched each other still do.
-        let (from, start) = if on_bars {
-            let from = ticks(origin) + self.start;
-            (from, unless_same(t.sample_at(from), moved.start))
+        let (start, end) = if on_bars {
+            (unless_same(t.sample_at(ticks(origin) + self.start), moved.start), ticks(origin) + self.end)
         } else {
-            (ticks(moved.start), moved.start)
+            (moved.start, ticks(moved.start) + self.length)
         };
-        let end = unless_same(t.sample_at(from + self.length), moved.end).min(MAX_POSITION);
+        let end = unless_same(t.sample_at(end), moved.end).min(MAX_POSITION);
         Range::new(start, start.saturating_add(end.saturating_sub(start).max(1)))
     }
 }
 
-/// The `length` in ticks of a clip over `range`, as a whole number of ticks when it is within a sample of one. The end of a
-/// clip that lands at a faster tempo is rounded to a sample, which at a slower tempo is more than a sample: counted back from
-/// the rounded end, the clip would come back longer, and cut the one that touched it. Edges are kept on whole ticks, so
-/// moving a clip there and back gives the same clip.
-fn whole_ticks(length: f64, range: Range) -> f64 {
-    let whole = length.round();
-    let samples_per_tick = range.len() as f64 / length;
-    if whole >= 1.0 && (length - whole).abs() * samples_per_tick <= 1.0 { whole } else { length }
+/// The ticks from `from` to `at`, as a whole number when `at` is within a sample of one. The end of a clip that lands at a
+/// faster tempo is rounded to a sample, which at a slower tempo is more than a sample: counted back from the rounded end, the
+/// clip would come back longer, and cut the one that touched it. Edges are kept on whole ticks, so moving a clip there and
+/// back gives the same clip.
+fn ticks_between(t: TimeCtx<'_>, from: Samples, at: Samples) -> f64 {
+    let ticks = |at| t.tempo.samples_to_ticks_f(at, t.sr);
+    let exact = ticks(at) - ticks(from);
+    let whole = exact.round();
+    let samples_per_tick = at.saturating_sub(from) as f64 / exact;
+    if whole != 0.0 && (exact - whole).abs() * samples_per_tick <= 1.0 { whole } else { exact }
 }
 
 /// A clip of several that move together, as [`landing`] needs it: its range, whether it is MIDI and whether the track it
@@ -130,8 +136,7 @@ pub fn landing(t: TimeCtx<'_>, c: Moving, origin: Samples, delta: Samples) -> Ra
     if !c.midi || delta == 0 {
         return moved;
     }
-    let ticks = |at| t.tempo.samples_to_ticks_f(at, t.sr);
-    TickSpan { start: ticks(c.range.start) - ticks(origin), ..TickSpan::between(t, c.range) }.land(t, c.on_bars, moved, origin.saturating_add(delta))
+    TickSpan::from(t, c.range, origin).land(t, c.on_bars, moved, origin.saturating_add(delta))
 }
 
 /// `delta` limited so that none of the `clips` lands before 0 (see [`landing`]). A `delta` of 0 changes no time.
@@ -1539,12 +1544,12 @@ pub fn delta_for_end_at(s: &Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]
     let (origin, _) = limited_move(s, ids, 0, dest, anchor);
     let (t, me) = (TimeCtx::of(s), Moving { range: c.range(), midi: true, on_bars });
     let ticks = |at| t.tempo.samples_to_ticks_f(at, t.sr);
-    // Where the clip begins in ticks, for it to be as long as it is in ticks and end at `end`.
-    let begin = ticks(end) - TickSpan::between(t, c.range()).length;
+    // Where the clip begins in ticks, or on bars and beats the one at `origin`, for it to keep its length and end at `end`.
+    let place = TickSpan::from(t, c.range(), origin);
     delta = if on_bars {
-        t.sample_at(begin - (ticks(c.start) - ticks(origin))).saturating_sub(origin)
+        t.sample_at(ticks(end) - place.end).saturating_sub(origin)
     } else {
-        t.sample_at(begin).saturating_sub(c.start)
+        t.sample_at(ticks(end) - place.length).saturating_sub(c.start)
     };
     // Rounding may leave it a sample past `end`.
     for _ in 0..4 {
