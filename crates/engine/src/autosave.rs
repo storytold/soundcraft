@@ -9,6 +9,7 @@ use soundcraft_time::MAX_POSITION;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -36,6 +37,10 @@ pub struct Autosaver {
     jobs: Option<Sender<Job>>,
     thread: Option<std::thread::JoinHandle<()>>,
     failure: Arc<Mutex<Option<String>>>,
+    worked: Arc<AtomicBool>,
+    /// How many writes were handed over, and the count the newest one on disk had.
+    handed: AtomicU64,
+    saved: Arc<AtomicU64>,
 }
 
 enum Job {
@@ -50,18 +55,31 @@ impl Autosaver {
     pub fn new(root: PathBuf) -> Autosaver {
         let (tx, rx) = channel();
         let failure = Arc::new(Mutex::new(None));
-        let writer =
-            Writer { root, failure: Arc::clone(&failure), folder: None, pending: None, take_folders: Vec::new(), last: None, written: Ok(()) };
+        let worked = Arc::new(AtomicBool::new(false));
+        let saved = Arc::new(AtomicU64::new(0));
+        let writer = Writer {
+            root,
+            failure: Arc::clone(&failure),
+            worked: Arc::clone(&worked),
+            received: 0,
+            saved: Arc::clone(&saved),
+            folder: None,
+            pending: None,
+            take_folders: Vec::new(),
+            last: None,
+            written: Ok(()),
+        };
         let thread = std::thread::Builder::new().name("soundcraft-autosave".into()).spawn(move || writer.run(&rx));
         if let Err(e) = &thread {
             report(&failure, format!("{STOPPED}: {e}"));
         }
-        Autosaver { jobs: Some(tx), thread: thread.ok(), failure }
+        Autosaver { jobs: Some(tx), thread: thread.ok(), failure, worked, handed: AtomicU64::new(0), saved }
     }
 
     /// Autosave `session`, opened from the session file `origin`, soon, with the plan of the
     /// recording running in it.
     pub fn write(&self, session: Arc<Session>, origin: Option<String>, recording: Option<Recording>) {
+        self.handed.fetch_add(1, Ordering::Relaxed);
         self.send(Job::Write(session, origin, recording));
     }
 
@@ -101,6 +119,17 @@ impl Autosaver {
         self.failure.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
+    /// Whether an autosave was written without a failure since the last call.
+    pub fn worked(&self) -> bool {
+        self.worked.swap(false, Ordering::Acquire)
+    }
+
+    /// Whether the newest write handed over is the one on disk: [`Self::worked`] can be about an older one while the
+    /// newest still waits, or is being written.
+    pub fn newest_saved(&self) -> bool {
+        self.saved.load(Ordering::Relaxed) == self.handed.load(Ordering::Relaxed)
+    }
+
     fn send(&self, job: Job) {
         if self.jobs.as_ref().is_none_or(|tx| tx.send(job).is_err()) {
             report(&self.failure, STOPPED.into());
@@ -137,6 +166,11 @@ impl Drop for Autosaver {
 struct Writer {
     root: PathBuf,
     failure: Arc<Mutex<Option<String>>>,
+    /// Set by every write without a failure (`Autosaver::worked`).
+    worked: Arc<AtomicBool>,
+    /// How many writes came in, and what that was at the last one without a failure (`Autosaver::newest_saved`).
+    received: u64,
+    saved: Arc<AtomicU64>,
     /// The open session's folder.
     folder: Option<Autosave>,
     /// The newest session not written yet.
@@ -157,6 +191,7 @@ impl Writer {
             };
             match jobs.recv_timeout(wait) {
                 Ok(Job::Write(session, origin, recording)) => {
+                    self.received += 1;
                     // Noted for every change handed over, as only the newest of them is written.
                     if recording.is_some() {
                         let folder = take_folder(&self.root, &session.name, origin.as_deref());
@@ -195,6 +230,7 @@ impl Writer {
     fn write_pending(&mut self) {
         let Some((session, origin, recording)) = self.pending.take() else { return };
         self.last = Some(Instant::now());
+        let mut folders_noted = true;
         // This write goes over the last one: how that went no longer matters.
         self.failure.lock().unwrap_or_else(PoisonError::into_inner).take();
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
@@ -217,6 +253,7 @@ impl Writer {
                         return Err(err);
                     }
                     report(&self.failure, err.to_string());
+                    folders_noted = false;
                 }
             }
             a.write(&session, origin.as_deref(), recording.as_ref())?;
@@ -230,8 +267,13 @@ impl Writer {
             Ok(written) => written.map_err(|e| e.to_string()),
             Err(_) => Err("internal error (see the log)".into()),
         };
-        if let Err(e) = &self.written {
-            report(&self.failure, e.clone());
+        match &self.written {
+            Ok(()) if folders_noted => {
+                self.saved.store(self.received, Ordering::Relaxed);
+                self.worked.store(true, Ordering::Release);
+            }
+            Ok(()) => {}
+            Err(e) => report(&self.failure, e.clone()),
         }
     }
 }
@@ -792,7 +834,7 @@ pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
 }
 
 /// Why a recovery keeps the plan of a recording: a take in a Media Folder couldn't be placed, and
-/// a later recovery may still place it.
+/// a later recovery may still place it, or the plan itself couldn't be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanKept {
     /// Its Media Folder isn't connected (or its drive went away while the take was read).
@@ -801,6 +843,8 @@ pub enum PlanKept {
     NotListed,
     /// The Media Catalog is off, so no Media Folder is in use.
     CatalogOff,
+    /// The plan is there but can't be read or is damaged, so which takes it names isn't known.
+    Unreadable,
 }
 
 /// Like [`recover`], also reporting whether a skipped managed take still needs
@@ -894,8 +938,9 @@ fn saved_since(file: &Path, time: SystemTime, len: Option<u64>) -> bool {
 /// Folders), is left untouched and added to `skipped`, and ends its take there. So does a Media
 /// Folder that isn't available while its take's next part is looked for ([`next_part`]). For a
 /// Media Folder take, `keep_plan` says why a later recovery may still place it ([`why_kept`]); it
-/// stays empty when none can. When the plan's start lies beyond ±[`MAX_POSITION`], none of its
-/// takes is placed: each is added to `skipped`, its file untouched, and `None` is returned.
+/// stays empty when none can. A plan that can't be read is kept too ([`PlanKept::Unreadable`]).
+/// When the plan's start lies beyond ±[`MAX_POSITION`], none of its takes is placed: each is added
+/// to `skipped`, its file untouched, and `None` is returned.
 fn unfinished_takes(
     e: &Engine,
     left: &Leftover,
@@ -904,7 +949,14 @@ fn unfinished_takes(
     skipped: &mut Vec<String>,
     keep_plan: &mut Option<PlanKept>,
 ) -> Option<(Recording, Vec<(soundcraft_model::TrackId, PathBuf)>, Vec<PathBuf>)> {
-    let plan = unfinished_plan(left)?;
+    let plan = match unfinished_plan(left) {
+        Ok(plan) => plan?,
+        Err(err) => {
+            log::warn!("recovery couldn't read the plan of a recording, so its takes aren't placed: {err}");
+            *keep_plan = Some(PlanKept::Unreadable);
+            return None;
+        }
+    };
     // A start off the timeline is a damaged plan: placing the takes at the nearest end instead
     // would overwrite what is there, so they are left where they are and reported.
     if !(-MAX_POSITION..=MAX_POSITION).contains(&plan.start) {
@@ -1071,9 +1123,20 @@ fn find_next_part(part: &Path, previous: &Path, managed: bool, mut exists: impl 
     Ok(false)
 }
 
-/// The plan of the recording that never finished in `left`.
-fn unfinished_plan(left: &Leftover) -> Option<Recording> {
-    serde_json::from_str(&std::fs::read_to_string(left.dir.join(RECORDING)).ok()?).ok()
+/// The plan of the recording that never finished in `left`, `None` when it holds none.
+fn unfinished_plan(left: &Leftover) -> std::io::Result<Option<Recording>> {
+    match std::fs::read(left.dir.join(RECORDING)) {
+        Ok(text) => Ok(Some(serde_json::from_slice(&text)?)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// The folder a recording that never finished in `left` most likely wrote its takes into: the first
+/// its list ([`TAKE_FOLDERS`]) names, as a rename or Save As while it ran moves only where the next one goes.
+pub fn takes_folder(left: &Leftover) -> PathBuf {
+    let listed = listed_take_folders(&left.dir).into_iter().next();
+    listed.unwrap_or_else(|| take_folder(left.dir.parent().unwrap_or(&left.dir), &left.name, left.origin.as_deref()))
 }
 
 /// The Media Folders `e` has in use that are connected.
@@ -1098,15 +1161,21 @@ fn take_folder(root: &Path, name: &str, origin: Option<&str>) -> PathBuf {
 /// list ([`TAKE_FOLDERS`]) names. A session never saved had its folder under the autosave root
 /// without the `_` in front of a device's name (`AUX`) before [`sanitize_name`] put it there.
 fn named_take_folders(dir: &Path, name: &str, origin: Option<&str>) -> Vec<PathBuf> {
-    let mut folders: Vec<PathBuf> =
-        std::fs::read_to_string(dir.join(TAKE_FOLDERS)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-    // Takes only ever go into a folder of this name: a damaged list opens no other to recovery.
-    folders.retain(|d| d.file_name().is_some_and(|name| name == "Audio Files"));
+    let mut folders = listed_take_folders(dir);
     if let Some(root) = dir.parent() {
         folders.push(take_folder(root, name, None));
         folders.push(take_folder(root, name, origin));
         folders.push(root.join(name_part(name)).join("Audio Files"));
     }
+    folders
+}
+
+/// The folders the list ([`TAKE_FOLDERS`]) in the autosave folder `dir` names.
+fn listed_take_folders(dir: &Path) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> =
+        std::fs::read_to_string(dir.join(TAKE_FOLDERS)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+    // Takes only ever go into a folder of this name: a damaged list opens no other to recovery.
+    folders.retain(|d| d.file_name().is_some_and(|name| name == "Audio Files"));
     folders
 }
 
@@ -2159,6 +2228,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// An older write that worked says nothing of a newer one still waiting for its turn.
+    #[test]
+    fn the_newest_write_counts_as_saved_only_once_it_is_written() {
+        let root = folder("autosave-newest");
+        let w = Autosaver::new(root.clone());
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        w.write(e.session_arc(), None, None);
+        w.flush().unwrap();
+        assert!(w.newest_saved());
+        w.write(e.session_arc(), None, None);
+        assert!(w.worked() && !w.newest_saved(), "only the older one is on disk");
+        w.flush().unwrap();
+        assert!(w.worked() && w.newest_saved());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_flush_that_succeeds_drops_the_failure_of_an_older_write() {
         let dir = folder("autosave-superseded");
@@ -3002,6 +3088,9 @@ mod tests {
             let mut w = Writer {
                 root: dir.0.join("Writer"),
                 failure: Arc::clone(&failure),
+                worked: Arc::default(),
+                received: 0,
+                saved: Arc::default(),
                 folder: None,
                 pending,
                 take_folders: Vec::new(),
