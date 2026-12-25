@@ -346,6 +346,38 @@ fn merge_midi_just_before_a_muted_clip_is_heard() {
     }
 }
 
+/// A copied note at or after the end of a muted clip that doesn't end on a tick is heard, and one that starts on it is not.
+#[test]
+fn merge_midi_at_the_end_of_a_muted_clip_is_heard_after_it() {
+    // 192_000 is the tick 7680, which plays inside the muted clip, as the clip ends one sample later.
+    let (_, _, _, after) = merged_over(&[(96_000, 192_001, 74, true, false)]);
+    assert!(!after.contains(&(60, 7680)), "a note on the muted clip is silent: {after:?}");
+    assert!(after.contains(&(60, 8640)), "the note after it is heard: {after:?}");
+}
+
+/// A pasted note that lasts past the start of the next clip is cut there, also when the clip it starts in lies over it.
+#[test]
+fn merge_midi_cuts_a_note_where_the_next_clip_starts_when_they_overlap() {
+    let mut s = Session::default();
+    let from = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let onto = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let long = soundcraft_midi::Note { start: 2880, length: 2880, pitch: 60, velocity: 100, release_velocity: 64, channel: 0 };
+    let id = s.new_clip_id();
+    ops::place_clip(&mut s, from, Clip::midi(id, "copied", 0, 288_000, soundcraft_midi::Sequence { notes: vec![long], ..Default::default() }));
+    for (start, length) in [(0, 288_000), (96_000, 96_000)] {
+        let clip = Clip::midi(s.new_clip_id(), "there", start, length, soundcraft_midi::Sequence::default());
+        s.track_mut(onto).unwrap().playlist_mut().unwrap().clips.push(clip);
+    }
+    let mut e = Engine::new(s);
+    e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 288_000})).unwrap();
+    e.execute("edit.paste_merge_midi", &json!({"tracks": [onto.0], "at": 0})).unwrap();
+    let clips = e.session().track(onto).unwrap().clips();
+    let first = clips.iter().find(|c| c.start == 0).unwrap();
+    let soundcraft_model::ClipContent::Midi { sequence } = &first.content else { panic!("a MIDI clip") };
+    let lengths: Vec<_> = sequence.notes.iter().map(|n| (n.start, n.length)).collect();
+    assert_eq!(lengths, [(2880, 960)], "cut at tick 3840, where the next clip starts");
+}
+
 /// A clip that grows to the front goes before a locked one it passes: a track's clips stay in order.
 #[test]
 fn merge_midi_past_a_locked_clip_keeps_the_clips_in_order() {

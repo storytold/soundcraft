@@ -499,14 +499,19 @@ fn merge_hosts(s: &Session, track: soundcraft_model::TrackId, pasted: Range, end
 }
 
 /// Add to `host`, which starts at `host_tick`, the events of `pasted` that fall in `window` once
-/// `pasted` starts at `paste_tick`.
+/// `pasted` starts at `paste_tick`. A note that lasts past the end of `window` is cut there, also when
+/// `host` goes on past it.
 fn merge_events(host: &mut Clip, pasted: &soundcraft_midi::Sequence, paste_tick: i64, host_tick: i64, window: std::ops::Range<i64>) {
     let ClipContent::Midi { sequence } = &mut host.content else { return };
     let here = |tick: i64| {
         let at = paste_tick.saturating_add(tick);
         window.contains(&at).then(|| at.saturating_sub(host_tick))
     };
-    sequence.notes.extend(pasted.notes.iter().filter_map(|n| Some(soundcraft_midi::Note { start: here(n.start)?, ..*n })));
+    sequence.notes.extend(pasted.notes.iter().filter_map(|n| {
+        let start = here(n.start)?;
+        let room = window.end.saturating_sub(paste_tick.saturating_add(n.start));
+        Some(soundcraft_midi::Note { start, length: n.length.min(room), ..*n })
+    }));
     sequence.ctrls.extend(pasted.ctrls.iter().filter_map(|c| Some(soundcraft_midi::CtrlEvent { tick: here(c.tick)?, ..*c })));
     sequence.sysex.extend(pasted.sysex.iter().filter_map(|e| Some(soundcraft_midi::SysExEvent { tick: here(e.tick)?, ..e.clone() })));
     sequence.sort();
@@ -555,7 +560,7 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                     let mut beside = Vec::new();
                     let apart = first_start > pos && s.find_clip(first).is_some_and(|(_, h)| h.muted);
                     if apart {
-                        beside.push((Range::new(pos, first_start), first_tick_from(&tempo, sr, first_start)));
+                        beside.push((Range::new(pos, first_start), tempo.samples_to_ticks(pos, sr), first_tick_from(&tempo, sr, first_start)));
                     } else if first_start > pos
                         && let Some(h) = s.find_clip_mut(first)
                     {
@@ -585,8 +590,10 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                         let mut to = starts.get(i + 1).copied().unwrap_or(i64::MAX);
                         let mut end = want_end.min(next.unwrap_or(Samples::MAX));
                         if h.muted && end > h.end() {
-                            beside.push((Range::new(h.end(), end), to));
-                            to = tempo.samples_to_ticks(h.end(), sr);
+                            // A note at or after the muted clip's end is the next clip's: the nearest tick can play inside it.
+                            let after = first_tick_from(&tempo, sr, h.end());
+                            beside.push((Range::new(h.end(), end), after, to));
+                            to = after;
                             end = h.end();
                         }
                         let longer = end > h.end();
@@ -600,12 +607,12 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                             h.trim_end_to(end);
                         }
                     }
-                    for (range, to) in beside {
+                    for (range, first, to) in beside {
                         let from = tempo.samples_to_ticks(range.start, sr);
                         let mut part = c.clone();
                         part.start = range.start;
                         part.trim_end_to(range.end);
-                        merge_events(&mut part, &pasted, paste_tick, from, from..to);
+                        merge_events(&mut part, &pasted, paste_tick, from, first..to);
                         let ClipContent::Midi { sequence } = &mut part.content else { continue };
                         retain_midi_window(sequence, 0..to.saturating_sub(from));
                         if sequence.notes.is_empty() && sequence.ctrls.is_empty() && sequence.sysex.is_empty() {
