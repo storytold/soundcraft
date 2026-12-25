@@ -2176,7 +2176,7 @@ fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: 
             canceled = true;
             ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::unique("dlg_cancel"), true));
         }
-        let b = egui::Button::new(egui::RichText::new(crate::localization::text(ok)).strong()).fill(Tokens::current().accent);
+        let b = crate::widgets::primary_button(crate::localization::text(ok));
         let r = ui.add_enabled(ready, b);
         if focus {
             r.request_focus();
