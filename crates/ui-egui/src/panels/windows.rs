@@ -87,7 +87,8 @@ pub(super) fn win(ctx: &egui::Context, open: &mut bool, title: &str, size: egui:
     }
     // The title is translated for display, but the id keeps the English source so a language
     // switch does not move or resize the window.
-    egui::Window::new(crate::localization::text(title)).id(egui::Id::unique(title)).open(open).default_size(size).show(ctx, body);
+    let shown = egui::Window::new(crate::localization::text(title)).id(egui::Id::unique(title)).open(open).default_size(size).show(ctx, body);
+    super::escape::window(ctx, &shown, open);
 }
 
 fn automation(app: &mut SoundApp, ctx: &egui::Context) {
@@ -269,15 +270,19 @@ fn metadata(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.show_metadata = open;
 }
 
+/// The MIDI Event List's title in English, which is also its id.
+pub(crate) const EVENT_LIST: &str = "MIDI Event List";
+
 /// MIDI Event List for the target clip: velocity is editable, start/pitch/length are read-only, and notes can be
 /// deleted.
 fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_event_list;
-    win(ctx, &mut open, "MIDI Event List", vec2(420.0, 360.0), |ui| {
+    win(ctx, &mut open, EVENT_LIST, vec2(420.0, 360.0), |ui| {
         let Some(cid) = crate::midi_editor::target_clip(app) else {
             ui.label(crate::localization::text("Select a MIDI clip."));
             return;
         };
+        app.midi.switch_clip(cid);
         let notes = match app.engine.session().find_clip(cid).map(|(_, c)| c.content.clone()) {
             Some(ClipContent::Midi { sequence }) => sequence.notes,
             _ => Vec::new(),
@@ -351,15 +356,7 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
         if let Some(p) = clicked
             && let Some(cid) = crate::midi_editor::target_clip(app)
         {
-            // Step input: add the note at the insertion point (relative to the clip) and advance.
-            let s = app.engine.session();
-            let (clip_start, at) = (s.find_clip(cid).map_or(0, |(_, c)| c.start), s.edit.selection.start);
-            let rel = s.tempo.samples_to_ticks(at, s.sample_rate) - s.tempo.samples_to_ticks(clip_start, s.sample_rate);
-            let len = soundcraft_time::TICKS_PER_QUARTER / 2;
-            let _ = app.run("midi.note_add", json!({"clip": cid.0, "pitch": p, "start_ticks": rel.max(0), "length_ticks": len}));
-            let s = app.engine.session();
-            let next = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(at, s.sample_rate) + len, s.sample_rate);
-            let _ = app.run("transport.locate", json!({"at": next}));
+            step_input(app, cid, p);
         }
         ui.label(
             egui::RichText::new(crate::localization::text("Click keys to step-enter notes into the selected MIDI clip at the insertion point."))
@@ -369,12 +366,25 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.show_midi_keyboard = open;
 }
 
+/// Step input from the MIDI keyboard: add note `pitch` to clip `cid` at the insertion point and move
+/// the insertion past it, as an edit of the insertion (during a record pass recording goes on).
+pub(crate) fn step_input(app: &mut SoundApp, cid: soundcraft_model::ClipId, pitch: u8) {
+    let s = app.engine.session();
+    let (clip_start, at) = (s.find_clip(cid).map_or(0, |(_, c)| c.start), s.edit.selection.start);
+    let rel = s.tempo.samples_to_ticks(at, s.sample_rate) - s.tempo.samples_to_ticks(clip_start, s.sample_rate);
+    let len = soundcraft_time::TICKS_PER_QUARTER / 2;
+    let _ = app.run("midi.note_add", json!({"clip": cid.0, "pitch": pitch, "start_ticks": rel.max(0), "length_ticks": len}));
+    let s = app.engine.session();
+    let next = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(at, s.sample_rate) + len, s.sample_rate);
+    let _ = app.run("transport.locate", json!({"at": next, "cue": true}));
+}
+
 fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_workspace;
     if !open {
         return;
     }
-    egui::Window::new(crate::localization::text("Workspace"))
+    let shown = egui::Window::new(crate::localization::text("Workspace"))
         .id(egui::Id::unique("Workspace"))
         .open(&mut open)
         .default_size(vec2(460.0, 420.0))
@@ -429,6 +439,7 @@ fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
                 egui::RichText::new(crate::localization::text("Double-click to import audio/MIDI at the insertion point or open a session.")).small(),
             );
         });
+    crate::panels::escape_window(ctx, &shown, &mut open);
     app.ui.show_workspace = open;
 }
 
@@ -568,6 +579,12 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.custom_look = app.ui.custom_look.clone();
     // Language is a global preference like the theme: recalling a configuration keeps the current one.
     st.language = app.ui.language;
+    // What was opened or said since, and the devices in use now, are not part of a window layout.
+    st.recent_sessions = app.ui.recent_sessions.clone();
+    st.audio = app.ui.audio.clone();
+    st.midi_inputs_off = app.ui.midi_inputs_off.clone();
+    st.workspace_dir = app.ui.workspace_dir.clone();
+    st.status = app.ui.status.clone();
     st.show_preferences = app.ui.show_preferences;
     st.preferences_page = app.ui.preferences_page;
     st.show_unavailable_preferences = app.ui.show_unavailable_preferences;
@@ -599,10 +616,16 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
 }
 
 /// The audio systems as last enumerated (enumerating probes devices: done when the window opens
-/// and on Refresh, not every frame).
-fn audio_systems(ctx: &egui::Context, refresh: bool) -> Arc<Vec<AudioSystem>> {
+/// and on Refresh, not every frame). While the output device has not answered (`blocked`) the audio
+/// system may be stuck, and enumerating asks it on the UI thread: the list as last enumerated, else
+/// none, until the device has answered.
+fn audio_systems(ctx: &egui::Context, refresh: bool, blocked: bool) -> Arc<Vec<AudioSystem>> {
     let id = egui::Id::unique("audio_systems");
-    if !refresh && let Some(s) = ctx.data(|d| d.get_temp::<Arc<Vec<AudioSystem>>>(id)) {
+    let cached = ctx.data(|d| d.get_temp::<Arc<Vec<AudioSystem>>>(id));
+    if blocked {
+        return cached.unwrap_or_default();
+    }
+    if !refresh && let Some(s) = cached {
         return s;
     }
     let s = Arc::new(soundcraft_playback::devices::audio_systems());
@@ -816,7 +839,8 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     };
     let mut refresh = false;
     let mut apply = false;
-    let systems = audio_systems(ctx, false);
+    let waiting = app.player().is_some_and(soundcraft_playback::Player::output_pending);
+    let systems = audio_systems(ctx, false, waiting);
     win(ctx, &mut open, "Playback Engine", vec2(460.0, 360.0), |ui| {
         let t = Tokens::current();
         egui::Grid::new("pe").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
@@ -861,7 +885,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button(crate::localization::text("Refresh devices")).clicked() {
+            if ui.add_enabled(!waiting, egui::Button::new(crate::localization::text("Refresh devices"))).clicked() {
                 refresh = true;
             }
             let changed = draft != app.ui.audio;
@@ -887,7 +911,9 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         egui::Grid::new("pe-state").num_columns(2).show(ui, |ui| {
             ui.label(crate::localization::text("Output"));
             ui.label(app.player().map_or(crate::localization::text("none").to_string(), |p| {
-                if p.silent {
+                if p.output_pending() {
+                    crate::localization::text("device not answering yet (silent clock)").to_string()
+                } else if p.silent {
                     crate::localization::text("no device (silent clock)").to_string()
                 } else {
                     // On the device default, the size it runs at: on Core Audio not always the size
@@ -949,7 +975,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         midi_inputs(app, ui);
     });
     if refresh {
-        audio_systems(ctx, true);
+        audio_systems(ctx, true, waiting);
     }
     if apply && let Err(e) = app.apply_audio_config(draft.clone()) {
         app.ui.status = e;
@@ -985,7 +1011,9 @@ pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<s
     serde_json::to_value(load).map_err(|e| e.to_string())
 }
 
-/// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices;
+/// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices (`systems` is
+/// null while the output device has not answered yet: the audio system may be stuck, so it is not
+/// asked to list them);
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
 /// the choice and reopens the devices. Always returns the choice, the open device (with its `id`, the
 /// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
@@ -1017,7 +1045,7 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
     }
     let device = app.player().map(|pl| {
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
-        json!({"name": pl.device_name, "id": pl.device_id, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent})
+        json!({"name": pl.device_name, "id": pl.device_id, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent, "pending": pl.output_pending()})
     });
     let input = app.recorder.as_ref().map(|r| json!({"name": r.device_name, "id": r.device_id}));
     let mut out = json!({
@@ -1030,7 +1058,10 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         "latency": latency_json(app),
     });
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
-        out["systems"] = json!(soundcraft_playback::devices::audio_systems());
+        // Not while the output device has not answered: the audio system may be stuck, and
+        // listing asks it on the UI thread. `systems` is null until the device has answered.
+        let pending = app.player().is_some_and(soundcraft_playback::Player::output_pending);
+        out["systems"] = if pending { Value::Null } else { json!(soundcraft_playback::devices::audio_systems()) };
     }
     Ok(out)
 }
@@ -1120,7 +1151,9 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
 /// (true when the output is open in Device default mode, with no fixed size chosen), a
 /// `buffer_note` when that is not the chosen size (`input_buffer_note` for the open input), its
 /// sample rate, the reported output and input `latency`, and delay compensation. `applied` is
-/// true only when an audio device is open.
+/// true only when an audio device is open. `pending` is true while the output device has not
+/// answered yet (as in `ui.audio_device`): `applied: false` then is not final, the device is taken
+/// up when it answers.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut audio = serde_json::Map::new();
@@ -1153,6 +1186,7 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     };
     Ok(json!({
         "applied": applied,
+        "pending": app.player.as_ref().is_some_and(soundcraft_playback::Player::output_pending),
         "device": device,
         // Which one is open when two have that name, or when the default replaced the chosen one.
         "device_id": app.player.as_ref().map(|player| &player.device_id),

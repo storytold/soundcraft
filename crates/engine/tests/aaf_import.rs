@@ -2,7 +2,7 @@ use craft_audio::{AudioBuffer, BitDepth, EncodeOptions};
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, file_access};
 use soundcraft_interchange::aaf::{AafOptions, MediaError, MediaInfo, MediaResolver, read_aaf, read_turnover_from};
-use soundcraft_model::{ChannelFormat, Session, TrackKind};
+use soundcraft_model::{ChannelFormat, MAX_NAME_CHARS, Session, TrackKind};
 use soundcraft_time::SampleRate;
 use std::{
     io::{Cursor, Read},
@@ -301,6 +301,91 @@ fn rust_reader_turns_an_aaf_file_into_editable_tracks() {
     assert_eq!(edits, [(48000, 96000, 48000), (192000, 48000, 168000), (0, 240000, 72000)]);
     assert_eq!(e.session().timecode_start, 3600 * 48000);
     assert_eq!(e.session().tracks[1].channels(), 2);
+}
+
+/// The recordings an import of `f` brings in, by the first sample of each.
+fn imported(f: &AafFolder, preview: &Value) -> soundcraft_engine::Result<Vec<f32>> {
+    let mut e = Engine::default();
+    e.execute("file.import_aaf", &json!({"plan": preview["plan"], "media_dir": f.dir, "selected": [0, 1]}))?;
+    Ok(e.session().sources.iter().map(|s| e.session().pool.get(s.id).unwrap().buffer.channels[0][0]).collect())
+}
+
+/// An AAF with separate files has them in "<its name> Audio Files" beside it. They are found with the AAF's own folder
+/// as the media folder, also when the AAF was renamed, and a file of the same name beside the AAF isn't taken instead.
+#[test]
+fn an_aafs_audio_folder_beside_it_is_found() {
+    let names = ["Diálogo á #1.wav", "Ambiente estéreo.wav"];
+    // Named after the AAF.
+    let f = AafFolder::new();
+    let folder = f.dir.join("Montaje sintético Audio Files");
+    std::fs::create_dir(&folder).unwrap();
+    for name in names {
+        std::fs::rename(f.dir.join(name), folder.join(name)).unwrap();
+    }
+    let preview = f.preview().unwrap();
+    assert!(!preview["plan"]["warnings"].to_string().contains("Missing media"), "{preview}");
+    assert_eq!(imported(&f, &preview).unwrap().len(), 2);
+    // Another media folder was chosen: only that one is looked in.
+    let other = f.dir.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let aaf = f.dir.join("Montaje sintético.aaf");
+    assert!(Engine::default().execute("file.preview_aaf", &json!({"path": aaf, "media_dir": other})).is_err());
+
+    // Named by the locator, with another recording of that name and length beside the AAF.
+    let f = AafFolder::new();
+    let folder = f.dir.join("Mix Audio Files");
+    std::fs::create_dir(&folder).unwrap();
+    let audio = AudioBuffer { sample_rate: 48000, channels: vec![vec![0.5; 384000]] };
+    let options = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int16);
+    std::fs::write(folder.join("Dialogue.wav"), craft_audio::encode(&audio, &options).unwrap()).unwrap();
+    std::fs::rename(f.dir.join(names[0]), f.dir.join("Dialogue.wav")).unwrap();
+    let preview = with_locator(&f, "Mix%20Audio%20Files/Dialogue.wav").unwrap();
+    let levels = imported(&f, &preview).unwrap();
+    assert!(levels.iter().any(|l| (l - 0.5).abs() < 0.01), "the recording in the audio folder: {levels:?}");
+}
+
+/// Off Windows a backslash can be part of the name of the audio folder that a locator names.
+#[cfg(not(windows))]
+#[test]
+fn an_audio_folder_with_a_backslash_in_its_name_is_found() {
+    let f = AafFolder::new();
+    let folder = f.dir.join("Mix\\A Audio Files");
+    std::fs::create_dir(&folder).unwrap();
+    let audio = AudioBuffer { sample_rate: 48000, channels: vec![vec![0.5; 384000]] };
+    let options = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Int16);
+    std::fs::write(folder.join("Dial.wav"), craft_audio::encode(&audio, &options).unwrap()).unwrap();
+    std::fs::rename(f.dir.join("Diálogo á #1.wav"), f.dir.join("Dial.wav")).unwrap();
+    let preview = with_locator(&f, "Mix%5CA%20Audio%20Files/Dial.wav").unwrap();
+    let levels = imported(&f, &preview).unwrap();
+    assert!(levels.iter().any(|l| (l - 0.5).abs() < 0.01), "the recording in the audio folder: {levels:?}");
+}
+
+/// An audio folder that is a link isn't followed, and a plan can't name one either, wherever it leads.
+#[test]
+fn an_aafs_audio_folder_that_is_a_link_is_not_followed() {
+    for target in ["elsewhere", "Other Audio Files"] {
+        audio_folder_link_is_not_followed(target);
+    }
+}
+
+fn audio_folder_link_is_not_followed(target: &str) {
+    let f = AafFolder::new();
+    let (outside, inside) = (f.dir.join(target), f.dir.join("Montaje sintético Audio Files"));
+    let preview = f.preview().unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    for name in ["Diálogo á #1.wav", "Ambiente estéreo.wav"] {
+        std::fs::rename(f.dir.join(name), outside.join(name)).unwrap();
+    }
+    if !folder_link(&outside, &inside) {
+        return;
+    }
+    let found = f.preview();
+    let mut plan = preview.clone();
+    plan["plan"]["sources"][0]["path"] = json!(inside.join("Diálogo á #1.wav"));
+    let named = imported(&f, &plan);
+    remove_link(&inside);
+    assert!(found.unwrap_err().to_string().contains("none of the referenced files were found"));
+    assert!(named.unwrap_err().to_string().contains("outside the media folder"));
 }
 
 #[test]
@@ -848,6 +933,24 @@ fn a_plan_previewed_on_a_mapped_drive_imports() {
         drop(link);
         assert_eq!(result.unwrap(), 2, "embedded: {embedded}");
     }
+}
+
+/// Recordings in the audio folder of an AAF on a mapped drive import as well: preview names them under the share.
+#[cfg(windows)]
+#[test]
+fn an_aafs_audio_folder_on_a_mapped_drive_imports() {
+    let f = AafFolder::new();
+    let folder = f.dir.join("Montaje sintético Audio Files");
+    std::fs::create_dir(&folder).unwrap();
+    for name in ["Diálogo á #1.wav", "Ambiente estéreo.wav"] {
+        std::fs::rename(f.dir.join(name), folder.join(name)).unwrap();
+    }
+    let Some(link) = through_a_share(&f.dir) else { return };
+    let mapped = &link.0;
+    let mut e = Engine::default();
+    let preview = e.execute("file.preview_aaf", &json!({"path": mapped.join("Montaje sintético.aaf"), "media_dir": mapped})).unwrap();
+    e.execute("file.import_aaf", &json!({"plan": preview["plan"], "media_dir": mapped, "selected": [0, 1]})).unwrap();
+    assert_eq!(e.session().sources.len(), 2);
 }
 
 /// An AAF on a mapped drive opens at the path given (made absolute), not at its `\\?\UNC\…` real
@@ -2576,5 +2679,54 @@ fn a_two_frame_marker_at_50_fps_is_a_selection_and_long_text_is_noted() {
     let notice = "Marker names or comments longer than the session allows were shortened (1 occurrences)";
     for said in [&p, &report] {
         assert!(said["warnings"].as_array().unwrap().iter().any(|w| w == notice), "{said}");
+    }
+}
+
+/// Names longer than a session holds are shortened, and a track whose name is taken gets another one. The report
+/// says both.
+#[test]
+fn long_names_and_taken_track_names_import_with_a_notice() {
+    use craft_aaf::model::{CItem, Document};
+    use craft_aaf::time::FrameRate;
+    let long = "n".repeat(MAX_NAME_CHARS + 50);
+    for embedded in [true, false] {
+        let f = DocAaf::new();
+        let mut source = f.source("Kick.wav", 48000, embedded);
+        source.name.clone_from(&long);
+        let mut edit = cut(0, 0, 10);
+        if let CItem::Clip(clip) = &mut edit {
+            clip.name.clone_from(&long);
+        }
+        let mut c = sound_composition(&long, FrameRate::FPS_25, vec![edit]);
+        let mut second = c.tracks[0].clone();
+        second.number = 2;
+        let mut third = second.clone();
+        (third.number, third.name) = (3, long.clone());
+        let mut fourth = third.clone();
+        fourth.number = 4;
+        c.tracks.extend([second, third, fourth]);
+        f.write(&Document { compositions: vec![c], sources: vec![source], ..Default::default() });
+        let mut e = Engine::default();
+        let p = e.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+        assert_eq!(p["plan"].get("embedded_aaf").is_some(), embedded, "{p}");
+        let r = e.execute("file.import_aaf", &json!({"plan": p["plan"], "media_dir": f.dir, "selected": [0, 1, 2, 3]})).unwrap();
+        let s = e.session();
+        let names: Vec<&str> = s.tracks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names[..3], ["A1", "A1 1", &long[..MAX_NAME_CHARS]]);
+        // Cut back to the length a session holds when it is opened again, it would be the third one's name.
+        assert!(names[3].len() <= MAX_NAME_CHARS && names[3] != names[2], "{}", names[3]);
+        let playlists = s.tracks[2..].iter().flat_map(|t| &t.playlists).map(|p| p.name.trim_end_matches(".01"));
+        assert!(playlists.clone().count() > 0 && playlists.clone().all(|n| n.len() <= MAX_NAME_CHARS && n.starts_with("nn")));
+        let kept = s.tracks.iter().flat_map(|t| t.clips()).map(|c| &c.name).chain(s.sources.iter().map(|s| &s.name)).chain([&s.name]);
+        assert!(kept.into_iter().all(|n| long.starts_with(n.as_str()) && n.len() == MAX_NAME_CHARS), "{embedded}");
+        let said = |what: &str| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(what));
+        assert!(said("are shortened") && said("Track A1 is renamed to A1 1"), "{r}");
+        assert!(r["handles"].as_array().unwrap().iter().all(|h| h["clip"].as_str().unwrap().len() <= MAX_NAME_CHARS), "{r}");
+        // The preview counts the same names.
+        let count = |v: &Value| {
+            let notes = v["warnings"].as_array().unwrap().iter().filter_map(Value::as_str);
+            notes.filter(|w| w.contains("are shortened")).map(str::to_owned).collect::<Vec<_>>()
+        };
+        assert_eq!(count(&p), count(&r));
     }
 }

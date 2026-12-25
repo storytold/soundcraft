@@ -66,7 +66,9 @@ while recordings are written to disk as they record, a long take going on in a n
 Files played from disk (`crates/mix/src/stream.rs`) share one memory limit for the whole app, 1 GB
 unless `setup.disk_cache` or *Setup › Playback Engine* says otherwise. When it is full, blocks
 nothing plays go first, then the read-ahead furthest from playing. The block a clip plays and the
-next one are always read, even over the limit. The waveform overviews are not counted.
+next one are always read, even over the limit, for up to eight clips of one file playing at once
+(a ninth at another place in the file is not followed, so its block may not be there). The
+waveform overviews are not counted.
 One thread reads ahead, up to four blocks of a file in a row, because a hard disk takes longer to
 get to a file than to read a block. At Play and at a jump playback stands still until the blocks
 that sound first are read, five seconds at most, and the window goes on meanwhile. A recording
