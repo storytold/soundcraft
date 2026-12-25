@@ -2027,3 +2027,16 @@ fn moving_to_the_next_track_keeps_a_linked_timeline_selection_in_step() {
         assert_eq!(edit.timeline_selection, if linked { edit.selection } else { before }, "linked: {linked}");
     }
 }
+
+/// Cut in Shuffle over an audio track and an aux: the aux doesn't close up, so after the range it plays as before.
+#[test]
+fn cut_in_shuffle_leaves_the_level_of_an_aux_after_the_range() {
+    let (mut e, t, _) = long("shuffle", &[(0, 100_000, 0)]);
+    let aux = TrackId(e.execute("track.new", &json!({"kind": "aux"})).unwrap()["tracks"][0].as_u64().unwrap());
+    for (at, value) in [(0, 0.0), (49_999, 0.0), (50_000, -20.0)] {
+        run(&mut e, "automation.set_point", json!({"track": aux.0, "param": "volume", "at": at, "value": value}));
+    }
+    run(&mut e, "edit.cut", json!({"tracks": [t.0, aux.0], "start": 40_000, "end": 60_000}));
+    let level = |at| e.session().track(aux).unwrap().automation[0].value_at(at, 0.0);
+    assert_eq!((level(39_999), level(60_000), level(90_000)), (0.0, -20.0, -20.0));
+}

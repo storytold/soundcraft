@@ -383,9 +383,13 @@ fn cut_track(s: &mut Session, t: TrackId, r: soundcraft_time::Range, sh: bool, f
         // move with the room Paste makes there, and bend the curve that comes back.
         let edge = r.start.saturating_sub(1);
         for l in s.track_mut(t).into_iter().flat_map(|t| &mut t.automation) {
-            let before = l.value_at(edge, 0.0);
-            if l.clear_range(r.start, r.end) > 0 && r.start > 0 {
-                l.set_point(edge, before);
+            let (before, after) = (l.value_at(edge, 0.0), l.value_at(r.end, 0.0));
+            if l.clear_range(r.start, r.end) > 0 {
+                if r.start > 0 {
+                    l.set_point(edge, before);
+                }
+                // A track without clips there (an aux) goes on sounding after the range.
+                l.set_point(r.end, after);
             }
         }
     } else if follow {
