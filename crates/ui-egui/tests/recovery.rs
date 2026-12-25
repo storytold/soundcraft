@@ -401,7 +401,7 @@ fn a_held_enter_answers_one_question_only() {
         h.event(enter(true));
         h.run_steps(1);
     }
-    assert!(!h.state().ui.status.contains("Other"), "its repeats don't answer the next one: {}", h.state().ui.status);
+    assert_eq!(h.state().leftovers.len(), 1, "its repeats don't answer the next one");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -439,8 +439,9 @@ fn space_after_a_recovery_leaves_the_next_question_alone() {
     h.run_steps(3);
     h.key_press(egui::Key::Space);
     h.run_steps(3);
+    let asked = h.state().leftovers.len();
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(!h.state().ui.status.contains("Other"), "Space must not press the next Recover: {}", h.state().ui.status);
+    assert_eq!(asked, 1, "Space must not answer the next question");
 }
 
 /// A file dropped on the window is the session's from the start, also while it is still being read.
@@ -454,6 +455,31 @@ fn space_while_a_dropped_file_is_read_keeps_the_session_beside_the_question() {
     soundcraft_ui_egui::dialogs::open_path(h.state_mut(), &wav);
     h.key_press(egui::Key::Space);
     h.run_steps(3);
+    let asked = h.state().leftovers.len();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(asked, 1, "Space must not answer the question");
+}
+
+#[derive(Debug)]
+struct Dropped(PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        Err("read from its path".into())
+    }
+}
+
+/// A key pressed in the very frame a file is dropped is the session's as well.
+#[test]
+fn space_in_the_frame_of_a_drop_leaves_the_question_alone() {
+    let _one = one_at_a_time();
+    let (dir, _, mut h) = launch_with_a_leftover("recovery-drop-frame");
+    h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped(dir.join("Door.wav"))));
+    h.event(egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(1);
     let asked = h.state().leftovers.len();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(asked, 1, "Space must not answer the question");

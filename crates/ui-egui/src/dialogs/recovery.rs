@@ -103,6 +103,7 @@ fn begun(app: &SoundApp) -> bool {
         || app.engine.path.is_some()
         || app.imports.busy()
         || app.opening.pending()
+        || !app.pending_drops.is_empty()
         || app.has_unsaved_changes()
 }
 
