@@ -1483,7 +1483,8 @@ fn playing_from_before_a_loop_reaches_its_end_then_stays_inside_it() {
     assert!(seen[0] < lp.start, "the lead-in before the loop plays: {}", seen[0]);
     let first_round = seen.iter().position(|&p| p > lp.start).unwrap();
     let wrap = seen.windows(2).position(|w| w[1] < w[0]).map(|i| i + 1).expect("the loop goes round");
-    assert!(first_round < wrap && seen[wrap - 1] <= lp.end, "the first pass reaches the loop end");
+    // The position is reported per callback of 256 frames, from blocks of up to 512.
+    assert!(first_round < wrap && seen[wrap - 1] <= lp.end && seen[wrap - 1] + 512 >= lp.end, "the first pass reaches the loop end: {seen:?}");
     assert!(seen[wrap..].iter().all(|&p| p >= lp.start && p <= lp.end), "every later round stays inside the loop: {seen:?}");
 }
 
