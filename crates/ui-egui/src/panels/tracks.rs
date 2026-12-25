@@ -163,9 +163,12 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
                 if shown { t.text } else { t.text_dim },
             );
             show_focus(ui.painter(), r, &resp);
-            if resp.clicked() {
+            if resp.clicked() && !crate::widgets::context_menu_by_key(&resp) {
                 crate::edit_window::click_track(app, soundcraft_model::TrackId(id), ui.input(|i| i.modifiers), |s, t| !in_closed_folder(s, t));
             }
+            crate::widgets::context_menu(&resp, app.dialogs.open.is_none(), |ui| {
+                crate::batch_rename::context_menu(app, ui, TrackId(id), resp.id);
+            });
             track_reorder::begin(app, &resp, TrackId(id), view);
         }
         rows

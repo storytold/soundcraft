@@ -5239,7 +5239,7 @@ fn sealing_for_transport_does_not_reclaim_before_the_command_is_sent() {
 /// it makes no strip, plugin, bus or processing order itself, and what it no longer needs goes back.
 #[test]
 fn structural_edits_during_playback_use_parts_made_ahead() {
-    use soundcraft_model::{ChannelFormat, Insert, Route, SendSlot, TrackKind};
+    use soundcraft_model::{ChannelFormat, Clip, Insert, Route, SendSlot, SourceAudio, SourceId, TrackKind};
     type Edit = (&'static str, fn(&mut Session));
     clap_fixture::fixture_dir();
     let (tx, rx) = channel();
@@ -5250,10 +5250,23 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
     for _ in 0..2 {
         s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     }
-    let edits: [Edit; 10] = [
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 480_000]] };
+    s.pool.insert(SourceId(905), Arc::new(SourceAudio::new(audio)));
+    let edits: [Edit; 15] = [
         ("open", |_| {}),
         ("a plugin", |s| s.tracks[0].mixer.inserts[1] = Some(Insert::new("compressor"))),
         ("another plugin in its place", |s| s.tracks[0].mixer.inserts[1] = Some(Insert::new("eq_7band"))),
+        ("a clip with a gain, an EQ and a compressor", |s| {
+            let clip = s.new_clip_id();
+            s.tracks[0].playlist_mut().unwrap().clips.push(Clip::audio(clip, "x", SourceId(905), 0, 0, 480_000));
+            for param in ["gain", "eq.output_gain", "comp.threshold"] {
+                s.edit.values.insert(format!("clip_fx.{}.{param}", clip.0), -3.0);
+            }
+        }),
+        ("a wider track", |s| s.tracks[0].format = ChannelFormat::Stereo),
+        ("a narrower one", |s| s.tracks[0].format = ChannelFormat::Mono),
+        ("no EQ on the clip", |s| s.edit.values.retain(|k, _| !k.contains(".eq."))),
+        ("no clip effects", |s| s.edit.values.clear()),
         ("a hosted plugin", |s| s.tracks[1].mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"))),
         ("no plugins", |s| s.tracks.iter_mut().for_each(|t| t.mixer.inserts.iter_mut().for_each(|i| *i = None))),
         ("a bus, a send and an aux", |s| {
@@ -5293,11 +5306,20 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
     }
     st.fill(&mut [0.0; 2048], 2);
     assert_eq!(st.mix.parts_made_here(), 0, "edits in a row");
-    // Another sample rate: a new engine, and parts for it.
+    // Another sample rate: a new engine, and parts for it, also for a wider main mix and clip effects.
+    s.tracks[0].playlist_mut().unwrap().clips.iter().for_each(|c| {
+        s.edit.values.insert(format!("clip_fx.{}.eq.output_gain", c.id.0), -3.0);
+    });
+    s.outputs[0].format = ChannelFormat::Surround51;
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    st.fill(&mut [0.0; 2048], 2);
+    let wide = st.mix.main_meter.peaks.len();
     s.sample_rate = soundcraft_time::SampleRate::HZ_44100;
     assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
     st.fill(&mut [0.0; 2048], 2);
-    assert_eq!(st.mix.parts_made_here(), 0, "another sample rate");
+    assert_eq!((st.mix.parts_made_here(), st.engines_made_here), (0, 0), "another sample rate");
+    assert!(wide > 2);
+    assert_eq!(st.mix.main_meter.peaks.len(), wide);
 }
 
 /// The UI reads the meters while a track comes and another goes: the snapshot gets what was made ahead for it a little
