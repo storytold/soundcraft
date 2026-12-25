@@ -331,7 +331,7 @@ where
         move |data: &[T], info: &cpal::InputCallbackInfo| {
             crate::mark_audio_thread();
             #[cfg(not(target_arch = "wasm32"))]
-            let _working = priority.ask(data.len() / frame, hz);
+            priority.ask(data.len() / frame, hz);
             sh.input_latency.observe(crate::latency::input_report(info), data.len() / frame, hz);
             sh.guarded(|| {
                 for part in data.chunks(chunk) {

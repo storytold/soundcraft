@@ -1,25 +1,29 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How much audio goes by before a stream's thread asks for realtime priority.
 const LISTEN: Duration = Duration::from_secs(1);
+
+/// How often the thread must have slept by then. Few: the largest buffers come only five or six
+/// times a second, and the first ones fill the device. A device that never waits has none.
+const SLEEPS: u64 = 3;
 
 /// Asks for realtime priority for an audio thread, once, from its callback (the thread belongs to
 /// the audio system). On Linux; elsewhere cpal or the system sees to it.
 ///
 /// First it listens for a second of audio. A device that takes that much at once never lets its
 /// thread sleep (ALSA's null device, also as the system's default), and at realtime priority such a
-/// thread would keep other programs off its processor. It stays as it is. Only the time between the
-/// callbacks tells the two apart: a heavy session takes long on a device that never waits too. A
-/// device that breaks later gives the priority back ([`GiveBack`]), and is listened to again.
+/// thread would keep other programs off its processor. It stays as it is. How often the thread went
+/// to sleep tells the two apart, not any time: a heavy session, or other programs on the same
+/// processor, leave a device that does wait little time to wait in, and take time on one that
+/// doesn't. A device that breaks later gives the priority back ([`GiveBack`]), and is listened to
+/// again.
 pub(crate) struct AskOnce {
     /// The audio since the first callback.
     heard: Duration,
-    /// The time between the callbacks since then.
-    waited: Duration,
-    /// When the last callback ended.
-    left: Option<Instant>,
+    /// How often the thread had slept at the first callback.
+    slept: Option<u64>,
     decided: bool,
     given_back: Arc<AtomicBool>,
 }
@@ -28,15 +32,6 @@ pub(crate) struct AskOnce {
 /// device stays broken, so a thread that kept realtime priority would keep other programs off its
 /// processor until the stream is closed.
 pub(crate) struct GiveBack(Arc<AtomicBool>);
-
-/// A callback at work, until it is dropped.
-pub(crate) struct Working<'a>(&'a mut Option<Instant>);
-
-impl Drop for Working<'_> {
-    fn drop(&mut self) {
-        *self.0 = Some(Instant::now());
-    }
-}
 
 impl GiveBack {
     /// The stream reported `e`: unless that's a dropout, the calling thread goes back to ordinary
@@ -54,63 +49,55 @@ impl GiveBack {
 impl AskOnce {
     pub(crate) fn new() -> (AskOnce, GiveBack) {
         let given_back = Arc::new(AtomicBool::new(false));
-        let ask = AskOnce {
-            heard: Duration::ZERO,
-            waited: Duration::ZERO,
-            left: None,
-            decided: cfg!(not(target_os = "linux")),
-            given_back: Arc::clone(&given_back),
-        };
+        let ask = AskOnce { heard: Duration::ZERO, slept: None, decided: cfg!(not(target_os = "linux")), given_back: Arc::clone(&given_back) };
         (ask, GiveBack(given_back))
     }
 
-    /// Called at the start of every callback, with the audio it is for. What it returns is kept
-    /// until the callback is done.
-    #[must_use]
-    pub(crate) fn ask(&mut self, frames: usize, rate: u32) -> Working<'_> {
+    /// Called at the start of every callback, with the audio it is for.
+    pub(crate) fn ask(&mut self, frames: usize, rate: u32) {
         if self.given_back.swap(false, Ordering::Relaxed) {
-            (self.heard, self.waited, self.left, self.decided) = (Duration::ZERO, Duration::ZERO, None, false);
+            (self.heard, self.slept, self.decided) = (Duration::ZERO, None, false);
         }
-        if !self.decided && self.due(frames, rate, Instant::now()) {
+        if !self.decided && self.due(frames, rate, times_slept) {
             #[cfg(target_os = "linux")]
             if let Err(e) = soundcraft_mix::raise_audio_priority() {
                 log::info!("no realtime priority for an audio thread, so a busy computer can interrupt the sound: {e}");
             }
         }
-        Working(&mut self.left)
     }
 
-    /// True once, when the device has shown that it plays in real time.
-    fn due(&mut self, frames: usize, rate: u32, now: Instant) -> bool {
-        self.waited += self.left.map_or(Duration::ZERO, |left| now.saturating_duration_since(left));
+    /// True once, when the device has let its thread sleep. `slept` is only called twice: for the
+    /// first callback, and when the second is over.
+    fn due(&mut self, frames: usize, rate: u32, slept: impl Fn() -> u64) -> bool {
+        let before = *self.slept.get_or_insert_with(&slept);
         self.heard += Duration::from_secs_f64(frames as f64 / f64::from(rate.max(1)));
         if self.decided || self.heard < LISTEN {
             return false;
         }
         self.decided = true;
-        // A tenth: a heavy session leaves a device that does wait little of the second to wait in.
-        self.waited >= LISTEN / 10
+        slept().saturating_sub(before) >= SLEEPS
     }
+}
+
+/// How often the calling thread has gone to sleep of its own accord, from Linux; being interrupted
+/// by other programs doesn't count. No allocation. 0 where Linux doesn't say, and then nothing is
+/// asked for.
+fn times_slept() -> u64 {
+    use std::io::Read;
+    let mut text = [0; 4096];
+    let Ok(n) = std::fs::File::open("/proc/thread-self/status").and_then(|mut f| f.read(&mut text)) else { return 0 };
+    let line = text.get(..n).and_then(|text| text.split(|b| *b == b'\n').find_map(|line| line.strip_prefix(b"voluntary_ctxt_switches:")));
+    line.and_then(|count| std::str::from_utf8(count).ok()?.trim().parse().ok()).unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn ask_once() -> AskOnce {
-        AskOnce { heard: Duration::ZERO, waited: Duration::ZERO, left: None, decided: false, given_back: Arc::default() }
-    }
-
-    /// How often 10 s of callbacks ask, each for 10 ms of audio that takes `work`, with `wait` after it.
-    fn asks(work: Duration, wait: Duration) -> usize {
-        let (start, mut ask) = (Instant::now(), ask_once());
-        let due = |i: u32| {
-            let now = start + (work + wait) * i;
-            let due = ask.due(480, 48_000, now);
-            ask.left = Some(now + work);
-            due
-        };
-        (0..1000).map(due).filter(|due| *due).count()
+    /// How often 10 s of callbacks with `frames` each ask, when the thread sleeps before every one in `every`.
+    fn asks(frames: usize, every: u64) -> usize {
+        let mut ask = AskOnce { heard: Duration::ZERO, slept: None, decided: false, given_back: Arc::default() };
+        (0..480_000 / frames as u64).filter(|i| ask.due(frames, 48_000, || 7 + i / every)).count()
     }
 
     /// The whole way on one thread, as cpal's ALSA worker goes it.
@@ -126,11 +113,11 @@ mod tests {
             }
             ask.decided = true;
             give_back.on_error(&Xrun.into());
-            drop(ask.ask(1, 48_000));
+            ask.ask(1, 48_000);
             assert!(ask.decided, "a dropout changes nothing");
             give_back.on_error(&BackendError.into());
             assert!(!raised(), "it is an ordinary thread again");
-            drop(ask.ask(1, 48_000));
+            ask.ask(1, 48_000);
             assert!(!ask.decided, "and listens to the device again");
         })
         .join()
@@ -143,19 +130,34 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn a_device_that_breaks_while_it_is_listened_to_is_listened_to_from_the_start() {
         let (mut ask, give_back) = AskOnce::new();
-        drop(ask.ask(43_200, 48_000));
+        ask.ask(43_200, 48_000);
         give_back.on_error(&cpal::ErrorKind::BackendError.into());
-        drop(ask.ask(4_800, 48_000));
+        ask.ask(4_800, 48_000);
         assert_eq!(ask.heard, Duration::from_millis(100));
         assert!(!ask.decided);
     }
 
     #[test]
-    fn a_thread_asks_once_and_only_when_its_device_plays_in_real_time() {
-        let us = Duration::from_micros;
-        assert_eq!(asks(us(100), us(9_900)), 1);
-        assert_eq!(asks(us(8_500), us(1_500)), 1, "a heavy session on a device that waits");
-        assert_eq!(asks(us(10), us(20)), 0, "a device that never waits");
-        assert_eq!(asks(us(8_500), us(20)), 0, "nor with a heavy session");
+    fn a_thread_asks_once_and_only_when_its_device_lets_it_sleep() {
+        const NEVER: u64 = u64::MAX;
+        for frames in [64, 480, 8192] {
+            assert_eq!(asks(frames, 1), 1, "{frames}");
+            assert_eq!(asks(frames, NEVER), 0, "{frames}");
+        }
+        assert_eq!(asks(480, 20), 1, "a heavy session sleeps only now and then");
+        assert_eq!(asks(1, NEVER), 0, "a device that takes one frame at a time and never waits");
+    }
+
+    /// The rest of the rule stands on what Linux says about the thread.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn sleeping_is_counted_for_the_calling_thread() {
+        std::thread::spawn(|| {
+            let before = times_slept();
+            (0..5).for_each(|_| std::thread::sleep(Duration::from_millis(1)));
+            assert!(times_slept() >= before + 5);
+        })
+        .join()
+        .unwrap();
     }
 }
