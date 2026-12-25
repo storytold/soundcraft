@@ -138,11 +138,28 @@ impl MeterSnapshot {
         self.reset_levels();
     }
 
-    /// Drop the entries of deleted tracks.
-    fn forget(&mut self, gone: &[TrackId]) {
-        for id in gone {
-            self.tracks.remove(id);
+    /// Take out the entries of deleted tracks. They go to `old` as far as it has the room.
+    fn forget(&mut self, gone: &[TrackId], old: &mut Vec<StripMeter>) {
+        for m in gone.iter().filter_map(|id| self.tracks.remove(id)) {
+            if old.len() < old.capacity() {
+                old.push(m);
+            }
         }
+    }
+
+    /// Take in the empty entries of new tracks, made ahead in a map with room for every track. `new` is left with the
+    /// map it replaced, and with the entries of tracks that had one already.
+    fn expect(&mut self, new: &mut HashMap<TrackId, StripMeter>) {
+        if new.capacity() > self.tracks.capacity() {
+            std::mem::swap(&mut self.tracks, new);
+        }
+        new.retain(|id, m| {
+            let known = self.tracks.contains_key(id);
+            if !known {
+                self.tracks.insert(*id, std::mem::take(m));
+            }
+            known
+        });
     }
 }
 
@@ -619,9 +636,8 @@ impl Player {
     /// The player on what opening the output came to: the device, else a silent clock.
     fn on(tried: Tried, session: &Arc<Session>) -> Player {
         let new_side = |garbage: Receiver<Vec<Box<dyn Plugin>>>| {
-            let mut side = Side::new(session.sample_rate.as_f64() as f32, garbage);
-            side.gone_tracks(session);
-            Arc::new(Mutex::new(side))
+            // It learns of the opening session, its tracks included, when `started` publishes it.
+            Arc::new(Mutex::new(Side::new(session.sample_rate.as_f64() as f32, garbage)))
         };
         match tried {
             Tried::Opened(output) => {
@@ -1259,7 +1275,7 @@ impl Drop for Player {
         // (CoreAudio's device monitors briefly hold the stream): wait for it, so the receiver is
         // still here. The wasm player renders on this thread and cannot block.
         if had_output && !came_back && cfg!(not(target_arch = "wasm32")) && !drop_returned(&self.returned, RETURN_TIMEOUT) {
-            log::warn!("audio state not handed back in time; its plugins may be released off the main thread");
+            log::warn!("audio state not handed back in time; its plugins are released once it is");
         }
         self.returned.try_iter().for_each(drop);
     }

@@ -6,7 +6,7 @@ use crate::{Engine, Result};
 use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
 use soundcraft_model::FileFormat;
-use soundcraft_model::{Clip, ClipContent, EditState, Session, SourceId, TrackId};
+use soundcraft_model::{Clip, ClipContent, EditState, Session, SourceId, Track, TrackId};
 use soundcraft_time::Samples;
 
 /// Toggle (or set from `value`) a flag in `edit.flags`; returns the new state. Toggles only when
@@ -110,6 +110,19 @@ pub fn target_playlist(s: &Session, t: TrackId) -> Option<usize> {
     }
     let i = v as usize;
     s.track(t).filter(|tr| i < tr.playlists.len()).map(|_| i)
+}
+
+/// The name of the next playlist of `t`: its number is the first from the count on that no playlist of the track has, as
+/// earlier ones may be deleted.
+pub fn new_playlist_name(t: &Track) -> String {
+    let mut number = t.playlists.len().saturating_add(1);
+    loop {
+        let name = format!("{}.{number:02}", t.name);
+        if t.playlists.iter().all(|p| p.name != name) {
+            return name;
+        }
+        number = number.saturating_add(1);
+    }
 }
 
 /// Make `idx` the active playlist, remembering the previous one for Toggle Recent Playlist.

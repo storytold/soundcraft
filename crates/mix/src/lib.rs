@@ -77,6 +77,7 @@ mod offline;
 #[cfg(not(target_arch = "wasm32"))]
 mod overview;
 mod pan;
+mod parts;
 mod routing;
 mod send_automation;
 #[cfg(not(target_arch = "wasm32"))]
@@ -108,15 +109,17 @@ pub use offline::{
 pub use overview::{BuiltOverview, Keep, OverviewStore};
 pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
-use routing::{processing_order, solo_muted_tracks, structure_fingerprint};
+pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
+use parts::{Offered, bus_channels, new_bus, structure_key};
+use routing::{processing_order, solo_muted_tracks};
 pub use routing::{reads_bus, solo_mutes};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_kept, open_streamed_mono};
 pub use stream::{
-    OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, StreamedAudio, cue_streams, open_streamed, open_streamed_until, read_failures,
-    read_failures_by_source, read_failures_in, read_failures_since, registry_misses, source_frames, source_span, streamed, track_read_failures,
-    whole,
+    OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, STREAM_CACHE_DEFAULT, STREAM_CACHE_MAX, STREAM_CACHE_MIN, StreamedAudio, cue_streams,
+    open_streamed, open_streamed_until, read_failures, read_failures_by_source, read_failures_in, read_failures_since, registry_misses,
+    set_stream_cache_limit, source_frames, source_span, stream_cache_limit, stream_cache_used, streamed, track_read_failures, whole,
 };
 use strip::{
     ArmedInput, Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
@@ -255,6 +258,8 @@ pub struct MixEngine {
     offline: bool,
     /// Instances handed over by the host, waiting for `sync` to place them.
     adopt: HashMap<(TrackId, usize), PreparedInstance>,
+    /// Parts made ahead for the next `sync` ([`MixEngine::offer`]).
+    offered: Offered,
     /// Slots whose instance the host could not make again: `sync` takes the one they hold out of
     /// service instead of keeping it under a state it no longer has.
     unload: Vec<(TrackId, usize)>,
@@ -318,6 +323,7 @@ impl MixEngine {
             external: false,
             offline: false,
             adopt: HashMap::new(),
+            offered: Offered::default(),
             unload: Vec::new(),
             retired: Vec::new(),
             work: Vec::new(),
@@ -329,6 +335,9 @@ impl MixEngine {
     /// [`MixEngine::adopt`] instead of being created in `sync` (see the crate docs).
     pub fn set_external_instances(&mut self, on: bool) {
         self.external = on;
+        if on {
+            self.offered.reserve();
+        }
     }
 
     /// Offline render (a bounce): plugins created from now on are told they render offline.
@@ -346,6 +355,7 @@ impl MixEngine {
     pub fn adopt_from(&mut self, instances: &mut Vec<PreparedInstance>) {
         for p in instances.drain(..) {
             if let Some(old) = self.adopt.insert((p.track, p.slot), p) {
+                self.offered.hand_back_name(old.id);
                 self.retired.push(old.plugin);
             }
         }
@@ -369,6 +379,7 @@ impl MixEngine {
         }
         for k in slots {
             if let Some(p) = self.adopt.remove(k) {
+                self.offered.hand_back_name(p.id);
                 self.retired.push(p.plugin);
             }
         }
@@ -380,6 +391,14 @@ impl MixEngine {
     /// Does not allocate.
     pub fn take_retired(&mut self) -> Vec<Box<dyn Plugin>> {
         std::mem::take(&mut self.retired)
+    }
+
+    /// [`MixEngine::take_retired`] into the empty `room`, whose capacity the engine then fills next. When nothing is
+    /// retired it keeps the larger of the two.
+    pub fn swap_retired(&mut self, room: &mut Vec<Box<dyn Plugin>>) {
+        if room.is_empty() && (!self.retired.is_empty() || self.retired.capacity() < room.capacity()) {
+            std::mem::swap(&mut self.retired, room);
+        }
     }
 
     /// Every instance this engine holds (strips, instruments, clip effects excluded) plus the
@@ -571,27 +590,40 @@ impl MixEngine {
             adopt: &mut self.adopt,
             unload: &self.unload,
             retired: &mut self.retired,
+            offered: &mut self.offered,
         };
-        let gone: Vec<TrackId> = self.strips.keys().filter(|id| s.track(**id).is_none()).copied().collect();
-        for id in gone {
-            self.meters.remove(&id);
-            if let Some(mut st) = self.strips.remove(&id) {
-                for p in st.plugins.drain(..) {
-                    cx.retire(p);
-                }
-                cx.retire(st.instrument.take());
+        for (id, mut st) in self.strips.extract_if(|id, _| s.track(*id).is_none()) {
+            if let Some(m) = self.meters.remove(&id) {
+                cx.offered.hand_back_meter(m);
             }
+            for p in st.plugins.drain(..) {
+                cx.retire(p);
+            }
+            cx.retire(st.instrument.take());
+            cx.offered.hand_back_strip(st);
         }
         let lfe_hz = lfe_lowpass_hz(s);
         for t in &s.tracks {
             let ch = strip_channels(t, main_ch);
-            let strip = self.strips.entry(t.id).or_insert_with(Strip::new);
+            let strip = self.strips.entry(t.id).or_insert_with(|| {
+                if let Some((strip, meter)) = cx.offered.strip(t.id) {
+                    self.meters.insert(t.id, meter);
+                    return strip;
+                }
+                cx.offered.made_here();
+                Strip::new()
+            });
             if strip.buf.len() != ch {
                 // Clip effects, like the inserts below, are made for a number of channels.
                 strip.clip_fx.clear();
             }
             if strip.buf.len() != ch || strip.buf.first().map_or(0, Vec::len) != mb {
-                strip.buf = vec![vec![0.0; mb]; ch];
+                if cx.external {
+                    cx.offered.made_here();
+                    strip.make_room(ch, mb);
+                } else {
+                    strip.buf = vec![vec![0.0; mb]; ch];
+                }
             }
             // An inactive track is left out of every block, so nothing settles its LFE feeds:
             // they forget here what they filtered, and none of it rings on when it is active
@@ -658,25 +690,31 @@ impl MixEngine {
             sync_sample(strip, want, s);
         }
         // Instances nobody claimed (the session changed again before they arrived).
-        let leftovers: Vec<(TrackId, usize)> = cx.adopt.keys().copied().collect();
-        for k in leftovers {
-            if let Some(p) = cx.adopt.remove(&k) {
-                cx.retired.push(p.plugin);
-            }
+        for (_, p) in cx.adopt.drain() {
+            cx.offered.hand_back_name(p.id);
+            cx.retired.push(p.plugin);
         }
         self.unload.clear();
         if !self.external {
             self.retired.clear();
         }
         for b in &s.busses {
-            let n = b.format.channels().clamp(1, MAX_CHANNELS);
-            let bus = self.busses.entry(b.id).or_insert_with(|| BusBuf { fmt: b.format, buf: Vec::new(), age: send_automation::SignalAge::Empty });
-            bus.fmt = b.format;
-            if bus.buf.len() != n {
-                bus.buf = vec![vec![0.0; mb]; n];
+            if self.busses.get(&b.id).is_none_or(|bus| bus.buf.len() != bus_channels(b)) {
+                let made = self.offered.bus(b.id).filter(|bus| bus.buf.len() == bus_channels(b)).unwrap_or_else(|| {
+                    self.offered.made_here();
+                    new_bus(b, mb)
+                });
+                if let Some(old) = self.busses.insert(b.id, made) {
+                    self.offered.hand_back_bus(old);
+                }
+            }
+            if let Some(bus) = self.busses.get_mut(&b.id) {
+                bus.fmt = b.format;
             }
         }
-        self.busses.retain(|id, _| s.bus(*id).is_some());
+        for (_, bus) in self.busses.extract_if(|id, _| s.bus(*id).is_none()) {
+            self.offered.hand_back_bus(bus);
+        }
         self.place_auditions();
     }
 
@@ -707,15 +745,39 @@ impl MixEngine {
     /// since the last sync (or instances were adopted). `render` calls it; a realtime host may
     /// also call it right after swapping sessions so slots are filled before playback starts.
     pub fn ensure_synced(&mut self, s: &Session) {
-        let key = (structure_fingerprint(s), s.tracks.len(), s.busses.len());
+        let key = structure_key(s);
         if key != self.synced {
             self.sync(s);
             if key != self.ordered {
-                self.order = processing_order(s);
+                if !self.offered.order(key, &mut self.order) {
+                    self.offered.made_here();
+                    self.order = processing_order(s);
+                }
                 self.ordered = key;
             }
             self.synced = key;
         }
+    }
+
+    /// The plugins of `s` that are out of the signal path since they put out NaN or infinity, each
+    /// as its track and slot (an insert index or [`INSTRUMENT_SLOT`]), in track order. Only those
+    /// that are heard over `range` in the main mix, or in `bus` when one is named.
+    pub fn failed_plugins(&self, s: &Session, bus: Option<BusId>, range: Range) -> Vec<(TrackId, usize)> {
+        let failed = |p: &Option<strip::PluginSlot>| p.as_ref().is_some_and(|p| p.failed);
+        if !self.strips.values().any(|strip| failed(&strip.instrument) || strip.plugins.iter().any(failed)) {
+            return Vec::new();
+        }
+        let muted = |t: &Track| self.strips.get(&t.id).is_some_and(|strip| strip.muted);
+        let heard = routing::tracks_heard_in(s, bus.map_or(Route::Main, Route::Bus), range, muted);
+        let mut out = Vec::new();
+        for t in s.tracks.iter().filter(|t| heard.contains(&t.id)) {
+            let Some(strip) = self.strips.get(&t.id) else { continue };
+            if failed(&strip.instrument) {
+                out.push((t.id, INSTRUMENT_SLOT));
+            }
+            out.extend(strip.plugins.iter().enumerate().filter(|(_, p)| failed(p)).map(|(i, _)| (t.id, i)));
+        }
+        out
     }
 
     /// Where record-armed tracks hear their input in the block of `frames` at `pos`.
