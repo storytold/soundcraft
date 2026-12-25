@@ -1669,6 +1669,12 @@ impl Engine {
         })
     }
 
+    /// Whether a take runs that a request already waiting for the host ends, such as a Stop. Until the host has run
+    /// it, [`Self::blocked_while_recording`] still refuses commands.
+    pub fn take_is_ending(&self) -> bool {
+        self.transport.recording && !self.records_on()
+    }
+
     /// Whether going to the document `to` would take away a track or change its active playlist.
     /// A playlist keeps no id: one at another index with the same name and the same clips (clip
     /// ids are unique) is the same playlist, moved by deleting an unused one before it.
