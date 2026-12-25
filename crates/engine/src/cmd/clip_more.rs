@@ -403,8 +403,8 @@ fn stops(s: &Session, conformed: &[Conformed]) -> HashMap<TrackId, Vec<Stop>> {
 }
 
 /// Puts conformed clips back in their places. One that got longer overwrites what it now reaches, as a clip that is moved
-/// does; the clip it follows in a crossfade keeps its end. On a track where none did, the clips stay in the order they
-/// are layered in (Bring to Front, Send to Back).
+/// does; the clip it follows in a crossfade, or lies on, keeps its end. The clips stay in the order they are layered in
+/// (Bring to Front, Send to Back).
 fn put_conformed(s: &mut Session, clips: Vec<Conformed>) {
     let longer: HashSet<TrackId> = clips.iter().filter(|c| c.clip.end() > c.old_end).map(|c| c.track).collect();
     let (clips, in_place): (Vec<_>, Vec<_>) = clips.into_iter().partition(|c| longer.contains(&c.track));
@@ -413,6 +413,8 @@ fn put_conformed(s: &mut Session, clips: Vec<Conformed>) {
             *old = c.clip;
         }
     }
+    let on_longer = s.tracks.iter().filter(|t| longer.contains(&t.id));
+    let mut layers: HashMap<ClipId, usize> = on_longer.flat_map(|t| t.clips().iter().enumerate().map(|(i, c)| (c.id, i))).collect();
     let mut ids: HashSet<ClipId> = clips.iter().map(|c| c.clip.id).collect();
     for t in &mut s.tracks {
         if let Some(pl) = t.playlist_mut() {
@@ -426,7 +428,10 @@ fn put_conformed(s: &mut Session, clips: Vec<Conformed>) {
         let others = s.track(*track).map(|t| t.clips()).unwrap_or_default().iter();
         let before = others.filter(|c| c.start < clip.start && c.end() <= *old_end).map(Clip::end).max();
         let from = before.map_or(clip.start, |end| end.max(clip.start));
-        crate::edit::clear_range(s, *track, Range::new(from, clip.end()), false);
+        overwrite(s, *track, Range::new(from, clip.end()), &mut layers, |c| {
+            // A faster tempo can make a clip shorter than its crossfade. The clip before then goes on past its end, and stays whole.
+            c.start < clip.start && c.end() > *old_end
+        });
     }
     for Conformed { track, clip, .. } in clips {
         if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
@@ -435,8 +440,33 @@ fn put_conformed(s: &mut Session, clips: Vec<Conformed>) {
     }
     for track in longer {
         if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
-            pl.sort();
+            pl.clips.sort_by_key(|c| layers.get(&c.id).copied());
         }
+    }
+}
+
+/// Removes the part of each clip inside `range`, except of those that `keep` returns true for. One at a time, so that what
+/// is left of a clip gets its place in `layers`, also where another clip ends at the same spot.
+fn overwrite(s: &mut Session, track: TrackId, range: Range, layers: &mut HashMap<ClipId, usize>, keep: impl Fn(&Clip) -> bool) {
+    let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return };
+    let mut done = Vec::with_capacity(pl.clips.len() + 1);
+    for clip in std::mem::take(&mut pl.clips) {
+        if keep(&clip) || !clip.range().overlaps(&range) {
+            done.push(clip);
+            continue;
+        }
+        let layer = layers.get(&clip.id).copied().unwrap_or_default();
+        if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
+            pl.clips.push(clip);
+        }
+        crate::edit::clear_range(s, track, range, false);
+        if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
+            layers.extend(pl.clips.iter().map(|piece| (piece.id, layer)));
+            done.append(&mut pl.clips);
+        }
+    }
+    if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
+        pl.clips = done;
     }
 }
 
@@ -1187,6 +1217,56 @@ mod tests {
         };
         e.execute("clip.conform_to_tempo", &json!({"clip": next.0, "source_bpm": 180.0})).unwrap();
         assert_eq!(spans(&e, t), vec![(0, 96_000), (90_000, 9_000)]);
+    }
+
+    /// At a faster tempo the second clip gets shorter than the crossfade, so the first one goes on past its end.
+    #[test]
+    fn a_clip_that_got_shorter_than_its_crossfade_comes_back_without_cutting_the_one_before_it() {
+        let (mut e, t, _) = steady(96_000);
+        let next = {
+            let s = e.session_mut();
+            let mut c = s.track(t).unwrap().clips()[0].clone();
+            c.id = s.new_clip_id();
+            (c.start, c.length, c.fade_in.len) = (90_000, 6_000, 6_000);
+            let pl = s.track_mut(t).unwrap().playlist_mut().unwrap();
+            pl.clips[0].fade_out.len = 6_000;
+            pl.clips.push(c.clone());
+            c.id
+        };
+        for (bpm, length) in [(120.0, 6_000), (240.0, 3_000), (120.0, 6_000), (240.0, 3_000), (60.0, 12_000)] {
+            e.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+            e.execute("clip.conform_to_tempo", &json!({"clip": next.0})).unwrap();
+            assert_eq!(spans(&e, t), vec![(0, 96_000), (90_000, length)], "at {bpm}");
+        }
+    }
+
+    #[test]
+    fn a_clip_that_gets_longer_leaves_the_layers_of_the_other_clips_alone() {
+        // Two clips over each other, the earlier one in front, a clip that grows, and one that it reaches into.
+        let (mut e, t, ids) = engine_with(&[(0, 12_000, 0), (12_000, 24_000, 0), (100_000, 24_000, 0), (130_000, 50_000, 0)]);
+        e.session_mut().find_clip_mut(ids[0]).unwrap().length = 24_000;
+        e.execute("clip.bring_to_front", &json!({"clip": ids[0].0})).unwrap();
+        e.execute("clip.conform_to_tempo", &json!({"clip": ids[2].0, "source_bpm": 240.0})).unwrap();
+        assert_eq!(spans(&e, t), vec![(12_000, 24_000), (100_000, 48_000), (148_000, 32_000), (0, 24_000)]);
+        // Conformed along with it, but only the distant one gets longer.
+        e.execute("clip.conform_to_tempo", &json!({"clips": [ids[0].0, ids[1].0], "source_bpm": 120.0})).unwrap();
+        e.session_mut().edit.values.insert(format!("clip.bpm.{}", ids[2].0), 480.0);
+        e.execute("clip.conform_to_tempo", &json!({"clips": [ids[0].0, ids[1].0, ids[2].0]})).unwrap();
+        assert_eq!(spans(&e, t), vec![(12_000, 24_000), (100_000, 96_000), (0, 24_000)]);
+    }
+
+    /// Two takes that end together are both cut by the clip that grows, and the one in front stays in front.
+    #[test]
+    fn what_is_left_of_two_clips_that_end_together_keeps_their_layers() {
+        let (mut e, t, ids) = engine_with(&[(0, 24_000, 0), (30_000, 10_000, 0), (40_000, 40_000, 0)]);
+        {
+            let pl = e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap();
+            (pl.clips[1].length, pl.clips[1].name) = (50_000, "back".into());
+            pl.clips[2].name = "front".into();
+        }
+        e.execute("clip.conform_to_tempo", &json!({"clip": ids[0].0, "source_bpm": 240.0})).unwrap();
+        let left: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| (c.name.to_string(), c.start, c.end())).collect();
+        assert_eq!(left[1..], [("back".to_string(), 48_000, 80_000), ("front".to_string(), 48_000, 80_000)]);
     }
 
     #[test]

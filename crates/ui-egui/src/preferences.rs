@@ -900,7 +900,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             if ui.add_sized([80.0, 24.0], egui::Button::new(crate::localization::text("Cancel"))).clicked() {
                 action = Some(Action::Cancel);
             }
-            if ui.add_sized([80.0, 24.0], egui::Button::new(crate::localization::text("OK")).fill(Tokens::current().accent_dark)).clicked() {
+            if ui.add_sized([80.0, 24.0], crate::widgets::primary_button(crate::localization::text("OK"))).clicked() {
                 action = Some(Action::Apply);
             }
         });

@@ -30,6 +30,7 @@ pub mod fonts;
 pub mod framework;
 pub mod icons;
 pub mod import;
+pub mod input_quantize;
 pub mod keymap;
 mod knob;
 pub mod localization;
@@ -239,6 +240,7 @@ pub struct UiState {
     pub show_tempo_ops: bool,
     pub show_time_ops: bool,
     pub show_midi_ops: bool,
+    pub show_input_quantize: bool,
     pub show_rtp: bool,
     pub show_midi_offsets: bool,
     pub show_score: bool,
@@ -387,6 +389,7 @@ impl Default for UiState {
             show_tempo_ops: false,
             show_time_ops: false,
             show_midi_ops: false,
+            show_input_quantize: false,
             show_rtp: false,
             show_midi_offsets: false,
             show_score: false,
@@ -685,6 +688,11 @@ pub struct SoundApp {
     stop_note: Vec<(String, String)>,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
+    /// What the status line was told when the audio output or input device stopped or did not
+    /// open, and whether it says that a recording stopped, until the user acts on it: the devices
+    /// are opened again (Apply, Reconnect), Play, or a record pass starts. MIDI news leaves the line
+    /// alone while it still says this.
+    audio_problem: Option<(String, bool)>,
     /// Key presses of this pass that wait for the panels (`shortcuts::run_after_panels`).
     presses_after_panels: Vec<shortcuts::Press>,
     /// No frame has looked for the output device's answer yet: the status line may hold notices
@@ -727,6 +735,9 @@ pub struct SoundApp {
     /// a session replacement should clear. A later command error, an explicit status or a
     /// replacement resets it.
     document_command_status: Option<String>,
+    /// The status text of the last Copy to Send that skipped tracks: a later copy that skips none clears the line only
+    /// while it still shows this, so an unrelated message stays.
+    copy_to_send_status: Option<String>,
     /// What the last save said about plugin settings it couldn't read, taken off the status line by one that reads them.
     save_note: Option<String>,
     pub audio_health_report: Option<Result<Value, String>>,
@@ -767,7 +778,17 @@ pub struct SoundApp {
     pub gesture: Option<Gesture>,
     /// Tracks whose static fader value should remain visible while stopped. Playback clears
     /// these so Read automation takes control again.
-    pub(crate) stopped_volume_overrides: HashSet<TrackId>,
+    pub(crate) stopped_volume_overrides: mix_window::StoppedLevels<TrackId>,
+    /// Sends moved while stopped, by hand or along with a linked one: the next move of a linked send takes them on from
+    /// the level they were left at, not from their curve. Cleared with `stopped_volume_overrides`.
+    /// Keyed by track, slot and the slot's `Engine::send_generation`: a send that takes the slot is another send, and
+    /// does not inherit the choice made for the one before it.
+    pub(crate) stopped_send_overrides: mix_window::StoppedLevels<(TrackId, usize, u64)>,
+    /// The group members the held fader's or send's moves carry along, each with the `Engine::send_generation` of the
+    /// send moved (0 for a fader). Only these are held with it: a member that joins or comes back during the gesture, or
+    /// a send that replaces one, waits for the next move, which takes it on from the level it plays. For a send, the held
+    /// send itself is listed as well: with it removed or replaced, nobody is carried until the next move.
+    pub(crate) carried: std::collections::HashMap<TrackId, u64>,
     pub edit_layout: edit_window::EditLayout,
     pub midi: midi_editor::MidiEditorState,
     pub ops: ops_windows::OpsState,

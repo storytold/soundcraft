@@ -17,6 +17,7 @@ mod playback;
 mod plugins;
 
 pub(crate) use audio::SignalWatch;
+pub(crate) use commands::shown_section_text;
 pub(crate) use midi::MidiPreview;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
@@ -56,6 +57,7 @@ impl SoundApp {
             recorder_failed: false,
             stop_note: Vec::new(),
             output_wait_said: false,
+            audio_problem: None,
             presses_after_panels: Vec::new(),
             before_first_frame: true,
             signal: Default::default(),
@@ -74,6 +76,7 @@ impl SoundApp {
             take_unsaved: false,
             ui: UiState::default(),
             document_command_status: None,
+            copy_to_send_status: None,
             save_note: None,
             audio_health_report: None,
             services,
@@ -100,7 +103,9 @@ impl SoundApp {
             main_meter: MeterDisplay::default(),
             meter_snapshot: soundcraft_playback::MeterSnapshot::default(),
             gesture: None,
-            stopped_volume_overrides: HashSet::new(),
+            stopped_volume_overrides: Default::default(),
+            stopped_send_overrides: Default::default(),
+            carried: std::collections::HashMap::new(),
             edit_layout: edit_window::EditLayout::default(),
             midi: midi_editor::MidiEditorState::default(),
             ops: ops_windows::OpsState::default(),
@@ -180,7 +185,7 @@ impl SoundApp {
             bounce_close_decided: false,
             arrange_request: false,
             write_start: 0,
-            touched: std::collections::HashSet::new(),
+            touched: HashSet::new(),
             keep_merge: false,
             touched_sends: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
@@ -262,6 +267,7 @@ impl SoundApp {
     /// in the session it is given.
     pub fn set_player(&mut self, player: Option<Player>) {
         self.retire_player();
+        self.audio_problem = None;
         self.player = None;
         if let Some(player) = player {
             audio::install_live_plugins(&mut self.engine, &player);
@@ -333,7 +339,11 @@ impl SoundApp {
         // completed pass saw. Do not let that stale pointer/keyboard state keep writing automation
         // or hold a transient fader gesture (loss of visibility cancels a Touch drag by design).
         // `ui` (the known UI phase) caches this pass's real state for the next `logic` call.
-        let hidden = !ctx.input(|i| i.viewport().visible()).unwrap_or(true);
+        // Behind a separate Mix window that can be seen, the main window still gets its UI passes: Mix is drawn in them.
+        let mix_seen = |i: &egui::InputState| {
+            self.ui.mix_separate && i.raw.viewports.get(&crate::mix_window::separate_viewport()).is_some_and(|mix| mix.visible() != Some(false))
+        };
+        let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i));
         if hidden {
             self.pointer_down = false;
             self.wants_keyboard = false;
@@ -543,20 +553,7 @@ impl SoundApp {
         // before `ui` in each pass and alone on hidden ticks) uses for gestures and automation.
         self.pointer_down = ctx.input(|i| i.pointer.any_down());
         self.wants_keyboard = crate::framework::widget_has_keyboard(&ctx);
-        // What is typed in a field is one undo step until the field is left, also when text in it is selected with a
-        // drag. A drag of anything else leaves the field open, but is a step of its own, from the press on.
-        let typed_in = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
-        let over_it = typed_in.and_then(|id| ctx.read_response(id)).is_some_and(|field| field.contains_pointer());
-        let drag_over = ctx.drag_stopped_id().is_some_and(|id| Some(id) != typed_in);
-        // Keys and text that follow the release in the pass a drag ends in are applied by this pass's widgets: the drag's
-        // step ends before them, and theirs stays open for what is typed next.
-        let typed_after = drag_over && ctx.input(typed_after_release);
-        // A drag that ended in this pass is over, also when the press after it is in the field. A bypass gesture ends
-        // its own step at its release, after writing what the pointer crossed before it.
-        if (typed_after || (drag_over || !over_it) && ctx.input(starts_gesture)) && !crate::mix_window::gesture_holds_merge(&self.engine) {
-            self.end_idle_merge();
-        }
-        if drag_over && !typed_after {
+        if self.end_step_at_new_gesture(&ctx) {
             self.wants_keyboard = false;
         }
         // The integration creates this Ui before logic resolves the current frame's palette.
@@ -588,6 +585,8 @@ impl SoundApp {
         crate::waveform::sweep(&ctx);
         // With the Mix window in its own native window, the main window keeps Edit.
         if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
+            ctx.input(|i| self.edit_layout.release_presses(i));
+            edit_window::show_stopped(self, ui);
             self.edit_layout.cancel_middle_pan();
             // An Edit window drag let go here has nowhere to land. One still held goes on when that window is back.
             let let_go = !self.pointer_down || ctx.input(starts_gesture);
@@ -749,12 +748,32 @@ impl SoundApp {
             }
         }
     }
+
+    /// Ends the open undo step when this pass of a window (the main one or the separate Mix window, each with a pointer
+    /// of its own) starts another one, before its widgets run. Returns whether a drag ended in this pass and nothing was
+    /// typed after it.
+    pub(crate) fn end_step_at_new_gesture(&mut self, ctx: &egui::Context) -> bool {
+        // What is typed in a field is one undo step until the field is left, also when text in it is selected with a
+        // drag. A drag of anything else leaves the field open, but is a step of its own, from the press on.
+        let typed_in = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
+        let over_it = typed_in.and_then(|id| ctx.read_response(id)).is_some_and(|field| field.contains_pointer());
+        let drag_over = ctx.drag_stopped_id().is_some_and(|id| Some(id) != typed_in);
+        // Keys and text that follow the release in the pass a drag ends in are applied by this pass's widgets: the drag's
+        // step ends before them, and theirs stays open for what is typed next.
+        let typed_after = drag_over && ctx.input(typed_after_release);
+        // A drag that ended in this pass is over, also when the press after it is in the field. A bypass gesture ends
+        // its own step at its release, after writing what the pointer crossed before it.
+        if (typed_after || (drag_over || !over_it) && ctx.input(starts_gesture)) && !crate::mix_window::gesture_holds_merge(&self.engine) {
+            self.end_idle_merge();
+        }
+        drag_over && !typed_after
+    }
 }
 
 /// Whether this pass presses a mouse button with no other one down, which starts a new gesture, also when the last one
 /// was let go in this same pass. The framework lets one press into a pass, as its last pointer event, so the buttons
 /// down now are those down at the press.
-fn starts_gesture(input: &egui::InputState) -> bool {
+pub(crate) fn starts_gesture(input: &egui::InputState) -> bool {
     use egui::PointerButton as Button;
     let alone = |pressed: Button| {
         let all = [Button::Primary, Button::Secondary, Button::Middle, Button::Extra1, Button::Extra2];

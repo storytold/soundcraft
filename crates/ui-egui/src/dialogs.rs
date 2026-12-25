@@ -207,6 +207,16 @@ impl Dialog {
     pub fn floats(&self) -> bool {
         matches!(self, Dialog::StripSilence { .. })
     }
+
+    /// A modal window drawn by [`show`], which keeps the keyboard focus inside it (see `modal`). Strip Silence floats,
+    /// Clip Gain is egui's own modal, Rename Bus and Rename Output leave the path selectors' menus usable and give the
+    /// focus back themselves, and the shared forms look after their own focus.
+    fn keeps_focus(&self) -> bool {
+        !self.floats()
+            && !matches!(self, Dialog::ClipGain { .. } | Dialog::RenamePath { .. })
+            && !value_forms::handles(self)
+            && !setup_forms::handles(self)
+    }
 }
 
 /// Whether an Enter this pass is the floating window's, judged after the other panels' widgets
@@ -311,6 +321,9 @@ pub struct Dialogs {
     bounce_replace_announced: Option<std::path::PathBuf>,
     /// The control that opened the dialog, which takes the keyboard focus back when it closes.
     return_focus: Option<egui::Id>,
+    /// The widget that had the keyboard focus before the first dialog opened; it gets it back when the last closes, if
+    /// no `return_focus` was named and it is still there.
+    focused_at_open: Option<egui::Id>,
     /// The group an open Create Group dialog copies: its OK makes the copy, with the group's other settings.
     duplicate_of: Option<GroupId>,
     /// The reason a ratio was refused, as Elastic Properties put it on the status line (see [`forget_refusal`]).
@@ -567,6 +580,13 @@ impl Dialogs {
         self.open = Some(d);
         self.shown = false;
         self.duplicate_of = None;
+    }
+
+    /// Remembers the widget that has the keyboard focus as `d` opens, unless `d` took the place of a dialog that did.
+    fn remember_focus(&mut self, ctx: &egui::Context, d: &Dialog) {
+        if d.keeps_focus() && self.focused_at_open.is_none() {
+            self.focused_at_open = ctx.memory(|m| m.focused());
+        }
     }
 
     /// Gives the keyboard focus back to `opener` once the open dialog closes, so a keyboard user carries on from the
@@ -995,7 +1015,13 @@ fn bit_depth_combo(ui: &mut egui::Ui, bit_depth: &mut String) {
 /// The path prompt's form; the command to run once it is confirmed.
 fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut String, key: &str, enter: bool) -> Option<(String, Value)> {
     let label = if key == "dir" { crate::localization::text("Folder path") } else { crate::localization::text("File path") };
-    crate::widgets::named_text_field(ui.add(egui::TextEdit::singleline(path).desired_width(420.0)), label);
+    let field = ui.add(egui::TextEdit::singleline(path).desired_width(420.0));
+    // The path takes the focus as the dialog opens: Enter in it follows the dialog's Enter rule (it never replaces
+    // another session), where a focused Replace button would take Enter as a click.
+    if !focus_is_in_dialog(ui.ctx(), ui.layer_id()) {
+        field.request_focus();
+    }
+    crate::widgets::named_text_field(field, label);
     let mut params = json!({});
     if cmd == "file.import_audio" && cfg!(any(unix, windows)) {
         ui.checkbox(&mut app.dialogs.link_audio, crate::localization::text("Link to the file instead of copying it")).on_hover_text(
@@ -1128,7 +1154,8 @@ fn strip_silence_form(
         // Enter on a focused Extract or Separate clicks that button, so Enter presses Strip only when neither was clicked.
         // The button is its own string ("Strip Silence"), not the Channel Strip plug-in's
         // short name "Strip", so translations can give them different words (#1610).
-        if buttons(ui, "Strip Silence", enter) && mode.is_none() {
+        // This window floats beside the session, so it never takes the focus by itself.
+        if dialog_buttons(ui, "Strip Silence", enter, true, false, false) && mode.is_none() {
             mode = Some("strip");
         }
         // Enter on a focused Rename… also presses Strip, so Rename… goes first.
@@ -1249,7 +1276,8 @@ fn no_dialog_open(app: &mut SoundApp, ctx: &egui::Context) {
     app.dialogs.shown = false;
     app.dialogs.bounce_replace_announced = None;
     app.dialogs.duplicate_of = None;
-    if let Some(opener) = app.dialogs.return_focus.take() {
+    let before = app.dialogs.focused_at_open.take().filter(|id| ctx.read_response(*id).is_some());
+    if let Some(opener) = app.dialogs.return_focus.take().or(before) {
         ctx.memory_mut(|m| m.request_focus(opener));
     }
 }
@@ -1355,6 +1383,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.dialogs.bounce_replace_announced = None;
     }
     if first_frame {
+        app.dialogs.remember_focus(ctx, &d);
         ctx.memory_mut(|m| {
             m.stop_text_input();
             m.data.remove::<bool>(name_field_focused_id());
@@ -1473,7 +1502,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     } else if previous.take().is_some() {
                         announce(ctx, crate::localization::text("Bounce is available."), Politeness::Polite);
                     }
-                    if buttons(ui, if replace { "Replace" } else { "Bounce" }, enter && !replace) {
+                    // Enter never replaces a file by itself, so the focus doesn't start on Replace.
+                    let (ok, focus) = if replace { ("Replace", DialogFocus::Cancel) } else { ("Bounce", DialogFocus::Ok) };
+                    if buttons_with_focus(ui, ok, enter && !replace, true, focus) {
                         let mut params = json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f", "replace": replace});
                         if *sample_rate != app.engine.session().sample_rate.hz() {
                             params["sample_rate"] = json!(sample_rate);
@@ -1502,7 +1533,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     let question = ui.label(message.as_str());
                     let _ = question.ctx.accesskit_node_builder(question.id, |node| node.set_live(egui::accesskit::Live::Polite));
                     // Only a fresh Enter or Space presses Remove: a held key's repeats must not answer the reworded question.
-                    if dialog_buttons(ui, "Remove", enter, true, false, true) {
+                    if buttons(ui, "Remove", enter) {
                         // Remove answers the question the last pass drew. When a command reworded it since, or the
                         // session now brings down something else (other plugins, or an id that is gone), nothing is
                         // removed: the new question is shown.
@@ -1569,8 +1600,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         if ui.button(crate::localization::text("Flatten")).clicked() {
                             action = Some(unloop_action(clips, false));
                         }
-                        // A Flatten click in the same frame as Enter wins.
-                        if buttons(ui, "Remove", enter && action.is_none()) {
+                        // A Flatten click in the same frame as Enter wins, also when the focused Remove took the Enter.
+                        if buttons(ui, "Remove", enter && action.is_none()) && action.is_none() {
                             action = Some(unloop_action(clips, true));
                         }
                     });
@@ -1625,7 +1656,12 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     egui::ScrollArea::vertical().id_salt("group_form").max_height(body).min_scrolled_height(body).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(crate::localization::text("Name"));
-                            crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
+                            let field = ui.text_edit_singleline(name);
+                            // The form starts on its name, so Space can't confirm it by accident as on a focused OK.
+                            if !focus_is_in_dialog(ui.ctx(), ui.layer_id()) {
+                                field.request_focus();
+                            }
+                            crate::widgets::named_text_field(field, crate::localization::text("Name"));
                         });
                         ui.horizontal(|ui| {
                             crate::widgets::checkbox(ui, edit, crate::localization::text("Edit group"));
@@ -1691,7 +1727,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                             (crate::localized_format!("Close “{name}” without saving?", name = name), "Don't Save")
                         };
                         ui.label(crate::localized_format!("{question} Your changes will be lost.", question = question));
-                        if buttons(ui, ok, false) {
+                        // Enter doesn't press a button that throws work away, and the focus starts on Cancel.
+                        if buttons_with_focus(ui, ok, false, true, DialogFocus::Cancel) {
                             action = Some(discard());
                         }
                     } else {
@@ -1709,6 +1746,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 }
             }
         });
+    hold_focus(ctx, &d, shown.as_ref().map(|r| &r.response));
     app.dialogs.floating_layer = shown.filter(|_| d.floats()).map(|r| r.response.layer_id);
     // Strip Silence keeps the values it shows, however it closes: Escape, Cancel or one of its actions.
     match &d {
@@ -2155,9 +2193,80 @@ fn buttons(ui: &mut egui::Ui, ok: &str, enter: bool) -> bool {
     buttons_enabled(ui, ok, enter, true)
 }
 
+/// True when the widget with the keyboard focus is on `layer`. A focused widget egui hasn't drawn yet took the focus in
+/// this pass (a craft-ui checkbox registers at the end of it), so it keeps it; one that is gone loses it by the next.
+pub(crate) fn focus_is_on_layer(ctx: &egui::Context, layer: egui::LayerId) -> bool {
+    ctx.memory(|m| m.focused()).is_some_and(|id| ctx.read_response(id).is_none_or(|r| r.layer_id == layer))
+}
+
+/// `focus_is_on_layer` for a dialog's window: also true while a list one of its controls opened is up. The list is a
+/// layer of its own above the window, and keeps the focus until it closes.
+fn focus_is_in_dialog(ctx: &egui::Context, window: egui::LayerId) -> bool {
+    egui::Popup::is_any_open(ctx) || focus_is_on_layer(ctx, window)
+}
+
+/// Whether this pass's only Enter or Space presses are a held key's repeats, which egui takes as clicks on the focused
+/// button too.
+pub(crate) fn only_key_repeats(ui: &egui::Ui) -> bool {
+    ui.input(|i| {
+        let mut repeats = i.events.iter().filter_map(|e| match e {
+            egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat, .. } => Some(*repeat),
+            _ => None,
+        });
+        repeats.next().is_some_and(|first| first && repeats.all(|r| r))
+    })
+}
+
+/// Makes a shown dialog window behave as a modal dialog for the keyboard and assistive technology. Call it every
+/// frame the window shows, after its contents:
+/// - the window is reported as `role` (`Dialog`, or `AlertDialog` for a question that interrupts) and modal;
+/// - it is egui's modal layer, so the focus stays inside it;
+/// - while nothing inside it has the focus, the focus moves to its first control, so screen readers announce the
+///   dialog. Dialogs with a default button give it the focus themselves (see `buttons_with_focus`).
+///
+/// Tab goes round inside the dialog once the runtime keeps Tab in an app's own modal layer (storytold/craft-libs#3721);
+/// until then it stops at the dialog's last control.
+pub(crate) fn modal(ctx: &egui::Context, window: &egui::Response, role: egui::accesskit::Role) {
+    ctx.accesskit_node_builder(window.id, |b| {
+        b.set_role(role);
+        b.set_modal();
+    });
+    ctx.memory_mut(|m| m.set_modal_layer(window.layer_id));
+    if !focus_is_in_dialog(ctx, window.layer_id) {
+        let first = ctx.memory(|m| m.focus_candidates().iter().find(|c| c.layer == window.layer_id).map(|c| c.id));
+        if let Some(first) = first {
+            ctx.memory_mut(|m| m.request_focus(first));
+        }
+    }
+}
+
 /// `buttons`, but a greyed-out OK when the dialog's values can't be submitted yet. Cancel always works.
 pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool) -> bool {
-    dialog_buttons(ui, ok, enter, ready, false, false)
+    buttons_with_focus(ui, ok, enter, ready, DialogFocus::Ok)
+}
+
+/// Makes the window of dialog `d` modal (see `modal`), if `d` keeps the focus.
+fn hold_focus(ctx: &egui::Context, d: &Dialog, window: Option<&egui::Response>) {
+    if let Some(window) = window.filter(|_| d.keeps_focus()) {
+        // A question about the session's unsaved changes interrupts, so it is an alert; the rest are ordinary dialogs.
+        let alert = matches!(d, Dialog::SaveChanges { .. });
+        modal(ctx, window, if alert { egui::accesskit::Role::AlertDialog } else { egui::accesskit::Role::Dialog });
+    }
+}
+
+/// Which of a dialog's buttons takes the focus while nothing in the dialog has it.
+#[derive(Clone, Copy, PartialEq)]
+enum DialogFocus {
+    Ok,
+    Cancel,
+}
+
+/// `buttons_enabled` with the focus on `focus` while nothing in the dialog has it, so a screen reader announces the
+/// dialog and Enter still presses OK, as it did with no focus. While OK is greyed out, Cancel takes the focus.
+fn buttons_with_focus(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: DialogFocus) -> bool {
+    let focus = if ready { focus } else { DialogFocus::Cancel };
+    let unfocused = !focus_is_in_dialog(ui.ctx(), ui.layer_id());
+    button_row(ui, ok, enter, ready, unfocused.then_some(focus), true)
 }
 
 /// `buttons` for a question that puts the keyboard focus on OK as it opens (`focus`, its first frame): OK takes
@@ -2168,35 +2277,31 @@ fn buttons_focused(ui: &mut egui::Ui, ok: &str, enter: bool, focus: bool) -> boo
 }
 
 fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: bool, fresh_keys_only: bool) -> bool {
+    button_row(ui, ok, enter, ready, focus.then_some(DialogFocus::Ok), fresh_keys_only)
+}
+
+fn button_row(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: Option<DialogFocus>, fresh_keys_only: bool) -> bool {
     let mut pressed = enter && ready;
     let mut canceled = false;
     ui.separator();
     ui.horizontal(|ui| {
-        if ui.button(crate::localization::text("Cancel")).clicked() {
+        let cancel = ui.button(crate::localization::text("Cancel"));
+        if focus == Some(DialogFocus::Cancel) {
+            cancel.request_focus();
+        }
+        if cancel.clicked() {
             canceled = true;
             ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::unique("dlg_cancel"), true));
         }
-        let b = egui::Button::new(egui::RichText::new(crate::localization::text(ok)).strong()).fill(Tokens::current().accent);
-        let r = ui.add_enabled(ready, b);
-        if focus {
+        let b = crate::widgets::primary_button(crate::localization::text(ok));
+        // An OK that changes its meaning, as Bounce does to Replace, is another button: it doesn't keep the focus.
+        let r = ui.push_id(ok, |ui| ui.add_enabled(ready, b)).inner;
+        if focus == Some(DialogFocus::Ok) {
             r.request_focus();
         }
-        // With `fresh_keys_only`, a frame whose only Enter or Space presses are a held key's repeats does not press
-        // OK by the keyboard. The filter drops keyboard repeats only: a pointer click or an assistive-technology click
-        // on OK in such a frame still presses it.
-        let held_key_only = fresh_keys_only
-            && ui.input(|i| {
-                let keys = i.events.iter().filter_map(|e| match e {
-                    egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat, .. } => Some(*repeat),
-                    _ => None,
-                });
-                let (mut any, mut fresh) = (false, false);
-                for repeat in keys {
-                    any = true;
-                    fresh |= !repeat;
-                }
-                any && !fresh
-            });
+        // With `fresh_keys_only`, a held key doesn't press OK. The filter drops keyboard repeats only: a pointer click or
+        // an assistive-technology click on OK in such a frame still presses it.
+        let held_key_only = fresh_keys_only && only_key_repeats(ui);
         let assistive = ui.input(|i| i.has_accesskit_action_request(r.id, egui::accesskit::Action::Click));
         if r.clicked() && (r.clicked_by(egui::PointerButton::Primary) || assistive || !held_key_only) {
             pressed = true;

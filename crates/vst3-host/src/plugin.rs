@@ -725,6 +725,10 @@ impl PluginEditor for Vst3Editor {
         self.link.set_aside(aside);
     }
 
+    fn service_window(&mut self) {
+        self.link.service_window();
+    }
+
     fn idle(&mut self) -> Vec<(String, f32)> {
         self.link.idle();
         let mut out = Vec::new();
