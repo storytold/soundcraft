@@ -1,23 +1,26 @@
 use super::sizer::{ViewSizer, sizing_rect};
 use std::ffi::{c_char, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_UPDATENOW, RedrawWindow};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
-    GWL_STYLE, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsWindow, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE,
-    PeekMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_NCDESTROY, WM_QUIT, WM_SIZE, WM_SIZING, WM_TIMER,
-    WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
+    AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GW_OWNER,
+    GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetWindow, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsIconic, IsWindow,
+    IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SW_SHOWNA,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WM_CLOSE, WM_NCDESTROY, WM_QUIT, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 
 pub const PLATFORM_TYPE: Option<*const c_char> = Some(vst3::Steinberg::kPlatformTypeHWND);
 
-/// Rust names the process's first thread "main"; the app runs its UI (and message loop) there.
+/// The thread the host registered as its UI thread. A thread name is not identity: any worker
+/// can be called "main", while plugin callbacks documented as UI-thread calls must not follow it.
 pub fn on_main_thread() -> bool {
-    std::thread::current().name() == Some("main")
+    super::on_registered_ui_thread()
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -26,20 +29,36 @@ fn wide(s: &str) -> Vec<u16> {
 
 const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
 
-/// The sizer stored in the window's user data by `set_sizer` (one `Arc` reference, released
-/// on `WM_NCDESTROY`), borrowed for one message.
-fn window_sizer(hwnd: HWND) -> Option<Arc<ViewSizer>> {
+/// What the window procedure shares with its `HostWindow`, kept in the window's user data
+/// (one `Arc` reference, stored by `new` and released on `WM_NCDESTROY`).
+#[derive(Default)]
+struct WindowState {
+    /// Set once by `set_sizer`.
+    sizer: OnceLock<Arc<ViewSizer>>,
+    /// The user closed the window (`WM_CLOSE` only hides it). Tracked instead of reading
+    /// `IsWindowVisible`, which is also false while the owner window is minimized (owned
+    /// windows are hidden with it): that must not close the editor.
+    closed: AtomicBool,
+}
+
+/// The window's state from its user data, borrowed for one message.
+fn window_state(hwnd: HWND) -> Option<Arc<WindowState>> {
     // SAFETY: `hwnd` is the window the procedure was called for; its user data is 0 or a
     // pointer from `Arc::into_raw`, kept alive until `WM_NCDESTROY` (the last message).
-    let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ViewSizer;
+    let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
     if p.is_null() {
         return None;
     }
-    // SAFETY: as above; this message takes a reference of its own, so the sizer outlives it
+    // SAFETY: as above; this message takes a reference of its own, so the state outlives it
     // even when a plugin destroys the window from a nested event loop meanwhile.
     unsafe { Arc::increment_strong_count(p) };
     // SAFETY: balances the increment just made.
     Some(unsafe { Arc::from_raw(p) })
+}
+
+/// The sizer `set_sizer` gave the window, borrowed for one message.
+fn window_sizer(hwnd: HWND) -> Option<Arc<ViewSizer>> {
+    window_state(hwnd)?.sizer.get().cloned()
 }
 
 /// The window's frame (outer minus client size), measured: right at any monitor's DPI, unlike
@@ -67,6 +86,27 @@ fn outer_for(hwnd: HWND, w: f64, h: f64) -> (i32, i32) {
     }
 }
 
+/// Where a window keeps, in its extra bytes, that `set_aside` hid it, so that it still counts as open.
+const ASIDE: i32 = 0;
+
+fn is_aside(h: HWND) -> bool {
+    // SAFETY: a window of our class, whose extra bytes hold one such value.
+    unsafe { GetWindowLongPtrW(h, ASIDE) != 0 }
+}
+
+fn mark_aside(h: HWND, aside: bool) {
+    // SAFETY: as in `is_aside`.
+    unsafe { SetWindowLongPtrW(h, ASIDE, aside as _) };
+}
+
+/// The app window: the last of a window's owners. An editor opened while another one was active
+/// belongs to that one.
+fn app_window(h: HWND) -> Option<HWND> {
+    // SAFETY: only walks the owners of a live window of this thread, up to a null end.
+    let owner = |h: &HWND| Some(unsafe { GetWindow(*h, GW_OWNER) }).filter(|o| !o.is_null());
+    std::iter::successors(owner(&h), owner).last()
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => {
@@ -76,6 +116,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(s) = window_sizer(hwnd) {
                 drop(s.take_view());
             }
+            if let Some(s) = window_state(hwnd) {
+                s.closed.store(true, Ordering::Relaxed);
+            }
+            // One hidden by `set_aside` doesn't come back either.
+            mark_aside(hwnd, false);
             // SAFETY: `hwnd` is the window this procedure was called for.
             unsafe { ShowWindow(hwnd, SW_HIDE) };
             return 0;
@@ -101,10 +146,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_NCDESTROY => {
             // SAFETY: the window's last message: take the user data back and release the
-            // `Arc` reference `set_sizer` stored there; nothing reads it afterwards.
-            let p = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *const ViewSizer;
+            // `Arc` reference `new` stored there; nothing reads it afterwards.
+            let p = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *const WindowState;
             if !p.is_null() {
-                // SAFETY: `p` came from `Arc::into_raw` in `set_sizer`, released exactly once.
+                // SAFETY: `p` came from `Arc::into_raw` in `new`, released exactly once.
                 drop(unsafe { Arc::from_raw(p) });
             }
         }
@@ -127,7 +172,7 @@ fn class_name() -> Option<&'static [u16]> {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wndproc),
                 cbClsExtra: 0,
-                cbWndExtra: 0,
+                cbWndExtra: std::mem::size_of::<isize>() as i32,
                 hInstance: instance,
                 hIcon: std::ptr::null_mut(),
                 // SAFETY: a system cursor (null instance + predefined id).
@@ -155,6 +200,8 @@ fn outer_size(style: u32, ex_style: u32, w: f64, h: f64) -> (i32, i32) {
 /// Owns the window handle; destroyed in `close` (main thread only).
 pub struct HostWindow {
     hwnd: HWND,
+    /// Shared with the window procedure (see `WindowState`).
+    state: Arc<WindowState>,
 }
 
 // SAFETY: the handle is only used on the main thread (every method checks); the struct
@@ -197,9 +244,23 @@ impl HostWindow {
         if hwnd.is_null() {
             return Err("cannot create the editor window".into());
         }
+        let state = Arc::new(WindowState::default());
+        let p = Arc::into_raw(state.clone());
+        // SAFETY: our new window of this thread; the pointer stays valid until `WM_NCDESTROY`
+        // releases it.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, p as _) };
+        // SAFETY: as above; only reads the value back.
+        if unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState != p {
+            // SAFETY: the reference was not stored: take it back, and destroy our window.
+            unsafe {
+                drop(Arc::from_raw(p));
+                DestroyWindow(hwnd);
+            }
+            return Err("cannot set up the editor window".into());
+        }
         // `AdjustWindowRectEx` assumed the system DPI; size the client area by the real frame.
         resize(hwnd, w, h);
-        Ok(HostWindow { hwnd })
+        Ok(HostWindow { hwnd, state })
     }
 
     /// The window handle (for the plug frame's resizes).
@@ -208,16 +269,9 @@ impl HostWindow {
     }
 
     /// Routes the window's resizes through `sizer` (the window procedure reads it from the
-    /// window's user data). Once per window.
+    /// window's state). Once per window.
     pub fn set_sizer(&mut self, sizer: &Arc<ViewSizer>) {
-        let Some(h) = self.live() else { return };
-        if window_sizer(h).is_some() {
-            return;
-        }
-        let p = Arc::into_raw(sizer.clone());
-        // SAFETY: a live window of this thread; the pointer stays valid until `WM_NCDESTROY`
-        // releases it.
-        unsafe { SetWindowLongPtrW(h, GWLP_USERDATA, p as _) };
+        let _ = self.state.sizer.set(sizer.clone());
     }
 
     /// Gives the window a sizing border (the view said `canResize`), or takes it away,
@@ -248,8 +302,11 @@ impl HostWindow {
         self.live().unwrap_or(std::ptr::null_mut())
     }
 
+    /// Shows the window and brings it forward. One the user closed stays closed: its plugin is
+    /// off resizes already, and the editor link frees it and makes a new one.
     pub fn raise(&self) {
-        if let Some(h) = self.live() {
+        if let Some(h) = self.live().filter(|_| self.is_open()) {
+            mark_aside(h, false);
             // SAFETY: a live window of this thread.
             unsafe {
                 ShowWindow(h, SW_SHOW);
@@ -258,9 +315,36 @@ impl HostWindow {
         }
     }
 
-    pub fn is_visible(&self) -> bool {
-        // SAFETY: a live window of this thread.
-        self.live().is_some_and(|h| unsafe { IsWindowVisible(h) } != 0)
+    /// The window exists and the user has not closed it (it may be hidden with its
+    /// minimized owner).
+    pub fn is_open(&self) -> bool {
+        self.live().is_some() && !self.state.closed.load(Ordering::Relaxed)
+    }
+
+    /// Hides the window while SoundCraft asks something, or shows it again without activating it.
+    /// Windows keeps an owned window above its owner, so it would cover the question. The app
+    /// window becomes the active one, which gives the question the keyboard. Hiding the window does
+    /// that by itself only while SoundCraft is in front.
+    /// It comes back above its owner, and not while that is minimized.
+    pub fn set_aside(&self, aside: bool) {
+        let Some(h) = self.live() else { return };
+        // SAFETY: a live window of this thread, here and below.
+        if aside && unsafe { IsWindowVisible(h) } != 0 {
+            mark_aside(h, true);
+            // SAFETY: as above; the app window is one of this thread too.
+            unsafe {
+                if GetActiveWindow() == h
+                    && let Some(app) = app_window(h)
+                {
+                    SetActiveWindow(app);
+                }
+                ShowWindow(h, SW_HIDE);
+            }
+        } else if !aside && is_aside(h) && !app_window(h).is_some_and(|app| unsafe { IsIconic(app) } != 0) {
+            mark_aside(h, false);
+            // SAFETY: as above.
+            unsafe { ShowWindow(h, SW_SHOWNA) };
+        }
     }
 
     /// Per-frame service on the main thread (#1447): while the transport plays eframe always keeps a
@@ -323,6 +407,46 @@ mod tests {
     use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect};
     use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
+    /// An editor window that Windows hides along with its minimized owner (the app window) stays
+    /// open and comes back with it. Only the user's close (`WM_CLOSE`) closes it, for good.
+    #[test]
+    fn host_window_is_closed_only_by_the_user() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow, IsWindowVisible, SW_MINIMIZE, SW_RESTORE, SendMessageW};
+        // Host windows live on the app's registered UI thread, which this test thread stands in for.
+        let t = std::thread::Builder::new().name("main".into()).spawn(|| {
+            let _ui = crate::ffi::claim_test_ui_thread();
+            // Stands in for the app window: once shown it is the thread's active window, which
+            // `new` makes the owner.
+            let app = HostWindow::new("App", 300.0, 200.0).expect("app window");
+            app.raise();
+            let w = HostWindow::new("Editor", 200.0, 100.0).expect("window");
+            let h = w.raw();
+            w.raise();
+            // SAFETY: our live window, on its own thread.
+            assert_eq!(unsafe { GetWindow(h, GW_OWNER) }, app.raw(), "the app window owns the editor");
+            // SAFETY: both are our live windows, on their own thread.
+            let visible_after = |cmd| unsafe {
+                ShowWindow(app.raw(), cmd);
+                IsWindowVisible(h) != 0
+            };
+            assert!(!visible_after(SW_MINIMIZE), "Windows hides the editor with its owner");
+            assert!(w.is_open(), "hidden is not closed");
+            assert!(visible_after(SW_RESTORE), "the editor comes back with its owner");
+            // SAFETY: as above; the window procedure runs before this returns.
+            unsafe { SendMessageW(h, WM_CLOSE, 0, 0) };
+            assert!(!w.is_open(), "closed by the user");
+            w.raise();
+            assert!(!w.is_open(), "raising a closed window does not reopen it");
+            // SAFETY: our live window, on its own thread.
+            assert_eq!(unsafe { IsWindowVisible(h) }, 0, "nor show it");
+            w.close();
+            // SAFETY: `IsWindow` accepts any value.
+            assert_eq!(unsafe { IsWindow(h) }, 0, "closed: destroyed");
+            app.close();
+        });
+        assert!(t.expect("spawn").join().is_ok());
+    }
+
     static FIRED: AtomicUsize = AtomicUsize::new(0);
 
     fn client(h: HWND) -> (i32, i32) {
@@ -339,6 +463,7 @@ mod tests {
         std::thread::Builder::new()
             .name("main".into())
             .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
                 let mut window = HostWindow::new("resize test", 320.0, 240.0).expect("host window");
                 let h = window.raw() as HWND;
                 assert_eq!(client(h), (320, 240), "the client area has the view's size");
@@ -374,10 +499,11 @@ mod tests {
     /// message loop ever waiting.
     #[test]
     fn an_editors_timer_and_paint_run_while_the_thread_never_waits_for_messages() {
-        // windows are created and served on the app's UI thread — named "main" here.
+        // windows are created and served on the app's registered UI thread, which this test thread stands in for.
         std::thread::Builder::new()
             .name("main".into())
             .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
                 let window = HostWindow::new("timer test", 120.0, 80.0).expect("host window");
                 let h = window.raw() as HWND;
                 FIRED.store(0, Ordering::Relaxed);
@@ -405,6 +531,7 @@ mod tests {
         std::thread::Builder::new()
             .name("main".into())
             .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
                 // SAFETY: this thread owns the queue it posts to and peeks.
                 unsafe { PostQuitMessage(7) };
                 pump_timers();
