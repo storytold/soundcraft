@@ -154,22 +154,15 @@ fn prefs_path(env: &Env) -> Option<std::path::PathBuf> {
 }
 
 /// Runs without preferences (`SOUNDCRAFT_NO_PREFS`, agents' test runs) neither read nor write them.
-fn load_prefs(env: &Env) -> Option<UiState> {
+fn load_prefs(env: &Env) -> Option<config::Start> {
     if !env.prefs_enabled() {
         return None;
     }
-    let path = prefs_path(env)?;
-    match config::load_ui(&path) {
-        Ok(state) => state,
-        Err(error) => {
-            log::warn!("{error}");
-            None
-        }
-    }
+    prefs_path(env).map(|path| config::start_ui(&path))
 }
 
 fn save_prefs(env: &Env, ui: &UiState) {
-    if !env.prefs_enabled() {
+    if !env.prefs_enabled() || env.keep_settings_file {
         return;
     }
     if let Some(path) = prefs_path(env)
@@ -417,7 +410,7 @@ fn main() -> eframe::Result {
     let launch = launch_args::parse(launch_args::command_for_profile(launch_profile::current().is_nightly()), arguments).unwrap_or_else(|e| e.exit());
     // After the arguments and the logger: reading resolves the settings folder, which creates it,
     // and a malformed switch is logged.
-    let env = Env::read();
+    let mut env = Env::read();
     let (demo, no_audio, no_update_check, control_port) = (launch.demo, launch.no_audio, launch.no_update_check, launch.control_port);
     let files = launch.files;
     log::info!("SoundCraft {}", soundcraft_automation::args::long_version());
@@ -456,7 +449,8 @@ fn main() -> eframe::Result {
     if let Some(dir) = env.config_dir.as_ref().filter(|_| env.prefs_enabled()) {
         engine.set_settings_dir(dir);
     }
-    let prefs = load_prefs(&env).unwrap_or_default();
+    let config::Start { ui: prefs, notice: settings_notice, save } = load_prefs(&env).unwrap_or_default();
+    env.keep_settings_file = !save;
     #[cfg(any(unix, windows))]
     {
         engine.set_media_catalog(prefs.media_catalog.clone());
@@ -574,6 +568,9 @@ fn main() -> eframe::Result {
         }
         for f in &files {
             dialogs::open_path(&mut app, f);
+        }
+        if let Some(notice) = settings_notice {
+            app.ui.status = if app.ui.status.is_empty() { notice } else { format!("{} {notice}", app.ui.status) };
         }
         #[cfg(target_os = "windows")]
         if software_notice.get() {

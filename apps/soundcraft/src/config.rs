@@ -28,24 +28,97 @@ fn config_dir_with(platform: Platform, env: impl Fn(&str) -> Option<OsString>, e
     soundcraft_automation::profile::config_dir_with(platform, env, exe_dir)
 }
 
+/// What a start works with: the settings, a note for the status line, and whether this run may save settings.
+pub struct Start {
+    pub ui: soundcraft_ui_egui::UiState,
+    pub notice: Option<String>,
+    pub save: bool,
+}
+
+impl Default for Start {
+    fn default() -> Self {
+        Self { ui: Default::default(), notice: None, save: true }
+    }
+}
+
+/// The settings for a start. A file that can't be used is moved aside, never deleted, so what the user sets from here
+/// on is saved again. A file that can't be read right now may be fine: it stays, and this run doesn't write over it.
+pub fn start_ui(path: &Path) -> Start {
+    use soundcraft_ui_egui::{UiState, localization::text, localized_format};
+    let error = match load_ui(path) {
+        Ok(ui) => return Start { ui: ui.unwrap_or_default(), ..Default::default() },
+        Err(error) => error,
+    };
+    log::warn!("{error}");
+    let kept = match error {
+        SettingsError::Damaged(_) => move_aside(path).inspect_err(|why| log::warn!("The settings file could not be moved aside: {why}")).ok(),
+        SettingsError::Unavailable(_) => None,
+    };
+    let save = kept.is_some();
+    let notice = match kept {
+        Some(kept) => {
+            log::warn!("The settings file is kept as {}", kept.display());
+            let name = kept.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            localized_format!(
+                "Your settings file was damaged, so SoundCraft started with default settings. The old file is kept as {name}.",
+                name = name
+            )
+        }
+        None => {
+            text("Your settings could not be read, so SoundCraft started with default settings. Settings you change now are not saved.").to_owned()
+        }
+    };
+    Start { ui: UiState::default(), notice: Some(notice), save }
+}
+
+/// Moves `path` to `ui.json.unreadable`, or to the first free `ui.json.unreadable.N`: an earlier one is never replaced.
+fn move_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let named = |n: u32| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(if n == 1 { ".unreadable".into() } else { format!(".unreadable.{n}") });
+        PathBuf::from(name)
+    };
+    let free = |aside: &PathBuf| aside.symlink_metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    let aside = (1..=100).map(named).find(free).ok_or_else(|| std::io::Error::other("too many earlier files are kept"))?;
+    std::fs::rename(path, &aside)?;
+    Ok(aside)
+}
+
+/// Why a settings file gave no settings.
+#[derive(Debug)]
+pub enum SettingsError {
+    /// The file didn't open or its bytes didn't arrive: what it holds isn't known.
+    Unavailable(String),
+    /// The file was read, and what it holds can't be used.
+    Damaged(String),
+}
+
+impl std::fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Unavailable(why) | Self::Damaged(why)) = self;
+        f.write_str(why)
+    }
+}
+
 /// Read bounded settings, recovering unreadable docking metadata independently of other settings.
-pub fn load_ui(path: &std::path::Path) -> Result<Option<soundcraft_ui_egui::UiState>, String> {
+pub fn load_ui(path: &std::path::Path) -> Result<Option<soundcraft_ui_egui::UiState>, SettingsError> {
     read_ui(path, true)
 }
 
-fn read_ui(path: &std::path::Path, recover_docking: bool) -> Result<Option<soundcraft_ui_egui::UiState>, String> {
+fn read_ui(path: &std::path::Path, recover_docking: bool) -> Result<Option<soundcraft_ui_egui::UiState>, SettingsError> {
+    use SettingsError::{Damaged, Unavailable};
     use std::io::Read as _;
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("Settings could not be read: {error}")),
+        Err(error) => return Err(Unavailable(format!("Settings could not be read: {error}"))),
     };
     let mut bytes = Vec::new();
-    file.take(MAX_UI_BYTES + 1).read_to_end(&mut bytes).map_err(|error| format!("Settings could not be read: {error}"))?;
+    file.take(MAX_UI_BYTES + 1).read_to_end(&mut bytes).map_err(|error| Unavailable(format!("Settings could not be read: {error}")))?;
     if bytes.len() as u64 > MAX_UI_BYTES {
-        return Err("Settings file exceeds the 4 MiB limit".into());
+        return Err(Damaged("Settings file exceeds the 4 MiB limit".into()));
     }
-    let mut saved: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| format!("Settings could not be restored: {error}"))?;
+    let mut saved: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| Damaged(format!("Settings could not be restored: {error}")))?;
     docking::reset_old_layouts(&mut saved);
     if recover_docking && let Some(fields) = saved.as_object_mut() {
         for (field, mix) in [("docking", false), ("mix_docking", true)] {
@@ -58,9 +131,10 @@ fn read_ui(path: &std::path::Path, recover_docking: bool) -> Result<Option<sound
             }
         }
     }
-    let state: soundcraft_ui_egui::UiState = serde_json::from_value(saved).map_err(|error| format!("Settings could not be restored: {error}"))?;
-    docking::validate(&state.docking)?;
-    docking::validate_mix(&state.mix_docking)?;
+    let state: soundcraft_ui_egui::UiState =
+        serde_json::from_value(saved).map_err(|error| Damaged(format!("Settings could not be restored: {error}")))?;
+    docking::validate(&state.docking).map_err(|error| Damaged(error.to_string()))?;
+    docking::validate_mix(&state.mix_docking).map_err(|error| Damaged(error.to_string()))?;
     Ok(Some(state))
 }
 
@@ -70,7 +144,7 @@ const MAX_UI_BYTES: u64 = 4 * 1024 * 1024;
 pub fn save_ui(path: &std::path::Path, ui: &soundcraft_ui_egui::UiState) -> Result<(), String> {
     use std::io::Write as _;
     // Loading can recover a future layout for this session, but saving must preserve its source.
-    read_ui(path, false)?;
+    read_ui(path, false).map_err(|error| error.to_string())?;
     docking::validate(&ui.docking)?;
     docking::validate_mix(&ui.mix_docking)?;
     let mut saved = ui.clone();
@@ -233,6 +307,41 @@ mod config_tests {
         save_ui(&path, &loaded).unwrap();
         let written: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(written["docking_version"], serde_json::json!(docking::LAYOUT_VERSION));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Changes made after a start with a damaged file must still be there at the next start.
+    #[test]
+    fn settings_changed_after_a_damaged_file_are_kept_and_so_is_the_file() {
+        use soundcraft_ui_egui::theme::ThemeMode;
+        let directory = std::env::temp_dir().join(format!("soundcraft-aside-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("ui.json");
+        for (damage, kept) in [("{\"theme\":", "ui.json.unreadable"), ("no settings", "ui.json.unreadable.2")] {
+            std::fs::write(&path, damage).unwrap();
+            let mut first = start_ui(&path);
+            assert!(first.notice.is_some_and(|notice| notice.contains(kept)));
+            assert!(first.save);
+            first.ui.theme = ThemeMode::Light;
+            save_ui(&path, &first.ui).unwrap();
+            let next = start_ui(&path);
+            assert_eq!((next.ui.theme, next.notice), (ThemeMode::Light, None), "the change is kept, and the note comes once");
+            assert_eq!(std::fs::read_to_string(directory.join(kept)).unwrap(), damage);
+        }
+        assert_eq!(std::fs::read_to_string(directory.join("ui.json.unreadable")).unwrap(), "{\"theme\":", "the earlier file is not replaced");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A folder in the file's place stands for any file that doesn't open or read: its settings may be fine.
+    #[test]
+    fn settings_that_cannot_be_read_right_now_stay_and_are_not_written_over() {
+        let directory = std::env::temp_dir().join(format!("soundcraft-busy-prefs-{}", std::process::id()));
+        let path = directory.join("ui.json");
+        std::fs::create_dir_all(&path).unwrap();
+        let start = start_ui(&path);
+        assert!(start.notice.is_some() && !start.save);
+        assert!(path.is_dir(), "nothing is moved");
         std::fs::remove_dir_all(directory).unwrap();
     }
 
