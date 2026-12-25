@@ -418,8 +418,8 @@ impl DelayLine {
 /// whole delay, its live input only the part it keeps (`kept_wait`). A slot is emptied as it is
 /// played. A change of either delay, or the input starting or stopping, only moves where new frames
 /// go: nothing written plays twice. Where new frames land on frames not played yet, the new ones
-/// are kept (the older are lost, as base drops the clip at a punch-in); where nothing lands, there
-/// is silence.
+/// are kept and the older dropped (as the clip is dropped at a punch-in); where nothing lands,
+/// there is silence.
 #[derive(Default)]
 pub(crate) struct AheadLine {
     pub(crate) bufs: Vec<Vec<f32>>,
@@ -495,10 +495,15 @@ impl AheadLine {
         self.reach = 0;
     }
     /// Take over what `line` would play in its next frames (its delay), and empty `line`: the track
-    /// starts to be able to hear its input. Nothing is lost or played twice.
+    /// starts to be able to hear its input. Nothing is lost or played twice. With nothing to take
+    /// (no delay), it takes no memory either.
     pub(crate) fn take_from(&mut self, line: &mut DelayLine) {
         self.clear();
         let len = line.len;
+        if len == 0 {
+            line.clear();
+            return;
+        }
         self.make_room(len + 1, line.bufs.len());
         for (ring, from) in self.bufs.iter_mut().zip(&line.bufs) {
             let cap = ring.len();
@@ -512,8 +517,15 @@ impl AheadLine {
         line.clear();
     }
     /// Hand what it would play in the next `len` frames to `line` (set to that delay), and empty
-    /// itself: the track can no longer hear its input. Nothing is lost or played twice.
+    /// itself: the track can no longer hear its input. Nothing plays twice; what it holds beyond
+    /// `len` (written for a longer wait) is dropped, and with no delay all of it, taking no memory.
     pub(crate) fn hand_to(&mut self, line: &mut DelayLine, len: usize) {
+        if len == 0 {
+            line.len = 0;
+            line.clear();
+            self.clear();
+            return;
+        }
         let ch = self.bufs.len();
         line.set(len, ch);
         line.load(len, |c, j| {

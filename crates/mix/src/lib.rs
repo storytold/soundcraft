@@ -786,6 +786,10 @@ impl MixEngine {
                 for ((line, kept), send) in strip.send_extra.iter_mut().zip(&mut strip.send_kept).zip(&t.mixer.sends) {
                     if send.as_ref().is_some_and(|x| matches!(x.target, Route::Main | Route::Hardware(_))) {
                         line.reserve(ch);
+                    }
+                    // Any send of a track that may come to hear its input goes through it then, a
+                    // bus send too: room before that block.
+                    if send.is_some() && !is_aux(t) {
                         kept.reserve(ch);
                     }
                 }

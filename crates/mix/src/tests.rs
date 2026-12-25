@@ -6649,6 +6649,52 @@ fn zz_adv_transitions_never_repeat_on_a_cue_sharing_the_main_mix() {
     }
 }
 
+/// Input monitoring switched on during playback, on a track with a send to a reverb bus and one to
+/// a cue that shares the main mix's channels: none of its lines or buffers is made or moved in
+/// that block or after (they were made ahead, on the control side).
+#[test]
+fn zz_adv_monitoring_on_with_a_bus_send_takes_no_memory() {
+    let mut s = Session::default();
+    s.edit.click = false;
+    s.edit.delay_compensation = true;
+    s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+    let verb = s.add_bus("Verb", ChannelFormat::Mono);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Verb"));
+    let a = &mut s.track_mut(aux).unwrap().mixer;
+    (a.input, a.output, a.inserts[0]) = (Route::Bus(verb), Route::Main, Some(lookahead()));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let open = |to: Route| soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(to) };
+    let m = &mut s.track_mut(t).unwrap().mixer;
+    m.input = Route::Hardware("In 1".into());
+    m.output = Route::Main;
+    m.sends[0] = Some(open(Route::Bus(verb)));
+    m.sends[1] = Some(open(Route::Hardware("Cue".into())));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_hardware_channels(4);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let places = |eng: &MixEngine| {
+        let st = &eng.strips[&t];
+        let lines = st.send_kept.iter().map(|l| &l.bufs).chain(st.send_extra.iter().map(|l| &l.bufs));
+        let mut p = st.places();
+        p.extend(lines.flat_map(|b| std::iter::once(strip::place(b)).chain(b.iter().map(strip::place))));
+        p
+    };
+    for pos in (0..8 * 512).step_by(512) {
+        eng.input = vec![vec![0.1; 512]];
+        if pos == 2 * 512 {
+            let before = places(&eng);
+            s.track_mut(t).unwrap().mixer.input_monitor = true;
+            eng.render(&s, pos as i64, 512, &mut out);
+            assert_eq!(places(&eng), before, "monitoring on made or moved a line");
+            continue;
+        }
+        eng.render(&s, pos as i64, 512, &mut out);
+    }
+    assert!(eng.strips[&t].hears);
+}
+
 /// The monitored input's exemption is its own: a track playing back during the same pass still
 /// waits for the latent track (#1766 review).
 #[test]
