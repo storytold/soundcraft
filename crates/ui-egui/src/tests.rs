@@ -251,7 +251,7 @@ fn loop_playback_plays_the_pre_roll_once_then_loops_the_selection() {
     app.handle_transport(0.0);
     assert!(app.is_playing());
     let first = app.engine.transport.position;
-    assert!(first < start, "playback starts before the selection, at the pre-roll point: {first}");
+    assert_eq!(first, start - 48_000, "playback starts at the pre-roll point");
     let mut wrapped = false;
     let mut last = first;
     for _ in 0..40 {
