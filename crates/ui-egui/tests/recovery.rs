@@ -285,3 +285,79 @@ fn a_panic_in_a_frame_autosaves_and_the_app_carries_on() {
     assert!(next.engine.session().track_by_name("Vocal").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Recovering a session loads its plugins again, so the one that was running at the crash is named first.
+#[test]
+fn the_plugin_that_was_running_at_a_crash_is_named_before_recovery_is_offered() {
+    use soundcraft_dsp::plugin_activity::{Action, Note};
+    let _one = one_at_a_time();
+    let dir = folder("recovery-plugin");
+    let root = dir.join("Autosave");
+    let mut first = launch(&root);
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.close_autosave();
+    drop(first);
+
+    let mut app = launch(&root);
+    assert!(!app.leftovers.is_empty());
+    let note = Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::OpenWindow };
+    app.engine.plugin_crashes = vec![note.clone()];
+    let second = Note { plugin: "Bad Delay".into(), format: "CLAP".into(), action: Action::SetUp };
+    app.plugin_crash_notices = vec![note, second];
+    // A session given at launch or dropped on the window may hold the same plugin.
+    let song = dir.join("Song.scraft");
+    let mut other = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    other.run("session.save_as", json!({"path": song})).unwrap();
+    soundcraft_ui_egui::dialogs::open_path(&mut app, &song);
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Bad Reverb").is_some() && h.query_by_label("Recover").is_none());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Bad Reverb").is_none(), "Escape closes a notice");
+    assert!(h.query_by_label_contains("Bad Delay").is_some() && h.query_by_label("Recover").is_none(), "and only that one");
+    assert_eq!(h.state().engine.path, None, "nothing is opened before every notice was seen");
+    // An agent's click, whose folders don't hold the session: the person gave it at launch.
+    let elsewhere = folder("recovery-plugin-agent");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let roots = soundcraft_engine::file_access::AutomationRoots::new(&[elsewhere.as_path()], &[]).unwrap();
+    soundcraft_engine::file_access::confine(roots.as_ref(), || {
+        h.get_by_label("OK").click();
+        h.run_steps(3);
+    });
+    // The session is read on a thread of its own, which can take a while.
+    for _ in 0..500 {
+        if h.state().engine.path.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.run_steps(2);
+    }
+    let _ = std::fs::remove_dir_all(&elsewhere);
+    assert!(h.query_by_label_contains("Bad Delay").is_none() && h.query_by_label("Recover").is_some());
+    assert_eq!(h.state().engine.path, Some(song.to_string_lossy().into_owned()));
+    let told = h.state_mut().run("plugins.last_crash", json!({})).unwrap();
+    assert_eq!(told["plugins"], json!([{"plugin": "Bad Reverb", "format": "VST3", "action": "open_window"}]), "still told to automation");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A session opened while a crash notice is up is the later choice: closing the notice doesn't open the launch file over it.
+#[test]
+fn a_session_opened_before_the_crash_notice_is_closed_stays_open() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-later-choice");
+    let mut app = launch(&dir.join("Autosave"));
+    app.open_after_crash_notice = vec![(dir.join("Launch.scraft"), None)];
+    app.run("session.new", json!({})).unwrap();
+    assert!(app.open_after_crash_notice.is_empty());
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
