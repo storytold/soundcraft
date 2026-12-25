@@ -3853,10 +3853,15 @@ pub(crate) mod access_for_tests {
             icacls(&folder, &["/inheritance:r", "/grant:r", &format!("*{sid}:(OI)(CI)M"), "*S-1-3-4:(OI)(CI)M"]),
             "icacls could not set the access list"
         );
-        let probe = folder.join("probe");
-        std::fs::write(&probe, "").unwrap();
-        assert!(!icacls(&probe, &["/grant", "*S-1-1-0:R"]), "the access list can still be changed");
-        std::fs::remove_file(&probe).unwrap();
+        // Tried the way a save does it, which is what the tests need: another program may be let through where the
+        // swap isn't.
+        let [old, new, aside] = ["old", "new", "aside"].map(|name| folder.join(name));
+        std::fs::write(&old, "").unwrap();
+        std::fs::write(&new, "").unwrap();
+        let swapped = super::swap_files(&old, &new, &aside).map_err(|err| err.kind());
+        assert_eq!(swapped, Err(std::io::ErrorKind::PermissionDenied), "a file in the folder should not be swappable");
+        std::fs::remove_file(&old).unwrap();
+        std::fs::remove_file(&new).unwrap();
         folder
     }
 }
