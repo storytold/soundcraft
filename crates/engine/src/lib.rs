@@ -15,6 +15,7 @@ pub mod clip_group_file;
 pub mod cmd;
 pub mod demo;
 mod dirty;
+mod disk_cache;
 pub mod edit;
 pub mod feature_names;
 pub mod file_access;
@@ -626,6 +627,8 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// A session read off the UI thread, waiting for its `session.open` (see `offer_session`).
+    offered_session: Option<io::LoadedSession>,
     /// The movie the app's import queue handed over for the `file.import_video` it runs next ([`Engine::offer_movie`]).
     movie: Option<MovieOffer>,
     /// Live plugin instances of the desktop player, when one is running. Empty for the CLI and MCP.
@@ -638,6 +641,8 @@ pub struct Engine {
     /// The user's favorite and hidden plugins (`plugins.*`), kept beside the other per-user
     /// settings rather than in the session.
     pub(crate) plugin_marks: plugin_catalog::PluginMarks,
+    /// The app's settings folder ([`Engine::set_settings_dir`]).
+    settings_dir: Option<std::path::PathBuf>,
     /// The heights Zoom Toggle fits tracks to (see `shown_height`).
     pub(crate) zoom_fit: ZoomFit,
     /// The identity of a source's file as decoded at the file's own rate, kept for the audio it
@@ -828,11 +833,13 @@ impl Engine {
             messages_total: 0,
             last_selection: None,
             imports: Vec::new(),
+            offered_session: None,
             movie: None,
             live_plugins: None,
             temporary_plugins: true,
             serial: next_session_serial(),
             plugin_marks: plugin_catalog::PluginMarks::default(),
+            settings_dir: None,
             zoom_fit: ZoomFit::default(),
             file_audio: Default::default(),
             #[cfg(any(unix, windows))]
@@ -873,13 +880,15 @@ impl Engine {
     }
 
     /// Points the per-user settings the engine keeps itself (the plugin favorites and hidden
-    /// plugins of `plugins.*`) at `dir`, the app's settings folder. The marks are read when a command needs
+    /// plugins of `plugins.*`, the memory limit of `setup.disk_cache`) at `dir`, the app's settings folder. The marks are read when a command needs
     /// them, under the automation roots in force for it; here only the folders the user added are read (where the
     /// roots in force allow, and without changing anything) and given to the plugin hosts, so the first scan of this
     /// run searches them. Nothing is scanned or loaded. Without a folder the marks last for this run only.
     pub fn set_settings_dir(&mut self, dir: &std::path::Path) {
         self.plugin_marks = plugin_catalog::PluginMarks::new(dir);
         self.plugin_marks.sync_saved_folders();
+        disk_cache::load(dir);
+        self.settings_dir = Some(dir.to_path_buf());
     }
 
     /// Changes `plugins.*` commands (and inserts, which note recent plugins) have made through this engine, and the
@@ -1118,6 +1127,11 @@ impl Engine {
         let dirty = !same_document(&self.saved, &self.doc);
         self.dirty_at.set((self.revision, dirty));
         dirty
+    }
+    /// Whether the document changed since `before`, by [`Engine::is_dirty`]'s measure: selecting,
+    /// locating and zooming don't count.
+    pub fn edited_since(&self, before: &Arc<Session>) -> bool {
+        !Arc::ptr_eq(before, &self.doc) && !same_document(before, &self.doc)
     }
     /// Call after writing something other than this whole session to `file`. If that is the file
     /// this session was opened from or saved to, only a save brings the rest back.

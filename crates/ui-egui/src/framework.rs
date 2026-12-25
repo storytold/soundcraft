@@ -9,8 +9,9 @@
 //! SoundCraft's shortcuts, and Tab while the focused view has work for it. A focused view leaves the keyboard to the
 //! shortcuts ([`widget_has_keyboard`]).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use craft_behavior::Monitor;
 use craft_host::target::ShellInfo;
 use craft_host::{AppInfo, Host};
 use craft_keymap::{Chord, Key, Mods, Overrides};
@@ -22,7 +23,7 @@ use craft_ui::runtime::frame::{FrameInput, FrameOutput};
 use craft_ui::runtime::keys::{Intent, with_window_intents};
 use craft_ui::runtime::overlay::{self, OpenFilter};
 use craft_ui::shell::embed::{self, CloseDecision};
-use craft_window::system::WindowSystem;
+use craft_window::system::{DesktopPointer, HeldButtons, WindowSystem};
 
 use crate::SoundApp;
 
@@ -40,7 +41,66 @@ fn ui_fonts() -> UiFonts<'static> {
     UiFonts::new(&SCRIPTS).system_fonts(SystemFonts::Off)
 }
 
-fn install_with(ctx: &egui::Context, shell: ShellInfo, windows: Arc<dyn WindowSystem>) -> Result<(), String> {
+/// The mouse button a scripted press holds, shared with the installed [`ScriptedWindows`].
+#[derive(Clone, Default)]
+struct ScriptedButton(Arc<Mutex<HeldButtons>>);
+
+/// The window system with the scripted button added to the ones the system reports down. The runtime releases a pressed
+/// button the system reports up, and no real button is down during `ui.drag`: without this the drag ends one frame
+/// after its press.
+struct ScriptedWindows {
+    system: Arc<dyn WindowSystem>,
+    scripted: ScriptedButton,
+}
+
+impl WindowSystem for ScriptedWindows {
+    fn desktop_pointer(&self) -> Option<[f32; 2]> {
+        self.system.desktop_pointer()
+    }
+    fn desktop_pointer_sample(&self) -> Option<DesktopPointer> {
+        self.system.desktop_pointer_sample()
+    }
+    fn buttons_held(&self) -> Option<HeldButtons> {
+        let mut held = self.system.buttons_held()?;
+        held.insert(*self.scripted.0.lock().unwrap_or_else(PoisonError::into_inner));
+        Some(held)
+    }
+    fn discard_marked_text(&self) -> bool {
+        self.system.discard_marked_text()
+    }
+    fn command_held(&self) -> Option<bool> {
+        self.system.command_held()
+    }
+    fn key_held(&self, name: &str) -> Option<bool> {
+        self.system.key_held(name)
+    }
+    fn warp_pointer(&self, to: [f32; 2]) -> bool {
+        self.system.warp_pointer(to)
+    }
+    fn monitors(&self) -> Vec<Monitor> {
+        self.system.monitors()
+    }
+}
+
+/// Tells the runtime which mouse button a scripted gesture holds from now on; `None` once it holds none.
+pub(crate) fn hold_scripted_button(ctx: &egui::Context, button: Option<egui::PointerButton>) {
+    let held = match button {
+        None => HeldButtons::NONE,
+        Some(egui::PointerButton::Primary) => HeldButtons::PRIMARY,
+        Some(egui::PointerButton::Secondary) => HeldButtons::SECONDARY,
+        Some(egui::PointerButton::Middle) => HeldButtons::MIDDLE,
+        Some(egui::PointerButton::Extra1) => HeldButtons::EXTRA1,
+        Some(egui::PointerButton::Extra2) => HeldButtons::EXTRA2,
+    };
+    if let Some(scripted) = ctx.data(|d| d.get_temp::<ScriptedButton>(egui::Id::NULL)) {
+        *scripted.0.lock().unwrap_or_else(PoisonError::into_inner) = held;
+    }
+}
+
+pub(crate) fn install_with(ctx: &egui::Context, shell: ShellInfo, system: Arc<dyn WindowSystem>) -> Result<(), String> {
+    let scripted = ScriptedButton::default();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, scripted.clone()));
+    let windows = Arc::new(ScriptedWindows { system, scripted });
     let spec = craft_ui::InstallSpec::new(shell, windows).app_id(crate::os_window::app_id());
     embed::install(ctx, spec, &ui_fonts()).map(drop).map_err(|error| format!("the UI runtime could not be installed: {error}"))
 }
