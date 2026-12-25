@@ -197,7 +197,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Headphone Mix",
             [],
             None,
-            "{tracks?, output: output path, reset?: false}: a mix of its own on that output, for a performer's headphones. Each track gets a pre-fader send there at the level, pan and mute it has in the main mix at the playhead, so the main faders don't change it afterwards. A send that is already there keeps its level unless `reset` → {output, sends: [{track, slot, kept}], left_out: [{track, name, why}]}",
+            "{tracks?, output: output path, reset?: false}: a mix of its own on that output, for a performer's headphones. Each track gets a pre-fader send there at the level, pan and mute it has in the main mix at the playhead, so the main faders don't change it afterwards. A send that is already there keeps its level unless `reset` → {output, sends: [{track, slot, kept}], left_out: [{track, name, why}]}, and with the window open `available`: whether the audio device in use has that output",
             has_selection,
             headphone_mix::headphone_mix
         ),
