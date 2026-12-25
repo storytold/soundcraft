@@ -67,7 +67,7 @@ mod stream;
 
 use callback::{AudioState, Fault, PublicationSlot, Side, take_meter_snapshot};
 #[cfg(test)]
-use callback::{STALL, copy_meter_snapshot};
+use callback::{OPENING, STALL, copy_meter_snapshot};
 #[cfg(not(target_arch = "wasm32"))]
 use callback::{guarded_block, stalled};
 #[cfg(test)]
@@ -880,13 +880,8 @@ impl Player {
     pub fn idle(&self) -> Vec<EditorEdit> {
         let mut side = self.side();
         side.collect_garbage();
-        let mut out = Vec::new();
-        for (&(t, slot), e) in side.editors.iter_mut() {
-            for (id, v) in e.idle() {
-                out.push((t, slot, id, v));
-            }
-        }
-        out
+        side.playing = self.shared.playing.load(Ordering::Relaxed);
+        side.editor_edits()
     }
 
     /// True when the plugin in this slot has an editor window. Handles without one (Audio Units,
@@ -953,6 +948,12 @@ impl Player {
     /// no editor, or it can't show a value the host gives it (`PluginEditor::shows_host_values`).
     pub fn editor_set_param(&self, track: TrackId, slot: usize, id: &str, value: f32) -> bool {
         self.side().editor_set_param((track, slot), id, value)
+    }
+
+    /// Tells the player that a value of the plugin in this slot was just set in SoundCraft's own panel,
+    /// so the others it moves count as edits. [`Player::editor_set_param`] does this by itself.
+    pub fn value_set(&self, track: TrackId, slot: usize) {
+        self.side().value_set((track, slot));
     }
 
     /// The plugin's own text for a parameter value when SoundCraft's format would be wrong for it

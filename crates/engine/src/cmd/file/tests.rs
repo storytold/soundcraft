@@ -2202,6 +2202,44 @@ fn a_save_names_every_lost_import() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The first save of a long import can fail once its audio is written. After Undo, Redo saves with that
+/// file, and another long file of the same name gets one of its own.
+#[test]
+fn undo_after_a_failed_first_save_keeps_each_long_imports_audio() {
+    let dir = fresh_dir("import-stream-failed-first");
+    let (wav, buf, _threshold) = long_wav(&dir);
+    let other = dir.join("Other").join("long.wav");
+    let tone = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; buf.channels[0].len()]; buf.channels.len()] };
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&other, craft_audio::encode(&tone, &EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+    for (folder, again, files) in [("Same", true, 1), ("Another", false, 2)] {
+        let session = dir.join(folder).join("Song.scraft").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+        // A folder in the way of the session file: the audio is written, the session isn't.
+        std::fs::create_dir_all(&session).unwrap();
+        assert!(crate::io::save_session(&mut e, &session).is_err());
+        let audio = dir.join(folder).join("Audio Files");
+        assert_eq!(files_in(&audio), 1);
+        std::fs::remove_dir(&session).unwrap();
+
+        assert!(e.undo());
+        if again {
+            assert!(e.redo());
+        } else {
+            e.execute("file.import_audio", &json!({"path": other.to_string_lossy()})).unwrap();
+        }
+        e.execute("session.save", &json!({"path": session})).unwrap();
+        assert_eq!(files_in(&audio), files, "{folder}");
+        let mut back = Engine::default();
+        assert!(crate::io::open_session(&mut back, &session).unwrap().is_empty());
+        for e in [&e, &back] {
+            assert!(same_samples(&only_stream(e).decode_whole().unwrap(), if again { &buf } else { &tone }), "{folder}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A folder that can't be made is no reason to lose the rest either, when there is nothing to put in it.
 #[test]
 fn a_lost_import_alone_needs_no_audio_folder() {
