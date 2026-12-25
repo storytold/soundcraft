@@ -53,7 +53,8 @@ pub(crate) fn convert(args: &ConvertArgs, out: &mut dyn Write) -> Result<(), Cli
         b
     });
     let bytes = craft_audio::encode(&buf, &opts).map_err(|source| CliError::Audio { path: output.clone(), source })?;
-    write_replacing(&args.write_path(), &bytes).map_err(|source| CliError::File { path: output.clone(), source })?;
+    // Whole or not at all: --in-place replaces the only copy.
+    craft_atomic::atomic_write(&args.write_path(), &bytes).map_err(|source| CliError::File { path: output.clone(), source })?;
     outln!(out, "wrote {} ({} ch, {} Hz, {:.2} s)", output.display(), buf.num_channels(), buf.sample_rate, buf.duration_secs());
     Ok(())
 }
@@ -65,25 +66,6 @@ fn at_rate(pos: u64, from: u32, to: u32) -> u64 {
     }
     let scaled = (u128::from(pos) * u128::from(to) + u128::from(from) / 2) / u128::from(from);
     u64::try_from(scaled).unwrap_or(u64::MAX)
-}
-
-/// Writes `bytes` to a new file next to `target`, flushes it and renames it over `target`, so `target`
-/// (the input, for --in-place) holds either its old or its new contents. The new file is removed when
-/// writing or renaming fails.
-fn write_replacing(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let name = target.file_name().map_or_else(|| "output".into(), |n| n.to_string_lossy().into_owned());
-    let tmp = target.with_file_name(format!(".{name}.{}.part", std::process::id()));
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    let written = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, target)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
 }
 
 /// Whether `convert` dithers when not told: only when writing integer samples that cannot hold the

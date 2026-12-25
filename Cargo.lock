@@ -6649,6 +6649,7 @@ version = "0.21.0"
 dependencies = [
  "chrono",
  "clap",
+ "craft-atomic",
  "craft-audio",
  "craft-automation",
  "craft-control",
@@ -6729,6 +6730,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_mangen",
+ "craft-atomic",
  "craft-audio",
  "log",
  "same-file",
