@@ -178,7 +178,8 @@ impl SoundApp {
     /// along when it goes. The MIDI news is then in the log only (`MidiInputs` logs every loss and return).
     fn say_midi_news(&mut self) {
         let Some(news) = self.midi_inputs.as_mut().map(MidiInputs::take_news).filter(|n| !n.is_empty()) else { return };
-        if self.shows_audio_problem() {
+        // So does what Stop said about a take it couldn't read back.
+        if self.shows_audio_problem() || self.take_notice_shown() {
             return;
         }
         let quoted = |names: &[String]| names.iter().map(|n| format!("“{n}”")).collect::<Vec<_>>().join(", ");
@@ -442,6 +443,25 @@ mod tests {
         app.say_audio_problem(idle.into(), false);
         app.say_audio_problem("Audio output: the output is unavailable".into(), false);
         assert_eq!(app.ui.status, "Audio output: the output is unavailable");
+    }
+
+    /// The second device to fail after a recording whose take Stop couldn't read back: what becomes of the take is said
+    /// once, and MIDI news leaves it on the line.
+    #[test]
+    fn a_take_that_could_not_be_read_back_is_said_once_and_stays() {
+        let unread = "A take couldn't be read from its Media Folder.";
+        let mut app = app_with_keys();
+        let notice = format!("Recording stopped: the output is unavailable. {unread}");
+        (app.take_unread, app.take_notice) = (true, Some(notice.clone()));
+        app.say_audio_problem(notice, true);
+        app.input_failed(soundcraft_playback::record::Trouble::Device("“Interface” is unavailable".into()));
+        assert_eq!(app.ui.status.matches(unread).count(), 1, "{}", app.ui.status);
+        assert!(app.ui.status.contains("Reconnect"), "{}", app.ui.status);
+        let line = app.ui.status.clone();
+        assert_eq!(scan(&mut app, &[]), line);
+        // Also when Stop alone said it.
+        app.audio_problem = None;
+        assert_eq!(scan(&mut app, &["Keys"]), line);
     }
 
     #[test]
