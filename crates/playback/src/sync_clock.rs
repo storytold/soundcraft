@@ -241,6 +241,12 @@ impl Timeline {
     pub(crate) fn mixer_delay(&self) -> Option<(soundcraft_time::SampleRate, usize, f64)> {
         self.blocks.back().map(|block| (block.sample_rate, block.system_delay_samples, block.samples_per_second))
     }
+    /// The callback that would publish the Stop is not running any more: playback ends at the last block.
+    pub(crate) fn end_playback(&mut self) {
+        if let Some(block) = self.blocks.back_mut() {
+            block.playing = false;
+        }
+    }
     pub(crate) fn transport_state(&self) -> Option<(u64, bool)> {
         self.blocks.back().map(|block| (block.pass, block.playing))
     }
@@ -340,7 +346,11 @@ impl Publisher {
         }
     }
     pub(crate) fn locate(&mut self, at: i64) {
-        self.pass = self.pass.wrapping_add(1);
+        self.rounds(at, 1);
+    }
+    /// The playhead went back to the loop start `at`, `rounds` times.
+    pub(crate) fn rounds(&mut self, at: i64, rounds: u8) {
+        self.pass = self.pass.wrapping_add(u64::from(rounds));
         self.origin = Some(at);
     }
 }

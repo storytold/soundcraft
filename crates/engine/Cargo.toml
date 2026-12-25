@@ -8,10 +8,12 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+craft-aaf.workspace = true
 soundcraft-interchange.workspace = true
 craft-score.workspace = true
 craft-xml.workspace = true
 soundcraft-time.workspace = true
+soundcraft-ltc.workspace = true
 craft-audio.workspace = true
 craft-scraft-format.workspace = true
 soundcraft-midi.workspace = true
@@ -28,14 +30,33 @@ thiserror.workspace = true
 log.workspace = true
 craft-docpath.workspace = true
 
+# Media Folders (`io::managed`) need a file system.
+[target.'cfg(any(unix, windows))'.dependencies]
+craft-media-catalog.workspace = true
+craft-media = { workspace = true, features = ["mxf"] }
+blake3 = "1"
+same-file.workspace = true
+tempfile = "3"
+
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "0.0.29", features = ["kernel"] }
 
+# Unix: inspect native publication errors; Linux also preserves access lists and security labels.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
+tempfile = "3"
 cfb.workspace = true
-craft-aaf.workspace = true
 proptest.workspace = true
 zip.workspace = true
+
+# Peak memory, for the session benchmark and its test.
+[target.'cfg(windows)'.dev-dependencies]
+winsafe = { version = "0.0.29", features = ["psapi"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+nix = { version = "0.31", features = ["resource"] }
 
 [lints]
 workspace = true

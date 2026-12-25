@@ -1,5 +1,5 @@
-//! MIDI and instrument tracks choose a MIDI output (a port and a channel) in the Mix window's I/O
-//! section and the Edit window's I/O column (an instrument track also in the Instruments column).
+//! MIDI and instrument tracks choose a MIDI output (a port and a channel) in the menu of the Mix
+//! window's output selector and in the Edit window's I/O column (an instrument track also in the Instruments column).
 //! The selectors are labelled combo boxes, list the
 //! ports (one that is unplugged says so), mark channels other tracks use with text, run
 //! `track.midi_output`, and work from the keyboard.
@@ -40,8 +40,21 @@ fn output(h: &Harness<'_, SoundApp>, name: &str) -> Option<String> {
     MidiOutput::of(&s.edit, id).map(|o| o.route())
 }
 
+/// The control that shows and chooses a track's MIDI output in the open window.
+fn selector(h: &Harness<'_, SoundApp>, name: &str) -> String {
+    if h.state().ui.window == MainWindow::Mix { format!("Output for {name}") } else { format!("MIDI output for {name}") }
+}
+
+/// Opens the MIDI output menu inside the Mix window's output menu of `name`.
+fn open_in_mix(h: &mut Harness<'_, SoundApp>, name: &str) {
+    h.get_by_label(&format!("Output for {name}")).click();
+    h.run_steps(3);
+    h.get_by_label_contains("MIDI output").click();
+    h.run_steps(3);
+}
+
 fn selector_value(h: &Harness<'_, SoundApp>, name: &str) -> String {
-    let label = format!("MIDI output for {name}");
+    let label = selector(h, name);
     let node = h.get_by_role_and_label(Role::ComboBox, &label);
     node.accesskit_node().value().unwrap_or_default().to_string()
 }
@@ -49,10 +62,14 @@ fn selector_value(h: &Harness<'_, SoundApp>, name: &str) -> String {
 #[test]
 fn choosing_a_port_and_a_channel_in_the_mix_window_routes_the_track() {
     let mut h = harness(MainWindow::Mix);
-    assert_eq!(selector_value(&h, "Synth"), "No MIDI output");
-    assert!(h.query_by_label("MIDI output for Vox").is_none(), "an audio track has no MIDI output");
-    h.get_by_label("MIDI output for Synth").click();
+    let audio = selector_value(&h, "Vox");
+    assert_eq!(selector_value(&h, "Synth"), audio, "with no MIDI output, a MIDI strip looks like any other");
+    h.get_by_label("Output for Vox").click();
     h.run_steps(3);
+    assert!(h.query_by_label_contains("MIDI output").is_none(), "an audio track has no MIDI output");
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    open_in_mix(&mut h, "Synth");
     h.get_by_label("UM-ONE").click();
     h.run_steps(3);
     assert_eq!(output(&h, "Synth").as_deref(), Some("MIDI:1:UM-ONE"));
@@ -63,11 +80,11 @@ fn choosing_a_port_and_a_channel_in_the_mix_window_routes_the_track() {
     // Another track on the same port sees channel 10 marked in words, not only by its look.
     h.key_press(Key::Escape);
     h.run_steps(2);
-    h.get_by_label("MIDI output for Bass").click();
-    h.run_steps(3);
+    open_in_mix(&mut h, "Bass");
     h.get_by_label("UM-ONE").click();
     h.run_steps(3);
     h.get_by_label("10 (in use)");
+    assert_eq!(selector_value(&h, "Bass"), format!("{audio} + UM-ONE ch 1"), "an instrument is heard on its audio output too");
     h.get_by_label("No MIDI output").click();
     h.run_steps(3);
     assert_eq!(output(&h, "Bass"), None);
@@ -94,7 +111,7 @@ fn an_unplugged_port_is_named_in_full_on_hover() {
         let mut h = harness(window);
         h.state_mut().run("track.midi_output", json!({"tracks": [1], "output": "MIDI:3:Gone"})).unwrap();
         h.run_steps(3);
-        h.get_by_label("MIDI output for Synth").hover();
+        h.get_by_label(&selector(&h, "Synth")).hover();
         h.run_steps(30);
         assert!(h.query_by_label("MIDI output: Gone ch 3 (unavailable)").is_some(), "{window:?}: no tooltip naming the missing port");
     }
@@ -103,9 +120,19 @@ fn an_unplugged_port_is_named_in_full_on_hover() {
 #[test]
 fn the_mix_window_selector_works_from_the_keyboard() {
     let mut h = harness(MainWindow::Mix);
-    h.get_by_label("MIDI output for Synth").focus();
+    h.get_by_label("Output for Synth").focus();
     h.run_steps(2);
     h.key_press(Key::Space);
+    h.run_steps(3);
+    // Tab reaches the row that opens the MIDI output menu.
+    for _ in 0..4 {
+        if h.get_by_label_contains("MIDI output").accesskit_node().is_focused() {
+            break;
+        }
+        h.key_press(Key::Tab);
+        h.run_steps(2);
+    }
+    h.key_press(Key::Enter);
     h.run_steps(3);
     h.get_by_label("No MIDI output");
     // Tab moves through the menu to the first port; Enter chooses it.
@@ -122,8 +149,22 @@ fn the_mix_window_selector_works_from_the_keyboard() {
     assert_eq!(output(&h, "Synth").as_deref(), Some("MIDI:1:UM-ONE"));
 }
 
-/// Pro Tools puts an instrument track's MIDI output selector in the Instruments view too
-/// (Reference Guide p320, p368): with only that view on, the instrument track can be routed there.
+/// MIDI tracks and their outputs leave every strip's fader where it is in a session without them.
+#[test]
+fn a_midi_output_takes_no_room_from_the_faders() {
+    let mut h = harness(MainWindow::Mix);
+    let fader = |h: &Harness<'_, SoundApp>, name: &str| h.get_by_label(&format!("{name} level")).rect().y_range();
+    h.state_mut().run("track.midi_output", json!({"tracks": ["Bass"], "output": "MIDI:3:Gone"})).unwrap();
+    h.run_steps(3);
+    let with = fader(&h, "Vox");
+    assert_eq!(fader(&h, "Bass"), with);
+    h.state_mut().run("track.delete", json!({"tracks": ["Synth", "Bass"]})).unwrap();
+    h.run_steps(3);
+    assert_eq!(fader(&h, "Vox"), with);
+}
+
+/// An instrument track's MIDI output selector is in the Instruments view too: with only that view
+/// on, the instrument track can be routed there.
 #[test]
 fn the_instruments_view_holds_an_instrument_tracks_midi_output() {
     let mut h = harness(MainWindow::Edit);

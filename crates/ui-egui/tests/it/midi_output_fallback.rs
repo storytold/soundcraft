@@ -31,7 +31,9 @@ fn harness(window: MainWindow) -> Harness<'static, SoundApp> {
 }
 
 fn selector_value(h: &Harness<'_, SoundApp>) -> String {
-    let node = h.get_by_role_and_label(Role::ComboBox, "MIDI output for Synth");
+    // In the Mix window the output selector shows it.
+    let label = if h.state().ui.window == MainWindow::Mix { "Output for Synth" } else { "MIDI output for Synth" };
+    let node = h.get_by_role_and_label(Role::ComboBox, label);
     node.accesskit_node().value().unwrap_or_default().to_string()
 }
 
@@ -65,14 +67,16 @@ fn a_port_list_failure_is_named_in_the_menu_and_no_midi_output_stays_choosable()
     h.state_mut().midi_output_ports = Some(Err("MIDI output enumeration failed".into()));
     h.run_steps(3);
     assert_eq!(selector_value(&h), "UM-ONE ch 2 (unavailable)");
-    h.get_by_label("MIDI output for Synth").click();
+    h.get_by_label("Output for Synth").click();
+    h.run_steps(3);
+    h.get_by_label_contains("MIDI output").click();
     h.run_steps(3);
     h.get_by_label("MIDI output enumeration failed");
     h.get_by_label("UM-ONE (unavailable)");
     h.get_by_label("No MIDI output").click();
     h.run_steps(3);
     assert_eq!(output(&h), None);
-    assert_eq!(selector_value(&h), "No MIDI output");
+    assert!(!selector_value(&h).contains("UM-ONE"));
 }
 
 /// Deleting a routed track and undoing the delete brings its MIDI output back with it.

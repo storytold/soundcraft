@@ -1,7 +1,7 @@
 use super::*;
 use crate::beat_clock::Cursor;
 use crate::sync_clock::{DeviceTiming, Presentation};
-use craft_midi_sync::sync::{CLOCK, CONTINUE, START, STOP};
+use craft_midi::sync::{CLOCK, CONTINUE, START, STOP};
 use std::sync::atomic::AtomicUsize;
 
 #[derive(Default)]
@@ -327,12 +327,12 @@ fn a_port_that_leaves_the_list_is_named_unavailable_and_reopened_with_a_reset_wh
         wire: Sender<Vec<u8>>,
     }
     impl ports::Connect<Link> for Registry {
-        fn open(&mut self, label: &str) -> Result<(Link, Option<String>), String> {
+        fn open(&mut self, label: &str) -> Option<Result<(Link, Option<String>), String>> {
             if !self.listed.lock().unwrap().contains(label) {
-                return Err(format!("MIDI output {label} unavailable"));
+                return Some(Err(format!("MIDI output {label} unavailable")));
             }
             self.opens.fetch_add(1, Relaxed);
-            Ok((Link(self.wire.clone()), None))
+            Some(Ok((Link(self.wire.clone()), None)))
         }
         fn lists(&self) -> bool {
             true
@@ -377,6 +377,46 @@ fn a_port_that_leaves_the_list_is_named_unavailable_and_reopened_with_a_reset_wh
     assert!(wait_for(&|| trouble.lock().unwrap().is_none()));
     assert!(stats.connected().contains("DIN"));
     assert_eq!(opens.load(Relaxed), 2);
+    drop(tx);
+    handle.thread().unpark();
+    handle.join().unwrap();
+}
+
+/// Opening a port can keep the MIDI system busy for a while (a device still starting up). The
+/// worker that times every port hands the opening to another thread and keeps sending to the
+/// ports already open.
+#[test]
+fn a_port_that_is_slow_to_open_does_not_hold_up_the_open_ones() {
+    struct Link(String, Sender<(String, Vec<u8>)>);
+    impl SyncPort for Link {
+        fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
+            let _ = self.1.send((self.0.clone(), bytes.to_vec()));
+            Ok(at)
+        }
+    }
+    let view = View::default();
+    view.lock().unwrap().push(block(Instant::now(), 0., 48_000. * 600., Duration::ZERO));
+    let (tx, rx) = channel();
+    let (wire, got) = channel();
+    let (release, gate) = channel::<()>();
+    let gate = Mutex::new(gate);
+    let opener = ports::Opener::new(move |label: &str| {
+        if label == "A slow" {
+            let _ = gate.lock().unwrap().recv();
+        }
+        Ok((Link(label.to_owned(), wire.clone()), None))
+    });
+    let handle = std::thread::spawn(move || drive_ports(view, Arc::new(Session::default()), rx, Arc::default(), Arc::default(), opener));
+    tx.send(routes(&[("A slow", 0), ("B", 0)], false)).unwrap();
+    let first = got.recv_timeout(Duration::from_secs(3));
+    assert_eq!(first.ok(), Some(("B".to_owned(), tick(0).to_vec())), "the open port plays while the other one is still opening");
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut slow_played = false;
+    while !slow_played && Instant::now() < deadline {
+        slow_played = got.recv_timeout(Duration::from_millis(100)).is_ok_and(|(port, _)| port == "A slow");
+    }
+    assert!(slow_played, "and the slow port plays once it is open");
     drop(tx);
     handle.thread().unpark();
     handle.join().unwrap();
@@ -486,7 +526,7 @@ fn stopping_an_already_stopped_presentation_does_not_expect_another_transition()
     output.worker.replace((sender, worker));
     output.view.lock().unwrap().push(Presentation { playing: false, ..block(Instant::now(), 0., 0., Duration::ZERO) });
     let (audio, callback) = channel();
-    output.send_transport(&audio, Cmd::Stop);
+    output.send_transport(true, || audio.send(Cmd::Stop).is_ok());
     assert!(matches!(callback.try_recv(), Ok(Cmd::Stop)));
     assert!(matches!(requests.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
 }
@@ -509,7 +549,7 @@ fn parked_worker_shuts_down_without_a_new_audio_block() {
     output.set_routes(RouteKind::Notes, vec![("DIN".into(), 0)], true, Pulse::boxed);
     ready.recv_timeout(Duration::from_secs(3)).unwrap();
     let (audio, _callback) = channel();
-    output.send_transport(&audio, Cmd::Play { from: 0, end: None, looped: None });
+    output.send_transport(false, || audio.send(Cmd::Play { from: 0, end: None, looped: None }).is_ok());
     let limit = Instant::now() + Duration::from_secs(4);
     while output.stats.pending_transition_timeouts.load(Relaxed) == 0 {
         assert!(Instant::now() < limit, "worker never entered its post-timeout wait");
@@ -1117,7 +1157,7 @@ fn input_wakes_reread_an_idle_timeline_without_periodic_polling() {
         }
         let before = stats.iterations.load(Relaxed);
         if !has_port {
-            tx.send(Update::Wake(None)).unwrap();
+            tx.send(Update::Wake(None, false)).unwrap();
         }
         let pending = Arc::new(AtomicBool::new(false));
         for _ in 0..50 {
@@ -1160,7 +1200,7 @@ fn idle_worker_starts_the_device_when_play_publishes_after_a_long_buffer() {
         tx.send(beats(vec![("DIN".into(), 0)], true)).unwrap();
         ready.recv_timeout(Duration::from_secs(3)).unwrap();
         std::thread::sleep(Duration::from_millis(300));
-        tx.send(Update::Wake(Some((stopped.pass, stopped.playing)))).unwrap();
+        tx.send(Update::Wake(Some((stopped.pass, stopped.playing)), false)).unwrap();
         std::thread::sleep(Duration::from_millis(delay));
         if delay > 2000 {
             assert_eq!(metrics.pending_transition_timeouts.load(Relaxed), 1);
@@ -1216,7 +1256,7 @@ fn a_non_grid_start_published_before_the_worker_reads_wake_does_not_time_out() {
     output.set_routes(RouteKind::BeatClock, vec![("DIN".into(), 0)], false, cursor);
     ready.recv_timeout(Duration::from_secs(3)).unwrap();
     let (audio, callback) = channel();
-    output.send_transport(&audio, Cmd::Play { from: 47_125, end: None, looped: None });
+    output.send_transport(false, || audio.send(Cmd::Play { from: 47_125, end: None, looped: None }).is_ok());
     assert!(matches!(callback.try_recv(), Ok(Cmd::Play { from: 47_125, .. })));
     output.view.lock().unwrap().push(Presentation { origin: 47_125, ..block(Instant::now(), 47_125., 4_800., Duration::ZERO) });
     release.send(()).unwrap();
@@ -1244,7 +1284,7 @@ fn parked_worker_handles_control_and_shutdown_without_a_new_audio_block() {
     output.set_routes(RouteKind::BeatClock, vec![("DIN".into(), 0)], true, cursor);
     ready.recv_timeout(Duration::from_secs(3)).unwrap();
     let (audio, _callback) = channel();
-    output.send_transport(&audio, Cmd::Play { from: 0, end: None, looped: None });
+    output.send_transport(false, || audio.send(Cmd::Play { from: 0, end: None, looped: None }).is_ok());
     let limit = Instant::now() + Duration::from_secs(4);
     while output.stats.pending_transition_timeouts.load(Relaxed) == 0 {
         assert!(Instant::now() < limit, "worker never entered its post-timeout wait");
@@ -1766,4 +1806,91 @@ fn the_encoders_hear_of_a_delivery_only_when_every_send_went_out() {
     };
     failing.poll("DIN", now, &Session::default(), &view, &Stats::default(), &mut Vec::new());
     assert_eq!(delivered.load(Relaxed), 1, "a failed send confirms nothing");
+}
+
+/// After the audio device is gone, press Stop and then do `next` at once: the note that sounds ends.
+fn assert_stop_ends_the_note(next: impl FnOnce(&Output)) {
+    use soundcraft_model::{ChannelFormat, Clip, MidiOutput, TrackKind};
+    struct Wire(Sender<Vec<u8>>);
+    impl SyncPort for Wire {
+        fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
+            let _ = self.0.send(bytes.to_vec());
+            Ok(at)
+        }
+    }
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 9600 };
+    let seq = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "m", 0, 480_000, seq));
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 0 }));
+    let mut output = Output::default();
+    let ((tx, rx), (wire, sent)) = (channel(), channel());
+    let (view, stats) = (output.view.clone(), output.stats.clone());
+    let worker = std::thread::spawn(move || {
+        drive(view, Arc::new(s), rx, Default::default(), stats, move |_| Ok((Wire(wire.clone()), None)));
+    });
+    let sender = WorkerSender { tx, worker: worker.thread().clone() };
+    output.worker.replace((sender, worker));
+    output.set_routes(RouteKind::Notes, vec![("DIN".into(), 0)], false, crate::track_midi::TrackMidi::boxed);
+    output.view.lock().unwrap().push(block(Instant::now(), 0., 480., Duration::ZERO));
+    let wait = Duration::from_secs(4);
+    while sent.recv_timeout(wait).expect("the note starts") != [0x90, 60, 100] {}
+    // No callback runs any more, so no stopped block follows this Stop.
+    let (audio, _callback) = channel();
+    output.send_transport(true, || audio.send(Cmd::Stop).is_ok());
+    next(&output);
+    while sent.recv_timeout(wait).expect("the note still sounds 4 s after Stop") != [0x80, 60, 0] {}
+}
+
+#[test]
+fn a_stop_after_the_audio_device_is_gone_ends_the_sounding_note() {
+    assert_stop_ends_the_note(|_| {});
+}
+
+#[test]
+fn a_locate_right_after_the_stop_does_not_leave_the_note_sounding() {
+    assert_stop_ends_the_note(|output| output.send_transport(false, || true));
+}
+
+/// After the audio device is gone, press Stop and then do `next` at once: the clocked device gets its Stop.
+fn assert_stop_reaches_the_clocked_device(next: impl FnOnce(&Output)) {
+    struct Wire(Sender<Vec<u8>>);
+    impl SyncPort for Wire {
+        fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
+            let _ = self.0.send(bytes.to_vec());
+            Ok(at)
+        }
+    }
+    let s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let mut output = Output::default();
+    let ((tx, rx), (wire, sent)) = (channel(), channel());
+    let (view, stats) = (output.view.clone(), output.stats.clone());
+    let worker = std::thread::spawn(move || {
+        drive(view, Arc::new(s), rx, Default::default(), stats, move |_| Ok((Wire(wire.clone()), None)));
+    });
+    let sender = WorkerSender { tx, worker: worker.thread().clone() };
+    output.worker.replace((sender, worker));
+    output.set_routes(RouteKind::BeatClock, vec![("DIN".into(), 0)], false, cursor);
+    output.view.lock().unwrap().push(block(Instant::now(), 0., 480., Duration::ZERO));
+    let wait = Duration::from_secs(4);
+    while sent.recv_timeout(wait).expect("the clock starts") != [START] {}
+    // No callback runs any more, so no stopped block follows this Stop.
+    let (audio, _callback) = channel();
+    output.send_transport(true, || audio.send(Cmd::Stop).is_ok());
+    next(&output);
+    while sent.recv_timeout(wait).expect("no MIDI Stop within 4 s of Stop") != [STOP] {}
+    let after = sent.recv_timeout(Duration::from_millis(300));
+    assert!(after.is_err(), "{after:?} after the Stop");
+}
+
+#[test]
+fn a_stop_after_the_audio_device_is_gone_reaches_the_clocked_device() {
+    assert_stop_reaches_the_clocked_device(|_| {});
+}
+
+#[test]
+fn a_locate_right_after_the_stop_still_stops_the_clocked_device() {
+    assert_stop_reaches_the_clocked_device(|output| output.send_transport(false, || true));
 }

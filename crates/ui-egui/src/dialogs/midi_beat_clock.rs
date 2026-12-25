@@ -1,4 +1,4 @@
-use crate::midi_sync::MidiSync;
+use crate::midi_sync::{MidiSync, valid_port};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -83,9 +83,39 @@ impl MidiBeatClock {
         {
             ui.ctx().copy_text(status.to_string());
         }
-        super::buttons_enabled(ui, "OK", enter, !self.settings.enabled || self.settings.ports.values().any(|p| p.enabled)).then(|| {
-            self.settings.port_ids.retain(|label, _| self.settings.ports.contains_key(label));
-            json!({"enabled": self.settings.enabled, "ports": self.settings.ports, "port_ids": self.settings.port_ids})
-        })
+        super::buttons_enabled(ui, "OK", enter, !self.settings.enabled || self.settings.ports.values().any(|p| p.enabled)).then(|| self.chosen())
+    }
+
+    /// The parameters of `setup.midi_beat_clock` for what the dialog shows. A port can have no native ID, as the synth
+    /// that comes with Windows: it is known by its name alone, and there is no ID to keep.
+    fn chosen(&mut self) -> Value {
+        self.settings.port_ids.retain(|label, id| self.settings.ports.contains_key(label) && valid_port(id));
+        json!({"enabled": self.settings.enabled, "ports": self.settings.ports, "port_ids": self.settings.port_ids})
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::midi_sync::MidiSyncPort;
+
+    /// OK on a port without a native ID, beside one that has an ID.
+    #[test]
+    fn a_port_without_a_native_id_can_get_the_clock() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut settings = MidiSync { enabled: true, ..MidiSync::default() };
+        for (name, id) in [("Built-in Synth", ""), ("UM-ONE", "usb-1")] {
+            settings.ports.insert(name.into(), MidiSyncPort { enabled: true, offset_samples: 0 });
+            settings.port_ids.insert(name.into(), id.into());
+        }
+        let mut dialog = MidiBeatClock { settings, outputs: Ok(Vec::new()) };
+
+        let chosen = dialog.chosen();
+        app.sync_command("setup.midi_beat_clock", &chosen).unwrap();
+
+        let clock = &app.ui.midi_sync;
+        assert!(clock.enabled && clock.ports["Built-in Synth"].enabled && clock.ports["UM-ONE"].enabled);
+        assert_eq!(clock.port_ids.get("UM-ONE").map(String::as_str), Some("usb-1"));
     }
 }

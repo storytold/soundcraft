@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 pub(crate) fn output_ids(saved: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, String> {
     ports::available(saved)
 }
+pub(crate) use ports::Scanner;
 
 /// Extension point for OS-timestamped MIDI backends. The native midir backend
 /// sends immediately; each port retains future messages until their deadline.
@@ -157,7 +158,9 @@ enum Update {
     Encoder(Option<(String, i64)>, bool, Box<dyn SyncEncoder>),
     /// Send these messages now on every connected port (All MIDI Notes Off).
     Panic(fn(&mut dyn FnMut(&[u8]))),
-    Wake(Option<(u64, bool)>),
+    /// The callback was sent a transport command: what it had published last before that, and
+    /// whether the command is a Stop.
+    Wake(Option<(u64, bool)>, bool),
     InputWake(Arc<AtomicBool>),
 }
 impl Output {
@@ -196,7 +199,7 @@ impl Output {
             let registry = self.port_registry.clone();
             match std::thread::Builder::new()
                 .name("MIDI output".into())
-                .spawn(move || drive_ports(view, s, rx, trouble, stats, ports::Native { registry, scanner: None }))
+                .spawn(move || drive_ports(view, s, rx, trouble, stats, ports::Native::new(registry)))
             {
                 Ok(thread) => {
                     let tx = WorkerSender { tx, worker: thread.thread().clone() };
@@ -267,17 +270,19 @@ impl Output {
         }
         connected
     }
-    pub(crate) fn send_transport(&self, audio: &Sender<Cmd>, command: Cmd) {
+    /// Send a transport command to the callback with `send`, which says whether it went out.
+    pub(crate) fn send_transport(&self, stop: bool, send: impl FnOnce() -> bool) {
         let Some((tx, _)) = &self.worker else {
-            let _ = audio.send(command);
+            send();
             return;
         };
         // The callback may publish before the worker processes this message. Capture
         // its baseline before even enqueueing the corresponding audio command.
         let before = self.view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).transport_state();
-        let already_stopped = matches!(command, Cmd::Stop) && before.is_some_and(|(_, playing)| !playing);
-        if audio.send(command).is_ok() && !already_stopped {
-            let _ = tx.send(Update::Wake(before));
+        let already_stopped = stop && before.is_some_and(|(_, playing)| !playing);
+        // A Stop that no callback gets still ends the notes that sound.
+        if (send() || stop) && !already_stopped {
+            let _ = tx.send(Update::Wake(before, stop));
         }
     }
     pub(crate) fn trouble(&self) -> Option<String> {
@@ -452,7 +457,7 @@ impl<C: SyncPort> Port<C> {
         let mut next = None;
         let mut soon = |at: Instant| next = Some(next.map_or(at, |t: Instant| t.min(at)));
         if self.stop_pending {
-            match port.send_at(now, &[craft_midi_sync::sync::STOP]) {
+            match port.send_at(now, &[craft_midi::sync::STOP]) {
                 Ok(handed) => {
                     stats.record(now, handed);
                     self.stop_pending = false;
@@ -577,7 +582,7 @@ impl<C: SyncPort> Port<C> {
                     // Reopening resets the encoders, which release what the device may still hold.
                     // A Beat Clock Stop that was not delivered from the failed packet onward must
                     // be sent after reconnecting.
-                    self.stop_pending |= pending[index..].iter().any(|e| e.bytes[..e.len] == [craft_midi_sync::sync::STOP]);
+                    self.stop_pending |= pending[index..].iter().any(|e| e.bytes[..e.len] == [craft_midi::sync::STOP]);
                     self.disconnect(name, format!("{name}: {err}"), now, stats);
                     return Some(self.retry);
                 }
@@ -619,7 +624,7 @@ fn clear_route<C: SyncPort>(name: &str, port: &mut Port<C>, index: usize, stats:
     if let Some(mut route) = port.routes[index].take() {
         route.encoder.stop(&mut |msg| {
             // A Beat Clock Stop that cannot be delivered now is sent once the port is open again.
-            let stop = msg == [craft_midi_sync::sync::STOP];
+            let stop = msg == [craft_midi::sync::STOP];
             if port.link.is_none() {
                 port.stop_pending |= stop;
                 return;
@@ -697,12 +702,15 @@ fn join_failures<'a, C>(ports: &BTreeMap<String, Port<C>>, buffer: &'a mut Strin
     (!buffer.is_empty()).then_some(buffer.as_str())
 }
 
+/// How often the worker looks for a port that is being opened.
+const OPENING_POLL: Duration = Duration::from_millis(2);
+
 /// Apply one control message from the [`Output`] to the worker's ports and state.
 fn apply_update<C: SyncPort>(
     u: Update,
     ports: &mut BTreeMap<String, Port<C>>,
     session: &mut Arc<Session>,
-    transition: &mut Option<(Option<(u64, bool)>, Instant)>,
+    transition: &mut Option<(Option<(u64, bool)>, Instant, bool)>,
     now: Instant,
     stats: &Stats,
 ) {
@@ -737,16 +745,16 @@ fn apply_update<C: SyncPort>(
         }
         Update::Panic(messages) => {
             for (name, p) in ports.iter_mut() {
-                p.future.retain(|e| releases(&e.bytes[..e.len]));
-                let mut routes = std::mem::replace(&mut p.routes, std::array::from_fn(|_| None));
-                for r in routes.iter_mut().flatten() {
-                    r.encoder.panic(&mut |msg| send_now(name, p, msg, stats));
-                }
-                p.routes = routes;
+                release_held(name, p, stats);
                 messages(&mut |msg| send_now(name, p, msg, stats));
             }
         }
-        Update::Wake(before) => *transition = Some((before, now + Duration::from_secs(2))),
+        Update::Wake(before, stop) => {
+            // A Stop the callback has not answered yet still ends the notes, by its own
+            // deadline, when another command follows it.
+            let unanswered = transition.filter(|&(_, _, stopping)| stopping).map(|(_, deadline, _)| deadline);
+            *transition = Some((before, unanswered.unwrap_or(now + Duration::from_secs(2)), stop || unanswered.is_some()));
+        }
         Update::InputWake(pending) => pending.store(false, Relaxed),
     }
 }
@@ -779,7 +787,12 @@ fn keep_open<C: SyncPort>(
         }
     }
     if p.link.is_none() && now >= p.retry {
-        match open.open(name) {
+        let Some(opened) = open.open(name) else {
+            // Still being opened: look again shortly.
+            p.retry = now + OPENING_POLL;
+            return;
+        };
+        match opened {
             Ok((out, warn)) => {
                 if p.opened {
                     log::info!("MIDI output {name}: reconnected");
@@ -820,6 +833,16 @@ fn drive<C: SyncPort>(
     open: impl FnMut(&str) -> Result<(C, Option<String>), String>,
 ) {
     drive_ports(view, session, rx, trouble, stats, open);
+}
+
+/// End what `p` holds on its device now, and drop what was to come but for the releases.
+fn release_held<C: SyncPort>(name: &str, p: &mut Port<C>, stats: &Stats) {
+    p.future.retain(|e| releases(&e.bytes[..e.len]));
+    let mut routes = std::mem::replace(&mut p.routes, std::array::from_fn(|_| None));
+    for r in routes.iter_mut().flatten() {
+        r.encoder.panic(&mut |msg| send_now(name, p, msg, stats));
+    }
+    p.routes = routes;
 }
 
 /// The worker: open each routed port through `open`, keep it open while it is listed, and send
@@ -905,7 +928,7 @@ fn drive_ports<C: SyncPort>(
             keep
         });
         let connected = ports.values().any(|p| p.link.is_some());
-        if let Some((previous, deadline)) = transition {
+        if let Some((previous, deadline, stop)) = transition {
             if !connected || observed_state != previous {
                 transition = None;
             } else if now >= deadline {
@@ -914,6 +937,18 @@ fn drive_ports<C: SyncPort>(
                     stats.pending_transition_timeouts.fetch_add(1, Relaxed);
                     timeline.late_transport_waiter = Some(std::thread::current());
                     wait_for_late_block = true;
+                    // The callback may never answer (the audio device went away): the notes
+                    // that sound end all the same, and a device that follows the clock gets its Stop.
+                    if stop {
+                        timeline.end_playback();
+                        soon(now);
+                    }
+                    drop(timeline);
+                    if stop {
+                        for (name, p) in &mut ports {
+                            release_held(name, p, &stats);
+                        }
+                    }
                 } else {
                     // The callback published between polling and arming; read it immediately.
                     soon(now);

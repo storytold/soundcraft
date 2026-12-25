@@ -3,7 +3,7 @@
 use super::{Cursor, TICKS_PER_CLOCK};
 use crate::Session;
 use crate::sync_clock::{CATCH_UP_SPACING, Presentation};
-use craft_midi_sync::sync::{CLOCK, CLOCKS_PER_QUARTER};
+use craft_midi::sync::{CLOCK, CLOCKS_PER_QUARTER};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]

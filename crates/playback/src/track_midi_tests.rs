@@ -275,9 +275,10 @@ fn a_dense_clip_loses_no_note_off() {
     let mut wire = Wire::new();
     run(&mut enc, &s, rolling(base, 1, 0), Duration::ZERO, Duration::from_millis(100), &mut wire);
     assert_eq!(note_ons(&wire).len(), 400);
-    // Overlapping notes on one key reach the device as one Note-Off, when the last one ends.
+    // A key struck again while held is let go first, so every Note-On has its Note-Off; the
+    // last one goes out when the last note on the key ends.
     let offs: Vec<_> = wire.iter().filter(|(_, m)| m[0] == 0x80).collect();
-    assert_eq!(offs.len(), 128, "one Note-Off per key");
+    assert_eq!(offs.len(), 400, "one Note-Off per Note-On");
     let last_end = offs.iter().map(|(at, _)| *at).max().unwrap();
     assert_eq!(last_end, rolling(base, 1, 0).instant_for(((96 + 3) * TICK) as f64));
 }
@@ -360,6 +361,42 @@ fn at_one_position_bank_select_precedes_the_program_and_both_precede_the_note() 
     assert!(at(&[0xc0, 9]) < at(&[0x90, 60, 100]), "{sent:?}");
 }
 
+/// A program change can reset a device's controllers, so at one position only bank select goes
+/// before it: a volume stored at the same tick as the program reaches the device after it.
+#[test]
+fn at_one_position_the_program_goes_before_the_other_controllers() {
+    let base = Instant::now();
+    let mut s = session();
+    let ctrls = vec![cc(96, CtrlKind::Cc(7), 90), cc(96, CtrlKind::Cc(0), 1), cc(96, CtrlKind::Program, 9), cc(96, CtrlKind::Cc(10), 30)];
+    add_track(&mut s, TrackKind::Midi, vec![note(60, 100, 96, 48)], ctrls, "DIN", 0);
+    let mut enc = TrackMidi::new("DIN");
+    let mut wire = Wire::new();
+    run(&mut enc, &s, rolling(base, 1, 0), Duration::ZERO, Duration::from_millis(100), &mut wire);
+    let sent = bytes(&wire);
+    let at = |m: &[u8]| sent.iter().position(|x| x == m).unwrap();
+    assert!(at(&[0xb0, 0, 1]) < at(&[0xc0, 9]), "bank select first: {sent:?}");
+    assert!(at(&[0xc0, 9]) < at(&[0xb0, 7, 90]) && at(&[0xc0, 9]) < at(&[0xb0, 10, 30]), "then the program: {sent:?}");
+    assert!(at(&[0xb0, 7, 90]) < at(&[0x90, 60, 100]), "and the controllers before the note: {sent:?}");
+}
+
+/// Two tracks on one port and channel: a start chases every track's bank and program before
+/// any track's other controllers, so the second track's program cannot reset what the first
+/// track's chase just set.
+#[test]
+fn a_start_chases_every_program_on_a_shared_channel_before_the_controllers() {
+    let base = Instant::now();
+    let mut s = session();
+    add_track(&mut s, TrackKind::Midi, vec![], vec![cc(0, CtrlKind::Cc(7), 100)], "DIN", 0);
+    add_track(&mut s, TrackKind::Midi, vec![], vec![cc(0, CtrlKind::Cc(0), 2), cc(0, CtrlKind::Program, 5)], "DIN", 0);
+    let mut enc = TrackMidi::new("DIN");
+    let mut wire = Wire::new();
+    run(&mut enc, &s, rolling(base, 1, 960 * TICK), Duration::ZERO, Duration::from_millis(5), &mut wire);
+    let sent = bytes(&wire);
+    let at = |m: &[u8]| sent.iter().position(|x| x == m).unwrap();
+    assert!(at(&[0xb0, 0, 2]) < at(&[0xc0, 5]), "{sent:?}");
+    assert!(at(&[0xc0, 5]) < at(&[0xb0, 7, 100]), "the other track's volume comes after the program: {sent:?}");
+}
+
 /// Play `s` for 50 ms, apply `change`, play on: what was sent after the change.
 fn after_change(s: &mut Session, change: impl FnOnce(&mut Session)) -> Vec<Vec<u8>> {
     let base = Instant::now();
@@ -429,8 +466,9 @@ fn a_track_routed_here_while_playing_is_chased_like_a_locate() {
                 MidiOutput::store(&mut s.edit, late, Some(MidiOutput { device: "DIN", channel: 2 }));
             }
         });
-        // The values at the play position (50 ms is past tick 48), not the later one.
-        assert_eq!(sent, [vec![0xb2, 7, 70], vec![0xc2, 12]], "{case}");
+        // The values at the play position (50 ms is past tick 48), not the later one, the program
+        // first.
+        assert_eq!(sent, [vec![0xc2, 12], vec![0xb2, 7, 70]], "{case}");
     }
 }
 
@@ -487,7 +525,80 @@ fn a_key_struck_by_more_than_255_overlapping_notes_ends_with_its_last_holder() {
     let mut wire = Wire::new();
     run(&mut enc, &s, rolling(base, 1, 0), Duration::ZERO, Duration::from_millis(300), &mut wire);
     let offs: Vec<_> = wire.iter().filter(|(_, m)| m[0] == 0x80 && m[1] == 60).map(|(at, _)| *at).collect();
-    assert_eq!(offs.len(), 1, "one Note-Off, when the last of the 300 notes ends");
+    assert_eq!(offs.len(), 300, "each strike after the first lets the key go first, and the last note ends it");
     let last_end = Duration::from_secs_f64((399 * TICK) as f64 / 48_000.);
-    assert!(offs[0] >= base + last_end - Duration::from_millis(1), "{:?}", offs[0] - base);
+    let last = *offs.last().unwrap();
+    assert!(last >= base + last_end - Duration::from_millis(1), "{:?}", last - base);
+    assert!(
+        offs[..299].iter().all(|&at| at < base + last_end - Duration::from_millis(1)),
+        "the earlier Note-Offs are the retriggers, before the last note ends"
+    );
+}
+
+#[test]
+fn a_key_struck_again_while_held_is_let_go_before_the_new_note_on() {
+    // Two notes overlap on one key: the second strikes while the first still holds it. The
+    // device hears Note-Off then Note-On at the second strike, nothing when the first note
+    // ends, and the last Note-Off when the second ends (one Note-Off per Note-On, MIDI 1.0).
+    let base = Instant::now();
+    let mut s = session();
+    add_track(&mut s, TrackKind::Midi, vec![note(60, 100, 0, 960), note(60, 90, 480, 960)], vec![], "DIN", 2);
+    let b = rolling(base, 1, 0);
+    let mut enc = TrackMidi::new("DIN");
+    let mut wire = Wire::new();
+    run(&mut enc, &s, b, Duration::ZERO, Duration::from_millis(1100), &mut wire);
+    let keys: Vec<_> = wire.iter().filter(|(_, m)| m[0] & 0xf0 == 0x80 || m[0] & 0xf0 == 0x90).collect();
+    let at = |tick: i64| b.instant_for((tick * TICK) as f64);
+    assert_eq!(
+        keys.iter().map(|(t, m)| (*t, m.clone())).collect::<Vec<_>>(),
+        [(at(0), vec![0x92, 60, 100]), (at(480), vec![0x82, 60, 0]), (at(480), vec![0x92, 60, 90]), (at(1440), vec![0x82, 60, 0]),],
+        "{wire:?}"
+    );
+}
+
+/// The messages in the order the worker hands them to the port: by deadline, in emission order
+/// among equal deadlines (`sync_output` sorts a stable sort by deadline).
+fn delivered(wire: &Wire) -> Vec<Vec<u8>> {
+    let mut sorted = wire.clone();
+    sorted.sort_by_key(|(at, _)| *at);
+    bytes(&sorted)
+}
+
+/// A program, a volume and the sustain pedal before 10 s, and a C4 at 10 s, on channel 5.
+fn chased_c4(s: &mut Session, notes: Vec<Note>) {
+    let ctrls = vec![cc(0, CtrlKind::Program, 5), cc(0, CtrlKind::Cc(7), 60), cc(10, CtrlKind::Cc(64), 127)];
+    add_track(s, TrackKind::Midi, notes, ctrls, "DIN", 4);
+}
+
+#[test]
+fn a_start_after_a_locate_sends_the_program_and_controllers_before_the_note_they_shape() {
+    let base = Instant::now();
+    let mut s = session();
+    chased_c4(&mut s, vec![note(60, 100, 19_200, 96)]);
+    let mut enc = TrackMidi::new("DIN");
+    let mut wire = Wire::new();
+    // Located to 10 s while stopped, then played: the worker wakes 1 ms after the block is heard.
+    run(&mut enc, &s, stopped(base, 1, 19_200 * TICK), Duration::ZERO, Duration::ZERO, &mut wire);
+    let play = rolling(base + Duration::from_millis(10), 2, 19_200 * TICK);
+    run(&mut enc, &s, play, Duration::from_millis(1), Duration::from_millis(1), &mut wire);
+    assert_eq!(delivered(&wire), [vec![0xc4, 5], vec![0xb4, 7, 60], vec![0xb4, 64, 127], vec![0x94, 60, 100]], "{wire:?}");
+}
+
+#[test]
+fn a_locate_while_playing_releases_the_old_note_before_the_chase_and_the_new_note_on_its_key() {
+    let base = Instant::now();
+    let mut s = session();
+    chased_c4(&mut s, vec![note(60, 100, 0, 4800), note(60, 100, 3840, 96)]);
+    let mut enc = TrackMidi::new("DIN");
+    let mut wire = Wire::new();
+    run(&mut enc, &s, rolling(base, 1, 0), Duration::ZERO, Duration::from_millis(30), &mut wire);
+    wire.clear();
+    // Located to 2 s, where the same key starts again.
+    let located = rolling(base + Duration::from_millis(40), 2, 3840 * TICK);
+    run(&mut enc, &s, located, Duration::from_millis(1), Duration::from_millis(1), &mut wire);
+    assert_eq!(
+        delivered(&wire),
+        [vec![0x84, 60, 0], vec![0xb4, 64, 0], vec![0xc4, 5], vec![0xb4, 7, 60], vec![0xb4, 64, 127], vec![0x94, 60, 100]],
+        "{wire:?}"
+    );
 }

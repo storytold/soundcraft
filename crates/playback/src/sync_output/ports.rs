@@ -95,9 +95,33 @@ fn winmm_names(mut ports: PortNames, saved: &Bindings) -> PortNames {
     ports
 }
 
+/// The names the output list goes by: the system's, named as the MIDI input list names its own
+/// ([`crate::midi::port_base_names`]), so that one ALSA port in both lists has one name (the
+/// kernel's `Midi Through:Midi Through Port-0 14:0` is "Midi Through" in both). An ALSA name
+/// carries the port's sequencer address (`UM-ONE:UM-ONE MIDI 1 24:0`), which changes when the
+/// device comes back as another client (plugged in after another device, or after a restart);
+/// without it the device keeps its label, which [`assign`] then moves to the new address as for
+/// any port back under a new ID. A CoreMIDI or WinMM name normally has neither part and is left
+/// as it is, as in the input list.
+fn shown_names(ports: PortNames) -> PortNames {
+    fn named(name: &Option<String>) -> Option<&str> {
+        name.as_deref().filter(|raw| !raw.trim().is_empty())
+    }
+    let mut bases = crate::midi::port_base_names(ports.iter().filter_map(|(name, _)| named(name))).into_iter();
+    ports.into_iter().map(|(name, id)| (if named(&name).is_some() { bases.next() } else { name }, id)).collect()
+}
+
+/// The listed ports (`(system name, port)`) the output list offers: on ALSA (`alsa`) not
+/// SoundCraft's own ([`crate::midi::own_alsa_port`]), such as the port an open MIDI input
+/// receives on (`SoundCraft:in`), which would send straight back into SoundCraft.
+fn offered<P>(ports: Vec<(Option<String>, P)>, alsa: bool) -> Vec<(Option<String>, P)> {
+    ports.into_iter().filter(|(name, _)| !(alsa && name.as_deref().is_some_and(crate::midi::own_alsa_port))).collect()
+}
+
 fn enumerate(midi: &MidiOutput, saved: &Bindings) -> (Vec<MidiOutputPort>, PortNames) {
-    let ports = midi.ports();
-    let names = ports.iter().map(|p| (midi.port_name(p).ok(), p.id())).collect();
+    let listed = midi.ports().into_iter().map(|p| (midi.port_name(&p).ok(), p)).collect();
+    let (raw, ports): (Vec<_>, Vec<_>) = offered(listed, cfg!(target_os = "linux")).into_iter().map(|(name, p)| ((name, p.id()), p)).unzip();
+    let names = shown_names(raw);
     #[cfg(windows)]
     let names = winmm_names(names, saved);
     #[cfg(not(windows))]
@@ -107,10 +131,35 @@ fn enumerate(midi: &MidiOutput, saved: &Bindings) -> (Vec<MidiOutputPort>, PortN
 
 pub(super) fn available(saved: &Bindings) -> Result<Bindings, String> {
     std::panic::catch_unwind(|| {
-        let midi = MidiOutput::new("SoundCraft MIDI output").map_err(|e| e.to_string())?;
+        let midi = MidiOutput::new(crate::midi::OUTPUT_CLIENT).map_err(|e| e.to_string())?;
         Ok(assign(saved, enumerate(&midi, saved).1))
     })
     .map_err(|_| "MIDI output enumeration failed".to_owned())?
+}
+
+/// Lists the output ports with one MIDI client, made when first needed and kept between
+/// listings: a client made for every listing is one that other MIDI software sees come and go.
+#[derive(Default)]
+pub(crate) struct Scanner(Option<MidiOutput>);
+
+impl Scanner {
+    pub(crate) fn ids(&mut self, saved: &Bindings) -> Result<Bindings, String> {
+        // midir panics on a few failures of the MIDI system; a new client is made next time.
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if self.0.is_none() {
+                self.0 = Some(MidiOutput::new(crate::midi::OUTPUT_CLIENT).map_err(|e| e.to_string())?);
+            }
+            Ok(self.0.as_ref().map(|midi| enumerate(midi, saved).1).unwrap_or_default())
+        }));
+        match found {
+            Ok(Ok(names)) => Ok(assign(saved, names)),
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                self.0 = None;
+                Err("MIDI output enumeration failed".to_owned())
+            }
+        }
+    }
 }
 
 fn selected<'a>(available: &'a Bindings, label: &str) -> Result<&'a str, String> {
@@ -121,12 +170,12 @@ fn selected<'a>(available: &'a Bindings, label: &str) -> Result<&'a str, String>
 /// [`Registry::listed`]): that is an error here, so the worker retries a second later.
 fn open(label: &str, saved: &Bindings) -> Result<(MidiOutputConnection, String, PortNames), String> {
     std::panic::catch_unwind(|| {
-        let midi = MidiOutput::new("SoundCraft MIDI output").map_err(|e| e.to_string())?;
+        let midi = MidiOutput::new(crate::midi::OUTPUT_CLIENT).map_err(|e| e.to_string())?;
         let (ports, names) = enumerate(&midi, saved);
         let ids = assign(saved, names.iter().cloned());
         let id = selected(&ids, label)?;
         let index = names.iter().position(|(_, key)| key == id).ok_or_else(|| format!("MIDI output {label} unavailable"))?;
-        let conn = midi.connect(&ports[index], "SoundCraft MIDI output").map_err(|e| e.to_string())?;
+        let conn = midi.connect(&ports[index], crate::midi::OUTPUT_CLIENT).map_err(|e| e.to_string())?;
         Ok((conn, id.to_owned(), names))
     })
     .map_err(|_| format!("MIDI output {label} unavailable"))?
@@ -221,17 +270,7 @@ impl Registry {
     /// cannot be listed now.
     fn listed(&self, scanner: &mut Option<MidiOutput>, labels: &BTreeSet<String>) -> Option<BTreeSet<String>> {
         let saved = self.ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        // midir panics on a few failures of the MIDI system; a new scanner is made next time.
-        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if scanner.is_none() {
-                *scanner = MidiOutput::new("SoundCraft MIDI output").ok();
-            }
-            scanner.as_ref().map(|midi| enumerate(midi, &saved).1)
-        }))
-        .unwrap_or_else(|_| {
-            *scanner = None;
-            None
-        })?;
+        let found = list_with(scanner, &saved)?;
         let opened = self.open_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let mut ids = self.ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (bound, learned) = check_listed(&mut ids, &found, &opened, labels);
@@ -242,9 +281,36 @@ impl Registry {
     }
 }
 
+impl Registry {
+    /// Whether a listed port is bound to `label` now, through the kept `scanner`. `None` when the
+    /// ports cannot be listed now.
+    fn bound_now(&self, scanner: &mut Option<MidiOutput>, label: &str) -> Option<bool> {
+        let saved = self.ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let found = list_with(scanner, &saved)?;
+        Some(assign(&saved, found).contains_key(label))
+    }
+}
+
+/// The listed ports, through `scanner`, made when first needed. midir panics on a few failures of
+/// the MIDI system; a new scanner is made next time.
+fn list_with(scanner: &mut Option<MidiOutput>, saved: &Bindings) -> Option<PortNames> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if scanner.is_none() {
+            *scanner = MidiOutput::new(crate::midi::OUTPUT_CLIENT).ok();
+        }
+        scanner.as_ref().map(|midi| enumerate(midi, saved).1)
+    }))
+    .unwrap_or_else(|_| {
+        *scanner = None;
+        None
+    })
+}
+
 /// How the output worker opens its ports and finds out which of them are still there.
 pub(super) trait Connect<C> {
-    fn open(&mut self, label: &str) -> Result<(C, Option<String>), String>;
+    /// Open `label`, or `None` while it is still being opened elsewhere ([`Opener`]): the worker
+    /// asks again shortly.
+    fn open(&mut self, label: &str) -> Option<Result<(C, Option<String>), String>>;
     /// Whether [`Connect::listed`] can tell: the worker then wakes once a second to check.
     fn lists(&self) -> bool {
         false
@@ -258,21 +324,97 @@ pub(super) trait Connect<C> {
 }
 
 impl<C, F: FnMut(&str) -> Result<(C, Option<String>), String>> Connect<C> for F {
-    fn open(&mut self, label: &str) -> Result<(C, Option<String>), String> {
-        self(label)
+    fn open(&mut self, label: &str) -> Option<Result<(C, Option<String>), String>> {
+        Some(self(label))
     }
 }
 
-/// The native ports: opened through the [`Registry`] and listed with one scanner kept for the
-/// worker's life, as the MIDI inputs are.
+type Opened<C> = Result<(C, Option<String>), String>;
+
+/// Opens ports on threads of their own, one per port being opened. Opening makes a MIDI client
+/// and lists the ports, which can keep the MIDI system busy for a while; the worker that times
+/// every port's messages only asks, and takes the connection on a later turn. A port that is
+/// slow to open holds up neither the worker nor the opening of another port.
+pub(super) struct Opener<C> {
+    open: std::sync::Arc<dyn Fn(&str) -> Opened<C> + Send + Sync>,
+    done: std::sync::mpsc::Sender<(String, Opened<C>)>,
+    answers: std::sync::mpsc::Receiver<(String, Opened<C>)>,
+    /// Labels being opened.
+    asked: BTreeSet<String>,
+    /// Answers not yet taken, with when they came: one the worker no longer asks for (its
+    /// route went away) is dropped after a second, closing its connection.
+    ready: Vec<(String, Opened<C>, std::time::Instant)>,
+}
+
+impl<C: Send + 'static> Opener<C> {
+    pub(super) fn new(open: impl Fn(&str) -> Opened<C> + Send + Sync + 'static) -> Self {
+        let (done, answers) = std::sync::mpsc::channel();
+        Self { open: std::sync::Arc::new(open), done, answers, asked: BTreeSet::new(), ready: Vec::new() }
+    }
+
+    /// Whether `label` is being opened, or its outcome is waiting to be taken.
+    pub(super) fn busy(&self, label: &str) -> bool {
+        self.asked.contains(label) || self.ready.iter().any(|(answered, _, _)| answered == label)
+    }
+
+    /// The outcome of opening `label`, or `None` while it is being opened.
+    pub(super) fn poll(&mut self, label: &str) -> Option<Opened<C>> {
+        let now = std::time::Instant::now();
+        while let Ok((answered, opened)) = self.answers.try_recv() {
+            self.asked.remove(&answered);
+            self.ready.push((answered, opened, now));
+        }
+        self.ready.retain(|(_, _, at)| now.duration_since(*at) < std::time::Duration::from_secs(1));
+        if let Some(i) = self.ready.iter().position(|(answered, _, _)| answered == label) {
+            return Some(self.ready.swap_remove(i).1);
+        }
+        if self.asked.contains(label) {
+            return None;
+        }
+        let (open, done, owned) = (self.open.clone(), self.done.clone(), label.to_owned());
+        let spawned = std::thread::Builder::new().name("MIDI output open".into()).spawn(move || {
+            let opened = open(&owned);
+            // The worker has gone: the connection closes here.
+            let _ = done.send((owned, opened));
+        });
+        if let Err(e) = spawned {
+            return Some(Err(format!("MIDI output {label}: {e}")));
+        }
+        self.asked.insert(label.to_owned());
+        None
+    }
+}
+
+impl<C: Send + 'static> Connect<C> for Opener<C> {
+    fn open(&mut self, label: &str) -> Option<Opened<C>> {
+        self.poll(label)
+    }
+}
+
+/// The native ports: opened through the [`Registry`] on the [`Opener`]'s thread, and listed
+/// with one scanner kept for the worker's life, as the MIDI inputs are.
 pub(super) struct Native {
-    pub(super) registry: std::sync::Arc<Registry>,
-    pub(super) scanner: Option<MidiOutput>,
+    registry: std::sync::Arc<Registry>,
+    opener: Opener<MidiOutputConnection>,
+    scanner: Option<MidiOutput>,
+}
+
+impl Native {
+    pub(super) fn new(registry: std::sync::Arc<Registry>) -> Self {
+        let opening = registry.clone();
+        Self { registry, opener: Opener::new(move |label| opening.connect(label)), scanner: None }
+    }
 }
 
 impl Connect<MidiOutputConnection> for Native {
-    fn open(&mut self, label: &str) -> Result<(MidiOutputConnection, Option<String>), String> {
-        self.registry.connect(label)
+    fn open(&mut self, label: &str) -> Option<Result<(MidiOutputConnection, Option<String>), String>> {
+        // A port that is not listed is not opened: opening makes a MIDI client, and doing that
+        // once a second while a device is unplugged loads the MIDI system the open ports send
+        // through. The kept scanner tells.
+        if !self.opener.busy(label) && self.registry.bound_now(&mut self.scanner, label) == Some(false) {
+            return Some(Err(format!("MIDI output {label} unavailable")));
+        }
+        self.opener.poll(label)
     }
 
     fn lists(&self) -> bool {
@@ -290,6 +432,63 @@ mod tests {
 
     fn listed(ports: &[(&str, &str)]) -> Vec<(Option<String>, String)> {
         ports.iter().map(|(name, id)| (Some(name.to_string()), id.to_string())).collect()
+    }
+
+    #[test]
+    fn alsa_output_names_lose_the_sequencer_address_so_a_device_back_as_another_client_keeps_its_label() {
+        // ALSA lists `Client:Port name client:port` (midir's name), and the port's ID is that
+        // address: a USB interface plugged in after another device, or after a restart, comes
+        // back as another client. The MIDI inputs show such a port as "UM-ONE MIDI 1"; the
+        // output list must too, or the label a track saved stops matching the device.
+        let alsa = |client: u8| {
+            shown_names(listed(&[
+                (&format!("UM-ONE:UM-ONE MIDI 1 {client}:0"), &format!("{client}:0")),
+                ("Midi Through:Midi Through Port-0 14:0", "14:0"),
+            ]))
+        };
+        let mut saved = Bindings::new();
+        let first = assign(&saved, alsa(20));
+        assert_eq!(selected(&first, "UM-ONE MIDI 1"), Ok("20:0"), "{first:?}");
+        learn(&mut saved, &alsa(20), "UM-ONE MIDI 1", "20:0");
+        let back = assign(&saved, alsa(24));
+        assert_eq!(selected(&back, "UM-ONE MIDI 1"), Ok("24:0"), "the label follows the device to its new address: {back:?}");
+        // CoreMIDI and WinMM names have no address: they stay as the system gives them.
+        for name in ["IAC Driver Bus 1", "MIDIOUT2 (Model 12)", "UM-ONE", "Arturia MiniLab mkII", "DIN (2)"] {
+            assert_eq!(shown_names(listed(&[(name, "x")])), listed(&[(name, "x")]));
+        }
+        assert_eq!(shown_names(vec![(None, "x".into())]), vec![(None, "x".into())]);
+    }
+
+    #[test]
+    fn an_alsa_port_has_the_same_name_in_the_output_list_as_in_the_input_list() {
+        // An ALSA port that both takes and gives MIDI (the kernel's Midi Through, a USB
+        // interface's port) is in both lists, under one name: the label a track's output saves
+        // and the input name the echo guard compares it with name one device.
+        let names = |raw: &[&str]| {
+            let found = raw.iter().enumerate().map(|(i, r)| (Some((*r).to_string()), i.to_string())).collect();
+            shown_names(found).into_iter().map(|(name, _)| name.unwrap_or_default()).collect::<Vec<_>>()
+        };
+        for raw in [
+            &["Midi Through:Midi Through Port-0 14:0"][..],
+            &["Midi Through:Midi Through Port-0 14:0", "UM-ONE:UM-ONE MIDI 1 20:0"],
+            &["Midi Through:Midi Through Port-0 14:0", "Midi Through:Midi Through Port-1 14:1"],
+        ] {
+            assert_eq!(names(raw), crate::midi::unique_names(raw.iter().map(|r| (*r).to_string())), "{raw:?}");
+        }
+        assert_eq!(names(&["Midi Through:Midi Through Port-0 14:0"]), ["Midi Through"]);
+    }
+
+    #[test]
+    fn soundcrafts_own_alsa_ports_are_not_offered_as_outputs() {
+        // What a Linux machine with only the kernel's Midi Through lists once SoundCraft has
+        // opened that input: the connection's own port "SoundCraft:in" is not a destination.
+        let found = listed(&[("Midi Through:Midi Through Port-0 14:0", "14:0"), ("SoundCraft:in 128:0", "128:0")]);
+        let kept: Vec<_> = offered(found, true).into_iter().map(|(name, _)| name.unwrap_or_default()).collect();
+        assert_eq!(kept, ["Midi Through:Midi Through Port-0 14:0"]);
+        // CoreMIDI and WinMM lists are kept whole.
+        let other = listed(&[("IAC Driver Bus 1", "1"), ("SoundCraft", "2"), ("MIDIOUT2 (Model 12)", "3")]);
+        assert_eq!(offered(other.clone(), false), other);
+        assert_eq!(offered(other.clone(), true), other);
     }
 
     #[test]

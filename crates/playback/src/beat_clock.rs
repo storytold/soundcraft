@@ -1,7 +1,7 @@
 //! MIDI Beat Clock encoding. The shared worker owns output ports and presentation deadlines.
 use crate::Session;
 use crate::sync_clock::{BACKWARD_TOLERANCE_PULSES, CATCH_UP_SPACING, Presentation, RELAUNCH_PULSES, SyncEncoder};
-use craft_midi_sync::sync::{CLOCK, CLOCKS_PER_QUARTER, CONTINUE, MAX_POSITION, START, STOP, song_position};
+use craft_midi::sync::{CLOCK, CLOCKS_PER_QUARTER, CONTINUE, MAX_POSITION, START, STOP, song_position};
 use soundcraft_time::{SampleRate, TICKS_PER_QUARTER, TempoMap};
 use std::time::{Duration, Instant};
 #[cfg(test)]
@@ -10,7 +10,7 @@ use {
         Cmd,
         sync_clock::{Publisher, View},
     },
-    std::sync::{Arc, Mutex, mpsc::channel},
+    std::sync::{Arc, mpsc::channel},
 };
 
 mod recovery;
@@ -573,7 +573,7 @@ mod tests {
 
     #[test]
     fn in_flight_audio_and_contended_publication_do_not_undo_play_or_locate() {
-        let shared = Arc::new(super::super::Shared { position: 0.into(), playing: false.into(), speed: 1000.into(), meters: Mutex::default() });
+        let shared = super::super::Shared::new();
         let session = Arc::new(Session::default());
         let (tx, rx) = channel();
         let mut audio = super::super::callback::AudioState::new(rx, Arc::clone(&shared), session.clone(), 48_000., channel().0);

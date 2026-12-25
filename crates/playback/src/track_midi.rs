@@ -9,10 +9,12 @@
 //!
 //! Stop, locate and loop wrap follow the MIDI 1.0 specification (p24, p A-5): a Note-Off for each
 //! held note, then sustain pedal up where the clips left it down; on Stop, an All Notes Off
-//! (CC 123) on each channel used, as the system is then at rest. A start or locate first sends
-//! the last value of each controller, pitch bend, channel pressure and program change before the
-//! play position (Pro Tools Reference Guide p1059). No Reset All Controllers and no default
-//! values: only real events are chased. Routing changes while playing are followed the same way:
+//! (CC 123) on each channel used, as the system is then at rest. A start or locate, after those
+//! releases, sends the last value of each controller, pitch bend, channel pressure and program
+//! change before the play position: bank select and program first (every track's, where tracks
+//! share a channel), then the other controllers, and only then the position's notes, in that
+//! order at the port. No Reset All Controllers, no channel-mode message and no default values:
+//! only real events are chased. Routing changes while playing are followed the same way:
 //! a track that leaves a channel ends its notes there (and the pedal, if it was the last track
 //! there), and a track that arrives is chased.
 use crate::Session;
@@ -40,21 +42,28 @@ struct Held {
 }
 
 /// One event of an update, in presentation samples. At equal positions they go out in rank
-/// order: a retriggered key is let go before it is struck again, bank select (a control change)
-/// comes before its program change (Pro Tools Reference Guide p1052), and controllers and
-/// program reach the device before the notes they shape.
+/// order: a retriggered key is let go before it is struck again, bank select comes before its
+/// program change, the program before the other controllers (a program change can reset them),
+/// and controllers and program reach the device before the notes they shape.
 const RELEASE: u8 = 0;
-const CONTROL: u8 = 1;
+const BANK: u8 = 1;
 const PROGRAM: u8 = 2;
-const BEND_OR_PRESSURE: u8 = 3;
-const STRIKE: u8 = 4;
-const KEY_PRESSURE: u8 = 5;
+const CONTROL: u8 = 3;
+const BEND_OR_PRESSURE: u8 = 4;
+const STRIKE: u8 = 5;
+const KEY_PRESSURE: u8 = 6;
 /// The end of a note too short to outlast its own start: right after it.
-const LATE_RELEASE: u8 = 6;
+const LATE_RELEASE: u8 = 7;
+
+/// Bank select (CC 0 and 32), which must reach the device before the program it chooses from.
+fn bank_select(message: &[u8; 3]) -> bool {
+    message[0] & 0xf0 == 0xb0 && matches!(message[1], 0 | 32)
+}
 
 /// The rank of a controller-type message at a position, see [`Pending`].
-fn rank(status: u8) -> u8 {
-    match status & 0xf0 {
+fn rank(message: &[u8; 3]) -> u8 {
+    match message[0] & 0xf0 {
+        0xb0 if bank_select(message) => BANK,
         0xb0 => CONTROL,
         0xc0 => PROGRAM,
         0xa0 => KEY_PRESSURE,
@@ -80,8 +89,9 @@ pub(crate) struct TrackMidi {
     /// Restart at the play position after a timing gap (as after a locate).
     relocate: bool,
     held: Vec<Held>,
-    /// Holders per channel and key: the device gets one Note-Off, when the last one ends. Wide
-    /// enough for every note a clip can overlap on one key.
+    /// Holders per channel and key. A strike on a held key sends its Note-Off first, so the
+    /// device hears the key's last Note-Off when the last holder ends and none at the earlier
+    /// ends. Wide enough for every note a clip can overlap on one key.
     count: Vec<[u32; 128]>,
     /// Channels whose sustain pedal the clips left down.
     pedal: u16,
@@ -171,7 +181,8 @@ impl TrackMidi {
         send(&bytes[..message_len(status)]);
     }
 
-    /// Release one holder of a key. The device hears the Note-Off when the last holder ends.
+    /// Release one holder of a key. The device hears the Note-Off when the last holder ends;
+    /// a later strike on the key already let the earlier holders go.
     fn release(&mut self, channel: u8, pitch: u8, send: &mut dyn FnMut(&[u8])) {
         let Some(n) = self.count.get_mut(usize::from(channel)).and_then(|keys| keys.get_mut(usize::from(pitch))) else { return };
         *n = n.saturating_sub(1);
@@ -206,17 +217,33 @@ impl TrackMidi {
         self.used = 0;
     }
 
+    /// Send the last values before `at` of each of `tracks` on its channel ([`chase_events`]
+    /// values): first every track's bank select and program, then every track's other
+    /// controllers, pitch bend and pressure. A program change can reset a synth's controllers, so
+    /// they follow it, also when another track on the same channel set them; bank select must
+    /// precede it.
+    fn chase(&mut self, s: &Session, tracks: &[(TrackId, u8)], at: i64, send: &mut dyn FnMut(&[u8])) {
+        let mut values = Vec::new();
+        for &(id, channel) in tracks {
+            if let Some(t) = s.track(id) {
+                chase_events(s, t, at.saturating_sub(midi_offset(s, t)), |message| values.push((channel, message)));
+            }
+        }
+        let program = |m: &[u8; 3]| m[0] & 0xf0 == 0xc0;
+        // Within a track, `chase_events` gives bank select before the program.
+        let first = |m: &[u8; 3]| bank_select(m) || program(m);
+        let order = values.iter().filter(|(_, m)| first(m)).chain(values.iter().filter(|(_, m)| !first(m)));
+        for &(channel, message) in order {
+            self.send_on(channel, message, send);
+        }
+    }
+
     /// Begin a pass at `start`: the chased controllers of every routed, unmuted track.
     fn begin(&mut self, s: &Session, start: i64, send: &mut dyn FnMut(&[u8])) {
-        let port = std::mem::take(&mut self.port);
-        for (t, channel) in routed(s, &port) {
-            if midi_output_muted(s, t, start) {
-                continue;
-            }
-            chase_events(s, t, start.saturating_sub(midi_offset(s, t)), |message| self.send_on(channel, message, send));
-        }
-        unmuted(s, &port, start, &mut self.present);
-        self.port = port;
+        let mut present = std::mem::take(&mut self.present);
+        unmuted(s, &self.port, start, &mut present);
+        self.chase(s, &present, start, send);
+        self.present = present;
         self.cursor = Some(start);
     }
 
@@ -224,7 +251,7 @@ impl TrackMidi {
     /// the last routed, unmuted track left gets its sustain pedal up, since the pedal holds notes
     /// over their Note-Offs (MIDI 1.0 p A-5) and no track there will lift it. A track that newly
     /// plays here (routed, unmuted or made active) gets its controllers and program at the play
-    /// position, as a locate does (Pro Tools Reference Guide p1059).
+    /// position, as a locate does.
     fn follow_routing(&mut self, s: &Session, at: i64, send: &mut dyn FnMut(&[u8])) {
         let mut here = std::mem::take(&mut self.arriving);
         unmuted(s, &self.port, at, &mut here);
@@ -233,13 +260,9 @@ impl TrackMidi {
                 self.send_on(channel, [0xb0, 64, 0], send);
             }
         }
-        for &(id, channel) in &here {
-            if self.present.contains(&(id, channel)) {
-                continue;
-            }
-            if let Some(t) = s.track(id) {
-                chase_events(s, t, at.saturating_sub(midi_offset(s, t)), |message| self.send_on(channel, message, send));
-            }
+        let arrived: Vec<(TrackId, u8)> = here.iter().filter(|routed| !self.present.contains(routed)).copied().collect();
+        if !arrived.is_empty() {
+            self.chase(s, &arrived, at, send);
         }
         self.arriving = std::mem::replace(&mut self.present, here);
     }
@@ -258,12 +281,12 @@ impl TrackMidi {
                         events.push(Pending { at, rank: STRIKE, track: t.id, message, off: off.saturating_add(offset) });
                     }
                 }
-                ClipEvent::Ctrl { at, message } => {
+                ClipEvent::Ctrl { at, message, .. } => {
                     let at = at.saturating_add(offset);
                     if !midi_output_muted(s, t, at) {
                         events.push(Pending {
                             at,
-                            rank: rank(message[0]),
+                            rank: rank(&message),
                             track: t.id,
                             message: [(message[0] & 0xf0) | channel, message[1], message[2]],
                             off: at,
@@ -304,7 +327,10 @@ impl TrackMidi {
         self.held = stay;
         let deadline = |sample: i64| b.instant_for(sample as f64).min(now);
         {
-            let mut out = |m: &[u8]| send(now, m);
+            // Before this window's events, so with the deadline of its first position (see
+            // `lead_in` in `update`).
+            let lead_in = deadline(from);
+            let mut out = |m: &[u8]| send(lead_in, m);
             for h in gone {
                 self.release(h.channel, h.pitch, &mut out);
             }
@@ -342,6 +368,12 @@ impl TrackMidi {
                 RELEASE | LATE_RELEASE => self.release(channel, e.message[1], &mut |m| send(when, m)),
                 STRIKE => {
                     if let Some(n) = self.count.get_mut(usize::from(channel)).and_then(|keys| keys.get_mut(usize::from(e.message[1]))) {
+                        // A key struck again while held is let go first: every Note-On then has
+                        // its Note-Off (MIDI 1.0), and a receiver with a voice per Note-On
+                        // keeps none sounding past the key's end.
+                        if *n > 0 {
+                            send(when, &[0x80 | channel, e.message[1], 0]);
+                        }
                         *n = n.saturating_add(1);
                     }
                     self.send_on(channel, e.message, &mut |m| send(when, m));
@@ -360,21 +392,34 @@ impl TrackMidi {
 
 impl SyncEncoder for TrackMidi {
     fn update(&mut self, b: Presentation, now: Instant, s: &Session, send: &mut dyn FnMut(Instant, &[u8])) -> Option<Instant> {
+        // Taken on the first update after the loss, whatever it is: a stop or a start in between
+        // already restarts the pass, and a later update must not restart it again.
+        let relocate = std::mem::take(&mut self.relocate);
+        let at = b.sample_index_at(now);
+        // A start, locate or loop wrap, and where the new pass begins.
+        let restart = b.playing && (!self.playing || self.pass != Some(b.pass) || self.cursor.is_none() || relocate);
+        let late = (at - b.origin) as f64 / b.sample_rate.as_f64();
+        let start = if self.pass != Some(b.pass) && (0.0..LATE_START).contains(&late) { b.origin } else { at };
+        // The port sends by deadline. What leads into the clips' events (the quieting after a
+        // reopen, the releases and the chase) carries the deadline of the first position they
+        // play from, never a later one: a note at that position, already late, would otherwise
+        // go out before the releases and controllers that come before it.
+        let lead_in = match (b.playing, restart) {
+            (false, _) => now,
+            (true, true) => b.instant_for(start as f64).min(now),
+            (true, false) => b.instant_for(self.cursor.unwrap_or(at) as f64).min(now),
+        };
         if self.reconnected != 0 {
             for channel in 0..16u8 {
                 if self.reconnected & (1 << channel) != 0 {
                     // Pedal up first: All Notes Off leaves notes the pedal holds sounding
                     // (MIDI 1.0 p.A-5).
-                    send(now, &[0xb0 | channel, 64, 0]);
-                    send(now, &[0xb0 | channel, 123, 0]);
+                    send(lead_in, &[0xb0 | channel, 64, 0]);
+                    send(lead_in, &[0xb0 | channel, 123, 0]);
                 }
             }
             self.quieting |= std::mem::take(&mut self.reconnected);
         }
-        // Taken on the first update after the loss, whatever it is: a stop or a start in between
-        // already restarts the pass, and a later update must not restart it again.
-        let relocate = std::mem::take(&mut self.relocate);
-        let at = b.sample_index_at(now);
         if !b.playing {
             if self.playing {
                 let mut out = |m: &[u8]| send(now, m);
@@ -386,13 +431,11 @@ impl SyncEncoder for TrackMidi {
             self.cursor = None;
             return None;
         }
-        if !self.playing || self.pass != Some(b.pass) || self.cursor.is_none() || relocate {
-            // A start, locate or loop wrap. Notes of the old pass end now; no All Notes Off
-            // while playing on (MIDI 1.0 p24).
-            let mut out = |m: &[u8]| send(now, m);
+        if restart {
+            // Notes of the old pass end first; no All Notes Off while playing on (MIDI 1.0 p24).
+            // Then the chase, then the new position's notes (`play`).
+            let mut out = |m: &[u8]| send(lead_in, m);
             self.release_all(&mut out);
-            let late = (at - b.origin) as f64 / b.sample_rate.as_f64();
-            let start = if self.pass != Some(b.pass) && (0.0..LATE_START).contains(&late) { b.origin } else { at };
             self.begin(s, start, &mut out);
             self.pass = Some(b.pass);
             self.playing = true;
