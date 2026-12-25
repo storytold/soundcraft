@@ -1359,8 +1359,13 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                     if channels > 0 && first - 1 + format.channels() > channels && (index != 0 || first > 1) {
                         ui.label(crate::localization::text(if index == 0 { "Playing from channel 1" } else { "Unavailable" }));
                     }
-                    if index != 0 && ui.small_button(crate::localization::text("Delete")).clicked() {
-                        let _ = io_run(app, ui.ctx(), "setup.io", json!({"action": "delete_output", "name": row_name}));
+                    if index != 0 {
+                        let delete = ui.small_button(crate::localization::text("Delete"));
+                        let delete_name = crate::localized_format!("Delete output {name}", name = row_name);
+                        delete.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &delete_name));
+                        if delete.clicked() {
+                            let _ = io_run(app, ui.ctx(), "setup.io", json!({"action": "delete_output", "name": row_name}));
+                        }
                     }
                 });
                 ui.end_row();

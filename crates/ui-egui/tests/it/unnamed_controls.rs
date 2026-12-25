@@ -235,6 +235,19 @@ fn a_delete_button_in_io_setup_names_its_bus() {
 }
 
 #[test]
+fn a_delete_button_in_io_setup_names_its_output() {
+    let mut h = harness();
+    for (name, first) in [("Cue A", 2), ("Cue B", 4)] {
+        h.state_mut().run("setup.io", json!({"action": "create_output", "name": name, "first_channel": first})).unwrap();
+    }
+    h.state_mut().run("window.io_setup", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    press(&mut h, Role::Button, "Delete output Cue B");
+    let left: Vec<&str> = h.state().engine.session().outputs.iter().map(|o| o.name.as_str()).collect();
+    assert!(left.contains(&"Cue A") && !left.contains(&"Cue B"), "{left:?}");
+}
+
+#[test]
 fn a_clip_effect_says_its_value_with_its_unit() {
     let mut h = harness();
     let clip = h.state().engine.session().tracks.iter().flat_map(|t| t.clips()).find(|c| c.is_audio()).expect("an audio clip").id;
