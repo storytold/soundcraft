@@ -537,7 +537,7 @@ fn merge_events(host: &mut Clip, pasted: &soundcraft_midi::Sequence, paste_tick:
     }));
     sequence.ctrls.extend(pasted.ctrls.iter().filter_map(|c| Some(soundcraft_midi::CtrlEvent { tick: here(c.tick)?, ..*c })));
     sequence.sysex.extend(pasted.sysex.iter().filter_map(|e| Some(soundcraft_midi::SysExEvent { tick: here(e.tick)?, ..e.clone() })));
-    sequence.sort();
+    super::midi::sort_tracked(sequence);
 }
 
 /// The first tick that plays at or after `at`. The nearest tick can play just before it.
