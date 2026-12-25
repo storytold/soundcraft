@@ -3,6 +3,7 @@
 
 use craft_audio::AudioBuffer;
 use serde_json::json;
+use soundcraft_engine::file_access::{AutomationRoots, confine};
 use soundcraft_engine::{Engine, io};
 use soundcraft_model::{ChannelFormat, FileFormat, TrackKind};
 use std::path::{Path, PathBuf};
@@ -69,6 +70,108 @@ fn a_take_gets_another_name_than_a_missing_file() {
         e.execute("mix.record_arm", &json!({"tracks": [track.0], "value": true})).unwrap();
         let (_, _, take) = io::plan_takes(&e, &dir.0, 1).unwrap().remove(0);
         assert_ne!(take.file_name().unwrap(), "Vox_02.wav", "{missing}.wav is missing");
+    }
+}
+
+/// The song as last saved, and the versions Undo and Redo bring back, still play their files: one that
+/// is gone from the folder keeps its name there too.
+#[test]
+fn a_take_and_a_long_import_keep_off_the_names_of_an_undone_and_of_the_saved_session() {
+    for saved in [true, false] {
+        let dir = Folder::new("missing-name-history");
+        let mut e = Engine::default();
+        let track = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        e.execute("track.rename", &json!({"track": track.0, "name": "Vox"})).unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [track.0], "value": true})).unwrap();
+        let path = dir.0.join("Song.scraft");
+        save(&mut e, &path);
+        let before = e.session_arc();
+        add(&mut e, "Vox_01", 0.5);
+        e.push_undo("Import", before);
+        if saved {
+            save(&mut e, &path);
+            e.undo();
+            // A new edit leaves nothing to redo, so only the saved song has the file.
+            let before = e.session_arc();
+            e.session_mut().name = "Edited".into();
+            e.push_undo("Edit", before);
+            assert!(!e.can_redo());
+        } else {
+            save(&mut e, &path);
+            let before = e.session_arc();
+            e.session_mut().sources.clear();
+            e.push_undo("Clear", before);
+            save(&mut e, &path);
+        }
+        assert!(e.session().sources.is_empty());
+        std::fs::remove_file(dir.0.join("Audio Files/Vox_01.wav")).unwrap();
+        let large = io::LargeImport::for_session(&e, None).unwrap();
+        assert!(large.named.contains("vox_01.wav"), "a long import, saved: {saved}");
+        let (_, _, take) = io::plan_takes(&e, &dir.0, 1).unwrap().remove(0);
+        assert_ne!(take.file_name().unwrap(), "Vox_01.wav", "a take, saved: {saved}");
+    }
+}
+
+/// A session opened by a relative path, then saved by its full path: the version Undo brings back names
+/// the same folder the first way, and keeps its names there.
+#[cfg(unix)]
+#[test]
+fn a_missing_file_keeps_its_name_when_undo_has_the_folder_as_a_relative_path() {
+    let dir = Folder::new("missing-name-relative");
+    let up: PathBuf = std::env::current_dir().unwrap().components().skip(1).map(|_| "..").collect();
+    // Deeper than the folder the test runs in: from here, the relative path leads somewhere else.
+    let deep: PathBuf = up.components().map(|_| "deep").collect();
+    let path = dir.0.join(deep).join("Song.scraft");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    drop(with_a_missing_file(&path, "Vox"));
+    let relative = up.join(path.strip_prefix("/").unwrap());
+    let mut e = Engine::default();
+    e.execute("session.open", &json!({"path": relative})).unwrap();
+    let before = e.session_arc();
+    e.session_mut().sources.clear();
+    e.push_undo("Clear", before);
+    save(&mut e, &path);
+    let large = io::LargeImport::for_session(&e, None).unwrap();
+    assert!(large.named.contains("vox.wav"), "{:?}", large.named);
+}
+
+/// A stored path that ends in `.`, `..` or a separator names a folder, not a file in `Audio Files`:
+/// it must not keep the missing file beside it, in the same folder spelling, from holding its name.
+#[test]
+fn a_path_naming_a_folder_does_not_free_the_name_of_a_missing_file() {
+    let dir = Folder::new("missing-name-folder-path");
+    let mut e = with_a_missing_file(&dir.0.join("Song.scraft"), "Vox");
+    let missing = e.session().sources[0].clone();
+    for odd in ["Audio Files/.", "Audio Files/..", "Audio Files/", r"Audio Files\.", r"Audio Files\..", r"Audio Files\"] {
+        let mut src = missing.clone();
+        src.path = odd.into();
+        e.session_mut().sources.push(src);
+    }
+    for _ in 0..4 {
+        assert!(io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav"));
+    }
+}
+
+/// A file name that looking up the stored path refuses (`Aux.wav`, `...`) says nothing about the other
+/// files of its folder: they keep their names, in whatever order the paths are looked at.
+#[test]
+fn a_refused_file_name_does_not_free_the_name_of_a_missing_file_in_its_folder() {
+    let dir = Folder::new("missing-name-refused");
+    let mut e = with_a_missing_file(&dir.0.join("Song.scraft"), "Vox");
+    add_refused_names(&mut e, "Audio Files/");
+    for _ in 0..4 {
+        assert!(io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav"));
+    }
+}
+
+/// Sources beside the first, missing, one, whose paths are `folder` and a file name that looking up a
+/// stored path refuses.
+fn add_refused_names(e: &mut Engine, folder: &str) {
+    let missing = e.session().sources[0].clone();
+    for refused in ["Aux.wav", "Con.wav", "Nul.wav", "Prn.wav", "COM1.wav", "LPT1.wav", "...", "a\u{1}.wav"] {
+        let mut src = missing.clone();
+        src.path = format!("{folder}{refused}");
+        e.session_mut().sources.push(src);
     }
 }
 
@@ -200,7 +303,17 @@ fn a_missing_file_keeps_its_name_in_a_folder_reached_through_a_link() {
     let (real, link) = (dir.0.join("Real"), dir.0.join("Link"));
     std::fs::create_dir(&real).unwrap();
     std::os::unix::fs::symlink(&real, &link).unwrap();
-    let mut e = with_a_missing_file(&real.join("Song.scraft"), "Vox");
+    // Not opened from a file, so that no saved version names the file by another path.
+    let mut e = Engine::default();
+    *e.session_mut() = with_a_missing_file(&real.join("Song.scraft"), "Vox").session().clone();
+    // A file name that looking up the path refuses says nothing about the others of that folder.
+    e.session_mut().sources[0].path = link.join("Audio Files/Vox.wav").to_string_lossy().into_owned();
+    e.path = Some(real.join("Song.scraft").to_string_lossy().into_owned());
+    add_refused_names(&mut e, &format!("{}/", link.join("Audio Files").display()));
+    for _ in 0..4 {
+        assert!(io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav"));
+    }
+    e.session_mut().sources.truncate(1);
     let mut keeps = |file: String, session: &Path| {
         e.session_mut().sources[0].path = file;
         e.path = Some(session.join("Song.scraft").to_string_lossy().into_owned());
@@ -222,4 +335,39 @@ fn a_missing_file_keeps_its_name_in_a_folder_reached_through_a_link() {
     add(&mut e, "Vox", -0.25);
     save(&mut e, &link.join("Song.scraft"));
     assert_eq!(e.session().sources[1].path, "Audio Files/Vox_01.wav");
+    // A bare file name and one directly in the root are in different folders: neither decides for the other.
+    let rooted = dir.0.join("Rooted");
+    std::fs::create_dir(&rooted).unwrap();
+    std::os::unix::fs::symlink("/", rooted.join("Audio Files")).unwrap();
+    let mut r = Engine::default();
+    *r.session_mut() = with_a_missing_file(&real.join("Song.scraft"), "Vox").session().clone();
+    r.path = Some(rooted.join("Song.scraft").to_string_lossy().into_owned());
+    let missing = r.session().sources[0].clone();
+    r.session_mut().sources[0].path = "/Vox.wav".into();
+    for bare in ["a.wav", "b.wav", "c.wav", "d.wav", "e.wav", "f.wav"] {
+        let mut src = missing.clone();
+        src.path = bare.into();
+        r.session_mut().sources.push(src);
+    }
+    for _ in 0..4 {
+        assert!(io::LargeImport::for_session(&r, None).unwrap().named.contains("vox.wav"));
+    }
+    // The folder a version Undo brings back names, and the person didn't, is looked up beyond its text
+    // only where the automation roots allow reading it.
+    let elsewhere = dir.0.join("Elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let mut e = Engine::default();
+    *e.session_mut() = with_a_missing_file(&real.join("Song.scraft"), "Vox").session().clone();
+    e.path = Some(real.join("Song.scraft").to_string_lossy().into_owned());
+    // Only the version Undo brings back names the file, by the link.
+    e.session_mut().sources[0].path = link.join("Audio Files/Vox.wav").to_string_lossy().into_owned();
+    let before = e.session_arc();
+    e.session_mut().sources.clear();
+    e.push_undo("Clear", before);
+    let named = |root: &Path| {
+        let roots = AutomationRoots::new(&[root], &[]).unwrap();
+        confine(roots.as_ref(), || io::LargeImport::for_session(&e, None).unwrap().named.contains("vox.wav"))
+    };
+    assert!(named(&dir.0), "inside the read root");
+    assert!(!named(&elsewhere), "outside the read root");
 }
