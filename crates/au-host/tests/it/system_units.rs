@@ -329,6 +329,8 @@ fn the_editor_handle_brings_a_new_latency_to_the_playing_instance() {
     let audio = std::thread::spawn(move || {
         assert!(p.set_param(attack.id, attack.max));
         let give_up = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        // The unit plays with its new setting at least once, however soon the editor's handle reads the latency.
+        run_tone(p.as_mut(), 100.0);
         while p.latency() == short && std::time::Instant::now() < give_up {
             run_tone(p.as_mut(), 100.0);
         }
