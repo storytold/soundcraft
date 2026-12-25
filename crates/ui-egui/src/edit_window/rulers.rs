@@ -579,7 +579,7 @@ fn pin(x: f32, top: f32, bottom: f32) -> Vec<egui::Pos2> {
     ]
 }
 
-/// A timebase or key ruler, for the pointer only: a key did nothing on it, so it is no Tab stop. Screen readers get the name
+/// A timebase ruler, for the pointer only: a key did nothing on it, so it is no Tab stop. Screen readers get the name
 /// drawn beside it.
 fn named_ruler(ui: &Ui, row: Rect, at: egui::Id, id: &str) -> egui::Response {
     let resp = ui.interact(row, at, Sense::CLICK | Sense::DRAG);
@@ -635,28 +635,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                 tempo_editor(app, ui, &painter, &s, tl, row);
             }
             "key" => {
-                painter.rect_filled(row, 0.0, Color32::from_rgb(64, 52, 88));
-                if s.key_signatures.is_empty() {
-                    painter.text(
-                        pos2(tl.min.x + 6.0, row.center().y),
-                        Align2::LEFT_CENTER,
-                        crate::localization::text("C major"),
-                        bold(11.0),
-                        Color32::from_rgb(220, 214, 236),
-                    );
-                }
-                for (at, k) in &s.key_signatures {
-                    let x = x_of(&s, tl, *at);
-                    painter.line_segment([pos2(x, row.min.y + 2.0), pos2(x, row.max.y - 2.0)], Stroke::new(2.0, Color32::from_rgb(200, 180, 240)));
-                    painter.text(pos2(x + 5.0, row.center().y), Align2::LEFT_CENTER, k, bold(11.0), Color32::from_rgb(236, 230, 250));
-                }
-                let resp = named_ruler(ui, row, ui.scope_id().with("key_ruler"), id);
-                if resp.double_clicked()
-                    && let Some(p) = resp.interact_pointer_pos()
-                {
-                    let at = snap(&s, sample_at(&s, tl, p.x).max(0));
-                    let _ = app.run("event.add_key_change", json!({"at": at, "key": "G major"}));
-                }
+                super::key_ruler::key_ruler(app, ui, &painter, &s, &RulerRow { tl, row, view, bottom: false });
             }
             "timecode2" => {
                 // A second timecode ruler at 25 fps when the session runs at another rate (or 30 otherwise).
@@ -1095,9 +1074,9 @@ fn marker_menu(app: &mut SoundApp, ui: &mut Ui, s: &Session, m: &MemoryLocation,
 
 /// Where a timebase ruler sits: the timeline, its row and the visible range, and whether it is the bottom ruler.
 #[derive(Clone, Copy)]
-struct RulerRow {
-    tl: Rect,
-    row: Rect,
+pub(super) struct RulerRow {
+    pub(super) tl: Rect,
+    pub(super) row: Rect,
     view: Range,
     bottom: bool,
 }

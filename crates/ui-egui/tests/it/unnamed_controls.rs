@@ -129,7 +129,8 @@ fn tab_passes_what_only_the_pointer_works() {
     for (role, name) in [
         (Role::Label, "Bars|Beats"),
         (Role::Label, "Min:Secs"),
-        (Role::Label, "Key"),
+        // Its keys are Tab stops of their own, in a group with the ruler's name.
+        (Role::Group, "Key"),
         (Role::ScrollBar, "Scroll the timeline"),
         (Role::ScrollBar, "Scroll the tracks"),
     ] {
