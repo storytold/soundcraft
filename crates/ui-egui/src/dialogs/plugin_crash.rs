@@ -5,9 +5,12 @@ use crate::theme::bold;
 use egui::{Align2, vec2};
 use soundcraft_dsp::plugin_activity::{Action, Note};
 
-/// Show the notices of the last crash, one at a time.
+/// Show the notices of the last crash, one at a time, then open the files that waited for them.
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
-    let Some(note) = app.plugin_crash_notices.first().cloned() else { return };
+    let Some(note) = app.plugin_crash_notices.first().cloned() else {
+        open_waiting(app);
+        return;
+    };
     let mut open = true;
     let mut seen = crate::framework::escape_pressed(ctx);
     egui::Window::new(egui::RichText::new(crate::localization::text("SoundCraft Closed Unexpectedly")).font(bold(13.0)))
@@ -32,15 +35,24 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if !open || seen {
         app.plugin_crash_notices.retain(|n| *n != note);
         if app.plugin_crash_notices.is_empty() {
-            let files = std::mem::take(&mut app.open_after_crash_notice);
-            // Each is opened as it was given, whoever closed the notice.
-            soundcraft_engine::file_access::unconfined(|| {
-                for (path, roots) in files {
-                    soundcraft_engine::file_access::confine(roots.as_ref(), || super::open_path(app, &path));
-                }
-            });
+            open_waiting(app);
         }
     }
+}
+
+/// Opens the files that waited for the notices. A session being opened or asked about was chosen after them: they wait for
+/// it too, and are dropped if it opens (`SoundApp::document_replaced`).
+fn open_waiting(app: &mut SoundApp) {
+    if app.open_after_crash_notice.is_empty() || app.opening.pending() || crate::opening::asking(app) {
+        return;
+    }
+    let files = std::mem::take(&mut app.open_after_crash_notice);
+    // Each is opened as it was given, whoever closed the notice.
+    soundcraft_engine::file_access::unconfined(|| {
+        for (path, roots) in files {
+            soundcraft_engine::file_access::confine(roots.as_ref(), || super::open_path(app, &path));
+        }
+    });
 }
 
 /// Whole sentences, so each can be translated as one.

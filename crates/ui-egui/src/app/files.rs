@@ -20,7 +20,7 @@ impl SoundApp {
         self.plugin_browser.forget_targets();
         self.plugin_slot.forget_target();
         self.pending_open = None;
-        // Another session was opened before the notice was closed: that later choice stands.
+        // Another session was opened while files waited for a crash notice: that later choice stands.
         self.open_after_crash_notice.clear();
         self.reopening.clear();
         self.pending_editors.clear();
