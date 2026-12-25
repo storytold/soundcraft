@@ -372,6 +372,7 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let said = app.ui.announcements;
         finish(app);
         // An import aimed at a session that is no longer open is not read at all. That takes in one that was
         // decoding when the other session opened and was put back in the queue above.
@@ -380,7 +381,9 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
         // A cancelled decode still running holds its memory (an in-memory one can't stop early):
         // the next waits for it, so cancelling and importing again never runs two at once.
         // A file whose audio is ready is placed at once, so the ones behind it need not wait a frame.
-        while app.imports.running.is_none()
+        // After a message the next waits a frame: placed in the same one, it would take the message's place unheard.
+        while app.ui.announcements == said
+            && app.imports.running.is_none()
             && app.imports.stopping.is_empty()
             && let Some(mut job) = app.imports.queue.pop_front()
         {
@@ -391,6 +394,9 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
                     break;
                 }
             }
+        }
+        if app.ui.announcements != said && app.imports.busy() {
+            ctx.request_repaint();
         }
     }
     #[cfg(target_arch = "wasm32")]
@@ -1384,5 +1390,34 @@ mod tests {
         settle(&mut app, &ctx);
         assert_eq!(app.engine.session().tracks.len(), 1, "the audio file still imports");
         assert!(app.engine.session().videos.is_empty());
+    }
+
+    /// A failure, or a movie that came in only in part, is heard although the next file's audio is ready.
+    #[test]
+    fn what_went_wrong_is_heard_before_a_file_with_ready_audio() {
+        let ctx = egui::Context::default();
+        let junk = tone_wav("heard-junk.wav");
+        std::fs::write(&junk, b"not audio").unwrap();
+        let mkv = movie("heard-part.mkv", soundcraft_video::synth::h264_mkv(0, Some(20_000_000)).unwrap());
+        for (kind, first) in [(Kind::Audio, junk), (Kind::Movie, mkv)] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+            queue(&mut app, kind, json!({"path": first}));
+            let last = tone_wav("heard-last.wav");
+            let decoded = soundcraft_engine::io::decode_import(&last, app.engine.session().sample_rate.hz()).unwrap();
+            place(&mut app, json!({"path": last, "at": 480}), Prepared::Ready(Box::new(decoded)));
+            // What the live region holds when the window is drawn after each step.
+            let mut heard: Vec<String> = Vec::new();
+            for _ in 0..2_000 {
+                step(&mut app, &ctx);
+                if !app.ui.announcement.is_empty() && heard.last() != Some(&app.ui.announcement) {
+                    heard.push(app.ui.announcement.clone());
+                }
+                if !app.imports.busy() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(heard.len() == 2 && heard[0].starts_with(&file_name(&first)), "{heard:?}");
+        }
     }
 }
