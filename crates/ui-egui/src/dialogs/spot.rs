@@ -3,9 +3,12 @@
 use crate::theme::mono;
 use egui::{Id, RichText, TextEdit, Ui, vec2};
 use serde_json::{Value, json};
-use soundcraft_engine::cmd::MAX_POSITION;
+use soundcraft_engine::cmd::{
+    MAX_POSITION,
+    folder_block::{Block, clips_in},
+};
 use soundcraft_engine::edit::first_movable;
-use soundcraft_model::{ClipId, Session, SourceId, TrackId};
+use soundcraft_model::{Clip, ClipId, Session, SourceId, TrackId};
 use soundcraft_time::{Samples, TimeFormat, format_length};
 
 #[derive(Debug, Clone)]
@@ -14,6 +17,12 @@ pub enum Target {
     Clips { clips: Vec<ClipId>, track: Option<TrackId>, copy: bool },
     /// The edge of a clip the Trim tool took.
     Trim { clip: ClipId, start: bool },
+    /// A block on a closed folder's lane, moving as one, or copied with `copy`. OK is refused if its clips are others,
+    /// somewhere else or locked by then.
+    MoveBlock { folder: TrackId, block: Block, clips: Vec<Value>, copy: bool },
+    /// The edge of a block on a closed folder's lane. OK is refused if other clips, or the same ones on other tracks
+    /// or somewhere else, are there by then.
+    TrimBlock { folder: TrackId, block: Block, clips: Vec<Value>, start: bool },
     /// An audio file dropped from the Clip List.
     Source { source: SourceId, track: TrackId },
 }
@@ -40,13 +49,13 @@ impl Spot {
     /// Clicked or dragged clips, moved `delta` so far.
     pub fn clips(s: &Session, clips: Vec<ClipId>, track: Option<TrackId>, delta: Samples) -> Option<Spot> {
         let c = first_movable(s, &clips)?;
-        let stamp = c.source().and_then(|id| s.source(id)).map(|src| recorded_at(s, src.time_reference).saturating_add(c.source_offset()));
+        let stamp = stamp_of(s, c);
         Some(Spot::new(s, Target::Clips { clips, track, copy: false }, c.start.saturating_add(delta), c.length, c.sync_point, stamp))
     }
 
     /// Whether OK copies the clips instead of moving them.
     pub fn copies(&self) -> bool {
-        matches!(self.target, Target::Clips { copy: true, .. })
+        matches!(self.target, Target::Clips { copy: true, .. } | Target::MoveBlock { copy: true, .. })
     }
 
     /// The same clips, copied instead of moved when `copy` (an Alt/Option drag).
@@ -62,6 +71,21 @@ impl Spot {
         let (_, c) = s.find_clip(clip)?;
         let (a, b) = if start { (to.min(c.end().saturating_sub(1)), c.end()) } else { (c.start, to.max(c.start.saturating_add(1))) };
         Some(Spot::new(s, Target::Trim { clip, start }, a, b.saturating_sub(a), 0, None))
+    }
+
+    /// A folder block moved, or copied, by `by`: the fields follow the whole block.
+    pub fn move_block(folder: TrackId, block: Block, by: Samples, copy: bool, s: &Session) -> Spot {
+        let (r, stamp) = (block.range, first_movable(s, &block.clips).and_then(|c| stamp_of(s, c)));
+        let clips = placed(s, &block);
+        Spot::new(s, Target::MoveBlock { folder, block, clips, copy }, r.start.saturating_add(by), r.end.saturating_sub(r.start), 0, stamp)
+    }
+
+    /// A folder block's start or end edge, dragged to `to`.
+    pub fn trim_block(folder: TrackId, block: Block, start: bool, to: Samples, s: &Session) -> Spot {
+        let r = block.range;
+        let (a, b) = if start { (to.min(r.end.saturating_sub(1)), r.end) } else { (r.start, to.max(r.start.saturating_add(1))) };
+        let clips = placed(s, &block);
+        Spot::new(s, Target::TrimBlock { folder, block, clips, start }, a, b.saturating_sub(a), 0, None)
     }
 
     /// An audio file from the Clip List, dropped at `at`.
@@ -81,11 +105,11 @@ impl Spot {
 
     fn set(&mut self, field: usize, v: Samples) {
         match (&self.target, field) {
-            (Target::Trim { start: true, .. }, _) => {
+            (Target::Trim { start: true, .. } | Target::TrimBlock { start: true, .. }, _) => {
                 self.len = self.start.saturating_add(self.len).saturating_sub(v);
                 self.start = v;
             }
-            (Target::Trim { .. }, _) => self.len = v.saturating_sub(self.start),
+            (Target::Trim { .. } | Target::TrimBlock { .. }, _) => self.len = v.saturating_sub(self.start),
             (_, 0) => self.start = v,
             (_, 1) => self.start = v.saturating_sub(self.sync),
             _ => self.start = v.saturating_sub(self.len),
@@ -94,7 +118,7 @@ impl Spot {
 
     fn editable(&self, field: usize) -> bool {
         match self.target {
-            Target::Trim { start, .. } => field == if start { 0 } else { 2 },
+            Target::Trim { start, .. } | Target::TrimBlock { start, .. } => field == if start { 0 } else { 2 },
             _ => true,
         }
     }
@@ -117,11 +141,34 @@ impl Spot {
                 }
                 ("edit.move_clips".into(), p)
             }
+            Target::MoveBlock { folder, block, clips, copy } => {
+                let by = self.start.saturating_sub(block.range.start);
+                if by == 0 {
+                    return None;
+                }
+                ("edit.move_block".into(), json!({"track": folder.0, "at": block.range.start, "clips": clips, "by": by, "copy": copy}))
+            }
             Target::Trim { clip, start: true } => ("edit.trim_clip".into(), json!({"clip": clip.0, "start": self.start})),
             Target::Trim { clip, .. } => ("edit.trim_clip".into(), json!({"clip": clip.0, "end": self.value(2)})),
+            Target::TrimBlock { folder, block, clips, start } => {
+                let (key, to) = if *start { ("start", self.start) } else { ("end", self.value(2)) };
+                ("edit.trim_block".into(), json!({"track": folder.0, "at": block.range.start, "clips": clips, key: to}))
+            }
             Target::Source { source, track } => ("clip.place_source".into(), json!({"source": source.0, "track": track.0, "at": self.start})),
         })
     }
+}
+
+/// Where `c` was recorded, by its file's time stamp.
+fn stamp_of(s: &Session, c: &Clip) -> Option<Samples> {
+    let src = c.source().and_then(|id| s.source(id))?;
+    Some(recorded_at(s, src.time_reference).saturating_add(c.source_offset()))
+}
+
+/// The clips of `block` as they are now, each as `[id, track, start, end]`: OK is refused when any of them is on another
+/// track or somewhere else by then.
+fn placed(s: &Session, block: &Block) -> Vec<Value> {
+    clips_in(s, block).iter().map(|(t, c)| json!([c.id, t.0, c.start, c.end()])).collect()
 }
 
 /// Timeline position of a BWF time stamp (samples since midnight).
@@ -179,7 +226,7 @@ pub fn fields(ui: &mut Ui, s: &Session, d: &mut Spot) {
         time_scale.response.labelled_by(scale.id);
         ui.end_row();
         for (i, label) in FIELDS.into_iter().enumerate() {
-            if i == 1 && matches!(d.target, Target::Trim { .. }) {
+            if i == 1 && matches!(d.target, Target::Trim { .. } | Target::TrimBlock { .. } | Target::MoveBlock { .. }) {
                 continue;
             }
             spot_field_row(ui, s, d, i, label);
