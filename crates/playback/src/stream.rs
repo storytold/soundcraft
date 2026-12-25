@@ -160,6 +160,9 @@ where
     use cpal::traits::DeviceTrait;
     let (channels, rate) = (out.channels, out.rate);
     let frame = channels.max(1);
+    if let Some(state) = state.state() {
+        state.set_hardware_channels(frame);
+    }
     let mut scratch = vec![0.0f32; 8192 * frame];
     let chunk = scratch.len();
     let (failed, guard, gone, lost) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault), Arc::clone(out.shared));
@@ -309,19 +312,28 @@ pub(crate) fn first_open<D, C, S>(
     }
 }
 
+/// Channels to ask of the output device. Where one device is a whole multichannel interface
+/// (Core Audio, where an interface's outputs are one device), every channel it offers stays
+/// open, so I/O Setup paths reach their hardware outputs and edits reroute live. Elsewhere a
+/// device is often one pair of an interface (WASAPI lists "Analog (3+4)" apart) or a desktop
+/// output that may upmix, and only the main mix's width opens.
+pub(crate) fn output_width(host: &str, main_width: u16) -> u16 {
+    if host == "CoreAudio" { soundcraft_mix::MAX_HARDWARE_CHANNELS as u16 } else { main_width }
+}
+
 /// Configure `device` for output: its name and the configurations to try ([`output_attempts`]).
 /// The first is at the chosen rate (else the session rate) if the device offers it, in the best
 /// sample format it offers (f32, else 32- or 16-bit integers), with as many channels as it offers
-/// up to `want_ch` (at least stereo), or else the fewest channels above it (the extra channels
+/// up to [`output_width`] (at least stereo), or else the fewest channels above it (the extra channels
 /// stay silent), and the chosen buffer size when the device allows it. The device's default
 /// configuration (the mix resamples to it) follows, and is the only one when the device offers
 /// none of the requested rates. Each carries the buffer range the driver reports for it.
 pub(crate) fn output_config(device: &cpal::Device, want_rate: u32, want_ch: u16, cfg: &AudioConfig) -> Result<(Vec<OutputAttempt>, String), String> {
     use cpal::traits::DeviceTrait;
     let name = devices::device_name(device).unwrap_or_else(|| "Audio device".into());
-    // Prefer a config at the chosen (else session) rate: up to the mix's width, else wider; then
+    // Prefer a config at the chosen (else session) rate: up to the width to open, else wider; then
     // the device default (we resample).
-    let want_ch = want_ch.max(2);
+    let want_ch = output_width(devices::host(cfg).id().name(), want_ch.max(2));
     let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(want_rate)).collect();
     let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_output_configs().map(|configs| configs.collect()).unwrap_or_default();
     let picked =
