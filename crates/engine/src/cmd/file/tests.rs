@@ -2032,6 +2032,10 @@ fn an_autosave_after_undo_past_a_save_as_names_the_copy_that_plays() {
     crate::io::save_session(&mut e, &session("Second")).unwrap();
     e.execute("edit.undo", &json!({})).unwrap();
     assert!(only_stream(&e).path().starts_with(dir.join("Second")));
+    // The autosave below counts only when it is newer than the session, which file times can be too coarse to show.
+    let saved = std::fs::OpenOptions::new().write(true).open(session("Second")).unwrap();
+    saved.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+    drop(saved);
     let autosaves = dir.join("Autosave");
     let autosaver = crate::autosave::Autosaver::new(autosaves.clone());
     autosaver.write(e.session_arc(), e.path.clone(), None);
