@@ -30,6 +30,7 @@ pub mod fonts;
 pub mod framework;
 pub mod icons;
 pub mod import;
+pub mod input_quantize;
 pub mod keymap;
 mod knob;
 pub mod localization;
@@ -239,6 +240,7 @@ pub struct UiState {
     pub show_tempo_ops: bool,
     pub show_time_ops: bool,
     pub show_midi_ops: bool,
+    pub show_input_quantize: bool,
     pub show_rtp: bool,
     pub show_midi_offsets: bool,
     pub show_score: bool,
@@ -384,6 +386,7 @@ impl Default for UiState {
             show_tempo_ops: false,
             show_time_ops: false,
             show_midi_ops: false,
+            show_input_quantize: false,
             show_rtp: false,
             show_midi_offsets: false,
             show_score: false,

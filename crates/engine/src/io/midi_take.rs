@@ -707,6 +707,37 @@ mod tests {
         sequence(&e, track, range).notes.iter().map(|n| (n.start, n.end())).collect()
     }
 
+    /// Record, hear that it is loose, switch Input Quantize on, undo the take, record again.
+    #[test]
+    fn undoing_the_loose_take_leaves_input_quantize_on() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let range = Range::new(0, 96_000);
+        // 1,100 ticks: the 1/4 grid puts it at 960, the 1/16 grid that it would fall back to at 1,200.
+        let events = [ev(27_500, 0, 0x90, 60, 100), ev(32_500, 0, 0x80, 60, 0)];
+        add_midi_recording(&mut e, range, &events, &[], false);
+        e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4", "strength": 80, "swing": 20})).unwrap();
+        for option in ["options.click", "options.countoff", "options.midi_merge", "options.loop_record"] {
+            e.execute(option, &json!({"value": true})).unwrap();
+        }
+        let kept = |e: &Engine| {
+            let ed = &e.session().edit;
+            let quantize = ["grid_ticks", "strength", "swing"].map(|k| ed.value(&format!("midi.input_quantize.{k}"), -1.0));
+            (ed.click && ed.countoff && ed.midi_merge && ed.loop_record, ed.flag("midi.input_quantize"), quantize)
+        };
+        let set = (true, true, [960.0, 80.0, 20.0]);
+        assert_eq!(kept(&e), set);
+        e.run("edit.undo").unwrap();
+        assert_eq!(kept(&e), set, "Undo leaves them as set");
+        e.run("edit.redo").unwrap();
+        assert_eq!(kept(&e), set, "and so does Redo");
+        e.run("edit.undo").unwrap();
+        e.execute("event.input_quantize", &json!({"strength": 100, "swing": 0})).unwrap();
+        add_midi_recording(&mut e, range, &events, &[], false);
+        let start = sequence(&e, keys, range).notes[0].start;
+        assert_eq!(start, 960, "the new take is on the 1/4 grid");
+    }
+
     /// The release of a note silences the next one of its pitch when it comes after its start.
     #[test]
     fn input_quantize_never_lets_a_repeated_key_cut_itself_off() {

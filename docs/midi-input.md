@@ -123,10 +123,14 @@ next one starts. Notes of one pitch that sounded together may still share a line
 Operations › Restore Performance…** puts the notes of the take back as they were played; do that
 before you trim or split the clip or record over part of it. As with any clip that keeps its
 performance, Duplicate and Repeat refuse a selection that covers only part of it, and Heal Separation
-doesn't join its pieces again. Input Quantize has no window yet
-([#1818](https://github.com/storytold/soundcraft/issues/1818)): switch it on with
-`event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. It is saved
-with the session, and a change during recording applies to the next pass.
+doesn't join its pieces again.
+
+Switch it with the **Input Quantize** key in the Edit toolbar. The grid under the key opens the
+settings: Grid, Strength and Swing. Where the window is too narrow for the key it only shows while
+Input Quantize is on, after the transport buttons; **Event › MIDI Operations › Input Quantize…** opens the same settings
+anywhere. Scripts and agents use
+`event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. The settings
+are saved with the session, and a change during recording applies to the next pass.
 
 ## If something is lost
 

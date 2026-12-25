@@ -47,6 +47,7 @@ mod idle;
 mod import_browse;
 mod impulse_window;
 mod input_names;
+mod input_quantize;
 mod insert_bypass_gestures;
 mod insert_drag;
 mod insert_instruments;
