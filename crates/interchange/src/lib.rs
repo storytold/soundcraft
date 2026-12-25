@@ -5,7 +5,7 @@
 pub mod aaf;
 
 use serde::{Deserialize, Serialize};
-use soundcraft_model::{ChannelFormat, Clip, ClipId, Session, Source, SourceId, Track, TrackId, TrackKind};
+use soundcraft_model::{ChannelFormat, Clip, ClipId, MAX_NAME_CHARS, Session, Source, SourceId, Track, TrackId, TrackKind};
 use soundcraft_time::{FrameRate, MAX_POSITION, SampleRate};
 use std::collections::HashMap;
 
@@ -106,10 +106,44 @@ fn layout(channels: u16) -> Result<ChannelFormat> {
     }
 }
 fn name(s: &str) -> Result<()> {
-    if s.chars().count() > soundcraft_model::MAX_NAME_CHARS || s.is_empty() {
-        return Err(invalid("name empty or too long for SoundCraft"));
+    if s.is_empty() {
+        return Err(invalid("name empty"));
     }
     Ok(())
+}
+/// Shortens `name` when it is longer than a session holds. Whether it was.
+pub fn shorten_name(name: &mut String) -> bool {
+    let long = name.chars().nth(MAX_NAME_CHARS).is_some();
+    if long {
+        soundcraft_model::truncate_chars(name, MAX_NAME_CHARS);
+    }
+    long
+}
+/// Says that `long` names are shortened, when there are any.
+pub fn note_long_names(long: usize, warnings: &mut Vec<String>) {
+    if long > 0 {
+        warnings.push(format!("Names of more than {MAX_NAME_CHARS} characters are shortened ({long} occurrences)"));
+    }
+}
+/// Shortens the names that are longer than a session holds, and says how many. The report's clips are the
+/// session's, so they get the same names.
+pub fn shorten_names(session: &mut Session, report: &mut Report) {
+    let mut long = 0;
+    let mut shorten = |name: &mut String| long += usize::from(shorten_name(name));
+    shorten(&mut session.name);
+    session.sources.iter_mut().for_each(|s| shorten(&mut s.name));
+    for t in &mut session.tracks {
+        shorten(&mut t.name);
+        for p in &mut t.playlists {
+            // It has its track's name, which is counted already.
+            shorten_name(&mut p.name);
+            p.clips.iter_mut().for_each(|c| shorten(&mut c.name));
+        }
+    }
+    for h in &mut report.handles {
+        shorten_name(&mut h.clip);
+    }
+    note_long_names(long, &mut report.warnings);
 }
 fn frame_rate(tc: &TimecodeRate) -> Result<FrameRate> {
     let Rational(n, d) = tc.rate;
@@ -198,6 +232,7 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
         s.tracks.push(track);
     }
     s.comments = "Imported by soundcraft-interchange schema v1; see accompanying import report for limitations.".into();
+    shorten_names(&mut s, &mut report);
     Ok(Imported { session: s, report })
 }
 

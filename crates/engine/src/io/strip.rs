@@ -78,11 +78,12 @@ impl From<&soundcraft_model::AutoName> for StripNames {
 }
 
 /// Names the audio clips that lie inside `r` on `t` with `names`, in time order, the first of them
-/// `next` places after `names.number`. Returns how many clips it named.
+/// `next` places after `names.number`. A locked clip, which Strip Silence leaves alone, keeps its
+/// name and takes no number. Returns how many clips it named.
 pub fn name_stripped_clips(s: &mut Session, t: TrackId, r: Range, names: &StripNames, next: u64) -> u64 {
     let r = bounded_to_track(s, t, r);
     let Some(pl) = s.track_mut(t).and_then(|x| x.playlist_mut()) else { return 0 };
-    let mut inside: Vec<&mut Clip> = pl.clips.iter_mut().filter(|c| c.is_audio() && c.start >= r.start && c.end() <= r.end).collect();
+    let mut inside: Vec<&mut Clip> = pl.clips.iter_mut().filter(|c| strippable(c) && c.start >= r.start && c.end() <= r.end).collect();
     inside.sort_by_key(|c| (c.start, c.id.0));
     let mut named = 0;
     for c in inside {
@@ -98,7 +99,8 @@ pub fn name_stripped_clips(s: &mut Session, t: TrackId, r: Range, names: &StripN
 /// ranges kept: non-silent ranges for `Strip` and `Separate`, silent ranges that still hold a clip for
 /// `Extract`. The new pieces that are kept take Auto Rename names in time order, and the removed
 /// ones do not. When `named` is true the caller names the audio clips left inside `r` with
-/// [`name_stripped_clips`], so those clips do not take Auto Rename names either.
+/// [`name_stripped_clips`], so those clips do not take Auto Rename names either. A clip that Strip
+/// Silence doesn't work on (see [`strippable`]) is neither cut nor removed.
 #[allow(clippy::too_many_arguments)]
 pub fn strip_silence(
     s: &mut Session,
@@ -111,8 +113,9 @@ pub fn strip_silence(
     named: bool,
 ) -> Result<usize> {
     let r = bounded_to_track(s, t, r);
-    // Only here: the preview can still show where the other clips would be cut.
-    super::refuse_missing_audio(s, "edit.strip_silence", t, r)?;
+    // Only here: the preview can still show where the other clips would be cut. A clip that is left alone may miss its file.
+    let heard = |c: &&Clip| strippable(c) && !c.muted && c.range().overlaps(&r);
+    s.track(t).into_iter().flat_map(|x| x.clips()).filter(heard).try_for_each(|c| super::refuse_missing_clip(s, "edit.strip_silence", c))?;
     let keep = non_silent(s, t, r, thr, min_len, pad, &AtomicBool::new(false))?;
     let mut cut_points = vec![r.start];
     for (a, b) in &keep {
@@ -125,6 +128,12 @@ pub fn strip_silence(
     let kept = strip_pieces(s, t, r, &keep, mode);
     crate::edit::auto_name_new_clips(s, t, &old, |c| !(named && c.is_audio() && c.start >= r.start && c.end() <= r.end));
     Ok(kept)
+}
+
+/// Whether Strip Silence works on `c`. All of a MIDI clip would read as silence, as it has no audio, and a time- or
+/// edit-locked clip stays whole.
+fn strippable(c: &Clip) -> bool {
+    c.is_audio() && !crate::edit::locked(c)
 }
 
 /// Removes the pieces that Strip Silence does not keep in `mode` and returns the number of ranges kept.
@@ -159,7 +168,7 @@ fn strip_pieces(s: &mut Session, t: TrackId, r: Range, keep: &[(Samples, Samples
     let ordered = |rs: &[Range]| rs.windows(2).all(|w| w[0].end <= w[1].start);
     let Some(pl) = s.track_mut(t).and_then(|x| x.playlist_mut()) else { return if mode == StripMode::Extract { 0 } else { keep.len() } };
     let sorted = ordered(remove);
-    pl.clips.retain(|c| holder(remove, sorted, c).is_none());
+    pl.clips.retain(|c| !strippable(c) || holder(remove, sorted, c).is_none());
     if mode == StripMode::Extract {
         let sorted = ordered(&gaps);
         let held: std::collections::HashSet<usize> = pl.clips.iter().filter_map(|c| holder(&gaps, sorted, c)).collect();
@@ -169,8 +178,8 @@ fn strip_pieces(s: &mut Session, t: TrackId, r: Range, keep: &[(Samples, Samples
 }
 
 /// The ranges [`strip_silence`] finds on `t` inside `r` with the same settings: the non-silent ranges
-/// with `pad` added, which Strip keeps. The session is read and not changed. Setting `stop` ends the
-/// scan with an error before the next window of audio is rendered.
+/// with `pad` added, which Strip keeps, and the clips it leaves alone. The session is read and not
+/// changed. Setting `stop` ends the scan with an error before the next window of audio is rendered.
 pub fn strip_silence_ranges(
     s: &Session,
     t: TrackId,
@@ -181,7 +190,10 @@ pub fn strip_silence_ranges(
     stop: &AtomicBool,
 ) -> Result<Vec<Range>> {
     let r = bounded_to_track(s, t, r);
-    Ok(non_silent(s, t, r, thr, min_len, pad, stop)?.into_iter().map(|(a, b)| Range::new(a, b)).collect())
+    let mut ranges: Vec<Range> = non_silent(s, t, r, thr, min_len, pad, stop)?.into_iter().map(|(a, b)| Range::new(a, b)).collect();
+    ranges.extend(s.track(t).into_iter().flat_map(|x| x.clips()).filter(|c| !strippable(c)).filter_map(|c| c.range().intersect(&r)));
+    ranges.sort_by_key(|x| x.start);
+    Ok(ranges)
 }
 
 /// A Strip Silence scan of a session's tracks, which can run on another thread
@@ -212,8 +224,8 @@ impl StripScan {
 /// Most samples (over all channels) Strip Silence renders at once.
 const STRIP_WINDOW_SAMPLES: usize = 1 << 24;
 
-/// The non-silent ranges of `t`'s clips in `r`. The audio is rendered a window at a time where
-/// audio clips play, so all of `r` is scanned however long it is (one render stops at
+/// The non-silent ranges of `t`'s [`strippable`] clips in `r`. The audio is rendered a window at a time where
+/// they play, so all of `r` is scanned however long it is (one render stops at
 /// `MAX_RENDER_SAMPLES`); at most a day of clips, Pro Tools' longest session. `pad` is the clip start
 /// and end pad. Setting `stop` ends the scan with an error before the next window is rendered.
 fn non_silent(
@@ -226,7 +238,7 @@ fn non_silent(
     stop: &AtomicBool,
 ) -> Result<Vec<(Samples, Samples)>> {
     let Some(tr) = s.track(t) else { return Ok(Vec::new()) };
-    let mut clips: Vec<Range> = tr.clips().iter().filter(|c| c.is_audio() && !c.muted).filter_map(|c| c.range().intersect(&r)).collect();
+    let mut clips: Vec<Range> = tr.clips().iter().filter(|c| strippable(c) && !c.muted).filter_map(|c| c.range().intersect(&r)).collect();
     clips.sort_by_key(|x| x.start);
     let mut spans: Vec<Range> = Vec::new();
     for x in clips {
@@ -238,6 +250,15 @@ fn non_silent(
     if spans.iter().map(Range::len).fold(0, i64::saturating_add) > s.sample_rate.samples(86_400.0) {
         return Err(EngineError::BadParams("edit.strip_silence".into(), format!("`{}` has more than a day of clips to scan", tr.name)));
     }
+    // A clip dropped over a locked one lies on top of it, and the sound from below isn't its own.
+    let mut alone = None;
+    if !spans.is_empty() && !tr.clips().iter().all(strippable) {
+        let s = alone.insert(s.clone());
+        if let Some(pl) = s.track_mut(t).and_then(|x| x.playlist_mut()) {
+            pl.clips.retain(strippable);
+        }
+    }
+    let s = alone.as_ref().unwrap_or(s);
     let window = i64::try_from(STRIP_WINDOW_SAMPLES / tr.channels().max(1)).unwrap_or(i64::MAX);
     let len = |n: Samples| u64::try_from(n).unwrap_or(0);
     let mut scan = soundcraft_dsp::offline::SilenceScan::new(thr, len(min_len));
@@ -417,6 +438,69 @@ mod strip_tests {
         assert_eq!(r["tracks"][0]["ranges"], json!([]));
         let r = e.execute("edit.strip_silence_preview", &json!({"track": t.0, "start": 0, "end": 144_000, "threshold_db": -12})).unwrap();
         assert_eq!(r["tracks"][0]["ranges"].as_array().map(Vec::len), Some(2));
+    }
+
+    /// As Separate leaves a time- or edit-locked clip whole, so does Strip Silence: it doesn't cut one, nor take one
+    /// away that is silent. The rectangles show such a clip as kept from end to end.
+    #[test]
+    fn a_locked_clip_is_neither_cut_nor_removed() {
+        let locks: [fn(&mut Clip); 2] = [|c| c.edit_locked = true, |c| c.time_locked = true];
+        for (lock, mode) in locks.into_iter().flat_map(|lock| ["strip", "extract", "separate"].map(|mode| (lock, mode))) {
+            let (mut e, t) = tone_gap_tone();
+            let s = e.session_mut();
+            let (silent, free) = (s.new_clip_id(), s.new_clip_id());
+            let clips = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips;
+            let first = clips[0].clone();
+            clips.push(Clip::audio(silent, "silence", first.source().unwrap(), 48_000, 200_000, 48_000));
+            clips.iter_mut().for_each(lock);
+            clips.push(Clip { id: free, start: 300_000, ..first });
+
+            // From inside the first clip on, so it would be cut there too.
+            let r = e.execute("edit.strip_silence_preview", &json!({"track": t.0, "start": 1_000, "end": 500_000})).unwrap();
+            assert_eq!(r["tracks"][0]["ranges"].as_array().unwrap()[..2], [json!([1_000, 144_000]), json!([200_000, 248_000])]);
+            let params = json!({"track": t.0, "start": 1_000, "end": 500_000, "mode": mode, "name": "Hit "});
+            let named = e.execute("edit.strip_silence", &params).unwrap()["named"].clone();
+            let clips = e.session().track(t).unwrap().clips();
+            let after: Vec<_> = clips.iter().map(|c| (c.start, c.end())).collect();
+            assert_eq!(after[..2], [(0, 144_000), (200_000, 248_000)], "{mode}");
+            assert!(after.len() > 2 && !after.contains(&(300_000, 444_000)), "{mode}: the free clip beside them is stripped: {after:?}");
+            let names: Vec<_> = clips[1..].iter().map(|c| c.name.clone()).collect();
+            let numbered = (1..names.len()).map(|n| format!("Hit {n}"));
+            assert_eq!(names, std::iter::once("silence".to_string()).chain(numbered).collect::<Vec<_>>(), "{mode}: only its pieces take the name");
+            assert_eq!(named, names.len() - 1, "{mode}");
+        }
+    }
+
+    /// A clip dropped over a locked one lies on top of it. The silence in the upper clip goes, also where the lower one
+    /// sounds.
+    #[test]
+    fn the_sound_of_a_locked_clip_is_not_taken_for_that_of_a_clip_over_it() {
+        let (mut e, t) = tone_gap_tone();
+        let s = e.session_mut();
+        let id = s.new_clip_id();
+        let clips = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips;
+        let below = Clip::audio(id, "below", clips[0].source().unwrap(), 0, 48_000, 48_000);
+        clips.push(Clip { time_locked: true, ..below });
+        let p = json!({"track": t.0, "start": 0, "end": 144_000, "pad_before_ms": 0, "pad_after_ms": 0});
+        e.execute("edit.strip_silence", &p).unwrap();
+        let mut after: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end(), c.time_locked)).collect();
+        after.sort_unstable();
+        assert_eq!(after, [(0, 48_000, false), (48_000, 96_000, true), (96_000, 144_000, false)]);
+    }
+
+    /// A MIDI clip has no audio, so all of it reads as silence.
+    #[test]
+    fn a_midi_clip_is_left_as_it_is() {
+        // The whole clip, and from inside it on, so it would be cut there too.
+        for (mode, from) in ["strip", "extract", "separate"].into_iter().flat_map(|mode| [(mode, 0), (mode, 48_000)]) {
+            let mut e = crate::demo::demo_engine();
+            let keys = e.session().track_by_name("Keys").unwrap().clone();
+            let clip = &keys.clips()[0];
+            assert!(!clip.is_audio());
+            let p = json!({"track": keys.id.0, "start": clip.start + from, "end": clip.end(), "mode": mode});
+            e.execute("edit.strip_silence", &p).unwrap();
+            assert_eq!(e.session().track(keys.id).unwrap().clips(), keys.clips(), "{mode} from {from}");
+        }
     }
 
     #[test]
