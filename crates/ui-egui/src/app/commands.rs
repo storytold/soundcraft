@@ -97,6 +97,13 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Says where Send To wrote the score: without a `path` it picks the temporary folder itself.
+    fn report_sent_score(&mut self, v: &Value) {
+        if let Some(path) = v["path"].as_str() {
+            self.ui.say(crate::localized_format!("MusicXML saved to {path}", path = path));
+        }
+    }
+
     /// Said aloud too: the groups list that shows the change may be out of view or focus. Names the
     /// mode, not every group: one can be turned on again during a suspension.
     fn announce_group_suspension(&mut self) {
@@ -409,6 +416,7 @@ impl SoundApp {
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
                     "edit.paste" => self.announce_paste(&v),
+                    "file.send_to_sibelius" => self.report_sent_score(&v),
                     "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),
                     "edit.invert_clip_mute" => self.announce_clip_mute_inversion(&v),
                     "track.group_suspend_all" => self.announce_group_suspension(),
