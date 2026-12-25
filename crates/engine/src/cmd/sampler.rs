@@ -586,6 +586,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// An opened backup has no file of its own, but its sampler's audio is still known by its file.
+    #[test]
+    fn a_preset_from_a_backup_keeps_the_file_identity() {
+        let d = dir("preset-backup");
+        let (wav, song) = (d.join("tone.wav"), d.join("Song.scraft"));
+        tone_wav(&wav, 440.0, 44_100, 0.5, 1);
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+        let t = e.session().tracks[0].id;
+        e.execute("mix.sampler_load", &json!({"track": t.0, "path": wav})).unwrap();
+        for _ in 0..2 {
+            e.execute("session.save_as", &json!({"path": song, "replace": true})).unwrap();
+            e.execute("track.new", &json!({})).unwrap();
+        }
+        let mut b = Engine::default();
+        b.execute("session.open", &json!({"path": d.join("Backups/Song backup 1.scraft")})).unwrap();
+        assert!(b.path.is_none());
+        let preset = d.join("seq.json");
+        b.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&preset).unwrap()).unwrap();
+        assert!(saved["sample"].get("file").is_some(), "{saved}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[test]
     fn loads_dropped_bytes_as_one_undo_step() {
         let d = dir("bytes");

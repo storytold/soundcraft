@@ -638,7 +638,11 @@ fn read_file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(
     let audio = s.pool.get(id)?;
     let path = match e.path.as_deref() {
         Some(session) => crate::io::stored_path(&src.path, std::path::Path::new(session)).ok()?,
-        None => Some(std::path::PathBuf::from(&src.path)).filter(|p| p.is_absolute())?,
+        // (a backup has no file to save to, but its audio is in the original's folder)
+        None => match &s.folder {
+            Some(folder) => crate::io::stored_path(&src.path, &folder.join("Session.scraft")).ok()?,
+            None => Some(std::path::PathBuf::from(&src.path)).filter(|p| p.is_absolute())?,
+        },
     };
     let bytes = crate::io::read_file(&path).ok()?;
     let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);

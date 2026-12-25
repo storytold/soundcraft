@@ -257,7 +257,8 @@ pub(crate) fn save_session_copy_to(e: &Engine, file: PathBuf) -> Result<usize> {
 }
 
 /// Open a `.scraft` session and decode its audio files (files that are missing or were cut short are reported,
-/// not fatal).
+/// not fatal). A backup in `Backups/` opens as a session not saved yet: its audio is the original's, and Save asks
+/// where to put it instead of writing into `Backups/`.
 pub fn open_session(e: &mut Engine, path: impl AsRef<Path>) -> Result<Vec<String>> {
     let path = path.as_ref();
     if let Some(opened) = e.open_offered(path) {
@@ -289,6 +290,13 @@ pub(super) fn load_session(
 ) -> Result<LoadedSession> {
     let text = read_session_text(path)?;
     let mut s = Session::from_json(&text).map_err(|err| EngineError::Io(err.to_string()))?;
+    let original = backup_original(path, &s);
+    let links = original.as_deref().unwrap_or(links);
+    let dir = original.as_deref().unwrap_or(path).parent().map(Path::to_path_buf).unwrap_or_default();
+    // A backup's waveforms are the original's: nothing is kept in `Backups/`.
+    if let Some(original) = &original {
+        reader.overviews = reader.overviews.take().and_then(|o| o.beside(original));
+    }
     let mut missing = Vec::new();
     let samples: std::collections::HashSet<_> = s.tracks.iter().flat_map(crate::plugin_sources).collect();
     reader.rate = s.sample_rate.hz();
@@ -309,17 +317,23 @@ pub(super) fn load_session(
     }
     progress.check()?;
     missing.extend(relink_videos_saved_to(&mut s, links, origin));
-    s.folder = Some(path.parent().map(Path::to_path_buf).unwrap_or_default());
-    Ok(LoadedSession { session: s, path: path.to_path_buf(), missing })
+    s.folder = Some(dir);
+    // The name Save suggests, so the backup isn't put over the original without a thought.
+    if original.is_some()
+        && let Some(stem) = path.file_stem().and_then(OsStr::to_str)
+    {
+        s.name = stem.to_owned();
+    }
+    Ok(LoadedSession { session: s, path: path.to_path_buf(), backup: original.is_some(), missing })
 }
 
 /// Make a session [`load_session`] read the open one. Returns the media that couldn't be loaded.
 pub(super) fn install_session(e: &mut Engine, loaded: LoadedSession) -> Vec<String> {
-    let LoadedSession { session, path, missing } = loaded;
+    let LoadedSession { session, path, backup, missing } = loaded;
     e.replace_session(session);
     // Save writes back to `e.path`, which is text: a session at a name that isn't valid Unicode
     // opens as if never saved, rather than saving to a name with replacement characters.
-    e.path = path.to_str().map(str::to_owned);
+    e.path = if backup { None } else { path.to_str().map(str::to_owned) };
     for m in &missing {
         e.message(format!("missing media: {m}"));
     }
@@ -331,6 +345,28 @@ pub(super) fn install_session(e: &mut Engine, loaded: LoadedSession) -> Vec<Stri
 /// after Undo past a Save As the session being saved to can be on another share than `links`.
 pub(crate) fn followed_from<'a>(stored: &str, links: &'a Path, origin: Option<&'a Path>) -> &'a Path {
     origin.filter(|o| Path::new(stored).is_absolute() && stored_path(stored, links).is_err() && stored_path(stored, o).is_ok()).unwrap_or(links)
+}
+
+/// The session file that `s`, read from `path`, is a backup of (`Song.scraft` for
+/// `Backups/Song backup 3.scraft`): a backup is a copy of that file, so its paths mean that file's
+/// folder. A session saved in `Backups/` by hand has the name of its own file and is no backup, and
+/// neither is one renamed there to look like one, with no such original and another name in it.
+pub(crate) fn backup_original(path: &Path, s: &Session) -> Option<PathBuf> {
+    // (as given when the working directory is gone: the names below are all it takes)
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let (stem, ext) = (path.file_stem()?.to_str()?, path.extension()?.to_str()?);
+    // Windows and Mac open a file by its name in any case.
+    let (name, number) = stem.split_at_checked(stem.to_ascii_lowercase().rfind(" backup ")?)?;
+    let number = number.get(" backup ".len()..)?;
+    let folder = path.parent().filter(|f| f.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Backups")))?;
+    // Only the numbers `back_up` gives count, written as it writes them.
+    let numbered = number.parse::<u32>().is_ok_and(|n| (1..=super::BACKUP_RUN_LIMIT).contains(&n) && n.to_string() == number);
+    if !numbered || super::is_named(&path, &s.name) {
+        return None;
+    }
+    let original = folder.with_file_name(format!("{name}.{ext}"));
+    // A backup of a file renamed outside SoundCraft still has the older name in it.
+    (super::is_named(&path, &format!("{} backup {number}", s.name)) || super::is_file(&original)).then_some(original)
 }
 
 /// Decode one source's audio file at the session rate.
@@ -1847,6 +1883,198 @@ mod save_tests {
         assert_eq!(std::fs::read_dir(dir.join("Backups")).unwrap().count(), 10);
         assert_eq!((backup(1), backup(2), backup(11)), (None, Some(versions[1].clone()), Some(versions[10].clone())));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A backup read on a worker thread and handed over is still a backup: Save must not write over it.
+    #[test]
+    fn a_backup_read_ahead_is_not_saved_over() {
+        let dir = Scratch::new("backup-read-ahead");
+        let path = dir.0.join("Song.scraft");
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        e.execute("track.new", &json!({"name": "Later"})).unwrap();
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        let backup = dir.0.join("Backups/Song backup 1.scraft");
+        let kept = std::fs::read(&backup).unwrap();
+
+        let mut b = Engine::default();
+        let read = crate::io::OpenRequest::new(&b, &backup).read(&OpenProgress::default()).unwrap();
+        b.offer_session(read);
+        b.execute("session.open", &json!({"path": backup})).unwrap();
+        assert_eq!(b.session().pool.get(b.session().sources[0].id).unwrap().buffer.channels[0][0], 0.5);
+        b.execute("track.new", &json!({"name": "Mine"})).unwrap();
+        assert!(b.execute("session.save", &json!({})).is_err(), "Save asks for a place");
+        assert_eq!(std::fs::read(&backup).unwrap(), kept);
+    }
+
+    /// The waveforms of a backup's takes are the session's own: loaded from its folder, and none is saved in `Backups/`.
+    #[test]
+    fn a_backup_uses_the_sessions_overviews() {
+        let dir = Scratch::new("backup-overviews");
+        let path = long_takes(&dir, 1, 5 * soundcraft_mix::STREAM_BLOCK);
+        let _threshold = StreamThreshold::set(1 << 10);
+        let mut e = reopen(&path);
+        assert_eq!(loaded(&e), [false]);
+        e.execute("track.new", &json!({"name": "Later"})).unwrap();
+        save_session(&mut e, &path).unwrap();
+        let backups = dir.0.join("Long/Backups");
+        let backup = backups.join("Long backup 1.scraft").to_string_lossy().into_owned();
+        let read = crate::io::OpenRequest::new(&e, &backup).read(&OpenProgress::default()).unwrap();
+        let mut ahead = Engine::default();
+        ahead.offer_session(read);
+        ahead.execute("session.open", &json!({"path": backup})).unwrap();
+        for b in [reopen(&backup), ahead] {
+            assert_eq!(loaded(&b), [true]);
+        }
+        assert_eq!(peak_files(&backups), Vec::<PathBuf>::new());
+    }
+
+    /// Opened where it lies, a backup plays the session's audio. Saving it needs a place of its own:
+    /// nothing is written over it or beside it.
+    #[test]
+    fn a_backup_opens_with_the_sessions_audio_and_is_not_saved_over() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-open-backup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Song.scraft");
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        e.execute("track.new", &json!({"name": "Later"})).unwrap();
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        let backup = dir.join("Backups/Song backup 1.scraft");
+        let kept = std::fs::read(&backup).unwrap();
+        let level = |e: &Engine| e.session().pool.get(e.session().sources[0].id).unwrap().buffer.channels[0][0];
+
+        let mut b = Engine::default();
+        assert!(backup_original(&dir.join("backups/song BACKUP 1.scraft"), e.session()).is_some(), "opened by another case");
+        assert_eq!(open_session(&mut b, &backup).unwrap(), Vec::<String>::new());
+        assert_eq!(level(&b), 0.5);
+        assert!(!b.is_dirty());
+        assert!(b.execute("session.save", &json!({})).is_err(), "Save asks for a place");
+        let own = dir.join("Earlier/Earlier.scraft");
+        b.execute("session.save_as", &json!({"path": own})).unwrap();
+        assert_eq!(level(&reopen(&own.to_string_lossy())), 0.5);
+        assert_eq!(std::fs::read(&backup).unwrap(), kept);
+        assert_eq!(std::fs::read_dir(dir.join("Backups")).unwrap().count(), 1);
+
+        let mut other = Engine::default();
+        let imported = other.execute("file.import_session_data", &json!({"path": backup})).unwrap();
+        assert_eq!(imported["missing"], json!([]), "{imported}");
+
+        // The original renamed outside SoundCraft: its backups have the older name in them.
+        let renamed = dir.join("Backups/Tune backup 1.scraft");
+        std::fs::copy(&backup, &renamed).unwrap();
+        assert!(open_session(&mut Engine::default(), &renamed).is_ok_and(|missing| !missing.is_empty()), "no Tune.scraft: a session of its own");
+        std::fs::copy(&path, dir.join("Tune.scraft")).unwrap();
+        let mut t = Engine::default();
+        assert_eq!(open_session(&mut t, &renamed).unwrap(), Vec::<String>::new());
+        assert!(t.path.is_none());
+
+        // Saved in `Backups/` on purpose, a session has its audio beside it and stays where it is.
+        b.execute("session.save_as", &json!({"path": backup, "replace": true})).unwrap();
+        let mut c = Engine::default();
+        assert_eq!(open_session(&mut c, &backup).unwrap(), Vec::<String>::new());
+        assert!(c.path.is_some());
+
+        // It isn't one of the session's backups either, so later saves don't clear it away.
+        for n in 0..12 {
+            e.execute("track.new", &json!({"name": format!("Edit {n}")})).unwrap();
+            save_session(&mut e, &path.to_string_lossy()).unwrap();
+        }
+        assert!(backup.is_file(), "deleted as an old backup");
+        assert!(!dir.join("Backups/Song backup 2.scraft").exists(), "the session's own old backups still go");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What can't be read may be the user's own session: it stays when old backups are cleared.
+    #[test]
+    fn files_in_backups_that_cannot_be_read_are_kept() {
+        let dir = Scratch::new("backups-unread");
+        let backups = dir.0.join("Backups");
+        let (large, newer) = (backups.join("Song backup 1.scraft"), backups.join("Song backup 2.scraft"));
+        let mut own = Engine::default();
+        for n in 0..60 {
+            own.execute("track.new", &json!({"name": format!("Mine {n}")})).unwrap();
+        }
+        save_session(&mut own, &large.to_string_lossy()).unwrap();
+        std::fs::write(&newer, json!({"format_version": u32::MAX, "name": "Song backup 2"}).to_string()).unwrap();
+        let _limit = crate::io::SessionLimit::set(std::fs::metadata(&large).unwrap().len() - 1);
+
+        let mut e = Engine::default();
+        for n in 0..14 {
+            e.execute("track.new", &json!({"name": format!("Edit {n}")})).unwrap();
+            save_session(&mut e, &dir.0.join("Song.scraft").to_string_lossy()).unwrap();
+        }
+        assert!(!backups.join("Song backup 3.scraft").exists(), "the session's own old backups still go");
+        assert!(large.is_file(), "too large to read");
+        assert!(newer.is_file(), "saved by a newer version");
+    }
+
+    /// The name in a session file can be anything: with a path in it, it is never looked up on the disk.
+    #[test]
+    fn a_session_name_with_a_path_in_it_is_no_file_name() {
+        let dir = Scratch::new("name-with-a-path");
+        let backups = dir.0.join("Backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let file = backups.join("Song backup 1.scraft");
+        std::fs::write(&file, "{}").unwrap();
+        assert!(super::super::is_named(&file, "Song backup 1"));
+        for name in ["../Backups/Song backup 1".to_owned(), backups.join("Song backup 1").to_string_lossy().into_owned()] {
+            assert!(!super::super::is_named(&file, &name), "{name}");
+        }
+    }
+
+    /// The Mac's panels give a name with its accents split, whatever way it is stored: with the original gone, that is
+    /// still a backup's name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_backup_picked_with_split_accents_opens_without_its_original() {
+        let dir = Scratch::new("split-accents");
+        let path = dir.0.join("\u{c9}tude.scraft");
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        e.execute("track.new", &json!({"name": "Later"})).unwrap();
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut b = Engine::default();
+        assert_eq!(open_session(&mut b, dir.0.join("Backups/E\u{301}tude backup 1.scraft")).unwrap(), Vec::<String>::new());
+        assert!(b.path.is_none(), "Save would write over the backup");
+    }
+
+    /// A session saved over a backup keeps the file's old spelling on a Mac, and is no backup all the same.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_own_session_with_split_accents_is_not_pruned() {
+        let dir = Scratch::new("split-accents-own");
+        let path = dir.0.join("\u{c9}tude.scraft");
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        e.execute("track.new", &json!({"name": "Later"})).unwrap();
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        let own = dir.0.join("Backups/E\u{301}tude backup 1.scraft");
+        save_session(&mut with_take(0.25), &own.to_string_lossy()).unwrap();
+        for n in 0..10 {
+            e.execute("track.new", &json!({"name": format!("Edit {n}")})).unwrap();
+            save_session(&mut e, &path.to_string_lossy()).unwrap();
+        }
+        assert!(own.is_file(), "deleted as an old backup");
+    }
+
+    /// An own session saved over a backup by the panel's spelling, opened by the spelling the disk kept.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_own_session_with_split_accents_keeps_its_own_audio() {
+        let dir = Scratch::new("split-accents-disk");
+        let path = dir.0.join("\u{c9}tude.scraft");
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        e.execute("track.new", &json!({"name": "Later"})).unwrap();
+        save_session(&mut e, &path.to_string_lossy()).unwrap();
+        save_session(&mut with_take(0.25), &dir.0.join("Backups/E\u{301}tude backup 1.scraft").to_string_lossy()).unwrap();
+        let on_disk = std::fs::read_dir(dir.0.join("Backups")).unwrap().map(|f| f.unwrap().path()).find(|f| f.is_file()).unwrap();
+        let mut b = Engine::default();
+        let missing = open_session(&mut b, &on_disk).unwrap();
+        let level = b.session().pool.get(b.session().sources[0].id).map(|a| a.buffer.channels[0][0]);
+        assert_eq!((missing, level, b.path.is_some()), (Vec::<String>::new(), Some(0.25), true), "{on_disk:?}");
     }
 
     /// The contents of every backup of `Song.scraft` in `dir` (every file in `Backups/`), sorted.

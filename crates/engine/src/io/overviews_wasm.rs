@@ -14,4 +14,7 @@ impl Overviews {
     pub(crate) fn of_session(_: &Path, _: &Engine) -> Option<Overviews> {
         None
     }
+    pub(crate) fn beside(self, _: &Path) -> Option<Overviews> {
+        None
+    }
 }

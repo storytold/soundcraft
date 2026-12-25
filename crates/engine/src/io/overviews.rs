@@ -105,6 +105,12 @@ impl Overviews {
         Some(Overviews { dir, media: e.media_folders.clone(), cleaned: Arc::default() })
     }
 
+    /// These, for the session file at `session` instead.
+    pub(crate) fn beside(self, session: &Path) -> Option<Overviews> {
+        let dir = std::path::absolute(session).ok()?.parent()?.to_path_buf();
+        Some(Overviews { dir, ..self })
+    }
+
     /// The peak file of the audio file at `audio`. It is named after the audio file's place in
     /// the session's folder, so a session moved or copied with its media keeps its overviews;
     /// for a take elsewhere, after its whole path.
