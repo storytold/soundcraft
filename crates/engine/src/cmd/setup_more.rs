@@ -654,12 +654,17 @@ fn midi_inputs(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// Brings the groups of `other` that still link two or more of the tracks that came along (`here`: the new track of each
-/// donor id). A name or letter a group here already has gives way, as for a duplicate.
-fn import_groups(s: &mut Session, other: &Session, here: &std::collections::BTreeMap<u64, TrackId>) {
+/// donor id, every copy of it when a script picked a track more than once). A name or letter a group here already has
+/// gives way, as for a duplicate.
+fn import_groups(s: &mut Session, other: &Session, came: impl Iterator<Item = (u64, TrackId)>) {
     use super::track::{free_group_letter, groups_suspended, suspended_flag};
+    let mut here: std::collections::BTreeMap<u64, Vec<TrackId>> = Default::default();
+    for (donor, id) in came {
+        here.entry(donor).or_default().push(id);
+    }
     for group in &other.groups {
         let mut members: Vec<TrackId> = Vec::new();
-        for track in group.members.iter().filter_map(|t| here.get(&t.0)) {
+        for track in group.members.iter().filter_map(|t| here.get(&t.0)).flatten() {
             // A damaged file can name a track twice.
             if !members.contains(track) {
                 members.push(*track);
@@ -808,7 +813,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
             tr.mixer.vca = vca.and_then(|v| here.get(&v)).map(|v| v.0);
         }
     }
-    import_groups(s, &other, &here);
+    import_groups(s, &other, links.iter().zip(&out).map(|((donor, ..), id)| (donor.0, *id)));
     s.edit.selected_tracks = out.clone();
     Ok(json!({"tracks": out, "sources": map.len(), "missing": missing}))
 }
@@ -1239,6 +1244,23 @@ mod tests {
         assert!(!e.session().groups[1].active);
         e.execute("track.group_suspend_all", &json!({})).unwrap();
         assert!(e.session().groups.iter().all(|g| g.active));
+    }
+
+    /// A track a script picks twice comes twice, and both copies are in the group.
+    #[test]
+    fn import_session_data_groups_every_copy_of_a_track_picked_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("donor.scraft").to_string_lossy().into_owned();
+        let mut donor = crate::demo::demo_engine();
+        donor.session_mut().groups.clear();
+        donor.execute("track.group", &json!({"name": "Rhythm", "tracks": ["Kick", "Snare"]})).unwrap();
+        crate::io::save_session(&mut donor, &path).unwrap();
+        let mut e = Engine::default();
+        let reply = e.execute("file.import_session_data", &json!({"path": path, "tracks": ["Kick", "Kick", "Snare"]})).unwrap();
+        let came: Vec<TrackId> = serde_json::from_value(reply["tracks"].clone()).unwrap();
+        assert_eq!(came.len(), 3);
+        assert_eq!(e.session().groups.len(), 1);
+        assert_eq!(e.session().groups[0].members, came);
     }
 
     /// #2920: as when that session is opened, also when this one runs at another rate, and again when this one is opened.
