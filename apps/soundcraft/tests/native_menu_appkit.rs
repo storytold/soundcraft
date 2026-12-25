@@ -751,6 +751,19 @@ fn main() {
     assert!(events.is_empty(), "Return in the menu is a click: {events:?}");
     assert_eq!(app.ui.show_transport, transport, "Return on Transport toggled it");
 
+    // Return with ⌘ held chooses the item too, but it is not the item's key (⌘1): a click, not the
+    // press and release of ⌘1 (or of ⌘S, were it another item's letter).
+    dequeue(&key_down("\r", 36, NSEventModifierFlags::Command, false));
+    window.performActionForItemAtIndex(at);
+    let (events, _) = frame(&mut app, &mut menu);
+    assert!(events.is_empty(), "⌘Return in the menu is a click: {events:?}");
+    assert_eq!(app.ui.show_transport, !transport, "⌘Return on Transport toggled it once");
+    dequeue(&key_down("\r", 36, NSEventModifierFlags::Control, false));
+    window.performActionForItemAtIndex(at);
+    let (events, _) = frame(&mut app, &mut menu);
+    assert!(events.is_empty(), "⌃Return in the menu is a click: {events:?}");
+    assert_eq!(app.ui.show_transport, transport, "⌃Return on Transport toggled it once");
+
     changed_shortcuts(&nsapp, &mut app, &mut menu, &frame);
     clip_keys(&nsapp, &mut app, &mut menu, &edit, &frame);
     text_field_keys(&nsapp, &ctx, &mut app, &mut menu, &edit);

@@ -53,24 +53,28 @@ pub fn menu_key_equivalent(shortcut: &str) -> Option<(Modifiers, Key)> {
     parse(shortcut).filter(|(m, _)| m.command || m.ctrl)
 }
 
-/// Whether a text field moves or deletes with `key` (arrows, Home, End, Page Up and Down,
-/// Backspace, Delete), which it also does with ⌘ or ⌃ held (⌘⇧→ selects to the end of the row). The
-/// menu bar keeps an item with such a key equivalent enabled while a text field has the keyboard,
-/// so that AppKit doesn't take the key from the field.
-pub fn text_navigation_key(key: Key) -> bool {
-    matches!(
-        key,
+/// Whether a text field moves or deletes with this chord: `key` is an arrow, Home, End, Page Up or
+/// Down, Backspace or Delete, which it also does with ⌘ or ⌃ held (⌘⇧→ selects to the end of the
+/// row); or ⌃ is held with a letter that moves (P, N, B, F, A, E, when Shift is not held) or deletes
+/// (H, K, U, W), as egui's text fields do on macOS. The menu bar keeps an item with such a key
+/// equivalent enabled while a text field has the keyboard, so that AppKit doesn't take the key from
+/// the field.
+pub fn text_navigation_chord(key: Key, modifiers: Modifiers) -> bool {
+    match key {
         Key::ArrowUp
-            | Key::ArrowDown
-            | Key::ArrowLeft
-            | Key::ArrowRight
-            | Key::Home
-            | Key::End
-            | Key::PageUp
-            | Key::PageDown
-            | Key::Backspace
-            | Key::Delete
-    )
+        | Key::ArrowDown
+        | Key::ArrowLeft
+        | Key::ArrowRight
+        | Key::Home
+        | Key::End
+        | Key::PageUp
+        | Key::PageDown
+        | Key::Backspace
+        | Key::Delete => true,
+        Key::P | Key::N | Key::B | Key::F | Key::A | Key::E => modifiers.ctrl && !modifiers.shift,
+        Key::H | Key::K | Key::U | Key::W => modifiers.ctrl,
+        _ => false,
+    }
 }
 
 /// The input the window would have given egui for the key-down that a menu key equivalent took
@@ -1259,6 +1263,30 @@ fn notes_take_clipboard(app: &SoundApp, key: Key, m: Modifiers, windows: bool, m
         }
 }
 
+/// Whether the MIDI editor, drawn now, can take this chord for its notes, wherever the pointer is: copy and
+/// cut (⌘C, ⌘X) and duplicate and join (⌘D, ⌘H) with notes selected, paste (⌘V) with notes copied, split (⌘E)
+/// with notes selected. The pointer decides only what the key does once it arrives ([`roll_pointer_decides`]),
+/// so it is left out here: the macOS menu bar reads this a few times a second, and the key can come before
+/// the next time. The menu bar keeps an item with such a key equivalent enabled, as AppKit would otherwise
+/// take the key of a disabled item and no window would see it. The session's own check for that item (a
+/// clip on the clipboard, an edit selection) knows nothing about the notes.
+pub fn midi_editor_takes_chord(app: &SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool {
+    midi_editor_drawn(app)
+        && match key {
+            Key::C | Key::X => {
+                note_clipboard_chord(key, mods, false, mac).is_some()
+                    && !app.midi.selected.is_empty()
+                    && crate::panels::midi_editor::target_clip(app).is_some()
+            }
+            Key::V => note_clipboard_chord(key, mods, false, mac) == Some(Clip::Paste) && !app.engine.note_clipboard.is_empty(),
+            Key::D | Key::H => {
+                mods_match(Modifiers::COMMAND, mods, mac) && !app.midi.selected.is_empty() && crate::panels::midi_editor::target_clip(app).is_some()
+            }
+            Key::E => mods_match(Modifiers::COMMAND, mods, mac) && !app.midi.selected.is_empty(),
+            _ => false,
+        }
+}
+
 /// Whether the pointer is on the piano roll itself, not the keys, header or velocity lane.
 fn roll_has_pointer(app: &SoundApp) -> bool {
     piano_roll_has_pointer(app)
@@ -1665,13 +1693,28 @@ mod tests {
 
     #[test]
     fn text_navigation_keys_are_the_ones_a_field_moves_and_deletes_with() {
-        use super::text_navigation_key;
+        use super::text_navigation_chord;
+        let cmd_shift = MAC_CMD | Modifiers::SHIFT;
         for k in [Key::ArrowRight, Key::ArrowUp, Key::Home, Key::End, Key::PageDown, Key::Backspace, Key::Delete] {
-            assert!(text_navigation_key(k), "{k:?}");
+            assert!(text_navigation_chord(k, MAC_CMD), "{k:?}");
+            assert!(text_navigation_chord(k, cmd_shift), "{k:?}");
         }
         for k in [Key::C, Key::Z, Key::Enter, Key::Tab, Key::Space, Key::OpenBracket] {
-            assert!(!text_navigation_key(k), "{k:?}");
+            assert!(!text_navigation_chord(k, MAC_CMD), "{k:?}");
+            assert!(!text_navigation_chord(k, Modifiers::CTRL), "{k:?}");
         }
+        // ⌃ with a letter: egui's text fields move with ⌃P, N, B, F, A and E (not with Shift), and
+        // delete with ⌃H, K, U and W, also with ⌘ held.
+        let cmd_ctrl = MAC_CMD | Modifiers::CTRL;
+        for k in [Key::P, Key::N, Key::B, Key::F, Key::A, Key::E, Key::H, Key::K, Key::U, Key::W] {
+            assert!(text_navigation_chord(k, Modifiers::CTRL), "{k:?}");
+            assert!(text_navigation_chord(k, cmd_ctrl), "{k:?}");
+            assert!(!text_navigation_chord(k, MAC_CMD), "{k:?} without ⌃");
+        }
+        for k in [Key::P, Key::N, Key::B, Key::F, Key::A, Key::E] {
+            assert!(!text_navigation_chord(k, Modifiers::CTRL | Modifiers::SHIFT), "{k:?} with Shift");
+        }
+        assert!(text_navigation_chord(Key::W, Modifiers::CTRL | Modifiers::SHIFT));
     }
 
     #[test]
@@ -1897,6 +1940,43 @@ mod tests {
         assert_eq!(app.presses_after_panels.len(), 1, "another viewport's own press does not wait");
         viewport_pass(&ctx, egui::ViewportId::ROOT, Vec::new(), |ctx| super::run_after_panels(&mut app, ctx));
         assert!(app.presses_after_panels.is_empty(), "the main window's press ran after its panels");
+    }
+
+    /// The MIDI editor's keys count wherever the pointer is, and only while the editor is drawn and has
+    /// notes for them: the macOS menu bar keeps their items enabled by this.
+    #[test]
+    fn the_midi_editor_takes_the_chords_of_its_notes_wherever_the_pointer_is() {
+        use super::midi_editor_takes_chord;
+        let ctx = egui::Context::default();
+        let mut app = app_with_selection();
+        app.docking_context = Some(ctx.clone());
+        let body = egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(100.0, 100.0));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
+        let split = |app: &crate::SoundApp| midi_editor_takes_chord(app, Key::E, MAC_CMD, true);
+        let paste = |app: &crate::SoundApp| midi_editor_takes_chord(app, Key::V, MAC_CMD, true);
+
+        app.ui.show_midi_editor = false;
+        app.midi.selected = vec![0];
+        assert!(!split(&app), "the editor is not open");
+        app.ui.show_midi_editor = true;
+        assert!(split(&app), "⌘E with notes selected, the pointer nowhere");
+        assert!(!midi_editor_takes_chord(&app, Key::E, Modifiers::NONE, true), "a bare E is no chord of the menu");
+        assert!(!midi_editor_takes_chord(&app, Key::S, MAC_CMD, true), "⌘S is not a note key");
+        app.midi.selected.clear();
+        assert!(!split(&app), "nothing selected");
+
+        assert!(!paste(&app), "no notes copied");
+        app.engine.note_clipboard.notes.push(soundcraft_midi::Note {
+            pitch: 60,
+            velocity: 100,
+            release_velocity: 64,
+            channel: 0,
+            start: 0,
+            length: 480,
+        });
+        assert!(paste(&app), "⌘V with notes copied, the pointer nowhere");
+        let cmd_ctrl = Modifiers { ctrl: true, ..MAC_CMD };
+        assert!(!midi_editor_takes_chord(&app, Key::V, cmd_ctrl, true), "⌘⌃V is not Paste");
     }
 
     #[test]

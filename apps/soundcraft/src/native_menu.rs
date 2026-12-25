@@ -13,7 +13,10 @@
 //! one, by key or by click, gives the field its input rather than running the session's command.
 //! The items whose key is one a field moves or deletes with (⌘⇧→ selects to the end of the row)
 //! stay enabled too, so the field gets that key; a click on one still leaves the command to the
-//! session. Copy also copies selected label text when the session has nothing to copy.
+//! session. The items whose key the MIDI editor takes for its notes ([`shortcuts::midi_editor_takes_chord`]:
+//! ⌘C, ⌘X, ⌘V, ⌘D, ⌘E, ⌘H) stay enabled while it has notes for them, so that egui gets the key; a click on
+//! one still runs the session's command only when its own check passes. Copy also copies selected label
+//! text when the session has nothing to copy.
 //!
 //! Its unit tests are in `native_menu_tests.rs`: `tests/native_menu_appkit.rs` builds this file
 //! without libtest's harness, where test helpers here would be dead code.
@@ -68,10 +71,10 @@ fn key_equivalent(shortcuts: &keymap::Rebinds, command: Option<&str>) -> Option<
     Some((shortcuts::menu_key_equivalent(&shortcut)?, shortcut.parse().ok()?))
 }
 
-/// Whether a text field does something of its own with this key: one it moves or deletes with, or one
+/// Whether a text field does something of its own with this chord: one it moves or deletes with, or one
 /// of [`TEXT_EDIT`]'s, whichever command a person gave it to.
 fn field_key(chord: (egui::Modifiers, egui::Key)) -> bool {
-    shortcuts::text_navigation_key(chord.1) || TEXT_EDIT.iter().any(|c| text_edit_key(c) == Some(chord))
+    shortcuts::text_navigation_chord(chord.1, chord.0) || TEXT_EDIT.iter().any(|c| text_edit_key(c) == Some(chord))
 }
 
 /// The key a text field knows a command of [`TEXT_EDIT`] by: its default, also when the command has
@@ -81,10 +84,22 @@ fn text_edit_key(command: &str) -> Option<(egui::Modifiers, egui::Key)> {
 }
 
 /// An item AppKit chose, read from its current event while it calls the handler: a key-down
-/// (`Some` modifiers held, and whether it is an auto-repeat) or a click.
+/// (`Some` modifiers held, whether it is an auto-repeat, and the key if it is one that chooses the
+/// highlighted item of the open menu, see [`choosing_key`]) or a click.
 struct Chosen {
     id: MenuId,
-    key_down: Option<(egui::Modifiers, bool)>,
+    key_down: Option<(egui::Modifiers, bool, Option<egui::Key>)>,
+}
+
+/// The key a key-down with these characters (ignoring modifiers) is, when it is one that chooses the
+/// highlighted item of an open menu: Return, Enter or Space. With ⌘ or ⌃ held it can still be
+/// chosen that way, and is then not the key equivalent of the item it chose.
+pub(crate) fn choosing_key(chars: &str) -> Option<egui::Key> {
+    match chars {
+        "\r" | "\u{3}" => Some(egui::Key::Enter),
+        " " => Some(egui::Key::Space),
+        _ => None,
+    }
 }
 
 /// One of `menus::dynamic::SUBMENUS` (Open Recent, Instrument): its Cocoa submenu, rebuilt
@@ -272,7 +287,8 @@ impl NativeMenu {
                     mac_cmd: cmd,
                     command: cmd,
                 };
-                (modifiers, e.isARepeat())
+                let chars = e.charactersIgnoringModifiers().map(|chars| chars.to_string()).unwrap_or_default();
+                (modifiers, e.isARepeat(), choosing_key(&chars))
             });
             if tx.send(Chosen { id: event.id, key_down }).is_ok() {
                 ctx.request_repaint();
@@ -328,11 +344,14 @@ impl NativeMenu {
             // leaves the session's command to `process`, which finds it disabled.
             let for_field = self.text_focused && entry.is_some_and(|e| e.field_key);
             match (chosen.key_down, key, text_key) {
-                // Every key equivalent has ⌘ or ⌃; a key-down without them is Return or Space in
-                // the open menu, which is a click. An auto-repeat goes on only to a
-                // text field, as without the menu bar: of the session's commands only the zooms
-                // repeat, and they have no item.
-                (Some((modifiers, repeat)), Some(key), _) if modifiers.command || modifiers.ctrl => {
+                // Every key equivalent has ⌘ or ⌃, and is the key of its item: a key-down without
+                // them is Return or Space in the open menu, and so is one with them held when
+                // the key is not the item's (⌘Return on an item of another key), which are clicks.
+                // An auto-repeat goes on only to a text field, as without the menu bar: of the
+                // session's commands only the zooms repeat, and they have no item.
+                (Some((modifiers, repeat, typed)), Some(key), _)
+                    if (modifiers.command || modifiers.ctrl) && typed.is_none_or(|typed| typed == key) =>
+                {
                     if !repeat || in_field || for_field {
                         self.keys.push((key, modifiers));
                     }
@@ -430,6 +449,9 @@ impl NativeMenu {
             // A focused text field undoes, cuts, copies, pastes and selects its own text, and moves
             // and deletes with ⌘ or ⌃ held: those items stay enabled, or AppKit would take the key.
             enabled |= text_focused && (entry.command.as_deref().is_some_and(|c| TEXT_EDIT.contains(&c)) || entry.field_key);
+            // The MIDI editor takes ⌘C, ⌘X, ⌘V, ⌘D, ⌘E and ⌘H for its notes, whatever the session's check
+            // for the item says (Paste looks at the clips on the clipboard, not at copied notes).
+            enabled |= entry.chord.is_some_and(|(modifiers, key)| shortcuts::midi_editor_takes_chord(app, key, modifiers, true));
             // Keyboard Shortcuts takes any key as a new shortcut, also that of an item disabled now.
             enabled |= app.ui.show_shortcuts && entry.chord.is_some();
             // (a click on it is ⌘C, so not once a person gave that to another command)

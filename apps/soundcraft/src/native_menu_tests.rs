@@ -134,3 +134,16 @@ fn key_equivalents_go_to_the_main_window_when_it_has_the_keyboard() {
     others.raw_input(&egui::Context::default(), &mut focused);
     assert!(focused.events.is_empty());
 }
+
+/// The keys that choose the highlighted item of an open menu are not the key of the item they choose,
+/// whatever modifiers are held with them; any other key is left to AppKit's match of the item's own.
+#[test]
+fn return_enter_and_space_are_the_keys_that_choose_an_open_menu_item() {
+    use crate::native_menu::choosing_key;
+    assert_eq!(choosing_key("\r"), Some(egui::Key::Enter));
+    assert_eq!(choosing_key("\u{3}"), Some(egui::Key::Enter));
+    assert_eq!(choosing_key(" "), Some(egui::Key::Space));
+    for chars in ["s", "1", "=", "\u{f703}", "\t", ""] {
+        assert_eq!(choosing_key(chars), None, "{chars:?}");
+    }
+}
