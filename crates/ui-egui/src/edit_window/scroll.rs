@@ -146,7 +146,9 @@ pub(super) fn hscrollbar(app: &mut SoundApp, ui: &mut Ui, sb: Rect, tl: Rect) {
     let frac = (vis / total).clamp(0.02, 1.0) as f32;
     let off = (s.edit.zoom.scroll as f64 / total).clamp(0.0, 1.0) as f32;
     let thumb = Rect::from_min_size(pos2(sb.min.x + sb.width() * off, sb.min.y + 3.0), vec2((sb.width() * frac).max(24.0), sb.height() - 6.0));
-    let resp = ui.interact(sb, ui.scope_id().with("hscroll"), Sense::drag());
+    // The pointer only: a key did nothing on it, so Tab goes past it, as past the vertical one.
+    let resp = ui.interact(sb, ui.scope_id().with("hscroll"), Sense::DRAG);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ScrollBar, true, crate::localization::text("Scroll the timeline")));
     ui.painter().rect_filled(thumb, 3.0, t.scroll_thumb(t.panel_bg, resp.hovered() || resp.dragged()));
     if resp.dragged() {
         let dx = resp.drag_delta().x / sb.width();

@@ -263,18 +263,21 @@ fn playlist_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, hea
     ui.painter().rect_filled(pl_r, 1.5, shade(head_bg, if presp.hovered() { -0.2 } else { -0.35 }));
     arrow(ui.painter(), pos2(pl_r.center().x, pl_r.min.y + 5.75), true, t.text);
     egui::Popup::menu(&presp.on_hover_text(crate::localization::text("Playlists"))).show(|ui| {
-        if ui.button(crate::localization::text("New...")).clicked() {
+        // Greyed out while a pass makes them wait for the take, as in the Track menu.
+        let free = |app: &SoundApp, cmd: &str| !app.engine.blocked_while_recording(cmd);
+        if ui.add_enabled(free(app, "track.playlist_new"), egui::Button::new(crate::localization::text("New..."))).clicked() {
             let _ = app.run("track.playlist_new", json!({"track": id.0}));
         }
-        if ui.button(crate::localization::text("Duplicate...")).clicked() {
+        if ui.add_enabled(free(app, "track.playlist_duplicate"), egui::Button::new(crate::localization::text("Duplicate..."))).clicked() {
             let _ = app.run("track.playlist_duplicate", json!({"track": id.0}));
         }
         if ui.button(crate::localization::text("Delete Unused...")).clicked() && !app.dialogs.open_delete_playlists(&app.engine, &[id]) {
             crate::dialogs::delete_playlists::say_none(app);
         }
         ui.separator();
+        let select = free(app, "track.playlist_select");
         for (i, p) in track.playlists.iter().enumerate() {
-            if ui.selectable_label(i == track.active_playlist, &p.name).clicked() {
+            if ui.add_enabled(select, egui::Button::selectable(i == track.active_playlist, &p.name)).clicked() {
                 let _ = app.run("track.playlist_select", json!({"track": id.0, "index": i}));
             }
         }
@@ -424,15 +427,17 @@ fn voice_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, inset: 
             _ => t.text_dim,
         };
         let mode_name = crate::localized_format!("Automation mode for {}", track.name);
-        let aresp = header_selector(
-            ui,
-            at(63.0, 57.0, 59.0, 17.0),
-            ui.scope_id().with(("auto_mode", id.0)),
-            crate::localization::text(mode.label()),
-            col,
-            true,
-            &mode_name,
-        );
+        let shown = crate::localization::text(mode.label());
+        let key = at(63.0, 57.0, 59.0, 17.0);
+        let aresp = header_selector_frame(ui, key, ui.scope_id().with(("auto_mode", id.0)), shown, true, &mode_name);
+        if mode == soundcraft_model::AutomationMode::TouchLatch {
+            // Too long for the key: the Mix window's short form, with the whole name on hover and
+            // for screen readers.
+            header_selector_text(ui, key, crate::localization::text("t/l"), col, true);
+            aresp.clone().on_hover_text(shown);
+        } else {
+            header_selector_text(ui, key, shown, col, true);
+        }
         egui::Popup::menu(&aresp).show(|ui| {
             for m in soundcraft_model::AutomationMode::ALL {
                 if ui.selectable_label(m == mode, crate::localization::text(m.label())).clicked() {
@@ -627,9 +632,14 @@ pub(crate) fn arrow(p: &egui::Painter, c: Pos2, down: bool, color: Color32) {
 /// "Automation mode"), not the short text painted inside the slot.
 pub(super) fn header_selector(ui: &Ui, r: Rect, id: egui::Id, text: &str, color: Color32, menu: bool, name: &str) -> egui::Response {
     let resp = header_selector_frame(ui, r, id, text, menu, name);
+    header_selector_text(ui, r, text, color, menu);
+    resp
+}
+
+/// The value of a header selector, centred beside its arrow.
+fn header_selector_text(ui: &Ui, r: Rect, text: &str, color: Color32, menu: bool) {
     let tr = if menu { r.with_max_x(r.max.x - 7.0) } else { r };
     ui.painter().with_clip_rect(tr.shrink(1.0)).text(tr.center(), Align2::CENTER_CENTER, text, bold(10.0), color);
-    resp
 }
 
 /// Register and draw the selector itself, so compact I/O can fit its own label.
@@ -1009,7 +1019,7 @@ fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
         well,
         readout_id,
         crate::mix_window::Readout {
-            name: &format!("{} volume", track.name),
+            name: &crate::localized_format!("{} volume", track.name),
             display: &crate::widgets::db_text(db),
             edit_initial: &format!("{db:.1}"),
             parse: crate::mix_window::parse_db,
