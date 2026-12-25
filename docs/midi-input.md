@@ -97,6 +97,14 @@ this. An audio callback that runs late takes what arrived meanwhile as that much
 place it up to its lateness early, but never before what was played ahead of it: the take keeps the
 order things were played in.
 
+While the pass records, each of those tracks shows a record clip that grows with the playhead,
+with the notes played so far drawn in it as the take will hold them; a key still held reaches the
+playhead. In Loop Record, or when recording starts while a loop plays, the clip runs from where
+recording started (or from the start of the loop after a pre-roll) to the playhead in the first
+round and covers the whole loop once it has gone round, with the notes of every round. With Input
+Quantize on, the notes show where they were played and go to the grid when the pass ends. In Blocks view the clip is drawn without its notes, as other
+clips are there; another track view shows them. Nothing is in the session until the pass stops.
+
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
 recordings. Choose **All** to record every recordable kind, **Only** to record only the checked
 kinds, or **All Except** to record every recordable kind except those checked. The choice is saved

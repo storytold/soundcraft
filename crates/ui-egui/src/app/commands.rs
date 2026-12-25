@@ -38,6 +38,15 @@ impl SoundApp {
         }
     }
 
+    fn announce_block_trim(&mut self, v: &Value) {
+        self.ui.status = match v["trimmed"].as_u64().unwrap_or(0) {
+            0 => return,
+            1 => crate::localized_format!("Trimmed 1 clip"),
+            n => crate::localized_format!("Trimmed {n} clips", n = n),
+        };
+        self.ui.announce_status();
+    }
+
     /// Keeps the Fretboard's fingerings in step with a note command that succeeded: an added note
     /// moves the stored fingerings of the same-pitch notes it sorts ahead of, and a fret write then
     /// remembers its string for every caller, panel or automation alike (the parameter counts
@@ -214,9 +223,15 @@ impl SoundApp {
         // its editor that the next poll would have stored, then its state. A plugin whose
         // state can't be read now would carry older settings, so it isn't moved; nor is one
         // dropped on it, as Undo would bring it back with those older settings.
+        let before = if widens || id.ends_with(".insert_transfer") {
+            self.plugin_states_in(&self.engine.plugin_slots_moved(id, params))
+        } else {
+            Default::default()
+        };
         self.editor_poll_due = true;
         self.apply_editor_edits();
         let failed = self.capture_plugin_states_checked();
+        self.keep_replaced_states(before);
         if self.engine.plugin_slots_moved(id, params).iter().any(|k| failed.contains(k)) {
             let why = if widens {
                 "couldn't read the current settings of the track's plugins, so nothing was inserted"
@@ -264,6 +279,30 @@ impl SoundApp {
         result
     }
 
+    /// Stores the live state of the plugins the command `id` copies, replaces, removes or makes again: a copy is made
+    /// from the stored state, and Undo brings a plugin back with it. Refuses a width change whose plugins' state can't
+    /// be read or stored, as those made for the new width would go back to older settings.
+    fn store_taken_plugin_states(&mut self, id: &str, params: &Value) -> Result<(), String> {
+        // An edit made in a plugin's editor that the next poll would commit becomes the newest step, which is the one
+        // Undo takes back: settle it before the slots are chosen, or they would be those of another step.
+        if id == "edit.undo" {
+            self.editor_poll_due = true;
+            self.apply_editor_edits();
+        }
+        let slots = self.engine.plugin_slots_taken(id, params);
+        let rewidens = matches!(id, "track.change_width" | "setup.main_format");
+        let before = if rewidens { self.plugin_states_in(&slots) } else { Default::default() };
+        let unstored = self.capture_plugin_states_of(&slots, rewidens);
+        // Also when the change is refused below: what was stored is then what the next try finds.
+        self.keep_replaced_states(before);
+        if rewidens && !unstored.is_empty() {
+            let why = "couldn't store the plugins' current settings, so the width wasn't changed";
+            self.ui.say(crate::localization::text(why).to_string());
+            return Err(why.to_string());
+        }
+        Ok(())
+    }
+
     fn run_following(&mut self, id: &str, mut params: Value, follow_notes: bool) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
         // Every direct control command takes this path. Do not let one adopt media or open
@@ -309,10 +348,7 @@ impl SoundApp {
             self.apply_editor_edits();
             unread = self.capture_plugin_states_checked();
         } else {
-            // A copy is made from the stored state, and Undo brings a replaced or removed plugin
-            // back with it.
-            let slots = self.engine.plugin_slots_taken(id, &params);
-            self.capture_plugin_states_of(&slots);
+            self.store_taken_plugin_states(id, &params)?;
         }
         let mut params = params;
         if id == "view.zoom_toggle" {
@@ -426,7 +462,8 @@ impl SoundApp {
                 bounce::explain_what_is_missing(self, &v);
                 self.report_settings_not_saved(id, &unread, &mut v);
                 match id {
-                    "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
+                    "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" | "edit.move_block" => self.announce_clip_move(&v),
+                    "edit.trim_block" => self.announce_block_trim(&v),
                     "edit.paste" => self.announce_paste(&v),
                     "file.send_to_sibelius" => self.report_sent_score(&v),
                     "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),

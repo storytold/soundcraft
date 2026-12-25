@@ -1,7 +1,7 @@
-//! The one-value dialogs: Repeat, Shift, Transpose and Quantize strength (`Dialog::Number`), Tempo Change and Fades,
-//! drawn by craft-ui's shared parameter dialog (`ParamDialog`). The dialog's values stay in [`Dialog`]; each pass
-//! shows them as the form's fields and writes the edits back, so automation, the tests and the rest of `dialogs`
-//! read them as before.
+//! The one-value dialogs: Repeat, Shift, Transpose and Quantize strength (`Dialog::Number`), Tempo Change, Fades and
+//! Elastic Properties, drawn by craft-ui's shared parameter dialog (`ParamDialog`). The dialog's values stay in
+//! [`Dialog`]; each pass shows them as the form's fields and writes the edits back, so automation, the tests and the
+//! rest of `dialogs` read them as before.
 
 use super::Dialog;
 use craft_ui::contract::Bind;
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 /// Whether `d` is drawn here rather than in `dialogs::show`'s own window.
 pub(super) fn handles(d: &Dialog) -> bool {
-    matches!(d, Dialog::Number { .. } | Dialog::TempoChange { .. } | Dialog::Fades { .. })
+    matches!(d, Dialog::Number { .. } | Dialog::TempoChange { .. } | Dialog::Fades { .. } | Dialog::Elastic { .. })
 }
 
 /// What one pass of a form came to.
@@ -28,6 +28,7 @@ fn command(d: &Dialog) -> &str {
     match d {
         Dialog::Number { cmd, .. } => cmd,
         Dialog::TempoChange { .. } => "event.tempo",
+        Dialog::Elastic { .. } => "clip.elastic_properties",
         _ => "edit.fades_create",
     }
 }
@@ -61,6 +62,18 @@ fn params(d: &Dialog, reader: &craft_behavior::Reader) -> Vec<Param> {
             let options = soundcraft_model::FadeShape::ALL.iter().map(|s| (s.label().to_lowercase(), text(s.label()).into())).collect();
             vec![Param::new("shape", text("Shape"), ParamKind::radio(options, Some(shape.clone())))]
         }
+        // The range `clip.elastic_properties` keeps its ratio in, with the decimals a frame rate change needs (25/24).
+        Dialog::Elastic { ratio, opened, .. } => {
+            let kind = ParamKind::number(Some(0.05), Some(20.0), ratio.unwrap_or(1.0), 0.01, 6);
+            let mut rows = vec![
+                Param::new("ratio", text("Stretch ratio"), kind).codec(absolute(6)),
+                Param::content_line("direction", text("A larger ratio is longer and slower: 2 takes twice as long, 0.5 half as long.")),
+            ];
+            if opened.is_none() {
+                rows.push(Param::content_line("differ", text("The selected clips have different ratios. They keep them unless you enter one.")));
+            }
+            rows
+        }
         _ => Vec::new(),
     }
 }
@@ -71,6 +84,13 @@ fn fields(d: &Dialog) -> DialogFields {
         Dialog::Number { value, .. } => DialogFields::from_pairs([("value", FieldValue::Number(*value))]),
         Dialog::TempoChange { bpm, .. } => DialogFields::from_pairs([("bpm", FieldValue::Number(*bpm))]),
         Dialog::Fades { shape } => DialogFields::from_pairs([("shape", FieldValue::Text(shape.clone()))]),
+        Dialog::Elastic { ratio: Some(ratio), .. } => DialogFields::from_pairs([("ratio", FieldValue::Number(*ratio))]),
+        // Clips that differ: the field is blank until a ratio is typed.
+        Dialog::Elastic { ratio: None, .. } => {
+            let mut fields = DialogFields::new();
+            fields.set_mixed("ratio");
+            fields
+        }
         _ => DialogFields::new(),
     }
 }
@@ -85,16 +105,31 @@ fn store(d: &mut Dialog, fields: &DialogFields) {
                 *shape = s.to_owned();
             }
         }
+        Dialog::Elastic { ratio, .. } => *ratio = fields.number("ratio"),
         _ => {}
     }
 }
 
-/// The command OK runs with the values `d` holds, as the dialog ran it before it was a shared form.
+/// Why the command turned down the value `d` shows, by the key of its row. OK waits until that value is edited.
+fn refusals(d: &Dialog) -> Vec<(String, craft_ui::runtime::env::Label)> {
+    match d {
+        Dialog::Elastic { ratio: Some(ratio), refused: Some((at, why)), .. } if ratio == at => vec![("ratio".into(), why.clone().into())],
+        _ => Vec::new(),
+    }
+}
+
+/// The command OK runs with the values `d` holds, as the dialog ran it before it was a shared form. None when there is
+/// nothing to run.
 fn action(d: &Dialog) -> Option<(String, Value)> {
     match d {
         Dialog::Number { cmd, key, value, .. } => Some((cmd.clone(), super::number_params(cmd, key, *value))),
         Dialog::TempoChange { at, bpm } => Some(super::tempo_change_action(*at, *bpm)),
         Dialog::Fades { shape } => Some(("edit.fades_create".into(), json!({"shape": shape}))),
+        // The ratio it opened with, also typed again as the field shows it (six decimals), runs nothing: a warped clip
+        // isn't rendered again, and clips that differ stay so.
+        Dialog::Elastic { clips, ratio: Some(ratio), opened, .. } if opened.is_none_or(|was| (was - ratio).abs() >= 5e-7) => {
+            Some(("clip.elastic_properties".into(), json!({"clips": clips, "ratio": ratio})))
+        }
         _ => None,
     }
 }
@@ -109,6 +144,7 @@ pub(super) fn show(ui: &mut egui::Ui, d: &mut Dialog, title: &str) -> Outcome {
         .values(Bind::bound(&mut values))
         .opened(Bind::bound(&mut open))
         .radios(RadioLayout::Column)
+        .field_refusals(refusals(d))
         // SoundCraft's own words, so the footer follows its interface language rather than craft-ui's catalog.
         .ok_label(crate::localization::text("OK").to_owned().into())
         .cancel_label(crate::localization::text("Cancel").to_owned().into())
