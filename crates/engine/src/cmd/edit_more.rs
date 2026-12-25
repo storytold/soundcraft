@@ -897,28 +897,51 @@ fn coalesce_volume_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clips": n}))
 }
 
+/// How many stretches a crossfade is cut into where a gain line makes the blend between the two clips' levels a curve.
+const CROSSFADE_STEPS: Samples = 16;
+
 fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.automation_coalesce_clip_gain_to_volume", p)?;
     let s = e.session_mut();
     let mut n = 0;
     for t in &tracks {
         let Some(tr) = s.track_mut(*t) else { continue };
-        let clips: Vec<Clip> = tr.clips().iter().filter(|c| c.is_audio() && (c.gain_db != 0.0 || !c.gain_env.is_empty())).cloned().collect();
+        // Every audio clip anchors the lane at its own level, so unity clips outside the
+        // boosted ones don't inherit the value the lane holds before/after its end points.
+        let audio: Vec<Clip> = tr.clips().iter().filter(|c| c.is_audio()).cloned().collect();
+        let clips: Vec<Clip> = audio.iter().filter(|c| c.gain_db != 0.0 || !c.gain_env.is_empty()).cloned().collect();
         if clips.is_empty() {
             continue;
         }
         let lane = tr.lane(&AutoParam::Volume).cloned();
         let fader = tr.mixer.volume_db;
         let mut times: Vec<Samples> = lane.as_ref().map(|l| l.points.iter().map(|pt| pt.at).collect()).unwrap_or_default();
-        for c in &clips {
-            times.push(c.start);
-            times.push(c.end() - 1);
+        for c in &audio {
+            times.extend([c.start, c.end() - 1]);
+            // Where another clip goes on past one of its ends, that one's level is needed there too.
+            times.extend([c.start - 1, c.end()].into_iter().filter(|&at| audio.iter().any(|o| o.range().contains(at))));
             // Not the points a start trim has hidden: they lie before the clip.
             times.extend(c.gain_env.iter().filter(|x| x.0 >= 0).map(|x| c.start + x.0));
+            // With a gain line in either clip of a crossfade the blend between the two levels is a curve, not a straight
+            // line: sample the overlap in between, so the volume line follows it.
+            for o in audio.iter().filter(|o| o.start > c.start && o.start < c.end() && o.end() > c.end()) {
+                if !c.gain_env.is_empty() || !o.gain_env.is_empty() {
+                    let len = c.end() - o.start;
+                    times.extend((1..CROSSFADE_STEPS).map(|k| o.start + len * k / CROSSFADE_STEPS));
+                }
+            }
         }
         times.sort_unstable();
         times.dedup();
-        let gain_at = |at: Samples| clips.iter().find(|c| c.range().contains(at)).map_or(0.0, |c| clip_db(c, at - c.start));
+        // Where clips overlap, the one that sounds counts, not a muted one.
+        let gain_at = |at: Samples| {
+            let here = || audio.iter().filter(|c| c.range().contains(at));
+            let Some(a) = here().min_by_key(|c| c.muted) else { return 0.0 };
+            let db = clip_db(a, at - a.start);
+            // In a crossfade the level goes from this clip's to the next one's over the overlap, at every point in it.
+            let next = here().find(|b| b.muted == a.muted && b.start > a.start && b.end() > a.end());
+            next.map_or(db, |b| db + (clip_db(b, at - b.start) - db) * ((at - b.start) as f32 / (a.end() - b.start) as f32))
+        };
         let pts: Vec<(Samples, f32)> = times.iter().map(|&at| (at, volume_at(lane.as_ref(), fader, at) + gain_at(at))).collect();
         let l = tr.lane_mut(&AutoParam::Volume);
         l.points.clear();
@@ -1209,6 +1232,119 @@ mod tests {
         let tr = e.session().track(t).unwrap();
         assert!((tr.lane(&AutoParam::Volume).unwrap().value_at(500, 0.0) + 5.0).abs() < 0.1);
         assert_eq!(tr.clips()[0].gain_db, 0.0);
+    }
+
+    #[test]
+    fn coalesce_clip_gain_keeps_unity_clips_unchanged() {
+        let (mut e, t, ids) = session_with_clips(&[(0, 4096), (8192, 4096), (16384, 4096)]);
+        let boosted = ids[1];
+        let pl = e.session_mut().track_mut(t).and_then(|tr| tr.playlist_mut()).expect("playlist");
+        for c in pl.clips.iter_mut().filter(|c| c.id == boosted) {
+            c.gain_db = 6.0;
+        }
+        e.execute("edit.automation_coalesce_clip_gain_to_volume", &json!({})).unwrap();
+        let tr = e.session().track(t).unwrap();
+        let lane = tr.lane(&AutoParam::Volume);
+        let fader = tr.mixer.volume_db;
+        for at in [0, 1000, 4095, 16384, 18000, 20479] {
+            let v = volume_at(lane, fader, at);
+            assert!((v - fader).abs() < 1e-3, "unity clip at {at} changed level: {v} (fader {fader})");
+        }
+        assert!((volume_at(lane, fader, 10_000) - fader - 6.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn coalesce_clip_gain_keeps_each_clips_level_around_a_crossfade() {
+        // The clips overlap from 3000 to 4096. A muted one on top of the second must not count.
+        let (mut e, t, ids) = session_with_clips(&[(0, 4096), (10_000, 4096), (20_000, 1000)]);
+        let pl = e.session_mut().track_mut(t).and_then(|tr| tr.playlist_mut()).expect("playlist");
+        for c in &mut pl.clips {
+            c.gain_db = if c.id == ids[1] { 6.0 } else { 0.0 };
+            c.muted = c.id == ids[2];
+            // Placing a clip over another one cuts it, so they are moved together here.
+            c.start = [0, 3000, 5000][ids.iter().position(|id| *id == c.id).unwrap()];
+        }
+        e.execute("edit.automation_coalesce_clip_gain_to_volume", &json!({})).unwrap();
+        let tr = e.session().track(t).unwrap();
+        let level = |at| volume_at(tr.lane(&AutoParam::Volume), tr.mixer.volume_db, at) - tr.mixer.volume_db;
+        for (at, want) in [(0, 0.0), (2999, 0.0), (4096, 6.0), (5500, 6.0), (7095, 6.0)] {
+            assert!((level(at) - want).abs() < 1e-3, "at {at}: {} instead of {want}", level(at));
+        }
+    }
+
+    #[test]
+    fn coalesce_clip_gain_keeps_a_muted_clips_level_for_when_it_is_unmuted() {
+        let (mut e, t, ids) = session_with_clips(&[(0, 4096), (8192, 4096)]);
+        let pl = e.session_mut().track_mut(t).and_then(|tr| tr.playlist_mut()).expect("playlist");
+        for c in &mut pl.clips {
+            c.gain_db = if c.id == ids[0] { 6.0 } else { 0.0 };
+            c.muted = c.id == ids[1];
+        }
+        e.execute("edit.automation_coalesce_clip_gain_to_volume", &json!({})).unwrap();
+        let tr = e.session().track(t).unwrap();
+        let level = volume_at(tr.lane(&AutoParam::Volume), tr.mixer.volume_db, 10_000);
+        assert!((level - tr.mixer.volume_db).abs() < 1e-3, "{level}");
+    }
+
+    #[test]
+    fn coalesce_clip_gain_moves_through_a_crossfade_with_points_on_the_volume_line() {
+        // The clips overlap from 3000 to 4096. The volume line has a point every 100 samples, all at the fader's level.
+        let (mut e, t, ids) = session_with_clips(&[(0, 4096), (10_000, 4096)]);
+        let tr = e.session_mut().track_mut(t).unwrap();
+        for at in (0..8000).step_by(100) {
+            tr.lane_mut(&AutoParam::Volume).set_point(at, 0.0);
+        }
+        for c in &mut tr.playlist_mut().unwrap().clips {
+            if c.id == ids[1] {
+                (c.start, c.gain_db) = (3000, 6.0);
+            }
+        }
+        e.execute("edit.automation_coalesce_clip_gain_to_volume", &json!({})).unwrap();
+        let tr = e.session().track(t).unwrap();
+        let level = |at| volume_at(tr.lane(&AutoParam::Volume), tr.mixer.volume_db, at);
+        for (at, want) in [(2999, 0.0), (3000, 0.0), (3274, 1.5), (3548, 3.0), (3822, 4.5), (4096, 6.0), (7095, 6.0)] {
+            assert!((level(at) - want).abs() < 0.02, "at {at}: {} instead of {want}", level(at));
+        }
+    }
+
+    #[test]
+    fn coalesce_clip_gain_follows_the_curve_of_a_crossfade_between_gain_lines() {
+        // The clips overlap from 3000 to 4096. One falls from +6 dB to 0 over it, the other rises from 0 to +6 dB,
+        // so both are at +3 dB halfway and the volume line must not go straight from +6 dB to +6 dB.
+        let (mut e, t, ids) = session_with_clips(&[(0, 4096), (10_000, 4096)]);
+        for c in &mut e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips {
+            if c.id == ids[1] {
+                c.start = 3000;
+                c.gain_env = vec![(0, 0.0), (1096, 6.0)];
+            } else {
+                c.gain_env = vec![(0, 6.0), (3000, 6.0), (4096, 0.0)];
+            }
+        }
+        e.execute("edit.automation_coalesce_clip_gain_to_volume", &json!({})).unwrap();
+        let tr = e.session().track(t).unwrap();
+        let level = |at| volume_at(tr.lane(&AutoParam::Volume), tr.mixer.volume_db, at) - tr.mixer.volume_db;
+        for (at, want) in [(3000, 6.0), (3274, 3.75), (3548, 3.0), (3822, 3.75), (4096, 6.0)] {
+            assert!((level(at) - want).abs() < 0.02, "at {at}: {} instead of {want}", level(at));
+        }
+    }
+
+    #[test]
+    fn coalesce_clip_gain_keeps_a_muted_clips_level_up_to_a_clip_that_plays() {
+        // The muted clip has 0..3000 for itself, the other one plays from 3000.
+        let (mut e, t, ids) = session_with_clips(&[(0, 4096), (10_000, 4096)]);
+        for c in &mut e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips {
+            if c.id == ids[1] {
+                c.start = 3000;
+            } else {
+                (c.gain_db, c.muted) = (6.0, true);
+            }
+        }
+        e.execute("edit.automation_coalesce_clip_gain_to_volume", &json!({})).unwrap();
+        let tr = e.session().track(t).unwrap();
+        let level = |at| volume_at(tr.lane(&AutoParam::Volume), tr.mixer.volume_db, at) - tr.mixer.volume_db;
+        for (at, want) in [(0, 6.0), (1500, 6.0), (2999, 6.0), (3000, 0.0), (7095, 0.0)] {
+            assert!((level(at) - want).abs() < 1e-3, "at {at}: {} instead of {want}", level(at));
+        }
     }
 
     #[test]
