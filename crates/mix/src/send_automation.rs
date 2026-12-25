@@ -103,17 +103,23 @@ pub(crate) struct Clock {
     age: u64,
     /// The first position it reads: see [`Self::not_before`].
     pub(crate) start: Samples,
+    stopped: bool,
 }
 
 impl Clock {
     pub(super) fn new(position: Samples, age: u64) -> Self {
-        Self { position, age, start: Samples::MIN }
+        Self { position, age, start: Samples::MIN, stopped: false }
     }
 
     /// Not before `start`, where the transport was last moved to: what a plugin still holds then is from elsewhere, not
     /// from the time before `start`.
     pub(crate) fn not_before(self, start: Samples) -> Self {
         Self { start, ..self }
+    }
+
+    /// At `position` for the whole block: the transport is stopped there, and what sounds is live.
+    pub(crate) fn stopped(self) -> Self {
+        Self { stopped: true, ..self }
     }
 
     /// The same sound `frames` later.
@@ -127,13 +133,19 @@ impl Clock {
     }
 
     pub(crate) fn at(self, frame: usize) -> Samples {
+        if self.stopped {
+            return self.position;
+        }
         let frame = i128::try_from(frame).unwrap_or(i128::MAX);
         let at = i128::from(self.position).saturating_add(frame).saturating_sub(i128::from(self.age));
         at.clamp(i128::from(self.start), i128::from(Samples::MAX)) as Samples
     }
 
-    /// The frame that is at `position` ([`Self::at`]), or the first one after it.
+    /// The frame that is at `position` ([`Self::at`]), or the first one after it. A stopped clock never gets there.
     pub(crate) fn frame(self, position: Samples) -> usize {
+        if self.stopped {
+            return usize::MAX;
+        }
         let frame = i128::from(position.max(self.start)).saturating_add(i128::from(self.age)).saturating_sub(i128::from(self.position));
         usize::try_from(frame.max(0)).unwrap_or(usize::MAX)
     }

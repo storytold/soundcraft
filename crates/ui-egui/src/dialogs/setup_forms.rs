@@ -598,7 +598,7 @@ pub(crate) fn finish(app: &mut SoundApp) {
     if super::ask_to_save(app, &cmd, &params) {
         return;
     }
-    if let Err(e) = super::run_then(app, &cmd, params) {
+    if let Err(e) = super::run_then(app, &cmd, params, false) {
         app.ui.status = crate::localization::error_text(&e);
     }
 }
@@ -621,7 +621,12 @@ fn held_create(app: &mut SoundApp, id: DialogId, fields: &DialogFields) {
         close(app, id);
         return;
     }
-    match super::run_then(app, &cmd, params) {
+    let result = super::run_then(app, &cmd, params, false);
+    // The form's status row says why.
+    if result.is_err() {
+        app.ui.announcement.clear();
+    }
+    match result {
         Ok(_) => {
             app.dialogs.hosted = None;
             close(app, id);
@@ -662,7 +667,7 @@ fn answer_held(app: &mut SoundApp, id: DialogId, fields: &DialogFields) {
     app.dialogs.hosted = None;
     close(app, id);
     if let Some((cmd, params)) = command
-        && let Err(e) = super::run_then(app, &cmd, params)
+        && let Err(e) = super::run_then(app, &cmd, params, false)
     {
         app.ui.status = crate::localization::error_text(&e);
     }
