@@ -19,6 +19,8 @@ pub(crate) struct Fault {
     pub(crate) gone: AtomicBool,
     /// Blocks so far, to tell a device that stopped asking for audio.
     pub(crate) beats: std::sync::atomic::AtomicU64,
+    /// One more than `beats` was where the output was last found stalled; 0 if it never was.
+    pub(crate) stalled_at: std::sync::atomic::AtomicU64,
     /// The UI has been told.
     reported: AtomicBool,
     /// Underruns the device reported, callbacks that overran their buffer period, and the worst
@@ -156,6 +158,8 @@ pub(crate) struct Publication {
     pub(crate) left_retired: Vec<Box<dyn Plugin>>,
     /// What the audio thread would otherwise make itself; back here when the engine has no room for it.
     parts: Option<Parts>,
+    /// The engine for a session at another sample rate.
+    mix: Option<MixEngine>,
     /// The parts it took, with what they replaced.
     synced_parts: Vec<Parts>,
     /// Empty meters for the new tracks, for `unsent` and for the snapshot the UI reads.
@@ -172,7 +176,7 @@ impl Publication {
         auditions: Option<Auditions>,
         ahead: Ahead,
     ) -> Self {
-        let (parts, meters, slots) = ahead;
+        let Ahead { parts, mix, meters, slots } = ahead;
         Self {
             session: Some(session),
             instances,
@@ -189,20 +193,28 @@ impl Publication {
             left_retired: Vec::with_capacity(slots),
             synced_parts: soundcraft_mix::offers(),
             parts,
+            mix,
             meters,
         }
     }
 }
 
-/// Parts, meters of the new tracks, and how many plugins can go.
-type Ahead = (Option<Parts>, [HashMap<TrackId, StripMeter>; 2], usize);
+/// What is made ahead for the audio thread.
+struct Ahead {
+    parts: Option<Parts>,
+    mix: Option<MixEngine>,
+    /// Of the new tracks.
+    meters: [HashMap<TrackId, StripMeter>; 2],
+    /// How many plugins can go.
+    slots: usize,
+}
 
 /// Empty meters for the tracks of `s` that are not in `known`, in maps with room for every track.
 fn new_meters(s: &Session, known: &HashSet<TrackId>, maker: &PartsMaker) -> [HashMap<TrackId, StripMeter>; 2] {
     let new = || s.tracks.iter().filter(|t| !known.contains(&t.id));
     [(); 2].map(|()| {
         let mut meters = HashMap::with_capacity(if new().next().is_some() { s.tracks.len().saturating_mul(2) } else { 0 });
-        meters.extend(new().map(|t| (t.id, StripMeter { peaks: vec![0.0; maker.channels(t.id)], ..Default::default() })));
+        meters.extend(new().map(|t| (t.id, StripMeter::with_channels(maker.channels(t.id)))));
         meters
     })
 }
@@ -288,6 +300,8 @@ pub(crate) struct AudioState {
     /// Auditions queued before this place were cancelled by a Play, Stop or Locate
     /// ([`Cmd::CutAuditions`]): they are dropped, whether already taken or still queued.
     audition_cut: usize,
+    /// Adds the file being listened to, after the session's mix.
+    preview: crate::preview::PreviewOut,
     /// For each port (by the place of its bit in `midi_lost`), the time up to which its losses
     /// were dealt with at their mark in the queue: the port's flag for the same loss, seen a
     /// callback later, is not a second loss.
@@ -346,6 +360,9 @@ pub(crate) struct AudioState {
     pending_publication: Option<Arc<PublicationSlot>>,
     /// The last installed publication also returns retirements from the one final sync.
     sync_publication: Option<Arc<PublicationSlot>>,
+    /// Engines for another sample rate that no publication brought along.
+    #[cfg(test)]
+    pub(crate) engines_made_here: usize,
     /// A loss reported before a publication stalled audition-queue reading.
     deferred_audition_loss: bool,
     #[cfg(test)]
@@ -398,6 +415,8 @@ impl AudioState {
             old_sessions: None,
             pending_publication: None,
             sync_publication: None,
+            #[cfg(test)]
+            engines_made_here: 0,
             deferred_audition_loss: false,
             #[cfg(test)]
             before_publication_sync: None,
@@ -440,6 +459,7 @@ impl AudioState {
             midi_lost: 0,
             audition_from: 0,
             audition_cut: 0,
+            preview: crate::preview::PreviewOut::default(),
             midi_loss_seen: [i64::MIN; 64],
             midi_flag_seen: [i64::MIN; 64],
             midi_speed: 1.0,
@@ -677,12 +697,20 @@ impl AudioState {
         // If a plugin panics during sync, unwinding leaves these resources with the slot.
         publication.old_session = Some(std::mem::replace(&mut self.session, session));
         if rate_changed {
-            publication.old_mix = Some(std::mem::replace(&mut self.mix, new_engine(self.session.sample_rate.as_f64() as f32)));
+            let mix = publication.mix.take().unwrap_or_else(|| {
+                #[cfg(test)]
+                {
+                    self.engines_made_here += 1;
+                }
+                new_engine(self.session.sample_rate.as_f64() as f32)
+            });
+            publication.old_mix = Some(std::mem::replace(&mut self.mix, mix));
             if let Some(old) = &mut publication.old_mix {
-                self.mix.set_hardware_channels(old.hardware_channels());
+                self.mix.take_hardware_channels(old);
                 self.mix.set_auditions(old.auditions());
                 self.mix.audition.append(&mut old.audition);
                 self.mix.audition_lost = old.audition_lost;
+                std::mem::swap(&mut self.mix.input, &mut old.input);
             }
             self.mix.midi_ports = self.midi.as_ref().map(|f| Arc::clone(f.ports()));
             self.drop_waiting();
@@ -1345,6 +1373,12 @@ impl AudioState {
 
     /// Fill an interleaved device buffer.
     pub(crate) fn fill(&mut self, out: &mut [f32], channels: usize) {
+        self.fill_session(out, channels);
+        self.preview.mix(&self.shared.preview, out, channels);
+    }
+
+    /// The session's part of it: silence while nothing plays or is monitored.
+    fn fill_session(&mut self, out: &mut [f32], channels: usize) {
         let channels = channels.max(1);
         let callback_frames = out.len() / channels;
         // The speed is read once: the callback renders at the speed it keeps for the ages of
@@ -1434,11 +1468,7 @@ impl AudioState {
             && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(t));
         // A note the editor auditions plays while stopped too, until its tail has rung out.
         let auditioning = !self.mix.audition.is_empty() || self.mix.audition_lost || self.mix.auditioning();
-        // Record-enable alone does not make the input heard (#42): only the input-monitor switch,
-        // or Options > Monitor Input on Record-Enabled Tracks.
-        let armed_heard = soundcraft_mix::monitors_armed_input(&self.session);
-        let audio_monitoring =
-            self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard));
+        let audio_monitoring = self.input.is_some() && soundcraft_mix::hears_audio_input(&self.session);
         if !self.playing && !audio_monitoring {
             // Nothing reads the monitor input now; keep it from piling up into latency.
             if let Some(ring) = &self.input {
@@ -1809,6 +1839,8 @@ pub(crate) struct Side {
     rate: f32,
     /// Editor handles of the live instances.
     pub(crate) editors: HashMap<(TrackId, usize), Box<dyn PluginEditor>>,
+    /// The open editor window that was served last (see [`Side::service_windows`]).
+    served: Option<(TrackId, usize)>,
     /// When each editor's reports are edits (see [`Side::editor_edits`]).
     pub(crate) heard: HashMap<(TrackId, usize), Heard>,
     /// State readers of the live instances.
@@ -1840,6 +1872,9 @@ pub(crate) struct Side {
     /// The transport runs, as of the last [`super::Player::idle`].
     pub(crate) playing: bool,
 }
+
+/// The longest [`Side::service_windows`] goes on to a next window.
+pub(crate) const WINDOWS_FOR: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// How long after a plugin's window opens its reports are still the plugin's own.
 pub(crate) const OPENING: std::time::Duration = std::time::Duration::from_millis(500);
@@ -1905,6 +1940,7 @@ impl Side {
             made_for: HashMap::new(),
             rate,
             editors: HashMap::new(),
+            served: None,
             heard: HashMap::new(),
             states: BTreeMap::new(),
             refused: HashSet::new(),
@@ -1998,14 +2034,43 @@ impl Side {
 
     /// Every live instance's state, and the slots whose instance failed to give one.
     pub(crate) fn capture_states_checked(&mut self) -> (PluginStates, Vec<(TrackId, usize)>) {
+        self.read_states(|_| true)
+    }
+
+    /// As [`Self::capture_states_checked`], of the instances in `slots`.
+    pub(crate) fn capture_states_of_checked(&mut self, slots: &[(TrackId, usize)]) -> (PluginStates, Vec<(TrackId, usize)>) {
+        self.read_states(|k| slots.contains(k))
+    }
+
+    fn read_states(&mut self, wanted: impl Fn(&(TrackId, usize)) -> bool) -> (PluginStates, Vec<(TrackId, usize)>) {
         let (mut read, mut failed) = (Vec::new(), Vec::new());
-        for (&(t, slot), r) in self.states.iter_mut().filter(|(k, _)| !self.refused.contains(*k)) {
+        for (&(t, slot), r) in self.states.iter_mut().filter(|(k, _)| !self.refused.contains(*k) && wanted(k)) {
             match r.save_state() {
                 Some(data) => read.push((t, slot, data)),
                 None => failed.push((t, slot)),
             }
         }
         (read, failed)
+    }
+
+    /// Lets the open editor windows run their timers and paint, in turn: once [`WINDOWS_FOR`] is used
+    /// up, the rest waits for the next call, which goes on after the window served last. SoundCraft
+    /// answers nothing meanwhile, so many or slow windows must not all run in one UI frame.
+    pub(crate) fn service_windows(&mut self) {
+        let mut open: Vec<_> = self.editors.iter().filter(|(_, e)| e.is_open()).map(|(&key, _)| key).collect();
+        open.sort_unstable();
+        let next = self.served.map_or(0, |last| open.partition_point(|key| *key <= last));
+        open.rotate_left(next);
+        let started = std::time::Instant::now();
+        for key in open {
+            if let Some(e) = self.editors.get_mut(&key) {
+                e.service_window();
+            }
+            self.served = Some(key);
+            if started.elapsed() >= WINDOWS_FOR {
+                break;
+            }
+        }
     }
 
     /// Services the editors; returns the parameter edits made in them since the last call. A plugin
@@ -2071,11 +2136,7 @@ impl Side {
     }
 
     pub(crate) fn capture_states_of(&mut self, slots: &[(TrackId, usize)]) -> PluginStates {
-        self.states
-            .iter_mut()
-            .filter(|(k, _)| !self.refused.contains(*k) && slots.contains(k))
-            .filter_map(|(&(t, slot), r)| Some((t, slot, r.save_state()?)))
-            .collect()
+        self.capture_states_of_checked(slots).0
     }
 
     /// A plugin that marks its state changed while it loads or restores it hasn't changed.
@@ -2215,7 +2276,16 @@ impl Side {
         }
         self.may_retire = self.may_retire.max(self.maker.plugins()).saturating_add(plan.instances.len());
         let replaceable = plan.handles.is_empty() && plan.rate == self.rate;
-        let ahead = (parts, new_meters(&session, &self.tracks, maker.as_ref().unwrap_or(&self.maker)), self.may_retire);
+        let ahead = Ahead {
+            parts,
+            mix: ((plan.rate - self.rate).abs() > 0.5).then(|| {
+                let mut mix = new_engine(plan.rate);
+                mix.fit_main(&session);
+                mix
+            }),
+            meters: new_meters(&session, &self.tracks, maker.as_ref().unwrap_or(&self.maker)),
+            slots: self.may_retire,
+        };
         let slot = Publication::new(session, std::mem::take(&mut plan.instances), std::mem::take(&mut plan.failed), gone, auditions, ahead);
         let slot = Arc::new(Mutex::new(slot));
         // On macOS a lock takes its memory when it is first taken: here, not on the audio thread.
@@ -2257,7 +2327,7 @@ impl Side {
         let made = made.unwrap_or_else(|| maker.clone());
         let gone = had.difference(tracks).copied().collect();
         let may_retire = self.may_retire.max(self.maker.plugins());
-        let ahead = (parts, new_meters(session, had, &made), may_retire);
+        let ahead = Ahead { parts, mix: None, meters: new_meters(session, had, &made), slots: may_retire };
         let mut next = Publication::new(Arc::clone(session), Vec::new(), Vec::new(), gone, auditions, ahead);
         // What it replaces is dropped here, once the slot is free again.
         let Some(mut pending) = lock_if_free(&slot).filter(|p| same(p)) else { return false };

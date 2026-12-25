@@ -19,7 +19,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Volume",
             [],
             None,
-            "{tracks?, db: -144..12 | delta_db, group_from_db?: displayed level for one absolute target}",
+            "{tracks?, db: -144..12 | delta_db, group_from_db?: displayed level for one absolute target, group_levels?: [{track, db: the level a member of its group moves from}] (one target only)}",
             has_selection,
             volume
         ),
@@ -193,6 +193,15 @@ pub fn specs() -> Vec<CommandSpec> {
             send
         ),
         cmd!(
+            "mix.headphone_mix",
+            "Headphone Mix",
+            [],
+            None,
+            "{tracks?, output: output path, reset?: false}: a mix of its own on that output, for a performer's headphones. Each track gets a pre-fader send there at the level, pan and mute it has in the main mix at the playhead, so the main faders don't change it afterwards. A solo isn't counted, a mono instrument track starts in the middle, a track that plays only on other outputs starts as it is there, and a track that plays nowhere starts at its own fader and mute. A submix's pan and inserts aren't copied. A send that is already there keeps its level unless `reset` → {output, sends: [{track, slot, kept}], left_out: [{track, name, why}]}, and with the window open `available`: whether the audio device in use has that output",
+            has_selection,
+            headphone_mix::headphone_mix
+        ),
+        cmd!(
             "track.route_to_track",
             "Route to Track",
             [],
@@ -208,7 +217,15 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({}))
         }),
-        cmd!("mix.send_level", "Send Level", [], None, "{track?, slot, db?, pan?, mute?, pre_fader?}", has_selection, send_level),
+        cmd!(
+            "mix.send_level",
+            "Send Level",
+            [],
+            None,
+            "{track?, slot, db?, pan?, mute?, pre_fader?, group_levels?: [{track, db: the level a linked send moves from}]}",
+            has_selection,
+            send_level
+        ),
         cmd!(
             "mix.new_bus",
             "New Bus",
@@ -293,7 +310,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy to Send...",
             ["Edit", "Automation"],
             Some("Cmd+Alt+H"),
-            "{tracks?, send: slot}",
+            "{tracks?, send?: 0..9|a..j (absent: Send A)} — gives the level of that send the volume automation of its track, or a flat line at the volume without any, always for the whole track, also with a time selection; tracks without that send are left alone → {tracks, slot, skipped}",
             has_selection,
             copy_to_send
         ),
@@ -406,6 +423,14 @@ pub(crate) fn attributes_param(p: &Value, cmd: &str) -> Result<Option<Vec<String
         return Err(bad(cmd, format!("unknown group attribute(s): {}; a group can link: {}", unknown.join(", "), known.join(", "))));
     }
     Ok(Some(GROUP_ATTRIBUTES.iter().filter(|a| names.contains(&a.id)).map(|a| a.id.to_string()).collect()))
+}
+
+/// The other tracks that follow `t`'s volume (`send: None`) or the level of its send in a slot through a mix group.
+pub fn group_members(s: &Session, t: TrackId, send: Option<usize>) -> Vec<TrackId> {
+    let attr = send.map_or_else(|| "volume".to_string(), |slot| slot_attribute("send", slot, "level"));
+    let mut ids = grouped_ids(s, t, &attr);
+    ids.retain(|id| *id != t);
+    ids
 }
 
 /// `t` plus the members of its active mix groups that share `attr`.
@@ -550,12 +575,36 @@ fn group_origin(p: &Value, count: usize, absolute: bool) -> Result<Option<f32>> 
     Ok(Some(db as f32))
 }
 
+// A member that plays its automation can stand at a different level from its stored fader too: a move that is
+// going to be written starts from the level that plays.
+fn group_levels(e: &Engine, p: &Value, cmd: &str) -> Result<Vec<(TrackId, f32)>> {
+    let list = match p.get("group_levels") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err(bad(cmd, "`group_levels` must be an array of {track, db}")),
+    };
+    let mut levels = Vec::with_capacity(list.len());
+    for level in list {
+        let track = super::track_param(e, cmd, level, "track")?;
+        let db = level.get("db").and_then(Value::as_f64).filter(|v| (-144.0..=12.0).contains(v));
+        let (Some(track), Some(db)) = (track, db) else {
+            return Err(bad(cmd, "`group_levels` takes {track, db}, with `db` in -144..12"));
+        };
+        levels.push((track, db as f32));
+    }
+    Ok(levels)
+}
+
 fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "mix.volume", p)?;
     let abs = p.get("db").and_then(Value::as_f64);
     let delta = p.get("delta_db").and_then(Value::as_f64);
     if abs.is_none() && delta.is_none() {
         return Err(bad("mix.volume", "`db` or `delta_db` required"));
+    }
+    let levels = group_levels(e, p, "mix.volume")?;
+    if !levels.is_empty() && tracks.len() != 1 {
+        return Err(bad("mix.volume", "`group_levels` requires one target"));
     }
     let from = group_origin(p, tracks.len(), abs.is_some())?;
     let s = e.session_mut();
@@ -568,6 +617,14 @@ fn volume(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         db.clamp(-144.0, 12.0)
     };
+    if let [target] = tracks.as_slice() {
+        let members = grouped_ids(s, *target, "volume");
+        for (id, db) in levels.into_iter().filter(|(id, _)| id != target && members.contains(id)) {
+            if let Some(tr) = s.track_mut(id) {
+                tr.mixer.volume_db = db;
+            }
+        }
+    }
     // Each target moves its group siblings by its own move, so offsets inside a group are kept.
     // A track moves once: a target already moved as an earlier target's sibling keeps that move,
     // but its own siblings in other groups still follow it ({A, B} and {B, C}: targets A and B
@@ -1483,6 +1540,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
                     .ok_or_else(|| bad("mix.insert", "all insert slots are in use"))?
             };
             let ins = new_insert(e, p, info, rate, Some((t, slot)))?;
+            let before = e.session_arc();
             let tr = e.session_mut().track_mut(t).ok_or_else(|| bad("mix.insert", "no track"))?;
             if let Some(sl) = tr.mixer.inserts.get_mut(slot) {
                 let other = sl.as_ref().is_some_and(|old| old.plugin != ins.plugin);
@@ -1492,6 +1550,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
                 }
             }
             let widened = widen_mono_aux(tr, wide);
+            e.replace_rewidened_states(&before);
             // A new insert is a new instance, even of the plugin the slot held. An audition on the
             // slot was the old one's, and a view working on the old one must not take this one for it.
             e.replace_plugin_state(t, slot);
@@ -1520,6 +1579,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     if let (false, Some(slot)) = (fill.is_empty(), slot) {
+        let before = e.session_arc();
         for t in fill {
             if let Some(tr) = e.session_mut().track_mut(t)
                 && let Some(sl) = tr.mixer.inserts.get_mut(slot)
@@ -1530,6 +1590,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
                 e.replace_plugin_state(t, slot);
             }
         }
+        e.replace_rewidened_states(&before);
     }
     let took = !inserted.is_empty();
     let reply = json!({"plugin": info.id, "slot": slot, "inserted": inserted, "skipped": skipped});
@@ -1919,7 +1980,7 @@ pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
     slots.into_iter().filter(used).collect()
 }
 
-/// The used plugin slots other commands copy, replace or remove (see [`Engine::plugin_slots_taken`]).
+/// The used plugin slots other commands copy, replace, remove or give another width (see [`Engine::plugin_slots_taken`]).
 pub(super) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
     let slots = match id {
         // Without a slot, or on many tracks, it only fills empty slots.
@@ -1937,6 +1998,24 @@ pub(super) fn plugin_slots_taken(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
             let slots = |t| (0..inserts).chain([soundcraft_mix::INSTRUMENT_SLOT]).map(move |slot| (t, slot));
             tracks_required(e, id, p).unwrap_or_default().into_iter().flat_map(slots).collect()
         }
+        // Only those made for another width: an instrument that plays on isn't asked for its state.
+        "track.change_width" => {
+            let format = str_param(p, "format").and_then(soundcraft_model::ChannelFormat::from_id);
+            let main = soundcraft_mix::main_channels(e.session());
+            let slots = |t: TrackId| {
+                let (now, format) = (e.session().track(t)?, format?);
+                let then = soundcraft_model::Track { format, ..now.clone() };
+                let made_again =
+                    move |slot: &usize| soundcraft_mix::instance_channels(now, main, *slot) != soundcraft_mix::instance_channels(&then, main, *slot);
+                Some((0..INSERT_SLOTS).chain([soundcraft_mix::INSTRUMENT_SLOT]).filter(made_again).map(move |slot| (t, slot)))
+            };
+            tracks_required(e, id, p).unwrap_or_default().into_iter().filter_map(slots).flatten().collect()
+        }
+        "setup.main_format" => {
+            let masters = e.session().tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Master).map(|t| t.id);
+            masters.flat_map(|t| (0..INSERT_SLOTS).map(move |slot| (t, slot))).collect()
+        }
+        "edit.undo" => e.plugin_slots_undone(),
         _ => Vec::new(),
     };
     slots.into_iter().filter(|slot| slot_used(e, *slot)).collect()
@@ -2044,6 +2123,7 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     let info = super::clap::plugin_info(&ins.plugin);
     let new_has = |param: &str| info.is_some_and(|i| i.param(param).is_some());
     let wide = super::clap::mono_to_stereo(&ins.plugin);
+    let before = e.session_arc();
     let s = e.session_mut();
     if !copy && let Some(tr) = s.track_mut(t) {
         if let Some(sl) = tr.mixer.inserts.get_mut(from) {
@@ -2075,6 +2155,7 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
         // The replaced plugin's lane was on show: the plugin now there may not have it.
         tr.view = "volume".into();
     }
+    e.replace_rewidened_states(&before);
     e.replace_plugin_state(to_t, to);
     e.retake_insert(to_t, to);
     Ok(json!({"track": to_t, "slot": to, "widened": widened}))
@@ -2142,6 +2223,7 @@ pub fn send_level_target(e: &Engine, p: &Value) -> Result<(TrackId, usize)> {
 
 fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = send_level_target(e, p)?;
+    let levels = group_levels(e, p, "mix.send_level")?;
     let s = e.session_mut();
     let sl = s
         .track_mut(t)
@@ -2166,6 +2248,14 @@ fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
     // Linked send level and pan move the siblings' sends in the same slot by the same amount, as
     // linked faders do; linked send mute takes the same state. Empty sibling slots stay empty.
     let (dl, dp) = (out.level_db - old_level, out.pan - old_pan);
+    let members = group_members(s, t, Some(slot));
+    // Without a level of its own the call moves none of the others either.
+    let moves = p.get("db").and_then(Value::as_f64).is_some();
+    for (id, db) in levels.into_iter().filter(|(id, _)| moves && members.contains(id)) {
+        if let Some(Some(x)) = s.track_mut(id).and_then(|tr| tr.mixer.sends.get_mut(slot)) {
+            x.level_db = db;
+        }
+    }
     if dl != 0.0 {
         set_siblings(s, t, &slot_attribute("send", slot, "level"), |tr| {
             if let Some(Some(x)) = tr.mixer.sends.get_mut(slot) {
@@ -2604,11 +2694,167 @@ fn vol_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
+/// What playback adds up on a track's fader and stops at [`soundcraft_mix::FADER_MAX_DB`]: the volume line (else the
+/// fader), the trim line and the VCA master's volume.
+pub(super) struct FaderStage {
+    /// Each one's line, and its level without one.
+    terms: Vec<(Option<soundcraft_model::AutomationLane>, f32)>,
+}
+
+impl FaderStage {
+    pub(super) fn new(s: &Session, t: &soundcraft_model::Track) -> Self {
+        let trim = AutoParam::Plugin { slot: u8::MAX, param: "trim".into() };
+        let mut terms = vec![(t.lane(&AutoParam::Volume).cloned(), t.mixer.volume_db), (t.lane(&trim).cloned(), 0.0)];
+        let vca = t.mixer.vca.and_then(|id| s.tracks.iter().find(|x| x.id.0 == id && x.kind == soundcraft_model::TrackKind::Vca && !x.inactive));
+        if let Some(v) = vca {
+            let mode = v.mixer.automation_mode;
+            let lane = v.lane(&AutoParam::Volume).filter(|_| mode.reads() && mode != AutomationMode::Write);
+            terms.push((lane.cloned(), v.mixer.volume_db));
+        }
+        FaderStage { terms }
+    }
+
+    /// Where its lines have points from `from` to `to`.
+    fn points(&self, from: i64, to: i64) -> impl Iterator<Item = i64> {
+        self.terms
+            .iter()
+            .filter_map(|(l, _)| l.as_ref())
+            .flat_map(move |l| l.points.iter().skip(l.points.partition_point(|p| p.at < from)).map(|p| p.at).take_while(move |&at| at <= to))
+    }
+
+    /// As much of `db` of clip gain as the volume line can take over at `at` and still play: none where the stage is
+    /// already past its stop.
+    fn hold(&self, db: f32, at: i64) -> f32 {
+        let room = soundcraft_mix::FADER_MAX_DB - self.terms.iter().map(|(l, d)| l.as_ref().map_or(*d, |l| l.value_at(at, *d))).sum::<f32>();
+        if room < 0.0 { 0.0 } else { db.min(room) }
+    }
+}
+
+/// Gives audio clips that overlap one level in dB where they do, for their gain to go to the volume line, which has one
+/// value at a time. Returns what each clip must keep as its own gain line for the overlap to sound as before, such as
+/// the two sides of a crossfade; none for clips that agree. Only the clips in `range` change: where one of them overlaps
+/// a clip that keeps its gain, the shared level is 0 dB. Nor is it more than `fader` has room for, so that the volume
+/// line plays all of it. Muted clips don't count.
+pub(super) fn share_gain_in_overlaps(
+    clips: &mut [&mut soundcraft_model::Clip],
+    range: soundcraft_time::Range,
+    fader: &FaderStage,
+) -> Vec<(soundcraft_model::ClipId, Vec<(i64, f32)>)> {
+    /// The shared level stays this near the loudest clip where the fader has room, so that it never follows one into
+    /// silence.
+    const BELOW_LOUDEST: f32 = 24.0;
+    let mut order: Vec<usize> = (0..clips.len()).filter(|&i| clips.get(i).is_some_and(|c| c.is_audio() && !c.muted)).collect();
+    order.sort_by_key(|&i| clips.get(i).map(|c| c.start));
+    let mut edges: Vec<i64> = order.iter().filter_map(|&i| clips.get(i)).flat_map(|c| [c.start, c.end()]).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    // The points of the shared level in each overlap, from its first to its last sample.
+    let mut overlaps: Vec<(i64, i64, Vec<(i64, f32)>)> = Vec::new();
+    {
+        let lines: Vec<(&soundcraft_model::Clip, EnvLookup)> =
+            order.iter().filter_map(|&i| clips.get(i)).map(|c| (&**c, EnvLookup::new(&c.gain_env))).collect();
+        let (mut playing, mut next): (Vec<&(&soundcraft_model::Clip, EnvLookup)>, _) = (Vec::new(), lines.iter().peekable());
+        for w in edges.windows(2) {
+            let &[from, end] = w else { continue };
+            let to = end - 1;
+            playing.retain(|(c, _)| c.end() > from);
+            while let Some(line) = next.next_if(|(c, _)| c.start <= from) {
+                playing.push(line);
+            }
+            let db = |(c, env): &(&soundcraft_model::Clip, EnvLookup), at: i64| c.gain_db + env.db(at - c.start);
+            let differs = |at: i64| playing.windows(2).any(|w| matches!(w, [a, b] if (db(a, at) - db(b, at)).abs() > 1e-3));
+            let stays = playing.iter().any(|(c, _)| !c.range().overlaps(&range));
+            if stays && playing.iter().any(|(c, _)| c.range().overlaps(&range)) {
+                overlaps.push((from, to, vec![(from, 0.0), (to, 0.0)]));
+                continue;
+            }
+            let inside = || playing.iter().flat_map(|(c, _)| c.gain_env.iter().map(|p| c.start + p.0)).filter(|at| (from..=to).contains(at));
+            if playing.len() < 2 || !([from, to].into_iter().chain(inside()).any(differs)) {
+                continue;
+            }
+            // From the level of the clip that was there first to that of the one that goes on.
+            let level = |of: Option<i64>, key: &dyn Fn(&soundcraft_model::Clip) -> i64, at: i64| {
+                playing.iter().filter(|(c, _)| Some(key(c)) == of).map(|l| db(l, at)).fold(f32::NEG_INFINITY, f32::max)
+            };
+            let first = level(playing.iter().map(|(c, _)| c.start).min(), &|c| c.start, from);
+            let last = level(playing.iter().map(|(c, _)| c.end()).max(), &|c| c.end(), to);
+            let line = |at: i64| if to > from { first + (last - first) * ((at - from) as f32 / (to - from) as f32) } else { first };
+            // A clip that comes up between the two lifts the line there, or it would keep all of that as its own gain.
+            let lifted = |at: i64| playing.iter().map(|l| db(l, at) - BELOW_LOUDEST).fold(line(at), f32::max);
+            let ats: Vec<i64> = [from, to].into_iter().chain(inside()).chain(fader.points(from, to)).collect();
+            // Where the fader holds the level down, every point counts, or the line between two could pass over it.
+            let held = ats.iter().any(|&at| (fader.hold(lifted(at), at) - lifted(at)).abs() > 1e-3);
+            let mut points: Vec<(i64, f32)> = ats
+                .into_iter()
+                .map(|at| (at, fader.hold(lifted(at), at)))
+                .filter(|&(at, db)| at == from || at == to || held || db > line(at))
+                .collect();
+            points.sort_by_key(|p| p.0);
+            points.dedup_by_key(|p| p.0);
+            overlaps.push((from, to, points));
+        }
+    }
+    let mut kept = Vec::new();
+    for i in order {
+        let Some(c) = clips.get_mut(i).filter(|c| c.range().overlaps(&range)) else { continue };
+        let own = std::mem::take(&mut c.gain_env);
+        let env = EnvLookup::new(&own);
+        let (mut line, mut rest) = (Vec::new(), Vec::new());
+        let first = overlaps.partition_point(|&(from, ..)| from < c.start);
+        let mut done = i64::MIN;
+        for (from, to, shared) in overlaps.iter().skip(first).take_while(|(from, ..)| *from < c.end()) {
+            let (from, to) = (from - c.start, to - c.start);
+            let shared: Vec<(i64, f32)> = shared.iter().map(|&(at, db)| (at - c.start, db)).collect();
+            let level = EnvLookup::new(&shared);
+            // The clip's own line up to the overlap, the shared one in it, and its own again from the sample after.
+            line.extend(own.iter().copied().filter(|p| p.0 >= done && p.0 < from));
+            if from > 0 && from > done {
+                line.push((from - 1, env.db(from - 1)));
+                rest.push((from - 1, 0.0));
+            }
+            line.extend(shared.iter().map(|&(at, db)| (at, db - c.gain_db)));
+            let points = own.iter().filter(|p| p.0 > from && p.0 < to).chain(&shared);
+            rest.extend(points.map(|&(at, _)| (at, c.gain_db + env.db(at) - level.db(at))));
+            done = to + 1;
+            if done < c.length {
+                line.push((done, env.db(done)));
+                rest.push((done, 0.0));
+            }
+        }
+        if rest.is_empty() {
+            c.gain_env = own;
+            continue;
+        }
+        line.extend(own.iter().copied().filter(|p| p.0 > done));
+        for points in [&mut line, &mut rest] {
+            // The sorting is stable: where two overlaps meet, the later one's point counts.
+            points.sort_by_key(|p| p.0);
+            points.reverse();
+            points.dedup_by_key(|p| p.0);
+            points.reverse();
+        }
+        c.gain_env = line;
+        kept.push((c.id, rest));
+    }
+    kept
+}
+
+/// Puts back what [`share_gain_in_overlaps`] kept for the clips themselves.
+pub(super) fn keep_gain_in_overlaps(tr: &mut soundcraft_model::Track, kept: Vec<(soundcraft_model::ClipId, Vec<(i64, f32)>)>) {
+    let mut kept: std::collections::HashMap<_, _> = kept.into_iter().collect();
+    for c in tr.playlist_mut().map(|pl| pl.clips.iter_mut()).into_iter().flatten() {
+        if let Some(line) = kept.remove(&c.id) {
+            c.gain_env = line;
+        }
+    }
+}
+
 fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.clip_gain_to_volume", p)?;
     let r = range_param(e, "automation.clip_gain_to_volume", p)?;
     let s = e.session_mut();
     for t in &tracks {
+        let Some(fader) = s.track(*t).map(|tr| FaderStage::new(s, tr)) else { continue };
         let Some(tr) = s.track_mut(*t) else { continue };
         let base = tr.mixer.volume_db;
         // An existing lane overrides the fader, so the clip gain rides on top of the lane value.
@@ -2616,13 +2862,28 @@ fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
         let level = |at: i64| old.as_ref().map_or(base, |l| l.value_at(at, base));
         let mut pins = Vec::new();
         let mut pts = Vec::new();
+        let mut kept = Vec::new();
         if let Some(pl) = tr.playlist_mut() {
+            kept = share_gain_in_overlaps(&mut pl.clips.iter_mut().collect::<Vec<_>>(), r, &fader);
+            // Where the clips that play lie: the start of each, and the furthest end up to that one.
+            let mut spans: Vec<(i64, i64)> =
+                pl.clips.iter().filter(|c| c.is_audio() && !c.muted && c.range().overlaps(&r)).map(|c| (c.start, c.end())).collect();
+            spans.sort_unstable();
+            let mut reach = i64::MIN;
+            for span in &mut spans {
+                reach = reach.max(span.1);
+                span.1 = reach;
+            }
+            let plays = |at: i64| spans.partition_point(|s| s.0 <= at).checked_sub(1).and_then(|i| spans.get(i)).is_some_and(|s| s.1 > at);
             for c in pl.clips.iter_mut().filter(|c| c.range().overlaps(&r)) {
-                // Pin the unchanged level just outside the clip so the neighbouring segments keep their shape.
-                if c.start > 0 {
+                // Pin the unchanged level just outside the clip so the neighbouring segments keep their shape, but not
+                // inside another one that plays there, whose gain goes on the line too.
+                if c.start > 0 && (c.muted || !plays(c.start - 1)) {
                     pins.push((c.start - 1, level(c.start - 1)));
                 }
-                pins.push((c.end(), level(c.end())));
+                if c.muted || !plays(c.end()) {
+                    pins.push((c.end(), level(c.end())));
+                }
                 // The clip edges always get a point, so the envelope's first and last values hold out to them.
                 let mut ats = vec![c.start, c.end() - 1];
                 ats.extend(c.gain_env.iter().map(|&(o, _)| c.start + o).filter(|&at| at > c.start && at < c.end() - 1));
@@ -2643,6 +2904,7 @@ fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
         for (at, v) in pins.into_iter().chain(pts) {
             lane.set_point(at, v);
         }
+        keep_gain_in_overlaps(tr, kept);
     }
     Ok(json!({}))
 }
@@ -2656,12 +2918,18 @@ fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
             bad("automation.copy_to_send", format!("`send` must be 0..{} or a..{}", SEND_SLOTS - 1, (b'a' + SEND_SLOTS as u8 - 1) as char))
         })?,
     } as u8;
+    let has_send = |t: &TrackId| e.session().track(*t).is_some_and(|tr| tr.mixer.sends.get(usize::from(slot)).is_some_and(Option::is_some));
+    let (tracks, skipped): (Vec<TrackId>, Vec<TrackId>) = tracks.into_iter().partition(has_send);
+    if tracks.is_empty() {
+        return Err(bad("automation.copy_to_send", format!("none of the tracks has a send in slot {}", (b'A' + slot) as char)));
+    }
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
             let pts = tr.lane(&AutoParam::Volume).map(|l| l.points.clone()).unwrap_or_default();
             let v = tr.mixer.volume_db;
             let lane = tr.lane_mut(&AutoParam::SendLevel(slot));
+            lane.points.clear();
             if pts.is_empty() {
                 lane.set_point(0, v);
             }
@@ -2670,9 +2938,10 @@ fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
-    Ok(json!({}))
+    Ok(json!({"tracks": tracks, "slot": slot, "skipped": skipped}))
 }
 
+mod headphone_mix;
 mod send_transfer;
 
 mod route_to_track;
