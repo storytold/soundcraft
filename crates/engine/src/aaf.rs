@@ -7,7 +7,7 @@ mod linked;
 use crate::{Engine, EngineError, Result};
 use serde_json::{Value, json};
 use soundcraft_interchange::{Imported, Plan, build_session};
-use soundcraft_model::{ClipContent, ClipId, MarkerId, Session, SourceAudio, SourceId, TrackId};
+use soundcraft_model::{ClipContent, ClipId, MAX_NAME_CHARS, MarkerId, Session, SourceAudio, SourceId, TrackId};
 use soundcraft_time::MAX_POSITION;
 use std::{
     collections::{HashMap, HashSet},
@@ -148,11 +148,20 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
         linked += usize::from(src.media_identity.is_some());
         target.sources.push(src);
     }
-    let mut track_ids = Vec::new();
+    let (mut track_ids, mut renamed) = (Vec::new(), Vec::new());
     for mut track in incoming.tracks {
         track.id = TrackId(target.alloc());
-        track.name = target.unique_track_name(&track.name);
-        let name = track.name.clone();
+        let mut name = target.unique_track_name(&track.name);
+        if name.chars().nth(MAX_NAME_CHARS).is_some() {
+            // Its number makes it too long, and cut back it would be the taken name again.
+            let mut base = track.name.clone();
+            soundcraft_model::truncate_chars(&mut base, MAX_NAME_CHARS - 8);
+            name = target.unique_track_name(&base);
+        }
+        if name != track.name {
+            renamed.push(format!("Track {} is renamed to {name}", track.name));
+        }
+        track.name.clone_from(&name);
         for playlist in &mut track.playlists {
             playlist.name = name.clone();
             for clip in &mut playlist.clips {
@@ -166,6 +175,7 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
         target.tracks.push(track);
     }
     let mut warnings = built.report.warnings;
+    warnings.append(&mut renamed);
     let (mut markers, mut outside) = (0usize, 0usize);
     // Numbers after the highest one in use, then any free one below it.
     let used: HashSet<u32> = target.markers.iter().map(|m| m.number).collect();
@@ -259,7 +269,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
             .checked_add(src.frames.saturating_mul(u64::from(src.channels)))
             .filter(|n| *n <= 1 << 27)
             .ok_or_else(|| bad("selected media exceeds the decoded import memory limit (512 MiB)"))?;
-        crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir))?;
+        crate::io::check_in_media_dir(Path::new(&src.path), Path::new(media_dir), true)?;
     }
     let media_dir = media_dir.to_owned();
     #[cfg(any(unix, windows))]
@@ -277,7 +287,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
                 continue;
             }
             // Confined again right before the read, in case the folder changed since the check above.
-            crate::io::check_in_media_dir(Path::new(&src.path), Path::new(&media_dir))?;
+            crate::io::check_in_media_dir(Path::new(&src.path), Path::new(&media_dir), true)?;
             let bytes = crate::io::read_interchange_file(Path::new(&src.path), 512 * 1024 * 1024)?;
             let info = craft_audio::probe(&bytes, Some("wav")).map_err(|e| bad(e.to_string()))?;
             if (info.sample_rate, info.channels, info.frames) != (src.sample_rate, src.channels, src.frames)
