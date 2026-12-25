@@ -40,6 +40,13 @@ pub(crate) struct Watched {
     rested: Option<u64>,
 }
 
+impl Watched {
+    /// Notes how long a read took. One that was refused can be quick for a slow plugin, and doesn't make it a quick one.
+    fn took(&mut self, time: Duration, answered: bool) {
+        self.cost = if answered { time } else { self.cost.max(time) };
+    }
+}
+
 fn hashed(state: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
     h.write(state);
@@ -118,7 +125,7 @@ impl SoundApp {
         }
         let started = Instant::now();
         let read = p.capture_states_of(&[key]).pop();
-        w.cost = started.elapsed();
+        w.took(started.elapsed(), read.is_some());
         w.next = now + EVERY.max(w.cost * SHARE);
         // (a plugin can refuse for a moment: the same revision is looked at again)
         let Some((_, _, state)) = read else { return true };
@@ -151,7 +158,7 @@ impl SoundApp {
         }
         let started = Instant::now();
         let read = p.capture_states_of(&[key]).pop();
-        w.cost = started.elapsed();
+        w.took(started.elapsed(), read.is_some());
         w.next = now + EVERY.max(w.cost * SHARE);
         // A plugin can refuse for a moment: the look after its window closed is made later then.
         let Some((_, _, state)) = read else { return true };

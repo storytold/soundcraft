@@ -214,6 +214,32 @@ fn a_plugin_slow_to_give_its_settings_is_not_asked_during_a_take() {
     assert!(song.brings_back(NEW), "asked after Stop");
 }
 
+/// A refusal comes at once, also from a plugin that is slow to answer: it is still left alone during a take.
+#[test]
+fn a_slow_plugin_that_refused_is_not_asked_during_a_take() {
+    let mut song = Song::new("slow-refused");
+    let (reads, refuses) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+    let (count, refuse, holds) = (Arc::clone(&reads), Arc::clone(&refuses), Arc::clone(&song.holds));
+    song.read_with(move || {
+        if refuse.load(Ordering::Relaxed) {
+            return None;
+        }
+        count.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(20));
+        Some(holds.lock().unwrap().clone())
+    });
+    song.run(3);
+    song.pick(NEW);
+    refuses.store(true, Ordering::Relaxed);
+    song.window.store(false, Ordering::Relaxed);
+    song.run(15);
+    refuses.store(false, Ordering::Relaxed);
+    song.app.engine.transport.recording = true;
+    let before = reads.load(Ordering::Relaxed);
+    song.run(30);
+    assert_eq!(reads.load(Ordering::Relaxed), before, "left alone");
+}
+
 /// Undo of something else restores a document with the plugin's old state, but not the plugin.
 #[test]
 fn undoing_something_else_keeps_what_was_picked() {
