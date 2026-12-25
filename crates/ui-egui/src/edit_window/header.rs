@@ -1014,7 +1014,7 @@ fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
         well,
         readout_id,
         crate::mix_window::Readout {
-            name: &format!("{} volume", track.name),
+            name: &crate::localized_format!("{} volume", track.name),
             display: &crate::widgets::db_text(db),
             edit_initial: &format!("{db:.1}"),
             parse: crate::mix_window::parse_db,

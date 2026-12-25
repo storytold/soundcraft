@@ -204,8 +204,18 @@ fn settings<'a>(s: &'a Session, t: &Track) -> Vec<(&'a str, f64)> {
         return kept;
     }
     let ids: HashSet<u64> = t.clips().iter().map(|c| c.id.0).chain([t.id.0]).collect();
-    kept.retain(|(k, _)| k.split('.').filter_map(|p| p.parse().ok()).any(|id: u64| ids.contains(&id)));
+    kept.retain(|(k, v)| !plays_as_unset(k, *v) && k.split('.').filter_map(|p| p.parse().ok()).any(|id: u64| ids.contains(&id)));
     kept
+}
+
+/// Whether a MIDI Track Offset or real-time property plays the same as one that isn't set: Undo and Redo leave such
+/// a value out.
+fn plays_as_unset(name: &str, v: f64) -> bool {
+    match name.split('.').next() {
+        Some("rtp") if name.ends_with(".duration") => v == 100.0,
+        Some("rtp" | "midi") => v.trunc() == 0.0,
+        _ => false,
+    }
 }
 
 /// The same clip but for its name, colour and other things that make no sound.

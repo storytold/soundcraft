@@ -2,6 +2,7 @@
 
 mod armed_input_monitoring;
 mod automation_follows_slip;
+mod autosave_kill;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod big_session_memory;
 mod bounce;
@@ -23,18 +24,22 @@ mod heal_safety;
 mod hostile_files;
 mod hostile_params;
 mod hostile_sessions;
+mod import_midi;
 mod long_renders;
 mod media_catalog;
 mod merge_to_stereo;
 mod midi_offset;
+mod midi_quantize_in_clips;
 mod midi_settings_of_copies;
 mod min_secs_with_timecode_counter;
 mod missing_audio_names;
 mod missing_audio_renders;
 mod mix_required_params;
 mod muted_clip_audio;
+mod muted_midi_export;
 mod new_track_rows;
 mod paste_tracks;
+mod playlist_copies;
 mod plugin_presets;
 mod processing_keeps_crossfades;
 mod random_edits;
@@ -50,3 +55,4 @@ mod time_key_signatures;
 mod track_name_collisions;
 mod track_palette_color;
 mod trim_to_selection;
+mod undo_midi_settings;

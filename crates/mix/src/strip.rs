@@ -4,6 +4,7 @@ use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
+use super::parts::Offered;
 use super::routing::reads_bus;
 use super::send_automation::{Clock, SignalAge};
 use super::{
@@ -82,27 +83,65 @@ pub(crate) struct PluginSlot {
     pub(crate) impulse: Option<Arc<SourceAudio>>,
 }
 
-impl PluginSlot {
-    pub(crate) fn new(id: String, ch: usize, plugin: Box<dyn Plugin>) -> Self {
+/// What a [`PluginSlot`] keeps in memory next to its plugin. Made on the control thread when it can be, and handed
+/// back there when the slot goes ([`crate::parts`]).
+pub(crate) struct SlotRoom {
+    pub(crate) id: String,
+    applied: Vec<(u64, f32)>,
+    lanes: Vec<usize>,
+    holds: Vec<LaneHold>,
+    by_id: Box<[usize]>,
+    impulse: Option<Arc<SourceAudio>>,
+}
+
+impl SlotRoom {
+    pub(crate) fn new(id: String, plugin: &dyn Plugin) -> Self {
         let params = &plugin.info().params;
         let id_at = |i: usize| params.get(i).map_or("", |p| p.id);
         let mut by_id: Vec<usize> = (0..params.len()).collect();
         by_id.sort_by(|&a, &b| id_at(a).cmp(id_at(b)));
+        SlotRoom {
+            id,
+            // A first change of a parameter and a first automation lane come during playback.
+            applied: Vec::with_capacity(params.len()),
+            lanes: Vec::with_capacity(params.len()),
+            holds: Vec::with_capacity(params.len()),
+            by_id: by_id.into_boxed_slice(),
+            impulse: None,
+        }
+    }
+}
+
+impl PluginSlot {
+    pub(crate) fn new(id: String, ch: usize, plugin: Box<dyn Plugin>) -> Self {
+        let room = SlotRoom::new(id, plugin.as_ref());
+        Self::with_room(room, ch, plugin)
+    }
+
+    /// Allocates nothing.
+    pub(crate) fn with_room(room: SlotRoom, ch: usize, plugin: Box<dyn Plugin>) -> Self {
+        let SlotRoom { id, applied, lanes, holds, by_id, impulse } = room;
         PluginSlot {
             id,
             ch,
             plugin,
-            applied: Vec::new(),
+            applied,
             deferred_target: 0,
-            lanes: Vec::new(),
-            holds: Vec::with_capacity(params.len()),
-            by_id: by_id.into_boxed_slice(),
+            lanes,
+            holds,
+            by_id,
             audition: None,
             solo_sent: None,
             failed: false,
             retried: false,
-            impulse: None,
+            impulse,
         }
+    }
+
+    /// The plugin, and what the slot kept next to it. Frees nothing.
+    fn take_apart(self) -> (Box<dyn Plugin>, SlotRoom) {
+        let PluginSlot { id, plugin, applied, lanes, holds, by_id, impulse, .. } = self;
+        (plugin, SlotRoom { id, applied, lanes, holds, by_id, impulse })
     }
 }
 
@@ -338,6 +377,20 @@ impl Strip {
         self.out_extra.clear();
     }
 
+    /// Every buffer a block of `mb` frames in `ch` channels needs, also those a pre-fader send or delay compensation
+    /// would first need during playback.
+    pub(crate) fn make_room(&mut self, ch: usize, mb: usize) {
+        self.buf = vec![vec![0.0; mb]; ch];
+        self.scratch.resize(self.scratch.len().max(mb), 0.0);
+        for copies in [&mut self.pre, &mut self.outbuf] {
+            copies.clear();
+            copies.resize_with(ch, || Vec::with_capacity(mb));
+        }
+        for line in [&mut self.align, &mut self.align_pre, &mut self.out_extra] {
+            line.reserve(ch);
+        }
+    }
+
     pub(crate) fn new() -> Self {
         Strip {
             buf: Vec::new(),
@@ -413,12 +466,16 @@ pub(crate) struct SlotCtx<'a> {
     /// Slots whose new instance the host could not make (see [`crate::MixEngine::unload`]).
     pub(crate) unload: &'a [(TrackId, usize)],
     pub(crate) retired: &'a mut Vec<Box<dyn Plugin>>,
+    /// What the control thread made ahead.
+    pub(crate) offered: &'a mut Offered,
 }
 
 impl SlotCtx<'_> {
     pub(crate) fn retire(&mut self, slot: Option<PluginSlot>) {
         if let Some(s) = slot {
-            self.retired.push(s.plugin);
+            let (plugin, room) = s.take_apart();
+            self.retired.push(plugin);
+            self.offered.hand_back_room(room);
         }
     }
 
@@ -437,18 +494,33 @@ impl SlotCtx<'_> {
         let outside = third || (idx != INSTRUMENT_SLOT && made_outside(ins));
         let plugin = if outside && self.external {
             match self.adopt.remove(&(t, idx)) {
-                Some(p) if p.id == ins.plugin && p.ch == ch => Some(p.plugin),
-                Some(p) => {
-                    self.retired.push(p.plugin);
-                    None
+                Some(PreparedInstance { id, ch: made_for, plugin, .. }) => {
+                    let fits = id == ins.plugin && made_for == ch;
+                    self.offered.hand_back_name(id);
+                    if fits {
+                        Some(plugin)
+                    } else {
+                        self.retired.push(plugin);
+                        None
+                    }
                 }
                 None => None,
             }
+        } else if let Some(slot) = self.offered.slot(t, idx, &ins.plugin, ch) {
+            return Some(slot);
         } else {
+            self.offered.made_here();
             let state = if third { ins.state_bytes() } else { None };
             create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin)
         }?;
-        Some(PluginSlot::new(ins.plugin.clone(), ch, plugin))
+        let room = match self.offered.room(t, idx, &ins.plugin) {
+            Some(room) => room,
+            None => {
+                self.offered.made_here();
+                SlotRoom::new(ins.plugin.clone(), plugin.as_ref())
+            }
+        };
+        Some(PluginSlot::with_room(room, ch, plugin))
     }
 }
 
@@ -879,6 +951,10 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
                 && (t.mixer.input_monitor
                     || (t.mixer.record_arm && (live.monitor_only || live.armed_input == ArmedInput::Input) && crate::monitors_armed_input(s))) =>
         {
+            // While playing, its clips are rendered under the input that replaces them, as below.
+            if !live.monitor_only {
+                render_audio_clips(s, t, strip, blk);
+            }
             monitor_input(t, strip, live, frames);
             ends_on_input = true;
         }
@@ -902,8 +978,12 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         }
         // Recording with no punch range, and the option off or no audio input: an armed track is
         // silent, never the take it replaces (as inside a punch); its input is only captured (#42).
-        // The strip is already zeroed.
-        TrackKind::Audio if t.mixer.record_arm && live.armed_input == ArmedInput::Input => {}
+        // Its clips are rendered all the same: recording can stop in any block, and a clip played
+        // from disk is only there at once if its audio was asked for before.
+        TrackKind::Audio if t.mixer.record_arm && live.armed_input == ArmedInput::Input => {
+            render_audio_clips(s, t, strip, blk);
+            silence_span(strip, 0, frames);
+        }
         // Stopped: only a track that plays live MIDI input sounds (and one that just stopped
         // doing so, to release its notes), and one the editor auditions a note on.
         TrackKind::Instrument | TrackKind::Midi

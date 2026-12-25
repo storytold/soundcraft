@@ -30,6 +30,9 @@ Without `value` it switches between frozen and not.
 - A preset picked in a plugin's window can change its sound without the plugin saying so. So once its
   window was open, settings it writes differently later than that unfreeze the track, even if it sounds
   the same, and the status line names the plugin.
+- Freezing while playing can't be heard. Unfreezing a track with a plugin that looks ahead, such as a
+  limiter or a pitch shifter, leaves a gap of about 25 ms in that track. Turning the bypass of such a
+  plugin off while playing does the same.
 - When the render's file is missing the track plays live, and its snowflake is not lit. Freeze it
   again to make a new render.
 - A sound that never ends, like a test tone, is rendered until 30 seconds after the end of the

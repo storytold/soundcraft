@@ -494,3 +494,78 @@ fn undo_by_command_keeps_a_freeze_that_a_plugins_own_report_kept() {
         assert!(source(&e, "Kick").is_some(), "{id}");
     }
 }
+
+/// A frozen track plays its render, so a file that goes away afterwards is not missing from a bounce.
+#[test]
+fn a_bounce_names_no_missing_file_of_a_frozen_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = demo_engine();
+    freeze(&mut e, "Kick");
+    let clip = &track(e.session(), "Kick").clips()[0];
+    let (start, take) = (clip.start, clip.source().unwrap());
+    e.session_mut().pool.remove(take);
+    let mut named = |file: &str| {
+        let mix = json!({"path": dir.path().join(file), "start": start, "end": start + 48_000});
+        let r = e.execute("file.bounce_mix", &mix).unwrap();
+        e.execute("track.freeze", &json!({"tracks": ["Kick"], "value": false})).unwrap();
+        r["missing_audio"].to_string().contains("Kick")
+    };
+    assert!(!named("frozen.wav"));
+    assert!(named("live.wav"));
+}
+
+/// Undo and Redo leave the MIDI Track Offset and MIDI Real-Time Properties as they are now, so a freeze they bring
+/// back must not play what was rendered with others.
+#[test]
+fn undo_and_redo_do_not_bring_back_a_freeze_with_other_midi_settings() {
+    for (command, now, as_rendered) in [
+        ("event.midi_rtp", json!({"transpose": 5}), json!({"transpose": 0})),
+        ("event.midi_track_offsets", json!({"offset": 480}), json!({"offset": 0})),
+    ] {
+        let mut e = demo_engine();
+        let keys = e.session().tracks.iter().find(|t| t.instrument.as_ref().is_some_and(|i| i.plugin == "subtractive_synth")).unwrap().clone();
+        let clip = keys.clips()[0].id;
+        let set = |e: &mut Engine, value: &serde_json::Value| {
+            let mut p = value.clone();
+            p["track"] = json!(keys.id.0);
+            e.execute(command, &p).unwrap();
+        };
+        let frozen = |e: &Engine| track(e.session(), &keys.name).frozen;
+
+        // The edit takes the freeze back, and so does Undo of the edit once the setting has changed.
+        freeze(&mut e, &keys.name);
+        e.execute("clip.gain", &json!({"clips": [clip], "db": -6.0})).unwrap();
+        assert!(!frozen(&e));
+        assert!(e.undo());
+        assert!(frozen(&e), "{command}: nothing it was rendered with has changed");
+        assert!(e.redo());
+        set(&mut e, &now);
+        assert!(e.undo());
+        assert!(!frozen(&e), "{command}: Undo");
+
+        // The step that froze the track, taken back and done again.
+        set(&mut e, &as_rendered);
+        freeze(&mut e, &keys.name);
+        assert!(e.undo());
+        set(&mut e, &now);
+        assert!(e.redo());
+        assert!(!frozen(&e), "{command}: Redo");
+
+        // Set and put back again, it is as it was rendered.
+        set(&mut e, &as_rendered);
+        freeze(&mut e, &keys.name);
+        assert!(e.undo());
+        set(&mut e, &now);
+        set(&mut e, &as_rendered);
+        assert!(e.redo());
+        assert!(frozen(&e), "{command}: set back");
+
+        // Another track's settings don't matter to it, also when its own are stored without changing the sound.
+        e.execute("clip.gain", &json!({"clips": [clip], "db": -3.0})).unwrap();
+        let mut other = now.clone();
+        other["track"] = json!(e.execute("track.new", &json!({"kind": "instrument"})).unwrap()["tracks"][0]);
+        e.execute(command, &other).unwrap();
+        assert!(e.undo() && e.undo());
+        assert!(frozen(&e), "{command}: another track");
+    }
+}

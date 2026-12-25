@@ -36,6 +36,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.clip_list_view", "Clip List", "View > Other Displays > Clip List", None),
     ("window.narrow_mix", "Narrow Mix", "View > Narrow Mix", Some("Cmd+Alt+M")),
     ("file.import_audio.cancel", "Cancel Import", "", None),
+    ("session.open.cancel", "Cancel Opening Session", "", None),
     ("window.session_info", "Session Info", "", None),
     ("window.audio_health", "Session Audio Health", "", None),
     ("window.about", "About SoundCraft", "", None),
@@ -123,8 +124,13 @@ pub fn ui_aliases() -> Vec<(&'static str, &'static str)> {
     v.extend(mix_view_aliases().iter().copied());
     v.extend(AUDIOSUITE.iter().map(|(p, _)| (*p, "audiosuite.process")));
     v.extend(MENU_WINDOWS.iter().copied());
+    v.extend(RULER_ITEMS.iter().copied());
     v
 }
+
+/// The items for the rulers whose own name is a submenu of the reference menu.
+const RULER_ITEMS: &[(&str, &str)] =
+    &[("View > Rulers > Tempo > Tempo Ruler", "view.ruler"), ("View > Rulers > Key Signature > Key Signature Ruler", "view.ruler")];
 
 /// The Mix Window Views leaves the Mix window implements. Object, Analog Saturation and Delay
 /// Compensation are left out: their menu items stay disabled until the behaviour exists.
@@ -335,6 +341,16 @@ pub fn tree() -> Vec<MenuNode> {
         let label = "Merge into Stereo";
         let at = track.children.iter().position(|n| n.path == "Track > Split into Mono").map_or(track.children.len(), |i| i + 1);
         track.children.insert(at, MenuNode { label: label.into(), path: format!("Track > {label}"), children: Vec::new() });
+    }
+    // Not in the observed catalog: these two rulers share their name with a submenu, so the ruler's
+    // own item leads it.
+    if let Some(rulers) = roots.iter_mut().find(|n| n.path == "View").and_then(|n| n.children.iter_mut().find(|n| n.path == "View > Rulers")) {
+        for (path, _) in RULER_ITEMS {
+            let Some((menu, label)) = path.rsplit_once(" > ") else { continue };
+            if let Some(menu) = rulers.children.iter_mut().find(|n| n.path == menu) {
+                menu.children.insert(0, MenuNode { label: label.into(), path: path.to_string(), children: Vec::new() });
+            }
+        }
     }
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
@@ -683,10 +699,10 @@ fn ruler_id(label: &str) -> &'static str {
         "Timecode" => "timecode",
         "Feet+Frames" => "feet_frames",
         "Samples" => "samples",
-        "Tempo" => "tempo",
+        "Tempo" | "Tempo Ruler" => "tempo",
         "Meter" => "meter",
         "Markers" => "markers",
-        "Key Signature" => "key",
+        "Key Signature" | "Key Signature Ruler" => "key",
         "Chord Symbols" => "chords",
         _ => "",
     }
@@ -903,6 +919,12 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     let _ = crate::dialogs::run_or_ask(app, id, params);
 }
 
+/// The Time Operations window on `op`: nothing changes until Apply is pressed.
+fn open_time_op(app: &mut SoundApp, op: &str) {
+    app.ops.time_op = op.into();
+    app.ui.show_time_ops = true;
+}
+
 /// What a menu item does that [`SoundApp::run`] cannot do for it, for a shortcut the person gave its command as well.
 /// Returns true when handled.
 fn menu_only(app: &mut SoundApp, id: &str) -> bool {
@@ -910,6 +932,10 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         CLIP_GAIN_DIALOG_COMMAND => {
             let _ = invoke_clip_gain_dialog(app);
         }
+        // Where the song starts, or how much time to insert, is chosen in the Time Operations window. A selection
+        // already says how much, so Insert Time takes that.
+        "event.move_song_start" => open_time_op(app, "move song start"),
+        "event.insert_time" if app.engine.session().edit.selection.is_empty() => open_time_op(app, "insert"),
         // These ids only exist to open a dialog from the menu. Programmatic `app.run` refuses them.
         "ui.new_tracks_dialog" => {
             let _ = app.dialogs.open_for_command(&app.engine, "track.new");
@@ -917,13 +943,36 @@ fn menu_only(app: &mut SoundApp, id: &str) -> bool {
         "ui.bounce_dialog" => {
             let _ = app.dialogs.open_for_command(&app.engine, "file.bounce_mix");
         }
+        // The tempo is chosen in the Tempo Operations window.
+        "event.tempo_constant" => open_tempo_op(app, "constant"),
+        "event.tempo_linear" => open_tempo_op(app, "linear"),
+        "event.tempo_parabolic" => open_tempo_op(app, "parabolic"),
+        "event.tempo_s_curve" => open_tempo_op(app, "s-curve"),
+        "event.tempo_scale" => open_tempo_op(app, "scale"),
+        "event.tempo_stretch" => open_tempo_op(app, "stretch"),
         "track.playlist_delete_unused" => crate::dialogs::delete_playlists::say_none(app),
         "track.freeze" => crate::freeze::start(app, json!({})),
+        // The amount is chosen in the MIDI Operations window.
+        "event.change_velocity" => {
+            app.ops.midi_op = "change velocity".into();
+            app.ui.show_midi_ops = true;
+        }
         // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
         "view.zoom_toggle" => crate::edit_window::zoom_toggle_to_track_area(app),
+        // How the lengths change is chosen in the MIDI Operations window.
+        "event.change_duration" => {
+            app.ops.midi_op = "change duration".into();
+            app.ui.show_midi_ops = true;
+        }
         _ => return false,
     }
     true
+}
+
+/// The Tempo Operations window on `curve`: nothing changes until Apply is pressed.
+fn open_tempo_op(app: &mut SoundApp, curve: &str) {
+    app.ops.tempo_curve = curve.into();
+    app.ui.show_tempo_ops = true;
 }
 
 /// Keyboard shortcut for a dialog command, one that would close a modified session, or one only its menu item can do:
@@ -1118,6 +1167,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             crate::import::cancel_imports(app);
             json!({"cancelled": busy})
         }
+        "session.open.cancel" => json!({"cancelled": crate::opening::cancel(app)}),
         "window.session_info" => toggle(&mut app.ui.show_session_info),
         "window.audio_health" => {
             app.audio_health_report = None;
