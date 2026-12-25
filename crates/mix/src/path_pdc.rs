@@ -100,7 +100,7 @@ impl Ring {
         }
     }
 
-    fn add(&mut self, offset: usize, src: &[Vec<f32>], dst: &mut [Vec<f32>], frames: usize, warmed_on_edit: bool) -> (bool, bool) {
+    fn add(&mut self, offset: usize, src: &[Vec<f32>], dst: &mut [Vec<f32>], span: std::ops::Range<usize>, warmed_on_edit: bool) -> (bool, bool) {
         fn mix(out: &mut [f32], input: &[f32]) -> bool {
             let mut heard = false;
             for (y, &x) in out.iter_mut().zip(input) {
@@ -109,6 +109,8 @@ impl Ring {
             }
             heard
         }
+        let frames = span.len();
+        let start = span.start;
         let capacity = self.capacity;
         // Read the delayed prefix before overwriting the ring. The rest comes
         // from this block, including the entire block for a zero-delay edge.
@@ -123,22 +125,23 @@ impl Ring {
             let r = read % Self::PAGE;
             let n = (prefix - at).min(width - r);
             for (ch, target) in self.pages[read / Self::PAGE].chunks_exact(width).zip(&mut *dst) {
-                shifted |= mix(&mut target[at..at + n], &ch[r..r + n]);
+                shifted |= mix(&mut target[start + at..start + at + n], &ch[r..r + n]);
             }
             at += n;
             read = (read + n) & (capacity - 1);
         }
         for (input, output) in src.iter().zip(dst) {
             if warmed_on_edit && !self.discard_input {
-                direct_warmup |= mix(&mut output[..cold], input);
+                direct_warmup |= mix(&mut output[start..start + cold], &input[start..]);
             }
-            shifted |= mix(&mut output[prefix..frames], input);
+            shifted |= mix(&mut output[start + prefix..span.end], &input[start..]);
         }
-        self.store(src, frames);
+        self.store(src, span);
         (shifted, direct_warmup)
     }
     /// Keep the last ringful of `src` as the newest history, without reading anything back.
-    fn store(&mut self, src: &[Vec<f32>], frames: usize) {
+    fn store(&mut self, src: &[Vec<f32>], span: std::ops::Range<usize>) {
+        let frames = span.len();
         let capacity = self.capacity;
         let width = capacity.min(Self::PAGE);
         let mut at = frames.saturating_sub(capacity);
@@ -147,7 +150,7 @@ impl Ring {
             let w = write % Self::PAGE;
             let n = (frames - at).min(width - w);
             for (ch, input) in self.pages[write / Self::PAGE].chunks_exact_mut(width).zip(src) {
-                ch[w..w + n].copy_from_slice(&input[at..at + n]);
+                ch[w..w + n].copy_from_slice(&input[span.start + at..span.start + at + n]);
             }
             at += n;
             write = (write + n) & (capacity - 1);
@@ -193,6 +196,8 @@ pub struct PreparedPathPdc {
     delay_capacity: usize,
     buses: HashMap<BusId, usize>,
     arrivals: Vec<usize>,
+    monitor_limits: Vec<Option<usize>>,
+    monitoring: bool,
     device_channels: usize,
     output_spans: Vec<(usize, usize, usize)>,
     nodes: Vec<Node>,
@@ -338,6 +343,8 @@ impl PreparedPathPdc {
             edges,
             nodes,
             buses,
+            monitor_limits: vec![None; s.busses.len() + 1],
+            monitoring: false,
             arrivals: vec![0; s.busses.len() + s.outputs.len().max(1)],
             device_channels: 0,
             output_spans: Vec::with_capacity(s.outputs.len()),
@@ -367,6 +374,52 @@ impl PreparedPathPdc {
         self.arrivals.fill(0);
         for edge in &mut self.edges {
             edge.delay = 0;
+        }
+    }
+
+    pub(crate) fn reset_monitors(&mut self) {
+        if self.monitoring {
+            self.monitor_limits.fill(None);
+            self.monitoring = false;
+        }
+    }
+
+    pub(crate) fn monitor_from(&mut self, id: TrackId) {
+        if let Some(&i) = self.tracks.get(&id) {
+            let n = &self.nodes[i];
+            for edge in &self.edges[n.first..n.end] {
+                if edge.dest != 0 && edge.dest < self.monitor_limits.len() {
+                    self.monitor_limits[edge.dest] = Some(usize::MAX);
+                    self.monitoring = true;
+                }
+            }
+        }
+    }
+
+    /// Move the common part of a return's wait to its inputs. There the live
+    /// span alone can skip it, without advancing playback mixed into the bus.
+    /// Use the earliest deadline across all consumers of a shared bus.
+    fn align_monitor_inputs(&mut self) {
+        for n in &self.nodes {
+            if n.input.is_some_and(|i| self.monitor_limits[i].is_some()) {
+                for edge in &self.edges[n.first..n.end] {
+                    if edge.dest != 0 && edge.dest < self.monitor_limits.len() {
+                        self.monitor_limits[edge.dest] = Some(usize::MAX);
+                    }
+                }
+            }
+        }
+        for n in self.nodes.iter().rev() {
+            let Some(i) = n.input else { continue };
+            let Some(limit) = self.monitor_limits[i] else { continue };
+            let latest = self.edges[n.first..n.end].iter().map(|e| self.arrivals[e.dest] - n.intrinsic).min().unwrap_or(self.arrivals[i]);
+            self.arrivals[i] = limit.min(latest);
+            self.monitor_limits[i] = Some(self.arrivals[i]);
+        }
+        for n in &mut self.nodes {
+            if let Some(i) = n.input {
+                n.arrival = self.arrivals[i] + n.intrinsic;
+            }
         }
     }
 
@@ -415,6 +468,9 @@ impl PreparedPathPdc {
         }
         self.arrivals[0] -= master;
         self.main = self.arrivals[0];
+        if self.monitoring {
+            self.align_monitor_inputs();
+        }
         for e in &mut self.edges {
             e.delay = self.arrivals[e.dest] - self.nodes[e.src].arrival;
             // Extra retention is for future plans only. Keep the existing fallback boundary.
@@ -439,7 +495,7 @@ impl PreparedPathPdc {
     pub(crate) fn prime(&mut self, edge: usize, frames: usize) {
         let e = &mut self.edges[edge];
         let channels = if e.ring.front_only { 2 } else { e.key.format.channels() };
-        e.ring.store(&self.scratch[..channels], frames);
+        e.ring.store(&self.scratch[..channels], 0..frames);
     }
 
     pub(crate) fn bus(&self, id: BusId) -> Option<usize> {
@@ -458,14 +514,38 @@ impl PreparedPathPdc {
         }
         buf
     }
-    pub(crate) fn add(&mut self, edge: usize, dst: &mut [Vec<f32>], frames: usize, source_age: SignalAge) -> SignalAge {
+    pub(crate) fn add(
+        &mut self,
+        edge: usize,
+        dst: &mut [Vec<f32>],
+        frames: usize,
+        source_age: SignalAge,
+        heard: std::ops::Range<usize>,
+    ) -> SignalAge {
         let e = &mut self.edges[edge];
         // Offline/reset must output silence during true preroll; the backing storage is
         // zeroed when allocated and invalidated in-place on explicit transport resets.
         // A new send has no earlier contribution. Passing it through now and
         // reading it again from the ring would play its first transient twice.
         let channels = if e.ring.front_only { 2 } else { e.key.format.channels() };
-        let (shifted, warmup) = e.ring.add(e.delay, &self.scratch[..channels], &mut dst[..channels], frames, e.warm_output);
+        let src = &self.scratch[..channels];
+        let dst = &mut dst[..channels];
+        if !heard.is_empty() {
+            // As in DelayLine::process_around, monitor only the punched span
+            // directly. Never feed live samples back into playback history.
+            e.ring.add(e.delay, src, dst, 0..heard.start, e.warm_output);
+            for (input, output) in src.iter().zip(&mut *dst) {
+                for (y, x) in output[heard.clone()].iter_mut().zip(&input[heard.clone()]) {
+                    *y += *x;
+                }
+            }
+            e.ring.reset();
+            e.ring.discard_input = true;
+            e.warm_output = false;
+            e.ring.add(e.delay, src, dst, heard.end..frames, false);
+            return source_age.delayed(e.delay);
+        }
+        let (shifted, warmup) = e.ring.add(e.delay, src, dst, 0..frames, e.warm_output);
         e.warm_output &= e.ring.valid < e.delay;
         // While bypassed, keep the strip clock even on a silent block.
         if self.bypassed {
@@ -573,19 +653,19 @@ mod tests {
                 let n = from + 53;
                 let input: Vec<Vec<f32>> = [1., -1.].map(|sign| (1..=n + gap).map(|i| sign * i as f32).collect()).into();
                 let mut old = Ring::new(2, from);
-                old.add(0, &input, &mut vec![vec![0.; n]; 2], n, false);
+                old.add(0, &input, &mut vec![vec![0.; n]; 2], 0..n, false);
                 let mut resized = Ring::new(2, to);
                 // Raise latency at adoption or after another undelayed block.
                 resized.inherit(&mut old);
                 if gap != 0 {
                     let next: Vec<_> = input.iter().map(|ch| ch[n..].to_vec()).collect();
-                    resized.add(0, &next, &mut vec![vec![0.; gap]; 2], gap, true);
+                    resized.add(0, &next, &mut vec![vec![0.; gap]; 2], 0..gap, true);
                     let mut replacement = Ring::new(2, to);
                     replacement.inherit(&mut resized);
                     resized = replacement;
                 }
                 let mut out = vec![vec![0.; delay]; 2];
-                resized.add(delay, &input, &mut out, delay, true);
+                resized.add(delay, &input, &mut out, 0..delay, true);
                 for (actual, sent) in out.iter().zip(&input) {
                     assert_eq!(actual, &sent[n + gap - delay..]);
                 }
@@ -595,7 +675,7 @@ mod tests {
                 let mut restored = Ring::new(2, from);
                 restored.inherit(&mut resized);
                 let mut out = vec![vec![0.; delay]; 2];
-                restored.add(delay, &input, &mut out, delay, true);
+                restored.add(delay, &input, &mut out, 0..delay, true);
                 assert!(out.iter().flatten().all(|&x| x == 0.));
             }
         }
@@ -606,14 +686,14 @@ mod tests {
         let mut old = Ring::new(1, 2048);
         let mut spare = Ring::new(1, 4096);
         let mut out = vec![vec![0.; 4096]];
-        spare.add(0, &[vec![-1.; 4096]], &mut out, 4096, false);
+        spare.add(0, &[vec![-1.; 4096]], &mut out, 0..4096, false);
         spare.reset();
         let input: Vec<_> = (1..=4096).map(|i| i as f32).collect();
-        old.add(0, std::slice::from_ref(&input), &mut out, 4096, false);
+        old.add(0, std::slice::from_ref(&input), &mut out, 0..4096, false);
         spare.inherit(&mut old);
         let delay = 2400;
         let mut heard = vec![vec![0.; delay]];
-        spare.add(delay, &[vec![1.; delay]], &mut heard, delay, false);
+        spare.add(delay, &[vec![1.; delay]], &mut heard, 0..delay, false);
         let retained = 2048 - 1;
         let (missing, actual) = heard[0].split_at(delay - retained);
         assert!(missing.iter().all(|&x| x == 0.));
@@ -630,7 +710,7 @@ mod tests {
                 let input: Vec<_> = (start..start + frames).map(|i| (i + 1) as f32).collect();
                 history.extend_from_slice(&input);
                 let mut out = [vec![1.; frames]];
-                let flags = ring.add(delay, &[input], &mut out, frames, warm);
+                let flags = ring.add(delay, &[input], &mut out, 0..frames, warm);
                 assert_eq!(flags, (start + frames > delay, warm && start < delay));
                 for (at, &sample) in (start..).zip(&out[0]) {
                     let expected = if at >= delay {
