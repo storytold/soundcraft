@@ -266,6 +266,11 @@ impl SoundApp {
         if !releasing_audition && let Some(result) = bounce::publication_command(self, id) {
             return result;
         }
+        self.finish_picks_for(id)?;
+        // A command that names a plugin needs to know it, and answers with how it went: it waits for the plugin's try. The
+        // window's own picks come here only after it (`pick_tried`).
+        let names_one = ["plugin", "instrument"].iter().any(|k| params.get(k).and_then(Value::as_str).is_some_and(soundcraft_mix::is_third_party));
+        let _wait = names_one.then(|| soundcraft_mix::TryWaiting::set(true));
         self.add_timeline_width(id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
@@ -359,6 +364,7 @@ impl SoundApp {
                 {
                     self.queue_restored_send_pre_fader(&before);
                     self.announce_restored_group_suspension(&before);
+                    self.drop_picks_of_undone_tracks(id, &before);
                 }
                 #[cfg(any(unix, windows))]
                 if id == "media.configure" {

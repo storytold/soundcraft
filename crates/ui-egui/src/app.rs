@@ -18,7 +18,7 @@ mod plugins;
 
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
-pub(crate) use plugins::LinkEchoes;
+pub(crate) use plugins::{LinkEchoes, trying_in, trying_note};
 #[cfg(test)]
 pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status};
 
@@ -139,6 +139,12 @@ impl SoundApp {
             uptime: 0.0,
             last_rendered_tick: None,
             pending_open: None,
+            waiting_picks: Vec::new(),
+            tries_ended: 0,
+            picks_due: false,
+            typing: false,
+            player_due: false,
+            loading_plugins: None,
             reopening: Vec::new(),
             pending_editors: Vec::new(),
             drag_origin: None,
@@ -295,6 +301,8 @@ impl SoundApp {
     /// empty queue on a discarded pass from ending a still-active plugin gesture.
     pub fn logic(&mut self, ctx: &egui::Context) {
         let _language = crate::localization::enter(self.ui.language);
+        let _no_wait = soundcraft_mix::TryWaiting::set(false);
+        soundcraft_dsp::load_turn::begin();
         self.ui.undo_levels = self.ui.undo_levels.clamp(1, 64);
         self.engine.set_history_limit(self.ui.undo_levels);
         // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest
@@ -354,6 +362,7 @@ impl SoundApp {
             self.theme_applied = Some(want);
         }
         crate::menus::dynamic::follow_scans(self, ctx);
+        self.follow_tries(ctx);
         self.note_recent_session();
         self.apply_editor_edits();
         // A multi-pass frame runs this logic once per pass; bounce slices and background-import
@@ -381,7 +390,10 @@ impl SoundApp {
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
         // A state given again unchanged moves only the generations, which the player must have too.
-        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
+        if std::mem::take(&mut self.player_due)
+            || self.engine.revision != self.last_rev
+            || self.engine.state_generation_count() != self.last_gen_count
+        {
             self.last_rev = self.engine.revision;
             self.last_gen_count = self.engine.state_generation_count();
             // Auditions that changed with the session (an insert moved while auditioned) go in the
@@ -391,6 +403,7 @@ impl SoundApp {
                 p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
             }
         }
+        self.note_loading_plugins(ctx);
         // After the player has the session as it is now: the plugin states a late output takes
         // over are read from the player's instances and stored by track and slot, so they must
         // be the instances of the plugins the session has there, not of ones just replaced.
@@ -450,6 +463,7 @@ impl SoundApp {
     /// (shortcuts, clicks on menus and dialogs) stay inside the agent's folders.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let roots = self.agent_input_roots.clone();
+        let _no_wait = soundcraft_mix::TryWaiting::set(false);
         soundcraft_engine::file_access::confine(roots.as_ref(), || {
             self.ui_pass(ui);
             // After every insert slot is drawn: the mouse bypass gesture's path and release. A
@@ -461,6 +475,10 @@ impl SoundApp {
             }
         });
         self.release_agent_input();
+        // Drawing may have asked for a plugin that now waits for its turn.
+        if soundcraft_dsp::load_turn::next().is_some() {
+            ui.ctx().request_repaint();
+        }
     }
 
     fn ui_pass(&mut self, ui: &mut egui::Ui) {
@@ -534,6 +552,7 @@ impl SoundApp {
         // What is typed in a field is one undo step until the field is left, also when text in it is selected with a
         // drag. A drag of anything else leaves the field open, but is a step of its own, from the press on.
         let typed_in = ctx.memory(|m| m.focused()).filter(|_| ctx.text_edit_focused());
+        self.typing = typed_in.is_some();
         let over_it = typed_in.and_then(|id| ctx.read_response(id)).is_some_and(|field| field.contains_pointer());
         let drag_over = ctx.drag_stopped_id().is_some_and(|id| Some(id) != typed_in);
         // Keys and text that follow the release in the pass a drag ends in are applied by this pass's widgets: the drag's

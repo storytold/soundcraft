@@ -43,6 +43,7 @@ use clap_sys::process::*;
 use clap_sys::stream::*;
 use clap_sys::version::CLAP_VERSION;
 use std::ffi::{CStr, c_char, c_void};
+use std::io::Write;
 
 struct Features<const N: usize>([*const c_char; N]);
 unsafe impl<const N: usize> Sync for Features<N> {}
@@ -735,6 +736,32 @@ unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *co
     }
 }
 
+/// For the tests of plugins tried in a helper process: a process that makes a plugin adds its process id to the
+/// file `PLUGIN_FIXTURE_LOG` names, and the synth crashes the process making it while `PLUGIN_FIXTURE_CRASH` is set.
+/// While `PLUGIN_FIXTURE_GATE` names a file that isn't there, making a plugin waits for it (a helper is ended after a while).
+/// While `PLUGIN_FIXTURE_HANG` names a file, making a plugin takes a minute, and the file grows as long as the process lives.
+fn note_made(synth: bool) {
+    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_LOG") {
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture log");
+        writeln!(log, "{}", std::process::id()).expect("fixture log");
+    }
+    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_GATE") {
+        while !std::path::Path::new(&path).exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    if let Some(path) = std::env::var_os("PLUGIN_FIXTURE_HANG") {
+        let mut beat = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("fixture beat");
+        for _ in 0..1200 {
+            beat.write_all(b".").expect("fixture beat");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    if synth && std::env::var_os("PLUGIN_FIXTURE_CRASH").is_some() {
+        std::process::abort();
+    }
+}
+
 unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const clap_host, id: *const c_char) -> *const clap_plugin {
     let id = unsafe { CStr::from_ptr(id) };
     let reporter = id == c"org.soundcraft.test.reporter" || id == c"org.soundcraft.test.reporter-synth";
@@ -763,6 +790,7 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
     } else {
         return std::ptr::null();
     };
+    note_made(synth);
     let b = Box::new(Fx {
         plugin: clap_plugin {
             desc,

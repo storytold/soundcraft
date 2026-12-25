@@ -57,10 +57,13 @@ pub use record::{
 };
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
 pub use render::{
-    FailedPlugin, MissingAudio, NAMED_MISSING_AUDIO, commit_track, consolidate, merge_to_stereo, name_part, refuse_longer, render_clip_gain,
-    render_limit, sanitize_name,
+    FailedPlugin, MissingAudio, MissingPlugin, NAMED_MISSING_AUDIO, commit_track, consolidate, merge_to_stereo, name_part, refuse_longer,
+    render_clip_gain, render_limit, sanitize_name,
 };
-pub(crate) use render::{missing_audio, note_failed_plugins, refuse_missing_clip, render_track_checked, report_failed_plugins, report_missing_audio};
+pub(crate) use render::{
+    missing_audio, note_failed_plugins, note_missing_plugins, refuse_missing_clip, render_track_checked, report_failed_plugins, report_missing_audio,
+    report_missing_plugins,
+};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::save_session_copy_to;
@@ -809,6 +812,8 @@ pub struct Bounced {
     pub loudness: Option<LoudnessOutcome>,
     /// The plugins missing from part of it.
     pub failed_plugins: Vec<FailedPlugin>,
+    /// The plugins that could not be loaded: the file is without them.
+    pub missing_plugins: Vec<MissingPlugin>,
     /// The audio it was rendered without, because the file is missing.
     pub missing_audio: Vec<MissingAudio>,
 }
@@ -949,6 +954,11 @@ impl Bounce {
 
     pub fn range(&self) -> Range {
         self.range
+    }
+
+    /// The session as it was when the bounce started.
+    pub fn session(&self) -> &Session {
+        &self.session
     }
 
     /// How far along the bounce is, from 0 to 1.
@@ -1194,6 +1204,8 @@ impl Bounce {
     }
 
     fn finish(&mut self, live: Option<&Engine>) -> Result<Option<Bounced>> {
+        let mut missing_plugins = Vec::new();
+        note_missing_plugins(&mut missing_plugins, &self.session, &self.render.missing_plugins(&self.session));
         // The second pass measures what was written: check it before calling the target reached.
         self.meter.flush_true_peak();
         let (lufs, true_peak) = (self.meter.integrated_lufs(), self.meter.true_peak_db());
@@ -1217,6 +1229,7 @@ impl Bounce {
             gain_db: self.gain_db,
             loudness: self.outcome,
             failed_plugins: std::mem::take(&mut self.failed_plugins),
+            missing_plugins,
             missing_audio: std::mem::take(&mut self.missing_audio),
         };
         let Some(enc) = self.enc.take() else { return Ok(Some(done)) };
@@ -1520,6 +1533,7 @@ mod bounce_publication_tests {
                 gain_db: 0.0,
                 loudness: None,
                 failed_plugins: Vec::new(),
+                missing_plugins: Vec::new(),
                 missing_audio: Vec::new(),
             })
         }));
@@ -1725,6 +1739,8 @@ pub struct Stems {
     pub failed_plugins: Vec<FailedPlugin>,
     /// The audio a stem was rendered without, because the file is missing.
     pub missing_audio: Vec<MissingAudio>,
+    /// The plugins that could not be loaded: a stem is without them.
+    pub missing_plugins: Vec<MissingPlugin>,
 }
 
 /// [`bounce_stems`] in the main format, or folded down to stereo when `fold_stereo`.
@@ -1806,6 +1822,11 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
                     f.files.push(file.to_string());
                     out.failed_plugins.push(f);
                 }
+            }
+        }
+        for m in done.missing_plugins {
+            if !out.missing_plugins.contains(&m) {
+                out.missing_plugins.push(m);
             }
         }
         out.missing_audio.extend(done.missing_audio);

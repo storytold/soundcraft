@@ -203,6 +203,25 @@ mod window;
 /// Whether this is the thread the controller's text calls are allowed on (see [`window`]).
 pub(crate) use window::on_main_thread;
 
+/// Ends this process at once. Not with `exit`: that would run the exit code of the plugin, which may hang.
+pub(crate) fn end_now() -> ! {
+    // `abort` counts as a crash on Windows, which then writes a report, and holds the process for as long as that takes.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: no pointers are passed, and the pseudo handle of this process is always valid and is not closed.
+        unsafe { TerminateProcess(GetCurrentProcess(), 1) };
+    }
+    // So does it on macOS. `_exit` runs no exit code either.
+    #[cfg(unix)]
+    // SAFETY: ends the process without returning, and takes no pointers.
+    unsafe {
+        libc::_exit(1)
+    }
+    #[cfg(not(unix))]
+    std::process::abort()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

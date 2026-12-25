@@ -24,14 +24,14 @@ mod slots;
 
 pub(crate) use output::{output_window, toggle_output_window};
 pub(crate) use plugin_menu::{Kept, SCAN_REFRESH, in_process_scan_note, keep_held, pick_instrument, scanning_text};
-pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
+pub use plugin_menu::{instrument_menu, plugin_failure, plugin_info, plugin_menu};
 pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{input_name, route_name, route_popup};
 #[cfg(test)]
 use sends::dragged_send_db;
 pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
 pub(crate) use sends::{announce_send_pre_fader_changes, send_slot, send_window, sync_rename_draft};
-pub(crate) use slots::{finish_bypass_gesture, full_name, gesture_holds_merge, insert_slot, instrument_slot, shown_name};
+pub(crate) use slots::{finish_bypass_gesture, full_name, gesture_holds_merge, gesture_under_way, insert_slot, instrument_slot, shown_name};
 
 pub fn strip_width(narrow: bool) -> f32 {
     if narrow { 64.0 } else { 98.0 }
@@ -41,10 +41,11 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     // The Edit window's status line is not on screen here, so a status (a warning or an error) shows here too.
     // A long one (a long file name) wraps, so a narrow window shows it, up to three lines: the
     // strips stay in view, and all of it is on hover.
-    if !app.ui.status.is_empty() {
+    let status = app.status_shown();
+    if !status.is_empty() {
         let t = Tokens::current();
         let wrap = (ui.available_width() - 20.0).max(40.0);
-        let galley = crate::edit_window::status_galley(ui, &app.ui.status, wrap, 3);
+        let galley = crate::edit_window::status_galley(ui, &status, wrap, 3);
         let height = (galley.size().y + 8.0).max(22.0);
         egui::Panel::bottom("mix_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
             let r = ui.max_rect();
