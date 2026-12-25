@@ -90,6 +90,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.tempo_ops", "Tempo Operations", "", None),
     ("window.time_ops", "Time Operations", "", None),
     ("window.midi_ops", "MIDI Operations", "", None),
+    ("window.input_quantize", "Input Quantize", "", None),
     ("window.rtp", "MIDI Real-Time Properties", "", None),
     ("window.midi_track_offsets", "MIDI Track Offsets", "", None),
     ("window.import_aaf", "Import Session Data (AAF)", "", None),
@@ -196,6 +197,7 @@ const DIALOG_COMMANDS: &[&str] = &[
     "track.playlist_delete_unused",
     "markers.add",
     "track.new",
+    "track.batch_rename",
     "file.bounce_mix",
     "session.new",
     "file.import_audio",
@@ -292,6 +294,7 @@ pub fn tree() -> Vec<MenuNode> {
         insert_path(&mut roots, line);
     }
     insert_path(&mut roots, "Window > Reset Panel Layout");
+    insert_path(&mut roots, "Track > Batch Rename Tracks");
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
     insert_path(&mut roots, "Window > Plugin Manager");
     insert_path(&mut roots, "Window > Plugin Browser");
@@ -827,6 +830,7 @@ pub(crate) const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Event > Tempo Operations > Tempo Operations Window", "window.tempo_ops"),
     ("Event > Time Operations > Time Operations Window", "window.time_ops"),
     ("Event > MIDI Operations > MIDI Operations Window", "window.midi_ops"),
+    ("Event > MIDI Operations > Input Quantize...", "window.input_quantize"),
     ("Event > MIDI Real-Time Properties", "window.rtp"),
     ("Event > MIDI Track Offsets", "window.midi_track_offsets"),
     ("Event > Step Sequencer", "window.step_grid"),
@@ -1220,6 +1224,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.tempo_ops" => toggle(&mut app.ui.show_tempo_ops),
         "window.time_ops" => toggle(&mut app.ui.show_time_ops),
         "window.midi_ops" => toggle(&mut app.ui.show_midi_ops),
+        "window.input_quantize" => toggle(&mut app.ui.show_input_quantize),
         "window.rtp" => toggle(&mut app.ui.show_rtp),
         "window.midi_track_offsets" => toggle(&mut app.ui.show_midi_offsets),
         "window.playback_engine" => toggle(&mut app.ui.show_playback_engine),
@@ -1268,10 +1273,12 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.workspace" | "window.workspace_presets" | "window.workspace_sounds" | "window.workspace_front" => {
             app.ui.show_workspace = true;
+            crate::panels::workspace::after_command(app);
             json!({"value": true})
         }
         "window.workspace_close" => {
             app.ui.show_workspace = false;
+            crate::panels::workspace::after_command(app);
             json!({"value": false})
         }
         "window.configurations" => toggle(&mut app.ui.show_configurations),
@@ -1295,7 +1302,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.arrange_tile" | "window.arrange_tile_h" | "window.arrange_tile_v" | "window.arrange_cascade" => {
             if let Err(error) = crate::docking::arrange(app) {
-                app.ui.status = crate::localized_format!("Panel windows could not be arranged: {error}", error = error);
+                app.ui.say(crate::localized_format!("Panel windows could not be arranged: {error}", error = error));
             }
             app.arrange_request = true;
             json!({})
@@ -1316,6 +1323,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             crate::preferences::discard_drafts(app);
             app.ui.show_automation = false;
             app.ui.show_midi_offsets = false;
+            app.ui.show_input_quantize = false;
             app.extra.show_loudness = false;
             app.close_all_plugin_windows();
             app.ui.output_window = None;
@@ -1447,6 +1455,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                             app.ui.media_catalog = app.engine.media_catalog.clone();
                         }
                         (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item) = palette;
+                        crate::panels::workspace::after_command(app);
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);
                         // The list is newest first, so this keeps the newest, as `recent::note` does.

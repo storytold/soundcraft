@@ -416,6 +416,11 @@ pub trait PluginEditor: Send {
     /// returns parameter edits made in the editor as `(param id, value)` in SoundCraft units (ids
     /// and ranges of [`PluginInfo::params`]).
     fn idle(&mut self) -> Vec<(String, f32)>;
+    /// Lets the open window run its timers and paint, where the system gives a plugin's window no time
+    /// of its own while SoundCraft is busy (Windows). This is the plugin's own drawing and can take
+    /// long, so open windows take turns at it: call it often, but not for every window every UI frame.
+    /// Main thread only.
+    fn service_window(&mut self) {}
     /// True once after the plugin said its state changed in a way its parameters don't show
     /// (CLAP `state.mark_dirty`), so the session stores the new state.
     fn state_changed(&mut self) -> bool {

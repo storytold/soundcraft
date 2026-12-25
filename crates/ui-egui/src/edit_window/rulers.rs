@@ -77,6 +77,7 @@ fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
 /// The tempo ruler: a flag and its tempo at each change. Double-click opens the Tempo Change
 /// dialog, dragging a flag moves its change, Alt-click removes it.
 fn tempo_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Session, tl: Rect, row: Rect) {
+    let t = Tokens::current();
     let sr = s.sample_rate;
     let mut last_label = f32::MIN;
     // Where each change after the first can be grabbed: its flag and its tempo.
@@ -97,7 +98,7 @@ fn tempo_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Ses
                 Align2::LEFT_CENTER,
                 format!("{}", (ev.bpm * 100.0).round() / 100.0),
                 bold(11.0),
-                Color32::from_rgb(230, 240, 230),
+                t.marker_text,
             );
             right = label.max.x;
         }
@@ -627,7 +628,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                         Align2::LEFT_CENTER,
                         format!("{}/{}", ev.numerator, ev.denominator),
                         bold(11.0),
-                        Color32::from_rgb(230, 236, 240),
+                        t.marker_text,
                     );
                 }
             }

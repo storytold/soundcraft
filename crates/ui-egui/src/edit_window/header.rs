@@ -225,7 +225,7 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
     } else if track.is_folder() {
         t.text
     } else {
-        t.text.lerp_to_gamma(t.text_dim, 0.4)
+        t.text.lerp_to_gamma(t.text_dim, 0.2)
     };
     let font = bold(12.5);
     let number_w = if number.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(number.clone(), font.clone(), name_color).size().x };
@@ -715,7 +715,7 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
     let [top, bottom] = t.slot_face.map(|f| f.lerp_to_gamma(tint, k));
     raised_key(ui.painter(), r, [shade(top, 0.08), shade(bottom, -0.12)], resp.hovered());
     let ink = match look {
-        KeyLook::Lit => t.text_dark,
+        KeyLook::Lit => t.text_on(top.lerp_to_gamma(bottom, 0.5)),
         KeyLook::Implied => t.text.lerp_to_gamma(color, 0.3),
         KeyLook::Off | KeyLook::Safe => t.text,
     };

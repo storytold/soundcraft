@@ -257,9 +257,13 @@ impl SoundApp {
     }
 
     /// Open the MIDI inputs once, hand them to the audio engine, and keep following devices that
-    /// are plugged in or removed. Collects what is played while recording.
+    /// are plugged in or removed (the status line says when one in use goes away or comes back).
+    /// Collects what is played while recording.
     pub(crate) fn service_midi(&mut self, now: f64) {
-        let Some(p) = &self.player else { return };
+        let Some(p) = &self.player else {
+            self.say_midi_news();
+            return;
+        };
         match &mut self.midi_inputs {
             None => {
                 let m = MidiInputs::open(self.ui.midi_inputs_off.clone());
@@ -284,6 +288,38 @@ impl SoundApp {
                 }
             }
         }
+        self.say_midi_news();
+    }
+
+    /// Tell the user on the status line about MIDI input devices that went away or came back: a
+    /// keyboard knocked out mid-take goes silent, and this says why. An audio device problem still
+    /// on the line, said since the last Play, Record, Apply or Reconnect, stays: it says what to do
+    /// (Reconnect, a take kept up to a point), and an audio interface with MIDI ports takes them
+    /// along when it goes. The MIDI news is then in the log only (`MidiInputs` logs every loss and return).
+    fn say_midi_news(&mut self) {
+        let Some(news) = self.midi_inputs.as_mut().map(MidiInputs::take_news).filter(|n| !n.is_empty()) else { return };
+        // So does what Stop said about a take it couldn't read back.
+        if self.shows_audio_problem() || self.take_notice_shown() {
+            return;
+        }
+        let quoted = |names: &[String]| names.iter().map(|n| format!("“{n}”")).collect::<Vec<_>>().join(", ");
+        let mut said = Vec::new();
+        match news.gone.len() {
+            0 => {}
+            1 => {
+                said.push(crate::localized_format!("MIDI input {name} was disconnected. Notes held on it were released.", name = quoted(&news.gone)))
+            }
+            _ => said.push(crate::localized_format!(
+                "MIDI inputs {names} were disconnected. Notes held on them were released.",
+                names = quoted(&news.gone)
+            )),
+        }
+        match news.back.len() {
+            0 => {}
+            1 => said.push(crate::localized_format!("MIDI input {name} is connected again.", name = quoted(&news.back))),
+            _ => said.push(crate::localized_format!("MIDI inputs {names} are connected again.", names = quoted(&news.back))),
+        }
+        self.ui.say(said.join(" "));
     }
 
     /// Use or ignore a MIDI input port. Remembered in the UI prefs.
@@ -466,8 +502,8 @@ fn midi_take_problem(gaps: usize, uncollected: u64, confirmed: bool) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::{
-        MidiPass, MidiTakeEvent, PassStop, Range, RecordedMidi, Samples, SoundApp, midi_pass_waits, midi_take_problem, midi_take_span, pass_stop,
-        pass_with_known_stop, span_keeping_captured,
+        MidiInputs, MidiPass, MidiTakeEvent, PassStop, Range, RecordedMidi, Samples, SoundApp, midi_pass_waits, midi_take_problem, midi_take_span,
+        pass_stop, pass_with_known_stop, span_keeping_captured,
     };
     use crate::TransportRequest;
     use serde_json::json;
@@ -759,6 +795,115 @@ mod tests {
         let clip = app.engine.session().track(all).unwrap().clips().first().unwrap().clone();
         let ClipContent::Midi { sequence } = clip.content else { panic!("not a MIDI clip") };
         assert_eq!((clip.start, notes(&sequence)), (69_600, shown), "the take holds what was shown");
+    }
+
+    /// An interface with MIDI ports is unplugged while recording: its MIDI port goes up to 2 s after
+    /// the audio, and that must not hide that the recording stopped.
+    #[test]
+    fn midi_news_leaves_what_the_line_says_about_the_audio() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Interface".into()]));
+        let scan = |app: &mut SoundApp, ports: &[&str]| {
+            let m = app.midi_inputs.as_mut().unwrap();
+            m.set_port_names(ports.iter().map(|p| (*p).to_string()).collect());
+            m.rescan();
+            app.service_midi(0.0);
+            app.ui.status.clone()
+        };
+        app.say_audio_problem("the audio stopped".into(), false);
+        assert_eq!(scan(&mut app, &[]), "the audio stopped");
+        assert_eq!(scan(&mut app, &["Interface"]), "the audio stopped", "the audio still waits for Reconnect");
+        // Anything else on the line is replaced, and so is the audio message once the devices are open again.
+        app.ui.status = "Saved".into();
+        assert!(scan(&mut app, &[]).contains("disconnected"));
+        app.say_audio_problem("the audio stopped".into(), false);
+        app.set_player(None);
+        assert!(scan(&mut app, &["Interface"]).contains("connected again"));
+    }
+
+    /// An app with one MIDI input port, "Keys", and a scan that takes the given ports.
+    fn app_with_keys() -> SoundApp {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+        app
+    }
+
+    fn scan(app: &mut SoundApp, ports: &[&str]) -> String {
+        let m = app.midi_inputs.as_mut().unwrap();
+        m.set_port_names(ports.iter().map(|p| (*p).to_string()).collect());
+        m.rescan();
+        app.service_midi(0.0);
+        app.ui.status.clone()
+    }
+
+    /// What the status line says about the audio devices and about MIDI devices reaches screen
+    /// readers too: each line is also the live region's announcement.
+    #[test]
+    fn audio_and_midi_device_lines_are_announced() {
+        let mut app = app_with_keys();
+        app.input_failed(soundcraft_playback::record::Trouble::Device("“Interface” is unavailable".into()));
+        assert!(app.ui.status.contains("Reconnect"), "{}", app.ui.status);
+        assert_eq!(app.ui.announcement, app.ui.status, "the audio device problem");
+        app.ui.status = "Saved".into();
+        let gone = scan(&mut app, &[]);
+        assert!(gone.contains("disconnected"), "{gone}");
+        assert_eq!(app.ui.announcement, gone, "the MIDI device that went away");
+        let back = scan(&mut app, &["Keys"]);
+        assert_eq!(app.ui.announcement, back, "the MIDI device that is back");
+        app.input_failed(soundcraft_playback::record::Trouble::Disk("the disk is full".into()));
+        assert_eq!(app.ui.announcement, app.ui.status, "a disk problem");
+    }
+
+    /// A full disk or a writer error has nothing to do with the devices: MIDI news replaces it as any other line.
+    #[test]
+    fn a_disk_or_writer_problem_does_not_hold_back_midi_news() {
+        for trouble in [
+            soundcraft_playback::record::Trouble::Disk("the disk is full".into()),
+            soundcraft_playback::record::Trouble::Bug("the writer failed".into()),
+        ] {
+            let mut app = app_with_keys();
+            app.input_failed(trouble);
+            assert!(app.ui.status.contains("then record again"), "{}", app.ui.status);
+            assert!(scan(&mut app, &[]).contains("disconnected"));
+        }
+    }
+
+    /// The input and the output fail together: the second comes when the recording has already
+    /// stopped, and is added to the line that says so instead of replacing it.
+    #[test]
+    fn the_second_device_to_fail_is_added_to_the_stopped_recording() {
+        let mut app = app_with_keys();
+        let (stopped, idle) = ("Recording stopped: the output is unavailable The take is kept up to there.", "Audio input: the input is unavailable");
+        app.say_audio_problem(stopped.into(), true);
+        app.say_audio_problem(idle.into(), false);
+        assert_eq!(app.ui.status, format!("{stopped} {idle}"));
+        app.say_audio_problem(idle.into(), false);
+        assert_eq!(app.ui.status, format!("{stopped} {idle}"), "said again, not added twice");
+        assert_eq!(scan(&mut app, &[]), format!("{stopped} {idle}"), "the joined line holds the MIDI news back too");
+        // A problem that stopped no recording is replaced by the next one.
+        app.ui.status = "Saved".into();
+        app.say_audio_problem(idle.into(), false);
+        app.say_audio_problem("Audio output: the output is unavailable".into(), false);
+        assert_eq!(app.ui.status, "Audio output: the output is unavailable");
+    }
+
+    /// The second device to fail after a recording whose take Stop couldn't read back: what becomes of the take is said
+    /// once, and MIDI news leaves it on the line.
+    #[test]
+    fn a_take_that_could_not_be_read_back_is_said_once_and_stays() {
+        let unread = "A take couldn't be read from its Media Folder.";
+        let mut app = app_with_keys();
+        let notice = format!("Recording stopped: the output is unavailable. {unread}");
+        (app.take_unread, app.take_notice) = (true, Some(notice.clone()));
+        app.say_audio_problem(notice, true);
+        app.input_failed(soundcraft_playback::record::Trouble::Device("“Interface” is unavailable".into()));
+        assert_eq!(app.ui.status.matches(unread).count(), 1, "{}", app.ui.status);
+        assert!(app.ui.status.contains("Reconnect"), "{}", app.ui.status);
+        let line = app.ui.status.clone();
+        assert_eq!(scan(&mut app, &[]), line);
+        // Also when Stop alone said it.
+        app.audio_problem = None;
+        assert_eq!(scan(&mut app, &["Keys"]), line);
     }
 
     #[test]
