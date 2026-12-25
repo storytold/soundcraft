@@ -63,6 +63,8 @@ pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
 mod audition;
 mod callback;
 mod line;
+#[cfg(not(target_arch = "wasm32"))]
+mod priority;
 mod stream;
 
 use callback::{AudioState, Fault, PublicationSlot, Side, take_meter_snapshot};

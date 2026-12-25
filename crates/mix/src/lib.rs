@@ -78,6 +78,8 @@ mod offline;
 mod overview;
 mod pan;
 mod parts;
+#[cfg(target_os = "linux")]
+mod priority;
 mod routing;
 mod send_automation;
 #[cfg(not(target_arch = "wasm32"))]
@@ -111,6 +113,8 @@ pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
 pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
 use parts::{Offered, bus_channels, new_bus, structure_key};
+#[cfg(target_os = "linux")]
+pub use priority::{PriorityRefused, raise_audio_priority};
 use routing::{processing_order, solo_muted_tracks};
 pub use routing::{reads_bus, solo_mutes};
 pub use stream::playback_reading;

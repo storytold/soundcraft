@@ -110,10 +110,14 @@ where
     let mut window = LoadWindow::default();
     let host = device.id().ok().map(|id| id.host().name());
     let hz = config.sample_rate;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut priority = super::priority::AskOnce::new();
     device.build_output_stream(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
+            #[cfg(not(target_arch = "wasm32"))]
+            priority.ask(data.len() / frame, hz);
             guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)), data.len() / frame, hz);
             let Some(state) = state.state() else { return };
             #[cfg(not(target_arch = "wasm32"))]

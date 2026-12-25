@@ -21,5 +21,8 @@ log.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+thread-priority.workspace = true
+
 [lints]
 workspace = true

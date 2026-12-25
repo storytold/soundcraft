@@ -185,10 +185,14 @@ where
     let chunk = scratch.len();
     let mut owed = 0;
     let (frame, hz) = (usize::from(config.channels).max(1), config.sample_rate);
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut priority = crate::priority::AskOnce::new();
     device.build_input_stream(
         config,
         move |data: &[T], info: &cpal::InputCallbackInfo| {
             crate::mark_audio_thread();
+            #[cfg(not(target_arch = "wasm32"))]
+            priority.ask(data.len() / frame, hz);
             sh.input_latency.observe(crate::latency::input_report(info), data.len() / frame, hz);
             sh.guarded(|| {
                 for part in data.chunks(chunk) {

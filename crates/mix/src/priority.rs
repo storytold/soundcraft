@@ -1,0 +1,86 @@
+use thread_priority::{Error, RealtimeThreadSchedulePolicy, ThreadPriority, ThreadSchedulePolicy};
+
+/// Why Linux gave a thread no realtime priority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriorityRefused {
+    /// The user may not have it (`RLIMIT_RTPRIO`, "rtprio" in limits.conf).
+    NotAllowed,
+    /// The system's error number, or 0 for a value it would not take.
+    Failed(i32),
+}
+
+impl std::fmt::Display for PriorityRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PriorityRefused::NotAllowed => write!(f, "this user may not use it (set \"rtprio\" in /etc/security/limits.d to allow it)"),
+            PriorityRefused::Failed(code) => write!(f, "error {code}"),
+        }
+    }
+}
+
+/// Above every ordinary program, below what audio servers use for their own threads.
+const PRIORITY: u8 = 10;
+
+/// Gives the calling thread realtime priority, where the user's limits allow it, so that a busy
+/// computer doesn't hold it up. A thread that already has it (an audio server's own) keeps what it
+/// has. A few system calls and no allocation.
+///
+/// Not through RealtimeKit, which grants it to users without the limit: it wants a cap on the
+/// realtime the whole process may use without a pause (`RLIMIT_RTTIME`), and Linux ends a process
+/// that goes over it. A plug-in that hangs would then take the session with it.
+pub fn raise_audio_priority() -> Result<(), PriorityRefused> {
+    let thread = thread_priority::thread_native_id();
+    // A policy the crate doesn't know has flags that only another library sets.
+    if !matches!(thread_priority::thread_schedule_policy(), Ok(ThreadSchedulePolicy::Normal(_))) {
+        return Ok(());
+    }
+    let policy = ThreadSchedulePolicy::Realtime(RealtimeThreadSchedulePolicy::RoundRobin);
+    let priority = PRIORITY.try_into().map(ThreadPriority::Crossplatform).map_err(|_| PriorityRefused::Failed(0))?;
+    thread_priority::set_thread_priority_and_policy(thread, priority, policy).map_err(|e| match e {
+        // EPERM
+        Error::OS(1) => PriorityRefused::NotAllowed,
+        Error::OS(code) => PriorityRefused::Failed(code),
+        _ => PriorityRefused::Failed(0),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thread_priority::{set_thread_priority_and_policy, thread_native_id, thread_schedule_policy_param};
+
+    fn on_a_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::spawn(f).join().unwrap()
+    }
+
+    #[test]
+    fn a_thread_gets_realtime_priority_or_stays_as_it_was() {
+        let (before, asked, after) = on_a_thread(|| {
+            let now = || thread_schedule_policy_param(thread_native_id()).unwrap();
+            (now(), raise_audio_priority(), now())
+        });
+        match asked {
+            Ok(()) => assert!(matches!(after.0, ThreadSchedulePolicy::Realtime(_)), "{after:?}"),
+            Err(_) => assert_eq!(after, before),
+        }
+    }
+
+    #[test]
+    fn a_thread_that_is_realtime_already_keeps_its_priority() {
+        let changed = on_a_thread(|| {
+            let fifo = ThreadSchedulePolicy::Realtime(RealtimeThreadSchedulePolicy::Fifo);
+            let higher = ThreadPriority::Crossplatform((PRIORITY + 5).try_into().unwrap());
+            // Where the user may not have it there is nothing to keep.
+            if set_thread_priority_and_policy(thread_native_id(), higher, fifo).is_err() {
+                return None;
+            }
+            let now = || thread_schedule_policy_param(thread_native_id()).unwrap();
+            let before = now();
+            raise_audio_priority().unwrap();
+            Some((before, now()))
+        });
+        if let Some((before, after)) = changed {
+            assert_eq!(after, before);
+        }
+    }
+}
