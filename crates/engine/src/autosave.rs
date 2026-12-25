@@ -627,14 +627,18 @@ fn has_its_own(src: &Source, file: &Path, held: &Path, dir: &Path) -> bool {
     if file.starts_with(&autosaves) || crate::io::one_file(&file, held) {
         return false;
     }
-    let Some(mut own) = Frames::open(&file) else { return false };
+    let Ok(mut own) = Frames::open(&file) else { return false };
     let (from, to) = (u64::from(src.sample_rate), u64::from(own.rate));
     // At another rate the length was rounded once each way.
     let expected = if from == to || from == 0 { src.frames } else { (src.frames.saturating_mul(to) / from).saturating_sub(to.div_ceil(from) + 1) };
-    let mut held = Frames::open(held);
-    if held.as_ref().is_some_and(|held| held.rate != own.rate) {
-        return false;
-    }
+    let mut held = match Frames::open(held) {
+        Ok(held) if held.rate != own.rate => return false,
+        Ok(held) => Some(held),
+        Err(Unusable::Damaged) => None,
+        // Out of reach for now, as when another program has it open: it may be the good copy.
+        Err(Unusable::Unread) => return false,
+    };
+    let rounding = held.as_ref().map_or(0.0, |held| own.rounding().max(held.rounding()));
     let mut frames = 0u64;
     loop {
         let Ok(block) = own.next(None) else { return false };
@@ -644,10 +648,14 @@ fn has_its_own(src: &Source, file: &Path, held: &Path, dir: &Path) -> bool {
         if let Some(other) = &mut held {
             match other.next(Some(wanted)) {
                 Ok(other) if len == 0 && other.first().is_none_or(Vec::is_empty) => {}
-                Ok(other) if other.first().map_or(0, Vec::len) < len => held = None,
-                Ok(other) if same_audio(&block, &other) => {}
-                Ok(_) => return false,
-                Err(()) => held = None,
+                // (what a shorter `held` has must be in the song's file all the same)
+                Ok(other) if len > 0 && same_audio(&block, &other, rounding) => {
+                    if other.first().map_or(0, Vec::len) < len {
+                        held = None;
+                    }
+                }
+                Ok(_) | Err(Unusable::Unread) => return false,
+                Err(Unusable::Damaged) => held = None,
             }
         }
         if len == 0 {
@@ -663,12 +671,27 @@ fn has_its_own(_: &Source, _: &Path, _: &Path, _: &Path) -> bool {
     false
 }
 
-/// Whether two blocks hold the same audio, apart from what saving it at a lower bit depth changes.
+/// Whether `block` starts with the audio of `held`, apart from differences up to `rounding`.
 #[cfg(not(target_arch = "wasm32"))]
-fn same_audio(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
-    const ROUNDING: f32 = 1.0 / 8192.0;
-    let same = |(x, y): (&f32, &f32)| x == y || (x - y).abs() <= ROUNDING;
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.len() == b.len() && a.iter().zip(b).all(same))
+fn same_audio(block: &[Vec<f32>], held: &[Vec<f32>], rounding: f32) -> bool {
+    let same = |(x, y): (&f32, &f32)| x == y || (x - y).abs() <= rounding;
+    // (a file at its end may give no channels at all)
+    held.is_empty() || block.len() == held.len() && block.iter().zip(held).all(|(a, b)| a.len() >= b.len() && a.iter().zip(b).all(same))
+}
+
+/// Why an audio file can't be read on.
+#[cfg(not(target_arch = "wasm32"))]
+enum Unusable {
+    Damaged,
+    /// The system didn't let it be read, which says nothing about what is in it.
+    Unread,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<craft_audio::AudioError> for Unusable {
+    fn from(err: craft_audio::AudioError) -> Unusable {
+        if matches!(err, craft_audio::AudioError::Io(_)) { Unusable::Unread } else { Unusable::Damaged }
+    }
 }
 
 /// An audio file read from start to end, a block at a time.
@@ -682,21 +705,29 @@ struct Frames {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Frames {
-    fn open(path: &Path) -> Option<Frames> {
-        let file = crate::io::open_read(path).ok()?;
+    fn open(path: &Path) -> std::result::Result<Frames, Unusable> {
+        let file = crate::io::open_read(path).map_err(|_| Unusable::Unread)?;
         let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
-        let dec = craft_audio::Decoder::open(Arc::new(file), ext.as_deref(), &craft_audio::DecodeOptions::default()).ok()?;
+        let dec = craft_audio::Decoder::open(Arc::new(file), ext.as_deref(), &craft_audio::DecodeOptions::default())?;
         let rate = dec.info().sample_rate;
-        (rate > 0).then_some(Frames { dec, rate, left: Vec::new() })
+        if rate > 0 { Ok(Frames { dec, rate, left: Vec::new() }) } else { Err(Unusable::Damaged) }
+    }
+
+    /// The most that saving at the file's bit depth can change a sample by, dither included.
+    fn rounding(&self) -> f32 {
+        match self.dec.info().sample_format {
+            craft_audio::SampleFormat::Int16 => 1.0 / 16384.0,
+            _ => 1.0 / 4_194_304.0,
+        }
     }
 
     /// The next `len` frames, fewer only at the end of the file, or as many as come at once. An error
     /// when the file is damaged there.
-    fn next(&mut self, len: Option<usize>) -> std::result::Result<Vec<Vec<f32>>, ()> {
+    fn next(&mut self, len: Option<usize>) -> std::result::Result<Vec<Vec<f32>>, Unusable> {
         while self.left.first().map_or(0, Vec::len) < len.unwrap_or(1) {
-            let block = self.dec.next_block().map_err(|_| ())?;
+            let block = self.dec.next_block()?;
             if self.dec.info().damaged > 0 {
-                return Err(());
+                return Err(Unusable::Damaged);
             }
             let Some(block) = block else { break };
             if self.left.is_empty() {
@@ -704,7 +735,7 @@ impl Frames {
             } else if self.left.len() == block.channels.len() {
                 self.left.iter_mut().zip(block.channels).for_each(|(left, new)| left.extend(new));
             } else {
-                return Err(());
+                return Err(Unusable::Damaged);
             }
         }
         let have = self.left.first().map_or(0, Vec::len);
@@ -3183,6 +3214,16 @@ mod tests {
                 std::fs::copy(held, own)?;
                 wav(own, |ch| ch.iter_mut().skip(2400).for_each(|x| *x = 0.0), BitDepth::Float32)
             }),
+            ("a longer take over a very short one", true, |held, own| {
+                std::fs::copy(held, own)?;
+                wav(held, |ch| ch.truncate(100), BitDepth::Float32)?;
+                wav(own, |ch| ch.iter_mut().for_each(|x| *x = -*x), BitDepth::Float32)
+            }),
+            ("silence for a very quiet take", true, |held, own| {
+                wav(held, |ch| ch.iter_mut().for_each(|x| *x *= 2e-4), BitDepth::Float32)?;
+                std::fs::copy(held, own)?;
+                wav(own, |ch| ch.fill(0.0), BitDepth::Float32)
+            }),
             ("a hard link", true, |held, own| std::fs::hard_link(held, own)),
             ("a copy", false, |held, own| std::fs::copy(held, own).map(|_| ())),
             ("a copy at 16 bits", false, |held, own| {
@@ -3194,6 +3235,13 @@ mod tests {
                 std::fs::write(held, b"damaged")
             }),
         ];
+        #[cfg(unix)]
+        cases.push(("another take, the autosaved one out of reach", true, |held, own| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::copy(held, own)?;
+            wav(own, |ch| ch.iter_mut().for_each(|x| *x = -*x), BitDepth::Float32)?;
+            std::fs::set_permissions(held, std::fs::Permissions::from_mode(0o000))
+        }));
         #[cfg(unix)]
         cases.push(("a link", true, |held, own| std::os::unix::fs::symlink(held, own)));
         for (what, stays, put) in cases {
