@@ -2598,8 +2598,8 @@ pub(super) fn share_gain_in_overlaps(
     let mut edges: Vec<i64> = order.iter().filter_map(|&i| clips.get(i)).flat_map(|c| [c.start, c.end()]).collect();
     edges.sort_unstable();
     edges.dedup();
-    // Each overlap, from its first to its last sample, with the shared level at both.
-    let mut overlaps: Vec<((i64, f32), (i64, f32))> = Vec::new();
+    // The points of the shared level in each overlap, from its first to its last sample.
+    let mut overlaps: Vec<(i64, i64, Vec<(i64, f32)>)> = Vec::new();
     {
         let lines: Vec<(&soundcraft_model::Clip, EnvLookup)> =
             order.iter().filter_map(|&i| clips.get(i)).map(|c| (&**c, EnvLookup::new(&c.gain_env))).collect();
@@ -2615,7 +2615,7 @@ pub(super) fn share_gain_in_overlaps(
             let differs = |at: i64| playing.windows(2).any(|w| matches!(w, [a, b] if (db(a, at) - db(b, at)).abs() > 1e-3));
             let stays = playing.iter().any(|(c, _)| !c.range().overlaps(&range));
             if stays && playing.iter().any(|(c, _)| c.range().overlaps(&range)) {
-                overlaps.push(((from, 0.0), (to, 0.0)));
+                overlaps.push((from, to, vec![(from, 0.0), (to, 0.0)]));
                 continue;
             }
             let inside = || playing.iter().flat_map(|(c, _)| c.gain_env.iter().map(|p| c.start + p.0)).filter(|at| (from..=to).contains(at));
@@ -2624,12 +2624,21 @@ pub(super) fn share_gain_in_overlaps(
             }
             // From the level of the clip that was there first to that of the one that goes on.
             let level = |of: Option<i64>, key: &dyn Fn(&soundcraft_model::Clip) -> i64, at: i64| {
-                let here = playing.iter().filter(|(c, _)| Some(key(c)) == of).map(|l| db(l, at)).fold(f32::NEG_INFINITY, f32::max);
-                playing.iter().map(|l| db(l, at) - BELOW_LOUDEST).fold(here, f32::max)
+                playing.iter().filter(|(c, _)| Some(key(c)) == of).map(|l| db(l, at)).fold(f32::NEG_INFINITY, f32::max)
             };
             let first = level(playing.iter().map(|(c, _)| c.start).min(), &|c| c.start, from);
             let last = level(playing.iter().map(|(c, _)| c.end()).max(), &|c| c.end(), to);
-            overlaps.push(((from, first), (to, last)));
+            let line = |at: i64| if to > from { first + (last - first) * ((at - from) as f32 / (to - from) as f32) } else { first };
+            // A clip that comes up between the two lifts the line there, or it would keep all of that as its own gain.
+            let mut points: Vec<(i64, f32)> = [from, to]
+                .into_iter()
+                .chain(inside())
+                .map(|at| (at, playing.iter().map(|l| db(l, at) - BELOW_LOUDEST).fold(line(at), f32::max)))
+                .filter(|&(at, db)| at == from || at == to || db > line(at))
+                .collect();
+            points.sort_by_key(|p| p.0);
+            points.dedup_by_key(|p| p.0);
+            overlaps.push((from, to, points));
         }
     }
     let mut kept = Vec::new();
@@ -2638,20 +2647,21 @@ pub(super) fn share_gain_in_overlaps(
         let own = std::mem::take(&mut c.gain_env);
         let env = EnvLookup::new(&own);
         let (mut line, mut rest) = (Vec::new(), Vec::new());
-        let first = overlaps.partition_point(|&((from, _), _)| from < c.start);
+        let first = overlaps.partition_point(|&(from, ..)| from < c.start);
         let mut done = i64::MIN;
-        for &((from, a), (to, b)) in overlaps.iter().skip(first).take_while(|&&((from, _), _)| from < c.end()) {
+        for (from, to, shared) in overlaps.iter().skip(first).take_while(|(from, ..)| *from < c.end()) {
             let (from, to) = (from - c.start, to - c.start);
-            let shared = |at: i64| if to > from { a + (b - a) * ((at - from) as f32 / (to - from) as f32) } else { a };
+            let shared: Vec<(i64, f32)> = shared.iter().map(|&(at, db)| (at - c.start, db)).collect();
+            let level = EnvLookup::new(&shared);
             // The clip's own line up to the overlap, the shared one in it, and its own again from the sample after.
             line.extend(own.iter().copied().filter(|p| p.0 >= done && p.0 < from));
             if from > 0 && from > done {
                 line.push((from - 1, env.db(from - 1)));
                 rest.push((from - 1, 0.0));
             }
-            line.extend([(from, a - c.gain_db), (to, b - c.gain_db)]);
-            let points = own.iter().map(|p| p.0).filter(|&at| at > from && at < to);
-            rest.extend([from].into_iter().chain(points).chain((to > from).then_some(to)).map(|at| (at, c.gain_db + env.db(at) - shared(at))));
+            line.extend(shared.iter().map(|&(at, db)| (at, db - c.gain_db)));
+            let points = own.iter().filter(|p| p.0 > from && p.0 < to).chain(&shared);
+            rest.extend(points.map(|&(at, _)| (at, c.gain_db + env.db(at) - level.db(at))));
             done = to + 1;
             if done < c.length {
                 line.push((done, env.db(done)));
@@ -2701,12 +2711,25 @@ fn clip_gain_to_vol(e: &mut Engine, p: &Value) -> Result<Value> {
         let mut kept = Vec::new();
         if let Some(pl) = tr.playlist_mut() {
             kept = share_gain_in_overlaps(&mut pl.clips.iter_mut().collect::<Vec<_>>(), r);
+            // Where the clips that play lie: the start of each, and the furthest end up to that one.
+            let mut spans: Vec<(i64, i64)> =
+                pl.clips.iter().filter(|c| c.is_audio() && !c.muted && c.range().overlaps(&r)).map(|c| (c.start, c.end())).collect();
+            spans.sort_unstable();
+            let mut reach = i64::MIN;
+            for span in &mut spans {
+                reach = reach.max(span.1);
+                span.1 = reach;
+            }
+            let plays = |at: i64| spans.partition_point(|s| s.0 <= at).checked_sub(1).and_then(|i| spans.get(i)).is_some_and(|s| s.1 > at);
             for c in pl.clips.iter_mut().filter(|c| c.range().overlaps(&r)) {
-                // Pin the unchanged level just outside the clip so the neighbouring segments keep their shape.
-                if c.start > 0 {
+                // Pin the unchanged level just outside the clip so the neighbouring segments keep their shape, but not
+                // inside another one that plays there, whose gain goes on the line too.
+                if c.start > 0 && (c.muted || !plays(c.start - 1)) {
                     pins.push((c.start - 1, level(c.start - 1)));
                 }
-                pins.push((c.end(), level(c.end())));
+                if c.muted || !plays(c.end()) {
+                    pins.push((c.end(), level(c.end())));
+                }
                 // The clip edges always get a point, so the envelope's first and last values hold out to them.
                 let mut ats = vec![c.start, c.end() - 1];
                 ats.extend(c.gain_env.iter().map(|&(o, _)| c.start + o).filter(|&at| at > c.start && at < c.end() - 1));

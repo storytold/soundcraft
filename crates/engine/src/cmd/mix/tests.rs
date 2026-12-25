@@ -3459,3 +3459,44 @@ fn clip_gain_to_volume_of_one_clip_leaves_its_neighbour_in_the_crossfade_alone()
         }
     }
 }
+
+#[test]
+fn clip_gain_to_volume_keeps_the_level_of_overlapping_clips_with_the_same_gain() {
+    for command in ["automation.clip_gain_to_volume", "edit.automation_coalesce_clip_gain_to_volume"] {
+        let (mut e, t) = crossfade_on_the_gain_lines();
+        for c in &mut e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips {
+            c.gain_db = -6.0;
+            c.gain_env.clear();
+        }
+        e.session_mut().edit.selection = Range::new(0, 8192);
+        let before = rendered(e.session());
+        e.execute(command, &json!({"track": t.0, "tracks": [t.0], "start": 0, "end": 8192})).unwrap();
+        let after = rendered(e.session());
+        assert!(e.session().track(t).unwrap().clips().iter().all(|c| c.gain_db == 0.0 && c.gain_env.is_empty()), "{command}");
+        for start in (0..8192).step_by(512) {
+            let delta = rms_db(&before[start..start + 512], &after[start..start + 512]);
+            assert!(delta.abs() < 0.2, "{command}: {start} changed by {delta} dB");
+        }
+    }
+}
+
+#[test]
+fn clip_gain_to_volume_does_not_boost_a_clip_that_comes_up_after_the_first_one_has_gone() {
+    for command in ["automation.clip_gain_to_volume", "edit.automation_coalesce_clip_gain_to_volume"] {
+        let (mut e, t) = crossfade_on_the_gain_lines();
+        let clips = &mut e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips;
+        clips[0].gain_env = vec![(1500, 0.0), (2900, -60.0)];
+        clips[1].gain_env = vec![(0, -60.0), (500, 0.0)];
+        e.session_mut().edit.selection = Range::new(0, 8192);
+        let before = rendered(e.session());
+        e.execute(command, &json!({"track": t.0, "tracks": [t.0], "start": 0, "end": 8192})).unwrap();
+        let after = rendered(e.session());
+        // What a clip keeps goes to the plugins and the pre-fader sends.
+        let most = e.session().track(t).unwrap().clips().iter().flat_map(|c| &c.gain_env).map(|p| p.1).fold(0.0, f32::max);
+        assert!(most < 24.1, "{command}: a clip keeps {most} dB");
+        for start in (0..8192).step_by(512) {
+            let delta = rms_db(&before[start..start + 512], &after[start..start + 512]);
+            assert!(delta.abs() < 0.5, "{command}: {start} changed by {delta} dB");
+        }
+    }
+}
