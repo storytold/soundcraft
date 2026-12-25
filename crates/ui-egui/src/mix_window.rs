@@ -4,7 +4,7 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular, rgb};
 use crate::widgets::{
     PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text,
-    raised_key, rec_toggle, selector_box_named, shade, surround_panner, text_toggle, vgradient,
+    raised_key, rec_toggle, record_safe_button, selector_box_named, shade, surround_panner, text_toggle, vgradient,
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -234,7 +234,7 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
                 }
             }
             let rest = Rect::from_min_max(pos2(ui.cursor().min.x, ui.clip_rect().min.y), ui.clip_rect().max);
-            if rest.width() > 4.0 && ui.interact(rest, ui.scope_id().with("past_strips"), Sense::click()).double_clicked() {
+            if rest.width() > 4.0 && ui.interact(rest, ui.scope_id().with("past_strips"), Sense::CLICK).double_clicked() {
                 let _ = crate::dialogs::open_or_refuse(app, "track.new");
             }
             drawn
@@ -1208,11 +1208,10 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
             let mut v = track.mixer.pan.get(i).copied().unwrap_or(0.0);
             let before = v;
-            let resp = pan_knob(&mut c, ks, &mut v, "Pan (drag; double-click centres)");
+            pan_knob(&mut c, ks, &mut v, &crate::localized_format!("{} pan {} (drag; double-click centres)", track.name, i + 1));
             if (v - before).abs() > f32::EPSILON {
                 let _ = app.engine.execute_merged("mix.pan", &json!({"track": id.0, "pan": v, "index": i}), &format!("pan:{}:{i}", id.0));
             }
-            let _ = resp;
             // Two readouts side by side stay inside the controls' width, clear of the margin folder frames run in.
             let pr = Rect::from_center_size(pos2(cx, y + 42.0), vec2((ks + 8.0).min(inner_w / n as f32 - 2.0), 13.0));
             inset(ui.painter(), pr, t.counter_bg);
@@ -1256,8 +1255,11 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
             crate::solo_mute::record_input_click(app, id, mods, "mix.input_monitor", track.mixer.input_monitor);
         }
         let record_label = crate::localized_format!("Record enable for {}", track.name);
-        let record = rec_toggle(&mut row, vec2(bw, 18.0), track.mixer.record_arm, &record_label);
-        if record.on_hover_text(crate::solo_mute::record_input_hint(video)).clicked() {
+        let safe = soundcraft_engine::record_safe::is_on(app.engine.session(), id);
+        let size = vec2(bw, 18.0);
+        let record =
+            if safe { record_safe_button(&mut row, size, &record_label) } else { rec_toggle(&mut row, size, track.mixer.record_arm, &record_label) };
+        if record.on_hover_text(crate::solo_mute::record_hint(video, safe)).clicked() {
             let mods = row.input(|i| i.modifiers);
             crate::solo_mute::record_input_click(app, id, mods, "mix.record_arm", track.mixer.record_arm);
         }
