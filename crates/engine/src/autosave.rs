@@ -9,6 +9,7 @@ use soundcraft_time::MAX_POSITION;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -34,6 +35,7 @@ pub struct Autosaver {
     jobs: Option<Sender<Job>>,
     thread: Option<std::thread::JoinHandle<()>>,
     failure: Arc<Mutex<Option<String>>>,
+    worked: Arc<AtomicBool>,
 }
 
 enum Job {
@@ -48,13 +50,22 @@ impl Autosaver {
     pub fn new(root: PathBuf) -> Autosaver {
         let (tx, rx) = channel();
         let failure = Arc::new(Mutex::new(None));
-        let writer =
-            Writer { root, failure: Arc::clone(&failure), folder: None, pending: None, take_folders: Vec::new(), last: None, written: Ok(()) };
+        let worked = Arc::new(AtomicBool::new(false));
+        let writer = Writer {
+            root,
+            failure: Arc::clone(&failure),
+            worked: Arc::clone(&worked),
+            folder: None,
+            pending: None,
+            take_folders: Vec::new(),
+            last: None,
+            written: Ok(()),
+        };
         let thread = std::thread::Builder::new().name("soundcraft-autosave".into()).spawn(move || writer.run(&rx));
         if let Err(e) = &thread {
             report(&failure, format!("{STOPPED}: {e}"));
         }
-        Autosaver { jobs: Some(tx), thread: thread.ok(), failure }
+        Autosaver { jobs: Some(tx), thread: thread.ok(), failure, worked }
     }
 
     /// Autosave `session`, opened from the session file `origin`, soon, with the plan of the
@@ -85,6 +96,11 @@ impl Autosaver {
         self.failure.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
+    /// Whether an autosave was written without a failure since the last call.
+    pub fn worked(&self) -> bool {
+        self.worked.swap(false, Ordering::Relaxed)
+    }
+
     fn send(&self, job: Job) {
         if self.jobs.as_ref().is_none_or(|tx| tx.send(job).is_err()) {
             report(&self.failure, STOPPED.into());
@@ -106,6 +122,8 @@ impl Drop for Autosaver {
 struct Writer {
     root: PathBuf,
     failure: Arc<Mutex<Option<String>>>,
+    /// Set by every write without a failure (`Autosaver::worked`).
+    worked: Arc<AtomicBool>,
     /// The open session's folder.
     folder: Option<Autosave>,
     /// The newest session not written yet.
@@ -164,6 +182,7 @@ impl Writer {
     fn write_pending(&mut self) {
         let Some((session, origin, recording)) = self.pending.take() else { return };
         self.last = Some(Instant::now());
+        let mut folders_noted = true;
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             if self.folder.is_none() {
                 self.folder = Some(Autosave::create(&self.root, &session.name)?);
@@ -184,6 +203,7 @@ impl Writer {
                         return Err(err);
                     }
                     report(&self.failure, err.to_string());
+                    folders_noted = false;
                 }
             }
             a.write(&session, origin.as_deref(), recording.as_ref())?;
@@ -197,8 +217,10 @@ impl Writer {
             Ok(written) => written.map_err(|e| e.to_string()),
             Err(_) => Err("internal error (see the log)".into()),
         };
-        if let Err(e) = &self.written {
-            report(&self.failure, e.clone());
+        match &self.written {
+            Ok(()) if folders_noted => self.worked.store(true, Ordering::Relaxed),
+            Ok(()) => {}
+            Err(e) => report(&self.failure, e.clone()),
         }
     }
 }
@@ -2481,6 +2503,7 @@ mod tests {
             let mut w = Writer {
                 root: dir.0.join("Writer"),
                 failure: Arc::clone(&failure),
+                worked: Arc::default(),
                 folder: None,
                 pending,
                 take_folders: Vec::new(),

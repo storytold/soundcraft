@@ -784,7 +784,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         Some((from, draft)) => {
             if draft != from && draft != app.ui.audio {
                 let note = crate::localization::text(REPLACED_EDITS);
-                app.ui.say(note.to_string());
+                app.ui.say_for_sure(note.to_string());
                 ctx.data_mut(|d| d.insert_temp(replaced_id, true));
             }
             app.ui.audio.clone()

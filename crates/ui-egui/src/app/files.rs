@@ -62,6 +62,9 @@ impl SoundApp {
     /// Autosave a modified session within a second of every change, also while recording. The
     /// plugins' own state reaches the session every two minutes (`autosave`).
     pub(super) fn autosave_changes(&mut self) {
+        if self.autosaver.as_ref().is_some_and(soundcraft_engine::autosave::Autosaver::worked) {
+            self.autosave_failure_heard = false;
+        }
         if let Some(e) = self.autosaver.as_ref().and_then(soundcraft_engine::autosave::Autosaver::failure) {
             self.say_autosave_failed(e);
         }
@@ -77,14 +80,14 @@ impl SoundApp {
         }
     }
 
-    /// Shows that autosave failed. Screen readers hear it once: a disk that stays unwritable fails again after every edit.
+    /// Shows that autosave failed. Screen readers hear it once, until an autosave works again: a disk that stays
+    /// unwritable fails again after every edit, and the reason can name another folder each time.
     fn say_autosave_failed(&mut self, e: impl std::fmt::Display) {
         let message = crate::localized_format!("Autosave failed: {e}", e = e);
-        if self.autosave_failure_heard.as_ref() == Some(&message) {
+        if std::mem::replace(&mut self.autosave_failure_heard, true) {
             self.ui.status = message;
         } else {
-            self.autosave_failure_heard = Some(message.clone());
-            self.ui.say(message);
+            self.ui.say_for_sure(message);
         }
     }
 
@@ -102,7 +105,7 @@ impl SoundApp {
         let written = w.flush();
         match &written {
             // It works again, so the next failure is news.
-            Ok(()) => self.autosave_failure_heard = None,
+            Ok(()) => self.autosave_failure_heard = false,
             Err(e) => self.say_autosave_failed(e),
         }
         written.is_ok()
