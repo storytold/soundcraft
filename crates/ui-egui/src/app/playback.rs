@@ -2560,6 +2560,41 @@ mod tests {
         }
     }
 
+    /// The app notices the lost output first and ends the take: the Play or Record pressed next is refused, and the
+    /// status still names the take's file that Stop found wrong.
+    #[test]
+    fn a_start_refused_after_the_app_ended_a_take_still_names_its_file() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-refused-after-stop-note-{}", std::process::id()));
+        for command in ["transport.play", "transport.record"] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("Vox_01.wav");
+            // 1 s in a header that isn't quite the recorder's, 1.9 s in the file.
+            let mut header = soundcraft_engine::io::take_header(&path, 48_000, 1, 48_000).unwrap();
+            header[20] = 1;
+            std::fs::write(&path, [header, vec![0; 4 * 91_200]].concat()).unwrap();
+            let mut app = armed_on_lost_output(false);
+            let track = app.engine.session().tracks[0].id;
+            app.take_plan = Some(soundcraft_engine::io::Recording {
+                start: 0,
+                pass: None,
+                punch: Some(Range { start: 72_000, end: 120_000 }),
+                rate: 48_000,
+                takes: vec![soundcraft_engine::io::Take { track, path: path.clone(), channels: 1 }],
+            });
+            (app.engine.transport.playing, app.engine.transport.recording, app.engine.transport.position) = (true, true, 91_200);
+            app.watch_output();
+            let stopped = app.ui.status.clone();
+            app.run(command, json!({})).unwrap();
+            app.handle_transport(0.0);
+            let there = path.exists();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(there && !app.engine.transport.recording && !app.is_playing(), "{command}: the take ended and its file is kept");
+            assert!(stopped.starts_with("Recording stopped") && stopped.contains("Vox_01.wav"), "{command}: {stopped}");
+            assert!(app.ui.status.contains("“UFX” is not running") && app.ui.status.contains("Vox_01.wav"), "{command}: {}", app.ui.status);
+        }
+    }
+
     /// Once the output runs again (Reconnect, or a device applied), the refusal is no longer
     /// true and leaves the status line; any later message stays.
     #[test]
@@ -2825,7 +2860,6 @@ mod tests {
         assert_eq!(status, "Recording stopped: the device is gone. The take is kept up to there. (a.wav: unreadable) (disk full)");
         app.stop_note = vec![("(disk full)".into(), "disk full".into())];
         assert_eq!(app.with_stop_note("Recording stopped: disk full The take is kept.".into()), "Recording stopped: disk full The take is kept.");
-        assert!(app.stop_note.is_empty());
     }
 
     /// A take as long as the engine plays from disk (2^23 samples) does so once Stop places it,

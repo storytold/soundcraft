@@ -145,9 +145,10 @@ impl SoundApp {
     }
 
     /// `stopped`, the status of a stop the app made on its own, with what that Stop found wrong with a take's files
-    /// or met writing it, except what it says already.
-    pub(super) fn with_stop_note(&mut self, mut stopped: String) -> String {
-        for (shown, said) in std::mem::take(&mut self.stop_note) {
+    /// or met writing it, except what it says already. The notes stay, so a Play or Record refused right after it
+    /// still names the take's file.
+    pub(super) fn with_stop_note(&self, mut stopped: String) -> String {
+        for (shown, said) in &self.stop_note {
             // (the cause of the stop is often the failure the writer met, which Stop reports too)
             if !stopped.contains(said.as_str()) {
                 stopped = format!("{stopped} {shown}");
