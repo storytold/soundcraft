@@ -138,6 +138,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     tempo_ops(app, ctx);
     time_ops(app, ctx);
     midi_ops(app, ctx);
+    crate::input_quantize::window(app, ctx);
     rtp(app, ctx);
     midi_track_offsets(app, ctx);
 }

@@ -1450,6 +1450,41 @@ mod save_tests {
         let err = bounce.run().unwrap_err().to_string();
         assert!(err.contains("could not be read"), "{err}");
     }
+    /// The stem of a muted track is left out when its send plays nothing, but not when its audio can't be read.
+    #[test]
+    fn stems_fail_when_the_audio_of_a_muted_tracks_send_cannot_be_read() {
+        let dir = Scratch::new("stream-stems");
+        let frames = 96 * soundcraft_mix::STREAM_BLOCK;
+        let path = long_takes(&dir, 1, frames);
+        let _threshold = StreamThreshold::set(1 << 20);
+        let end = frames as i64 - 5_000;
+        let r = Range::new(end - 1_024, end);
+        // Opened anew each time, so nothing of the take is in memory yet.
+        let open = || {
+            let mut e = reopen(&path);
+            let s = e.session_mut();
+            let verb = soundcraft_model::Route::Bus(s.add_bus("Verb", ChannelFormat::Stereo));
+            let ret = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+            s.track_mut(ret).unwrap().mixer.input = verb.clone();
+            let mut send = soundcraft_model::SendSlot::new(verb);
+            (send.pre_fader, send.level_db) = (true, 0.0);
+            let take = s.tracks.iter_mut().find(|t| !t.clips().is_empty()).unwrap();
+            take.mixer.mute = true;
+            take.mixer.sends[0] = Some(send);
+            e
+        };
+        let stems = |e: &Engine, name: &str| {
+            let out = dir.0.join(name);
+            std::fs::create_dir_all(&out).unwrap();
+            crate::io::bounce_stems(e, &out.to_string_lossy(), r, &craft_audio::EncodeOptions::default())
+        };
+        assert_eq!(stems(&open(), "whole").unwrap().len(), 1, "the send is heard");
+        let e = open();
+        let file = dir.0.join("Long").join(&e.session().sources[0].path);
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(1 << 16).unwrap();
+        let err = stems(&e, "cut").unwrap_err().to_string();
+        assert!(err.contains("could not be read"), "{err}");
+    }
     #[test]
     fn a_failed_bounce_stays_failed_when_stepped_again() {
         let dir = Scratch::new("stream-bounce-retry");
