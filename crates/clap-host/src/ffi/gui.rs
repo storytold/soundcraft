@@ -1,5 +1,5 @@
 use super::events::ostream_write;
-use super::host::HostState;
+use super::host::{GUI_CLOSED, GUI_DESTROYED, HostState};
 use super::sizer::{GuiSizer, SizeTarget};
 use super::{
     Arc, CStr, CString, Mutex, Ordering, PoisonError, c_char, c_void, clap_ostream, clap_plugin, clap_plugin_audio_ports, clap_plugin_gui,
@@ -171,8 +171,7 @@ impl GuiLink {
             }
             return Err("this plugin offers only an embedded editor, which SoundCraft hosts on Windows and X11 (Linux, BSDs) only".into());
         }
-        self.host.gui_closed.store(false, Ordering::Relaxed);
-        self.host.gui_destroyed.store(false, Ordering::Relaxed);
+        self.host.gui_closed.store(0, Ordering::Relaxed);
         self.host.gui_hide.store(false, Ordering::Relaxed);
         // SAFETY: as above; no GUI exists yet.
         if !unsafe { create(g.plugin, api.as_ptr(), true) } {
@@ -223,12 +222,9 @@ impl GuiLink {
             if !hidden {
                 return false;
             }
-            // A lost GUI is told as destroyed first and closed second, maybe from another thread: with the
-            // two read the other way round, none slips through between them.
-            self.host.gui_closed.swap(false, Ordering::Acquire);
-            if self.host.gui_destroyed.load(Ordering::Relaxed) {
-                // For the next idle, which frees the GUI, unless the caller does.
-                self.host.gui_closed.store(true, Ordering::Relaxed);
+            // A reported close goes with the hide. A lost GUI, maybe told from another thread, stays for the
+            // next idle, which frees it, unless the caller does.
+            if self.host.gui_closed.compare_exchange(GUI_CLOSED, 0, Ordering::Relaxed, Ordering::Relaxed) == Err(GUI_DESTROYED) {
                 return false;
             }
             g.visible = false;
@@ -251,8 +247,7 @@ impl GuiLink {
     /// Embeds the editor in a host window of ours (plugins that offer no floating editor).
     fn open_embedded(&self, g: &mut GuiInner, vt: clap_plugin_gui, api: &CStr, title: &str) -> Result<(), String> {
         let (Some(create), Some(set_parent)) = (vt.create, vt.set_parent) else { return Err("incomplete clap.gui extension".into()) };
-        self.host.gui_closed.store(false, Ordering::Relaxed);
-        self.host.gui_destroyed.store(false, Ordering::Relaxed);
+        self.host.gui_closed.store(0, Ordering::Relaxed);
         self.host.gui_hide.store(false, Ordering::Relaxed);
         self.host.gui_resize.store(0, Ordering::Relaxed);
         // SAFETY: live plugin; `api` is a static NUL-terminated string; main thread; no GUI yet.
@@ -459,9 +454,8 @@ impl GuiLink {
             if g.window.as_ref().is_some_and(|w| !w.is_open()) {
                 // The user closed the embedded editor's host window: free the editor.
                 GuiLink::close_gui(&mut g);
-            } else if self.host.gui_closed.swap(false, Ordering::Relaxed) {
+            } else if self.host.gui_closed.swap(0, Ordering::Relaxed) != 0 {
                 // The user closed the floating window (or the plugin lost its GUI): free it.
-                self.host.gui_destroyed.store(false, Ordering::Relaxed);
                 GuiLink::close_gui(&mut g);
             } else if let Some(vt) = GuiLink::vt(&g) {
                 // A floating editor on screen is where the plugin wants it: hidden and shown again, it would
