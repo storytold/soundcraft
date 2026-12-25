@@ -630,6 +630,21 @@ mod tests {
     }
 
     #[test]
+    fn beat_clock_uses_the_catalog_or_english_with_the_device_name_and_offset() {
+        let _scope = enter(Language::PortugueseBrazil);
+        let label = "Enable MIDI Beat Clock";
+        assert_eq!(text(label), super::pt_br::translate(label).unwrap_or(label));
+
+        let template = "Limited by the audio output lead ({lead} ms)";
+        let expected = super::pt_br::translate(template).unwrap_or(template).replace("{lead}", "12");
+        assert_eq!(format_named(template, &[("lead", Arg::new(&12))]), expected);
+
+        let template = "MIDI output {name} unavailable";
+        let expected = super::pt_br::ERROR_TEMPLATES.iter().find(|(source, _)| *source == template).map_or(template, |(_, target)| *target);
+        assert_eq!(error_text("MIDI output Stage USB unavailable"), expected.replace("{name}", "Stage USB"));
+    }
+
+    #[test]
     fn catalog_translations_keep_the_english_placeholders() {
         for (tag, text, translate) in CATALOGS {
             for (source, translation) in catalog_entries(text) {

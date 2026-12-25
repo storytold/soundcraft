@@ -321,7 +321,7 @@ impl Recorder {
     /// that is there has no fallback. The error is the first device's.
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
         use cpal::traits::StreamTrait;
-        let (candidates, is_default, expected) = crate::devices::candidates(audio, false);
+        let (candidates, is_default, expected) = crate::devices::candidates(audio, false, None);
         let (i, device, ((stream, shared, monitor, config), buffer_range)) = crate::stream::first_open(
             candidates,
             |device| {
@@ -424,7 +424,7 @@ impl Recorder {
         }
         let name = &self.device_name;
         match self.shared.fault.load(Ordering::Relaxed) {
-            GONE => return Some(Trouble::Device(format!("“{name}” is unavailable"))),
+            GONE => return Some(Trouble::Device(format!("“{name}” is unavailable."))),
             BROKEN => return Some(Trouble::Device("the audio input hit an internal error (see the log)".into())),
             _ => {}
         }
@@ -823,7 +823,7 @@ mod tests {
         assert_eq!(r.trouble(), Some(Trouble::Device("the audio input hit an internal error (see the log)".into())));
         let gone = Arc::new(Shared::new(CaptureRing::new(64)));
         gone.fault.store(GONE, Ordering::Relaxed);
-        assert_eq!(recorder(&gone).trouble(), Some(Trouble::Device("“Mic In” is unavailable".into())));
+        assert_eq!(recorder(&gone).trouble(), Some(Trouble::Device("“Mic In” is unavailable.".into())));
     }
 
     #[test]

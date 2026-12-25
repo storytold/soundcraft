@@ -453,12 +453,18 @@ pub(crate) fn choice(cfg: &AudioConfig, output: bool) -> Option<&str> {
 /// The output (or input) devices to try for `cfg`, in order, whether the system default is what
 /// is wanted (no device of `cfg` is there) and how many candidates at the front are not fallbacks
 /// ([`lazy_candidates`]): the device `cfg` names when the host has it, else the default then, on
-/// ALSA, the fallbacks [`fallback_devices`] picks.
-pub(crate) fn candidates(cfg: &AudioConfig, output: bool) -> (impl Iterator<Item = cpal::Device>, bool, usize) {
+/// ALSA, the fallbacks [`fallback_devices`] picks. A `required` device is the only candidate, and
+/// none when it is not there: nothing may open in its place, nor the same name on another audio system.
+pub(crate) fn candidates(cfg: &AudioConfig, output: bool, required: Option<&str>) -> (impl Iterator<Item = cpal::Device>, bool, usize) {
     let host = host(cfg);
-    let name = choice(cfg, output);
-    let chosen = chosen_device(&host, name, output);
-    let default = if chosen.is_none() {
+    let other_system = cfg.system.as_ref().is_some_and(|system| !host.id().name().eq_ignore_ascii_case(system));
+    let name = required.or_else(|| choice(cfg, output));
+    let chosen = if required.is_some() && other_system { None } else { chosen_device(&host, name, output) };
+    let only = required.is_some();
+    let default = if chosen.is_none() && only {
+        log::warn!("the requested audio device `{}` is unavailable", name.unwrap_or_default());
+        None
+    } else if chosen.is_none() {
         if let Some(want) = name {
             log::warn!("audio device `{want}` is not available; using the default");
         }
@@ -466,7 +472,7 @@ pub(crate) fn candidates(cfg: &AudioConfig, output: bool) -> (impl Iterator<Item
     } else {
         None
     };
-    lazy_candidates(chosen, move || default, move |tried| fallback_devices(&host, tried, output))
+    lazy_candidates(chosen, move || default, move |tried| if only { Vec::new() } else { fallback_devices(&host, tried, output) })
 }
 
 /// Why the device does not run at the chosen buffer size, when it does not. `running` is the
@@ -786,6 +792,8 @@ mod tests {
         assert!(chosen_device(&h, Some("No Such Device 1234"), true).is_none());
         let fallback = default_device(&h, true).as_ref().and_then(device_name);
         assert_eq!(fallback, h.default_output_device().as_ref().and_then(device_name));
+        // A device that must open by its name opens nothing in its place.
+        assert_eq!(candidates(&AudioConfig::default(), true, Some("No Such Device 1234")).0.count(), 0);
     }
 
     /// #540: when ALSA's `default` will not open (it routes to a PulseAudio server that is not

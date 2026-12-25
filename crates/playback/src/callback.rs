@@ -20,7 +20,7 @@ pub(crate) struct Fault {
     /// Blocks so far, to tell a device that stopped asking for audio.
     pub(crate) beats: std::sync::atomic::AtomicU64,
     /// The UI has been told.
-    reported: AtomicBool,
+    reported: std::sync::atomic::AtomicU8,
     /// Underruns the device reported, callbacks that overran their buffer period, and the worst
     /// callback's share of its buffer time (‰), since the stream opened or the last
     /// [`Player::take_health`], and the device callbacks in that time.
@@ -56,9 +56,12 @@ impl Fault {
         } else if stalled {
             OutputTrouble::Stalled
         } else {
+            self.reported.store(0, Ordering::Relaxed);
             return None;
         };
-        (!self.reported.swap(true, Ordering::Relaxed)).then_some(trouble)
+        // A transient stall can recover or be superseded by stream invalidation.
+        let kind = trouble as u8 + 1;
+        (self.reported.swap(kind, Ordering::Relaxed) != kind).then_some(trouble)
     }
 
     /// A device callback rendered `frames` at `rate` in `took`. Lock-free and allocation-free.
@@ -142,6 +145,8 @@ pub(crate) type PublicationSlot = Mutex<Publication>;
 
 pub(crate) struct Publication {
     session: Option<Arc<Session>>,
+    /// The number the MIDI outputs know the session by.
+    generation: u64,
     instances: Vec<PreparedInstance>,
     failed: Vec<(TrackId, usize)>,
     auditions: Option<Auditions>,
@@ -166,6 +171,7 @@ pub(crate) struct Publication {
 impl Publication {
     fn new(
         session: Arc<Session>,
+        generation: u64,
         instances: Vec<PreparedInstance>,
         failed: Vec<(TrackId, usize)>,
         gone: Vec<TrackId>,
@@ -175,6 +181,7 @@ impl Publication {
         let (parts, meters, slots) = ahead;
         Self {
             session: Some(session),
+            generation,
             instances,
             failed,
             auditions,
@@ -194,6 +201,11 @@ impl Publication {
     }
 }
 
+/// The session a rendered block is of, as the MIDI outputs know it: its generation, sample rate and
+/// mixer delay.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+type Rendered = (u64, soundcraft_time::SampleRate, usize);
+
 /// Parts, meters of the new tracks, and how many plugins can go.
 type Ahead = (Option<Parts>, [HashMap<TrackId, StripMeter>; 2], usize);
 
@@ -209,9 +221,23 @@ fn new_meters(s: &Session, known: &HashSet<TrackId>, maker: &PartsMaker) -> [Has
 
 /// State owned by the audio callback.
 pub(crate) struct AudioState {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    clock: Option<super::sync_clock::Publisher>,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pub(crate) device_timing: Option<super::sync_clock::DeviceTiming>,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pub(crate) device_buffer_frames: usize,
     rx: Receiver<Cmd>,
     pub(crate) shared: Arc<Shared>,
     pub(crate) session: Arc<Session>,
+    session_generation: u64,
+    /// The session the last rendered block is of.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    rendered: Option<Rendered>,
+    /// Frames of an earlier session that wait before those of the last rendered block: whose they
+    /// are, and how many are still to be played (fractional).
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    old_tail: Option<(Rendered, f64)>,
     pub(crate) mix: MixEngine,
     /// The playhead: the next frame out.
     pos: Samples,
@@ -375,11 +401,22 @@ impl AudioState {
             shared,
             mix: new_engine(sr),
             session,
+            session_generation: 0,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            rendered: None,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            old_tail: None,
             pos: 0,
             next: 0,
             rounds_ahead: 0,
             playing: false,
             end: None,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            clock: None,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            device_timing: None,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            device_buffer_frames: 0,
             looped: None,
             pending: vec![vec![0.0; BLOCK]; nch],
             pending_len: 0,
@@ -526,11 +563,17 @@ impl AudioState {
                         self.mix.set_auditions(a);
                     }
                 }
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                Cmd::Clock(clock) => self.clock = clock,
                 #[cfg(test)]
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
                 Cmd::Taken(count) => self.taken = Some(count),
                 Cmd::Play { from, end, looped } => {
                     self.pos = from;
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                    if let Some(clock) = &mut self.clock {
+                        clock.locate(from);
+                    }
                     self.heard_from = from;
                     self.end = end;
                     self.looped = looped.filter(|r| super::loops(*r));
@@ -552,15 +595,25 @@ impl AudioState {
                     self.mix.reset();
                 }
                 Cmd::Locate(at) => {
+                    self.pos = at;
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                    if let Some(clock) = &mut self.clock {
+                        clock.locate(at);
+                    }
                     self.midi_stopped = None;
                     // Rounds the render went before the move are not the player's any more: what
                     // is played next is heard from the new place (`heard_from`).
                     self.midi_wraps = 0;
                     self.midi_reach = Samples::MIN;
-                    self.pos = at;
                     self.heard_from = at;
-                    self.drop_waiting();
-                    self.mix.reset();
+                    // Stopped, a locate only moves the cursor (and the Beat Clock position it
+                    // announces): what is played live goes on sounding, with the automation there.
+                    if self.playing {
+                        self.drop_waiting();
+                        self.mix.reset();
+                    } else {
+                        self.next = at;
+                    }
                 }
             }
         }
@@ -609,6 +662,7 @@ impl AudioState {
 
     fn install_publication(&mut self, publication: &mut Publication) {
         let Some(session) = publication.session.take() else { return };
+        self.session_generation = publication.generation;
         let rate_changed = (session.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5;
         let layout_changed = session.main_format() != self.session.main_format();
         // Put displaced resources in the control-owned slot *before* any plugin call.
@@ -1043,6 +1097,10 @@ impl AudioState {
         self.read = 0.0;
         self.next = self.pos;
         self.rounds_ahead = 0;
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            self.old_tail = None;
+        }
     }
 
     /// Move the playhead to the next frame out: `next`, less the frames that wait. Halfway between two
@@ -1061,6 +1119,10 @@ impl AudioState {
             if rounds > 0 {
                 // From the next round on, the loop start is the first position heard.
                 self.heard_from = l.start;
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                if let Some(clock) = &mut self.clock {
+                    clock.rounds(l.start, rounds);
+                }
                 if self.recording {
                     self.midi_wraps = self.midi_wraps.saturating_add(rounds);
                 }
@@ -1129,6 +1191,10 @@ impl AudioState {
         #[cfg(test)]
         self.send_garbage();
         self.queue(n);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            self.rendered = Some((self.session_generation, self.session.sample_rate, self.system_delay()));
+        }
         self.publish_meters();
         if self.playing {
             self.next += n as i64;
@@ -1258,6 +1324,8 @@ impl AudioState {
         // A command may have installed a session at another sample rate: the audio is rendered
         // at the rate that is there now, at the same speed.
         let step = self.step(speed);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        let presentation = self.presentation(callback_frames, speed, step);
         // At the session's own rate and normal speed frames go out as they were rendered. Else a
         // filter reads between them, up to `ahead` frames past the one that is played; also when another
         // speed has left the playhead between two frames.
@@ -1309,6 +1377,8 @@ impl AudioState {
                 m.loudness = self.unsent.loudness;
                 m.loudness_resets_done = self.unsent.loudness_resets_done;
             }
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            self.publish_presentation(presentation, callback_frames, step);
             return;
         }
         let first = main_first_channel(&self.session, channels);
@@ -1329,7 +1399,91 @@ impl AudioState {
         if self.playing {
             self.move_playhead();
         }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        self.publish_presentation(presentation, callback_frames, step);
     }
+
+    /// What this callback plays, from its first frame, and when that is heard, for the MIDI outputs.
+    /// Taken before it renders.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn presentation(&mut self, frames: usize, speed: f64, step: f64) -> Option<super::sync_clock::Presentation> {
+        let sample = if self.playing { self.next_out() } else { self.pos as f64 };
+        let clock = self.clock.as_mut()?;
+        let origin = *clock.origin.get_or_insert(sample.floor() as i64);
+        let (heard_at, lead) = match self.device_timing {
+            Some(t) => {
+                clock.observe(t, self.device_buffer_frames as f64 / self.device_rate);
+                (t.heard_instant(self.device_rate, 0), t.lead())
+            }
+            None => (std::time::Instant::now(), None),
+        };
+        // The audio that waits is of the session it was rendered with.
+        let waiting = self.pending_len as f64 - self.read;
+        if let Some(rendered) = self.rendered.filter(|r| r.0 != self.session_generation && waiting > 0.0) {
+            self.old_tail = Some((rendered, waiting));
+        }
+        Some(super::sync_clock::Presentation {
+            generation: self.session_generation,
+            sample_rate: self.session.sample_rate,
+            system_delay_samples: 0,
+            pass: clock.pass,
+            origin,
+            playing: self.playing,
+            sample,
+            limit: whole(sample + frames as f64 * step),
+            samples_per_second: speed * self.session.sample_rate.as_f64(),
+            looped: self.looped,
+            end: self.end,
+            heard_at,
+            lead,
+        })
+    }
+
+    /// The exact position of the next frame out, in the loop round the playhead is in (`pos` is the
+    /// whole frame by it): `next`, less the frames that wait and the rounds that only the render began.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn next_out(&self) -> f64 {
+        let rounds = self.looped.map_or(0, |l| i64::from(self.rounds_ahead) * l.len());
+        whole((self.next + rounds) as f64 - (self.pending_len as f64 - self.read))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn system_delay(&self) -> usize {
+        if self.session.edit.delay_compensation { self.mix.latency } else { 0 }
+    }
+
+    /// Tell the MIDI outputs what this callback of `frames` played. The first frames may still be of
+    /// the session before the last edit: they are a block of their own.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn publish_presentation(&mut self, block: Option<super::sync_clock::Presentation>, frames: usize, step: f64) {
+        let (Some(clock), Some(mut block)) = (&self.clock, block) else { return };
+        if let Some(((generation, sample_rate, system_delay_samples), left)) = self.old_tail {
+            let at = (whole(left / step).ceil() as usize).min(frames);
+            let limit = whole(block.sample + at as f64 * step);
+            clock.publish(super::sync_clock::Presentation { generation, sample_rate, system_delay_samples, limit, ..block });
+            let left = left - frames as f64 * step;
+            self.old_tail = (left > 0.0).then_some(((generation, sample_rate, system_delay_samples), left));
+            if at == frames {
+                return;
+            }
+            if block.playing {
+                block.sample = limit;
+            }
+            block.heard_at = self
+                .device_timing
+                .map_or_else(|| super::sync_clock::shift(block.heard_at, at as f64 / self.device_rate), |t| t.heard_instant(self.device_rate, at));
+        }
+        block.system_delay_samples = self.system_delay();
+        clock.publish(block);
+    }
+}
+
+/// `x`, or the whole number it stands for when it is off by no more than what adding up fractional
+/// steps leaves: a position that lies on a loop end is on it in every block.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn whole(x: f64) -> f64 {
+    let n = x.round();
+    if (n - x).abs() < 1e-6 { n } else { x }
 }
 
 /// A port that the bit at place `bit` of a lost-ports mask ([`midi_port_bit`]) stands for. The
@@ -1656,6 +1810,8 @@ pub(crate) struct Side {
     before: Option<(PartsMaker, HashSet<TrackId>)>,
     /// The tracks of the session last sent, to tell the audio thread which ones went.
     tracks: HashSet<TrackId>,
+    /// The number the MIDI outputs know the next session by (0 where there are none).
+    pub(crate) revision: u64,
     /// What the engine holds after that session, to make ahead what the next one needs.
     maker: PartsMaker,
     /// How many plugins the engine can retire at its next synchronization: what it held at the last one, and every
@@ -1743,6 +1899,7 @@ impl Side {
             coalescible: None,
             before: None,
             tracks: HashSet::new(),
+            revision: 0,
             maker: PartsMaker::default(),
             may_retire: 0,
             #[cfg(test)]
@@ -2018,6 +2175,7 @@ impl Side {
             && pending.session.as_ref().is_some_and(|s| s.main_format() == session.main_format())
         {
             let old = pending.session.replace(Arc::clone(&session));
+            pending.generation = self.revision;
             if auditions.is_some() {
                 pending.auditions = auditions;
             }
@@ -2044,7 +2202,8 @@ impl Side {
         self.may_retire = self.may_retire.max(self.maker.plugins()).saturating_add(plan.instances.len());
         let replaceable = plan.handles.is_empty() && plan.rate == self.rate;
         let ahead = (parts, new_meters(&session, &self.tracks, maker.as_ref().unwrap_or(&self.maker)), self.may_retire);
-        let slot = Publication::new(session, std::mem::take(&mut plan.instances), std::mem::take(&mut plan.failed), gone, auditions, ahead);
+        let slot =
+            Publication::new(session, self.revision, std::mem::take(&mut plan.instances), std::mem::take(&mut plan.failed), gone, auditions, ahead);
         let slot = Arc::new(Mutex::new(slot));
         // On macOS a lock takes its memory when it is first taken: here, not on the audio thread.
         drop(slot.lock());
@@ -2086,7 +2245,7 @@ impl Side {
         let gone = had.difference(tracks).copied().collect();
         let may_retire = self.may_retire.max(self.maker.plugins());
         let ahead = (parts, new_meters(session, had, &made), may_retire);
-        let mut next = Publication::new(Arc::clone(session), Vec::new(), Vec::new(), gone, auditions, ahead);
+        let mut next = Publication::new(Arc::clone(session), self.revision, Vec::new(), Vec::new(), gone, auditions, ahead);
         // What it replaces is dropped here, once the slot is free again.
         let Some(mut pending) = lock_if_free(&slot).filter(|p| same(p)) else { return false };
         next.auditions = next.auditions.or_else(|| pending.auditions.take());

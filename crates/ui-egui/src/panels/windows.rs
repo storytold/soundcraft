@@ -595,6 +595,9 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.show_frame_time = app.ui.show_frame_time;
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
+    // The MIDI output ports' bindings and delay compensation belong to this machine, not to a
+    // window layout.
+    st.midi_sync = app.ui.midi_sync.clone();
     st.sends_default = app.ui.sends_default;
     // The palette's Hold and what it colours aren't saved with a configuration, so recalling one keeps them, as
     // `ui.set` does.
@@ -971,7 +974,11 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         if cfg!(not(target_arch = "wasm32")) {
             disk_cache_row(app, ui);
         }
-        if ui.button(crate::localization::text("Reconnect audio device")).clicked() {
+        if ui
+            .add_enabled(app.timing_reconnect_allowed(), egui::Button::new(crate::localization::text("Reconnect audio device")))
+            .on_disabled_hover_text(crate::localization::text("Stop playback or recording before reconnecting this output."))
+            .clicked()
+        {
             app.reconnect_audio();
         }
         ui.separator();

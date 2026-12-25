@@ -28,6 +28,8 @@ pub(crate) struct Opened {
     pub(crate) fault: Arc<Fault>,
     pub(crate) load: Arc<LoadMeter>,
     pub(crate) returned: Receiver<AudioState>,
+    #[cfg(target_os = "windows")]
+    pub(crate) recovery: Option<crate::stream_recovery::Recovery>,
 }
 
 /// The audio state as the stream callback owns it. cpal drops the callback on its own thread:
@@ -87,13 +89,45 @@ pub(crate) struct Output<'a> {
     pub(crate) load: &'a Arc<LoadMeter>,
 }
 
+/// What an output stream's callback renders from.
+pub(crate) trait RenderGraph {
+    /// Draw with the audio state. `false` when this stream has none to draw with: it plays silence.
+    fn render(&mut self, draw: impl FnOnce(&mut AudioState)) -> bool;
+    /// A callback at `_now` reported a usable presentation time (`_valid`), or none.
+    #[cfg(target_os = "windows")]
+    fn report(&self, _now: std::time::Instant, _valid: bool) {}
+}
+
+impl RenderGraph for ReturnedOnDrop {
+    fn render(&mut self, draw: impl FnOnce(&mut AudioState)) -> bool {
+        let Some(state) = self.state() else { return false };
+        draw(state);
+        true
+    }
+}
+
+/// [`build_output`] in the device's sample `format`.
+pub(crate) fn build_format(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    format: cpal::SampleFormat,
+    graph: impl RenderGraph + Send + 'static,
+    out: &Output,
+) -> Result<cpal::Stream, cpal::Error> {
+    match format {
+        cpal::SampleFormat::I32 => build_output::<i32>(device, config, graph, out),
+        cpal::SampleFormat::I16 => build_output::<i16>(device, config, graph, out),
+        _ => build_output::<f32>(device, config, graph, out),
+    }
+}
+
 /// The output stream: the mix renders f32 into a scratch buffer allocated here (so the callback
 /// never allocates), converted to the device's sample type. Each callback is timed for the load
 /// meter.
 pub(crate) fn build_output<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    mut state: ReturnedOnDrop,
+    mut graph: impl RenderGraph + Send + 'static,
     out: &Output,
 ) -> Result<cpal::Stream, cpal::Error>
 where
@@ -102,11 +136,12 @@ where
     use cpal::traits::DeviceTrait;
     let (channels, rate) = (out.channels, out.rate);
     let frame = channels.max(1);
-    if let Some(state) = state.state() {
-        state.set_hardware_channels(frame);
-    }
+    // A stream that only probes a device doesn't have the state: it opens as the one before it did, with as many channels.
+    graph.render(|state| state.set_hardware_channels(frame));
     let mut scratch = vec![0.0f32; 8192 * frame];
     let chunk = scratch.len();
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    let mut stream_lead = super::sync_clock::StreamLead::default();
     let (failed, guard, gone, lost) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault), Arc::clone(out.shared));
     let meter = Arc::clone(out.load);
     let xruns = Arc::clone(out.load);
@@ -117,16 +152,40 @@ where
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
-            guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)), data.len() / frame, hz);
-            let Some(state) = state.state() else { return };
+            let report = crate::latency::output_report(info);
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
-            for out in data.chunks_mut(chunk) {
-                let Some(s) = scratch.get_mut(..out.len()) else { return };
-                guarded_block(&failed, &guard, s, |d| state.fill(d, channels));
-                for (o, x) in out.iter_mut().zip(s.iter()) {
-                    *o = T::from_sample(*x);
+            // When this buffer is heard, for the external MIDI outputs' presentation timeline.
+            // It keeps every host's report, WASAPI's too: without one, compensated MIDI output
+            // would go out uncompensated (`compensation` in the UI's `midi_sync`).
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            let now = std::time::Instant::now();
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            let mut timing = stream_lead.observe(now, report);
+            let frames = data.len() / frame;
+            #[cfg(target_os = "windows")]
+            graph.report(now, !timing.clamped);
+            let rendered = graph.render(|state| {
+                guard.output_latency.observe(crate::latency::report_of(host, report), frames, hz);
+                for (index, out) in data.chunks_mut(chunk).enumerate() {
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                    {
+                        timing.frame_offset = index * (chunk / frame);
+                        state.device_timing = Some(timing);
+                        state.device_buffer_frames = frames;
+                    }
+                    let _ = (frames, index);
+                    let Some(s) = scratch.get_mut(..out.len()) else { return };
+                    guarded_block(&failed, &guard, s, |d| state.fill(d, channels));
+                    for (o, x) in out.iter_mut().zip(s.iter()) {
+                        *o = T::from_sample(*x);
+                    }
                 }
+            });
+            if !rendered {
+                // Not the stream that plays: it counts for no meter either.
+                data.fill(T::from_sample(0.0));
+                return;
             }
             #[cfg(not(target_arch = "wasm32"))]
             {

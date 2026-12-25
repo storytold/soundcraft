@@ -69,6 +69,8 @@ mod midi_front_visibility;
 mod midi_header_menus;
 mod midi_inputs;
 mod midi_note_keys;
+mod midi_output;
+mod midi_output_fallback;
 mod midi_panel;
 mod midi_quantize;
 mod midi_reference;

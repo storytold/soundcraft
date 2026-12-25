@@ -36,6 +36,7 @@ pub mod look;
 #[cfg(any(unix, windows))]
 pub mod media_catalog;
 pub mod menus;
+pub mod midi_sync;
 pub mod mix_window;
 mod name_fit;
 pub mod opening;
@@ -223,6 +224,9 @@ pub struct UiState {
     pub media_catalog: soundcraft_engine::managed::Settings,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
     pub audio: soundcraft_playback::AudioConfig,
+    /// The MIDI output ports' native bindings, the MIDI Beat Clock routing and the delay
+    /// compensation choices, kept per machine.
+    pub midi_sync: midi_sync::MidiSync,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
     /// window then always shows Edit.
     pub mix_separate: bool,
@@ -344,6 +348,7 @@ impl Default for UiState {
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
+            midi_sync: Default::default(),
             mix_separate: false,
             show_io_setup: false,
             show_shortcuts: false,
@@ -586,6 +591,15 @@ pub(crate) struct DeferredOpen {
     generation: u64,
 }
 
+struct UnavailableOutput {
+    name: String,
+    system: Option<String>,
+    // A stalled callback may resume. A stream explicitly invalidated by CPAL must be reopened.
+    stalled_at_report: Option<u64>,
+    // Dismiss our idle warning on recovery only if it still occupies the status line.
+    idle_status: Option<String>,
+}
+
 pub struct SoundApp {
     pub engine: Engine,
     /// The Plugin Manager.s table, search and settings.
@@ -627,10 +641,24 @@ pub struct SoundApp {
     /// No frame has looked for the output device's answer yet: the status line may hold notices
     /// from before the first frame.
     before_first_frame: bool,
+    unavailable_output: Option<UnavailableOutput>,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
     midi_scan_at: f64,
+    /// The MIDI output ports tracks can play to, once listed (an error where there are none to
+    /// list), and when they were last listed (app uptime, seconds).
+    pub midi_output_ports: Option<Result<Vec<String>, String>>,
+    midi_output_scan_at: f64,
+    /// A MIDI output menu was shown this frame: the port list is kept fresh for it.
+    midi_output_menu_open: bool,
+    /// Lists the MIDI output ports with one MIDI client kept between listings.
+    midi_output_scanner: soundcraft_playback::MidiOutputScanner,
+    /// The ports and compensation the audio engine's MIDI output last accepted.
+    applied_midi_output: Option<(Vec<String>, bool)>,
+    /// The MIDI output failure shown in the status line: the untranslated message, and the
+    /// text inserted for it in the language of that moment, which is what a later update removes.
+    last_midi_sync_error: Option<(String, String)>,
     /// MIDI played during the current record pass.
     midi_take: Vec<soundcraft_playback::midi::RecordedMidi>,
     /// Recorded MIDI events of the current pass that were dropped before they got here.
@@ -810,6 +838,10 @@ pub struct SoundApp {
     shown_plugin_windows: Vec<(TrackId, usize)>,
     /// `Engine::state_generation_count` as of the last session handed to the player.
     last_gen_count: u64,
+    /// An old project's Beat Clock routing is still to be imported (once per document).
+    sync_migration_pending: bool,
+    /// The Beat Clock routing the audio engine's MIDI output last accepted.
+    applied_midi_sync: Option<midi_sync::MidiSync>,
     fonts_ready: bool,
     fonts_installed: bool,
     /// Whether the system fonts are loaded next to the bundled ones; set before the first frame.

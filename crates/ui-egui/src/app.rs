@@ -55,8 +55,15 @@ impl SoundApp {
             output_wait_said: false,
             presses_after_panels: Vec::new(),
             before_first_frame: true,
+            unavailable_output: None,
             midi_inputs: None,
             midi_scan_at: 0.0,
+            midi_output_ports: None,
+            midi_output_scan_at: 0.0,
+            midi_output_menu_open: false,
+            midi_output_scanner: Default::default(),
+            applied_midi_output: None,
+            last_midi_sync_error: None,
             midi_take: Vec::new(),
             midi_take_lost: 0,
             midi_take_inputs: Vec::new(),
@@ -148,6 +155,8 @@ impl SoundApp {
             held_auditions: Vec::new(),
             shown_plugin_windows: Vec::new(),
             last_gen_count: 0,
+            applied_midi_sync: None,
+            sync_migration_pending: true,
             fonts_ready: false,
             fonts_installed: false,
             system_fonts: true,
@@ -253,6 +262,10 @@ impl SoundApp {
             player.set_auditions(self.engine.auditions());
             self.last_audition_rev = self.engine.auditions_rev();
             self.player = Some(player);
+            // The new player's MIDI output starts with no ports.
+            self.applied_midi_output = None;
+            self.applied_midi_sync = None;
+            self.service_midi_sync();
         }
     }
 
@@ -378,6 +391,8 @@ impl SoundApp {
                 self.end_idle_merge();
             }
         }
+        self.migrate_midi_sync();
+        self.service_midi_sync();
         self.watch_output();
         self.watch_input();
         // Stop the old playback before sending a replacement session to the audio thread.
@@ -411,6 +426,7 @@ impl SoundApp {
         self.write_automation();
         self.autosave();
         self.service_midi(self.uptime);
+        self.service_midi_output(self.uptime);
         // Not while the output device's answer is outstanding: the input opens on this thread,
         // through the audio system that has not answered, and would hold the window up as the
         // output did (#2222). It opens on the first frame after the output is settled.
@@ -576,6 +592,7 @@ impl SoundApp {
         }
         // Here and not in the Edit window, which isn't drawn while the Mix window is shown.
         crate::waveform::sweep(&ctx);
+        self.show_output_warning(ui);
         // With the Mix window in its own native window, the main window keeps Edit.
         if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
             self.edit_layout.cancel_middle_pan();

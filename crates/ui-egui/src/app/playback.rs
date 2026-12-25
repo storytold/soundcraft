@@ -1092,6 +1092,9 @@ impl SoundApp {
             }
             self.last_write_at = i64::MIN;
             self.write_start = at;
+        } else if let Some(p) = &self.player {
+            // A stopped player still owns the Beat Clock output: it announces the new position.
+            p.locate(at);
         }
         if ended.is_some() {
             self.play_loop = None;
@@ -1356,7 +1359,14 @@ impl SoundApp {
                     self.play_from_selection();
                 }
                 TransportRequest::Scrub(at) => self.engine.transport.position = at,
-                TransportRequest::AllNotesOff => {}
+                // The external MIDI output ports get a Note-Off per held note, then sustain up,
+                // All Notes Off and All Sound Off on every channel. (Instrument plug-ins release
+                // their notes on Stop and on a locate.)
+                TransportRequest::AllNotesOff => {
+                    if let Some(p) = &self.player {
+                        p.midi_output_panic();
+                    }
+                }
                 TransportRequest::Audition { track, note, velocity } => auditions.push(TransportRequest::Audition { track, note, velocity }),
             }
             self.drop_cut_auditions(cuts, &mut auditions, reqs.as_slice());
@@ -2826,5 +2836,19 @@ mod tests {
         assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "nothing is placed");
         assert!(!exists, "the unused take file is removed");
         assert!(app.ui.status.contains("punch-in"), "the status names the punch-in: {}", app.ui.status);
+    }
+
+    #[test]
+    fn stopped_locate_reaches_the_playback_cursor_that_drives_beat_clock() {
+        // Beat Clock announces a stopped locate with one SPP from the player's cursor.
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+        app.run("transport.locate", serde_json::json!({"at": 240_000})).unwrap();
+        app.handle_transport(0.);
+        let player = app.player.as_ref().unwrap();
+        assert!(!player.is_playing());
+        assert_eq!(player.position(), 240_000);
+        assert_eq!(app.position(), 240_000);
     }
 }
