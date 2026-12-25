@@ -15,11 +15,13 @@ pub struct ScrollToTrack {
     find: String,
     /// The row that OK goes to; the first one shown when the text leaves it out.
     chosen: Option<TrackId>,
+    /// The list position of the chosen row when the last frame ended, to see it move.
+    row: Option<usize>,
 }
 
 impl ScrollToTrack {
     pub(super) fn new(s: &Session) -> Self {
-        ScrollToTrack { tracks: Self::tracks(s), find: String::new(), chosen: s.edit.selected_tracks.first().copied() }
+        ScrollToTrack { tracks: Self::tracks(s), find: String::new(), chosen: s.edit.selected_tracks.first().copied(), row: None }
     }
 
     fn tracks(s: &Session) -> Vec<(TrackId, usize, String, [u8; 3])> {
@@ -67,8 +69,9 @@ impl ScrollToTrack {
             let said = row.as_deref().unwrap_or(crate::localization::text("No track matches."));
             craft_ui::runtime::access::announce(ui.ctx(), said, craft_ui::runtime::access::Politeness::Polite);
         }
-        // Taken before the rows can be clicked: a click chooses a row that is in view already.
-        let moved = self.chosen != before;
+        // Taken before the rows can be clicked: a click chooses a row that is in view already. The choice moved when the
+        // refresh chose another track, or the same one sits at another position in the list.
+        let moved = self.chosen != before || self.chosen.map(|_| at) != self.row;
         let mut picked = None;
         let t = Tokens::current();
         egui::ScrollArea::vertical().id_salt("scroll_to_track").max_height(LIST_HEIGHT).min_scrolled_height(LIST_HEIGHT).show(ui, |ui| {
@@ -87,7 +90,8 @@ impl ScrollToTrack {
                 painter.text(pos2(bar - 8.0, middle), Align2::RIGHT_CENTER, number, regular(12.0), t.text);
                 painter.rect_filled(Rect::from_center_size(pos2(bar, middle), vec2(4.0, 12.0)), 0.0, rgb(*color));
                 painter.text(pos2(bar + 10.0, middle), Align2::LEFT_CENTER, name, regular(12.0), t.text);
-                // Also when the live refresh moved the choice (the chosen track was deleted or renamed away).
+                // Also when the live refresh moved the choice: another track is chosen (the chosen one was deleted or renamed away), or
+                // the chosen one sits at another row (a track was added, moved, deleted or renamed above it).
                 if row == at && (first_frame || step != 0 || field.changed() || moved) {
                     resp.scroll_to_me(None);
                 }
@@ -102,6 +106,7 @@ impl ScrollToTrack {
                 ui.label(egui::RichText::new(crate::localization::text("No track matches.")).color(t.text_dim));
             }
         });
+        self.row = found.iter().position(|&i| Some(self.tracks[i].0) == self.chosen);
         let ok = buttons_enabled(ui, "OK", enter, self.chosen.is_some());
         picked.or(self.chosen.filter(|_| ok))
     }
