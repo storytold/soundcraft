@@ -963,3 +963,67 @@ fn the_lane_and_a_click_change_the_hit_that_the_step_shows() {
         assert_eq!(notes(&h).len(), count - 1, "a click on step 1 takes out one hit, clip {ticks} ticks late");
     }
 }
+
+fn click_button(h: &mut Harness<'_, SoundApp>, name: &str) {
+    h.get_by_role_and_label(Role::Button, name).click();
+    h.run_steps(3);
+}
+
+#[test]
+fn the_fill_menu_fills_the_row_of_the_cursor() {
+    let mut h = harness();
+    press(&mut h, Key::ArrowDown);
+    assert_eq!(focused_label(&h), Some(format!("{SNARE}, step 1")));
+    click_button(&mut h, "Fill");
+    click_button(&mut h, "Every 4th step");
+    assert_eq!(notes(&h), [(38, 0), (38, 960), (38, 1920), (38, 2880)]);
+    click_button(&mut h, "Every 2nd step");
+    assert_eq!(notes(&h).len(), 8, "the menu stays open for another try");
+    undo(&mut h);
+    assert_eq!(notes(&h).len(), 4, "each fill is its own undo step");
+}
+
+#[test]
+fn escape_closes_a_step_menu_and_gives_the_keyboard_back_to_its_button() {
+    let mut h = harness();
+    for (button, item) in [("Fill", "Every 4th step"), ("Randomize", "Randomize every row")] {
+        let expanded = |h: &Harness<'_, SoundApp>| {
+            let node = h.get_by_role_and_label(Role::Button, button).accesskit_node();
+            assert!(node.has_popup().is_some(), "{button} says it opens a menu");
+            node.data().is_expanded()
+        };
+        assert_eq!(expanded(&h), Some(false));
+        click_button(&mut h, button);
+        assert_eq!(expanded(&h), Some(true));
+        h.get_by_role_and_label(Role::Button, item).focus();
+        h.run_steps(2);
+        press(&mut h, Key::Escape);
+        h.run_steps(2);
+        assert_eq!(expanded(&h), Some(false));
+        assert!(h.get_by_role_and_label(Role::Button, button).is_focused(), "{button} has the keyboard again");
+    }
+}
+
+#[test]
+fn randomize_works_on_every_row_shown_and_gives_a_new_pattern_each_time() {
+    let mut h = harness();
+    click_button(&mut h, "Randomize");
+    click_button(&mut h, "Randomize every row");
+    let first = notes(&h);
+    let rows = |notes: &[(u64, i64)]| notes.iter().map(|n| n.0).collect::<std::collections::HashSet<_>>().len();
+    assert!(rows(&first) > 4, "the empty kit rows get steps too: {first:?}");
+    click_button(&mut h, "Randomize every row");
+    assert_ne!(notes(&h), first);
+}
+
+#[test]
+fn a_fill_keeps_the_piano_roll_selection_on_its_note() {
+    let mut h = harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().run("midi.step_set", json!({"clip": clip.0, "pitch": 38, "step": 5, "on": true})).unwrap();
+    h.state_mut().midi.clip = Some(clip);
+    h.state_mut().midi.selected = vec![0];
+    h.state_mut().run("midi.step_fill", json!({"clip": clip.0, "pitch": 36, "every": 4})).unwrap();
+    let selected = h.state().midi.selected.clone();
+    assert_eq!(selected.iter().map(|i| notes(&h)[*i]).collect::<Vec<_>>(), [(38, 5 * 240)]);
+}
