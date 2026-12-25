@@ -3438,16 +3438,21 @@ fn aaf_audio_folder(dir: &Path, name: &OsStr) -> Option<PathBuf> {
     std::fs::canonicalize(&folder).ok().filter(|folder| is_aaf_audio_folder(folder, dir))
 }
 
-/// Checks that `path` is a file directly inside the media folder `media_dir`, or inside an AAF's audio
-/// folder in it, once both are canonical (symlinks resolved), so a plan handed to an import cannot name
-/// media elsewhere.
-pub(crate) fn check_in_media_dir(path: &Path, media_dir: &Path) -> Result<()> {
+/// Checks that `path` is a file directly inside the media folder `media_dir`, or, with `audio_folders` (a WAV),
+/// inside an AAF's audio folder in it, once both are canonical (symlinks resolved), so a plan handed to an import
+/// cannot name media elsewhere. A link to another computer is refused from its text, before it is followed.
+pub(crate) fn check_in_media_dir(path: &Path, media_dir: &Path, audio_folders: bool) -> Result<()> {
     // As before the read: the file's own entry can be a link, judged before anything looks up where it leads.
     crate::file_access::check_read(path).map_err(EngineError::Io)?;
     let dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(format!("media folder {}: {e}", media_dir.display())))?;
+    let outside = || EngineError::Io(format!("{} is outside the media folder {}", path.display(), dir.display()));
+    // Without read roots, as in the window, the check above lets every link through.
+    if !crate::file_access::links_stay_on_disk(path, &[media_dir, &dir]) {
+        return Err(outside());
+    }
     let file = std::fs::canonicalize(path).map_err(|e| EngineError::Io(format!("{}: {e}", path.display())))?;
-    if !file.parent().is_some_and(|folder| folder == dir || is_aaf_audio_folder(folder, &dir)) {
-        return Err(EngineError::Io(format!("{} is outside the media folder {}", path.display(), dir.display())));
+    if !file.parent().is_some_and(|folder| folder == dir || audio_folders && is_aaf_audio_folder(folder, &dir)) {
+        return Err(outside());
     }
     Ok(())
 }
@@ -3472,8 +3477,9 @@ impl MediaFolder {
 /// `path`, a file in `media_dir` as a caller's plan names it, rebuilt from the folder as given
 /// (made absolute) and the file's name. The plan may name the folder another way: as its real path
 /// (which preview hands back, and which on a mapped drive names the share the local scope refuses
-/// as text), in another case, or through a link. A folder that names another computer or a device
-/// is refused from its text; any other is looked up and must be the media folder itself or an AAF's
+/// as text), in another case, or through a link. A folder that names another computer or a device,
+/// or is reached through a link to one (other than the media folder's own share), is refused from
+/// that text; any other is looked up and must be the media folder itself or an AAF's
 /// audio folder in it. One named directly in the media folder is found as preview finds it ([`aaf_audio_folder`]).
 /// [`check_in_media_dir`] still checks the rebuilt path's real folder.
 pub(crate) fn media_file_path(path: &str, media_dir: &MediaFolder) -> Result<String> {
@@ -3487,6 +3493,9 @@ pub(crate) fn media_file_path(path: &str, media_dir: &MediaFolder) -> Result<Str
             return Ok(given.join(inside).join(name).to_string_lossy().into_owned());
         }
         crate::file_access::refuse_network_and_device(folder).map_err(|_| outside())?;
+        if !crate::file_access::links_stay_on_disk(folder, &[given, real]) {
+            return Err(outside());
+        }
         let found = std::fs::canonicalize(folder).map_err(|_| outside())?;
         if found != *real {
             let inside = found.file_name().filter(|_| is_aaf_audio_folder(&found, real)).ok_or_else(outside)?;
