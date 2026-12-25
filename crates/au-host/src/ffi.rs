@@ -9,7 +9,7 @@
 use soundcraft_dsp::Transport;
 use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 type OSStatus = i32;
 type AudioComponent = *mut c_void;
@@ -769,14 +769,6 @@ impl Instance {
         unsafe { AudioUnitSetProperty(self.unit, id, scope, element, (value as *const T).cast(), std::mem::size_of::<T>() as u32) }
     }
 
-    fn get_f64(&self, id: u32) -> Option<f64> {
-        let mut v = 0f64;
-        let mut size = std::mem::size_of::<f64>() as u32;
-        // SAFETY: the property is a `Float64`; `v`/`size` are locals of the right types.
-        let st = unsafe { AudioUnitGetProperty(self.unit, id, SCOPE_GLOBAL, 0, (&mut v as *mut f64).cast(), &mut size) };
-        (st == 0 && v.is_finite()).then_some(v)
-    }
-
     fn format(&self, scope: u32, sample_rate: f64, channels: usize) -> OSStatus {
         let asbd = AudioStreamBasicDescription {
             sample_rate,
@@ -809,6 +801,7 @@ impl Instance {
     /// (preferably) `channels` channels on its main input and output buses. Returns the channel
     /// count it accepted. Not realtime-safe (allocates the buffers).
     pub fn configure(&mut self, sample_rate: f64, max_frames: usize, channels: usize) -> Result<usize, String> {
+        self.link.set_rate(None);
         if self.initialized {
             // SAFETY: the unit is live and initialized.
             unsafe { AudioUnitUninitialize(self.unit) };
@@ -864,6 +857,7 @@ impl Instance {
         input.bufs = if self.has_input { (0..ch).map(|_| vec![0.0; mf]).collect() } else { Vec::new() };
         input.frames = 0;
         self.max_frames = mf;
+        self.link.set_rate(Some(sample_rate));
         Ok(ch)
     }
 
@@ -930,21 +924,21 @@ impl Instance {
         unsafe { AudioUnitReset(self.unit, SCOPE_GLOBAL, 0) };
     }
 
-    /// Latency in samples at the configured rate.
+    /// Latency in samples at the configured rate, as the unit last gave it (see
+    /// [`StateLink::refresh_latency`]). Any thread; asks the unit nothing.
     pub fn latency(&self) -> usize {
-        self.seconds_to_samples(self.get_f64(PROP_LATENCY), 10.0)
+        self.link.latency.load(Ordering::Relaxed)
+    }
+
+    /// Asks the unit for its latency: for the owner, outside realtime playback (there, the editor
+    /// handle asks on the main thread).
+    pub fn refresh_latency(&self) {
+        self.link.refresh_latency();
     }
 
     /// Tail in samples at the configured rate (capped at a minute).
     pub fn tail(&self) -> usize {
-        self.seconds_to_samples(self.get_f64(PROP_TAIL_TIME), 60.0)
-    }
-
-    fn seconds_to_samples(&self, s: Option<f64>, cap: f64) -> usize {
-        match s {
-            Some(s) if s > 0.0 => (s.min(cap) * self.sample_rate).round() as usize,
-            _ => 0,
-        }
+        unit_seconds(self.unit, PROP_TAIL_TIME).map_or(0, |s| seconds_to_samples(s, 60.0, self.sample_rate))
     }
 
     /// A MIDI channel message at `offset` frames into the next render.
@@ -1063,6 +1057,22 @@ impl Instance {
         release(plist);
         st == 0
     }
+}
+
+/// A time the unit gives in seconds (latency, tail). `unit` must still be alive for the call, as
+/// for [`unit_param`].
+fn unit_seconds(unit: AudioUnit, id: u32) -> Option<f64> {
+    let mut v = 0f64;
+    let mut size = std::mem::size_of::<f64>() as u32;
+    // SAFETY: `unit` stays live for this call (see `unit_param`). The property is a `Float64`;
+    // `v`/`size` are locals of the right types.
+    let st = unsafe { AudioUnitGetProperty(unit, id, SCOPE_GLOBAL, 0, (&mut v as *mut f64).cast(), &mut size) };
+    (st == 0 && v.is_finite()).then_some(v)
+}
+
+/// `seconds` (at most `cap`; a negative time counts as none) in samples at `rate`.
+fn seconds_to_samples(seconds: f64, cap: f64, rate: f64) -> usize {
+    (seconds.clamp(0.0, cap) * rate).round() as usize
 }
 
 /// The property list dictionary in `bytes`, which the caller releases.
@@ -1318,6 +1328,9 @@ impl Listener {
 struct LinkedUnit {
     /// `None` once the instance is gone.
     unit: Option<AudioUnit>,
+    /// The sample rate the unit is set up for; `None` while it isn't (its latency means nothing
+    /// then).
+    rate: Option<f64>,
     /// Created by the first editor handle, disposed with the instance.
     listener: Option<Listener>,
     /// The open (or user-closed) view and its window.
@@ -1334,15 +1347,44 @@ unsafe impl Send for LinkedUnit {}
 /// takes this lock. The instance closes the view and clears the link under its lock before it
 /// disposes of the unit, so a handle never reaches a dead unit.
 /// Every property call holds that same lock for the whole call, so a handle never reads a disposed unit.
-pub(crate) struct StateLink(std::sync::Mutex<LinkedUnit>);
+pub(crate) struct StateLink {
+    linked: std::sync::Mutex<LinkedUnit>,
+    /// The latency the unit last gave, in samples. The audio thread takes it from here instead of
+    /// asking the unit.
+    latency: AtomicUsize,
+}
 
 impl StateLink {
     fn new(unit: AudioUnit) -> StateLink {
-        StateLink(std::sync::Mutex::new(LinkedUnit { unit: Some(unit), listener: None, editor: None }))
+        let linked = LinkedUnit { unit: Some(unit), rate: None, listener: None, editor: None };
+        StateLink { linked: std::sync::Mutex::new(linked), latency: AtomicUsize::new(0) }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, LinkedUnit> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.linked.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The unit is set up for this sample rate, or (`None`) is not set up: it then has no latency
+    /// and isn't asked for one.
+    fn set_rate(&self, rate: Option<f64>) {
+        let mut g = self.lock();
+        g.rate = rate;
+        if rate.is_none() {
+            self.latency.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Asks a unit that is set up for its latency, which may follow its settings. Not for the
+    /// audio thread: the unit may take its time, and the link's lock with it. A unit that gives
+    /// none now keeps the one it gave before.
+    pub fn refresh_latency(&self) {
+        // Stored under the lock, so an answer from before a new setup can't replace the one after.
+        let g = self.lock();
+        if let (Some(unit), Some(rate)) = (g.unit, g.rate)
+            && let Some(seconds) = unit_seconds(unit, PROP_LATENCY)
+        {
+            self.latency.store(seconds_to_samples(seconds, 10.0, rate), Ordering::Relaxed);
+        }
     }
 
     /// The unit's `ClassInfo` as a binary property list (`None` once the instance is gone).
@@ -1524,6 +1566,11 @@ impl StateLink {
             Some(_) => true,
             None => false,
         }
+    }
+
+    /// The next [`StateLink::idle`] tears the view down (main thread only, false elsewhere).
+    pub fn close_pending(&self) -> bool {
+        window::on_main_thread() && self.lock().editor.as_ref().is_some_and(|e| !e.is_visible())
     }
 
     /// Main-thread housekeeping: tears the view down when the user closed its window, otherwise
@@ -1837,7 +1884,8 @@ mod tests {
 
     #[test]
     fn a_cleared_state_link_answers_none_without_a_unit() {
-        let link = StateLink(std::sync::Mutex::new(LinkedUnit { unit: None, listener: None, editor: None }));
+        let linked = LinkedUnit { unit: None, rate: None, listener: None, editor: None };
+        let link = StateLink { linked: std::sync::Mutex::new(linked), latency: AtomicUsize::new(0) };
         assert_eq!(link.param_value(1), None);
         assert_eq!(link.value_text(1, 0.5), None);
         assert_eq!(link.value_from_text(1, "0.5"), None);

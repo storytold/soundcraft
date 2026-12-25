@@ -99,6 +99,18 @@ pub(crate) fn take_names(path: &Path) -> Vec<PathBuf> {
     names
 }
 
+/// Whether the take recorded at `path` (at `file` now) was deleted from its Media Folder: it is
+/// missing under every name while the folder is connected and holds other files, so no later
+/// look will find it. An empty folder may be the mount point of a drive that is away, which a
+/// later look can still find it on. A folder that came back after the first look holds the take
+/// again, so the take must still be missing under both its names once the folder is seen.
+pub(crate) fn deleted_from_connected_folder(path: &Path, file: &Path) -> bool {
+    // The folder first, the names after: a drive that comes back between the two looks holds the
+    // take again, which the names then show.
+    file.parent().is_some_and(super::folder_holds_other_files)
+        && take_names(path).iter().map(PathBuf::as_path).chain([file]).all(|f| matches!(f.try_exists(), Ok(false)))
+}
+
 /// Where the take recorded at `path` is now, and whether that is a Media Folder, where it has
 /// another name once it was placed.
 pub(crate) fn take_file(path: &Path) -> (PathBuf, bool) {
@@ -199,7 +211,9 @@ pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, P
 /// recorded into a Media Folder that ended at a file Stop couldn't read (its drive went away, say),
 /// with the plan's start, loop and punch. `None` when there are none. A take nothing was placed
 /// from because the pre-roll, a punch or a loop keeps none of it isn't one of them, nor is one
-/// whose placed files recovery couldn't tell from the rest (one kept in memory, or a loop pass).
+/// whose placed files recovery couldn't tell from the rest (one kept in memory, or a loop pass),
+/// nor one whose file was deleted from its connected Media Folder
+/// ([`deleted_from_connected_folder`]) while another file of the recording is still there.
 pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (PlacedRecording, Option<Recording>) {
     let not_covered = cover_unfinished(plan, &takes);
     let mut placed = add_recording_in(e, plan.start, takes, plan.pass, plan.punch, &[]);
@@ -218,9 +232,19 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
     let placed = placed.recording();
     let kept: Vec<Take> = plan.takes.iter().filter(|t| retry.contains(&t.track)).cloned().collect();
     let kept = (!kept.is_empty()).then(|| Recording { takes: kept, ..plan.clone() });
-    if unused.is_empty() {
-        return (placed, kept);
+    if !unused.is_empty() {
+        let unused: Vec<PathBuf> = unused.into_iter().map(|(_, path)| path).collect();
+        for err in delete_takes(e, &unused) {
+            log::warn!("recording: couldn't remove the unused take: {err}");
+        }
     }
+    (placed, kept)
+}
+
+/// Deletes `files`, take files nothing was placed from, and leaves those a source names, in the session, in a document
+/// Undo or Redo can bring back, or in the session as last saved. Returns those that couldn't be deleted, with the reason;
+/// a file that is already gone isn't one of them.
+pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
     // Each path a source names, resolved once, so a Stop with many takes, sources and undo steps
     // stays cheap. A relative path is taken both ways: a saved source's is relative to the session
     // folder, an import's since the last save to the working folder.
@@ -235,14 +259,14 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
             used.insert(super::resolved(&d.join(path)));
         }
     }
-    for (_, path) in unused {
-        if !used.contains(&super::resolved(&path))
-            && let Err(err) = super::remove_file(&path)
-        {
-            log::warn!("recording: couldn't remove the unused take: {err}");
-        }
-    }
-    (placed, kept)
+    // A file that is already gone (the recorder removed it) is not a failure; one that can't be looked at (its folder
+    // can't be searched, say) is, so it is named.
+    files
+        .iter()
+        .filter(|path| !used.contains(&super::resolved(path)))
+        .filter_map(|path| super::remove_file(path).err().filter(|_| !super::is_gone(path)))
+        .map(|err| err.to_string())
+        .collect()
 }
 
 /// Makes the header of each take file that holds more audio than its header says cover all of it, as
@@ -285,7 +309,8 @@ struct Placed {
     unread: Vec<Unread>,
     /// The tracks whose take, recorded into a Media Folder, ended at a file that couldn't be read,
     /// and that recovery can place the rest of from the plan: each file placed from it plays from
-    /// the Media Folder, where recovery finds it in the session, and no loop pass was placed.
+    /// the Media Folder, where recovery finds it in the session, and no loop pass was placed. Not
+    /// one whose file was deleted from its connected Media Folder.
     retry: Vec<TrackId>,
 }
 
@@ -327,6 +352,13 @@ fn add_recording_in(
     // loads no more than the files it keeps. A file long enough to stream, at the session's rate,
     // plays from disk when `stream` allows ([`load_take`]); any other is decoded into memory.
     let every_file_placed = pass.is_none() && punch.is_none();
+    // What a drive that is away left at its path can hold files too: only another file of this
+    // recording shows that the folder is the one a missing take was made in.
+    let recorded: Vec<PathBuf> = tracks.iter().flat_map(|(_, files)| files.clone()).collect();
+    let was_deleted = |path: &Path, file: &Path| {
+        let beside = |p: &PathBuf| p != path && p.parent() == path.parent() && super::file_found(take_file(p).0);
+        deleted_from_connected_folder(path, file) && recorded.iter().any(beside)
+    };
     let mut out = Vec::new();
     let mut unused = Vec::new();
     let mut unread = Vec::new();
@@ -338,6 +370,9 @@ fn add_recording_in(
         let mut problems = Vec::new();
         // Every file read plays from its Media Folder.
         let mut linked = true;
+        // The file that couldn't be read was deleted from its connected Media Folder: no recovery
+        // will find it again.
+        let mut deleted = false;
         for path in paths {
             // Where the take recorded at `path` is now: its file's published name once it has one.
             let (file, in_media) = take_file(&path);
@@ -346,12 +381,15 @@ fn add_recording_in(
                 match measure_take_file(&file, hz) {
                     Ok(file) => files.push(TakeFile { placed: true, ..file }),
                     Err(err) => {
+                        deleted = in_media && was_deleted(&path, &file);
                         problems.push((file, err.to_string()));
                         break;
                     }
                 }
                 continue;
             }
+            // Asked before the take is published, while its folder is as the recorder left it.
+            let gone = in_media && was_deleted(&path, &file);
             // A take that can't be named in its Media Folder is kept like any unsaved audio, read
             // from where it is.
             let link = publish_take(&path).unwrap_or_else(|err| {
@@ -362,8 +400,8 @@ fn add_recording_in(
             let name = take_name(&path);
             // Without a link, the file as it is now: a capture recovery finds already published
             // is under its published name, not the capture's.
-            let path = link.as_ref().map_or_else(|| take_file(&path).0, |l| PathBuf::from(&l.path));
-            let read = if every_file_placed { read_take_file(&path, hz, stream && in_place) } else { measure_take_file(&path, hz) };
+            let read_at = link.as_ref().map_or_else(|| take_file(&path).0, |l| PathBuf::from(&l.path));
+            let read = if every_file_placed { read_take_file(&read_at, hz, stream && in_place) } else { measure_take_file(&read_at, hz) };
             // Where the files after an unreadable one go depends on its length: the take ends there.
             match read {
                 Ok(file) => {
@@ -372,6 +410,7 @@ fn add_recording_in(
                 }
                 Err(err) => {
                     problems.push((path, err.to_string()));
+                    deleted = gone;
                     break;
                 }
             }
@@ -379,7 +418,7 @@ fn add_recording_in(
         let all_read = files.len() == count;
         let (clips, skipped, placing) = place_take(e.session_mut(), tid, files, start, pass, punch, stream);
         let failed = !problems.is_empty() || !placing.is_empty();
-        if managed && failed && linked && (pass.is_none() || clips.is_empty()) {
+        if managed && failed && linked && !deleted && (pass.is_none() || clips.is_empty()) {
             retry.push(tid);
         }
         for (path, error) in problems.into_iter().chain(placing) {
@@ -461,10 +500,19 @@ thread_local! {
     pub(crate) static FAIL_TAKE_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The read failure a test injects into placing the take file at `path` ([`FAIL_TAKE_READS`]).
+#[cfg(test)]
+thread_local! {
+    /// While set, reading a take file to place it fails on this thread when its name contains this
+    /// text, as a drive that goes away at that file, while its folder still lists the others.
+    pub(crate) static FAIL_TAKE_READ_OF: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The read failure a test injects into placing the take file at `path` ([`FAIL_TAKE_READS`],
+/// [`FAIL_TAKE_READ_OF`]).
 #[cfg(test)]
 fn injected_read_failure(path: &Path) -> Result<(), EngineError> {
-    if FAIL_TAKE_READS.get() {
+    let named = FAIL_TAKE_READ_OF.with_borrow(|name| name.is_some_and(|name| path.file_name().is_some_and(|f| f.to_string_lossy().contains(name))));
+    if FAIL_TAKE_READS.get() || named {
         let err = std::io::Error::other("injected read failure");
         return Err(EngineError::Io(format!("{}: {err}", path.display())));
     }
@@ -675,6 +723,27 @@ mod record_tests {
         bytes.extend((0..frames).flat_map(|i| (i as f32 / frames as f32 - 0.5).to_le_bytes()));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
+    }
+
+    /// A take file already gone is not a failure; one that can't be looked at is reported, not taken for gone.
+    #[test]
+    fn deleting_takes_ignores_only_what_is_gone() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-delete-takes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let e = Engine::default();
+        let (kept, gone) = (dir.join("kept.wav"), dir.join("gone.wav"));
+        write_take(&kept, 10);
+        assert!(delete_takes(&e, &[kept.clone(), gone]).is_empty(), "a missing file is not an error");
+        assert!(!kept.exists());
+        // Below a file, not a folder: not "not found", whoever runs the test.
+        #[cfg(unix)]
+        {
+            write_take(&kept, 10);
+            let left = delete_takes(&e, &[kept.join("take.wav")]);
+            assert_eq!(left.len(), 1, "{left:?}");
+            assert!(left[0].contains("take.wav"), "{left:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A replacement input (a fallback) must be refused for a track on a channel it does not have,
