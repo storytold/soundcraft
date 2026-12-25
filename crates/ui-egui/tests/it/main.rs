@@ -150,6 +150,7 @@ mod value_forms;
 mod vca_menu;
 mod video_separate;
 mod waveform;
+mod whole_labels;
 mod window_configurations;
 mod window_shortcuts;
 mod zoom_centre;
