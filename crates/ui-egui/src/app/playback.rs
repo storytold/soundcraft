@@ -1627,6 +1627,86 @@ mod tests {
         assert!(!after_record.contains("still waiting to be placed"), "{after_record}");
     }
 
+    /// The playhead is sent elsewhere while recording, the ways the window does it: Play from another place, the
+    /// range played round or once, and Play Edit. That ends the pass, and Recover after a crash brings back what it placed.
+    #[test]
+    fn a_recording_played_from_elsewhere_recovers_as_stop_places_it() {
+        let here = Range::new(480_000, 528_000);
+        for (looped, restart) in [
+            (true, soundcraft_engine::TransportRequest::PlayFrom(960_000)),
+            (true, soundcraft_engine::TransportRequest::PlaySelection),
+            (true, soundcraft_engine::TransportRequest::PlayRange(Range::new(960_000, 1_056_000))),
+            (false, soundcraft_engine::TransportRequest::PlayFrom(960_000)),
+            (false, soundcraft_engine::TransportRequest::PlayRange(here)),
+        ] {
+            let case = format!("looped: {looped}, {restart:?}");
+            let dir = std::env::temp_dir().join(format!("soundcraft-midi-restart-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let engine = soundcraft_engine::Engine::default();
+            let player = soundcraft_playback::Player::new(engine.session_arc());
+            let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+            app.autosave_dir = Some(dir.clone());
+            app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            app.attach_midi(app.player.as_ref().unwrap());
+            let track =
+                app.engine.execute("track.new", &json!({"name": "Keys", "kind": "instrument", "format": "stereo"})).unwrap()["tracks"][0].clone();
+            app.engine.execute("mix.record_arm", &json!({"tracks": [track], "value": true})).unwrap();
+            app.engine.session_mut().edit.selection = here;
+            app.engine.session_mut().edit.loop_playback = looped;
+            // Playing already when Record is pressed: a loop that is playing goes on.
+            app.play_from_selection();
+            let started = std::time::Instant::now();
+            let waiting = || started.elapsed() < std::time::Duration::from_secs(10);
+            let played = |app: &mut SoundApp, key: u8| {
+                let (from, known) = (app.player.as_ref().unwrap().position(), app.midi_take.len());
+                while app.player.as_ref().unwrap().position() == from && waiting() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+                for message in [[0x90, key, 100], [0x80, key, 0]] {
+                    feed.receive(0, &message);
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    app.service_midi(0.0);
+                }
+                assert!(app.midi_take.len() > known, "{key} was recorded");
+            };
+            while !here.contains(app.player.as_ref().unwrap().position()) && waiting() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            app.start_recording(None);
+            assert!(app.engine.transport.recording, "{case}: {}", app.ui.status);
+            played(&mut app, 60);
+            app.engine.transport_requests.push(restart);
+            app.handle_transport(1.0 / 60.0);
+            // The pass ended there, as at Stop.
+            assert!(!app.engine.transport.recording && app.is_playing(), "{case}");
+            app.autosave_changes();
+            app.autosaver.as_ref().unwrap().flush().unwrap();
+
+            // What a launch after a crash now would find (this one still holds the folder's lock).
+            let folder = std::fs::read_dir(&dir).unwrap().flatten().map(|d| d.path()).next().unwrap();
+            let saved = std::time::SystemTime::now();
+            let left = soundcraft_engine::autosave::Leftover { dir: folder, name: "Untitled".into(), origin: None, saved, recording: false };
+            let mut next = soundcraft_engine::Engine::default();
+            soundcraft_engine::autosave::recover(&mut next, &left).unwrap();
+            app.stop_play();
+            let _ = std::fs::remove_dir_all(&dir);
+            // Where each clip is, and its notes. A clip's end is where the playhead stood, a moment later at Stop.
+            let clips = |e: &soundcraft_engine::Engine| {
+                let clips = e.session().tracks.iter().flat_map(|t| &t.playlists).flat_map(|p| &p.clips);
+                clips
+                    .map(|c| match &c.content {
+                        soundcraft_model::ClipContent::Midi { sequence, .. } => (c.start, sequence.notes.clone()),
+                        _ => (c.start, Vec::new()),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (stopped, recovered) = (clips(&app.engine), clips(&next));
+            assert!(!stopped.is_empty(), "{case}");
+            assert_eq!(recovered, stopped, "{case}");
+        }
+    }
+
     /// What was played in the last moment before Stop reaches the recovery as well: with the disk refusing
     /// the session with the clips, the take's own file is all a crash leaves. That holds for notes of that
     /// moment, and for a key held since long before it, which comes back as long as it was held.
