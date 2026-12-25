@@ -4,7 +4,7 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular, rgb};
 use crate::widgets::{
     PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text,
-    raised_key, rec_toggle, selector_box_named, shade, surround_panner, text_toggle, vgradient,
+    raised_key, rec_toggle, record_safe_button, selector_box_named, shade, surround_panner, text_toggle, vgradient,
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -234,7 +234,7 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
                 }
             }
             let rest = Rect::from_min_max(pos2(ui.cursor().min.x, ui.clip_rect().min.y), ui.clip_rect().max);
-            if rest.width() > 4.0 && ui.interact(rest, ui.scope_id().with("past_strips"), Sense::click()).double_clicked() {
+            if rest.width() > 4.0 && ui.interact(rest, ui.scope_id().with("past_strips"), Sense::CLICK).double_clicked() {
                 let _ = crate::dialogs::open_or_refuse(app, "track.new");
             }
             drawn
@@ -1254,8 +1254,11 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
             crate::solo_mute::record_input_click(app, id, mods, "mix.input_monitor", track.mixer.input_monitor);
         }
         let record_label = crate::localized_format!("Record enable for {}", track.name);
-        let record = rec_toggle(&mut row, vec2(bw, 18.0), track.mixer.record_arm, &record_label);
-        if record.on_hover_text(crate::solo_mute::record_input_hint(video)).clicked() {
+        let safe = soundcraft_engine::record_safe::is_on(app.engine.session(), id);
+        let size = vec2(bw, 18.0);
+        let record =
+            if safe { record_safe_button(&mut row, size, &record_label) } else { rec_toggle(&mut row, size, track.mixer.record_arm, &record_label) };
+        if record.on_hover_text(crate::solo_mute::record_hint(video, safe)).clicked() {
             let mods = row.input(|i| i.modifiers);
             crate::solo_mute::record_input_click(app, id, mods, "mix.record_arm", track.mixer.record_arm);
         }

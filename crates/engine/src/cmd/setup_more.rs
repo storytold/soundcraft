@@ -727,6 +727,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         if midi_output.is_some() {
             soundcraft_model::MidiOutput::store(&mut s.edit, tr.id, midi_output);
         }
+        crate::record_safe::set(s, tr.id, crate::record_safe::is_on(&other, donor_id));
         tr.name = s.unique_track_name(&tr.name);
         tr.folder = None;
         tr.mixer.vca = None;

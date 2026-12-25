@@ -315,6 +315,7 @@ fn a_change_from_elsewhere_recounts_the_search_in_the_live_region() {
 /// Down walks the whole list, scrolling as it goes, in a window too short to show it all.
 #[test]
 fn down_reaches_the_last_line_of_a_list_longer_than_the_window() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = open(harness_sized(app(true), vec2(1600.0, 360.0)));
     let mut e = soundcraft_engine::Engine::default();
     let v = e.execute("plugins.list", &json!({})).unwrap();
