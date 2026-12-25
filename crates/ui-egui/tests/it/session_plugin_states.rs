@@ -312,6 +312,7 @@ fn a_width_change_tried_again_still_goes_back_to_the_settings_the_plugin_takes()
     player.set_state_reader(vox, 0, Box::new(|| Some(vec![0xff; 16])));
     player.set_state_reader(vox, 1, Box::new(|| Some(vec![0; b64::MAX_DECODED_BYTES + 3])));
     assert!(app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).is_err());
+    app.player().unwrap().set_state_reader(vox, 0, Box::new(|| Some(vec![0xfe; 16])));
     app.player().unwrap().set_state_reader(vox, 1, Box::new(|| Some(gain_state(1.5))));
     app.run("track.change_width", json!({"tracks": ["Vox"], "format": "mono"})).unwrap();
     h.run_steps(2);

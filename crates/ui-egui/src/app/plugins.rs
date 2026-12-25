@@ -96,8 +96,9 @@ impl SoundApp {
     }
 
     /// As [`Self::capture_plugin_states`], for `slots` only, with the edits made in their editors
-    /// that the next poll would have stored. Returns the slots whose state was read but couldn't be stored.
-    pub(crate) fn capture_plugin_states_of(&mut self, slots: &[(TrackId, usize)]) -> Vec<(TrackId, usize)> {
+    /// that the next poll would have stored. Returns the slots whose state was read but couldn't be stored. With
+    /// `all_or_none`, none is stored when one of them is too large.
+    pub(crate) fn capture_plugin_states_of(&mut self, slots: &[(TrackId, usize)], all_or_none: bool) -> Vec<(TrackId, usize)> {
         if slots.is_empty() {
             return Vec::new();
         }
@@ -106,6 +107,14 @@ impl SoundApp {
         let mut unstored = Vec::new();
         if let Some(p) = &self.player {
             let states = p.capture_states_of(slots);
+            if all_or_none {
+                let held = |t, slot| p.state_generation(t, slot).is_none_or(|g| g == self.engine.state_generation(t, slot));
+                let too_large = states.iter().filter(|(t, slot, data)| data.len() > soundcraft_model::b64::MAX_DECODED_BYTES && held(*t, *slot));
+                unstored.extend(too_large.map(|(t, slot, _)| (*t, *slot)));
+                if !unstored.is_empty() {
+                    return unstored;
+                }
+            }
             unstored = self.store_plugin_states(states);
         }
         let queued: Vec<TrackId> = slots.iter().filter(|(_, slot)| *slot == soundcraft_mix::INSTRUMENT_SLOT).map(|(t, _)| *t).collect();

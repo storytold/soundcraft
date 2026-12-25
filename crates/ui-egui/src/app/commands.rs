@@ -255,7 +255,7 @@ impl SoundApp {
         let slots = self.engine.plugin_slots_taken(id, params);
         let rewidens = matches!(id, "track.change_width" | "setup.main_format");
         let before = if rewidens { self.plugin_states_in(&slots) } else { Default::default() };
-        let unstored = self.capture_plugin_states_of(&slots);
+        let unstored = self.capture_plugin_states_of(&slots, rewidens);
         // Also when the change is refused below: what was stored is then what the next try finds.
         self.keep_replaced_states(before);
         if rewidens && !unstored.is_empty() {
