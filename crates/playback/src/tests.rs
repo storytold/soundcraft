@@ -104,6 +104,69 @@ fn output_config_prefers_format_over_channels_and_needs_stereo_within_the_cap() 
 }
 
 #[test]
+fn output_config_can_use_the_full_device_width() {
+    let configs = [range(2, 48_000, 48_000, cpal::SampleFormat::I32), range(10, 48_000, 48_000, cpal::SampleFormat::I32)];
+    let (config, _, _) = pick_output_config(&configs, &[48_000], soundcraft_mix::MAX_HARDWARE_CHANNELS as u16).unwrap();
+    assert_eq!(config.channels, 10);
+}
+
+#[test]
+fn core_audio_opens_every_interface_output() {
+    // An interface that offers a stereo configuration besides its full width: named paths on
+    // outputs 3 and up need the full width. (A device offering only its full width, as an RME
+    // Fireface UFX does under Core Audio, opens it at the rate it runs at; see
+    // `a_widened_output_opens_at_the_rate_the_interface_runs_at`.)
+    use crate::stream::output_width;
+    let interface = [range(2, 44_100, 192_000, cpal::SampleFormat::F32), range(30, 44_100, 192_000, cpal::SampleFormat::F32)];
+    let opened = |host: &str| pick_output_config(&interface, &[48_000], output_width(host, 2)).map(|(c, _, _)| c.channels);
+    assert_eq!(opened("CoreAudio"), Some(30), "named paths on outputs 3-30 need the whole device");
+    let builtin = [range(2, 44_100, 96_000, cpal::SampleFormat::F32)];
+    assert_eq!(pick_output_config(&builtin, &[48_000], output_width("CoreAudio", 2)).map(|(c, _, _)| c.channels), Some(2));
+    // WASAPI lists an interface's pairs as separate devices, and a desktop output may upmix:
+    // only the main mix's width opens there.
+    for host in ["WASAPI", "ALSA", "JACK", "PulseAudio"] {
+        assert_eq!(output_width(host, 2), 2, "{host}");
+    }
+}
+
+/// Opening every output of an interface must not switch its hardware rate: an interface that
+/// lists only its full width (an RME Fireface UFX lists one 30-channel configuration per rate
+/// range under Core Audio) opens at the rate it runs at, and the mix resamples, as it did before
+/// the output was widened. Switching the device to the chosen rate made the late rate report end
+/// the stream (smoke check 3).
+#[test]
+fn a_widened_output_opens_at_the_rate_the_interface_runs_at() {
+    use crate::stream::pick_device_output_config;
+    let ufx = [
+        range(30, 44_100, 48_000, cpal::SampleFormat::F32),
+        range(30, 88_200, 96_000, cpal::SampleFormat::F32),
+        range(30, 176_400, 192_000, cpal::SampleFormat::F32),
+    ];
+    let open = |host: &str, rates: &[u32], current: Option<u32>| {
+        pick_device_output_config(host, &ufx, rates, 2, || current).map(|(c, _, _)| (c.channels, c.sample_rate))
+    };
+    // Chosen 96 kHz (then the session's 44.1 kHz) while the interface runs at 48 kHz.
+    assert_eq!(open("CoreAudio", &[96_000, 44_100], Some(48_000)), Some((30, 48_000)));
+    assert_eq!(open("CoreAudio", &[44_100], Some(96_000)), Some((30, 96_000)));
+    // The interface's rate cannot be read: no picked configuration, so the caller opens the
+    // device's default configuration (at the rate it runs at) as before.
+    assert_eq!(open("CoreAudio", &[96_000], None), None);
+    // Hosts that open only the main mix's width find no stereo configuration here and fall back
+    // to the default configuration, as before.
+    assert_eq!(open("WASAPI", &[96_000], Some(48_000)), None);
+    // A device with a configuration within the main mix's width keeps the chosen rate, as before
+    // the output was widened (built-in speakers).
+    let builtin = [range(2, 44_100, 96_000, cpal::SampleFormat::F32)];
+    let picked = pick_device_output_config("CoreAudio", &builtin, &[96_000], 2, || Some(48_000));
+    assert_eq!(picked.map(|(c, _, _)| (c.channels, c.sample_rate)), Some((2, 96_000)));
+    // An interface listing a stereo configuration besides its full width opens all of it at the
+    // rate the stereo configuration would have used.
+    let both = [range(2, 44_100, 192_000, cpal::SampleFormat::F32), range(30, 44_100, 192_000, cpal::SampleFormat::F32)];
+    let picked = pick_device_output_config("CoreAudio", &both, &[96_000], 2, || Some(48_000));
+    assert_eq!(picked.map(|(c, _, _)| (c.channels, c.sample_rate)), Some((30, 96_000)));
+}
+
+#[test]
 fn no_config_that_starts_yields_none_so_the_caller_falls_back_to_a_silent_clock() {
     let mut tried = 0;
     let won = first_started(
@@ -223,11 +286,147 @@ fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, std::sync::mpsc::
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
     (shared, st, tx, t)
+}
+
+/// Hand `session` over as the app does while it plays.
+fn publish(side: &mut Side, tx: &std::sync::mpsc::Sender<Cmd>, session: soundcraft_model::Session) {
+    assert!(side.publish_session(tx, Arc::new(session), &StateGenerations::new(), None));
+}
+
+#[test]
+fn main_mix_falls_back_to_first_channels_on_a_narrow_device() {
+    let (_, mut audio, tx, _) = spike_session(0);
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut session = (*audio.session).clone();
+    session.outputs[0].first_channel = 2;
+    publish(&mut side, &tx, session);
+    let mut stereo = [0.0; 2 * 32];
+    audio.fill(&mut stereo, 2);
+    assert!(stereo.iter().all(|sample| *sample > 0.0));
+
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let mut wide = [0.0; 10 * 32];
+    audio.fill(&mut wide, 10);
+    assert!(
+        wide.as_chunks::<10>()
+            .0
+            .iter()
+            .all(|frame| { frame[..2].iter().chain(&frame[4..]).all(|sample| *sample == 0.0) && frame[2..4].iter().all(|sample| *sample > 0.0) })
+    );
+}
+
+#[test]
+fn named_output_uses_its_physical_channel_and_remaps_on_session_edit() {
+    use soundcraft_model::{ChannelFormat, OutputPath, Route};
+    let (_, mut audio, tx, track) = spike_session(0);
+    let mut side = Side::new(48_000.0, channel().1);
+    audio.set_hardware_channels(10);
+    let mut session = (*audio.session).clone();
+    session.outputs.push(OutputPath { name: "Cue".into(), first_channel: 9, format: ChannelFormat::Mono });
+    session.track_mut(track).unwrap().mixer.output = Route::Hardware("Cue".into());
+    publish(&mut side, &tx, session.clone());
+    let mut frames = [0.0; 10 * 32];
+    audio.fill(&mut frames, 10);
+    assert!(frames.as_chunks::<10>().0.iter().all(|frame| frame[..9].iter().all(|sample| *sample == 0.0) && frame[9] > 0.5));
+
+    session.outputs[1].first_channel = 3;
+    publish(&mut side, &tx, session.clone());
+    audio.fill(&mut frames, 10);
+    assert!(frames.as_chunks::<10>().0.iter().all(|frame| frame[3] > 0.0 && frame[9] == 0.0));
+
+    session.outputs[1].first_channel = 9;
+    session.outputs[1].format = ChannelFormat::Stereo;
+    publish(&mut side, &tx, session);
+    audio.fill(&mut frames, 10);
+    assert!(frames.iter().all(|sample| *sample == 0.0), "a path that does not fit must not play on the wrong port");
+}
+
+#[test]
+fn a_rate_change_keeps_named_outputs_in_step_with_the_main_mix() {
+    use soundcraft_model::{ChannelFormat, Clip, OutputPath, Route, SourceAudio, SourceId, TrackKind};
+    let (shared, audio, _, track) = spike_session(0);
+    let (tx, rx) = channel();
+    let mut side = Side::new(48_000.0, channel().1);
+    // A device rate unlike the session's leaves part of a rendered block unread after a callback.
+    let mut audio = AudioState::new(rx, shared, Arc::clone(&audio.session), 44_100.0, channel().0);
+    audio.set_hardware_channels(10);
+    let mut session = (*audio.session).clone();
+    // One spike before the rate change and one after it, on a track routed to the main mix and
+    // on one routed to the named output.
+    let mut x = vec![0.01f32; 48_000];
+    x[200..232].fill(0.9);
+    x[800..832].fill(0.9);
+    session.pool.insert(SourceId(5), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![x] })));
+    session.outputs.push(OutputPath { name: "Cue".into(), first_channel: 9, format: ChannelFormat::Mono });
+    session.track_mut(track).unwrap().mixer.output = Route::Hardware("Cue".into());
+    let main = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let id = session.new_clip_id();
+    session.track_mut(main).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "x", SourceId(5), 0, 0, 48_000));
+    publish(&mut side, &tx, session.clone());
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let spike = |frames: &[f32], channel: usize| frames.as_chunks::<10>().0.iter().position(|frame| frame[channel] > 0.3);
+    let mut frames = [0.0; 10 * 512];
+    audio.fill(&mut frames, 10);
+    assert!(spike(&frames, 9).is_some());
+    assert_eq!(spike(&frames, 0), spike(&frames, 9), "before the change");
+    session.sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
+    publish(&mut side, &tx, session);
+    audio.fill(&mut frames, 10);
+    assert!(frames.as_chunks::<10>().0.iter().all(|frame| frame[9] > 0.0), "the named output plays from the first frame after the change");
+    assert!(spike(&frames, 9).is_some());
+    assert_eq!(spike(&frames, 0), spike(&frames, 9), "after the change");
+}
+
+#[test]
+fn each_of_ten_named_paths_reaches_only_its_assigned_output() {
+    use soundcraft_model::{ChannelFormat, OutputPath, Route};
+    let (_, mut audio, tx, track) = spike_session(0);
+    let mut side = Side::new(48_000.0, channel().1);
+    audio.set_hardware_channels(10);
+    let mut session = (*audio.session).clone();
+    for channel in 0..10 {
+        session.outputs.push(OutputPath { name: format!("USB {}", channel + 1), first_channel: channel, format: ChannelFormat::Mono });
+    }
+    for channel in 0..10 {
+        session.track_mut(track).unwrap().mixer.output = Route::Hardware(format!("USB {}", channel + 1));
+        publish(&mut side, &tx, session.clone());
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        let mut frames = [0.0; 10 * 32];
+        audio.fill(&mut frames, 10);
+        assert!(
+            frames
+                .as_chunks::<10>()
+                .0
+                .iter()
+                .all(|frame| { frame.iter().enumerate().all(|(index, &sample)| if index == channel { sample > 0.5 } else { sample == 0.0 }) })
+        );
+    }
+}
+
+#[test]
+fn a_wider_main_mix_leaves_the_named_outputs_playing() {
+    use soundcraft_model::{ChannelFormat, OutputPath, Route};
+    let (_, mut audio, tx, track) = spike_session(0);
+    let mut side = Side::new(48_000.0, channel().1);
+    audio.set_hardware_channels(10);
+    let mut session = (*audio.session).clone();
+    session.outputs.push(OutputPath { name: "Cue".into(), first_channel: 9, format: ChannelFormat::Mono });
+    session.track_mut(track).unwrap().mixer.output = Route::Hardware("Cue".into());
+    publish(&mut side, &tx, session.clone());
+    let mut frames = [0.0; 10 * 32];
+    audio.fill(&mut frames, 10);
+    let stereo = session.main_format();
+    session.outputs[0].format = ChannelFormat::Surround51;
+    assert_ne!(session.main_format(), stereo);
+    publish(&mut side, &tx, session);
+    audio.fill(&mut frames, 10);
+    assert!(frames.as_chunks::<10>().0.iter().all(|frame| frame[9] > 0.0));
 }
 
 #[test]
@@ -286,6 +485,7 @@ fn tone_session() -> (Arc<Shared>, AudioState, std::sync::mpsc::Sender<Cmd>) {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -496,6 +696,7 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     };
     let fault = Fault::default();
     let mut out = [0.5f32; 8];
@@ -561,6 +762,7 @@ fn audio_state_plays_and_stops_at_end() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -581,6 +783,7 @@ fn short_device_callbacks_render_short_mix_blocks() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -607,6 +810,7 @@ fn audio_output_state(format: soundcraft_model::ChannelFormat, channels: Vec<Vec
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -856,6 +1060,7 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&s), 48_000.0, channel().0);
@@ -891,6 +1096,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -1103,6 +1309,7 @@ fn the_audio_state_comes_back_even_when_the_callback_is_released_late_on_another
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let session = Arc::new(Session::new("t", soundcraft_time::SampleRate::new(48_000).unwrap()));
     let st = AudioState::new(channel().1, shared, session, 48_000.0, channel().0);
@@ -1129,6 +1336,7 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
             audition: Default::default(),
+            preview: Default::default(),
         })
     };
     let (tx, rx) = channel();
@@ -1183,6 +1391,7 @@ fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -1347,6 +1556,7 @@ fn the_silent_clock_hands_its_audio_state_back_when_stopped() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -1550,6 +1760,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -1581,6 +1792,7 @@ fn looping_wraps() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -1590,6 +1802,38 @@ fn looping_wraps() {
     let p = shared.position.load(Ordering::Relaxed);
     assert!(p <= 1000, "position {p} should stay inside the loop");
     assert!(shared.playing.load(Ordering::Relaxed));
+}
+
+/// Playback started before a loop (its pre-roll) plays up to the loop end once, then goes round
+/// the loop alone: it never comes back to where it started.
+#[test]
+fn playing_from_before_a_loop_reaches_its_end_then_stays_inside_it() {
+    let s = Arc::new(soundcraft_model::Session::default());
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+        audition: Default::default(),
+        preview: Default::default(),
+    });
+    let (tx, rx) = channel();
+    let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
+    let lp = Range::new(4096, 8192);
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(lp) }).unwrap();
+    let mut out = vec![0.0f32; 2 * 256];
+    let mut seen = Vec::new();
+    for _ in 0..100 {
+        st.fill(&mut out, 2);
+        seen.push(shared.position.load(Ordering::Relaxed));
+    }
+    assert!(seen[0] < lp.start, "the lead-in before the loop plays: {}", seen[0]);
+    let first_round = seen.iter().position(|&p| p > lp.start).unwrap();
+    let wrap = seen.windows(2).position(|w| w[1] < w[0]).map(|i| i + 1).expect("the loop goes round");
+    // The position is reported per callback of 256 frames, from blocks of up to 512.
+    assert!(first_round < wrap && seen[wrap - 1] <= lp.end && seen[wrap - 1] + 512 >= lp.end, "the first pass reaches the loop end: {seen:?}");
+    assert!(seen[wrap..].iter().all(|&p| p >= lp.start && p <= lp.end), "every later round stays inside the loop: {seen:?}");
 }
 
 #[test]
@@ -1615,6 +1859,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
             audition: Default::default(),
+            preview: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1659,6 +1904,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
             audition: Default::default(),
+            preview: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1710,6 +1956,7 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1750,6 +1997,7 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1761,6 +2009,22 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
     assert!(!shared.playing.load(Ordering::Relaxed));
     assert!(out.iter().any(|x| x.abs() > 0.1), "armed, option on: the input is heard");
     assert!(shared.meters.lock().unwrap().tracks.get(&t).is_some_and(|m| m.peak[0] > 0.1), "and metered");
+}
+
+/// An aux on a hardware input keeps a stopped engine rendering, so its input is heard and metered without a monitor or
+/// record button (#1960).
+#[test]
+fn a_stopped_aux_on_a_hardware_input_is_heard() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let (mut st, tx, ring, mut s, _) = monitor_session(48_000, 48_000);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+    ring.push(&[0.5; 4096]);
+    let mut out = vec![0.0f32; 1024];
+    st.fill(&mut out, 2);
+    assert!(out.iter().any(|x| x.abs() > 0.1), "the input is heard");
+    assert!(st.shared.meters.lock().unwrap().tracks.get(&aux).is_some_and(|m| m.peak[0] > 0.1), "and metered");
 }
 
 /// Turning input monitoring off while stopped drops the frames already rendered: a callback longer
@@ -1779,6 +2043,7 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1817,6 +2082,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1853,6 +2119,7 @@ fn monitor_session(
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), f64::from(device_rate), channel().0);
@@ -1969,6 +2236,7 @@ fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::Mi
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), 48_000.0, channel().0);
@@ -2001,6 +2269,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -2292,6 +2561,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx2, rx) = channel();
     drop(tx);
@@ -2456,6 +2726,7 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -4785,6 +5056,7 @@ fn test_shared() -> Arc<Shared> {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         audition: Default::default(),
+        preview: Default::default(),
     })
 }
 
@@ -5010,7 +5282,7 @@ fn sealing_for_transport_does_not_reclaim_before_the_command_is_sent() {
 /// it makes no strip, plugin, bus or processing order itself, and what it no longer needs goes back.
 #[test]
 fn structural_edits_during_playback_use_parts_made_ahead() {
-    use soundcraft_model::{ChannelFormat, Insert, Route, SendSlot, TrackKind};
+    use soundcraft_model::{ChannelFormat, Clip, Insert, Route, SendSlot, SourceAudio, SourceId, TrackKind};
     type Edit = (&'static str, fn(&mut Session));
     clap_fixture::fixture_dir();
     let (tx, rx) = channel();
@@ -5021,10 +5293,23 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
     for _ in 0..2 {
         s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     }
-    let edits: [Edit; 10] = [
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 480_000]] };
+    s.pool.insert(SourceId(905), Arc::new(SourceAudio::new(audio)));
+    let edits: [Edit; 15] = [
         ("open", |_| {}),
         ("a plugin", |s| s.tracks[0].mixer.inserts[1] = Some(Insert::new("compressor"))),
         ("another plugin in its place", |s| s.tracks[0].mixer.inserts[1] = Some(Insert::new("eq_7band"))),
+        ("a clip with a gain, an EQ and a compressor", |s| {
+            let clip = s.new_clip_id();
+            s.tracks[0].playlist_mut().unwrap().clips.push(Clip::audio(clip, "x", SourceId(905), 0, 0, 480_000));
+            for param in ["gain", "eq.output_gain", "comp.threshold"] {
+                s.edit.values.insert(format!("clip_fx.{}.{param}", clip.0), -3.0);
+            }
+        }),
+        ("a wider track", |s| s.tracks[0].format = ChannelFormat::Stereo),
+        ("a narrower one", |s| s.tracks[0].format = ChannelFormat::Mono),
+        ("no EQ on the clip", |s| s.edit.values.retain(|k, _| !k.contains(".eq."))),
+        ("no clip effects", |s| s.edit.values.clear()),
         ("a hosted plugin", |s| s.tracks[1].mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"))),
         ("no plugins", |s| s.tracks.iter_mut().for_each(|t| t.mixer.inserts.iter_mut().for_each(|i| *i = None))),
         ("a bus, a send and an aux", |s| {
@@ -5064,11 +5349,20 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
     }
     st.fill(&mut [0.0; 2048], 2);
     assert_eq!(st.mix.parts_made_here(), 0, "edits in a row");
-    // Another sample rate: a new engine, and parts for it.
+    // Another sample rate: a new engine, and parts for it, also for a wider main mix and clip effects.
+    s.tracks[0].playlist_mut().unwrap().clips.iter().for_each(|c| {
+        s.edit.values.insert(format!("clip_fx.{}.eq.output_gain", c.id.0), -3.0);
+    });
+    s.outputs[0].format = ChannelFormat::Surround51;
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    st.fill(&mut [0.0; 2048], 2);
+    let wide = st.mix.main_meter.peaks.len();
     s.sample_rate = soundcraft_time::SampleRate::HZ_44100;
     assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
     st.fill(&mut [0.0; 2048], 2);
-    assert_eq!(st.mix.parts_made_here(), 0, "another sample rate");
+    assert_eq!((st.mix.parts_made_here(), st.engines_made_here), (0, 0), "another sample rate");
+    assert!(wide > 2);
+    assert_eq!(st.mix.main_meter.peaks.len(), wide);
 }
 
 /// The UI reads the meters while a track comes and another goes: the snapshot gets what was made ahead for it a little

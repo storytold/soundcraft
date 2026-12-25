@@ -229,8 +229,13 @@ fn to_color32(c: craft_theme::Rgba) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
+/// Editable colours SoundCraft's built-in theme had in earlier versions, each with the mode it was used in. An export
+/// writes every colour, so a file from then holds them although nobody chose them. When an editable colour of the
+/// built-in theme changes, its old value goes in here.
+const RETIRED: &[(Mode, ColorToken, Color32)] = &[(Mode::Dark, ColorToken::TextMuted, Color32::from_rgb(150, 150, 152))];
+
 /// The look a theme file shows: each editable colour of each mode the theme has, where it differs from SoundCraft's
-/// built-in theme. A mode the theme lacks keeps SoundCraft's colours.
+/// built-in theme, now and in earlier versions ([`RETIRED`]). A mode the theme lacks keeps SoundCraft's colours.
 fn look_of(theme: &ThemeDef) -> CustomLook {
     let builtin = crate::theme::builtin_theme();
     let mut look = CustomLook::default();
@@ -241,8 +246,9 @@ fn look_of(theme: &ThemeDef) -> CustomLook {
         let (theirs, ours) = (resolved(theme, mode), resolved(&builtin, mode));
         for token in editable() {
             let c = theirs.get(token);
-            if c != ours.get(token) {
-                look.set(mode, token, Some(to_color32(c)));
+            let color = to_color32(c);
+            if c != ours.get(token) && !RETIRED.contains(&(mode, token, color)) {
+                look.set(mode, token, Some(color));
             }
         }
     }
@@ -504,6 +510,18 @@ mod tests {
 
     fn app() -> SoundApp {
         SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default())
+    }
+
+    /// An export writes every colour, so a file from before Dim text changed in Dark holds the old one.
+    #[test]
+    fn a_look_exported_before_dim_text_changed_brings_only_the_users_colours() {
+        let mut file = CustomLook::default();
+        file.set(Mode::Dark, ColorToken::AccentSolid, parse_color("#c04000"));
+        file.set(Mode::Dark, ColorToken::TextMuted, parse_color("#969698"));
+        file.set(Mode::Light, ColorToken::TextMuted, parse_color("#969698"));
+        let look = look_of(&theme_with(crate::theme::builtin_theme(), &file));
+        assert_eq!(look.dark.keys().collect::<Vec<_>>(), ["accent.solid"], "{:?}", look.dark);
+        assert_eq!(look.light.keys().collect::<Vec<_>>(), ["text.muted"], "the same grey in Light was picked");
     }
 
     #[test]

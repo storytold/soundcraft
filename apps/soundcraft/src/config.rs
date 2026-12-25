@@ -67,8 +67,13 @@ fn read_ui(path: &std::path::Path, recover_docking: bool) -> Result<Option<sound
 const MAX_UI_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Write settings atomically. Preserve an unreadable or malformed existing file for recovery.
+/// Stable writes through a link at `path` into the file it names. A Nightly profile is private, so there a link at
+/// `path` is replaced by the settings file and never followed out of the profile folder.
 pub fn save_ui(path: &std::path::Path, ui: &soundcraft_ui_egui::UiState) -> Result<(), String> {
-    use std::io::Write as _;
+    save_ui_with(path, ui, !crate::launch_profile::current().is_nightly())
+}
+
+fn save_ui_with(path: &std::path::Path, ui: &soundcraft_ui_egui::UiState, follow_links: bool) -> Result<(), String> {
     // Loading can recover a future layout for this session, but saving must preserve its source.
     read_ui(path, false)?;
     docking::validate(&ui.docking)?;
@@ -89,18 +94,8 @@ pub fn save_ui(path: &std::path::Path, ui: &soundcraft_ui_egui::UiState) -> Resu
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos();
-    let temporary = path.with_extension(format!("json.{}.{nonce}.tmp", std::process::id()));
-    let mut file =
-        std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary).map_err(|error| format!("Settings could not be saved: {error}"))?;
-    let written = (|| -> std::io::Result<()> {
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
+    // Nightly doesn't first ask whether `path` is a link: one put there after the answer would be followed.
+    let written = if follow_links { craft_atomic::atomic_write(path, &bytes) } else { crate::nightly_session::atomic_write_no_follow(path, &bytes) };
     written.map_err(|error| format!("Settings could not be saved: {error}"))
 }
 
@@ -128,6 +123,84 @@ mod config_tests {
         app.ui.shortcut_edit = None;
         save_ui(&path, &app.ui).unwrap();
         assert_eq!(load_ui(&path).unwrap().unwrap().shortcuts, app.ui.shortcuts, "accepted, it is saved");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A virus scanner or a backup can hold the file for a moment, and Windows refuses to replace a held file.
+    #[cfg(windows)]
+    #[test]
+    fn settings_another_program_holds_for_a_moment_are_still_saved() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let directory = std::env::temp_dir().join(format!("soundcraft-held-prefs-{}", std::process::id()));
+        let path = directory.join("ui.json");
+        save_ui(&path, &soundcraft_ui_egui::UiState::default()).unwrap();
+        // Stable's writer, then Nightly's.
+        for follow_links in [true, false] {
+            let held = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path).unwrap();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                drop(held);
+            });
+            let saved = save_ui_with(&path, &soundcraft_ui_egui::UiState::default(), follow_links);
+            release.join().unwrap();
+            assert_eq!(saved, Ok(()));
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Settings kept in another folder through a link, as with a synced folder: the link stays and its file is saved.
+    #[cfg(unix)]
+    #[test]
+    fn settings_behind_a_link_are_saved_in_the_linked_file() {
+        let directory = std::env::temp_dir().join(format!("soundcraft-linked-prefs-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let (kept, path) = (directory.join("kept.json"), directory.join("ui.json"));
+        save_ui(&kept, &soundcraft_ui_egui::UiState::default()).unwrap();
+        std::os::unix::fs::symlink("kept.json", &path).unwrap();
+        std::fs::write(&kept, "{}").unwrap();
+        save_ui(&path, &soundcraft_ui_egui::UiState::default()).unwrap();
+        assert!(path.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_ne!(std::fs::read(&kept).unwrap(), b"{}");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A Nightly profile never writes through a link out of its folder: the link is replaced and the other file is untouched.
+    #[test]
+    fn a_nightly_save_replaces_a_settings_link_instead_of_following_it() {
+        #[cfg(unix)]
+        fn link(target: &Path, path: &Path) -> std::io::Result<()> {
+            std::os::unix::fs::symlink(target, path)
+        }
+        #[cfg(windows)]
+        fn link(target: &Path, path: &Path) -> std::io::Result<()> {
+            std::os::windows::fs::symlink_file(target, path)
+        }
+        let directory = std::env::temp_dir().join(format!("soundcraft-nightly-linked-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let (profile, stable) = (directory.join("nightly"), directory.join("stable.json"));
+        std::fs::create_dir_all(&profile).unwrap();
+        save_ui_with(&stable, &soundcraft_ui_egui::UiState::default(), true).unwrap();
+        let before = std::fs::read(&stable).unwrap();
+        let path = profile.join("ui.json");
+        let ui = soundcraft_ui_egui::UiState { narrow_mix: true, ..Default::default() };
+        // A link to a valid settings file, then a dangling one.
+        for target in [stable.clone(), directory.join("missing.json")] {
+            if let Err(error) = link(&target, &path) {
+                // Without Developer Mode or the right to create links (ERROR_PRIVILEGE_NOT_HELD),
+                // Windows refuses the link, so there is no linked settings file to test.
+                assert_eq!(error.raw_os_error(), Some(1314), "could not create the link: {error}");
+                eprintln!("skipped: this account may not create links ({error})");
+                let _ = std::fs::remove_dir_all(&directory);
+                return;
+            }
+            save_ui_with(&path, &ui, false).unwrap();
+            assert!(!path.symlink_metadata().unwrap().file_type().is_symlink());
+            assert!(load_ui(&path).unwrap().unwrap().narrow_mix);
+            assert_eq!(std::fs::read(&stable).unwrap(), before);
+            assert!(!directory.join("missing.json").exists());
+            std::fs::remove_file(&path).unwrap();
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 
