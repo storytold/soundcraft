@@ -101,7 +101,7 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
         recording: false,
         armed_input: ArmedInput::Clips,
     };
-    let blk = Block { pos: 0, start: Some(0), frames: 16, soloed_out: false };
+    let blk = Block { pos: 0, start: Some(0), frames: 16, soloed_out: false, vca: None };
     process_strip(&source, source.track(audio).unwrap(), &mut strip, &busses, &live, blk);
     let declared_sum = 2 * MAX_LATENCY as u64 + 14;
     assert_eq!(strip.latency, MAX_LATENCY, "the existing PDC cap remains unchanged");
@@ -139,7 +139,7 @@ fn frames_that_wait_for_the_sound_after_a_jump_share_one_pan() {
     t.lane_mut(&AutoParam::Pan(0)).set_point(0, -1.0);
     let (to, frames) = (64_063, 512);
     let segments = |start: Option<i64>, late: u64| {
-        let clock = Block { pos: to, start, frames, soloed_out: false }.clock(SignalAge::Known(late));
+        let clock = Block { pos: to, start, frames, soloed_out: false, vca: None }.clock(SignalAge::Known(late));
         let mut starts = vec![0];
         while let Some(end) = starts.last().map(|start| pan_segment(t, clock, *start, frames).1).filter(|end| *end < frames) {
             starts.push(end);

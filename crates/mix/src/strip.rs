@@ -5,7 +5,6 @@ use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAI
 use super::midi::{chase_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
 use super::parts::Offered;
-use super::routing::active_vca;
 use super::send_automation::{Clock, SignalAge};
 use super::{
     AutoParam, BusId, ChannelFormat, MAX_CHANNELS, PanLaw, Plugin, Range, Route, Samples, Session, SourceAudio, Track, TrackId, TrackKind, Transport,
@@ -522,7 +521,8 @@ impl ArmedInput {
     }
 }
 
-/// The block being rendered: where it starts, its length, and whether the solo mutes the strip it is for.
+/// The block being rendered: where it starts, its length, and, for the strip it is for, whether the solo mutes it and
+/// the place in the session of the active VCA master its track belongs to.
 #[derive(Clone, Copy)]
 pub(crate) struct Block {
     pub(crate) pos: Samples,
@@ -530,6 +530,7 @@ pub(crate) struct Block {
     pub(crate) start: Option<Samples>,
     pub(crate) frames: usize,
     pub(crate) soloed_out: bool,
+    pub(crate) vca: Option<usize>,
 }
 
 impl Block {
@@ -968,7 +969,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         }
     }
     strip.clock = blk.clock(strip.send_post_age);
-    let vca = active_vca(s, t);
+    let vca = blk.vca.and_then(|i| s.tracks.get(i));
     apply_fader(t, vca, strip, frames);
     gate_mute_automation(t, vca, strip, frames);
 }
