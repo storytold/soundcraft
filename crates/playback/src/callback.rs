@@ -1637,6 +1637,8 @@ pub(crate) enum Refused {
         /// Whether its editor has reported another value of a parameter since. Then the part of a VST3 state for what the
         /// editor shows counts too: some plugins keep a parameter only there.
         edited: bool,
+        /// `state` from before the last close. An edit can reach the plugin with the close and be reported only after it.
+        before_close: Option<Vec<u8>>,
     },
 }
 
@@ -1649,10 +1651,22 @@ impl Refused {
     /// Only the close itself may have changed the settings. Keep the old comparison if either read fails.
     fn note_close(&mut self, plugin: &str, before: &[u8], reader: &mut dyn PluginStateReader) {
         if self.unchanged_since_open(plugin, before)
-            && let Self::Opened { state, .. } = self
+            && let Self::Opened { state, edited: false, before_close, .. } = self
             && let Some(after) = reader.save_state()
         {
-            *state = after;
+            *before_close = Some(std::mem::replace(state, after));
+        }
+    }
+
+    /// The editor reported these values. One that moved ends what the last close was taken for.
+    fn note_edits(&mut self, edits: &[(String, f32)]) {
+        if let Self::Opened { state, params, edited, before_close } = self
+            && edits.iter().any(|(id, v)| params.get(id.as_str()) != Some(v))
+        {
+            *edited = true;
+            if let Some(before) = before_close.take() {
+                *state = before;
+            }
         }
     }
 }
@@ -1980,8 +1994,8 @@ impl Side {
             heard.closed_unread = due.then(|| unread.unwrap_or(blocks)).filter(|&at| at == blocks);
             if from_window || set_here {
                 // Values the plugin reports while its window opens don't get here: they are not the user's work.
-                if let Some(Refused::Opened { params, edited, .. }) = self.refused.get_mut(&key) {
-                    *edited |= edits.iter().any(|(id, v)| params.get(id.as_str()) != Some(v));
+                if let Some(refused) = self.refused.get_mut(&key) {
+                    refused.note_edits(&edits);
                 }
                 out.extend(edits.into_iter().map(|(id, v)| (key.0, key.1, id, v)));
             }
@@ -2056,7 +2070,7 @@ impl Side {
         if let Some(Refused::Unopened(ids)) = self.refused.get(&key) {
             if let Some(state) = self.states.get_mut(&key).and_then(|r| r.save_state()) {
                 let params = ids.iter().filter_map(|&id| Some((id, e.param(id)?))).collect();
-                self.refused.insert(key, Refused::Opened { state, params, edited: false });
+                self.refused.insert(key, Refused::Opened { state, params, edited: false, before_close: None });
                 first_open = true;
             } else {
                 // Without it, what the user does can't be told from the plugin's defaults: saves read it from now on.

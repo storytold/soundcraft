@@ -1691,6 +1691,73 @@ fn a_refused_state_is_kept_when_another_page_follows_a_report_of_the_same_value(
     assert_eq!(plugin.saved(vst3_state(b"defaults", b"page 2"), false), None);
 }
 
+/// An editor whose plugin writes the size of its window into its settings as the window goes. `edit` is a change the user
+/// made that reaches the plugin only then, and is reported at the next poll.
+struct SizeAtClose {
+    shown: Arc<AtomicBool>,
+    there: bool,
+    state: Arc<Mutex<Vec<u8>>>,
+    edit: Arc<Mutex<Option<f32>>>,
+    reports: Vec<(String, f32)>,
+}
+
+impl PluginEditor for SizeAtClose {
+    fn open(&mut self) -> Result<(), String> {
+        self.shown.store(true, Ordering::Relaxed);
+        self.there = true;
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.shown.store(false, Ordering::Relaxed);
+        if std::mem::take(&mut self.there) {
+            let mut state = self.state.lock().unwrap();
+            state.extend(b", 640 x 480");
+            if let Some(tone) = self.edit.lock().unwrap().take() {
+                state.extend(b", tone");
+                self.reports.push(("tone".into(), tone));
+            }
+        }
+    }
+    fn is_open(&self) -> bool {
+        self.shown.load(Ordering::Relaxed)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        (id == "tone").then_some(0.25)
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        if !self.is_open() {
+            self.close(); // The user closed its window.
+        }
+        std::mem::take(&mut self.reports)
+    }
+}
+
+#[test]
+fn an_edit_that_arrives_as_the_editor_closes_ends_a_refused_state() {
+    for own_button in [false, true] {
+        let mut side = Side::new(48_000.0, channel().1);
+        let k = (TrackId(1), 0);
+        let (state, shown, edit) = (Arc::new(Mutex::new(b"defaults".to_vec())), Arc::new(AtomicBool::new(false)), Arc::default());
+        let live = Arc::clone(&state);
+        side.states.insert(k, Box::new(move || Some(live.lock().unwrap().clone())));
+        let editor = SizeAtClose { shown: Arc::clone(&shown), there: false, state, edit: Arc::clone(&edit), reports: Vec::new() };
+        side.editors.insert(k, Box::new(editor));
+        side.refused.insert(k, callback::Refused::Unopened(vec!["tone"]));
+        side.open_editor(k).unwrap();
+        opened_a_while_ago(&mut side, k);
+        side.editor_edits();
+        side.editor_edits();
+        *edit.lock().unwrap() = Some(0.5);
+        if own_button {
+            shown.store(false, Ordering::Relaxed);
+        } else {
+            side.close_editor(k);
+        }
+        assert_eq!(side.editor_edits().len(), 1);
+        assert!(!side.capture_states().is_empty(), "own button: {own_button}");
+    }
+}
+
 /// Nothing is there to compare later states with, so the user's work must not be left out of saves as unchanged.
 #[test]
 fn a_plugin_that_gives_no_state_as_its_editor_opens_is_read_again_by_saves() {
