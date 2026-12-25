@@ -686,6 +686,9 @@ pub struct SoundApp {
     pub(crate) video_window: video_window::SeparateState,
     /// The first PRE value per changed send, to speak only its final state on the next focused draw.
     pending_send_pre_fader: HashMap<(TrackId, usize), bool>,
+    /// The document a Move Song Start that lost changes left behind: its changes-lost warning on the status line tells
+    /// the user Undo brings them back, which holds only while that move is still the next Undo.
+    song_start_warning_doc: Option<std::sync::Arc<soundcraft_model::Session>>,
     /// Scroll Into View: the track each window brings to its top (Edit) or left (Mix) when it
     /// next draws, so a window not on screen catches up when it is shown.
     pub(crate) edit_scroll_into_view: Option<TrackId>,

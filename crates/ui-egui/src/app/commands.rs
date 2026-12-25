@@ -413,6 +413,8 @@ impl SoundApp {
                     self.dialogs.history_moved();
                 }
                 bounce::explain_what_is_missing(self, &v);
+                // Any other edit (or a replaced document) makes the next Undo something else.
+                self.expire_song_start_warning();
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
                     "edit.paste" => self.announce_paste(&v),
@@ -541,15 +543,24 @@ impl SoundApp {
     fn report_song_start(&mut self, v: &Value) {
         if v["changes_lost"] == true {
             self.ui.status = song_start_changes_lost().to_string();
+            self.song_start_warning_doc = Some(self.engine.session_arc());
             self.ui.announce_status();
         } else {
             self.forget_song_start_warning();
         }
     }
 
-    /// Clears the changes-lost warning when it no longer applies (Undo or Redo moved the history, or a later move
-    /// lost nothing), and leaves any other status alone.
+    /// Clears the changes-lost warning once the document is no longer the one the move left (another edit came after it).
+    fn expire_song_start_warning(&mut self) {
+        if self.song_start_warning_doc.as_ref().is_some_and(|doc| self.engine.edited_since(doc)) {
+            self.forget_song_start_warning();
+        }
+    }
+
+    /// Clears the changes-lost warning when it no longer applies (Undo or Redo moved the history, another edit
+    /// came after the move, or a later move lost nothing), and leaves any other status alone.
     fn forget_song_start_warning(&mut self) {
+        self.song_start_warning_doc = None;
         if self.ui.status == song_start_changes_lost() {
             self.ui.status.clear();
         }

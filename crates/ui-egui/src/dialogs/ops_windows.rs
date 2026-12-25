@@ -931,6 +931,27 @@ mod tests {
         }
     }
 
+    /// The changes-lost note says Undo brings them back, so it goes once another edit is the next Undo, and a status
+    /// about something else stays.
+    #[test]
+    fn song_start_warning_goes_when_another_edit_follows_the_move() {
+        for later_edit in [true, false] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("event.move_song_start", json!({"to": 480_000})).unwrap();
+            app.run("event.tempo", json!({"bpm": 90, "at": 96_000})).unwrap();
+            app.run("event.move_song_start", json!({"to": 0})).unwrap();
+            assert!(app.ui.status.contains("Undo"), "{}", app.ui.status);
+            if later_edit {
+                app.run("event.tempo", json!({"bpm": 100, "at": 48_000})).unwrap();
+                assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+            } else {
+                // Not an edit: the move is still the next Undo.
+                app.run("edit.select_all", json!({})).ok();
+                assert!(app.ui.status.contains("Undo"), "{}", app.ui.status);
+            }
+        }
+    }
+
     /// One control moved: only its property is submitted, so the command cannot overwrite the
     /// target's other Real-Time Properties with the form's values (#444).
     #[test]
