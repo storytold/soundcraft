@@ -242,7 +242,8 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
 }
 
 /// Deletes `files`, take files nothing was placed from, and leaves those a source names, in the session, in a document
-/// Undo or Redo can bring back, or in the session as last saved. Returns those that couldn't be deleted, with the reason.
+/// Undo or Redo can bring back, or in the session as last saved. Returns those that couldn't be deleted, with the reason;
+/// a file that is already gone isn't one of them.
 pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
     // Each path a source names, resolved once, so a Stop with many takes, sources and undo steps
     // stays cheap. A relative path is taken both ways: a saved source's is relative to the session
@@ -258,8 +259,15 @@ pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
             used.insert(super::resolved(&d.join(path)));
         }
     }
-    let gone = |path: &&PathBuf| super::file_found(path) && !used.contains(&super::resolved(path));
-    files.iter().filter(gone).filter_map(|path| super::remove_file(path).err()).map(|err| err.to_string()).collect()
+    // A file that is already gone (the recorder removed it) is not a failure; one that can't be looked at (its folder
+    // can't be searched, say) is, so it is named.
+    let missing = |path: &Path| matches!(std::fs::symlink_metadata(path), Err(err) if err.kind() == std::io::ErrorKind::NotFound);
+    files
+        .iter()
+        .filter(|path| !used.contains(&super::resolved(path)))
+        .filter_map(|path| super::remove_file(path).err().filter(|_| !missing(path)))
+        .map(|err| err.to_string())
+        .collect()
 }
 
 /// Makes the header of each take file that holds more audio than its header says cover all of it, as
@@ -716,6 +724,27 @@ mod record_tests {
         bytes.extend((0..frames).flat_map(|i| (i as f32 / frames as f32 - 0.5).to_le_bytes()));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
+    }
+
+    /// A take file already gone is not a failure; one that can't be looked at is reported, not taken for gone.
+    #[test]
+    fn deleting_takes_ignores_only_what_is_gone() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-delete-takes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let e = Engine::default();
+        let (kept, gone) = (dir.join("kept.wav"), dir.join("gone.wav"));
+        write_take(&kept, 10);
+        assert!(delete_takes(&e, &[kept.clone(), gone]).is_empty(), "a missing file is not an error");
+        assert!(!kept.exists());
+        // Below a file, not a folder: not "not found", whoever runs the test.
+        #[cfg(unix)]
+        {
+            write_take(&kept, 10);
+            let left = delete_takes(&e, &[kept.join("take.wav")]);
+            assert_eq!(left.len(), 1, "{left:?}");
+            assert!(left[0].contains("take.wav"), "{left:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A replacement input (a fallback) must be refused for a track on a channel it does not have,

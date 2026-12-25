@@ -671,8 +671,32 @@ impl SoundApp {
         // The audio engine still answers for the pass, so the next one does not wait on it.
         let _ = self.await_midi_capture(midi_pass);
         self.discard_midi_take();
+        // Before a file goes: a crash with the plan still on disk would place the cancelled take, or
+        // give its plan to the next take that is recorded under the same name.
+        let plan_cleared = self.clear_plan_from_autosave();
         let left = soundcraft_engine::io::delete_takes(&self.engine, &files);
-        (!left.is_empty()).then(|| crate::localized_format!("could not delete {files}", files = left.join("; ")))
+        let mut problems = Vec::new();
+        if !left.is_empty() {
+            problems.push(crate::localized_format!("could not delete {files}", files = left.join("; ")));
+        }
+        if !plan_cleared {
+            problems.push(crate::localization::text("the autosave could not be updated, so the take may come back after a crash").into());
+        }
+        (!problems.is_empty()).then(|| problems.join("; "))
+    }
+
+    /// Writes the autosave without the plan of the take and waits for it (for [`WAITING_TAKE_SAVE_LIMIT`] at most), so the
+    /// plan is off the disk when this returns. A session with nothing unsaved keeps no autosave folder, as
+    /// [`Self::autosave_changes`] has it. False when that failed or took longer, and the plan may still be on disk.
+    fn clear_plan_from_autosave(&mut self) -> bool {
+        if self.autosave_dir.is_none() || self.autosaver.is_none() {
+            return true;
+        }
+        if self.engine.is_dirty() {
+            return self.write_autosave_within(WAITING_TAKE_SAVE_LIMIT);
+        }
+        self.release_autosave(false);
+        self.autosaver.as_ref().is_some_and(|w| w.flush_within(WAITING_TAKE_SAVE_LIMIT).is_ok())
     }
 
     /// While playing, record volume automation from fader positions for tracks in Write mode, and
@@ -3264,17 +3288,37 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_cancelled_take_that_cannot_be_removed_is_reported() {
-        use std::os::unix::fs::PermissionsExt;
         let take = take_file("cancel-locked", 48_000);
         let dir = take.parent().unwrap().to_path_buf();
+        // A folder with a file in it where the take is: removing it as a file fails for every user, root too.
+        std::fs::remove_file(&take).unwrap();
+        std::fs::create_dir(&take).unwrap();
+        std::fs::write(take.join("held"), "x").unwrap();
         let (mut app, track) = recording_into(&take, None);
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
         press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(app.engine.session().track(track).unwrap().clips().is_empty());
-        assert!(take.exists(), "the folder was read-only");
+        assert!(take.exists(), "it could not be removed");
         assert!(app.ui.status.contains("take.wav"), "{}", app.ui.status);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The plan is off the disk when Cmd+. returns, not up to a second later: a crash right after it
+    /// has no take to place.
+    #[test]
+    fn a_cancelled_take_is_off_the_autosave_when_the_key_returns() {
+        let take = take_file("cancel-autosave", 48_000);
+        let root = take.parent().unwrap().join("Autosave");
+        let (mut app, _) = recording_into(&take, None);
+        app.autosave_dir = Some(root.clone());
+        assert!(app.engine.is_dirty(), "the new track is unsaved");
+        app.queue_autosave(root.clone());
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        let plans = || std::fs::read_dir(&root).unwrap().flatten().filter(|d| d.path().join("recording.json").is_file()).count();
+        assert_eq!(plans(), 1, "the autosave holds the plan while it records");
+        press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
+        assert_eq!(plans(), 0, "no plan is left for recovery");
+        assert!(!take.exists());
+        let _ = std::fs::remove_dir_all(take.parent().unwrap());
     }
 
     /// Loop Record plays the armed tracks' clips through the pre-roll, as a punch does: the
