@@ -34,6 +34,7 @@ impl SoundApp {
         let player = self.reopen_player();
         player.locate(at);
         self.set_player(Some(player));
+        self.output_wait_said = false;
         self.sync_live_audio();
         Ok(())
     }
@@ -129,6 +130,7 @@ impl SoundApp {
         self.recorder_failed = false;
         let player = self.reopen_player();
         self.set_player(Some(player));
+        self.output_wait_said = false;
         self.sync_live_audio();
     }
 
@@ -152,6 +154,75 @@ impl SoundApp {
         self.restore_refused_plugin_states(&player, &before, &polled, &captured);
         self.attach_midi(&player);
         player
+    }
+
+    /// While the output device has not answered (the player then runs its silent clock instead of
+    /// holding the window up, #2222), say so once; when it answers, take it up. A take in progress
+    /// is finished first: the player it runs on goes away with its clock.
+    pub(super) fn await_output(&mut self) {
+        // Every frame comes here, so this is true on the first one only.
+        let first_frame = std::mem::take(&mut self.before_first_frame);
+        let Some(p) = &self.player else { return };
+        if !p.output_pending() {
+            return;
+        }
+        if !self.output_wait_said {
+            self.output_wait_said = true;
+            // On the first frame the status line may hold a notice from before it (the previous
+            // session's unclean exit, a file that failed to open on the command line): it stays, and
+            // this notice follows it. Later, as after Reconnect or Apply, this notice replaces what
+            // the line says.
+            let notice = crate::localization::text("Audio output: the device has not answered yet. There is no sound until it does.");
+            let said = if first_frame && !self.ui.status.is_empty() { format!("{} {notice}", self.ui.status) } else { notice.to_owned() };
+            self.ui.say(said);
+        }
+        if self.engine.transport.recording {
+            return;
+        }
+        if !p.output_answered() {
+            return;
+        }
+        // The new player is built from the session: what a plugin editor changed and only the old
+        // player's instances hold yet goes into the session first. A plugin that cannot give its
+        // state now keeps what the session last stored for it, and the user is told which. A state
+        // that its new instance refuses is taken back, as in `reopen_player`.
+        let before = self.stored_plugin_states();
+        self.editor_poll_due = true;
+        self.apply_editor_edits();
+        let polled = self.stored_plugin_states();
+        let unread = self.capture_plugin_states_checked();
+        let captured = self.stored_plugin_states();
+        let Some(p) = &self.player else { return };
+        let Some(player) = p.late_output(self.engine.session_arc(), self.engine.state_generations()) else {
+            if !p.output_pending() {
+                self.ui.say(
+                    crate::localization::text(
+                        "Audio output: the device cannot be opened. Check it, then use Reconnect audio device in Setup › Playback Engine.",
+                    )
+                    .into(),
+                );
+            }
+            return;
+        };
+        self.restore_refused_plugin_states(&player, &before, &polled, &captured);
+        let at = self.position();
+        if self.is_playing() {
+            self.stop_play();
+        }
+        // The input feeds the player it was opened for; it reopens on the next record or monitor.
+        self.recorder = None;
+        self.recorder_failed = false;
+        self.attach_midi(&player);
+        player.locate(at);
+        let mut said = crate::localized_format!("Audio output: “{name}” has answered and is in use.", name = player.device_name);
+        if let Some(lost) = unread_settings_status(self.engine.session(), &unread) {
+            said = format!("{said} {lost}");
+        }
+        self.ui.say(said);
+        // The old player's plugin editors close with it, here on the main thread, and the engine's
+        // live plugins follow the new one.
+        self.set_player(Some(player));
+        self.sync_live_audio();
     }
 
     /// The state each plugin slot of the session holds now.
@@ -190,6 +261,27 @@ impl SoundApp {
             }
         }
     }
+}
+
+/// What to say about the plugins in `slots`, whose current settings could not be read before the
+/// player they ran in was replaced: each by name and track. `None` when there are none.
+fn unread_settings_status(s: &soundcraft_model::Session, slots: &[(soundcraft_model::TrackId, usize)]) -> Option<String> {
+    let named: Vec<String> = slots
+        .iter()
+        .filter_map(|&(track, slot)| {
+            let t = s.track(track)?;
+            let ins = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() }?;
+            let name = crate::mix_window::plugin_info(&ins.plugin).map_or(ins.plugin.as_str(), |p| p.name);
+            Some(crate::localized_format!("{name} on {track}", name = name, track = t.name))
+        })
+        .collect();
+    if named.is_empty() {
+        return None;
+    }
+    Some(crate::localized_format!(
+        "The latest settings of these plugins could not be read, so they are as last saved: {plugins}.",
+        plugins = named.join(", ")
+    ))
 }
 
 /// How long the meters keep the last readings while no audio block arrives. Longer than the
@@ -414,6 +506,25 @@ mod reopen_tests {
             assert_eq!(apply_apply_reconnect(&host, &config(system)), [true, true, true]);
             assert_eq!(host.opened_while_another_was_open.get(), 3, "{system}: each new device opened before the old one closed, as before");
         }
+    }
+}
+
+#[cfg(test)]
+mod unread_settings_tests {
+    use super::unread_settings_status;
+    use serde_json::json;
+
+    #[test]
+    fn plugins_whose_settings_could_not_be_read_are_named_with_their_tracks() {
+        let mut e = soundcraft_engine::Engine::default();
+        let t = e.execute("track.new", &json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+        e.execute("mix.insert", &json!({"track": t, "slot": 2, "plugin": effect.id})).unwrap();
+        let track = soundcraft_model::TrackId(t);
+        assert_eq!(unread_settings_status(e.session(), &[]), None);
+        assert_eq!(unread_settings_status(e.session(), &[(track, 0)]), None, "an empty slot has nothing to name");
+        let said = unread_settings_status(e.session(), &[(track, 2)]).unwrap();
+        assert!(said.contains(&format!("{} on Voice", effect.name)), "{said}");
     }
 }
 

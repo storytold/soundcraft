@@ -1,8 +1,7 @@
 use super::send_automation::Clock;
-use super::{AutoParam, Samples, Session, TICKS_PER_QUARTER, Track, Transport, db_to_gain};
+use super::{AutoParam, Range, Samples, Session, TICKS_PER_QUARTER, Track, Transport, db_to_gain};
 use soundcraft_dsp::MIN_DB;
 use soundcraft_model::AutomationLane;
-use std::ops::Range;
 
 pub(crate) fn transport_at(s: &Session, pos: Samples, playing: bool, recording: bool) -> Transport {
     let sr = s.sample_rate;
@@ -117,6 +116,24 @@ pub(crate) fn volume_level(t: &Track) -> Level<'_> {
     Level::Fixed(t.mixer.volume_db)
 }
 
+/// A track's trim automation: an offset on top of its volume.
+pub(crate) fn trim_level(t: &Track) -> Level<'_> {
+    t.automation
+        .iter()
+        .find(|l| matches!(&l.param, AutoParam::Plugin { slot: u8::MAX, param } if param == "trim"))
+        .filter(|l| !l.points.is_empty())
+        .map_or(Level::Fixed(0.0), |l| Level::Lane(l, 0.0))
+}
+
+/// Whether the sum of `levels` is above silence anywhere in `range`. Lanes are linear between their
+/// points and flat outside them, so the sum is highest at a point of one of them or an end of the range.
+pub(crate) fn ever_opens(levels: &[Level<'_>], range: Range) -> bool {
+    let points = levels.iter().flat_map(|l| if let Level::Lane(l, _) = l { l.points.as_slice() } else { &[] });
+    let open = |at: Samples| soundcraft_dsp::db_to_gain(levels.iter().map(|l| l.at(0, at)).sum()) > 0.0;
+    let last = range.end.saturating_sub(1).max(range.start);
+    open(range.start) || open(last) || points.map(|p| p.at).filter(|at| range.start < *at && *at < last).any(open)
+}
+
 /// Calls `f(i, j, d0, d1)` for each stretch `i..=j` of the block that `clock` reads over which the sum of
 /// `levels` is linear in dB, with its values at `i` and `j`. Lanes are linear between breakpoints,
 /// so a stretch ends at the frame before the next breakpoint (see [`Level::next_point`]), or at the
@@ -124,7 +141,7 @@ pub(crate) fn volume_level(t: &Track) -> Level<'_> {
 /// timestamp make the lane jump there, and the frames before it hold the earlier value instead of
 /// ramping to the later one. That holds at the lane's first timestamp too. Only the frames in
 /// `span` are visited.
-fn for_each_segment(levels: &[Level<'_>], clock: Clock, span: Range<usize>, mut f: impl FnMut(usize, usize, f32, f32)) {
+fn for_each_segment(levels: &[Level<'_>], clock: Clock, span: std::ops::Range<usize>, mut f: impl FnMut(usize, usize, f32, f32)) {
     let db = |i: usize| levels.iter().map(|l| l.at(i, clock.at(i))).sum::<f32>();
     let frames = span.end;
     let last = frames.saturating_sub(1);
@@ -209,7 +226,7 @@ pub(crate) fn apply_gain(levels: &[Level<'_>], clock: Clock, frames: usize, max_
 }
 
 /// [`apply_gain`] over the frames in `span` only.
-pub(crate) fn apply_gain_span(levels: &[Level<'_>], clock: Clock, span: Range<usize>, max_db: f32, buf: &mut [Vec<f32>]) {
+pub(crate) fn apply_gain_span(levels: &[Level<'_>], clock: Clock, span: std::ops::Range<usize>, max_db: f32, buf: &mut [Vec<f32>]) {
     if levels.is_empty() {
         return;
     }
@@ -223,7 +240,7 @@ pub(crate) fn apply_gain_span(levels: &[Level<'_>], clock: Clock, span: Range<us
 }
 
 /// [`apply_gain_span`] from `src` into `dst`.
-pub(crate) fn copy_with_gain(levels: &[Level<'_>], clock: Clock, span: Range<usize>, max_db: f32, src: &[Vec<f32>], dst: &mut [Vec<f32>]) {
+pub(crate) fn copy_with_gain(levels: &[Level<'_>], clock: Clock, span: std::ops::Range<usize>, max_db: f32, src: &[Vec<f32>], dst: &mut [Vec<f32>]) {
     for_each_segment(levels, clock, span, |i, j, d0, d1| {
         for (d, s) in dst.iter_mut().zip(src) {
             if let (Some(d), Some(s)) = (d.get_mut(i..=j), s.get(i..=j)) {
@@ -280,7 +297,7 @@ pub(crate) fn pan_segment(t: &Track, clock: Clock, start: usize, frames: usize) 
 
 /// The gain of a send for the frames `span` of the block that `clock` reads. Automation that moves within them comes along
 /// instead, for [`with_level`]: the gain is 1 then.
-pub(crate) fn send_gain(t: &Track, i: usize, base: f32, clock: Clock, span: Range<usize>) -> (f32, Option<Level<'_>>) {
+pub(crate) fn send_gain(t: &Track, i: usize, base: f32, clock: Clock, span: std::ops::Range<usize>) -> (f32, Option<Level<'_>>) {
     let first = span.start;
     match send_level_ramp(t, i, clock, span) {
         Some(level) => (1.0, Some(level)),
@@ -292,7 +309,7 @@ pub(crate) fn send_gain(t: &Track, i: usize, base: f32, clock: Clock, span: Rang
 pub(crate) fn with_level<'a>(
     level: Option<Level<'_>>,
     clock: Clock,
-    span: Range<usize>,
+    span: std::ops::Range<usize>,
     tap: &'a [Vec<f32>],
     buf: &'a mut [Vec<f32>],
 ) -> &'a [Vec<f32>] {
@@ -303,7 +320,7 @@ pub(crate) fn with_level<'a>(
 
 /// The automation of a send's level, when it moves within the frames `span` of the block that `clock` reads. Otherwise
 /// [`send_level`] holds for all of them.
-fn send_level_ramp(t: &Track, i: usize, clock: Clock, span: Range<usize>) -> Option<Level<'_>> {
+fn send_level_ramp(t: &Track, i: usize, clock: Clock, span: std::ops::Range<usize>) -> Option<Level<'_>> {
     let lane = t.lane(&AutoParam::SendLevel(u8::try_from(i).unwrap_or(0))).filter(|_| t.mixer.automation_mode.reads())?;
     let level = Level::Lane(lane, 0.0);
     let (first, last) = (clock.at(span.start), clock.at(span.end.saturating_sub(1).max(span.start)));
