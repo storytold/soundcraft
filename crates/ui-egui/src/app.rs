@@ -164,6 +164,7 @@ impl SoundApp {
             sim: None,
             record_hint: None,
             quit_requested: false,
+            quit_keeps_work: false,
             bounce_close_pending: false,
             bounce_close_decided: false,
             arrange_request: false,

@@ -1886,17 +1886,19 @@ mod tests {
     }
 
     /// The requests that start playback over from another place while it plays.
-    fn starting_over() -> [(&'static str, serde_json::Value); 3] {
-        [("transport.play_selection", json!({})), ("transport.half_speed", json!({})), ("transport.play", json!({"from": 48_000}))]
+    /// Their commands wait for Stop while a take runs, so the tests push the requests themselves.
+    fn starting_over() -> [TransportRequest; 4] {
+        let range = soundcraft_time::Range::new(48_000, 96_000);
+        [TransportRequest::PlaySelection, TransportRequest::PlayRange(range), TransportRequest::HalfSpeed, TransportRequest::PlayFrom(48_000)]
     }
 
-    /// Play Edit, Half-Speed and Play from a position start the transport over: during a record
+    /// Should one of these requests still reach the transport during a record
     /// pass (in a line, into a selection, round a loop) each ends the take at the press, with
     /// every note played up to there, and plays on without recording. A locate after it leaves
     /// that take alone.
     #[test]
     fn starting_playback_over_during_a_record_pass_ends_the_take_there() {
-        for (command, params) in starting_over() {
+        for request in starting_over() {
             for pass in ["line", "punch", "loop"] {
                 let mut app = match pass {
                     "line" => midi_pass(),
@@ -1905,18 +1907,18 @@ mod tests {
                 };
                 let pressed = app.engine.transport.position;
                 play_note(&mut app, pressed - 4_800);
-                app.run(command, params.clone()).unwrap();
+                app.engine.transport_requests.push(request.clone());
                 app.handle_transport(1.0 / 60.0);
-                assert!(!app.engine.transport.recording && app.is_playing(), "{command}, {pass}: the pass ends and the transport plays on");
-                assert!(app.engine.transport.position < pressed, "{command}, {pass}: from its own place");
+                assert!(!app.engine.transport.recording && app.is_playing(), "{request:?}, {pass}: the pass ends and the transport plays on");
+                assert!(app.engine.transport.position < pressed, "{request:?}, {pass}: from its own place");
                 // (a loop take covers its loop, as at Stop)
                 let end = if pass == "loop" { 384_000 } else { pressed };
-                assert_eq!(takes(&app), [(192_000, end, 2)], "{command}, {pass}: one take, with both notes");
+                assert_eq!(takes(&app), [(192_000, end, 2)], "{request:?}, {pass}: one take, with both notes");
                 app.run("transport.locate", json!({"at": 480_000})).unwrap();
                 app.handle_transport(0.1);
                 app.run("transport.stop", json!({})).unwrap();
                 app.handle_transport(1.0 / 60.0);
-                assert_eq!(takes(&app), [(192_000, end, 2)], "{command}, {pass}: and it stays as it is");
+                assert_eq!(takes(&app), [(192_000, end, 2)], "{request:?}, {pass}: and it stays as it is");
             }
         }
     }
@@ -1925,7 +1927,7 @@ mod tests {
     /// playback starts over from before the recording began and a locate follows.
     #[test]
     fn starting_playback_over_during_a_record_pass_keeps_the_audio_take() {
-        for (command, params) in starting_over() {
+        for request in starting_over() {
             let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
             let track = app.engine.session().tracks[0].id;
@@ -1947,15 +1949,15 @@ mod tests {
             app.engine.transport.recording = true;
             app.handle_transport(1.0);
             let pressed = app.engine.transport.position;
-            app.run(command, params).unwrap();
+            app.engine.transport_requests.push(request.clone());
             app.handle_transport(0.3);
             app.run("transport.locate", json!({"at": 480_000})).unwrap();
             app.handle_transport(0.0);
             let kept = take.exists();
             let _ = std::fs::remove_file(&take);
             let clips = app.engine.session().track(track).unwrap().clips();
-            assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(96_000, pressed)], "{command}: the take to the press");
-            assert!(kept, "{command}: its file stays");
+            assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(96_000, pressed)], "{request:?}: the take to the press");
+            assert!(kept, "{request:?}: its file stays");
         }
     }
 
@@ -2417,6 +2419,44 @@ mod tests {
         }
     }
 
+    /// Play Edit, Play Timeline and Half-Speed Playback give playback an end, and Play with a position moves it. A take goes
+    /// on to Stop all the same. Right behind Stop, they play.
+    #[test]
+    fn a_take_goes_on_past_the_commands_that_start_playback_over() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        let commands = [
+            ("transport.play_selection", json!({})),
+            ("edit.play_timeline", json!({})),
+            ("transport.half_speed", json!({})),
+            ("transport.play", json!({"from": 57_600})),
+        ];
+        for (id, params) in commands {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+            let keys = app.engine.session().tracks[0].id;
+            app.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+            app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            app.run("transport.record", json!({})).unwrap();
+            app.handle_transport(0.0);
+            app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+            app.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0 });
+            app.run("edit.select", json!({"start": 48_000, "end": 96_000})).unwrap();
+            app.handle_transport(0.5);
+            let answer = app.run(id, params.clone());
+            for _ in 0..4 {
+                app.handle_transport(0.5);
+            }
+            assert!(app.engine.transport.recording, "{id}: past the end of the selection");
+            assert!(answer.is_err_and(|why| why.contains("stop recording first")), "{id}");
+            app.run("transport.stop", json!({})).unwrap();
+            app.run(id, params).unwrap();
+            app.handle_transport(0.0);
+            let clips: Vec<_> = app.engine.session().track(keys).unwrap().clips().iter().map(|c| c.range()).collect();
+            assert_eq!(clips, [Range::new(0, 120_000)], "{id}");
+            assert!(app.is_playing() && !app.engine.transport.recording, "{id}: right behind Stop");
+        }
+    }
+
     /// Punching out (Record pressed again mid-take) ends the take and leaves the transport
     /// running, like QuickPunch: the punch clears, the take is placed inside the punch range,
     /// and playback continues from where it was.
@@ -2709,6 +2749,46 @@ mod tests {
         assert!(!app.engine.transport.recording);
         assert!(!app.is_playing());
         assert_eq!(app.engine.transport.position, 96_000, "the playhead stays where it stopped");
+    }
+
+    /// Record Safe takes the track out of record at once, but an audio take under way is placed whole.
+    #[test]
+    fn an_audio_take_is_placed_whole_when_its_track_goes_into_record_safe_midway() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+        // What the recorder has written by the Stop.
+        let heard: Vec<f32> = (0..48_000u16).map(|n| f32::from(n) / 96_000.0).collect();
+        let take = std::env::temp_dir().join(format!("soundcraft-record-safe-take-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![heard.clone()] };
+        std::fs::write(&take, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
+        app.record_start = 0;
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+        });
+        app.start_play(0, None, None);
+        app.engine.transport.recording = true;
+        app.engine.transport.position = 24_000;
+        app.run("mix.record_safe", json!({"track": track})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.engine.transport.recording, "the pass goes on");
+        assert!(app.take_plan.as_ref().is_some_and(|plan| plan.takes.iter().any(|t| t.track == track)), "its take is still being recorded");
+        app.engine.transport.position = 48_000;
+        app.stop_play();
+
+        let s = app.engine.session();
+        assert!(!s.track(track).unwrap().mixer.record_arm);
+        let clips = s.track(track).unwrap().clips();
+        assert_eq!(clips.iter().map(|c| (c.start, c.length)).collect::<Vec<_>>(), [(0, 48_000)], "{}", app.ui.status);
+        let placed = soundcraft_mix::whole(s.pool.get(s.sources[0].id).unwrap()).unwrap();
+        assert!(placed.buffer.channels[0] == heard, "every sample is there");
+        let _ = std::fs::remove_file(&take);
     }
 
     /// A Stop in the pre-roll, before the punch range, keeps nothing: no clip, no take file left

@@ -1813,24 +1813,27 @@ mod tests {
     /// presses at once and leaves the main window's alone.
     #[test]
     fn another_viewports_pass_leaves_the_held_presses_of_the_main_window() {
-        let ctx = egui::Context::default();
-        let mut app = app_with_selection();
-        app.ui.show_midi_editor = true;
-        app.docking_context = Some(ctx.clone());
-        let body = egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(100.0, 100.0));
-        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
-        app.midi.selected = vec![0];
-        let video = egui::ViewportId::from_hash_of("video");
-        let ctrl_e = vec![press(Key::E, PC_CTRL)];
+        for (os, split) in [(egui::os::OperatingSystem::Nix, PC_CTRL), (egui::os::OperatingSystem::Mac, MAC_CMD)] {
+            let ctx = egui::Context::default();
+            ctx.set_os(os);
+            let mut app = app_with_selection();
+            app.ui.show_midi_editor = true;
+            app.docking_context = Some(ctx.clone());
+            let body = egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(100.0, 100.0));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
+            app.midi.selected = vec![0];
+            let video = egui::ViewportId::from_hash_of("video");
+            let split = vec![press(Key::E, split)];
 
-        viewport_pass(&ctx, egui::ViewportId::ROOT, ctrl_e.clone(), |ctx| super::handle(&mut app, ctx));
-        assert_eq!(app.presses_after_panels.len(), 1, "Ctrl+E waits for the panels in the main window's pass");
-        viewport_pass(&ctx, video, Vec::new(), |ctx| super::handle(&mut app, ctx));
-        assert_eq!(app.presses_after_panels.len(), 1, "another viewport's pass keeps the main window's press");
-        viewport_pass(&ctx, video, ctrl_e, |ctx| super::handle(&mut app, ctx));
-        assert_eq!(app.presses_after_panels.len(), 1, "another viewport's own press does not wait");
-        viewport_pass(&ctx, egui::ViewportId::ROOT, Vec::new(), |ctx| super::run_after_panels(&mut app, ctx));
-        assert!(app.presses_after_panels.is_empty(), "the main window's press ran after its panels");
+            viewport_pass(&ctx, egui::ViewportId::ROOT, split.clone(), |ctx| super::handle(&mut app, ctx));
+            assert_eq!(app.presses_after_panels.len(), 1, "Split waits for the panels in the main window's pass");
+            viewport_pass(&ctx, video, Vec::new(), |ctx| super::handle(&mut app, ctx));
+            assert_eq!(app.presses_after_panels.len(), 1, "another viewport's pass keeps the main window's press");
+            viewport_pass(&ctx, video, split, |ctx| super::handle(&mut app, ctx));
+            assert_eq!(app.presses_after_panels.len(), 1, "another viewport's own press does not wait");
+            viewport_pass(&ctx, egui::ViewportId::ROOT, Vec::new(), |ctx| super::run_after_panels(&mut app, ctx));
+            assert!(app.presses_after_panels.is_empty(), "the main window's press ran after its panels");
+        }
     }
 
     #[test]

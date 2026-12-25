@@ -140,6 +140,7 @@ pub(crate) fn defer_close(app: &mut SoundApp) -> bool {
     }
     app.bounce_close_pending = true;
     app.quit_requested = false;
+    app.quit_keeps_work = false;
     true
 }
 
