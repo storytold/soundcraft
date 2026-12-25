@@ -1043,4 +1043,64 @@ mod tests {
         h.run_steps(3);
         assert!(h.state().plugin_crash_notices.is_empty() && h.state().opening.busy(), "{}", h.state().ui.status);
     }
+
+    /// The question about the open session's changes is about the session picked: the launch file leaves it up.
+    #[test]
+    fn the_launch_file_waits_for_the_question_about_another_session() {
+        use soundcraft_dsp::plugin_activity::{Action, Note};
+        let (launch, picked) = (Saved::new("notice-asked-launch"), Saved::new("notice-asked-picked"));
+        let mut app = app();
+        app.run("track.new", json!({"name": "Vocal"})).unwrap();
+        app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
+        crate::dialogs::open_path(&mut app, &launch.song());
+        crate::dialogs::run_or_ask(&mut app, "session.open", json!({"path": picked.song()})).unwrap();
+        assert!(asking(&app));
+        let mut h = harness(app);
+        h.run_steps(3);
+        h.state_mut().plugin_crash_notices.clear();
+        h.run_steps(3);
+        assert_eq!(h.state().open_after_crash_notice.len(), 1, "it still waits");
+        let asked = format!("{:?}", h.state().dialogs.open);
+        let path = format!("{:?}", picked.song().to_string_lossy());
+        assert!(asked.contains(&path), "{asked}");
+    }
+
+    /// Escape cancels the question on top of the notice, and the notice stays for the next one: the launch file doesn't
+    /// take the question's place on the same key.
+    #[test]
+    fn escape_on_a_question_over_the_crash_notice_leaves_the_notice_up() {
+        use soundcraft_dsp::plugin_activity::{Action, Note};
+        let (launch, picked) = (Saved::new("notice-esc-launch"), Saved::new("notice-esc-picked"));
+        let mut app = app();
+        app.run("track.new", json!({"name": "Vocal"})).unwrap();
+        app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
+        crate::dialogs::open_path(&mut app, &launch.song());
+        crate::dialogs::run_or_ask(&mut app, "session.open", json!({"path": picked.song()})).unwrap();
+        let mut h = harness(app);
+        h.run_steps(3);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert!(h.state().dialogs.open.is_none(), "{:?}", h.state().dialogs.open);
+        assert_eq!((h.state().plugin_crash_notices.len(), h.state().open_after_crash_notice.len()), (1, 1));
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert!(h.state().plugin_crash_notices.is_empty(), "the next Escape closes the notice");
+    }
+
+    /// The Escape that closes the notice doesn't answer the question the session that waited for it asks.
+    #[test]
+    fn escape_on_the_crash_notice_leaves_the_question_of_the_waiting_session_up() {
+        use soundcraft_dsp::plugin_activity::{Action, Note};
+        let launch = Saved::new("notice-esc-asks");
+        let mut app = app();
+        app.run("track.new", json!({"name": "Vocal"})).unwrap();
+        app.plugin_crash_notices = vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::SetUp }];
+        crate::dialogs::open_path(&mut app, &launch.song());
+        let mut h = harness(app);
+        h.run_steps(3);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert!(h.state().plugin_crash_notices.is_empty() && h.state().open_after_crash_notice.is_empty());
+        assert_eq!(h.state().dialogs.open_name(), Some("save_changes"), "the launch file asks about the changes");
+    }
 }
