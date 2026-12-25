@@ -85,8 +85,9 @@ impl SoundApp {
             unread.retain(|&(t, slot)| p.state_generation(t, slot).is_none_or(|g| g == self.engine.state_generation(t, slot)));
             failed = unread;
             failed.extend(self.store_plugin_states(states));
-            // A slot that now reads and stores holds nothing back any more.
-            self.editor_states_unread.retain(|k| failed.contains(k));
+            // Of the slots that failed, those with a change are remembered, as the poll forgets them.
+            let changed: Vec<_> = self.editor_states.iter().chain(&self.unstored_plugins).copied().collect();
+            self.unstored_plugins = failed.iter().filter(|k| changed.contains(k)).copied().collect();
         }
         // Anything still queued belongs to a track the capture did not return. A save must not
         // write the session without those values, and `state: null` would clear a stored blob.
@@ -368,26 +369,27 @@ impl SoundApp {
             let queued = self.queued_instrument_tracks();
             self.persist_queued_instrument_params(&queued);
             self.editor_states.clear();
-            self.editor_states_unread.clear();
+            self.unstored_plugins.clear();
             self.panel_corrections.clear();
             return;
         };
         reports.extend(p.idle());
-        let mut read = Vec::new();
+        let mut asked = Vec::new();
         let (edits, states, missed) = editor_changes(
             &mut self.editor_states,
             reports,
             p.changed_states(),
             |(t, slot)| !p.editor_open(t, slot),
             |due| {
-                read = due.to_vec();
+                asked.extend_from_slice(due);
                 p.capture_states_of(due)
             },
         );
+        self.unstored_plugins.retain(|k| !asked.contains(k));
         // A gesture that ended is read once: a plugin that gave no state leaves its edit out of the session.
         // One that can't give a state at all has nothing to read: what its editor reported is all there is.
-        read.retain(|&(t, slot)| !states.iter().any(|(st, ss, _)| (*st, *ss) == (t, slot)) && p.reads_state(t, slot));
-        self.finish_editor_capture(edits, states, &missed, read);
+        asked.retain(|&(t, slot)| !states.iter().any(|(st, ss, _)| (*st, *ss) == (t, slot)) && p.reads_state(t, slot));
+        self.finish_editor_capture(edits, states, &missed, asked);
     }
 
     /// Stores a finished capture. Due instrument tracks missing from `states` (the plugin returned
@@ -408,8 +410,8 @@ impl SoundApp {
         for k in unread {
             // An instrument's queued parameters stored instead of its state are the edit, in the session.
             let stored_instead = k.1 == soundcraft_mix::INSTRUMENT_SLOT && queued.contains(&k.0) && !left.contains(&k.0);
-            if !stored_instead && !self.editor_states_unread.contains(&k) {
-                self.editor_states_unread.push(k);
+            if !stored_instead && !self.unstored_plugins.contains(&k) {
+                self.unstored_plugins.push(k);
             }
         }
     }
@@ -471,10 +473,10 @@ impl SoundApp {
         // What is stored holds nothing back; what couldn't be stored (too large, say) does.
         let stored: Vec<(TrackId, usize)> = states.iter().map(|(t, slot, _)| (*t, *slot)).collect();
         let failed = self.store_plugin_states(states);
-        self.editor_states_unread.retain(|k| !stored.contains(k));
+        self.unstored_plugins.retain(|k| !stored.contains(k));
         for k in failed {
-            if !self.editor_states_unread.contains(&k) {
-                self.editor_states_unread.push(k);
+            if !self.unstored_plugins.contains(&k) {
+                self.unstored_plugins.push(k);
             }
         }
     }

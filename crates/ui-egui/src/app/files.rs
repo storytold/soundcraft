@@ -10,6 +10,8 @@ impl SoundApp {
         self.editor_instrument_params.clear();
         self.replaced_states.clear();
         self.export_edits.clear();
+        self.editor_states.clear();
+        self.unstored_plugins.clear();
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
@@ -59,19 +61,32 @@ impl SoundApp {
         self.engine.is_dirty() || !self.editor_states.is_empty() || !self.editor_instrument_params.is_empty()
     }
 
+    /// Try again to read the plugins whose last change couldn't be read, so one that can be read by
+    /// now counts as a change. One that still can't leaves the session as it is.
+    pub(crate) fn retry_unstored_plugins(&mut self) {
+        if !self.unstored_plugins.is_empty() {
+            self.capture_plugin_states();
+        }
+    }
+
     /// Every two minutes, copy a modified session to the autosave folder (not while recording).
     /// Timed by the wall clock: egui's stands still while the window is hidden.
     pub(crate) fn autosave(&mut self) {
         let Some(dir) = self.autosave_dir.clone() else { return };
         let last = *self.last_autosave.get_or_insert_with(std::time::Instant::now);
-        if last.elapsed().as_secs() < 120 || !self.has_unsaved_changes() || self.engine.transport.recording {
+        let due = self.has_unsaved_changes() || !self.unstored_plugins.is_empty();
+        if last.elapsed().as_secs() < 120 || !due || self.engine.transport.recording {
             return;
         }
+        // Set also when there turns out to be nothing to save: reading every plugin can take long, so a
+        // plugin that still can't be read waits two minutes for its next try too.
         self.last_autosave = Some(std::time::Instant::now());
         self.capture_plugin_states();
-        // Not waited for: writing a big session, or to a slow disk, would stop the window that long.
-        // `autosave_changes` reports a failure.
-        self.queue_autosave(dir);
+        if self.has_unsaved_changes() {
+            // Not waited for: writing a big session, or to a slow disk, would stop the window that long.
+            // `autosave_changes` reports a failure.
+            self.queue_autosave(dir);
+        }
     }
 
     /// Whether the status shows Stop's notice of a take it couldn't read and that the autosave
@@ -257,7 +272,11 @@ impl SoundApp {
         if recording {
             self.stop_play_unasked();
         }
-        let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && (recording || !self.quit_requested || self.quit_keeps_work));
+        let keeps = recording || !self.quit_requested || self.quit_keeps_work;
+        if keeps {
+            self.retry_unstored_plugins();
+        }
+        let keep = self.take_plan.is_some() || (self.has_unsaved_changes() && keeps);
         if keep {
             self.capture_plugin_states();
             self.write_autosave();
@@ -294,6 +313,8 @@ impl SoundApp {
             self.offer_again(left);
             return;
         }
+        // A plugin's change that couldn't be read may be readable by now. Before the take is kept, which writes the autosave.
+        self.retry_unstored_plugins();
         let Ok((mut keep_current, take_note)) = self.preserve_unplaced_take() else {
             self.offer_again(left);
             return;

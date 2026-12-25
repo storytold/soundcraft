@@ -222,14 +222,10 @@ impl SoundApp {
         self.copy_to_send_status = Some(self.ui.status.clone());
     }
 
-    /// After command `id` succeeded, forget the plugin edits a save couldn't read, and let go of the autosave of a session it replaced (`replacing`;
+    /// After command `id` succeeded, let go of the autosave of a session it replaced (`replacing`;
     /// kept when `keep_take`), or of one a save made unneeded, unless a take Stop couldn't read
     /// still waits in its plan.
     fn release_autosave_after(&mut self, id: &str, replacing: bool, keep_take: bool) {
-        // What a save couldn't take from a plugin was best effort: it isn't an unsaved change to ask about again.
-        if matches!(id, "session.save" | "session.save_as") {
-            self.editor_states_unread.clear();
-        }
         if replacing {
             self.release_autosave(keep_take);
         } else if id.starts_with("session.save") && !self.engine.is_dirty() && self.take_plan.is_none() {
