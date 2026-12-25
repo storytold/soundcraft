@@ -9,8 +9,14 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(left) = app.leftovers.first().cloned() else { return };
     let mut open = true;
     let mut recover = None;
+    // The question holds the keyboard while it is the only thing in the way. The mouse still reaches the session behind it,
+    // so a press outside the window sets the question aside until it is answered: from then on Space and Enter are the
+    // session's again, not Recover's, which would replace what is open. An open dialog comes first too.
+    let aside_id = egui::Id::unique("recover_unsaved_work_aside");
+    let aside = ctx.data(|d| d.get_temp::<bool>(aside_id).unwrap_or(false));
+    let holds = !aside && app.dialogs.open.is_none();
     // Escape closes the question for now, as the window's close button does: the autosave stays for the next run.
-    if crate::framework::escape_pressed(ctx) {
+    if holds && crate::framework::escape_pressed(ctx) {
         open = false;
     }
     let window = egui::Window::new(egui::RichText::new(crate::localization::text("Recover Unsaved Work")).font(bold(13.0)))
@@ -26,7 +32,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             ui.separator();
             ui.horizontal(|ui| {
                 let discard = ui.button(crate::localization::text("Discard"));
-                if discard.clicked() {
+                if discard.clicked() && (discard.clicked_by(egui::PointerButton::Primary) || !crate::dialogs::only_key_repeats(ui)) {
                     recover = Some(false);
                 }
                 let recover_button =
@@ -36,20 +42,39 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.add_enabled(can_recover, recover_button).on_disabled_hover_text(crate::localization::text("Stop recording first"));
                 // The question starts on Recover, its default; on Discard while Recover is unavailable. Only while the focus
                 // is outside the window, so Tab can still reach its close button.
-                if !crate::dialogs::focus_is_on_layer(ui.ctx(), ui.layer_id()) {
+                if holds && !crate::dialogs::focus_is_on_layer(ui.ctx(), ui.layer_id()) {
                     if can_recover { recover_resp.request_focus() } else { discard.request_focus() }
                 }
-                if recover_resp.clicked() {
+                // An Enter still held from the last question doesn't answer this one.
+                if recover_resp.clicked() && (recover_resp.clicked_by(egui::PointerButton::Primary) || !crate::dialogs::only_key_repeats(ui)) {
                     recover = Some(true);
                 }
             });
         });
     if let Some(window) = &window {
         // It interrupts the start with a question about the user's work, so it is an alert.
-        crate::dialogs::modal(ctx, &window.response, egui::accesskit::Role::AlertDialog);
+        let role = egui::accesskit::Role::AlertDialog;
+        let pressed_at = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
+        // The layer alone doesn't tell: while the question is modal, egui gives it every position behind it.
+        let r = &window.response;
+        let pressed_outside = pressed_at.is_some_and(|pos| !r.rect.contains(pos) || ctx.layer_id_at(pos) != Some(r.layer_id));
+        if holds && !pressed_outside {
+            crate::dialogs::modal(ctx, &window.response, role);
+        } else {
+            ctx.accesskit_node_builder(window.response.id, |b| b.set_role(role));
+        }
+        if pressed_outside && !aside {
+            ctx.data_mut(|d| d.insert_temp(aside_id, true));
+            if let Some(id) = ctx.memory(|m| m.focused())
+                && crate::dialogs::focus_is_on_layer(ctx, window.response.layer_id)
+            {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+        }
     }
     if !open || recover.is_some() {
         app.leftovers.retain(|l| *l != left);
+        ctx.data_mut(|d| d.remove::<bool>(aside_id));
     }
     match recover {
         Some(true) => app.recover(&left),

@@ -964,7 +964,7 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
     let field = ui.add(egui::TextEdit::singleline(path).desired_width(420.0));
     // The path takes the focus as the dialog opens: Enter in it follows the dialog's Enter rule (it never replaces
     // another session), where a focused Replace button would take Enter as a click.
-    if !focus_is_on_layer(ui.ctx(), ui.layer_id()) {
+    if !focus_is_in_dialog(ui.ctx(), ui.layer_id()) {
         field.request_focus();
     }
     crate::widgets::named_text_field(field, label);
@@ -1579,7 +1579,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                             ui.label(crate::localization::text("Name"));
                             let field = ui.text_edit_singleline(name);
                             // The form starts on its name, so Space can't confirm it by accident as on a focused OK.
-                            if !focus_is_on_layer(ui.ctx(), ui.layer_id()) {
+                            if !focus_is_in_dialog(ui.ctx(), ui.layer_id()) {
                                 field.request_focus();
                             }
                             crate::widgets::named_text_field(field, crate::localization::text("Name"));
@@ -2098,6 +2098,24 @@ pub(crate) fn focus_is_on_layer(ctx: &egui::Context, layer: egui::LayerId) -> bo
     ctx.memory(|m| m.focused()).is_some_and(|id| ctx.read_response(id).is_none_or(|r| r.layer_id == layer))
 }
 
+/// `focus_is_on_layer` for a dialog's window: also true while a list one of its controls opened is up. The list is a
+/// layer of its own above the window, and keeps the focus until it closes.
+fn focus_is_in_dialog(ctx: &egui::Context, window: egui::LayerId) -> bool {
+    egui::Popup::is_any_open(ctx) || focus_is_on_layer(ctx, window)
+}
+
+/// Whether this pass's only Enter or Space presses are a held key's repeats, which egui takes as clicks on the focused
+/// button too.
+pub(crate) fn only_key_repeats(ui: &egui::Ui) -> bool {
+    ui.input(|i| {
+        let mut repeats = i.events.iter().filter_map(|e| match e {
+            egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat, .. } => Some(*repeat),
+            _ => None,
+        });
+        repeats.next().is_some_and(|first| first && repeats.all(|r| r))
+    })
+}
+
 /// Makes a shown dialog window behave as a modal dialog for the keyboard and assistive technology. Call it every
 /// frame the window shows, after its contents:
 /// - the window is reported as `role` (`Dialog`, or `AlertDialog` for a question that interrupts) and modal;
@@ -2113,7 +2131,7 @@ pub(crate) fn modal(ctx: &egui::Context, window: &egui::Response, role: egui::ac
         b.set_modal();
     });
     ctx.memory_mut(|m| m.set_modal_layer(window.layer_id));
-    if !focus_is_on_layer(ctx, window.layer_id) {
+    if !focus_is_in_dialog(ctx, window.layer_id) {
         let first = ctx.memory(|m| m.focus_candidates().iter().find(|c| c.layer == window.layer_id).map(|c| c.id));
         if let Some(first) = first {
             ctx.memory_mut(|m| m.request_focus(first));
@@ -2146,7 +2164,7 @@ enum DialogFocus {
 /// dialog and Enter still presses OK, as it did with no focus. While OK is greyed out, Cancel takes the focus.
 fn buttons_with_focus(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: DialogFocus) -> bool {
     let focus = if ready { focus } else { DialogFocus::Cancel };
-    let unfocused = !focus_is_on_layer(ui.ctx(), ui.layer_id());
+    let unfocused = !focus_is_in_dialog(ui.ctx(), ui.layer_id());
     button_row(ui, ok, enter, ready, unfocused.then_some(focus), true)
 }
 
@@ -2180,22 +2198,9 @@ fn button_row(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: Opti
         if focus == Some(DialogFocus::Ok) {
             r.request_focus();
         }
-        // With `fresh_keys_only`, a frame whose only Enter or Space presses are a held key's repeats does not press
-        // OK by the keyboard. The filter drops keyboard repeats only: a pointer click or an assistive-technology click
-        // on OK in such a frame still presses it.
-        let held_key_only = fresh_keys_only
-            && ui.input(|i| {
-                let keys = i.events.iter().filter_map(|e| match e {
-                    egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat, .. } => Some(*repeat),
-                    _ => None,
-                });
-                let (mut any, mut fresh) = (false, false);
-                for repeat in keys {
-                    any = true;
-                    fresh |= !repeat;
-                }
-                any && !fresh
-            });
+        // With `fresh_keys_only`, a held key doesn't press OK. The filter drops keyboard repeats only: a pointer click or
+        // an assistive-technology click on OK in such a frame still presses it.
+        let held_key_only = fresh_keys_only && only_key_repeats(ui);
         let assistive = ui.input(|i| i.has_accesskit_action_request(r.id, egui::accesskit::Action::Click));
         if r.clicked() && (r.clicked_by(egui::PointerButton::Primary) || assistive || !held_key_only) {
             pressed = true;

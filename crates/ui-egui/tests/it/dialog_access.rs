@@ -68,3 +68,35 @@ fn a_question_that_throws_work_away_starts_on_cancel() {
     h.get_by_role_and_label(Role::AlertDialog, "Revert to Saved");
     assert_eq!(focused_label(&h).as_deref(), Some("Cancel"));
 }
+
+#[test]
+fn a_list_in_a_dialog_can_be_used_from_the_keyboard() {
+    let mut h = harness();
+    let bounce = Dialog::Bounce {
+        path: "song.wav".into(),
+        format: craft_audio::EncodeFormat::Wav,
+        bit_depth: "24".into(),
+        sample_rate: 48_000,
+        normalize: false,
+        dither: false,
+    };
+    h.state_mut().dialogs.open = Some(bounce);
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::ComboBox, "Bit Depth").focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+    let list_item = |h: &Harness<'_, SoundApp>| focused_label(h).is_some_and(|l| l == "16-bit" || l == "32f-bit");
+    for _ in 0..8 {
+        if list_item(&h) {
+            break;
+        }
+        h.key_press(Key::Tab);
+        h.run_steps(2);
+    }
+    assert!(list_item(&h), "Tab reaches the list's items, not {:?}", focused_label(&h));
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    let Some(Dialog::Bounce { bit_depth, .. }) = &h.state().dialogs.open else { panic!("the dialog stays open") };
+    assert_ne!(bit_depth, "24", "the item was chosen");
+}

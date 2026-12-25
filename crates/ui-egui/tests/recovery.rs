@@ -229,3 +229,68 @@ fn the_recovery_question_is_a_modal_alert_that_takes_the_keyboard_and_escape_kee
     assert!(!leftovers(&root).is_empty(), "closing the question keeps the autosave for the next run");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn track_names(h: &Harness<'_, SoundApp>) -> Vec<String> {
+    h.state().engine.session().tracks.iter().map(|t| t.name.clone()).collect()
+}
+
+#[test]
+fn space_after_a_click_in_the_edit_window_keeps_the_session_beside_the_question() {
+    let _one = one_at_a_time();
+    let (dir, root, mut h) = launch_with_a_leftover("recovery-aside");
+    h.state_mut().run("track.new", json!({"name": "Drums"})).unwrap();
+    h.run_steps(2);
+    let empty = egui::pos2(1000.0, 800.0);
+    h.hover_at(empty);
+    h.run_steps(1);
+    h.drag_at(empty);
+    h.run_steps(1);
+    h.drop_at(empty);
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::AlertDialog, "Recover Unsaved Work").is_some(), "the question stays open");
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert_eq!(track_names(&h), ["Drums"], "Space belongs to the session, not to Recover");
+    assert!(!leftovers(&root).is_empty(), "the unsaved work is still offered");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_dialog_takes_typing_and_escape_beside_the_question() {
+    let _one = one_at_a_time();
+    let (dir, _, mut h) = launch_with_a_leftover("recovery-dialog");
+    h.state_mut().run("track.new", json!({"name": "Drums"})).unwrap();
+    let id = h.state().engine.session().tracks[0].id;
+    for (key, name) in [(egui::Key::Escape, "Drums"), (egui::Key::Enter, "Kick")] {
+        h.state_mut().dialogs.open_rename_track(id, "Drums");
+        h.run_steps(4);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.event(egui::Event::Text("Kick".into()));
+        h.run_steps(2);
+        h.key_press(key);
+        h.run_steps(4);
+        assert!(h.state().dialogs.open.is_none(), "{key:?} closes the rename");
+        assert_eq!(track_names(&h), [name], "{key:?} went to the rename");
+        assert!(h.query_by_role_and_label(Role::AlertDialog, "Recover Unsaved Work").is_some(), "{key:?} left the question open");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_held_enter_answers_one_question_only() {
+    let _one = one_at_a_time();
+    let (dir, _, mut h) = launch_with_a_leftover("recovery-held");
+    let mut second = h.state().leftovers[0].clone();
+    second.name = "Other".into();
+    h.state_mut().leftovers.push(second);
+    let enter = |repeat| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE };
+    h.event(enter(false));
+    h.run_steps(3);
+    assert_eq!(h.state().leftovers.len(), 1, "Enter answers the question it was pressed for");
+    for _ in 0..4 {
+        h.event(enter(true));
+        h.run_steps(1);
+    }
+    assert!(!h.state().ui.status.contains("Other"), "its repeats don't answer the next one: {}", h.state().ui.status);
+    let _ = std::fs::remove_dir_all(&dir);
+}
