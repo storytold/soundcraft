@@ -1243,7 +1243,8 @@ fn changed_states_are_reported_once_and_read_for_the_session() {
     assert_eq!(changed, vec![(a, 0), (b, 0)]);
     assert!(side.changed_states().is_empty(), "each change is reported once");
     let want = vec![(a, 0, b"a0".to_vec()), (a, soundcraft_mix::INSTRUMENT_SLOT, b"synth".to_vec())];
-    assert_eq!(side.capture_states_of(&[(a, 0), synth, (b, 0)]), want);
+    let read = [(a, 0), synth, (b, 0)].into_iter().filter_map(|k| Some((k.0, k.1, side.capture_state(k)?)));
+    assert_eq!(read.collect::<Vec<_>>(), want);
 }
 
 #[test]
@@ -4267,7 +4268,7 @@ fn ordered_publications_retain_all_displaced_sessions_until_control_collects() {
     for i in 0..20 {
         let session = Arc::new(Session::new(format!("edit {i}"), soundcraft_time::SampleRate::new(48_000).unwrap()));
         weak.push(Arc::downgrade(&session));
-        assert!(side.publish_session(&tx, session, &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, session, &StateGenerations::new(), None, &mut |_, read| read()));
         side.seal_publication();
         tx.send(Cmd::Locate(i)).unwrap();
     }
@@ -4290,7 +4291,7 @@ fn adjacent_plain_publications_release_superseded_snapshots_on_control() {
     for i in 0..20 {
         let session = Arc::new(Session::new(format!("edit {i}"), soundcraft_time::SampleRate::new(48_000).unwrap()));
         let weak = Arc::downgrade(&session);
-        assert!(side.publish_session(&tx, session, &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, session, &StateGenerations::new(), None, &mut |_, read| read()));
         if let Some(old) = previous.replace(weak) {
             assert_eq!(old.strong_count(), 0, "superseded before callback");
         }
@@ -4311,7 +4312,7 @@ fn rejected_publication_preserves_live_editor_and_shadow() {
     let closed = Arc::new(Mutex::new(None));
     side.shadow.insert(key, ("clap:gone".into(), 2, true));
     side.editors.insert(key, Box::new(Watched(Arc::clone(&closed))));
-    assert!(!side.publish_session(&tx, Arc::new(Session::default()), &StateGenerations::new(), None));
+    assert!(!side.publish_session(&tx, Arc::new(Session::default()), &StateGenerations::new(), None, &mut |_, read| read()));
     assert!(side.shadow.contains_key(&key));
     assert!(side.editors.contains_key(&key));
     assert!(closed.lock().unwrap().is_none());
@@ -4339,17 +4340,17 @@ fn rate_replacement_and_plugin_removal_return_resources_in_publication() {
     let mut s = Session::default();
     let track = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
     s.track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 256], 2);
     assert!(side.shadow.get(&(track, 0)).unwrap().2);
     s.sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 256], 2);
     assert_eq!(side.retained_resources(), (1, 0), "whole old mix remains control-owned");
     side.collect_garbage();
     assert_eq!(side.retained_resources(), (0, 0));
     s.track_mut(track).unwrap().mixer.inserts[0] = None;
-    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 256], 2);
     assert_eq!(side.retained_resources(), (0, 1));
     side.collect_garbage();
@@ -4385,7 +4386,7 @@ fn transport_does_not_overtake_a_contended_publication() {
     let latest = Arc::new(Session::new("next", soundcraft_time::SampleRate::new(48_000).unwrap()));
     let shared = test_shared();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&initial), 48_000.0, gtx);
-    assert!(side.publish_session(&tx, Arc::clone(&latest), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::clone(&latest), &StateGenerations::new(), None, &mut |_, read| read()));
     let slot = side.last_publication().unwrap();
     let guard = slot.lock().unwrap();
     side.seal_publication();
@@ -4412,7 +4413,7 @@ fn a_new_instrument_keeps_its_audition_during_publication_contention_and_honors_
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
         s.track_mut(t).unwrap().instrument = Some(Insert::new("subtractive_synth"));
-        assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
         let slot = side.last_publication().unwrap();
         let guard = slot.lock().unwrap();
         assert!(st.shared.audition.push(Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } }));
@@ -4458,7 +4459,7 @@ fn a_same_width_layout_replacement_does_not_play_pcm_rendered_for_the_previous_l
     new.outputs[0].format = ChannelFormat::Atmos514;
     new.edit.click = false;
     assert_eq!(new.main_format().channels(), ChannelFormat::Atmos712.channels());
-    assert!(side.publish_session(&tx, Arc::new(new), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(new), &StateGenerations::new(), None, &mut |_, read| read()));
     let mut after = [1.0; 32];
     st.fill(&mut after, 2);
     assert!(after.iter().all(|v| v.abs() < 1e-6), "unread old-layout audio: {after:?}");
@@ -4475,7 +4476,7 @@ fn multiple_ordered_publications_confirm_the_midi_pass_before_one_final_sync() {
     st.fill(&mut [0.0; 2048], 2);
     for _ in 0..3 {
         s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         side.seal_publication();
     }
     feed.set_clock(2_000);
@@ -4509,13 +4510,13 @@ fn publication_keeps_band_auditions_with_their_session_and_through_a_rate_change
     let mut s = Session::default();
     let mut a = [None; soundcraft_mix::MAX_AUDITIONS];
     a[0] = Some(BandAudition { track: TrackId(1), slot: 2, band: 3.0 });
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), Some(a)));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), Some(a), &mut |_, read| read()));
     s.name = "plain following edit".into();
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 256], 2);
     assert_eq!(st.mix.auditions(), a);
     s.sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
-    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 256], 2);
     assert_eq!(st.mix.auditions(), a);
     side.seal_publication();
@@ -4532,7 +4533,7 @@ fn sealing_for_transport_does_not_reclaim_before_the_command_is_sent() {
     let initial = Arc::new(Session::default());
     let old = Arc::downgrade(&initial);
     let mut st = AudioState::new(rx, test_shared(), initial, 48_000.0, gtx);
-    assert!(side.publish_session(&tx, Arc::new(Session::default()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(Session::default()), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 256], 2);
     assert_eq!(old.strong_count(), 1);
     // Stop and end_recording both seal before sending: no resource destructor
@@ -4591,7 +4592,7 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
     for (what, edit) in edits {
         edit(&mut s);
-        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         st.fill(&mut [0.0; 2048], 2);
         assert_eq!(st.mix.parts_made_here(), 0, "{what}");
         assert_eq!(st.shared.meters.lock().unwrap().tracks.len(), s.tracks.len(), "{what}: a meter for each track");
@@ -4600,13 +4601,13 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
     for i in 0..5 {
         s.tracks[0].mixer.inserts[i] = Some(Insert::new("compressor"));
         s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
-        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     }
     st.fill(&mut [0.0; 2048], 2);
     assert_eq!(st.mix.parts_made_here(), 0, "edits in a row");
     // Another sample rate: a new engine, and parts for it.
     s.sample_rate = soundcraft_time::SampleRate::HZ_44100;
-    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 2048], 2);
     assert_eq!(st.mix.parts_made_here(), 0, "another sample rate");
 }
@@ -4623,11 +4624,11 @@ fn meters_the_ui_holds_get_the_entries_made_ahead_later() {
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(Session::default()), 48_000.0, gtx);
     let mut s = Session::default();
     let gone = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 2048], 2);
     s.tracks.clear();
     let new = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
-    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
     let held = shared.meters.lock().unwrap();
     st.fill(&mut [0.0; 2048], 2);
     assert!(held.tracks.contains_key(&gone) && !held.tracks.contains_key(&new));
@@ -4650,7 +4651,7 @@ fn the_last_of_two_edits_has_room_for_the_plugins_of_both() {
     let mut send = |s: &Session| {
         // As with a transport command in between, or the second would take the place of the first.
         side.seal_publication();
-        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         side.publications.last().cloned().unwrap()
     };
     s.tracks[0].mixer.inserts.iter_mut().for_each(|i| *i = Some(Insert::new("compressor")));
@@ -4692,17 +4693,17 @@ fn meters_of_two_edits_all_arrive_once_the_ui_lets_go() {
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(Session::default()), 48_000.0, gtx);
     let mut s = Session::default();
     let gone = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
     st.fill(&mut [0.0; 2048], 2);
     s.tracks.clear();
     let first = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     let waiting = side.last_publication().unwrap();
     let held = shared.meters.lock().unwrap();
     st.fill(&mut [0.0; 2048], 2);
     let second = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
-    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
     tx.send(Cmd::Stop).unwrap();
     st.fill(&mut [0.0; 2048], 2);
     assert!(st.session.track(second).is_some() && !shared.playing.load(Ordering::Relaxed));
@@ -4734,7 +4735,7 @@ fn edits_that_wait_take_each_others_place() {
     let gone = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.tracks[0].mixer.inserts[0] = Some(Insert::new("compressor"));
     let mut send = |s: &Session| {
-        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         side.publications.len()
     };
     send(&s);
@@ -4779,7 +4780,7 @@ fn larger_tables_of_a_refused_offer_come_again() {
             s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         }
         side.seal_publication();
-        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
         s.tracks.len()
     };
     for _ in 0..soundcraft_mix::MAX_OFFERS {
@@ -4804,16 +4805,16 @@ fn plugins_that_could_not_be_handed_back_go_with_the_next_edit() {
     s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.tracks[0].mixer.inserts[0] = Some(Insert::new("compressor"));
     s.tracks[0].mixer.inserts[1] = Some(Insert::new("eq_7band"));
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 2048], 2);
     s.tracks[0].mixer.inserts[0] = None;
-    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None, &mut |_, read| read()));
     let busy = side.last_publication().unwrap();
     st.before_publication_sync = Some(Box::new(move || std::mem::forget(busy.lock())));
     st.fill(&mut [0.0; 2048], 2);
     st.before_publication_sync = None;
     s.tracks[0].mixer.inserts[1] = None;
-    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None, &mut |_, read| read()));
     st.fill(&mut [0.0; 2048], 2);
     let last = side.last_publication().unwrap();
     let last = last.lock().unwrap();

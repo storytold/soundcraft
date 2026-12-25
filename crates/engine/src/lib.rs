@@ -658,6 +658,8 @@ pub struct Engine {
     saved: Arc<Session>,
     /// Whether the session's file no longer holds `saved`: a command replaced it with something else.
     file_replaced: bool,
+    /// Something of the session changed that the document can't hold ([`Self::changed_outside`]).
+    changed_outside: bool,
     /// `is_dirty` as of a revision.
     dirty_at: Cell<(u64, bool)>,
     /// Gesture key for undo coalescing (see `execute_merged`).
@@ -892,6 +894,7 @@ impl Engine {
             revision: 1,
             dirty: false,
             file_replaced: false,
+            changed_outside: false,
             dirty_at: Cell::new((0, false)),
             merge_key: None,
             merge_hold: None,
@@ -1171,6 +1174,7 @@ impl Engine {
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
         self.file_replaced = false;
+        self.changed_outside = false;
         self.serial = next_session_serial();
     }
 
@@ -1198,7 +1202,7 @@ impl Engine {
     /// don't count, and undoing back to the saved state makes it clean again, unless its file was
     /// replaced since ([`Self::wrote_other_session`]).
     pub fn is_dirty(&self) -> bool {
-        if self.file_replaced {
+        if self.file_replaced || self.changed_outside {
             return true;
         }
         if !self.dirty {
@@ -1227,9 +1231,20 @@ impl Engine {
             self.revision = self.revision.wrapping_add(1);
         }
     }
+
+    /// Call when a plugin's settings changed and can't be read into the document: until it is saved it counts as
+    /// changed, so closing it asks first.
+    pub fn changed_outside(&mut self) {
+        if !std::mem::replace(&mut self.changed_outside, true) {
+            // (the app autosaves on a new revision)
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     pub fn mark_clean(&mut self) {
         self.dirty = false;
         self.file_replaced = false;
+        self.changed_outside = false;
         self.saved = Arc::clone(&self.doc);
     }
 

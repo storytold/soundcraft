@@ -9,6 +9,9 @@ impl SoundApp {
         self.pending_send_pre_fader.clear();
         self.editor_instrument_params.clear();
         self.export_edits.clear();
+        // They name plugins of the old session.
+        self.unasked.clear();
+        self.stayed_open_for.clear();
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
@@ -56,6 +59,8 @@ impl SoundApp {
         }
         self.last_autosave = Some(std::time::Instant::now());
         self.capture_plugin_states();
+        // (the next save says it: not every two minutes)
+        self.unasked.clear();
         // Not waited for: writing a big session, or to a slow disk, would stop the window that long.
         // `autosave_changes` reports a failure.
         self.queue_autosave(dir);
@@ -231,6 +236,9 @@ impl SoundApp {
                         n = n
                     ),
                 };
+                if let Some(u) = &left.unanswered {
+                    status = format!("{status} {}", super::unanswered_note(u));
+                }
                 if let Some(why) = keep_plan {
                     use soundcraft_engine::autosave::PlanKept;
                     let kept = match why {

@@ -528,8 +528,16 @@ unsafe extern "C" fn notes_get(_p: *const clap_plugin, index: u32, is_input: boo
 
 static NOTES: clap_plugin_note_ports = clap_plugin_note_ports { count: Some(notes_count), get: Some(notes_get) };
 
+/// While this file is there, the instance whose gain it holds doesn't come back from giving its state.
+fn hold_file() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("soundcraft-clap-hold-{}", std::process::id()))
+}
+
 unsafe extern "C" fn state_save(p: *const clap_plugin, stream: *const clap_ostream) -> bool {
     let f = unsafe { fx(p) };
+    while std::fs::read_to_string(hold_file()).is_ok_and(|gain| gain.parse() == Ok(f.gain)) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     let mut bytes = [0u8; 16];
     bytes[..8].copy_from_slice(&f.gain.to_le_bytes());
     bytes[8..].copy_from_slice(&f.mode.to_le_bytes());
