@@ -42,6 +42,8 @@ mod ffi;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod isolated;
 #[cfg(not(target_arch = "wasm32"))]
+mod load_error;
+#[cfg(not(target_arch = "wasm32"))]
 mod plugin;
 #[cfg(not(target_arch = "wasm32"))]
 mod registry;
@@ -169,8 +171,12 @@ mod api {
     pub fn mono_to_stereo(id: &str) -> bool {
         registry::mono_to_stereo(id)
     }
+    pub fn release_dropped() {
+        crate::ffi::release_dropped();
+    }
     pub fn shutdown() {
         crate::isolated::stop_helpers();
+        crate::ffi::release_dropped();
     }
 }
 
@@ -242,6 +248,7 @@ mod api {
     pub fn mono_to_stereo(_id: &str) -> bool {
         false
     }
+    pub fn release_dropped() {}
     pub fn shutdown() {}
 }
 
@@ -430,6 +437,13 @@ pub fn shutdown() {
     api::shutdown();
 }
 
+/// Lets go of the plugins that were dropped on another thread than the main thread that made them:
+/// CLAP wants that done there, so they wait for this. Call it on the main thread now and then (a
+/// no-op elsewhere); making a plugin there and [`shutdown`] do it too.
+pub fn release_dropped() {
+    api::release_dropped();
+}
+
 /// Whether this thread may ask a CLAP plugin to turn text into a value. The plugin's parser is
 /// main-thread only (`clap.params` `text_to_value`), so elsewhere the answer is always "no value".
 pub fn param_text_on_this_thread() -> bool {
@@ -524,6 +538,9 @@ mod tests {
         let msg = load_bundle(&f).err().map(|e| e.to_string()).unwrap_or_default();
         let reason = msg.split_once("failed: ").map_or("", |(_, r)| r.trim());
         assert!(!reason.is_empty(), "no reason in: {msg}");
+        if cfg!(windows) {
+            assert!(msg.contains("is damaged"), "nothing on what is wrong: {msg}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }
