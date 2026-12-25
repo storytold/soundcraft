@@ -22,7 +22,8 @@ pub const NO_INPUT_CHANNEL: usize = usize::MAX;
 /// The number of numbered inputs offered by the built-in input picker.
 pub const NUMBERED_INPUT_COUNT: usize = 8;
 
-fn input_name(first: usize, width: usize) -> String {
+/// The path of `width` hardware inputs from channel `first`: `In 3`, or `In 3-4`.
+pub(crate) fn input_name(first: usize, width: usize) -> String {
     if width == 1 { format!("In {first}") } else { format!("In {first}-{}", first + width - 1) }
 }
 
@@ -46,6 +47,22 @@ fn occupied_input_start(name: &str) -> Option<usize> {
         let (prefix, number) = name.split_at_checked(3)?;
         prefix.eq_ignore_ascii_case("In ").then_some(number).and_then(parse_input_number)
     })
+}
+
+/// The highest channel inputs can start counting up from.
+pub(crate) const MAX_HARDWARE_INPUT: usize = 1024;
+
+/// The first channel, from 1, that a hardware input path names: 3 for `In 3` and `In 3-4`. `None`
+/// for anything else. It may be above [`MAX_HARDWARE_INPUT`]; the caller refuses that.
+pub(crate) fn first_input_channel(name: &str) -> Option<usize> {
+    let (prefix, number) = name.trim().split_at_checked(3)?;
+    let start = prefix.eq_ignore_ascii_case("In ").then_some(number).and_then(parse_input_number);
+    start.map(|start| start.saturating_add(1))
+}
+
+/// The numbered hardware inputs a track `width` channels wide takes from the input path `name`: from the one it names on.
+pub fn numbered_inputs(name: &str, width: usize) -> std::ops::Range<usize> {
+    occupied_input_start(name).map_or(0..0, |start| start.saturating_add(1)..start.saturating_add(1).saturating_add(width))
 }
 
 /// Whether an existing route's channel range overlaps an aligned picker path.
@@ -206,7 +223,7 @@ mod tests {
         assert_eq!(input(&e, stereo), Route::Hardware("In 3-4".into()));
 
         e.execute("mix.record_arm", &json!({"tracks": [existing.0, mono.0, stereo.0], "value": true})).unwrap();
-        let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT);
+        let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT).unwrap();
         assert_eq!(
             plan.into_iter().map(|(id, inputs, _)| (id, inputs)).collect::<Vec<_>>(),
             vec![(existing, vec![0, 1]), (mono, vec![0]), (stereo, vec![2, 3])]
@@ -224,7 +241,7 @@ mod tests {
         assert_eq!(input(&e, next), Route::Hardware("In 5-6".into()));
 
         e.execute("mix.record_arm", &json!({"tracks": [existing.0, next.0], "value": true})).unwrap();
-        let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT);
+        let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT).unwrap();
         assert_eq!(plan.into_iter().map(|(id, inputs, _)| (id, inputs)).collect::<Vec<_>>(), vec![(existing, vec![1, 2]), (next, vec![4, 5])]);
     }
 
@@ -263,7 +280,7 @@ mod tests {
 
         let track_ids: Vec<_> = ids.iter().copied().chain([no_input, next]).map(|id| id.0).collect();
         e.execute("mix.record_arm", &json!({"tracks": track_ids, "value": true})).unwrap();
-        let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT);
+        let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT).unwrap();
         let expected: Vec<_> =
             ids.into_iter().map(|id| (id, vec![0, 1])).chain([(no_input, vec![NO_INPUT_CHANNEL; 2]), (next, vec![6, 7])]).collect();
         assert_eq!(plan.into_iter().map(|(id, inputs, _)| (id, inputs)).collect::<Vec<_>>(), expected);
@@ -297,7 +314,7 @@ mod tests {
         let ids: Vec<_> =
             mono["tracks"].as_array().unwrap().iter().chain(stereo["tracks"].as_array().unwrap()).map(|id| id.as_u64().unwrap()).collect();
         e.execute("mix.record_arm", &json!({"tracks": ids, "value": true})).unwrap();
-        let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT);
+        let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT).unwrap();
         let expected = [vec![0], vec![1], vec![2], vec![3], vec![0, 1], vec![2, 3]];
         assert_eq!(plan.into_iter().map(|(id, inputs, _)| (id.0, inputs)).collect::<Vec<_>>(), ids.into_iter().zip(expected).collect::<Vec<_>>());
     }
@@ -310,7 +327,7 @@ mod tests {
         let gtr = new_track(&mut e, "stereo");
         e.execute("track.input", &json!({"tracks": [vox.0, gtr.0], "input": "none"})).unwrap();
         e.execute("mix.record_arm", &json!({"tracks": [vox.0, gtr.0], "value": true})).unwrap();
-        let plan = crate::io::plan_takes(&e, &dir, 30);
+        let plan = crate::io::plan_takes(&e, &dir, 30).unwrap();
         assert_eq!(
             plan.iter().map(|(t, inputs, _)| (*t, inputs.clone())).collect::<Vec<_>>(),
             vec![(vox, vec![NO_INPUT_CHANNEL]), (gtr, vec![NO_INPUT_CHANNEL; 2])]

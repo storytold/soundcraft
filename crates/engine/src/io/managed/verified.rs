@@ -3,7 +3,7 @@
 use craft_audio::ByteSource;
 use std::{io, sync::Mutex};
 
-const BLOCK: usize = 128 * 1024;
+pub(super) const BLOCK: usize = 128 * 1024;
 
 pub(super) struct Verified<S> {
     file: S,

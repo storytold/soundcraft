@@ -3,7 +3,7 @@
 use egui::accesskit::Role;
 use egui::{Event, Modifiers, PointerButton, Pos2, pos2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_model::TrackId;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
@@ -43,7 +43,9 @@ fn right_click_on_a_track_name_opens_the_track_menu() {
     h.run_steps(4);
     assert!(h.query_by_label("Make Inactive").is_none());
     let strip = h.get_by_label_contains("Record enable").rect();
-    right_click(&mut h, pos2(strip.center().x, 900.0 - 17.0));
+    // The strip's name plate is its node named after the track, under its controls.
+    let plate = h.get_all_by_label("Voice track name").map(|n| n.rect()).find(|r| r.x_range().contains(strip.center().x) && r.min.y > strip.max.y);
+    right_click(&mut h, plate.expect("the Mix strip's name plate").center());
     assert!(h.query_by_label("Make Inactive").is_some(), "the Mix strip's name plate");
 }
 
@@ -90,9 +92,15 @@ fn open_activation_menu(h: &mut Harness<SoundApp>, context_track: Option<TrackId
         }
         MainWindow::Mix => {
             let name = &h.state().engine.session().track(id).unwrap().name;
-            let label = format!("Record enable for {name}");
-            let strip = h.get_by_label_contains(&label).rect();
-            pos2(strip.center().x, 900.0 - 17.0)
+            // The strip's name plate, named for its track.
+            let label = format!("{name} track name");
+            let plate = h
+                .query_all_by_role(Role::Button)
+                .filter(|n| n.accesskit_node().label().as_deref() == Some(label.as_str()))
+                .map(|n| n.rect())
+                .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+                .unwrap();
+            plate.center()
         }
     };
     right_click(h, at);
@@ -138,5 +146,38 @@ fn edit_and_mix_activation_labels_follow_the_context_targets() {
         check_activation(&mut h, &[inactive], Some(inactive), "Make Active", [false, false]);
         check_activation(&mut h, &[active, inactive], Some(inactive), "Make Inactive", [true, true]);
         check_activation(&mut h, &[active], Some(inactive), "Make Active", [false, false]);
+    }
+}
+
+/// Track › Instrument of a MIDI track whose instrument sits in an insert (an older session) names that instrument,
+/// greyed out, and lists no plugin to pick: a pick would replace it with an effect.
+#[test]
+fn track_instrument_menu_names_an_instrument_held_in_an_insert() {
+    let mut engine = soundcraft_engine::Engine::default();
+    let midi = engine.execute("track.new", &json!({"name": "Seq", "kind": "midi"})).unwrap()["tracks"][0].as_u64().unwrap();
+    engine.execute("edit.select", &json!({"tracks": [midi]})).unwrap();
+    let instrument = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
+    // `mix.insert` refuses an instrument now; a session saved before it did can still hold one.
+    engine.session_mut().track_mut(TrackId(midi)).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(instrument.id));
+    let app = SoundApp::new(engine, None, Services::default());
+    let mut h = Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1400.0, 900.0))
+        .with_step_dt(1.0 / 60.0)
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    h.get_by_label("Track").click();
+    h.run_steps(3);
+    h.get_by_label("Instrument").click();
+    h.run_steps(3);
+    assert!(h.query_by_label(instrument.name).is_some_and(|n| n.accesskit_node().is_disabled()), "the instrument's name, greyed out");
+    for pick in ["Plugin Browser…", "Bypass", "no insert", "Built-in"] {
+        assert!(h.query_by_label(pick).is_none(), "{pick}");
     }
 }

@@ -45,19 +45,32 @@ pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
     let stdout = std::io::stdout();
     let served = if let Some(target) = connect {
         outln!(err, "{CONNECT_DEPRECATED}");
-        let mut s = Server::new(Remote::new(&target));
+        let mut s = Server::new(Remote::control(&target, None));
         s.serve(stdin.lock(), stdout.lock())
     } else if let Some(config_dir) = live {
         // Every call looks for the open window first; a headless session on the way is confined
         // per call (to the agent folders while agents are let in), never the whole process.
-        let mut cfg = LiveConfig::new(config_dir, Box::new(|| Ok(Headless::new(Engine::default()))));
+        let mut cfg = LiveConfig::new(
+            config_dir,
+            Box::new(move || {
+                // Nothing is read here: each command reads the marks under the per-call roots. The same settings
+                // rules as without a window (none with SOUNDCRAFT_NO_PREFS; a Nightly CLI keeps them for the run unless
+                // SOUNDCRAFT_CONFIG_DIR names a folder).
+                let mut e = Engine::default();
+                super::session::with_user_settings(&mut e);
+                Ok(Headless::new(e))
+            }),
+        );
         cfg.when_closed = args.when_closed;
         cfg.launch = agents::launcher();
         let mut s = Server::new(agents::live(cfg));
         s.serve(stdin.lock(), stdout.lock())
     } else {
         // `--demo` is the operator's own choice, made before the roots come into force.
-        let e = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
+        let mut e = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
+        // The marks are read and written per command, under the roots: roots that hold the
+        // settings folder keep them, roots that leave it out keep them for this run only.
+        super::session::with_user_settings(&mut e);
         let mut h = Headless::new(e);
         if let Some(roots) = roots {
             // Every thread of this process, not only the server's: nothing reaches past the roots.

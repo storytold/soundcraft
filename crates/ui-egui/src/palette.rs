@@ -25,15 +25,36 @@ struct Command {
     id: &'static str,
     label: &'static str,
     path: Vec<&'static str>,
-    shortcut: Option<&'static str>,
+    /// A UI command (`menus::UI_COMMANDS`), not an engine one.
+    ui: bool,
 }
 
-/// The engine commands, then the UI commands; an id listed twice keeps its first row.
+impl Command {
+    /// The path of its menu item. A UI command's path is the item's own, empty when it has no menu item; an engine
+    /// command's ends in the menu that holds it.
+    fn menu_item(&self) -> String {
+        if self.ui {
+            return self.path.iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join(" > ");
+        }
+        let label = (self.path.last() != Some(&self.label)).then_some(&self.label);
+        self.path.iter().chain(label).copied().collect::<Vec<_>>().join(" > ")
+    }
+}
+
+/// The engine commands, then the UI commands; an id listed twice keeps its first row. Commands whose
+/// feature isn't implemented yet (`menus::NOT_IMPLEMENTED`, or a menu item not available yet) are left out.
 fn commands() -> Vec<Command> {
-    let mut seen = std::collections::HashSet::new();
-    let engine = soundcraft_engine::command_specs().iter().map(|c| Command { id: c.id, label: c.label, path: c.menu.to_vec(), shortcut: c.shortcut });
-    let ui = crate::menus::UI_COMMANDS.iter().map(|&(id, label, path, shortcut)| Command { id, label, path: path.split(" > ").collect(), shortcut });
-    engine.chain(ui).filter(|c| seen.insert(c.id)).collect()
+    let mut seen: std::collections::HashSet<&str> = crate::menus::NOT_IMPLEMENTED.iter().map(|(id, _)| *id).collect();
+    let engine = soundcraft_engine::command_specs().iter().map(|c| Command { id: c.id, label: c.label, path: c.menu.to_vec(), ui: false });
+    let ui = crate::menus::UI_COMMANDS.iter().map(|&(id, label, path, _)| Command { id, label, path: path.split(" > ").collect(), ui: true });
+    engine
+        .chain(ui)
+        .filter(|c| {
+            let item = format!("{} > {}", c.path.join(" > "), c.label);
+            !crate::menus::NOT_AVAILABLE_YET.iter().any(|(path, _)| *path == item)
+        })
+        .filter(|c| seen.insert(c.id))
+        .collect()
 }
 
 /// Every command as the runtime's app catalog, so the palette shows each one's chord and runs it when picked. The
@@ -51,7 +72,7 @@ pub(crate) fn catalog(mac: bool) -> Option<AppCatalog> {
                     let def = CommandDef::new(c.id, c.label, Scope::app())
                         .with_dispatch(Dispatch::App)
                         .with_path(c.path.iter().map(|p| p.to_string()).collect());
-                    let chord = c.shortcut.map(|s| crate::shortcuts::shortcut_label(s, mac)).filter(|s| !s.is_empty());
+                    let chord = crate::keymap::default_for(c.id, mac).map(|s| crate::shortcuts::shortcut_label(s, mac)).filter(|s| !s.is_empty());
                     match chord.and_then(|s| Binding::parse(&s).ok()) {
                         Some(binding) => def.with_default(binding),
                         None => def,
@@ -103,9 +124,28 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.ui.show_search = false;
     }
     if let Some(command) = out.picked {
-        let path = commands().into_iter().find(|c| c.id == command.id).map(|c| c.path.join(" > ")).unwrap_or_default();
+        let path = commands().into_iter().find(|c| c.id == command.id).map(|c| c.menu_item()).unwrap_or_default();
         crate::menus::invoke_menu(app, &command.id, &path);
         // After the command: picking Window › Search toggles the flag, and the palette must still close.
         app.ui.show_search = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Search lists no command whose feature isn't implemented, so none runs as though it worked.
+    #[test]
+    fn search_leaves_out_unimplemented_commands() {
+        let listed: Vec<&str> = commands().iter().map(|c| c.id).collect();
+        assert!(!listed.is_empty());
+        // Named here, not only read from the list, so emptying the list fails the test.
+        assert!(soundcraft_engine::find_command("track.object").is_some(), "track.object is still a command");
+        assert!(!listed.contains(&"track.object"), "Search offers the Object command, which changes nothing you hear");
+        for (id, _) in crate::menus::NOT_IMPLEMENTED {
+            assert!(!listed.contains(id), "Search offers {id}");
+        }
+        assert!(!listed.contains(&"setup.disk_allocation"), "Search offers Disk Allocation, which has no window");
     }
 }

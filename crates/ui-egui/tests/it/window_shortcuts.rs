@@ -1,6 +1,6 @@
 use egui::os::OperatingSystem;
 use egui::{Key, Modifiers};
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp, shortcuts};
+use soundcraft_ui_egui::{MainWindow, Services, SoundApp, menus, shortcuts};
 
 const MAC_CMD: Modifiers = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
 
@@ -55,4 +55,78 @@ fn cmd_comma_opens_settings_on_a_mac() {
     assert!(!app.ui.show_preferences, "Control+Comma is distinct from Command+Comma");
     press(&ctx, &mut app, Key::Comma, MAC_CMD);
     assert!(app.ui.show_preferences);
+}
+
+#[test]
+fn settings_shortcut_can_be_reassigned_cleared_and_reset() {
+    use serde_json::json;
+
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let ctx = egui::Context::default();
+    ctx.set_os(OperatingSystem::Mac);
+    press(&ctx, &mut app, Key::Comma, MAC_CMD);
+    assert!(app.ui.show_preferences);
+    app.ui.show_preferences = false;
+
+    app.run("ui.shortcut", json!({"command": "setup.preferences", "shortcut": "Cmd+Alt+F9"})).unwrap();
+    press(&ctx, &mut app, Key::Comma, MAC_CMD);
+    assert!(!app.ui.show_preferences, "the old shortcut was released");
+    let keys = Modifiers { alt: true, ..MAC_CMD };
+    press(&ctx, &mut app, Key::F9, keys);
+    assert!(app.ui.show_preferences, "the assigned shortcut opens Settings once");
+    app.ui.show_preferences = false;
+
+    app.run("ui.shortcut", json!({"command": "setup.preferences", "shortcut": null})).unwrap();
+    press(&ctx, &mut app, Key::Comma, MAC_CMD);
+    assert!(!app.ui.show_preferences, "clearing does not restore the default shortcut");
+    press(&ctx, &mut app, Key::F9, keys);
+    assert!(!app.ui.show_preferences, "the cleared shortcut does not open Settings");
+    app.run("ui.shortcut", json!({"command": "setup.preferences", "reset": true})).unwrap();
+    press(&ctx, &mut app, Key::Comma, MAC_CMD);
+    assert!(app.ui.show_preferences, "reset restores the platform default");
+}
+
+#[test]
+fn command_m_inverts_selected_clips_once_per_press() {
+    use serde_json::json;
+
+    let pc_ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    for (os, cmd) in [(OperatingSystem::Mac, MAC_CMD), (OperatingSystem::Windows, pc_ctrl), (OperatingSystem::Nix, pc_ctrl)] {
+        let mut engine = soundcraft_engine::demo::demo_engine();
+        let ids: Vec<_> = engine.session().tracks.iter().flat_map(|t| t.clips()).take(3).map(|c| c.id).collect();
+        assert_eq!(ids.len(), 3);
+        for (id, muted) in ids.iter().zip([false, true, false]) {
+            engine.session_mut().find_clip_mut(*id).unwrap().muted = muted;
+        }
+        let mut app = SoundApp::new(engine, None, Services::default());
+        app.run("edit.select", json!({"clips": [ids[0].0, ids[1].0]})).unwrap();
+        let selected = app.engine.session().edit.selected_clips.clone();
+        let depth = app.engine.undo_history().len();
+        let states = |app: &SoundApp| ids.iter().map(|id| app.engine.session().find_clip(*id).unwrap().1.muted).collect::<Vec<_>>();
+        let ctx = egui::Context::default();
+        ctx.set_os(os);
+        let announcements = app.ui.announcements;
+        press(&ctx, &mut app, Key::M, cmd);
+        assert_eq!(states(&app), [true, false, false], "{os:?}");
+        assert_eq!(app.engine.undo_history().len(), depth + 1);
+        assert_eq!(app.ui.announcement, "Inverted mute on 2 clips");
+        assert_eq!(app.ui.announcements, announcements + 1);
+
+        press(&ctx, &mut app, Key::M, cmd);
+        assert_eq!(states(&app), [false, true, false], "{os:?}");
+        assert_eq!(app.engine.session().edit.selected_clips, selected);
+        assert_eq!(app.engine.undo_history().len(), depth + 2);
+        assert_eq!(app.ui.announcement, "Inverted mute on 2 clips");
+        assert_eq!(app.ui.announcements, announcements + 2);
+
+        app.run("edit.select", json!({"clips": [ids[0].0]})).unwrap();
+        menus::invoke_menu(&mut app, "edit.invert_clip_mute", "Edit > Invert Clip Mute");
+        assert_eq!(states(&app), [true, true, false], "{os:?}");
+        assert_eq!(app.ui.announcement, "Inverted mute on 1 clip");
+        assert_eq!(app.ui.announcement, app.ui.status);
+        assert_eq!(app.ui.announcements, announcements + 3);
+
+        assert_eq!(app.run("edit.invert_clip_mute", json!({"clips": []})).unwrap(), json!({"clips": 0}));
+        assert_eq!(app.ui.announcements, announcements + 3, "an empty target makes no announcement");
+    }
 }
