@@ -36,6 +36,8 @@ cpal = { workspace = true, features = ["realtime"] }
 asio = ["cpal/asio"]
 
 [dev-dependencies]
+# Tracks set up as a user does, for the test of takes from many inputs.
+soundcraft-engine.workspace = true
 serde_json.workspace = true
 # The test CLAP plugin (crates/clap-host/tests/fixture), for live-instance tests.
 soundcraft-clap-host.workspace = true
