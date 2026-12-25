@@ -518,8 +518,9 @@ pub struct Leftover {
 /// Leftover autosaves under `root`, newest first: folders no open session holds, written after the
 /// session file they came from or holding a recording. Empty and outdated ones are deleted. One
 /// whose session file's date can't be read stays, as does one that lost the file but holds anything
-/// else ([`holds_no_work`]), or is outdated but may hold a recording's plan that can't be checked:
-/// none of these is offered, but its audio or recording may be the only copy.
+/// else ([`holds_no_work`]), or is outdated but may hold a recording's plan that can't be checked or
+/// audio its session file still needs ([`still_needed`]): none of these is offered, but its audio or
+/// recording may be the only copy.
 pub fn leftovers(root: &Path) -> Vec<Leftover> {
     let mut out = Vec::new();
     for dir in std::fs::read_dir(root).into_iter().flatten().flatten().map(|d| d.path()) {
@@ -543,6 +544,9 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
             Ok(_) if plan.as_ref().is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound) => {
                 log::warn!("kept an outdated autosave folder, as whether it holds a recording can't be checked");
             }
+            Ok(_) if origin.as_ref().is_some_and(|o| still_needed(Path::new(o), &dir)) => {
+                log::warn!("kept an outdated autosave folder, as its session file has no other copy of some audio in it");
+            }
             _ => {
                 held.discard();
             }
@@ -550,6 +554,34 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
     }
     out.sort_by_key(|l| std::cmp::Reverse(l.saved));
     out
+}
+
+/// Whether the session file `origin` names audio that is in the autosave folder `dir` and that it
+/// can't open anywhere else, as after saving a recovery that couldn't load it. `true` when `origin`
+/// can't be read and there is audio.
+fn still_needed(origin: &Path, dir: &Path) -> bool {
+    let audio = dir.join("Audio Files");
+    let empty = match std::fs::read_dir(&audio) {
+        Ok(mut files) => files.next().is_none(),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    };
+    if empty {
+        return false;
+    }
+    let read = crate::io::read_session_text(origin).ok().and_then(|text| Session::from_json(&text).ok());
+    let Some(saved) = read else { return true };
+    saved.sources.iter().filter(|src| holds_audio(dir, &src.path)).any(|src| {
+        let file = crate::io::stored_path(&src.path, origin).ok().filter(|file| file.is_file());
+        file.is_none_or(|file| file.parent().is_none_or(|parent| crate::io::same_path(parent, &audio)))
+    })
+}
+
+/// Whether the autosave folder `dir` has an audio file of the name that `path` ends in, or that can't
+/// be told. By name: the folder may have moved since (a portable install on another drive letter, or
+/// on a system that separates folders the other way).
+fn holds_audio(dir: &Path, path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().filter(|name| !name.is_empty());
+    name.is_some_and(|name| dir.join("Audio Files").join(name).try_exists().unwrap_or(true))
 }
 
 /// The autosave folder `dir`, which has no session file, is certain to hold no work: only the files
@@ -1044,7 +1076,7 @@ impl Claim {
         (!is_kept(dir)).then(|| Claim { dir: dir.to_owned(), lock })
     }
 
-    /// Delete the folder. What can't be deleted now goes at a later launch.
+    /// Delete the folder. When some of it can't be deleted, the rest stays without being offered.
     fn discard(self) {
         let Claim { dir, lock } = self;
         // Without its session no other process recovers the folder once the lock is released. The
@@ -1086,20 +1118,15 @@ fn clear(dir: &Path) -> bool {
 /// delete it, unless it holds audio that `session` names but couldn't load. That may be the only
 /// copy, so the folder is marked as kept for good: nothing recovers or deletes it any more.
 ///
-/// The error is the folder when it couldn't be marked: a later launch may offer or delete it.
+/// The error is the folder when it couldn't be marked. A later launch may offer it again, but doesn't
+/// delete it by itself while the saved session needs its audio ([`still_needed`]).
 pub fn retire(claim: Claim, session: &Session) -> std::result::Result<(), PathBuf> {
-    let audio = claim.dir.join("Audio Files");
-    // By name: the folder may have moved since (a portable install on another drive letter, or on
-    // a system that separates folders the other way).
-    let kept = session.sources.iter().filter(|src| session.pool.get(src.id).is_none()).any(|src| {
-        let name = src.path.rsplit(['/', '\\']).next().filter(|name| !name.is_empty());
-        name.is_some_and(|name| audio.join(name).try_exists().unwrap_or(true))
-    });
+    let kept = session.sources.iter().filter(|src| session.pool.get(src.id).is_none()).any(|src| holds_audio(&claim.dir, &src.path));
     if !kept {
         claim.discard();
         return Ok(());
     }
-    log::warn!("kept {}: it holds audio the recovery couldn't load", audio.display());
+    log::warn!("kept {}: it holds audio the recovery couldn't load", claim.dir.display());
     // Either of the two protects the folder, so one that fails (a lock file another program has
     // open) doesn't cost the audio.
     let mut marked = false;
@@ -2864,6 +2891,53 @@ mod tests {
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(left.saved + Duration::from_secs(2)).unwrap();
         assert!(leftovers(&root).is_empty(), "not offered again");
         assert!(take.exists());
+    }
+
+    /// A recovery that couldn't load some audio was saved, and its autosave folder couldn't be marked as
+    /// kept. The start-up clean-up leaves the folder while the song still needs its audio, also when the
+    /// folder has moved since, and clears it once the song has the audio itself.
+    #[test]
+    fn an_unmarked_folder_stays_while_the_saved_song_needs_its_audio() {
+        for (damaged, moved) in [(false, false), (true, false), (true, true)] {
+            let dir = Gone(folder("autosave-needed"));
+            let (mut root, path) = (dir.0.join("Autosave"), dir.0.join("Song/Song.scraft"));
+            let mut e = Engine::default();
+            crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+            backdate(&path);
+            record(&mut e, 0.5);
+            let mut a = Autosave::create(&root, "Song").unwrap();
+            a.write(e.session(), e.path.as_deref(), None).unwrap();
+            drop(a);
+            let left = leftovers(&root).remove(0);
+            let audio = left.dir.join("Audio Files");
+            if damaged {
+                std::fs::write(std::fs::read_dir(&audio).unwrap().next().unwrap().unwrap().path(), b"damaged").unwrap();
+            }
+            let mut r = Engine::default();
+            assert_eq!(recover(&mut r, &left).unwrap().len(), usize::from(damaged));
+            assert_eq!(r.path.as_deref(), path.to_str(), "Save writes the song's own file");
+            crate::io::save_session(&mut r, &path.to_string_lossy()).unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(left.saved + Duration::from_secs(2)).unwrap();
+            if moved {
+                let to = dir.0.join("Elsewhere");
+                std::fs::rename(&root, &to).unwrap();
+                root = to;
+            }
+            let kept = || std::fs::read_dir(&root).unwrap().count();
+            for _ in 0..2 {
+                assert!(leftovers(&root).is_empty(), "not offered");
+                assert_eq!(kept(), usize::from(damaged), "damaged: {damaged}, moved: {moved}");
+            }
+            if damaged {
+                std::fs::write(&path, b"damaged").unwrap();
+                assert!(leftovers(&root).is_empty());
+                assert_eq!(kept(), 1, "a song that can't be read may need it");
+                // Nothing in the song needs it any more.
+                std::fs::write(&path, Session::default().to_json().unwrap()).unwrap();
+                assert!(leftovers(&root).is_empty());
+                assert_eq!(kept(), 0);
+            }
+        }
     }
 
     /// A folder in the autosave root that is only a link to another one is no autosave: what the link

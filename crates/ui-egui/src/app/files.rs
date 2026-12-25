@@ -245,7 +245,7 @@ impl SoundApp {
                 };
                 if let Some(folder) = unprotected {
                     let copy_it = crate::localized_format!(
-                        "The audio that couldn't be loaded may be deleted at a later start: copy the folder “{folder}” to a safe place now.",
+                        "The audio that couldn't be loaded may only be in the folder “{folder}”: copy it to a safe place.",
                         folder = folder.display()
                     );
                     status = format!("{status} {copy_it}");
