@@ -776,6 +776,7 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     s.edit.selected_tracks = out.clone();
+    e.new_plugin_instances(&out);
     Ok(json!({"tracks": out, "sources": map.len(), "missing": missing}))
 }
 

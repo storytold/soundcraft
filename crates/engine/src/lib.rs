@@ -1074,8 +1074,15 @@ impl Engine {
     /// that the last document had in the same slot doesn't hold the state stored there now.
     pub(crate) fn renew_state_generations(&mut self) {
         self.state_gens = Arc::default();
+        let tracks: Vec<TrackId> = self.doc.tracks.iter().map(|t| t.id).collect();
+        self.new_plugin_instances(&tracks);
+    }
+
+    /// Gives each plugin slot of `tracks`, just made as copies, a generation not used before: Undo gives their numbers
+    /// free, and the next track made can get the same.
+    pub(crate) fn new_plugin_instances(&mut self, tracks: &[TrackId]) {
         let doc = Arc::clone(&self.doc);
-        for t in &doc.tracks {
+        for t in doc.tracks.iter().filter(|t| tracks.contains(&t.id)) {
             let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(slot, ins)| ins.is_some().then_some(slot));
             for slot in inserts.chain(t.instrument.is_some().then_some(soundcraft_mix::INSTRUMENT_SLOT)) {
                 self.replace_plugin_state(t.id, slot);

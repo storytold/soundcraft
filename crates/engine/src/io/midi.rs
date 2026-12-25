@@ -120,6 +120,7 @@ pub fn import_midi_bytes(e: &mut Engine, bytes: &[u8], at: Samples, tempo_map: b
         crate::edit::place_clip(s, id, Clip::midi(cid, name, origin, len.max(1), tr.sequence.clone()));
         out.push(id);
     }
+    e.new_plugin_instances(&out);
     Ok(out)
 }
 
