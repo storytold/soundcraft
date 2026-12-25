@@ -125,7 +125,15 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
+        #[cfg(target_os = "macos")]
+        let mix_separate = self.0.ui.mix_separate;
         self.0.guarded(|app| app.ui(ui));
+        // The system menu bar syncs in `logic`, before this pass: ask for another pass when the
+        // Mix window was opened or closed here, so the menu's tick follows at once.
+        #[cfg(target_os = "macos")]
+        if self.0.ui.mix_separate != mix_separate {
+            ui.ctx().request_repaint();
+        }
     }
     fn on_exit(&mut self) {
         if let Some(mut bounce) = self.0.bounce.take()

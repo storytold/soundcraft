@@ -15,6 +15,13 @@ pub(crate) const CLIP_GAIN_DIALOG_COMMAND: &str = "ui.clip_gain_dialog";
 const CLIP_GAIN_DIALOG_PATH: &str = "Clip > Clip Gain > Adjust Clip Gain...";
 pub(crate) const CLIP_GAIN_DIALOG_LABEL: &str = "Adjust Clip Gain...";
 
+/// Check rows that the macOS menu bar appends to its Window menu: (command, label). Each one flips
+/// its command when clicked. That menu bar is built from the menu tree, which has no such rows; the
+/// in-window menu bar draws its own by hand, below the tree's entries. "Video in Separate Window"
+/// is one of those and is not here yet: it also needs the in-window row's check for whether the
+/// picture can leave the window.
+pub const WINDOW_TOGGLES: &[(&str, &str)] = &[("window.mix_separate", "Mix in Separate Window")];
+
 /// UI-layer commands: (id, label, catalog path or "", shortcut).
 pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("app.checkForUpdates", "Check for Updates…", "", None),
@@ -681,6 +688,7 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("view.main_counter") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.main_counter.id() == r),
         Some("window.mix") => app.ui.window == MainWindow::Mix,
         Some("window.edit") => app.ui.window == MainWindow::Edit,
+        Some("window.mix_separate") => app.ui.mix_separate,
         Some("window.track_list") => app.ui.show_tracks_list,
         Some("window.clip_list_view") | Some("window.clip_list") => app.ui.show_clip_list,
         Some("window.narrow_mix") => app.ui.narrow_mix,
@@ -1482,6 +1490,23 @@ mod tests {
             assert!(says_not_available_yet(path, None), "{path}: hovering says it isn't available yet");
         }
         assert!(![SIP, XOR, LATCH].iter().any(|p| says_not_available_yet(p, None)));
+    }
+
+    /// The Window menu's extra check rows can be clicked, and their tick follows what a click did:
+    /// the macOS menu bar shows them from this state alone.
+    #[test]
+    fn window_toggle_rows_are_enabled_and_their_tick_follows_a_click() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        assert!(WINDOW_TOGGLES.iter().any(|(command, _)| *command == "window.mix_separate"));
+        for (command, label) in WINDOW_TOGGLES {
+            assert!(UI_COMMANDS.iter().any(|(id, name, ..)| id == command && name == label), "{command}: a UI command of that name");
+            let before = item_state(&app, "", Some(command));
+            assert!(before.0, "{command}: enabled");
+            app.run(command, json!({})).unwrap();
+            assert_eq!(item_state(&app, "", Some(command)), (true, !before.1), "{command}: a click flips the tick");
+            app.run(command, json!({})).unwrap();
+            assert_eq!(item_state(&app, "", Some(command)), before, "{command}: and a second click flips it back");
+        }
     }
 
     /// Preferences menu entries follow transport safety and the modal window locks every menu.

@@ -35,7 +35,7 @@ pub struct NativeMenu {
 }
 
 /// `sync` walks every menu leaf (~500), so it runs a few times a second rather than every frame,
-/// and right after a menu click.
+/// and right after a menu click or when a check row (`menus::WINDOW_TOGGLES`) shows a stale tick.
 const SYNC_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl NativeMenu {
@@ -62,6 +62,13 @@ impl NativeMenu {
         let aliases = menus::ui_aliases();
         for root in menus::tree() {
             let submenu = native.add_branch(app, &root, &aliases)?;
+            if root.path == "Window" {
+                // The check rows the in-window menu bar draws by hand below the tree's entries.
+                submenu.append(&PredefinedMenuItem::separator())?;
+                for (command, label) in menus::WINDOW_TOGGLES {
+                    native.add_item(app, &submenu, app.ui.language.text(label), "", Some((*command).into()))?;
+                }
+            }
             native.menu.append(&submenu)?;
         }
         native.menu.init_for_nsapp();
@@ -85,7 +92,7 @@ impl NativeMenu {
             // After its entry, leaf or submenu (`File > Open` is a submenu), as the egui menu bar
             // places it. Filled on the first `sync`.
             for (index, d) in dynamic::SUBMENUS.iter().enumerate().filter(|(_, d)| d.after == child.path) {
-                let dynamic = Submenu::new(soundcraft_ui_egui::localization::text(d.label), false);
+                let dynamic = Submenu::new(app.ui.language.text(d.label), false);
                 submenu.append(&dynamic)?;
                 self.dynamic.push(Dynamic { index, submenu: dynamic, shown: None, actions: Vec::new() });
             }
@@ -121,7 +128,10 @@ impl NativeMenu {
                 && let Some(command) = &entry.command
                 && menus::item_state(app, &entry.path, Some(command)).0
             {
-                if entry.path.is_empty() && (command.starts_with("window.") || command == "setup.preferences") {
+                if menus::WINDOW_TOGGLES.iter().any(|(toggle, _)| toggle == command) {
+                    // A check row: a click flips it, and the next `sync` shows the new state.
+                    let _ = app.run(command, serde_json::json!({}));
+                } else if entry.path.is_empty() && (command.starts_with("window.") || command == "setup.preferences") {
                     // Application-menu window entries open their window rather than toggling it.
                     let _ = app.run(command, serde_json::json!({"value": true}));
                 } else {
@@ -134,7 +144,13 @@ impl NativeMenu {
     /// Refresh after engine/control changes; avoid touching Cocoa items with unchanged state.
     pub fn sync(&mut self, app: &mut SoundApp) {
         let now = std::time::Instant::now();
-        if self.last_sync.is_some_and(|t| now.duration_since(t) < SYNC_EVERY) {
+        // The UI pass runs after this one, so a window closed by its own button changes a check
+        // row's state only after the sync of that update: the next sync must not wait for the throttle.
+        let stale_toggle = self.entries.iter().any(|e| {
+            e.command.as_deref().is_some_and(|c| menus::WINDOW_TOGGLES.iter().any(|(toggle, _)| *toggle == c))
+                && menus::item_state(app, &e.path, e.command.as_deref()).1 != e.checked
+        });
+        if !stale_toggle && self.last_sync.is_some_and(|t| now.duration_since(t) < SYNC_EVERY) {
             return;
         }
         self.last_sync = Some(now);
@@ -144,6 +160,13 @@ impl NativeMenu {
                 && entry.item.text() != label
             {
                 entry.item.set_text(label);
+            }
+            // A check row's label follows the interface language, which can change while the app runs.
+            if let Some((_, source)) = menus::WINDOW_TOGGLES.iter().find(|(toggle, _)| Some(*toggle) == entry.command.as_deref()) {
+                let label = app.ui.language.text(source);
+                if entry.item.text() != label {
+                    entry.item.set_text(label);
+                }
             }
             if enabled != entry.enabled {
                 entry.item.set_enabled(enabled);
