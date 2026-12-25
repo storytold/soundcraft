@@ -5947,13 +5947,13 @@ mod export_replacement_tests {
         // Old file moved aside, new one not moved in.
         std::fs::write(&backup, b"old").unwrap();
         std::fs::write(&tmp, b"new").unwrap();
-        settle_failed_swap(&file, &tmp, &backup);
+        settle_failed_swap(&file, &tmp, &backup).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"old");
         assert!(!tmp.exists() && !backup.exists());
         // Old file gone, new one not moved in.
         std::fs::remove_file(&file).unwrap();
         std::fs::write(&tmp, b"new").unwrap();
-        settle_failed_swap(&file, &tmp, &backup);
+        settle_failed_swap(&file, &tmp, &backup).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert!(!tmp.exists());
         let _ = std::fs::remove_dir_all(&dir);
