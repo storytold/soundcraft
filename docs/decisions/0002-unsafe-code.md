@@ -37,8 +37,14 @@ None of these can be called from safe Rust.
   Windows) and `reaped` (`waitpid` on Unix), used to supervise the out-of-process plugin
   scanner. The `Cargo.toml` comments in both crates name these places (corrected in
   [#2579](https://github.com/storytold/soundcraft/pull/2579)).
-- `crates/vst3-host/tests/common/mod.rs` allows `unsafe` on three test helpers that look up
-  symbols in the test fixture plugin.
+- `crates/vst3-host/tests/common/mod.rs` allows `unsafe` on five test helpers that look up
+  symbols in the test fixture plugin, two of them since
+  [#3195](https://github.com/storytold/soundcraft/pull/3195).
+- Two Windows-only test functions allow `unsafe` to hand out the test thread's own window
+  messages (`PeekMessageW`, `DispatchMessageW`): `hand_out_messages` in
+  `crates/clap-host/tests/editor_main_thread.rs` and
+  `a_plugin_that_goes_leaves_no_message_behind` in
+  `crates/vst3-host/tests/editor_main_thread.rs`.
 - The test fixture plugins (`crates/clap-host/tests/fixture`, `crates/vst3-host/tests/fixture`)
   are separate cargo workspaces, not members of SoundCraft's, so no workspace lint applies to
   them. They implement the plugin side of each ABI, are built only by tests and are never shipped.
@@ -52,7 +58,7 @@ None of these can be called from safe Rust.
   218 in `vst3-host`) and 16 `unsafe impl`s. All have a `// SAFETY:` comment above them except two
   `KillTimer` calls in Windows unit tests (`crates/clap-host/src/ffi/hostwin/windows.rs` and
   `crates/vst3-host/src/ffi/window/windows.rs`), where the nearest comment is about the call
-  before. The 9 `unsafe { }` blocks in the three test helpers in
+  before. The 9 `unsafe { }` blocks in three of the test helpers in
   `crates/vst3-host/tests/common/mod.rs` have none. No lint requires one. (Counted by a text
   search for the `unsafe` keyword followed by `{`, with comments and string literals ignored,
   counting every block on a line that holds more than one, each hit checked for a `SAFETY` comment
@@ -243,6 +249,13 @@ exist now, as listed above; Compliance lists what is missing:
 
 Known gaps against this record. Each has an issue, linked here:
 
+- Four test functions on `main` allow `unsafe` and are not in the "Current exceptions" table:
+  `hand_out_messages` in `crates/clap-host/tests/editor_main_thread.rs`, and in `crates/vst3-host`
+  `set_fixture_messages` and `take_fixture_messages` (`tests/common/mod.rs`) and
+  `a_plugin_that_goes_leaves_no_message_behind` (`tests/editor_main_thread.rs`). They were merged
+  while this record was in review. Listing them here does not permit them: an amendment adds them
+  to the table, or their `unsafe` goes
+  ([#3941](https://github.com/storytold/soundcraft/issues/3941)).
 - No crate has an interface contract yet ([#2564](https://github.com/storytold/soundcraft/issues/2564)).
 - At a listed location, `cargo xtask unsafe-locations` accepts any form of override, where
   decision 3 permits only an outer `allow`. An `expect` or a `warn` (written directly or through
@@ -250,7 +263,7 @@ Known gaps against this record. Each has an issue, linked here:
   `#![allow(unsafe_code)]` in a listed `ffi` file. The
   negative controls above that cover these cases would not fail
   ([#3054](https://github.com/storytold/soundcraft/issues/3054)).
-- `clippy::undocumented_unsafe_blocks` is not enabled. The 9 `unsafe` blocks in the three test
+- `clippy::undocumented_unsafe_blocks` is not enabled. The 9 `unsafe` blocks in three of the test
   helpers in `crates/vst3-host/tests/common/mod.rs` and the two `KillTimer` calls in the Windows
   unit tests have no `// SAFETY:` comment of their own
   ([#2566](https://github.com/storytold/soundcraft/issues/2566)).
