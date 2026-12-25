@@ -407,6 +407,31 @@ mod tests {
         assert!(!why(&silent.to_string_lossy()).contains("the disk is full"), "it has no soundtrack to convert");
     }
 
+    /// Linux counts the bytes that each thread reads.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_silent_movie_is_not_read_whole() {
+        const EXTRA: u32 = 4 << 20;
+        let read_so_far = || -> u64 {
+            let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+            io.lines().find_map(|line| line.strip_prefix("rchar: ")).unwrap().parse().unwrap()
+        };
+        // The same silent movie, followed by data that belongs to neither picture nor sound.
+        let mut bytes = soundcraft_video::synth::h264_mp4(3, 3).unwrap();
+        bytes.extend((EXTRA + 8).to_be_bytes());
+        bytes.extend(b"free");
+        bytes.resize(bytes.len() + EXTRA as usize, 0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("silent.mp4");
+        std::fs::write(&path, bytes).unwrap();
+
+        let before = read_so_far();
+        let movie = crate::io::prepare_movie(&path.to_string_lossy(), 48_000, None).unwrap();
+        let read = read_so_far() - before;
+        assert!(movie.picture.is_ok() && movie.audio.is_err());
+        assert!(read < u64::from(EXTRA), "{read} bytes were read to find no soundtrack");
+    }
+
     /// A movie that is not placed, or whose import is cancelled, leaves no converted file behind.
     #[test]
     fn a_movie_that_is_not_placed_leaves_no_converted_soundtrack() {

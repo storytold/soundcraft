@@ -569,7 +569,13 @@ fn read_movie(path: &str, rate: u32, large: Option<&LargeImport>) -> Result<Movi
     let file = Arc::new(super::open_read(Path::new(path))?);
     let picture = soundcraft_video::Movie::open_source(Arc::clone(&file) as soundcraft_video::SharedSource);
     let name = soundtrack_name(path);
-    let audio = decode_blocks(file, &name, rate, large, true).map(|(info, audio, converted)| DecodedImport {
+    // A movie without a soundtrack says so. The decoder would read all of it into memory to find that out.
+    let decoded = if picture.as_ref().is_ok_and(|m| !m.info().has_audio) {
+        Err(EngineError::Io(format!("{name}: no audio")))
+    } else {
+        decode_blocks(file, &name, rate, large, true)
+    };
+    let audio = decoded.map(|(info, audio, converted)| DecodedImport {
         key: file_key(Path::new(path)),
         rate,
         metadata: metadata(&info, rate),
