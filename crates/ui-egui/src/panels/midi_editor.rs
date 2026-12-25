@@ -1181,12 +1181,14 @@ fn picker(ui: &mut Ui, name: &str, value: &str, menu: impl FnOnce(&mut Ui)) -> f
 }
 
 /// Show `menu` under the selector `resp`, handing focus back to the selector when the menu
-/// closes (by a choice or Escape), so the keyboard stays on the picker.
+/// closes by a key or an assistive technology's choice, so the keyboard stays on the picker. A
+/// mouse click that closes it, on an item or elsewhere, leaves the keyboard to the roll.
 fn picker_menu(resp: &egui::Response, menu: impl FnOnce(&mut Ui)) {
     let id = egui::Popup::default_response_id(resp);
     let was_open = egui::Popup::is_id_open(&resp.ctx, id);
     egui::Popup::menu(resp).show(menu);
-    if was_open && !egui::Popup::is_id_open(&resp.ctx, id) {
+    let clicked = resp.ctx.input(|i| i.pointer.any_click());
+    if was_open && !clicked && !egui::Popup::is_id_open(&resp.ctx, id) {
         resp.request_focus();
     }
 }

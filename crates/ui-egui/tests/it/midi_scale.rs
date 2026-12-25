@@ -94,6 +94,43 @@ fn the_scale_picker_works_from_the_keyboard() {
     assert_eq!(choice(&h), ScaleChoice::Fixed(KeyScale::new(7, Scale::NaturalMinor)));
 }
 
+fn click(h: &mut Harness<'_, SoundApp>, at: Pos2) {
+    h.event(Event::PointerMoved(at));
+    h.run_steps(1);
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    }
+}
+
+/// A menu closed with the mouse, by a click on the roll or by a choice, leaves the keyboard to the
+/// roll: Delete removes the selected notes.
+#[test]
+fn a_picker_menu_closed_with_the_mouse_leaves_the_keyboard_to_the_roll() {
+    let notes = |h: &Harness<'_, SoundApp>| {
+        let clip = h.state().midi.clip.expect("the edited clip");
+        match &h.state().engine.session().find_clip(clip).unwrap().1.content {
+            soundcraft_model::ClipContent::Midi { sequence } => sequence.notes.len(),
+            _ => 0,
+        }
+    };
+    for choose in [false, true] {
+        let mut h = harness();
+        let picker = h.get_by_role_and_label(Role::ComboBox, "Scale").rect().center();
+        click(&mut h, picker);
+        let item = h.get_by_label("Dorian").rect();
+        let keys = h.get_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("Piano keys"))).rect();
+        let roll = Pos2::new(item.right() + 200.0, keys.center().y);
+        click(&mut h, if choose { item.center() } else { roll });
+        assert!(h.query_by_label("Mixolydian").is_none(), "the click closes the menu");
+        assert_eq!(choice(&h) == ScaleChoice::Fixed(KeyScale::new(2, Scale::Dorian)), choose);
+        h.state_mut().midi.selected = vec![0, 1];
+        let before = notes(&h);
+        press(&mut h, Key::Delete);
+        assert_eq!(notes(&h), before - 2, "Delete reaches the roll (chosen from the menu: {choose})");
+    }
+}
+
 /// The pickers sit in the toolbar: at every editor width they are whole, clear of the view switch,
 /// the tools and the other toolbar controls, and a click opens them.
 #[test]
@@ -121,13 +158,7 @@ fn the_pickers_stay_whole_and_clickable_at_every_editor_width() {
             assert!(others.iter().chain(pickers.iter().skip(i + 1)).all(clear), "{width}: picker {i} overlaps another control: {r:?}");
         }
         for (r, item) in pickers.into_iter().zip(["F#", "Dorian"]) {
-            let at = r.center();
-            h.event(Event::PointerMoved(at));
-            h.run_steps(1);
-            for pressed in [true, false] {
-                h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
-                h.run_steps(2);
-            }
+            click(&mut h, r.center());
             assert!(h.query_by_label(item).is_some(), "{width}: a click on the picker opens its menu");
             press(&mut h, Key::Escape);
             assert!(h.query_by_label(item).is_none(), "{width}: and Escape closes it");
