@@ -309,3 +309,133 @@ fn the_browsers_preset_names_start_over_and_take_enter() {
     assert!(h.query_by_label("Softer, preset").is_some() && h.query_by_label("Soft, preset").is_none(), "Enter renames");
     assert_eq!(kick_clips(&h), clips);
 }
+
+/// A name the Plugin Browser can't save or rename to leaves its menu open with the keys in the field, so Delete never
+/// reaches the clips selected behind it, and another name can be typed at once.
+#[test]
+fn a_refused_name_keeps_the_browsers_menu_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_with_a_selected_clip(dir.path());
+    app.run("window.plugin_browser", json!({})).unwrap();
+    app.plugin_browser.side = soundcraft_ui_egui::plugin_browser::Side::All;
+    let mut h = crate::plugin_browser::harness(app);
+    let clips = kick_clips(&h);
+    h.event(egui::Event::Text("trim".into()));
+    h.run_steps(3);
+    h.key_press(Key::ArrowDown);
+    h.run_steps(4);
+    let enter_name = |h: &mut Harness<'_, SoundApp>, field: &str, name: &str| {
+        h.get_by_label(field).click();
+        h.run_steps(3);
+        retype(h, name);
+        h.key_press(Key::Enter);
+        h.run_steps(4);
+    };
+    h.get_by_label("Save current").click();
+    h.run_steps(3);
+    enter_name(&mut h, "Preset name", "Soft");
+    assert!(h.query_by_label("Preset name").is_none(), "a name that is taken closes the menu");
+    // A folder in the preset's place: neither saving nor renaming can use the name.
+    let folder = std::fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap().path();
+    std::fs::create_dir(folder.join("Taken.json")).unwrap();
+
+    h.get_by_label("Save current").click();
+    h.run_steps(3);
+    let refused = |h: &mut Harness<'_, SoundApp>, field: &str| {
+        enter_name(h, field, "Taken");
+        assert!(h.get_by_label(field).is_focused(), "{field} keeps the keys");
+        assert_eq!(h.get_by_label(field).value().as_deref(), Some("Taken"), "{field} keeps the name");
+        h.key_press(Key::Delete);
+        h.run_steps(3);
+        assert_eq!(kick_clips(h), clips, "the selected clips stay");
+    };
+    refused(&mut h, "Preset name");
+    enter_name(&mut h, "Preset name", "Free");
+    assert!(h.query_by_label("Preset name").is_none() && h.query_by_label("Free, preset").is_some());
+
+    h.get_by_label("Soft, preset").click_secondary();
+    h.run_steps(3);
+    refused(&mut h, "New name");
+    enter_name(&mut h, "New name", "Softer");
+    assert!(h.query_by_label("New name").is_none() && h.query_by_label("Softer, preset").is_some());
+}
+
+/// A name given up in a plugin window's Presets menu doesn't come back, not for this plugin and not for the next one
+/// in its slot.
+#[test]
+fn a_plugin_windows_given_up_name_does_not_come_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_with_a_selected_clip(dir.path());
+    let track = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.ui.plugin_windows.push((track, 0));
+    let mut h = crate::plugin_browser::harness(app);
+    let press = |h: &mut Harness<'_, SoundApp>, label: &str| {
+        h.get_by_label(label).click();
+        h.run_steps(3);
+    };
+    let name = |h: &Harness<'_, SoundApp>| h.get_by_label("Preset name").value().unwrap_or_default();
+    press(&mut h, "Presets v");
+    let offered = name(&h);
+    press(&mut h, "Preset name");
+    retype(&mut h, "Given up");
+    assert_eq!(name(&h), "Given up");
+    press(&mut h, "Presets v");
+    assert!(h.query_by_label("Preset name").is_none());
+    press(&mut h, "Presets v");
+    assert_eq!(name(&h), offered);
+
+    press(&mut h, "Preset name");
+    retype(&mut h, "Mine");
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+    h.state_mut().run("mix.insert", json!({"track": "Kick", "slot": 0, "plugin": "eq_7band"})).unwrap();
+    h.run_steps(4);
+    press(&mut h, "Presets v");
+    assert!(name(&h) != "Mine" && name(&h) != offered, "another plugin offers its own: {}", name(&h));
+}
+
+/// Delete pressed while a menu with a name field is open edits the name, also before the field was clicked and after a
+/// click beside the menu's items. With nothing typed there is no name to save or rename to.
+#[test]
+fn an_open_name_menu_has_the_keys_and_wants_a_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_with_a_selected_clip(dir.path());
+    app.run("window.plugin_browser", json!({})).unwrap();
+    app.plugin_browser.side = soundcraft_ui_egui::plugin_browser::Side::All;
+    let mut h = crate::plugin_browser::harness(app);
+    let clips = kick_clips(&h);
+    h.event(egui::Event::Text("trim".into()));
+    h.run_steps(3);
+    h.key_press(Key::ArrowDown);
+    h.run_steps(4);
+    let keys_stay = |h: &mut Harness<'_, SoundApp>, field: &str| {
+        h.key_press(Key::Delete);
+        h.run_steps(3);
+        assert_eq!(kick_clips(h), clips, "{field}: just opened");
+        let below = h.get_by_label(field).rect().center_bottom() + vec2(0.0, 1.5);
+        h.hover_at(below);
+        h.drag_at(below);
+        h.drop_at(below);
+        h.run_steps(3);
+        h.key_press(Key::Delete);
+        h.run_steps(3);
+        assert_eq!(kick_clips(h), clips, "{field}: after a click beside it");
+        for nothing in ["", " . "] {
+            retype(h, nothing);
+            h.key_press(Key::Enter);
+            h.run_steps(4);
+            assert!(h.get_by_label(field).is_focused(), "{field} waits for a name");
+        }
+    };
+    h.get_by_label("Save current").click();
+    h.run_steps(3);
+    keys_stay(&mut h, "Preset name");
+    assert!(h.query_by_label("untitled, preset").is_none());
+    retype(&mut h, "Soft");
+    h.key_press(Key::Enter);
+    h.run_steps(4);
+    h.get_by_label("Soft, preset").click_secondary();
+    h.run_steps(3);
+    keys_stay(&mut h, "New name");
+    assert!(h.query_by_label("Soft, preset").is_some() && h.query_by_label("untitled, preset").is_none());
+}

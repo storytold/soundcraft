@@ -130,15 +130,14 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     if ui.button(label).clicked() {
                         let _ = app.run("mix.insert_bypass", json!({"track": tid.0, "slot": slot}));
                     }
-                    let button = egui::containers::menu::MenuButton::new(crate::localization::text("Presets v"));
-                    let (button, menu) = button.config(crate::widgets::menu_with_a_field()).ui(ui, |ui| {
+                    let presets = crate::widgets::menu_with_a_field(ui, crate::localization::text("Presets v"), |ui| {
                         popups.push((ui.layer_id(), at));
                         preset_menu(app, ui, tid, slot, info, &ins);
                         ui.will_parent_close()
                     });
                     // An item that closed the menu had the focus: it goes back to the menu's button.
-                    if menu.is_some_and(|m| m.inner) {
-                        button.request_focus();
+                    if presets.inner == Some(true) {
+                        presets.response.request_focus();
                     }
                 }
                 if soundcraft_mix::is_third_party(&ins.plugin) {
@@ -684,10 +683,19 @@ pub(crate) fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::
     })
 }
 
+/// The name a preset typed as `typed` gets. Nothing typed is refused: every such preset would be called `untitled`, and
+/// the second would take the first one's place.
+pub(crate) fn preset_name(typed: &str) -> Result<String, String> {
+    if typed.trim().trim_start_matches('.').trim().is_empty() {
+        return Err(crate::localization::text("type a name for it first").to_string());
+    }
+    Ok(soundcraft_engine::io::sanitize_name(typed))
+}
+
 /// Saves a preset under the name that was typed, or as near as a file can have it (`AUX` as `_AUX`), and returns that
 /// name. Saving again under the same name updates the preset; one that got a `_` in front never replaces another's.
 pub(crate) fn save_preset_as(dir: &std::path::Path, typed: &str, body: &serde_json::Value) -> Result<String, String> {
-    let name = soundcraft_engine::io::sanitize_name(typed);
+    let name = preset_name(typed)?;
     if name != soundcraft_engine::io::name_part(typed) && std::fs::symlink_metadata(dir.join(format!("{name}.json"))).is_ok() {
         return Err(crate::localized_format!("{preset} already exists", preset = name));
     }
@@ -770,6 +778,18 @@ fn preset_file_button(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::Tr
     ui.close();
 }
 
+/// The name field of an insert's Presets menu, for the plugin it was typed for.
+#[derive(Clone)]
+struct NameDraft {
+    plugin: &'static str,
+    /// What the menu opens with: the plugin's own suggestion, then the name last saved.
+    offered: String,
+    /// What the field holds while the menu stays open.
+    typed: String,
+    /// The last pass that drew the menu.
+    drawn: (egui::ViewportId, u64),
+}
+
 /// Factory default plus user presets for a plugin insert; user presets need a desktop preset directory.
 fn preset_menu(
     app: &mut SoundApp,
@@ -807,13 +827,17 @@ fn preset_menu(
     }
     ui.separator();
     let key = egui::Id::unique(("preset_name", tid.0, slot));
-    let mut name: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| format!("{} preset", info.name));
+    let draft = ui.ctx().memory(|m| m.data.get_temp::<NameDraft>(key)).filter(|d| d.plugin == info.id);
+    let mut offered = draft.as_ref().map_or_else(|| format!("{} preset", info.name), |d| d.offered.clone());
+    let typed = draft.filter(|d| crate::widgets::drawn_last_pass(ui.ctx(), d.drawn));
+    let mut name = typed.map_or_else(|| offered.clone(), |d| d.typed);
     ui.horizontal(|ui| {
         let field = crate::widgets::named_text_field(
             ui.add(egui::TextEdit::singleline(&mut name).desired_width(140.0)),
             crate::localization::text("Preset name"),
         );
         let enter = crate::widgets::entered(&field);
+        crate::widgets::menu_field_has_keys(&field);
         if ui.button(crate::localization::text("Save")).clicked() || enter {
             let body = json!({"format": "soundcraft-plugin-preset", "plugin": info.id, "params": ins.params});
             let saved = save_preset_as(&dir, &name, &body);
@@ -824,7 +848,7 @@ fn preset_menu(
             if let Ok(clean) = saved {
                 let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": {}, "preset": clean}));
                 // Saving again updates this preset, also when the name typed had to be changed.
-                name = clean;
+                offered = clean;
                 // The open pickers (Browser, Slot panel) list the new preset too.
                 app.plugin_browser.stale = true;
                 ui.close();
@@ -834,7 +858,8 @@ fn preset_menu(
             }
         }
     });
-    ui.ctx().memory_mut(|m| m.data.insert_temp(key, name));
+    let draft = NameDraft { plugin: info.id, offered, typed: name, drawn: crate::widgets::menu_pass(ui.ctx()) };
+    ui.ctx().memory_mut(|m| m.data.insert_temp(key, draft));
 }
 
 #[cfg(test)]
