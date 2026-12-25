@@ -10,7 +10,8 @@ pub(crate) struct ClipFx {
     gain_db: f32,
     sr: f32,
     ch: usize,
-    /// Whether it processed anything since it was made or reset.
+    /// Whether it was set up or processed anything since it was made or reset: a value set up just before a Stop still
+    /// glides, also when nothing was processed.
     played: bool,
     /// Where on the timeline the clip's audio goes on: up to here the modules have heard it. None
     /// after a reset.
@@ -150,6 +151,7 @@ impl ClipFx {
     }
     /// Modules exist only when one of their parameters is set. Returns how many it had to make or drop.
     pub(crate) fn configure<'a>(&mut self, params: impl Iterator<Item = (&'a str, f32)> + Clone) -> usize {
+        self.played = true;
         let had = self.lacks();
         self.gain_db = 0.0;
         let has_eq = params.clone().any(|(k, _)| k.starts_with("eq."));

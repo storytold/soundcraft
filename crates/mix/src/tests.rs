@@ -6125,3 +6125,27 @@ fn a_master_made_inactive_shows_no_level_and_no_gain_reduction() {
     s.track_mut(master).unwrap().inactive = true;
     assert_eq!(shown(&s), (0.0, 0.0));
 }
+
+/// Playback stops within the few milliseconds before a clip with an EQ. When the clip plays next, its EQ is as after any
+/// other Stop: there from the first sample.
+#[test]
+fn a_stop_just_before_a_clip_leaves_its_eq_ready() {
+    let (mut s, t) = session_with_dc(0.5, 9600);
+    s.edit.click = false;
+    let clip = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0];
+    clip.start = 900;
+    let key = format!("clip_fx.{}.eq.output_gain", clip.id.0);
+    s.edit.values.insert(key, -20.0);
+    let heard = |stops: &[i64]| {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let mut out = vec![vec![0.0; 512]; 2];
+        for at in stops {
+            eng.render(&s, *at, 512, &mut out);
+            eng.reset();
+        }
+        eng.render(&s, 900, 512, &mut out);
+        out
+    };
+    // Stopped once while the clip played, and once 388 samples before it.
+    assert_eq!(heard(&[0])[0][0], heard(&[1024])[0][0]);
+}
