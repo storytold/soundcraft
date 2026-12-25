@@ -363,11 +363,28 @@ fn a_run_that_scrolled_beside_a_band_does_not_turn_the_next_one() {
     h.run_steps(1);
     h.hover_at(pos2((a.x + b.x) / 2.0, a.y - 100.0));
     h.run_steps(1);
-    wheel(&h, egui::MouseWheelUnit::Line, vec2(0.0, -1.0));
+    // Up: the view is at its top already, so the next band stays where it is.
+    wheel(&h, egui::MouseWheelUnit::Line, vec2(0.0, 1.0));
     h.run_steps(1);
     h.hover_at(b);
     h.run_steps(1);
+    assert_eq!(band(&h, "Band 2"), b, "the band is still under the pointer");
     wheel(&h, egui::MouseWheelUnit::Line, vec2(0.0, -1.0));
     h.run_steps(2);
     assert_eq!(q_of(&h, "b02_q"), 1.0);
+}
+
+/// One frame of a swipe that only moves sideways doesn't end its turn of the Q.
+#[test]
+fn a_level_frame_in_a_swipe_does_not_stop_the_q() {
+    let mut h = cleanq_with_a_band(0.0);
+    let at = node(&h);
+    h.hover_at(at);
+    h.run_steps(1);
+    for step in 0..60 {
+        wheel(&h, egui::MouseWheelUnit::Point, if step % 17 == 9 { vec2(1.0, 0.0) } else { vec2(0.0, -5.0) });
+        h.run_steps(1);
+    }
+    assert!(q(&h) < 0.75, "five notches: {}", q(&h));
+    assert_eq!(node(&h), at, "the graph stays");
 }

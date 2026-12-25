@@ -452,6 +452,9 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
                 st.wheel_rest = 0.0;
             }
             st.wheel_rest += moved;
+        } else if turned {
+            // A frame of a turning run that only moves sideways doesn't end it.
+            st.wheel = st.wheel.map(|(s, _)| (s, now));
         }
         let notches = st.wheel_rest.trunc();
         st.wheel_rest -= notches;
