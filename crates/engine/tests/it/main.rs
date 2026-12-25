@@ -27,6 +27,7 @@ mod import_midi;
 mod long_renders;
 mod media_catalog;
 mod merge_to_stereo;
+mod midi_key_names;
 mod midi_offset;
 mod midi_quantize_in_clips;
 mod midi_settings_of_copies;

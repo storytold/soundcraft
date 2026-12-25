@@ -253,6 +253,8 @@ fn extract_midi(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         let midi: Vec<Clip> = src.clips().iter().filter(|c| matches!(c.content, ClipContent::Midi { .. })).cloned().collect();
         let nt = s.add_track(TrackKind::Midi, ChannelFormat::Mono, Some(&format!("{} MIDI", src.name)));
+        let key_names = super::key_names::key_names_of_copy(&s.edit, *t, nt);
+        s.edit.flags.extend(key_names);
         if let (Some(i), Some(ni)) = (s.track_index(*t), s.track_index(nt)) {
             let tr = s.tracks.remove(ni);
             s.tracks.insert((i + 1).min(s.tracks.len()), tr);

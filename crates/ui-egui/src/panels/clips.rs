@@ -226,9 +226,7 @@ fn row_galleys(
         _ => (shown, ""),
     };
     let tail = painter.layout_no_wrap(tail.to_owned(), font.clone(), color);
-    let mut job = egui::text::LayoutJob::simple_singleline(head.to_owned(), font, color);
-    job.wrap = egui::text::TextWrapping::truncate_at_width((room - tail.size().x).max(0.0));
-    (painter.layout_job(job), tail)
+    (crate::widgets::elided(painter, head, font, color, room - tail.size().x), tail)
 }
 
 #[cfg(test)]

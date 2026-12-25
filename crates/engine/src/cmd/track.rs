@@ -1107,6 +1107,8 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         out.push(nt.id);
         let midi = midi_settings_of_copy(&s.edit, t, nt.id, 1.0);
         s.edit.values.extend(midi);
+        let key_names = super::key_names::key_names_of_copy(&s.edit, t, nt.id);
+        s.edit.flags.extend(key_names);
         let safe = crate::record_safe::is_on(s, t);
         crate::record_safe::set(s, nt.id, safe);
         // A folder's copy lands after the folder's members: `Engine::execute` restores folder order.
@@ -1690,6 +1692,7 @@ fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     // A track's own markers go with it.
     s.markers.retain(|m| m.track.is_none_or(|t| !tracks.contains(&t)));
+    super::key_names::drop_key_names_without_a_track(s);
     for (bus, replacement) in removed_busses {
         s.busses.retain(|candidate| candidate.id != bus);
         reroute_deleted_bus(s, bus, &replacement);

@@ -9,7 +9,7 @@ use egui::{Align2, Event, EventFilter, Id, Key, Modifiers, Rect, Role, Sense, St
 use serde_json::{Value, json};
 use soundcraft_midi::Note;
 use soundcraft_model::{ClipContent, ClipId};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// The length of a step in ticks: a sixteenth, the grid `midi.step_grid` and `midi.step_set` use by default.
@@ -33,13 +33,15 @@ const LANE_SPACE: f32 = LANE_HEIGHT + 4.0;
 /// low floor tom, closed and open hi-hat, low tom, crash cymbal), so a new pattern is ready to click.
 const DEFAULT_ROWS: [u8; 8] = [36, 38, 39, 41, 42, 45, 46, 49];
 
-/// The row label: the General MIDI percussion name with the note name, or the note name alone.
-/// Names come from `soundcraft_midi`, as in the event list, and are not translated.
-fn row_name(pitch: u8) -> String {
-    match soundcraft_midi::gm_drum_name(pitch) {
-        Some(name) => format!("{name} ({})", soundcraft_midi::note_name(pitch)),
-        None => soundcraft_midi::note_name(pitch),
-    }
+/// The name the track gives the key, or the General MIDI percussion name. Those come from `soundcraft_midi`, as in the
+/// event list, and are not translated.
+fn drum_name(names: &BTreeMap<u8, String>, pitch: u8) -> Option<&str> {
+    names.get(&pitch).map(String::as_str).or_else(|| soundcraft_midi::gm_drum_name(pitch))
+}
+
+/// The row label: the key's name, if it has one, with the note name.
+fn row_name(names: &BTreeMap<u8, String>, pitch: u8) -> String {
+    super::midi_editor::key_label(drum_name(names, pitch), pitch)
 }
 
 /// What a first step says that begins before the clip does.
@@ -70,6 +72,7 @@ struct Grid {
     on: HashMap<(u8, i64), u8>,
     /// The pitches shown, low to high: the default drum rows and every pitch with a step on.
     rows: Vec<u8>,
+    names: BTreeMap<u8, String>,
 }
 
 fn cell_id(pitch: u8, step: i64) -> Id {
@@ -100,6 +103,8 @@ fn read_grid(app: &mut SoundApp, clip: u64) -> Result<Grid, String> {
     let mut rows: Vec<u8> = DEFAULT_ROWS.iter().copied().chain(on.keys().map(|k| k.0)).collect();
     rows.sort_unstable();
     rows.dedup();
+    let s = app.engine.session();
+    let names = s.find_clip(ClipId(clip)).map(|(track, _)| soundcraft_engine::cmd::midi_key_names(&s.edit, track)).unwrap_or_default();
     let number = |key: &str| g[key].as_i64().unwrap_or(0);
     Ok(Grid {
         clip,
@@ -109,6 +114,7 @@ fn read_grid(app: &mut SoundApp, clip: u64) -> Result<Grid, String> {
         beat_step: number("bar_step").rem_euclid(BEAT),
         on,
         rows,
+        names,
     })
 }
 
@@ -151,7 +157,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
             return;
         }
     };
-    let (steps, on, rows) = (g.steps, &g.on, &g.rows);
+    let (steps, on, rows, names) = (g.steps, &g.on, &g.rows, &g.names);
     let (cursor_key, page_key, want_key) = (Id::unique("step_grid_cursor"), Id::unique("step_grid_page"), Id::unique("step_grid_want_focus"));
     let pages = (steps + PAGE - 1) / PAGE;
     let saved = ctx.data(|d| d.get_temp::<Cursor>(cursor_key));
@@ -237,8 +243,12 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
             let (area, _) = ui.allocate_exact_size(vec2(width, (CELL + GAP) * rows.len() as f32 + MARGIN * 2.0), Sense::hover());
             for (r, &pitch) in rows.iter().enumerate() {
                 let y = area.min.y + MARGIN + (CELL + GAP) * r as f32;
-                let name = row_name(pitch);
-                ui.painter().text(pos2(area.min.x + MARGIN + NAME_WIDTH - 8.0, y + CELL / 2.0), Align2::RIGHT_CENTER, &name, regular(12.0), t.text);
+                let name = row_name(names, pitch);
+                // A long name is cut, not its note.
+                let (own, right) = (drum_name(names, pitch).unwrap_or_default(), pos2(area.min.x + MARGIN + NAME_WIDTH - 8.0, y + CELL / 2.0));
+                let note = ui.painter().text(right, Align2::RIGHT_CENTER, name.strip_prefix(own).unwrap_or(&name), regular(12.0), t.text);
+                let own = crate::widgets::elided(ui.painter(), own, regular(12.0), t.text, note.min.x - area.min.x - MARGIN);
+                ui.painter().galley(Align2::RIGHT_CENTER.anchor_size(note.left_center(), own.size()).min, own, t.text);
                 for i in 0..count {
                     let step = first_step + i;
                     let rect = Rect::from_min_size(pos2(area.min.x + x_of(i), y), vec2(CELL, CELL));
@@ -310,7 +320,20 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
         velocity_lane(
             app,
             ui,
-            &Lane { clip: clip.0, pitch: cursor.pitch, first_step, count, now, width, x: &x_of, origin: g.origin, steps, cut, odd_beat: &odd_beat },
+            &Lane {
+                clip: clip.0,
+                pitch: cursor.pitch,
+                name: &row_name(names, cursor.pitch),
+                first_step,
+                count,
+                now,
+                width,
+                x: &x_of,
+                origin: g.origin,
+                steps,
+                cut,
+                odd_beat: &odd_beat,
+            },
             on,
             &t,
         );
@@ -388,6 +411,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
 struct Lane<'a> {
     clip: u64,
     pitch: u8,
+    name: &'a str,
     first_step: i64,
     count: i64,
     now: Option<i64>,
@@ -563,11 +587,10 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
             app.engine.end_merge();
         }
     }
-    resp.widget_info(|| WidgetInfo::labeled(Role::Group, true, crate::localized_format!("Velocity, {row}", row = row_name(l.pitch))));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Group, true, crate::localized_format!("Velocity, {row}", row = l.name)));
 
     // A long row name wraps in the names' column instead of running out of it.
-    let name = row_name(l.pitch);
-    let label = ui.painter().layout(crate::localized_format!("Velocity, {row}", row = name), regular(12.0), t.text, NAME_WIDTH - 8.0);
+    let label = ui.painter().layout(crate::localized_format!("Velocity, {row}", row = l.name), regular(12.0), t.text, NAME_WIDTH - 8.0);
     ui.painter().galley(pos2(first_x - 8.0 - label.size().x, area.center().y - label.size().y / 2.0), label, t.text);
     for i in 0..l.count {
         let step = l.first_step + i;
@@ -580,7 +603,7 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut egui::Ui, l: &Lane, on: &HashMap<(
             ui.painter().rect_filled(bar_rect, 2.0, t.mode_on);
             ui.painter().rect_stroke(bar_rect, 2.0, Stroke::new(1.0, t.text), StrokeKind::Inside);
             let bar = ui.interact(col, lane_id.with(step), Sense::hover());
-            let label = crate::localized_format!("{row}, step {step} velocity", row = name, step = step + 1);
+            let label = crate::localized_format!("{row}, step {step} velocity", row = l.name, step = step + 1);
             bar.widget_info(|| {
                 let mut info = WidgetInfo::labeled(Role::Meter, true, label.clone());
                 info.value = Some(f64::from(v));

@@ -24,6 +24,7 @@ mod file;
 mod health;
 pub(crate) mod impulse;
 mod instrument;
+mod key_names;
 mod midi;
 pub(crate) mod midi_clipboard;
 mod midi_overlaps;
@@ -93,6 +94,7 @@ pub(crate) use clap::leave_out_system_plugin_folders;
 pub use clip_more::is_looped;
 pub use event_more::{BEAT_ANALYSIS_MAX_MINUTES, MIDI_OFFSET_SECONDS};
 pub use file::bounce_job;
+pub use key_names::midi_key_names;
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
 pub use midi::{
@@ -196,6 +198,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(midi_clipboard::specs());
         v.extend(midi_overlaps::specs());
         v.extend(midi_set::specs());
+        v.extend(key_names::specs());
         v.extend(steps::specs());
         v.extend(view_more::specs());
         v.extend(track_more::specs());
