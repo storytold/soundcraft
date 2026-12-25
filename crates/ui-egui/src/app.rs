@@ -3,8 +3,8 @@ use super::state::MainWindow;
 use super::{
     ControlRequest, Engine, Gesture, HashMap, HashSet, MeterDisplay, OutputTrouble, Player, Range, Receiver, Samples, SoundApp, TrackId,
     TransportRequest, Trouble, UiState, Value, VecDeque, aaf_import, bounce, dialogs, edit_window, extra_windows, fonts, import, json, menus,
-    midi_editor, mix_window, opening, ops_windows, palette, panels, preferences, recovery, sampler_window, score_editor, shortcuts, theme,
-    updates_ui, video_track, video_window, windows,
+    midi_editor, mix_window, opening, ops_windows, palette, panels, plugin_crash, preferences, recovery, sampler_window, score_editor, shortcuts,
+    theme, updates_ui, video_track, video_window, windows,
 };
 
 mod audio;
@@ -16,6 +16,8 @@ mod midi;
 mod playback;
 mod plugins;
 
+pub(crate) use audio::SignalWatch;
+pub(crate) use midi::MidiPreview;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 pub(crate) use plugins::LinkEchoes;
@@ -50,21 +52,29 @@ impl SoundApp {
             punch: None,
             selection_cued: false,
             record_selection: None,
+            punch_reached: false,
             recorder_failed: false,
             stop_note: Vec::new(),
             output_wait_said: false,
             presses_after_panels: Vec::new(),
             before_first_frame: true,
+            signal: Default::default(),
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
             midi_take_lost: 0,
+            midi_preview: Default::default(),
             midi_take_inputs: Vec::new(),
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
+            take_unread: false,
+            take_notice: None,
+            take_just_ended: false,
+            take_unsaved: false,
             ui: UiState::default(),
             document_command_status: None,
+            save_note: None,
             audio_health_report: None,
             services,
             native_menu_bar: false,
@@ -73,6 +83,8 @@ impl SoundApp {
             autosaver: None,
             autosaved_rev: 0,
             leftovers: Vec::new(),
+            plugin_crash_notices: Vec::new(),
+            open_after_crash_notice: Vec::new(),
             panic_rev: 0,
             preset_dir: None,
             last_autosave: None,
@@ -94,6 +106,7 @@ impl SoundApp {
             palette: palette::PaletteState::default(),
             preferences: preferences::PreferencesState::default(),
             focus_mix: false,
+            text_focused_in_other_window: false,
             video_window: video_window::SeparateState::default(),
             pending_send_pre_fader: HashMap::new(),
             song_start_warning_doc: None,
@@ -172,6 +185,7 @@ impl SoundApp {
             last_write_at: i64::MIN,
             write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
+            replaced_states: Default::default(),
             editor_states_unread: Vec::new(),
             linked_echoes: LinkEchoes::default(),
             panel_corrections: std::collections::HashSet::new(),
@@ -355,6 +369,7 @@ impl SoundApp {
             self.theme_applied = Some(want);
         }
         crate::menus::dynamic::follow_scans(self, ctx);
+        crate::plugin_browser::follow_scan(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
         // A multi-pass frame runs this logic once per pass; bounce slices and background-import
@@ -379,18 +394,12 @@ impl SoundApp {
         }
         self.watch_output();
         self.watch_input();
+        self.watch_signal();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
         // A state given again unchanged moves only the generations, which the player must have too.
         if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
-            self.last_rev = self.engine.revision;
-            self.last_gen_count = self.engine.state_generation_count();
-            // Auditions that changed with the session (an insert moved while auditioned) go in the
-            // same message, so playback never pairs the new session with the old slots.
-            let auditions = self.audition_changes();
-            if let Some(p) = &self.player {
-                p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
-            }
+            self.update_player_session();
         }
         // After the player has the session as it is now: the plugin states a late output takes
         // over are read from the player's instances and stored by track and slot, so they must
@@ -410,6 +419,7 @@ impl SoundApp {
         self.write_automation();
         self.autosave();
         self.service_midi(self.uptime);
+        self.update_midi_preview();
         // Not while the output device's answer is outstanding: the input opens on this thread,
         // through the audio system that has not answered, and would hold the window up as the
         // output did (#2222). It opens on the first frame after the output is settled.
@@ -592,13 +602,14 @@ impl SoundApp {
         if self.ui.mix_separate {
             mix_window::show_separate(self, &ctx);
         }
-        let window_open = self.dialogs.open.is_some() || self.ui.show_preferences;
+        let window_open = self.dialogs.open.is_some() || self.ui.show_preferences || !self.plugin_crash_notices.is_empty();
         panels::floating(self, &ctx);
         windows::show(self, &ctx);
         preferences::show(self, &ctx);
         video_window::show(self, &ctx);
         ops_windows::show(self, &ctx);
         extra_windows::show(self, &ctx);
+        plugin_crash::show(self, &ctx);
         recovery::show(self, &ctx);
         score_editor::show(self, &ctx);
         palette::show(self, ui);

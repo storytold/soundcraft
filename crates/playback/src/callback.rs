@@ -6,7 +6,7 @@ use super::{
 #[cfg(test)]
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
 use soundcraft_dsp::offline::LiveKernel;
-use soundcraft_mix::{LiveMidi, Parts, PartsMaker, midi_port_bit, midi_thru};
+use soundcraft_mix::{LiveMidi, Parts, PartsMaker, main_first_channel, midi_port_bit, midi_thru};
 use soundcraft_model::TrackKind;
 use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
 
@@ -156,6 +156,8 @@ pub(crate) struct Publication {
     pub(crate) left_retired: Vec<Box<dyn Plugin>>,
     /// What the audio thread would otherwise make itself; back here when the engine has no room for it.
     parts: Option<Parts>,
+    /// The engine for a session at another sample rate.
+    mix: Option<MixEngine>,
     /// The parts it took, with what they replaced.
     synced_parts: Vec<Parts>,
     /// Empty meters for the new tracks, for `unsent` and for the snapshot the UI reads.
@@ -172,7 +174,7 @@ impl Publication {
         auditions: Option<Auditions>,
         ahead: Ahead,
     ) -> Self {
-        let (parts, meters, slots) = ahead;
+        let Ahead { parts, mix, meters, slots } = ahead;
         Self {
             session: Some(session),
             instances,
@@ -189,20 +191,28 @@ impl Publication {
             left_retired: Vec::with_capacity(slots),
             synced_parts: soundcraft_mix::offers(),
             parts,
+            mix,
             meters,
         }
     }
 }
 
-/// Parts, meters of the new tracks, and how many plugins can go.
-type Ahead = (Option<Parts>, [HashMap<TrackId, StripMeter>; 2], usize);
+/// What is made ahead for the audio thread.
+struct Ahead {
+    parts: Option<Parts>,
+    mix: Option<MixEngine>,
+    /// Of the new tracks.
+    meters: [HashMap<TrackId, StripMeter>; 2],
+    /// How many plugins can go.
+    slots: usize,
+}
 
 /// Empty meters for the tracks of `s` that are not in `known`, in maps with room for every track.
 fn new_meters(s: &Session, known: &HashSet<TrackId>, maker: &PartsMaker) -> [HashMap<TrackId, StripMeter>; 2] {
     let new = || s.tracks.iter().filter(|t| !known.contains(&t.id));
     [(); 2].map(|()| {
         let mut meters = HashMap::with_capacity(if new().next().is_some() { s.tracks.len().saturating_mul(2) } else { 0 });
-        meters.extend(new().map(|t| (t.id, StripMeter { peaks: vec![0.0; maker.channels(t.id)], ..Default::default() })));
+        meters.extend(new().map(|t| (t.id, StripMeter::with_channels(maker.channels(t.id)))));
         meters
     })
 }
@@ -314,6 +324,9 @@ pub(crate) struct AudioState {
     pending_publication: Option<Arc<PublicationSlot>>,
     /// The last installed publication also returns retirements from the one final sync.
     sync_publication: Option<Arc<PublicationSlot>>,
+    /// Engines for another sample rate that no publication brought along.
+    #[cfg(test)]
+    pub(crate) engines_made_here: usize,
     /// A loss reported before a publication stalled audition-queue reading.
     deferred_audition_loss: bool,
     #[cfg(test)]
@@ -366,6 +379,8 @@ impl AudioState {
             old_sessions: None,
             pending_publication: None,
             sync_publication: None,
+            #[cfg(test)]
+            engines_made_here: 0,
             deferred_audition_loss: false,
             #[cfg(test)]
             before_publication_sync: None,
@@ -615,11 +630,20 @@ impl AudioState {
         // If a plugin panics during sync, unwinding leaves these resources with the slot.
         publication.old_session = Some(std::mem::replace(&mut self.session, session));
         if rate_changed {
-            publication.old_mix = Some(std::mem::replace(&mut self.mix, new_engine(self.session.sample_rate.as_f64() as f32)));
+            let mix = publication.mix.take().unwrap_or_else(|| {
+                #[cfg(test)]
+                {
+                    self.engines_made_here += 1;
+                }
+                new_engine(self.session.sample_rate.as_f64() as f32)
+            });
+            publication.old_mix = Some(std::mem::replace(&mut self.mix, mix));
             if let Some(old) = &mut publication.old_mix {
+                self.mix.set_hardware_channels(old.hardware_channels());
                 self.mix.set_auditions(old.auditions());
                 self.mix.audition.append(&mut old.audition);
                 self.mix.audition_lost = old.audition_lost;
+                std::mem::swap(&mut self.mix.input, &mut old.input);
             }
             self.mix.midi_ports = self.midi.as_ref().map(|f| Arc::clone(f.ports()));
             self.drop_waiting();
@@ -635,7 +659,11 @@ impl AudioState {
         let nch = main_channels(&self.session);
         if self.pending.len() != nch || layout_changed {
             publication.old_pending = Some(std::mem::replace(&mut self.pending, vec![vec![0.0; BLOCK]; nch]));
-            publication.old_line = Some(std::mem::replace(&mut self.line, line::Line::new(nch)));
+            let line = self.new_line(nch);
+            publication.old_line = Some(std::mem::replace(&mut self.line, line));
+            self.drop_waiting();
+        } else if publication.old_session.as_ref().is_some_and(|old| old.outputs != self.session.outputs) {
+            // What waits was rendered for the old channels.
             self.drop_waiting();
         }
         self.fold = fold_gains(&self.session);
@@ -1014,9 +1042,22 @@ impl AudioState {
     /// Add the first `n` frames of `pending` to those that wait, in place of those played.
     fn queue(&mut self, n: usize) {
         let played = (self.read as usize).min(self.pending_len);
-        self.line.push(&self.pending, n, self.pending_len, played);
+        self.line.push(self.pending.iter().chain(self.mix.hardware_output()), n, self.pending_len, played);
         self.read -= played as f64;
         self.pending_len = self.pending_len - played + n;
+    }
+
+    /// An empty line for a main mix of `main` channels and, behind them, the device's channels as the
+    /// output paths play on them.
+    fn new_line(&self, main: usize) -> line::Line {
+        line::Line::new(main + self.mix.hardware_output().len())
+    }
+
+    /// Tell the mix how many output channels the device has, before it plays or when it changes.
+    pub(crate) fn set_hardware_channels(&mut self, channels: usize) {
+        self.mix.set_hardware_channels(channels);
+        self.line = self.new_line(self.pending.len());
+        self.drop_waiting();
     }
 
     /// Let go of what was rendered and not played: the render goes on from the playhead.
@@ -1083,6 +1124,7 @@ impl AudioState {
             for c in &mut self.pending {
                 c.iter_mut().for_each(|x| *x = 0.0);
             }
+            self.mix.clear_hardware_output(BLOCK);
             self.queue(BLOCK);
             return;
         }
@@ -1292,6 +1334,7 @@ impl AudioState {
             }
             return;
         }
+        let first = main_first_channel(&self.session, channels);
         if !midi_live {
             self.drop_midi();
         }
@@ -1302,7 +1345,9 @@ impl AudioState {
                 self.line.aim(self.read, step, ahead);
                 self.read += step;
             }
-            write_frame(frame, channels, self.pending.len(), sounding, &self.fold, |c| self.line.sample(c));
+            // The output paths' channels wait behind the main mix's in the same line.
+            let nch = self.pending.len();
+            write_frame(frame, first..channels, nch, sounding, &self.fold, |c| self.line.sample(c), |c| self.line.sample(nch + c));
         }
         if self.playing {
             self.move_playhead();
@@ -1539,34 +1584,51 @@ impl TakeWriter<'_> {
     }
 }
 
-/// Write one device frame from `nch` rendered channels: fold surround to stereo (a mono device
-/// averages the two sides), or copy the channels straight through. `sample(c)` is channel `c`.
-fn write_frame(frame: &mut [f32], channels: usize, nch: usize, sounding: bool, fold: &[(f32, f32)], sample: impl Fn(usize) -> f32) {
-    if channels < nch {
+/// Write one device frame from `nch` rendered main-mix channels placed from device channel
+/// `main_range.start`: fold surround to stereo when `main_range` is narrower (a mono device
+/// averages the two sides), or copy the channels straight through. `sample(c)` is main channel
+/// `c`; `physical(c)`, the named output paths' signal on device channel `c`, is added to every
+/// channel.
+fn write_frame(
+    frame: &mut [f32],
+    main_range: std::ops::Range<usize>,
+    nch: usize,
+    sounding: bool,
+    fold: &[(f32, f32)],
+    sample: impl Fn(usize) -> f32,
+    physical: impl Fn(usize) -> f32,
+) {
+    if !sounding {
+        frame.fill(0.0);
+        return;
+    }
+    let first = main_range.start;
+    let channels = main_range.len();
+    if channels > 0 && channels < nch {
         // Fold surround to stereo first; a mono device averages the two sides.
         let (mut l, mut r) = (0.0f32, 0.0f32);
-        if sounding {
-            if nch == 2 {
-                (l, r) = (sample(0), sample(1));
-            } else {
-                for (c, (gl, gr)) in fold.iter().enumerate().take(nch) {
-                    let v = sample(c);
-                    l += v * gl;
-                    r += v * gr;
-                }
+        if nch == 2 {
+            (l, r) = (sample(0), sample(1));
+        } else {
+            for (c, (gl, gr)) in fold.iter().enumerate().take(nch) {
+                let v = sample(c);
+                l += v * gl;
+                r += v * gr;
             }
         }
         for (c, o) in frame.iter_mut().enumerate() {
-            *o = match c {
-                0 if channels == 1 => out_sample(0.5 * l + 0.5 * r),
-                0 => out_sample(l),
-                1 => out_sample(r),
+            let main = match c.checked_sub(first) {
+                Some(0) if channels == 1 => 0.5 * l + 0.5 * r,
+                Some(0) => l,
+                Some(1) => r,
                 _ => 0.0,
             };
+            *o = out_sample(main + physical(c));
         }
     } else {
         for (c, o) in frame.iter_mut().enumerate() {
-            *o = if c < nch.max(1) && sounding { out_sample(sample(c)) } else { 0.0 };
+            let main = c.checked_sub(first).filter(|&index| channels > 0 && index < nch).map_or(0.0, &sample);
+            *o = out_sample(main + physical(c));
         }
     }
 }
@@ -1787,8 +1849,17 @@ impl Side {
 
     /// Every live instance's state, and the slots whose instance failed to give one.
     pub(crate) fn capture_states_checked(&mut self) -> (PluginStates, Vec<(TrackId, usize)>) {
+        self.read_states(|_| true)
+    }
+
+    /// As [`Self::capture_states_checked`], of the instances in `slots`.
+    pub(crate) fn capture_states_of_checked(&mut self, slots: &[(TrackId, usize)]) -> (PluginStates, Vec<(TrackId, usize)>) {
+        self.read_states(|k| slots.contains(k))
+    }
+
+    fn read_states(&mut self, wanted: impl Fn(&(TrackId, usize)) -> bool) -> (PluginStates, Vec<(TrackId, usize)>) {
         let (mut read, mut failed) = (Vec::new(), Vec::new());
-        for (&(t, slot), r) in self.states.iter_mut().filter(|(k, _)| !self.refused.contains(*k)) {
+        for (&(t, slot), r) in self.states.iter_mut().filter(|(k, _)| !self.refused.contains(*k) && wanted(k)) {
             match r.save_state() {
                 Some(data) => read.push((t, slot, data)),
                 None => failed.push((t, slot)),
@@ -1860,11 +1931,7 @@ impl Side {
     }
 
     pub(crate) fn capture_states_of(&mut self, slots: &[(TrackId, usize)]) -> PluginStates {
-        self.states
-            .iter_mut()
-            .filter(|(k, _)| !self.refused.contains(*k) && slots.contains(k))
-            .filter_map(|(&(t, slot), r)| Some((t, slot, r.save_state()?)))
-            .collect()
+        self.capture_states_of_checked(slots).0
     }
 
     /// A plugin that marks its state changed while it loads or restores it hasn't changed.
@@ -2004,9 +2071,20 @@ impl Side {
         }
         self.may_retire = self.may_retire.max(self.maker.plugins()).saturating_add(plan.instances.len());
         let replaceable = plan.handles.is_empty() && plan.rate == self.rate;
-        let ahead = (parts, new_meters(&session, &self.tracks, maker.as_ref().unwrap_or(&self.maker)), self.may_retire);
+        let ahead = Ahead {
+            parts,
+            mix: ((plan.rate - self.rate).abs() > 0.5).then(|| {
+                let mut mix = new_engine(plan.rate);
+                mix.fit_main(&session);
+                mix
+            }),
+            meters: new_meters(&session, &self.tracks, maker.as_ref().unwrap_or(&self.maker)),
+            slots: self.may_retire,
+        };
         let slot = Publication::new(session, std::mem::take(&mut plan.instances), std::mem::take(&mut plan.failed), gone, auditions, ahead);
         let slot = Arc::new(Mutex::new(slot));
+        // On macOS a lock takes its memory when it is first taken: here, not on the audio thread.
+        drop(slot.lock());
         if tx.send(Cmd::Publish(Arc::clone(&slot))).is_err() {
             drop(plan);
             drop(slot);
@@ -2044,7 +2122,7 @@ impl Side {
         let made = made.unwrap_or_else(|| maker.clone());
         let gone = had.difference(tracks).copied().collect();
         let may_retire = self.may_retire.max(self.maker.plugins());
-        let ahead = (parts, new_meters(session, had, &made), may_retire);
+        let ahead = Ahead { parts, mix: None, meters: new_meters(session, had, &made), slots: may_retire };
         let mut next = Publication::new(Arc::clone(session), Vec::new(), Vec::new(), gone, auditions, ahead);
         // What it replaces is dropped here, once the slot is free again.
         let Some(mut pending) = lock_if_free(&slot).filter(|p| same(p)) else { return false };
