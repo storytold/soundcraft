@@ -2,7 +2,7 @@
 use egui::vec2;
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
-use soundcraft_ui_egui::{Services, SoundApp, dialogs::Dialog};
+use soundcraft_ui_egui::{Services, SoundApp, dialogs::Dialog, menus};
 
 #[test]
 fn saving_over_another_session_takes_the_replace_button() {
@@ -64,6 +64,7 @@ fn exporting_over_a_file_takes_the_replace_button() {
         ("file.print_score", "Take"),
         ("file.export_clip_groups", "Take.scgrp"),
         ("track.save_preset", "Take"),
+        ("file.export_selected_tracks_as_session", "Take.scraft"),
     ] {
         for (typed, written) in [("Take", written), ("Take.out", "Take.out")] {
             let file = dir.join(written);
@@ -89,5 +90,35 @@ fn exporting_over_a_file_takes_the_replace_button() {
             std::fs::remove_file(&file).unwrap();
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The menu item asks where to save the text and writes it there. A command without a path still answers with the text.
+#[test]
+fn session_info_as_text_from_the_menu_asks_where_to_save() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-ui-session-info-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let answer = app.run("file.export_session_text", json!({})).unwrap();
+    assert!(app.dialogs.open.is_none(), "a command opens no prompt");
+    menus::invoke_menu(&mut app, "file.export_session_text", "File > Export > Session Info as Text...");
+    let Some(Dialog::PathPrompt { path, .. }) = &mut app.dialogs.open else { panic!("no save prompt: {:?}", app.dialogs.open) };
+    let file = dir.join(std::path::Path::new(path.as_str()).file_name().unwrap());
+    assert_eq!(file.extension().unwrap(), "txt");
+    *path = file.to_string_lossy().into();
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(h.state().dialogs.open.is_none(), "{}", h.state().ui.status);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), answer["text"].as_str().unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }

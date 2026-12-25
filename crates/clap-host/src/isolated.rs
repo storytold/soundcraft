@@ -261,24 +261,25 @@ fn read_cache(path: &Path) -> HashMap<PathBuf, CacheEntry> {
     }
 }
 
-/// Written to a temporary file and renamed over the old one, so a crash mid-write can't leave a
-/// half file behind.
+/// Replaced as a whole, so neither a crash nor a second app process writing it can leave a half file behind.
 fn write_cache(path: &Path, entries: Vec<CacheEntry>) {
+    // The entry's key holds the path, and `from_cache` puts it back: as JSON text, one path that is not
+    // valid Unicode would fail the whole file.
+    let entries = entries.into_iter().map(|e| CacheEntry { outcome: e.outcome.for_bundle(Path::new("")), ..e }).collect();
     let text = match serde_json::to_string(&CacheFile { version: CACHE_VERSION, entries }) {
         Ok(t) => t,
         Err(e) => return log::warn!("cannot save the CLAP scan cache: {e}"),
     };
-    // A temporary file of this write's own: two app processes writing the cache at once must not
-    // share one, or one could rename the other's half-written file into place.
-    static WRITES: AtomicUsize = AtomicUsize::new(0);
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
-    let tmp = PathBuf::from(tmp);
-    let written =
-        path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&tmp, text)).and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+        craft_atomic::atomic_write(path, text.as_bytes()).or_else(|e| {
+            // The cache can be made again: a file this account can't write (one left by a run with another account) is
+            // replaced, not kept for good. A folder that can't be written fails the removal too, and keeps its error.
+            if e.kind() != std::io::ErrorKind::PermissionDenied || std::fs::remove_file(path).is_err() {
+                return Err(e);
+            }
+            craft_atomic::atomic_write(path, text.as_bytes())
+        })
+    });
     if let Err(e) = written {
         log::warn!("cannot save the CLAP scan cache {}: {e}", path.display());
     }
@@ -1075,19 +1076,61 @@ mod tests {
         0
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
-    fn a_path_that_is_not_unicode_survives_the_cache() {
-        use std::os::unix::ffi::OsStringExt;
-        let odd = PathBuf::from(std::ffi::OsString::from_vec(b"/plugins/\xff\xfe/Odd.clap".to_vec()));
+    fn a_plugin_at_a_path_that_is_not_unicode_survives_the_cache() {
+        #[cfg(unix)]
+        let odd = PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(b"/plugins/\xff\xfe/Odd.clap".to_vec()));
+        #[cfg(windows)]
+        let odd = PathBuf::from(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0x43, 0x3a, 0x5c, 0xd800]));
+        let plain = PathBuf::from("Plain.clap");
+        let stamp = Stamp { size: 1, modified_ns: 2 };
+        let entry = |p: &PathBuf| CacheEntry { path: NativePath(p.clone()), stamp, outcome: Outcome::Found(vec![descriptor("id", p)]) };
         let d = std::env::temp_dir().join(format!("soundcraft-clap-oddpath-{}", std::process::id()));
         let file = d.join("scan.json");
-        write_cache(
-            &file,
-            vec![CacheEntry { path: NativePath(odd.clone()), stamp: Stamp { size: 1, modified_ns: 2 }, outcome: Outcome::Found(Vec::new()) }],
-        );
-        let back = read_cache(&file);
-        assert!(back.contains_key(&odd), "cached paths: {:?}", back.keys().collect::<Vec<_>>());
+        write_cache(&file, vec![entry(&odd), entry(&plain)]);
+        let bundles = [odd, plain];
+        let (hits, todo) = from_cache(&bundles, &read_cache(&file), &[Some(stamp); 2]);
+        assert!(todo.is_empty(), "not cached: {todo:?}");
+        for (hit, bundle) in hits.iter().zip(&bundles) {
+            assert!(matches!(hit, Some(Outcome::Found(ds)) if ds == &[descriptor("id", bundle)]), "{hit:?}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A virus scanner or a backup can hold the cache for a moment, and Windows refuses to replace a held file.
+    #[cfg(windows)]
+    #[test]
+    fn a_cache_another_program_holds_for_a_moment_is_still_saved() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let d = std::env::temp_dir().join(format!("soundcraft-clap-heldcache-{}", std::process::id()));
+        let file = d.join("scan.json");
+        write_cache(&file, Vec::new());
+        let held = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&file).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(held);
+        });
+        let entry = CacheEntry { path: NativePath("a.clap".into()), stamp: Stamp { size: 1, modified_ns: 2 }, outcome: Outcome::Found(Vec::new()) };
+        write_cache(&file, vec![entry]);
+        release.join().unwrap();
+        assert_eq!(read_cache(&file).len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A cache this account can't write (left by a run with another account) is replaced, as a plain rename did.
+    #[test]
+    fn a_cache_that_is_read_only_is_replaced() {
+        let d = std::env::temp_dir().join(format!("soundcraft-clap-readonlycache-{}", std::process::id()));
+        let file = d.join("scan.json");
+        write_cache(&file, Vec::new());
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).unwrap();
+        let entry = CacheEntry { path: NativePath("a.clap".into()), stamp: Stamp { size: 1, modified_ns: 2 }, outcome: Outcome::Found(Vec::new()) };
+        write_cache(&file, vec![entry]);
+        assert_eq!(read_cache(&file).len(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 

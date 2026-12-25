@@ -1,0 +1,210 @@
+//! Preset files of hosted plugins (`mix.plugin_presets`, `mix.load_plugin_preset`): VST3's `.vstpreset` and Audio
+//! Units' `.aupreset`. A file names its plugin, so a list goes by what the files say, not by how folders are named.
+use super::mix::{PluginSlot, linked_plugin_tracks, plugin_mut, plugin_ref, plugin_slot_index, track_plugin_slot};
+use super::plugin_params::pagination;
+use super::{CommandSpec, bad, has_selection, str_param};
+use crate::{Engine, EngineError, Result, cmd, file_access, io};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+const LIST: &str = "mix.plugin_presets";
+const LOAD: &str = "mix.load_plugin_preset";
+const MAX_PRESET_BYTES: usize = 64 << 20;
+const MAX_ENTRIES: usize = 50_000;
+const MAX_SKIPPED: usize = 100;
+/// How much of all the files together one list reads.
+const MAX_LIST_BYTES: usize = 256 << 20;
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        cmd!(
+            query "mix.plugin_presets",
+            "List Plugin Presets",
+            [],
+            None,
+            "{track?, slot: 0..9 | a..j | \"instrument\", folder?: look here instead of the standard preset folders, filter?: part of the path, offset?: 0, limit?: 200 (1..1000)} → {plugin, total, offset, limit, next_offset (null on the last page), presets: [{name, path}], folders: [searched], skipped: [{path, reason}]: the first 100 folders and files not looked at, skipped_total, truncated: true when there was too much to look at all of it}. The preset files (.vstpreset for VST3, .aupreset for Audio Units) made for the plugin in the slot. Looks up to eight folders down and follows no links to folders. Under automation roots a standard folder outside the read roots is skipped, and such a `folder` is an error. CLAP and built-in plugins have no preset files here.",
+            has_selection,
+            list
+        ),
+        cmd!(
+            "mix.load_plugin_preset",
+            "Load Plugin Preset",
+            [],
+            None,
+            "{track?, slot: 0..9 | a..j | \"instrument\", path: a .vstpreset or .aupreset file} → {track, slot, plugin, preset, linked: [tracks whose linked insert took it too], skipped: linked tracks with another plugin there}. Replaces all the plugin's settings with the file's. The plugin is loaded once to try the preset, which can take seconds for a large one. A preset of another plugin, one the plugin refuses, or a plugin that can't be loaded is an error and changes nothing.",
+            has_selection,
+            load
+        ),
+    ]
+}
+
+#[derive(Clone, Copy)]
+enum Format {
+    Vst3,
+    Au,
+}
+
+impl Format {
+    fn of(plugin: &str) -> std::result::Result<Self, String> {
+        if plugin.starts_with(soundcraft_vst3_host::ID_PREFIX) {
+            Ok(Self::Vst3)
+        } else if plugin.starts_with(soundcraft_au_host::ID_PREFIX) {
+            if cfg!(target_os = "macos") { Ok(Self::Au) } else { Err(format!("Audio Units need macOS (`{plugin}`)")) }
+        } else if plugin.starts_with(soundcraft_clap_host::ID_PREFIX) {
+            Err(format!("presets of CLAP plugins aren't supported yet (`{plugin}`)"))
+        } else {
+            Err(format!("`{plugin}` is built in and has no preset files: set its values with mix.insert_params"))
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Vst3 => "vstpreset",
+            Self::Au => "aupreset",
+        }
+    }
+
+    /// How much of a file [`Format::is_for`] needs.
+    fn head(self) -> usize {
+        match self {
+            Self::Vst3 => soundcraft_vst3_host::PRESET_HEAD,
+            Self::Au => MAX_PRESET_BYTES,
+        }
+    }
+
+    /// `None` when `data` isn't a preset file of this format.
+    fn is_for(self, data: &[u8], plugin: &str) -> Option<bool> {
+        match self {
+            Self::Vst3 => soundcraft_vst3_host::preset_is_for(data, plugin),
+            Self::Au => soundcraft_au_host::preset_id(data).map(|id| id == plugin),
+        }
+    }
+}
+
+/// Whether [`LOAD`] with `p` can get as far as reading a file for `plugin`.
+pub(super) fn can_load(plugin: &str, p: &Value) -> bool {
+    Format::of(plugin).is_ok() && str_param(p, "path").is_some()
+}
+
+fn name(path: &Path) -> String {
+    path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+fn list(e: &mut Engine, p: &Value) -> Result<Value> {
+    let (t, slot) = track_plugin_slot(e, p, LIST)?;
+    let plugin = &plugin_ref(e.session(), t, slot, LIST)?.plugin;
+    let format = Format::of(plugin).map_err(|why| bad(LIST, why))?;
+    let (offset, limit) = pagination(LIST, p)?;
+    let text = |key: &str| match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_str().map(Some).ok_or_else(|| bad(LIST, format!("`{key}` must be a string"))),
+    };
+    let filter = text("filter")?.map(str::to_lowercase);
+    let folders = match text("folder")? {
+        Some(folder) => {
+            file_access::check_read(folder).map_err(EngineError::Io)?;
+            if !io::folder_found(folder) {
+                return Err(bad(LIST, format!("`{folder}` is not a folder")));
+            }
+            vec![PathBuf::from(folder)]
+        }
+        // On macOS both formats keep presets in the same folders.
+        None => soundcraft_vst3_host::preset_dirs(),
+    };
+    let mut walk = io::FolderWalk { left: MAX_ENTRIES, truncated: false, skipped: Vec::new() };
+    let (mut searched, mut files) = (Vec::new(), Vec::new());
+    for folder in folders {
+        if let Err(why) = file_access::check_read(&folder) {
+            walk.skipped.push((folder, why));
+        } else if io::folder_found(&folder) {
+            files.extend(walk.files_below(&folder, format.extension()));
+            searched.push(folder.display().to_string());
+        } else {
+            walk.skipped.push((folder, "no such folder".into()));
+        }
+    }
+    files.sort();
+    let mut budget = MAX_LIST_BYTES;
+    files.retain(|file| {
+        if filter.as_ref().is_some_and(|part| !file.to_string_lossy().to_lowercase().contains(part)) {
+            return false;
+        }
+        if budget == 0 {
+            walk.truncated = true;
+            return false;
+        }
+        match io::read_file_capped(file, format.head() as u64 - 1) {
+            Ok(data) => {
+                budget = budget.saturating_sub(data.len());
+                format.is_for(&data, plugin) == Some(true)
+            }
+            Err(why) => {
+                walk.skipped.push((file.clone(), why.to_string()));
+                false
+            }
+        }
+    });
+    let presets: Vec<Value> = files.iter().skip(offset).take(limit).map(|f| json!({"name": name(f), "path": f.display().to_string()})).collect();
+    let end = offset.saturating_add(presets.len());
+    let skipped: Vec<Value> =
+        walk.skipped.iter().take(MAX_SKIPPED).map(|(path, why)| json!({"path": path.display().to_string(), "reason": why})).collect();
+    Ok(json!({
+        "plugin": plugin,
+        "total": files.len(),
+        "offset": offset,
+        "limit": limit,
+        "next_offset": (end < files.len()).then_some(end),
+        "presets": presets,
+        "folders": searched,
+        "skipped": skipped,
+        "skipped_total": walk.skipped.len(),
+        "truncated": walk.truncated,
+    }))
+}
+
+fn load(e: &mut Engine, p: &Value) -> Result<Value> {
+    let (t, slot) = track_plugin_slot(e, p, LOAD)?;
+    let plugin = plugin_ref(e.session(), t, slot, LOAD)?.plugin.clone();
+    let format = Format::of(&plugin).map_err(|why| bad(LOAD, why))?;
+    let path = str_param(p, "path").ok_or_else(|| bad(LOAD, "`path` required"))?;
+    let refuse = |why: &str| EngineError::Io(format!("{path}: {why}"));
+    let data = io::read_file_capped(path, MAX_PRESET_BYTES as u64)?;
+    if data.len() > MAX_PRESET_BYTES {
+        return Err(refuse("too large for a preset"));
+    }
+    match format.is_for(&data, &plugin) {
+        None => return Err(refuse(&format!("not a .{} file", format.extension()))),
+        Some(false) => return Err(refuse(&format!("a preset of another plugin, not of `{plugin}`"))),
+        Some(true) => {}
+    }
+    let state = match format {
+        Format::Vst3 => soundcraft_vst3_host::preset_state(&data).ok_or_else(|| refuse("damaged, or holds no plugin state"))?,
+        Format::Au => data,
+    };
+    if state.len() > MAX_PRESET_BYTES {
+        return Err(refuse("too large for a preset"));
+    }
+    let rate = e.session().sample_rate.as_f64() as f32;
+    let tried = soundcraft_mix::create_instance(&plugin, Some(&state), rate, 512, 2)
+        .ok_or_else(|| bad(LOAD, format!("`{plugin}` can't be loaded, so the preset can't be tried")))?;
+    if tried.refused_state {
+        return Err(refuse("the plugin refused this preset"));
+    }
+    let preset = name(Path::new(path));
+    let index = plugin_slot_index(slot);
+    let (linked, skipped) = match slot {
+        PluginSlot::Insert(i) => linked_plugin_tracks(e.session(), t, i, &plugin),
+        PluginSlot::Instrument => (Vec::new(), 0),
+    };
+    for &track in std::iter::once(&t).chain(&linked) {
+        let ins = plugin_mut(e.session_mut(), track, slot, LOAD)?;
+        // Stored values are sent to the plugin after its state: the old ones would undo the preset.
+        ins.params.retain(|id, value| tried.plugin.param(id).filter(|v| v.is_finite()).map(|v| *value = v).is_some());
+        ins.set_state_bytes(&state);
+        ins.preset.clone_from(&preset);
+        e.replace_plugin_state(track, index);
+    }
+    let slot = if index == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(index) };
+    let linked: Vec<u64> = linked.iter().map(|t| t.0).collect();
+    Ok(json!({"track": t.0, "slot": slot, "plugin": plugin, "preset": preset, "linked": linked, "skipped": skipped}))
+}

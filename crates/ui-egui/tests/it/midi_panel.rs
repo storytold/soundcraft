@@ -655,6 +655,28 @@ fn the_selection_follows_notes_changed_through_the_control_channel() {
     assert_eq!(selected_notes(h.state(), clip), [(66, 500)]);
 }
 
+/// A lifted finger is reported as a release and, in the same input, a pointer that is gone.
+#[test]
+fn a_box_drawn_with_a_finger_selects_the_notes_in_it() {
+    let (mut h, clip) = midi_history_harness();
+    let rect = panel(&h.ctx);
+    let of = |h: &Harness<'_, SoundApp>, pitch: u8, start: f32| {
+        let x = rect.left() + 48.0 + start / 1920.0 * (rect.width() - 52.0);
+        pos2(x, rect.top() + 22.0 + f32::from(127 - pitch) * 9.0 - h.state().midi.scroll)
+    };
+    // Around the last two of the three notes.
+    let (from, to) = (of(&h, 68, 250.0), of(&h, 60, 700.0));
+    for event in [Event::PointerMoved(from), button(from, true), Event::PointerMoved(from.lerp(to, 0.5)), Event::PointerMoved(to)] {
+        h.event(event);
+    }
+    h.step();
+    assert!(h.state().midi.band.is_some(), "a box is drawn");
+    h.input_mut().events.extend([button(to, false), Event::PointerGone]);
+    h.step();
+    assert_eq!(selected_notes(h.state(), clip), [(62, 300), (66, 500)]);
+    assert!(h.state().midi.band.is_none(), "and it is gone");
+}
+
 /// Presses the velocity lane on the stem of the notes starting at `start` and drags 30 points up,
 /// leaving the button down. Returns where the pointer ended.
 fn drag_stem_up(h: &mut Harness<'_, SoundApp>, start: i64) -> Pos2 {
@@ -675,7 +697,7 @@ fn escape_takes_a_velocity_drag_back_and_the_rest_of_the_press_does_nothing() {
     // here the panel's tab, the Escape is the window's cancel instead.
     for tab_focused in [false, true] {
         let (mut h, clip) = midi_history_harness();
-        // In the second note's place and louder: the drag raises the second past it, so the two change places.
+        // In the second note's place and louder: the drag raises the second past it, and the two keep their places.
         h.state_mut().run("midi.note_add", json!({"clip":clip.0, "pitch":62, "start_ticks":300, "length_ticks":140, "velocity":110})).unwrap();
         // Something to redo.
         h.state_mut().run("midi.note_add", json!({"clip":clip.0, "pitch":70, "start_ticks":900})).unwrap();
@@ -687,7 +709,10 @@ fn escape_takes_a_velocity_drag_back_and_the_rest_of_the_press_does_nothing() {
 
         let at = drag_stem_up(&mut h, 500);
         let raised = state(&h);
-        assert!(raised.0 != before.0 && raised.1 != before.1, "the drag raises the selected notes and one passes its neighbour");
+        assert!(
+            raised.0 != before.0 && raised.1 == before.1,
+            "the drag raises the selected notes and one passes its neighbour, and the selection stays"
+        );
         if tab_focused {
             h.get_by_role_and_label(egui::accesskit::Role::Tab, "MIDI Editor").focus();
             h.step();
