@@ -4,7 +4,7 @@ use craft_audio::{AudioBuffer, CodecId, Container, DecodeOptions, Decoder};
 use soundcraft_model::SourceAudio;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, TryLockError, Weak};
 
 /// Frames per block a streamed source is read and cached in.
@@ -15,10 +15,11 @@ pub const STREAM_CACHE_BLOCKS: usize = 32;
 pub const OVERVIEW_FRAMES: usize = 256;
 /// Wider PCM recordings must be decoded in memory.
 pub const MAX_STREAM_CHANNELS: u16 = 64;
-/// The smallest, largest and first [`stream_cache_limit`], in bytes.
+/// The smallest and largest [`stream_cache_limit`], in bytes.
 pub const STREAM_CACHE_MIN: u64 = 128 << 20;
 pub const STREAM_CACHE_MAX: u64 = 64 << 30;
-pub const STREAM_CACHE_DEFAULT: u64 = 1 << 30;
+/// [`stream_cache_default`] on a computer that doesn't say how much memory it has.
+const STREAM_CACHE_DEFAULT: u64 = 1 << 30;
 /// A wanted block ranked no further than this plays now or next, or will once playback starts or
 /// loops: it is read whatever the limit says ([`StreamedAudio::wanted_ranked`]).
 const ESSENTIAL: u64 = 3;
@@ -39,6 +40,9 @@ const TRIM_PASSES: u32 = 64;
 const STALE_ROUNDS: u64 = 1024;
 const AHEAD: u64 = 6;
 const CUED: u64 = 2;
+/// Blocks the worker reads from one file before it goes to the next, when that many are missing.
+/// On a hard disk going to another file takes longer than reading a block.
+const RUN: u64 = 4;
 /// Playback positions read ahead of in one render round: one per clip of the source that plays
 /// (or starts) in the block being rendered. A source played by more clips at once than this
 /// reads ahead for the first ones only.
@@ -57,8 +61,10 @@ const WORKER_PERIOD: std::time::Duration = std::time::Duration::from_millis(4);
 /// How long [`cue_streams`] reads cued blocks on the calling thread before it leaves the rest to
 /// the worker: every stream's first cued block is read whatever it takes.
 const CUE_READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(20);
-/// Times the audio thread tries the two views of a stream's cache before it plays silence.
-const VIEW_TRIES: usize = 8;
+/// Times the audio thread tries the two views of a stream's cache before it plays silence. It never
+/// waits: a try is one look at a lock and a fence, and all of them failing takes about 0.2 µs. The
+/// first one nearly always works.
+const VIEW_TRIES: usize = 32;
 
 type Block = Arc<Vec<Vec<f32>>>;
 
@@ -77,7 +83,7 @@ struct Budget {
     round: AtomicU64,
 }
 
-static BUDGET: LazyLock<Arc<Budget>> = LazyLock::new(|| Arc::new(Budget::new(STREAM_CACHE_DEFAULT)));
+static BUDGET: LazyLock<Arc<Budget>> = LazyLock::new(|| Arc::new(Budget::new(stream_cache_default())));
 
 /// Memory taken from a [`Budget`] for a block before it is read, so that threads reading at the
 /// same time don't all take the same room. Given back unless the block is cached.
@@ -210,13 +216,43 @@ impl Budget {
     }
 }
 
+/// The [`stream_cache_limit`] nobody chose: it goes by how much memory this computer has, and
+/// stays the same while the app runs. Not for the audio thread.
+pub fn stream_cache_default() -> u64 {
+    static DEFAULT: LazyLock<u64> = LazyLock::new(|| installed_memory().map_or(STREAM_CACHE_DEFAULT, default_for));
+    *DEFAULT
+}
+
+/// The memory this computer has, in bytes, or what a Linux cgroup (a container, a systemd scope)
+/// lets the app use of it.
+fn installed_memory() -> Option<u64> {
+    use sysinfo::{MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
+    let mut system = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()));
+    let total = system.total_memory();
+    // The limits on the app's own cgroup and those above it, else the one at the root it sees,
+    // which is a container's when its own path can't be followed.
+    let own = sysinfo::get_current_pid().ok().and_then(|pid| {
+        system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), false, ProcessRefreshKind::nothing());
+        system.process(pid)?.cgroup_limits()
+    });
+    let total = own.or_else(|| system.cgroup_limits()).map(|c| c.total_memory).filter(|&c| c > 0).map_or(total, |c| c.min(total));
+    (total > 0).then_some(total)
+}
+
+/// An eighth of `memory`, as the nearest size *Setup › Playback Engine* offers: systems report a
+/// bit less than what is built in. That leaves the rest to plugins, instruments and other apps.
+fn default_for(memory: u64) -> u64 {
+    let part = memory / 8;
+    (28..=35).map(|n| 1u64 << n).min_by_key(|size| size.abs_diff(part)).unwrap_or(STREAM_CACHE_DEFAULT)
+}
+
 /// The memory files played from disk may keep decoded, all together, in bytes.
 pub fn stream_cache_limit() -> u64 {
     BUDGET.limit.load(Ordering::Relaxed)
 }
 
-/// The memory they keep now, in bytes. It passes the limit only while the blocks that play at
-/// this moment need more.
+/// The memory they keep now, in bytes. It passes the limit only while the blocks that play or
+/// are bounced at this moment need more.
 pub fn stream_cache_used() -> u64 {
     BUDGET.used.load(Ordering::Relaxed)
 }
@@ -500,6 +536,8 @@ impl StreamedAudio {
         let front = self.front.load(Ordering::Acquire) & 1;
         for (n, slot) in [1 - front, front].into_iter().enumerate() {
             let Some(view) = self.view.get(slot) else { continue };
+            // Pairs with the fence in `reader`: a reader that finds this view busy sees the other one free.
+            fence(Ordering::SeqCst);
             {
                 let mut v = view.write().unwrap_or_else(PoisonError::into_inner);
                 v.clear();
@@ -668,6 +706,12 @@ impl StreamedAudio {
         missing
     }
 
+    /// The rank of block `idx`, when it is wanted and not cached.
+    fn missing_rank(&self, idx: u64) -> Option<u64> {
+        let (rank, _) = self.wanted_ranked().into_iter().find(|w| w.1 == idx)?;
+        lock(&self.cache).find(idx).is_none().then_some(rank)
+    }
+
     /// Keeps the blocks from `frame` cached while the stream plays elsewhere: where playback
     /// starts, or a loop starts again. Takes the next free of [`CUES`] slots unless the block is
     /// cued already; false when it is, or every slot is taken. [`cue_streams`] clears the slots
@@ -694,6 +738,12 @@ impl StreamedAudio {
             // view busy being written means the other one is readable.
             let front = self.front.load(Ordering::Acquire);
             for n in 0..VIEW_TRIES {
+                if n > 0 {
+                    // Without this a processor may look at the views in any order, and all the tries at
+                    // one moment (as on ARM). With it, each try sees at least what the publisher did
+                    // before the last one failed.
+                    fence(Ordering::SeqCst);
+                }
                 let slot = (front + n) & 1;
                 if let Some(view) = self.try_view(slot) {
                     return Reader::Live { st: self, view, slot, last: usize::MAX };
@@ -1078,9 +1128,10 @@ fn worker_step() {
         .filter(|(w, s)| w.strong_count() > 0 && Arc::ptr_eq(&s.budget, &budget))
         .map(|(_, s)| Arc::clone(s))
         .collect();
-    // Tier by tier: every stream's most urgent missing block is read before any stream's next
-    // one, so many streams starting at once each get their next block in time. Each tier asks
-    // again what is wanted, so a stream that starts or moves meanwhile is served in the next.
+    // Tier by tier: every stream's most urgent missing block is read, with up to [`RUN`] in a
+    // row, before any stream is served again, so many streams starting at once each get their
+    // next block in time. Each tier asks again what is wanted, so a stream that starts or moves
+    // meanwhile is served in the next.
     // A pass reads at most a cache's worth of tiers, then looks at the registry again, so a disk
     // slower than playback never keeps new streams waiting or dropped ones alive.
     let mut tried: Vec<Vec<u64>> = live.iter().map(|st| st.waiting_blocks()).collect();
@@ -1091,20 +1142,30 @@ fn worker_step() {
         for (st, tried) in live.iter().zip(tried.iter_mut()) {
             #[cfg(test)]
             let Ok(_gate) = st.gate.try_lock() else { continue };
-            let Some((rank, idx)) = st.next_missing(tried, no_room) else { continue };
-            tried.push(idx);
+            let Some((mut rank, first)) = st.next_missing(tried, no_room) else { continue };
             read_any = true;
-            let size = st.size_of_block(idx);
-            let Some(room) = st.budget.take(size, rank) else {
-                no_room = Some((rank, size));
-                continue;
-            };
-            READING.store(true, Ordering::Relaxed);
-            if let Some(b) = st.read_block(idx) {
-                st.store(idx, b, room);
-            } else {
-                st.playback_error.store(true, Ordering::Relaxed);
-                st.note_failed(idx);
+            for idx in first..first.saturating_add(RUN) {
+                let size = st.size_of_block(idx);
+                if idx > first {
+                    let may_fit = |rank| no_room.is_none_or(|(r, s)| rank < r || size < s);
+                    match st.missing_rank(idx) {
+                        Some(next) if may_fit(next) && !tried.contains(&idx) => rank = next,
+                        _ => break,
+                    }
+                }
+                tried.push(idx);
+                let Some(room) = st.budget.take(size, rank) else {
+                    no_room = Some((rank, size));
+                    break;
+                };
+                READING.store(true, Ordering::Relaxed);
+                if let Some(b) = st.read_block(idx) {
+                    st.store(idx, b, room);
+                } else {
+                    st.playback_error.store(true, Ordering::Relaxed);
+                    st.note_failed(idx);
+                    break;
+                }
             }
         }
         if !read_any {
@@ -1732,6 +1793,29 @@ mod tests {
         assert!(open_streamed(&path, 48_000, 0).unwrap().is_some(), "a later open streams again");
     }
 
+    #[test]
+    fn the_default_limit_goes_by_the_computers_memory() {
+        const GB: u64 = 1 << 30;
+        const MB: u64 = 1 << 20;
+        for (memory, limit) in [
+            (GB, 256 * MB),
+            (4 * GB, 512 * MB),
+            (8 * GB, GB),
+            (12 * GB, GB),
+            (16 * GB, 2 * GB),
+            // Less than what is built in: the graphics chip has some of it.
+            (15_300 * MB, 2 * GB),
+            (13_900 * MB, 2 * GB),
+            (32 * GB, 4 * GB),
+            (64 * GB, 8 * GB),
+            (1024 * GB, 32 * GB),
+        ] {
+            assert_eq!(default_for(memory), limit, "{} MB", memory / MB);
+        }
+        let here = installed_memory().expect("this computer says how much memory it has");
+        assert_eq!(stream_cache_default(), default_for(here), "{here}");
+    }
+
     /// [`own_budget`], until it is dropped: the next test may run on the same thread.
     struct OwnBudget(Arc<Budget>);
 
@@ -2119,6 +2203,30 @@ mod tests {
         assert!(essential.iter().all(|&idx| st.cached(idx).is_some()));
     }
 
+    /// Going to another file is what takes long on a hard disk.
+    #[test]
+    fn missing_blocks_of_a_file_are_read_in_a_row() {
+        let _own = own_budget(STREAM_CACHE_DEFAULT);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let streams: Vec<_> = (0..4)
+            .map(|n| {
+                let order = Arc::clone(&order);
+                let samples = move |_, len| {
+                    lock(&order).push(n);
+                    Ok(vec![0.5; len])
+                };
+                open_streamed_mono(Path::new("take.mxf"), 48_000, 40 * STREAM_BLOCK as u64, samples, None).unwrap()
+            })
+            .collect();
+        lock(&order).clear();
+        streams.iter().for_each(|a| streamed(a).unwrap().hint(10 * STREAM_BLOCK as u64, true));
+        worker_step();
+        let order = lock(&order);
+        assert!(streams.iter().all(|a| streamed(a).unwrap().cached(10).is_some()));
+        let moves = order.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(moves * 2 < order.len(), "{moves} moves for {} blocks", order.len());
+    }
+
     /// A loop that starts just before a block's end needs the next block at once, so other files'
     /// read-ahead makes room for both.
     #[test]
@@ -2239,17 +2347,14 @@ mod tests {
     /// The audio thread reads a stream's views while a publisher writes them back to back: a
     /// cached block is found whichever view is being written. The reads start once the publisher
     /// runs and go on until it has published many times beside them, so a busy machine cannot run
-    /// them without a race.
+    /// them without a race. Miri (`cargo miri test`, with `-Zmiri-disable-isolation` and
+    /// `-Zmiri-many-seeds`) runs it with the reordering of an ARM processor, and fewer reads.
     #[test]
     fn a_reader_racing_publications_always_finds_a_cached_block() {
-        let dir = Scratch::new("race");
-        let (path, decoded) = write_wav(&dir.0, BitDepth::Int16, "wav", EncodeFormat::Wav);
-        let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
+        let stub = open_streamed_mono(Path::new("race.wav"), 48_000, 16, |_, n| Ok(vec![0.5; n]), None).unwrap();
         let st = streamed(&stub).unwrap();
         let _paused = lock(&st.gate);
-        assert!(st.load(1).is_some());
-        let x = STREAM_BLOCK as i64 + 5;
-        let want = decoded.buffer.channels[0][x as usize];
+        assert!(st.load(0).is_some());
         let stop = Arc::new(AtomicBool::new(false));
         let published = Arc::new(AtomicU64::new(0));
         let publisher = {
@@ -2266,17 +2371,18 @@ mod tests {
         while published.load(Ordering::Relaxed) == 0 && !publisher.is_finished() {
             std::thread::yield_now();
         }
+        let (least_reads, step, least_raced) = if cfg!(miri) { (300, 10, 20) } else { (200_000, 1_000, 1_000) };
         let first = published.load(Ordering::Relaxed);
         let before = st.misses();
         let (mut reads, mut wrong, mut raced) = (0, 0, 0);
-        while (reads < 200_000 || raced < 1_000) && !publisher.is_finished() {
-            wrong += (0..1_000).filter(|_| st.reader(true).at(0, x) != want).count();
-            reads += 1_000;
+        while (reads < least_reads || raced < least_raced) && !publisher.is_finished() {
+            wrong += (0..step).filter(|_| st.reader(true).at(0, 5) != 0.5).count();
+            reads += step;
             raced = published.load(Ordering::Relaxed) - first;
         }
         stop.store(true, Ordering::Relaxed);
         publisher.join().unwrap();
-        assert!(reads >= 200_000 && raced >= 1_000, "{reads} reads raced {raced} publications");
+        assert!(reads >= least_reads && raced >= least_raced, "{reads} reads raced {raced} publications");
         assert_eq!((wrong, st.misses() - before), (0, 0), "every read found the block");
     }
 
