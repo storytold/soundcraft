@@ -244,6 +244,21 @@ fn pick_input_config(configs: &[cpal::SupportedStreamConfigRange], rate: u32) ->
         .map(|(_, _, config)| config)
 }
 
+/// Feeds a [`Recorder::without_device`], as an input device would.
+#[doc(hidden)]
+pub struct TestInput(Arc<Shared>);
+
+impl TestInput {
+    /// One input callback with these interleaved samples: they are recorded while the input is armed.
+    pub fn send(&self, samples: &[f32]) {
+        self.0.guarded(|| {
+            if self.0.armed.load(Ordering::Acquire) {
+                self.0.capture(samples, &mut 0);
+            }
+        });
+    }
+}
+
 /// The input configuration for `device`: at the chosen rate when the device offers it, so input
 /// and output run together (the best format first, then the most channels), else the device's
 /// default input configuration in a format the callbacks decode.
@@ -315,6 +330,28 @@ fn fell_back(is_default: bool, chosen: bool, i: usize, expected: usize) -> bool 
 }
 
 impl Recorder {
+    /// A mono input at `sample_rate` that hears what the test sends.
+    #[doc(hidden)]
+    pub fn without_device(sample_rate: u32) -> (Recorder, TestInput) {
+        let shared = Arc::new(Shared::new(CaptureRing::new(sample_rate as usize * RING_SECONDS)));
+        let recorder = Recorder {
+            monitor: InputRing::new(1, sample_rate),
+            shared: Arc::clone(&shared),
+            _stream: None,
+            device_name: "Test input".into(),
+            fell_back: false,
+            device_id: "test".into(),
+            sample_rate,
+            channels: 1,
+            buffer: None,
+            buffer_range: None,
+            buffer_running: None,
+            writer: None,
+            seen: (0, Instant::now()),
+        };
+        (recorder, TestInput(shared))
+    }
+
     /// Open the default input device. Errors when there is none (the caller shows a message).
     pub fn open() -> Result<Recorder, String> {
         Recorder::open_with(&crate::AudioConfig::default())
