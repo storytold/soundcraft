@@ -28,6 +28,14 @@ fn main() {
     ed.set_param("7", 1.5);
     ed.set_param("nope", 1.0);
     assert!(ed.idle().is_empty(), "set_param is not reported back as an edit");
+    // A value the plugin changed by itself is reported once, though only "some values changed" was said, and its
+    // state is due to be stored.
+    let _ = ed.state_changed();
+    ed.set_param("3", 2.0);
+    assert_eq!(ed.idle(), [("7".to_string(), 0.25)], "the changed one alone, not the one the host set");
+    assert!(ed.state_changed() && !ed.state_changed());
+    assert!(ed.idle().is_empty(), "reported once");
+    ed.set_param("7", 1.5);
     // #599: an identity-mapped (JUCE-style) parameter shows the plugin's own text, verbatim, with
     // its units appended once; correctly mapped parameters and choices keep SoundCraft's format.
     assert_eq!(ed.value_text("13", 0.375).as_deref(), Some("\u{2212}6.0 dB"));

@@ -12,7 +12,10 @@ use std::collections::VecDeque;
 /// writes them into the session, from where they reach the processor).
 pub(crate) struct HostContext {
     pub latency_changed: AtomicBool,
-    pub restart_requested: AtomicBool,
+    /// The controller changed values without `performEdit` (`kParamValuesChanged`: the plugin loaded a program, say).
+    pub values_changed: AtomicBool,
+    /// The plugin's state changed in a way its parameters don't show (`IComponentHandler2::setDirty`).
+    pub dirty: AtomicBool,
     /// `performEdit` values (normalized), bounded by `EDIT_CAP`.
     pub edits: Mutex<Vec<(u32, f64)>>,
 }
@@ -21,7 +24,8 @@ impl Default for HostContext {
     fn default() -> Self {
         HostContext {
             latency_changed: AtomicBool::new(false),
-            restart_requested: AtomicBool::new(false),
+            values_changed: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
             edits: Mutex::new(Vec::with_capacity(EDIT_CAP)),
         }
     }
@@ -38,47 +42,129 @@ impl HostContext {
 }
 
 impl Class for HostContext {
-    type Interfaces = (sv::IHostApplication, sv::IComponentHandler);
+    type Interfaces = (sv::IHostApplication, sv::IComponentHandler, sv::IComponentHandler2, sv::IPlugInterfaceSupport);
+}
+
+/// Answers `IHostApplication::getName`.
+fn host_name(name: *mut sv::String128) -> sb::tresult {
+    // SAFETY: the plugin passes a pointer to a writable String128 (or null, handled).
+    match unsafe { name.as_mut() } {
+        Some(n) => {
+            write_c16("Orion-Studio", n);
+            sb::kResultOk
+        }
+        None => sb::kInvalidArgument,
+    }
+}
+
+/// Answers `IPlugInterfaceSupport`: the plugin-side interfaces this host calls.
+fn plug_interface_supported(iid: *const sb::TUID) -> sb::tresult {
+    // SAFETY: the plugin passes a pointer to a 16-byte TUID (or null, handled).
+    let Some(iid) = (unsafe { iid.as_ref() }) else { return sb::kInvalidArgument };
+    let used = [
+        sv::IComponent::IID,
+        sv::IAudioProcessor::IID,
+        sv::IEditController::IID,
+        sv::IConnectionPoint::IID,
+        sv::IMidiMapping::IID,
+        sb::IPlugView::IID,
+    ];
+    if used.contains(&tuid_bytes(iid)) { sb::kResultTrue } else { sb::kResultFalse }
+}
+
+/// The host as a module's factory knows it (`IPluginFactory3::setHostContext`), before any instance: its name, what
+/// it supports and, on X11, the run loop plugins may use for as long as the module is loaded. VSTGUI takes the run loop
+/// from here since SDK 3.8, and crashes when its editor opens without one.
+#[derive(Default)]
+pub(crate) struct FactoryHost {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    run_loop: super::run_loop::RunLoop,
+}
+
+impl FactoryHost {
+    /// The one of this process, which outlives every module.
+    pub fn get() -> &'static ComWrapper<FactoryHost> {
+        static HOST: std::sync::OnceLock<ComWrapper<FactoryHost>> = std::sync::OnceLock::new();
+        HOST.get_or_init(|| ComWrapper::new(FactoryHost::default()))
+    }
+
+    /// Services the modules' run loop (X11 only), on the main thread.
+    pub fn dispatch(&self) {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        self.run_loop.dispatch(std::time::Instant::now());
+    }
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+impl Class for FactoryHost {
+    type Interfaces = (sv::IHostApplication, sv::IPlugInterfaceSupport);
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+impl Class for FactoryHost {
+    type Interfaces = (sv::IHostApplication, sv::IPlugInterfaceSupport, sb::Linux::IRunLoop);
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+super::run_loop::serve_run_loop!(FactoryHost);
+
+impl IHostApplicationTrait for FactoryHost {
+    unsafe fn getName(&self, name: *mut sv::String128) -> sb::tresult {
+        host_name(name)
+    }
+
+    unsafe fn createInstance(&self, cid: *mut sb::TUID, iid: *mut sb::TUID, obj: *mut *mut c_void) -> sb::tresult {
+        create_host_object(cid, iid, obj)
+    }
+}
+
+impl sv::IPlugInterfaceSupportTrait for FactoryHost {
+    unsafe fn isPlugInterfaceSupported(&self, iid: *const sb::TUID) -> sb::tresult {
+        plug_interface_supported(iid)
+    }
+}
+
+impl sv::IPlugInterfaceSupportTrait for HostContext {
+    unsafe fn isPlugInterfaceSupported(&self, iid: *const sb::TUID) -> sb::tresult {
+        plug_interface_supported(iid)
+    }
 }
 
 impl IHostApplicationTrait for HostContext {
     unsafe fn getName(&self, name: *mut sv::String128) -> sb::tresult {
-        // SAFETY: the plugin passes a pointer to a writable String128 (or null, handled).
-        match unsafe { name.as_mut() } {
-            Some(n) => {
-                write_c16("Orion-Studio", n);
-                sb::kResultOk
-            }
-            None => sb::kInvalidArgument,
-        }
+        host_name(name)
     }
 
-    /// Creates the objects plugins may ask the host for: `IMessage` (what a controller and its
-    /// processor send each other through `IConnectionPoint::notify`) and `IAttributeList`.
-    /// Plugins that talk between their halves this way fail without them (Line 6 Helix
-    /// reported "Failed to get content database recovery info (Out of memory condition)").
     unsafe fn createInstance(&self, cid: *mut sb::TUID, iid: *mut sb::TUID, obj: *mut *mut c_void) -> sb::tresult {
-        // SAFETY: `obj` is the plugin's out-pointer (or null, handled).
-        let Some(out) = (unsafe { obj.as_mut() }) else { return sb::kInvalidArgument };
-        *out = std::ptr::null_mut();
-        // SAFETY: `cid` and `iid` point to 16-byte TUIDs (or are null, handled).
-        let (Some(cid), Some(iid)) = (unsafe { cid.as_ref() }, unsafe { iid.as_ref() }) else { return sb::kInvalidArgument };
-        let (cid, iid) = (tuid_bytes(cid), tuid_bytes(iid));
-        let wants = |class: [u8; 16]| cid == class && (iid == class || iid == FUnknown::IID);
-        let made = if wants(sv::IMessage::IID) {
-            ComWrapper::new(HostMessage::default()).to_com_ptr::<sv::IMessage>().map(|p| p.into_raw().cast::<c_void>())
-        } else if wants(sv::IAttributeList::IID) {
-            ComWrapper::new(HostAttributes::default()).to_com_ptr::<sv::IAttributeList>().map(|p| p.into_raw().cast::<c_void>())
-        } else {
-            None
-        };
-        match made {
-            Some(p) => {
-                *out = p;
-                sb::kResultOk
-            }
-            None => sb::kResultFalse,
+        create_host_object(cid, iid, obj)
+    }
+}
+
+/// Creates the objects plugins may ask the host for: `IMessage` (what a controller and its
+/// processor send each other through `IConnectionPoint::notify`) and `IAttributeList`.
+/// Plugins that talk between their halves this way fail without them (Line 6 Helix
+/// reported "Failed to get content database recovery info (Out of memory condition)").
+fn create_host_object(cid: *mut sb::TUID, iid: *mut sb::TUID, obj: *mut *mut c_void) -> sb::tresult {
+    // SAFETY: `obj` is the plugin's out-pointer (or null, handled).
+    let Some(out) = (unsafe { obj.as_mut() }) else { return sb::kInvalidArgument };
+    *out = std::ptr::null_mut();
+    // SAFETY: `cid` and `iid` point to 16-byte TUIDs (or are null, handled).
+    let (Some(cid), Some(iid)) = (unsafe { cid.as_ref() }, unsafe { iid.as_ref() }) else { return sb::kInvalidArgument };
+    let (cid, iid) = (tuid_bytes(cid), tuid_bytes(iid));
+    let wants = |class: [u8; 16]| cid == class && (iid == class || iid == FUnknown::IID);
+    let made = if wants(sv::IMessage::IID) {
+        ComWrapper::new(HostMessage::default()).to_com_ptr::<sv::IMessage>().map(|p| p.into_raw().cast::<c_void>())
+    } else if wants(sv::IAttributeList::IID) {
+        ComWrapper::new(HostAttributes::default()).to_com_ptr::<sv::IAttributeList>().map(|p| p.into_raw().cast::<c_void>())
+    } else {
+        None
+    };
+    match made {
+        Some(p) => {
+            *out = p;
+            sb::kResultOk
         }
+        None => sb::kResultFalse,
     }
 }
 
@@ -105,7 +191,32 @@ impl IComponentHandlerTrait for HostContext {
         if flags as u32 & sv::RestartFlags_::kLatencyChanged as u32 != 0 {
             self.latency_changed.store(true, Ordering::Relaxed);
         }
-        self.restart_requested.store(true, Ordering::Relaxed);
+        // New titles, units or ranges change what a value means as well.
+        let values = sv::RestartFlags_::kParamValuesChanged as u32 | sv::RestartFlags_::kParamTitlesChanged as u32;
+        if flags as u32 & values != 0 {
+            self.values_changed.store(true, Ordering::Release);
+        }
+        let done = values | sv::RestartFlags_::kLatencyChanged as u32;
+        // The plugin is told when it asked for something else, such as new buses, that is not done here.
+        if flags as u32 & !done == 0 { sb::kResultOk } else { sb::kResultFalse }
+    }
+}
+
+impl sv::IComponentHandler2Trait for HostContext {
+    unsafe fn setDirty(&self, state: sb::TBool) -> sb::tresult {
+        if state != 0 {
+            self.dirty.store(true, Ordering::Release);
+        }
+        sb::kResultOk
+    }
+    unsafe fn requestOpenEditor(&self, _name: sb::FIDString) -> sb::tresult {
+        sb::kNotImplemented
+    }
+    // Values edited together reach the session together anyway: they are collected once per frame.
+    unsafe fn startGroupEdit(&self) -> sb::tresult {
+        sb::kResultOk
+    }
+    unsafe fn finishGroupEdit(&self) -> sb::tresult {
         sb::kResultOk
     }
 }

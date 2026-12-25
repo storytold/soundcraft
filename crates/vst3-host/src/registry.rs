@@ -957,6 +957,9 @@ fn taper_of(plain: impl Fn(f64) -> Option<f64>, (lo, hi): (f64, f64), smooth: bo
 }
 
 fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
+    // The value a new instance has, which is where the plugin starts: a new insert stores `default` for every parameter
+    // and sends it, so the declared default would undo what the plugin starts with. Few plugins have the two differ.
+    let start = inst.normalized_value(p.id).unwrap_or(p.default_normalized);
     let name = if p.title.is_empty() { format!("Param {}", p.id) } else { p.title.clone() };
     let base = ParamInfo {
         id: leak(p.id.to_string()),
@@ -970,7 +973,7 @@ fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
         automatable: p.flags & PARAM_AUTOMATABLE != 0,
     };
     if p.step_count == 1 {
-        return ParamInfo { unit: Unit::Toggle, default: p.default_normalized.round() as f32, ..base };
+        return ParamInfo { unit: Unit::Toggle, default: crate::step_of(start, 1.0) as f32, ..base };
     }
     if (2..=MAX_CHOICES).contains(&p.step_count) {
         let steps = f64::from(p.step_count);
@@ -978,7 +981,7 @@ fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
             (0..=p.step_count).map(|i| leak(inst.value_text(p.id, f64::from(i) / steps).unwrap_or_else(|| i.to_string()))).collect();
         return ParamInfo {
             max: p.step_count as f32,
-            default: (p.default_normalized * steps).round() as f32,
+            default: crate::step_of(start, steps) as f32,
             unit: Unit::Choice,
             choices: Box::leak(labels.into_boxed_slice()),
             ..base
@@ -988,11 +991,11 @@ fn param_info(inst: &Instance, p: &RawParam) -> ParamInfo {
     let unit = unit_from_label(&p.units);
     match (inst.to_plain(p.id, 0.0), inst.to_plain(p.id, 1.0)) {
         (Some(lo), Some(hi)) if hi > lo && (lo as f32).is_finite() && (hi as f32).is_finite() && (hi as f32) > (lo as f32) => {
-            let default = inst.to_plain(p.id, p.default_normalized).map_or(lo, |d| d.clamp(lo, hi));
+            let default = inst.to_plain(p.id, start).map_or(lo, |d| d.clamp(lo, hi));
             let taper = taper_of(|n| inst.to_plain(p.id, n), (lo, hi), p.step_count == 0);
             ParamInfo { min: lo as f32, max: hi as f32, default: default as f32, unit, taper, ..base }
         }
-        _ => ParamInfo { default: p.default_normalized as f32, unit, ..base },
+        _ => ParamInfo { default: start as f32, unit, ..base },
     }
 }
 

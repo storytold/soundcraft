@@ -163,7 +163,7 @@ impl Vst3Plugin {
         let pi = self.info.params.get(i)?;
         let id = *self.ids.get(i)?;
         let v = match self.maps.get(i)? {
-            Mapping::Stepped(steps) => (n * steps).round(),
+            Mapping::Stepped(steps) => crate::step_of(n, *steps),
             Mapping::Plain => self.inst.to_plain(id, n)?,
             Mapping::Linear => f64::from(pi.min) + n * f64::from(pi.max - pi.min),
         };
@@ -634,15 +634,22 @@ impl Plugin for Vst3Plugin {
     fn editor(&mut self) -> Option<Box<dyn PluginEditor>> {
         let link = self.inst.editor()?;
         let mut units: HashMap<u32, String> = self.inst.params().into_iter().map(|p| (p.id, p.units)).collect();
-        Some(Box::new(Vst3Editor {
+        let host = self.inst.host_ref();
+        // What the plugin said while it was set up and its state was loaded is no edit.
+        host.values_changed.store(false, Ordering::Release);
+        host.dirty.store(false, Ordering::Release);
+        let mut editor = Vst3Editor {
             link,
-            host: self.inst.host_ref(),
+            host,
             info: self.info,
             index: self.info.params.iter().enumerate().map(|(i, p)| (p.id, i)).collect(),
             units: self.ids.iter().map(|id| units.remove(id).unwrap_or_default()).collect(),
             ids: self.ids.clone(),
             maps: self.maps.clone(),
-        }))
+            known: Vec::new(),
+        };
+        editor.known = editor.read_values();
+        Some(Box::new(editor))
     }
 
     fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
@@ -672,14 +679,29 @@ struct Vst3Editor {
     units: Vec<String>,
     ids: Vec<u32>,
     maps: Vec<Mapping>,
+    /// The controller's normalized values as last known (same order as `ids`; NaN while unknown), to tell which ones
+    /// the plugin changed when it only says that some did.
+    known: Vec<f64>,
 }
 
 impl Vst3Editor {
+    fn read_values(&self) -> Vec<f64> {
+        self.ids.iter().map(|&id| self.link.normalized_value(id).unwrap_or(f64::NAN)).collect()
+    }
+
+    /// The parameters the plugin changed by itself since they were last known, as (position, normalized value).
+    fn changed_by_plugin(&mut self) -> Vec<(usize, f64)> {
+        let now = self.read_values();
+        let changed = self.known.iter().zip(&now).enumerate().filter(|(_, (was, n))| (*was - *n).abs() > 1e-6).map(|(i, (_, n))| (i, *n)).collect();
+        self.known = now;
+        changed
+    }
+
     fn plain(&self, i: usize, n: f64) -> Option<f32> {
         let pi = self.info.params.get(i)?;
         let id = *self.ids.get(i)?;
         let v = match self.maps.get(i)? {
-            Mapping::Stepped(steps) => (n * steps).round(),
+            Mapping::Stepped(steps) => crate::step_of(n, *steps),
             Mapping::Plain => self.link.to_plain(id, n)?,
             Mapping::Linear => f64::from(pi.min) + n * f64::from(pi.max - pi.min),
         };
@@ -725,11 +747,31 @@ impl PluginEditor for Vst3Editor {
         let mut out = Vec::new();
         for (vid, n) in self.host.take_edits() {
             let Some(i) = self.ids.iter().position(|&x| x == vid) else { continue };
+            if let Some(k) = self.known.get_mut(i) {
+                *k = n;
+            }
             if let (Some(p), Some(v)) = (self.info.params.get(i), self.plain(i, n)) {
                 out.push((p.id.to_string(), v));
             }
         }
+        // A program chosen in the plugin's window, say: the session takes the new values, or it would put the old ones
+        // back the next time it is opened.
+        if self.host.values_changed.swap(false, Ordering::Acquire) {
+            let changed = self.changed_by_plugin();
+            if !changed.is_empty() {
+                self.host.dirty.store(true, Ordering::Release);
+            }
+            for (i, n) in changed {
+                if let (Some(p), Some(v)) = (self.info.params.get(i), self.plain(i, n)) {
+                    out.push((p.id.to_string(), v));
+                }
+            }
+        }
         out
+    }
+
+    fn state_changed(&mut self) -> bool {
+        self.host.dirty.swap(false, Ordering::Acquire)
     }
 
     fn shows_host_values(&self) -> bool {
@@ -740,6 +782,9 @@ impl PluginEditor for Vst3Editor {
         let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return };
         if let (Some(&vid), Some(n)) = (self.ids.get(i), self.normalized(i, value)) {
             self.link.set_normalized(vid, n);
+            if let Some(k) = self.known.get_mut(i) {
+                *k = n;
+            }
         }
     }
 

@@ -6,7 +6,7 @@ use x11rb::connection::Connection;
 use x11rb::properties::WmSizeHints;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
-    AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, StackMode, Window, WindowClass,
+    AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, StackMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -17,6 +17,22 @@ pub const PLATFORM_TYPE: Option<*const c_char> = Some(vst3::Steinberg::kPlatform
 /// can be called "main", while plugin callbacks documented as UI-thread calls must not follow it.
 pub fn on_main_thread() -> bool {
     super::on_registered_ui_thread()
+}
+
+/// XEMBED messages (freedesktop.org) from the embedder to the window it embeds.
+const XEMBED_EMBEDDED_NOTIFY: u32 = 0;
+const XEMBED_WINDOW_ACTIVATE: u32 = 1;
+const XEMBED_WINDOW_DEACTIVATE: u32 = 2;
+/// How often a new child window is asked again for its `_XEMBED_INFO`, which its owner sets after creating it.
+const EMBED_TRIES: u8 = 100;
+
+/// A window a plugin put in one of ours.
+struct Child {
+    host: Window,
+    id: Window,
+    /// Left to ask for `_XEMBED_INFO`; 0 once it is embedded.
+    tries: u8,
+    version: Option<u32>,
 }
 
 struct X {
@@ -30,6 +46,9 @@ struct X {
     utf8: u32,
     /// Windows whose close button was pressed (hidden, not yet destroyed).
     closed: Mutex<HashSet<Window>>,
+    xembed: u32,
+    xembed_info: u32,
+    children: Mutex<Vec<Child>>,
 }
 
 /// The process-wide connection, opened on first use (`None` without an X server).
@@ -59,6 +78,9 @@ fn connect() -> Result<X, Box<dyn std::error::Error>> {
         visual,
         background,
         closed: Mutex::new(HashSet::new()),
+        xembed: atom(b"_XEMBED")?,
+        xembed_info: atom(b"_XEMBED_INFO")?,
+        children: Mutex::new(Vec::new()),
         conn,
     })
 }
@@ -68,19 +90,61 @@ impl X {
         self.closed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Reads pending events: a close request hides its window and marks it closed.
+    fn children(&self) -> std::sync::MutexGuard<'_, Vec<Child>> {
+        self.children.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reads pending events: a close request hides its window and marks it closed, a window a plugin puts in ours is
+    /// embedded, and it learns when ours gets or loses the keyboard.
     fn pump(&self) {
         while let Ok(Some(ev)) = self.conn.poll_for_event() {
-            if let Event::ClientMessage(m) = ev
-                && m.type_ == self.wm_protocols
-                && m.format == 32
-                && m.data.as_data32().first() == Some(&self.wm_delete)
-            {
-                let _ = self.conn.unmap_window(m.window);
-                self.closed().insert(m.window);
+            match ev {
+                Event::ClientMessage(m) if m.type_ == self.wm_protocols && m.format == 32 && m.data.as_data32().first() == Some(&self.wm_delete) => {
+                    let _ = self.conn.unmap_window(m.window);
+                    self.closed().insert(m.window);
+                }
+                Event::CreateNotify(e) => self.children().push(Child { host: e.parent, id: e.window, tries: EMBED_TRIES, version: None }),
+                // (a window manager also reparents ours, which is no child of itself)
+                Event::ReparentNotify(e) if e.event != e.window => {
+                    let mut all = self.children();
+                    all.retain(|c| c.id != e.window);
+                    if e.parent == e.event {
+                        all.push(Child { host: e.parent, id: e.window, tries: EMBED_TRIES, version: None });
+                    }
+                }
+                Event::DestroyNotify(e) => self.children().retain(|c| c.id != e.window && c.host != e.window),
+                Event::FocusIn(e) => self.tell_children(e.event, XEMBED_WINDOW_ACTIVATE),
+                Event::FocusOut(e) => self.tell_children(e.event, XEMBED_WINDOW_DEACTIVATE),
+                _ => {}
             }
         }
+        self.embed_children();
         let _ = self.conn.flush();
+    }
+
+    /// Tells new child windows that they are embedded. One made for XEMBED (it has `_XEMBED_INFO`: Steinberg's VSTGUI)
+    /// stays hidden until then; others show themselves.
+    fn embed_children(&self) {
+        for c in self.children().iter_mut().filter(|c| c.tries > 0) {
+            c.tries -= 1;
+            let info = self.conn.get_property(false, c.id, self.xembed_info, AtomEnum::ANY, 0, 2).ok().and_then(|r| r.reply().ok());
+            let Some(version) = info.as_ref().and_then(|r| r.value32()?.next()) else { continue };
+            (c.tries, c.version) = (0, Some(version));
+            self.send_xembed(c.id, XEMBED_EMBEDDED_NOTIFY, c.host, version);
+        }
+    }
+
+    fn tell_children(&self, host: Window, message: u32) {
+        for c in self.children().iter().filter(|c| c.host == host) {
+            if let Some(version) = c.version {
+                self.send_xembed(c.id, message, 0, version);
+            }
+        }
+    }
+
+    fn send_xembed(&self, to: Window, message: u32, data1: u32, data2: u32) {
+        let event = ClientMessageEvent::new(32, to, self.xembed, [x11rb::CURRENT_TIME, message, 0, data1, data2]);
+        let _ = self.conn.send_event(false, to, EventMask::NO_EVENT, event);
     }
 
     /// Fixes the window's size for the window manager (plugins resize through the frame).
@@ -109,7 +173,9 @@ impl HostWindow {
         let err = |e: &dyn std::fmt::Display| format!("cannot create the editor window: {e}");
         let id = x.conn.generate_id().map_err(|e| err(&e))?;
         let (width, height) = dims(w, h);
-        let aux = CreateWindowAux::new().background_pixel(x.background).event_mask(EventMask::STRUCTURE_NOTIFY);
+        let aux = CreateWindowAux::new()
+            .background_pixel(x.background)
+            .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_NOTIFY | EventMask::FOCUS_CHANGE);
         x.conn
             .create_window(x11rb::COPY_DEPTH_FROM_PARENT, id, x.root, 0, 0, width, height, 0, WindowClass::INPUT_OUTPUT, x.visual, &aux)
             .map_err(|e| err(&e))?;
@@ -164,6 +230,7 @@ impl HostWindow {
     pub fn close(self) {
         let Some(x) = x().filter(|_| on_main_thread()) else { return };
         x.closed().remove(&self.id);
+        x.children().retain(|c| c.host != self.id);
         let _ = x.conn.destroy_window(self.id);
         let _ = x.conn.flush();
     }

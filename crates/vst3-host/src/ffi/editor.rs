@@ -1,4 +1,4 @@
-use super::host::ConnProxy;
+use super::host::{ConnProxy, FactoryHost};
 use super::instance::Instance;
 #[cfg(all(unix, not(target_os = "macos")))]
 use super::run_loop;
@@ -50,31 +50,7 @@ impl Class for PlugFrame {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-impl sb::Linux::IRunLoopTrait for PlugFrame {
-    unsafe fn registerEventHandler(&self, handler: *mut sb::Linux::IEventHandler, fd: sb::Linux::FileDescriptor) -> sb::tresult {
-        // SAFETY: in-pointer from the plugin (or null, handled); we take our own reference.
-        match unsafe { vst3::ComRef::from_raw(handler) } {
-            Some(h) if self.run_loop.add_fd(h.to_com_ptr(), fd) => sb::kResultOk,
-            _ => sb::kInvalidArgument,
-        }
-    }
-
-    unsafe fn unregisterEventHandler(&self, handler: *mut sb::Linux::IEventHandler) -> sb::tresult {
-        if self.run_loop.remove_fd(handler) { sb::kResultOk } else { sb::kInvalidArgument }
-    }
-
-    unsafe fn registerTimer(&self, handler: *mut sb::Linux::ITimerHandler, milliseconds: sb::Linux::TimerInterval) -> sb::tresult {
-        // SAFETY: as in `registerEventHandler`.
-        match unsafe { vst3::ComRef::from_raw(handler) } {
-            Some(h) if self.run_loop.add_timer(h.to_com_ptr(), milliseconds) => sb::kResultOk,
-            _ => sb::kInvalidArgument,
-        }
-    }
-
-    unsafe fn unregisterTimer(&self, handler: *mut sb::Linux::ITimerHandler) -> sb::tresult {
-        if self.run_loop.remove_timer(handler) { sb::kResultOk } else { sb::kInvalidArgument }
-    }
-}
+run_loop::serve_run_loop!(PlugFrame);
 
 impl IPlugFrameTrait for PlugFrame {
     unsafe fn resizeView(&self, view: *mut sb::IPlugView, new_size: *mut sb::ViewRect) -> sb::tresult {
@@ -394,6 +370,8 @@ impl EditorLink {
             return;
         }
         self.deliver_conn();
+        // Before taking the lock: what the plugin does in there may come back here.
+        FactoryHost::get().dispatch();
         let mut g = self.lock();
         if g.closing || g.window.as_ref().is_some_and(|w| !w.is_open()) {
             EditorLink::close_view(&mut g);

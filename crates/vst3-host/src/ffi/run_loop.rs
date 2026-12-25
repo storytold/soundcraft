@@ -136,3 +136,43 @@ fn ready(fds: &[(ComPtr<IEventHandler>, FileDescriptor)]) -> Vec<(ComPtr<IEventH
         .map(|((h, fd), _)| (h.clone(), *fd))
         .collect()
 }
+
+/// Implements `Linux::IRunLoop` for a host object by its `run_loop` field.
+macro_rules! serve_run_loop {
+    ($owner:ty) => {
+        impl vst3::Steinberg::Linux::IRunLoopTrait for $owner {
+            unsafe fn registerEventHandler(
+                &self,
+                handler: *mut vst3::Steinberg::Linux::IEventHandler,
+                fd: vst3::Steinberg::Linux::FileDescriptor,
+            ) -> vst3::Steinberg::tresult {
+                // SAFETY: in-pointer from the plugin (or null, handled); we take our own reference.
+                match unsafe { vst3::ComRef::from_raw(handler) } {
+                    Some(h) if self.run_loop.add_fd(h.to_com_ptr(), fd) => vst3::Steinberg::kResultOk,
+                    _ => vst3::Steinberg::kInvalidArgument,
+                }
+            }
+
+            unsafe fn unregisterEventHandler(&self, handler: *mut vst3::Steinberg::Linux::IEventHandler) -> vst3::Steinberg::tresult {
+                if self.run_loop.remove_fd(handler) { vst3::Steinberg::kResultOk } else { vst3::Steinberg::kInvalidArgument }
+            }
+
+            unsafe fn registerTimer(
+                &self,
+                handler: *mut vst3::Steinberg::Linux::ITimerHandler,
+                milliseconds: vst3::Steinberg::Linux::TimerInterval,
+            ) -> vst3::Steinberg::tresult {
+                // SAFETY: as in `registerEventHandler`.
+                match unsafe { vst3::ComRef::from_raw(handler) } {
+                    Some(h) if self.run_loop.add_timer(h.to_com_ptr(), milliseconds) => vst3::Steinberg::kResultOk,
+                    _ => vst3::Steinberg::kInvalidArgument,
+                }
+            }
+
+            unsafe fn unregisterTimer(&self, handler: *mut vst3::Steinberg::Linux::ITimerHandler) -> vst3::Steinberg::tresult {
+                if self.run_loop.remove_timer(handler) { vst3::Steinberg::kResultOk } else { vst3::Steinberg::kInvalidArgument }
+            }
+        }
+    };
+}
+pub(super) use serve_run_loop;

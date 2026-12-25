@@ -522,9 +522,28 @@ fn registry_test_guard() -> std::sync::MutexGuard<'static, ()> {
     TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The step of a stepped VST3 parameter (`stepCount` = `steps`) at normalized value `n`, as the SDK defines it: the
+/// range is cut in `steps + 1` equal parts.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn step_of(n: f64, steps: f64) -> f64 {
+    (n * (steps + 1.0)).floor().min(steps)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steps_are_equal_parts_of_the_range() {
+        for steps in 1..=200u32 {
+            for k in 0..=steps {
+                let back = crate::step_of(f64::from(k) / f64::from(steps), f64::from(steps));
+                assert_eq!(back, f64::from(k), "of {steps}");
+            }
+        }
+        // Values between two steps, as a plugin may start with: 0.25 of three steps is the first one.
+        assert_eq!([0.25, 0.34, 0.66, 0.67, 1.0].map(|n| crate::step_of(n, 2.0)), [0.0, 1.0, 1.0, 2.0, 2.0]);
+    }
 
     #[test]
     fn ids_parse() {

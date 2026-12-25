@@ -371,6 +371,29 @@ mod tests {
     }
 
     #[test]
+    fn the_host_hears_what_a_plugin_changed_and_says_what_it_supports() {
+        let h = HostContext::default();
+        assert!(!h.values_changed.load(Ordering::Relaxed) && !h.dirty.load(Ordering::Relaxed));
+        // SAFETY: as above.
+        unsafe {
+            use sv::{IComponentHandler2Trait as _, IPlugInterfaceSupportTrait as _};
+            assert_eq!(h.restartComponent(sv::RestartFlags_::kParamValuesChanged as i32), sb::kResultOk);
+            assert_eq!(h.restartComponent(sv::RestartFlags_::kIoChanged as i32), sb::kResultFalse, "not done here, and said so");
+            assert_eq!(h.setDirty(1), sb::kResultOk);
+            let known = sv::IMidiMapping::IID.map(|b| b as c_char);
+            assert_eq!(h.isPlugInterfaceSupported(&known), sb::kResultTrue);
+            let unused = sv::IUnitInfo::IID.map(|b| b as c_char);
+            assert_eq!(h.isPlugInterfaceSupported(&unused), sb::kResultFalse);
+            assert_eq!(h.isPlugInterfaceSupported(std::ptr::null()), sb::kInvalidArgument);
+        }
+        assert!(h.values_changed.load(Ordering::Relaxed) && h.dirty.load(Ordering::Relaxed));
+        // What a module's factory gets has a name and, on X11, the run loop VSTGUI needs.
+        assert!(host::FactoryHost::get().as_com_ref::<sv::IHostApplication>().is_some());
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert!(host::FactoryHost::get().as_com_ref::<sb::Linux::IRunLoop>().is_some());
+    }
+
+    #[test]
     fn host_objects_behave() {
         let pc = ParamChanges::new(2, 1);
         pc.set(5, 0, 0.25, 1);

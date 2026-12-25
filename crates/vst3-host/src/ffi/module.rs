@@ -1,5 +1,5 @@
 use super::editor::{EditorInner, EditorLink};
-use super::host::{ConnProxy, HostContext};
+use super::host::{ConnProxy, FactoryHost, HostContext};
 use super::instance::Instance;
 use super::process::{EventList, ParamChanges};
 use super::{
@@ -360,6 +360,12 @@ impl Bundle {
         // SAFETY: a non-null result is a factory pointer with one reference owned by the caller
         // (VST3 contract), which the `ComPtr` takes over.
         let factory = unsafe { ComPtr::from_raw(raw) }.ok_or_else(|| fail("GetPluginFactory returned null".into()))?;
+        // Before anything is asked of the factory, as the SDK's hosts do.
+        use vst3::Steinberg::IPluginFactory3Trait as _;
+        if let (Some(f3), Some(host)) = (factory.cast::<sb::IPluginFactory3>(), FactoryHost::get().as_com_ref::<sv::IHostApplication>()) {
+            // SAFETY: valid factory; the context lives as long as the process.
+            unsafe { f3.setHostContext(host.upcast::<FUnknown>().as_ptr()) };
+        }
         Ok(Bundle { factory, exit, entered_on, leaked: AtomicBool::new(false), _lib: ManuallyDrop::new(lib) })
     }
 

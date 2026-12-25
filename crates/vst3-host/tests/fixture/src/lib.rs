@@ -6,7 +6,8 @@
 //!   9 hidden, 11 bypass. The gain is sample-accurate, and MIDI CC 5 on channel 1 drives it too
 //!   (`IMidiMapping`). Starts at gain 0.5 (its state) although the declared default is 1.0.
 //!   Reports 3 samples of latency, 16 in mode C (at once, but never announced with
-//!   `restartComponent`, like a plugin that announces it later from a timer). State: the component
+//!   `restartComponent`, like a plugin that announces it later from a timer). Setting Mode C on the controller
+//!   also sets its gain to 0.25, announced with `kParamValuesChanged`. State: the component
 //!   stores the gain (one LE f64), the controller the Freq value and latest connection report
 //!   (two LE f64s). The controller is introduced by a component message while the halves connect
 //!   and reports no parameters before that answer. In an offline `process` the component posts a
@@ -418,6 +419,7 @@ struct ConnCheck {
 struct GainController {
     gain: AtomicU64,
     freq: AtomicU64,
+    mode: AtomicU64,
     /// The host-created introduction sent while connecting, as a controller that learns its
     /// parameter set only after the component answers.
     hello: Mutex<Option<ComPtr<IMessage>>>,
@@ -666,6 +668,7 @@ impl IEditControllerTrait for GainController {
         match id {
             7 => f64::from_bits(self.gain.load(Ordering::Relaxed)),
             12 => f64::from_bits(self.freq.load(Ordering::Relaxed)),
+            3 => f64::from_bits(self.mode.load(Ordering::Relaxed)),
             _ => 0.0,
         }
     }
@@ -674,6 +677,16 @@ impl IEditControllerTrait for GainController {
             self.gain.store(v.to_bits(), Ordering::Relaxed);
         } else if id == 12 {
             self.freq.store(v.to_bits(), Ordering::Relaxed);
+        } else if id == 3 {
+            self.mode.store(v.to_bits(), Ordering::Relaxed);
+        }
+        if id == 3 && v == 1.0 {
+            // Mode C is like a program: the controller takes over other values and only says that some changed.
+            self.gain.store(0.125f64.to_bits(), Ordering::Relaxed);
+            let handler = self.handler.lock().unwrap().clone();
+            if let Some(h) = handler {
+                assert_eq!(unsafe { h.restartComponent(RestartFlags_::kParamValuesChanged as i32) }, kResultOk);
+            }
         }
         kResultOk
     }
@@ -1204,6 +1217,7 @@ impl IPluginFactoryTrait for Factory {
             ComWrapper::new(GainController {
                 gain: AtomicU64::new(0.5f64.to_bits()),
                 freq: AtomicU64::new(0.5f64.to_bits()),
+                mode: AtomicU64::new(0),
                 hello: Mutex::new(None),
                 introduced: AtomicBool::new(false),
                 conn_report: AtomicU64::new(f64::NAN.to_bits()),
@@ -1216,7 +1230,13 @@ impl IPluginFactoryTrait for Factory {
             ComWrapper::new(Synth { level: AtomicU32::new(0), _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
         } else if cid == ECHO_CID || cid == MONO_IN_CID || cid == ANY_LAYOUT_CID {
             let mono_in = (cid == MONO_IN_CID).then(|| AtomicU64::new(SpeakerArr::kMono));
-            ComWrapper::new(Echo { held: [AtomicU32::new(0), AtomicU32::new(0)], mono_in, any_layout: cid == ANY_LAYOUT_CID, _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
+            ComWrapper::new(Echo {
+                held: [AtomicU32::new(0), AtomicU32::new(0)],
+                mono_in,
+                any_layout: cid == ANY_LAYOUT_CID,
+                _live: Live::new(&OBJECTS),
+            })
+            .to_com_ptr::<FUnknown>()
         } else if let Some((buses, channels)) = [(WIDE16_CID, (16, 64)), (WIDE32_CID, (32, 2)), (WIDE65B_CID, (65, 2)), (WIDE65_CID, (1, 65))]
             .into_iter()
             .find_map(|(c, layout)| (c == cid).then_some(layout))
