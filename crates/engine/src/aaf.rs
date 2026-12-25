@@ -7,7 +7,7 @@ mod linked;
 use crate::{Engine, EngineError, Result};
 use serde_json::{Value, json};
 use soundcraft_interchange::{Imported, Plan, build_session};
-use soundcraft_model::{ClipContent, ClipId, MarkerId, Session, SourceAudio, SourceId, TrackId};
+use soundcraft_model::{ClipContent, ClipId, MAX_NAME_CHARS, MarkerId, Session, SourceAudio, SourceId, TrackId};
 use soundcraft_time::MAX_POSITION;
 use std::{
     collections::{HashMap, HashSet},
@@ -148,16 +148,29 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
         linked += usize::from(src.media_identity.is_some());
         target.sources.push(src);
     }
-    let mut track_ids = Vec::new();
+    let (mut track_ids, mut renamed) = (Vec::new(), Vec::new());
     // The names in the session and in the file: a number must not make a name that another of its tracks has.
     let mut taken: HashSet<String> = target.tracks.iter().chain(&incoming.tracks).map(|t| t.name.clone()).collect();
     for mut track in incoming.tracks {
         track.id = TrackId(target.alloc());
-        let mut name = target.unique_track_name(&track.name);
-        if name != track.name && taken.contains(&name) {
-            name = (1u64..).map(|i| format!("{} {i}", track.name)).find(|n| !taken.contains(n)).unwrap_or(name);
+        let unique = |base: &str| {
+            let name = target.unique_track_name(base);
+            if name == track.name || !taken.contains(&name) {
+                return name;
+            }
+            (1u64..).map(|i| format!("{base} {i}")).find(|n| !taken.contains(n)).unwrap_or(name)
+        };
+        let mut name = unique(&track.name);
+        if name.chars().nth(MAX_NAME_CHARS).is_some() {
+            // Its number makes it too long, and cut back it would be the taken name again.
+            let mut base = track.name.clone();
+            soundcraft_model::truncate_chars(&mut base, MAX_NAME_CHARS - 8);
+            name = unique(&base);
         }
         taken.insert(name.clone());
+        if name != track.name {
+            renamed.push(format!("Track {} is renamed to {name}", track.name));
+        }
         track.name.clone_from(&name);
         for playlist in &mut track.playlists {
             playlist.name = name.clone();
@@ -172,6 +185,7 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
         target.tracks.push(track);
     }
     let mut warnings = built.report.warnings;
+    warnings.append(&mut renamed);
     let (mut markers, mut outside) = (0usize, 0usize);
     // Numbers after the highest one in use, then any free one below it.
     let used: HashSet<u32> = target.markers.iter().map(|m| m.number).collect();
