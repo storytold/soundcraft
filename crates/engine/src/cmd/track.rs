@@ -327,7 +327,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Input",
             [],
             None,
-            "{tracks?, input: none|bus name|hardware name, hardware?: true takes a hardware name even if a bus has it, cascade?: bool (`In N` on the first track, the channels after it on the next; the reply's `tracks` lists each {track, input}); MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
+            "{tracks?, input: none|bus name|hardware name, hardware?: true takes a hardware name even if a bus has it, cascade?: bool (`In N`, N up to 1024, on the first track, the channels after it on the next; the reply's `tracks` lists each {track, input}); MIDI and instrument tracks: none|MIDI:<channel 1-16 or *>:<device or *>}",
             has_selection,
             |e, p| route(e, p, true)
         ),
@@ -2075,6 +2075,9 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
                 "`cascade` needs a hardware input such as `In 3`: the first track gets it, each next track the channels after it",
             )
         })?;
+        if next > crate::no_input::MAX_HARDWARE_INPUT {
+            return Err(bad("track.input", format!("`cascade` can start at `In {}` at most, not `In {next}`", crate::no_input::MAX_HARDWARE_INPUT)));
+        }
         let mut assigned = Vec::new();
         for t in &tracks {
             if let Some(tr) = s.track_mut(*t) {
@@ -2949,9 +2952,15 @@ mod route_tests {
         assert_eq!(e.session().busses.len(), busses, "and the refused cascade made no bus");
         assert!(e.execute("track.input", &json!({"tracks": [a, b], "input": "none", "cascade": true})).is_err());
         assert!(e.execute("track.output", &json!({"tracks": [a, b], "output": "main", "cascade": true})).is_err(), "outputs don't cascade");
-        e.execute("track.input", &json!({"tracks": [a, b], "input": "In 999999999", "cascade": true})).unwrap();
+        // A start past the last one is refused, not moved: the first track gets what was asked or nothing changes.
+        let before = [a, b].map(|t| input(&e, t));
+        for start in ["In 1025", "In 1500", "In 999999999", "In 1025-1026"] {
+            assert!(e.execute("track.input", &json!({"tracks": [a, b], "input": start, "cascade": true})).is_err(), "{start}");
+            assert_eq!([a, b].map(|t| input(&e, t)), before, "{start} changed nothing");
+        }
+        e.execute("track.input", &json!({"tracks": [a, b], "input": "In 1024", "cascade": true})).unwrap();
         assert_eq!(input(&e, a), Route::Hardware("In 1024".into()));
-        assert_eq!(input(&e, b), Route::Hardware("In 1025-1026".into()));
+        assert_eq!(input(&e, b), Route::Hardware("In 1025-1026".into()), "the last start counts up past it");
         e.execute("track.input", &json!({"tracks": [a, b], "input": " in 0 ", "cascade": true})).unwrap();
         assert_eq!(input(&e, a), Route::Hardware("In 1".into()));
         assert_eq!(input(&e, b), Route::Hardware("In 2-3".into()));

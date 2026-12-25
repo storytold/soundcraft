@@ -50,14 +50,14 @@ fn occupied_input_start(name: &str) -> Option<usize> {
 }
 
 /// The highest channel inputs can start counting up from.
-const MAX_HARDWARE_INPUT: usize = 1024;
+pub(crate) const MAX_HARDWARE_INPUT: usize = 1024;
 
 /// The first channel, from 1, that a hardware input path names: 3 for `In 3` and `In 3-4`. `None`
-/// for anything else.
+/// for anything else. It may be above [`MAX_HARDWARE_INPUT`]; the caller refuses that.
 pub(crate) fn first_input_channel(name: &str) -> Option<usize> {
     let (prefix, number) = name.trim().split_at_checked(3)?;
     let start = prefix.eq_ignore_ascii_case("In ").then_some(number).and_then(parse_input_number);
-    start.map(|start| start.saturating_add(1).min(MAX_HARDWARE_INPUT))
+    start.map(|start| start.saturating_add(1))
 }
 
 /// The numbered hardware inputs a track `width` channels wide takes from the input path `name`: from the one it names on.
