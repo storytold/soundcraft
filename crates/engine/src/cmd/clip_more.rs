@@ -923,6 +923,9 @@ mod tests {
     fn a_copy_of_a_part_of_a_conformed_clip_has_its_tempo_but_not_its_whole_lengths() {
         let (mut e, t, pieces) = conformed_pieces();
         let has = |e: &Engine, family: &str, id: ClipId| e.session().edit.values.contains_key(&format!("clip.{family}.{}", id.0));
+        // Conformed itself, the piece has the lengths of its own, which the copy of a part must not take along.
+        e.execute("clip.conform_to_tempo", &json!({"clip": pieces[1].id.0})).unwrap();
+        assert!(has(&e, "len0", pieces[1].id) && has(&e, "conformed_len", pieces[1].id));
         e.execute("edit.duplicate", &json!({"tracks": [t.0], "start": 25_000, "end": 35_000})).unwrap();
         let copy = e.session().track(t).unwrap().clips().iter().find(|c| c.start == 35_000).unwrap().id;
         assert!(has(&e, "bpm", copy));
