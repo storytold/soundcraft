@@ -517,10 +517,15 @@ pub enum Gesture {
         track: TrackId,
         points: Vec<(Samples, f32)>,
     },
+    /// `start` is the value the point was grabbed at. `slid` turns on once the pointer has moved sideways from
+    /// `anchor`; until then the point keeps its time.
     Breakpoint {
         track: TrackId,
         param: soundcraft_model::AutoParam,
         at: Samples,
+        start: f32,
+        anchor: egui::Pos2,
+        slid: bool,
     },
     /// `slid` turns on once the pointer has moved sideways from `anchor_x`; until then the point keeps its time.
     GainPoint {
@@ -644,6 +649,8 @@ pub struct SoundApp {
     /// a session replacement should clear. A later command error, an explicit status or a
     /// replacement resets it.
     document_command_status: Option<String>,
+    /// What the last save said about plugin settings it couldn't read, taken off the status line by one that reads them.
+    save_note: Option<String>,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.

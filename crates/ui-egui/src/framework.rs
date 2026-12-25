@@ -218,17 +218,22 @@ impl SoundApp {
     }
 
     /// The framework's part of `App::logic`, after SoundCraft's own: the root window's close path. A close the app
-    /// asked for itself goes through; otherwise unsaved changes hold the window open while Save Changes asks, and
-    /// its answer quits the app.
+    /// asked for itself goes through. One during a pass is refused, and the take goes on. Otherwise unsaved changes hold
+    /// the window open while Save Changes asks, and its answer quits the app.
     pub fn close_path(&mut self, ctx: &egui::Context) {
         embed::logic(ctx, || {
             if crate::bounce::defer_close(self) {
                 return CloseDecision::Hold;
             }
-            if self.quit_requested || !crate::dialogs::ask_to_save(self, "app.quit", &serde_json::json!({})) {
-                CloseDecision::Close
-            } else {
+            if self.quit_requested {
+                return CloseDecision::Close;
+            }
+            if crate::menus::refuse_while_recording(self, "app.quit").is_some()
+                || crate::dialogs::ask_to_save(self, "app.quit", &serde_json::json!({}))
+            {
                 CloseDecision::Hold
+            } else {
+                CloseDecision::Close
             }
         });
     }
