@@ -1,5 +1,6 @@
 //! Immutable, bounded arrangement duplication. General clipboard editing is independent.
 
+use crate::edit::keep_cut_crossfades;
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationLane, AutomationPoint, Clip, ClipContent, ClipId, EditMode, Session, TrackId};
@@ -623,7 +624,7 @@ fn check_target(s: &Session, track: &soundcraft_model::Track) -> Result<()> {
 }
 
 /// Check and cost one clip of a target track: its copies, and how the destination edit touches it.
-fn cost_clip(s: &Session, c: &Clip, span: Span, limit: i64, budget: &mut Budget) -> Result<()> {
+fn cost_clip(s: &Session, c: &Clip, clips: &[Clip], span: Span, limit: i64, budget: &mut Budget) -> Result<()> {
     let Span { range, destination, count, shuffle, .. } = span;
     let end = c
         .start
@@ -638,6 +639,9 @@ fn cost_clip(s: &Session, c: &Clip, span: Span, limit: i64, budget: &mut Budget)
     budget.charge(pieces, points.saturating_mul(pieces), bytes.saturating_mul(pieces), 0, 1)?;
     if let Some(piece) = c.range().intersect(&range) {
         check_fragment(s, c, piece)?;
+        // A crossfade the selection cuts adds points to the copy's gain line.
+        let added = keep_cut_crossfades(c, clips, range).map_or(0, |kept| kept.gain_env.len().saturating_sub(c.gain_env.len()));
+        let (points, bytes) = (points.saturating_add(added), bytes.saturating_add(added.saturating_mul(64)));
         budget.charge(1, points, bytes.saturating_add(metadata_bytes), metadata, count)?;
     }
     if !touched {
@@ -818,7 +822,7 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         let limit = if span.shuffle { shuffle_limit(s, *id, destination.start, destination.len())? } else { i64::MAX };
         shuffle_limits.insert(*id, limit);
         for c in &playlist.clips {
-            cost_clip(s, c, span, limit, &mut budget)?;
+            cost_clip(s, c, &playlist.clips, span, limit, &mut budget)?;
         }
         if follow {
             for lane in &track.automation {
@@ -855,7 +859,8 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         }
         let span = Span { delay: soundcraft_mix::rtp_delay(s, id), ..span };
         for c in track.clips() {
-            copied_ids.extend(place_copies(s, c, span, &positions, &mut ids, &mut plan, &mut clips)?);
+            let kept = keep_cut_crossfades(c, track.clips(), range);
+            copied_ids.extend(place_copies(s, kept.as_ref().unwrap_or(c), span, &positions, &mut ids, &mut plan, &mut clips)?);
         }
         clips.sort_by_key(|c| (c.start, c.id.0));
         let automation = if follow {

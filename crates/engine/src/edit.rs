@@ -471,14 +471,82 @@ fn take_out_clips(s: &mut Session, ids: &[ClipId], shuffle: bool) -> usize {
     n
 }
 
-/// Copy the material inside `range` (clips trimmed to the range), relative to `range.start`.
+/// `c` with each crossfade fade that an edge of `range` cuts turned into points on its clip gain line, to be
+/// trimmed to the range; None when the range cuts none. `clips` are the clips of the playlist it comes from.
+///
+/// A [`Fade`] always runs from silence to full level over its own length, so it can't say "the rest of a longer
+/// fade": trimmed, one side of the crossfade would start or stop at full level on top of the other. A fade no
+/// other clip overlaps is left as it is.
+pub(crate) fn keep_cut_crossfades(c: &Clip, clips: &[Clip], range: Range) -> Option<Clip> {
+    if !c.is_audio() {
+        return None;
+    }
+    let cut = |span: Range| {
+        [range.start, range.end].iter().any(|at| span.start < *at && *at < span.end)
+            && clips.iter().any(|o| o.id != c.id && o.is_audio() && o.range().overlaps(&span))
+    };
+    let rises = cut(Range::new(c.start, c.start.saturating_add(c.fade_in.len)));
+    let falls = cut(Range::new(c.end().saturating_sub(c.fade_out.len), c.end()));
+    if !rises && !falls {
+        return None;
+    }
+    let mut part = c.clone();
+    if rises {
+        let fade = std::mem::take(&mut part.fade_in);
+        let len = fade.len;
+        fade_to_gain_line(&mut part, 0, len, |at| fade.gain(at as f32 / len as f32));
+    }
+    if falls {
+        let fade = std::mem::take(&mut part.fade_out);
+        let (len, end) = (fade.len, part.length);
+        fade_to_gain_line(&mut part, end.saturating_sub(len), end, |at| fade.gain(end.saturating_sub(at) as f32 / len as f32));
+    }
+    Some(part)
+}
+
+/// Add `gain` (linear, by offset from the clip start) over `from..=to` to the clip gain line of `c`, which plays
+/// straight lines in dB between its points. It gets as many points as keep it within half a percent of full level.
+fn fade_to_gain_line(c: &mut Clip, from: Samples, to: Samples, gain: impl Fn(Samples) -> f32) {
+    const PARTS: Samples = 8;
+    const NEAR: f32 = 0.005;
+    const SILENT_DB: f32 = -144.0;
+    let db = |at: Samples| {
+        let g = gain(at);
+        if g > 0.0 { (20.0 * g.log10()).max(SILENT_DB) } else { SILENT_DB }
+    };
+    let len = to.saturating_sub(from);
+    let mut at: Vec<Samples> = (0..=PARTS).map(|i| from.saturating_add(len / PARTS * i + len % PARTS * i / PARTS)).collect();
+    let mut open: Vec<(Samples, Samples)> = at.windows(2).filter_map(|w| Some((*w.first()?, *w.get(1)?))).collect();
+    while let Some((a, b)) = open.pop() {
+        let mid = a.saturating_add(b.saturating_sub(a) / 2);
+        if mid <= a {
+            continue;
+        }
+        let line = db(a) + (db(b) - db(a)) * (mid.saturating_sub(a) as f32 / b.saturating_sub(a) as f32);
+        if (10f32.powf(line / 20.0) - gain(mid)).abs() > NEAR {
+            at.push(mid);
+            open.extend([(a, mid), (mid, b)]);
+        }
+    }
+    // The line the clip has already keeps its own points.
+    at.extend(c.gain_env.iter().map(|&(t, _)| t).filter(|t| (from..=to).contains(t)));
+    at.sort_unstable();
+    at.dedup();
+    let points: Vec<(Samples, f32)> = at.into_iter().map(|t| (t, (c.env_db_at(t) + db(t)).max(SILENT_DB))).collect();
+    c.gain_env.retain(|(t, _)| !(from..=to).contains(t));
+    c.gain_env.extend(points);
+    c.gain_env.sort_by_key(|&(t, _)| t);
+}
+
+/// Copy the material inside `range` (clips trimmed to the range), relative to `range.start`. A crossfade that an
+/// edge of the range cuts keeps its level.
 pub fn copy_range(s: &Session, track: TrackId, range: Range) -> Vec<Clip> {
     let t = TimeCtx::of(s);
     let Some(tr) = s.track(track) else { return Vec::new() };
     let mut out = Vec::new();
     for c in tr.clips() {
         let Some(isect) = c.range().intersect(&range) else { continue };
-        let mut part = c.clone();
+        let mut part = keep_cut_crossfades(c, tr.clips(), range).unwrap_or_else(|| c.clone());
         if isect.start > part.start {
             let old = part.start;
             part.trim_start_to(isect.start);
