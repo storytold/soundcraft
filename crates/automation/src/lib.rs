@@ -564,6 +564,9 @@ mod tests {
         let mut h = Headless::new(Engine::default());
         let e = h.call("engine.execute", json!({"command": "window.plugin", "params": {"track": 1, "slot": 0}})).unwrap_err();
         assert!(e.contains("needs the open SoundCraft window"), "{e}");
+        // Nothing plays or records here either, so Record doesn't answer as if it had.
+        let e = h.call("engine.execute", json!({"command": "transport.record"})).unwrap_err();
+        assert!(e.contains("needs the open SoundCraft window"), "{e}");
         // A typo is not a window command: it stays an unknown command.
         let e = h.call("engine.execute", json!({"command": "window.plguin"})).unwrap_err();
         assert!(e.contains("unknown command"), "{e}");

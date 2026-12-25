@@ -25,6 +25,14 @@ impl SignalAge {
         }
     }
 
+    /// As old as this, `frames` sooner (never below zero).
+    pub(crate) fn sooner(self, frames: usize) -> Self {
+        match self {
+            Self::Known(age) => Self::Known(age.saturating_sub(u64::try_from(frames).unwrap_or(u64::MAX))),
+            other => other,
+        }
+    }
+
     pub(crate) fn delayed(self, frames: usize) -> Self {
         match self {
             Self::Known(age) => u64::try_from(frames).ok().and_then(|frames| age.checked_add(frames)).map_or(Self::Mixed, Self::Known),
@@ -98,20 +106,56 @@ impl<'a> Reader<'a> {
 /// Timeline position represented by a delayed source tap. Widen the entire expression before
 /// clamping, so advancing a frame near MIN/MAX does not lose an earlier delay subtraction.
 #[derive(Clone, Copy)]
-pub(super) struct Clock {
+pub(crate) struct Clock {
     position: Samples,
     age: u64,
+    /// The first position it reads: see [`Self::not_before`].
+    pub(crate) start: Samples,
+    stopped: bool,
 }
 
 impl Clock {
     pub(super) fn new(position: Samples, age: u64) -> Self {
-        Self { position, age }
+        Self { position, age, start: Samples::MIN, stopped: false }
     }
 
-    pub(super) fn at(self, frame: usize) -> Samples {
+    /// Not before `start`, where the transport was last moved to: what a plugin still holds then is from elsewhere, not
+    /// from the time before `start`.
+    pub(crate) fn not_before(self, start: Samples) -> Self {
+        Self { start, ..self }
+    }
+
+    /// At `position` for the whole block: the transport is stopped there, and what sounds is live.
+    pub(crate) fn stopped(self) -> Self {
+        Self { stopped: true, ..self }
+    }
+
+    /// The same sound `frames` later.
+    pub(crate) fn delayed(self, frames: usize) -> Self {
+        Self { age: self.age.saturating_add(u64::try_from(frames).unwrap_or(u64::MAX)), ..self }
+    }
+
+    /// How far behind the playhead the sound is.
+    pub(crate) fn late(self) -> Samples {
+        Samples::try_from(self.age).unwrap_or(Samples::MAX)
+    }
+
+    pub(crate) fn at(self, frame: usize) -> Samples {
+        if self.stopped {
+            return self.position;
+        }
         let frame = i128::try_from(frame).unwrap_or(i128::MAX);
         let at = i128::from(self.position).saturating_add(frame).saturating_sub(i128::from(self.age));
-        at.clamp(i128::from(Samples::MIN), i128::from(Samples::MAX)) as Samples
+        at.clamp(i128::from(self.start), i128::from(Samples::MAX)) as Samples
+    }
+
+    /// The frame that is at `position` ([`Self::at`]), or the first one after it. A stopped clock never gets there.
+    pub(crate) fn frame(self, position: Samples) -> usize {
+        if self.stopped {
+            return usize::MAX;
+        }
+        let frame = i128::from(position.max(self.start)).saturating_add(i128::from(self.age)).saturating_sub(i128::from(self.position));
+        usize::try_from(frame.max(0)).unwrap_or(usize::MAX)
     }
 }
 
@@ -129,7 +173,7 @@ fn frame_position(pos: Samples, frame: usize) -> Samples {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_mono_stereo(
     src: &[Vec<f32>],
-    frames: usize,
+    span: std::ops::Range<usize>,
     dst: &mut [Vec<f32>],
     gain: f32,
     law: PanLaw,
@@ -139,7 +183,7 @@ pub(super) fn apply_mono_stereo(
 ) {
     let clock = pos.into();
     let Some(src) = src.first() else { return };
-    for (i, sample) in src.iter().enumerate().take(frames) {
+    for (i, sample) in src.iter().enumerate().take(span.end).skip(span.start) {
         let at = clock.at(i);
         if mute.as_mut().is_some_and(|m| m.value(at) >= 0.5) {
             continue;
@@ -157,7 +201,7 @@ pub(super) fn apply_mono_stereo(
 /// applying only the exact mute gate. Sparse taps are prepared on the stack once per block.
 pub(super) fn apply_gated(
     src: &[Vec<f32>],
-    frames: usize,
+    span: std::ops::Range<usize>,
     dst: &mut [Vec<f32>],
     matrix: &Matrix,
     gain: f32,
@@ -178,7 +222,7 @@ pub(super) fn apply_gated(
             }
         }
     }
-    for i in 0..frames {
+    for i in span {
         if mute.value(clock.at(i)) >= 0.5 {
             continue;
         }
@@ -236,11 +280,11 @@ mod tests {
         let mut dst = vec![vec![0.0; 1]];
         let mut matrix = [[0.0; MAX_CHANNELS]; MAX_CHANNELS];
         matrix[0][0] = 1.0;
-        apply_gated(&[vec![0.25; 2]], 4, &mut dst, &matrix, 1.0, i64::MAX - 1, r);
+        apply_gated(&[vec![0.25; 2]], 0..4, &mut dst, &matrix, 1.0, i64::MAX - 1, r);
         assert_eq!(dst, vec![vec![0.25]]);
         let t = track(&[(i64::MIN, -1.0), (i64::MAX, 1.0)], false);
         let r = Reader::for_send(&t, AutoParam::SendPan, 0, i64::MAX - 1).unwrap();
-        apply_mono_stereo(&[vec![0.25; 2]], 4, &mut [], 1.0, PanLaw::Minus3, i64::MAX - 1, r, None);
+        apply_mono_stereo(&[vec![0.25; 2]], 0..4, &mut [], 1.0, PanLaw::Minus3, i64::MAX - 1, r, None);
     }
 
     #[test]
@@ -261,7 +305,7 @@ mod tests {
         let mut matrix = [[0.0; MAX_CHANNELS]; MAX_CHANNELS];
         matrix[0][0] = 1.0;
         let mut destination = vec![vec![0.0; 25]];
-        apply_gated(&[vec![0.25; 25]], 25, &mut destination, &matrix, 1.0, clock, reader);
+        apply_gated(&[vec![0.25; 25]], 0..25, &mut destination, &matrix, 1.0, clock, reader);
         assert_eq!(destination[0], (0..25).map(|frame| if (10..20).contains(&frame) { 0.0 } else { 0.25 }).collect::<Vec<_>>());
     }
 }
