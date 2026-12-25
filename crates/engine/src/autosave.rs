@@ -740,7 +740,7 @@ fn unfinished_takes(
                 known_run.push(path.clone());
             } else {
                 let folders = if in_media { &media } else { &folders };
-                match repair_take(&path, &file, folders, t.channels, plan.rate) {
+                match repair_take(&path, &file, folders, t.channels, plan.rate, true) {
                     Ok(frames) if frames > 0 => {
                         for done in known_run.drain(..) {
                             takes.push((t.track, done.clone()));
@@ -928,9 +928,11 @@ fn take_folders(left: &Leftover) -> Vec<PathBuf> {
 /// Make the header of the take recorded at `path`, which is at `file` now, cover all the audio in
 /// it, and cut the file to whole frames, dropping a partial last frame; returns its frames. The
 /// recorder rewrites the header only every second, so a crash leaves up to a second uncovered.
-/// Only a regular file in one of `folders` that starts with the header the recorder writes is
-/// touched.
-fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, rate: u32) -> std::io::Result<u64> {
+/// Only a regular file in one of `folders` that starts with the header the recorder writes, and
+/// that may be written where automation folders are in force, is touched. The header is put back
+/// as it was should writing the new one fail. `sync`: whether to wait until the file is on disk;
+/// Stop doesn't, as that waits for all the audio the system still holds for the file.
+fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, rate: u32, sync: bool) -> std::io::Result<u64> {
     let refuse = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
     if !std::fs::symlink_metadata(file)?.file_type().is_file() {
         return Err(refuse("not a regular file"));
@@ -939,6 +941,8 @@ fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, r
     if !folder.is_some_and(|d| folders.contains(&d)) {
         return Err(refuse("not in a folder SoundCraft records into"));
     }
+    // The file is rewritten: reading it isn't enough when automation folders are in force.
+    crate::file_access::check_write(file).map_err(|why| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why))?;
     // A WAV header holds no more channels than this: the plan is damaged.
     let channels = u16::try_from(channels).map_err(|_| refuse("not a take SoundCraft recorded"))?;
     let header = |frames| take_header(path, rate, channels, frames);
@@ -956,12 +960,41 @@ fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, r
     }
     let audio = f.metadata()?.len().saturating_sub(expected.len() as u64);
     let frames = audio / block;
-    std::io::Seek::rewind(&mut f)?;
-    f.write_all(&header(frames)?)?;
+    rewrite_header(&mut f, &head, &header(frames)?)?;
     // Without the start of a frame it ends in.
     f.set_len(expected.len() as u64 + frames * block)?;
-    f.sync_all()?;
+    if sync {
+        f.sync_all()?;
+    }
     Ok(frames)
+}
+
+/// Writes the header `new` over the start of `f`, which holds the header `old`. Should that fail
+/// part-way, `old` is put back (as far as that can be), so the file still starts with a header
+/// that recovery accepts and repairs.
+fn rewrite_header<F: std::io::Write + std::io::Seek>(f: &mut F, old: &[u8], new: &[u8]) -> std::io::Result<()> {
+    let put = |f: &mut F, header: &[u8]| f.seek(std::io::SeekFrom::Start(0)).and_then(|_| f.write_all(header));
+    put(f, new).inspect_err(|_| {
+        let _ = put(f, old);
+    })
+}
+
+/// The same for a take at Stop (which doesn't wait for the disk), recorded at `path` and at `file` now, which reads as `frames` long:
+/// only when the file holds more than its header says, because the last header couldn't be written.
+pub(crate) fn cover_take(path: &Path, file: &Path, frames: u64, channels: usize, rate: u32) -> std::io::Result<()> {
+    use std::io::Read as _;
+    let first = take_header(path, rate, u16::try_from(channels).unwrap_or(u16::MAX), 0)?;
+    let mut head = Vec::new();
+    std::fs::File::open(file)?.take(first.len() as u64).read_to_end(&mut head)?;
+    // The header a take starts with says 0 frames, but reads as one for all the audio after it. A
+    // Media Folder goes by what it says.
+    let frames = if head == first { 0 } else { frames };
+    let audio = std::fs::metadata(file)?.len().saturating_sub(first.len() as u64);
+    if audio / (channels.max(1) as u64).saturating_mul(4) <= frames {
+        return Ok(());
+    }
+    let folder: Vec<PathBuf> = file.parent().and_then(|d| std::fs::canonicalize(d).ok()).into_iter().collect();
+    repair_take(path, file, &folder, channels, rate, false).map(drop)
 }
 
 /// `head` is a header the recorder writes for a take whose frames are `block` bytes (`header`
@@ -1841,6 +1874,56 @@ mod tests {
 
     fn take_header(channels: u16, rate: u32, frames: u64) -> std::io::Result<Vec<u8>> {
         crate::io::take_header(Path::new("Vox_01.wav"), rate, channels, frames)
+    }
+
+    /// A file whose next write stores only `room` bytes and then fails once, as a drive that hiccups does.
+    struct Failing {
+        data: std::io::Cursor<Vec<u8>>,
+        room: Option<usize>,
+    }
+
+    impl std::io::Write for Failing {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            match self.room {
+                Some(0) => {
+                    self.room = None;
+                    Err(std::io::Error::other("the drive hiccuped"))
+                }
+                Some(room) => {
+                    let n = bytes.len().min(room);
+                    self.room = Some(room - n);
+                    self.data.write(&bytes[..n])
+                }
+                None => self.data.write(bytes),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl std::io::Seek for Failing {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.data.seek(to)
+        }
+    }
+
+    /// A header that fails part-way is put back as it was, so recovery still accepts and repairs
+    /// the take; one that is written whole is kept.
+    #[test]
+    fn a_header_that_fails_part_way_is_put_back() {
+        let (old, new) = (take_header(1, 48_000, 100).unwrap(), take_header(1, 48_000, 200).unwrap());
+        assert_eq!(old.len(), new.len());
+        let audio = vec![7u8; 16];
+        for room in [Some(0), Some(4), Some(old.len() - 1), None] {
+            let mut f = Failing { data: std::io::Cursor::new([old.clone(), audio.clone()].concat()), room };
+            let written = rewrite_header(&mut f, &old, &new);
+            let kept = if room.is_some() { &old } else { &new };
+            assert_eq!(written.is_ok(), room.is_none(), "{room:?}");
+            assert_eq!(f.data.get_ref()[..old.len()], kept[..], "{room:?}");
+            assert_eq!(f.data.get_ref()[old.len()..], audio[..], "the audio is untouched");
+        }
     }
 
     #[test]
