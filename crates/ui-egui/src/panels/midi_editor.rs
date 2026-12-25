@@ -1508,7 +1508,7 @@ fn note_pointer(
         app.midi.drag = None;
     }
     // Rubber-band selection on empty space.
-    if let (Some(a), Some(b)) = (app.midi.band, ui.ctx().pointer_latest_pos()) {
+    if let (Some(a), Some(b)) = (app.midi.band, ui.ctx().pointer_interact_pos()) {
         let band = Rect::from_two_pos(a, b);
         ui.painter().rect(
             band,
