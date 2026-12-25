@@ -1,0 +1,101 @@
+//! #2858: every insert slot a track has is in a section that the Mix window, the Edit window and
+//! Track › Bypass Inserts can show or reach, so no plugin sits in a slot nobody sees.
+
+use egui::vec2;
+use egui_kittest::kittest::Queryable;
+use serde_json::json;
+use soundcraft_model::INSERT_SLOTS;
+use soundcraft_ui_egui::{Services, SoundApp, menus};
+
+type Harness = egui_kittest::Harness<'static, SoundApp>;
+
+/// A track "Vox" with a Gain in every insert slot.
+fn full_track() -> SoundApp {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "Vox"})).unwrap();
+    let vox = app.engine.session().tracks[0].id.0;
+    for slot in 0..INSERT_SLOTS {
+        app.run("mix.insert", json!({"track": vox, "slot": slot, "plugin": "gain"})).unwrap();
+    }
+    app.run("edit.select", json!({"tracks": [vox], "exact": true})).unwrap();
+    app
+}
+
+fn harness(app: SoundApp) -> Harness {
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1800.0, 1400.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    h
+}
+
+/// The Inserts items of one menu, in menu order.
+fn insert_items(menu: &str) -> Vec<String> {
+    fn find<'a>(nodes: &'a [menus::MenuNode], path: &str) -> Option<&'a menus::MenuNode> {
+        nodes.iter().find_map(|n| if n.path == path { Some(n) } else { find(&n.children, path) })
+    }
+    let tree = menus::tree();
+    let node = find(&tree, menu).unwrap_or_else(|| panic!("no menu {menu}"));
+    node.children.iter().map(|n| n.path.clone()).filter(|p| p.contains("> Inserts ")).collect()
+}
+
+fn pick(app: &mut SoundApp, path: &str) {
+    let id = menus::command_for_path(path, &menus::ui_aliases()).unwrap_or_else(|| panic!("{path} has no command"));
+    assert!(menus::item_state(app, path, Some(&id)).0, "{path} is disabled");
+    menus::invoke_menu(app, &id, path);
+}
+
+/// The insert slots of Vox shown now.
+fn shown(h: &Harness) -> Vec<usize> {
+    (0..INSERT_SLOTS).filter(|s| h.query_all_by_label(&format!("Insert {} for Vox", char::from(b'A' + *s as u8))).count() > 0).collect()
+}
+
+#[test]
+fn the_insert_sections_show_every_slot_five_at_a_time() {
+    for (window, minimal, menu) in [
+        ("window.mix", "View > Mix Window Views > Minimal", "View > Mix Window Views"),
+        ("window.edit", "View > Edit Window Views > Minimal", "View > Edit Window Views"),
+    ] {
+        let mut app = full_track();
+        app.run(window, json!({})).unwrap();
+        let vox = app.engine.session().tracks[0].id.0;
+        app.run("track.height", json!({"tracks": [vox], "height": "jumbo"})).unwrap();
+        pick(&mut app, minimal);
+        let mut h = harness(app);
+        assert!(shown(&h).is_empty(), "{menu}: Minimal hides the inserts");
+        let mut seen = Vec::new();
+        for item in insert_items(menu) {
+            pick(h.state_mut(), &item);
+            h.run_steps(4);
+            let now = shown(&h);
+            assert_eq!(now.len(), 5, "{item} shows its five slots: {now:?}");
+            seen.extend(now);
+            pick(h.state_mut(), &item);
+            h.run_steps(4);
+            assert!(shown(&h).is_empty(), "{item} hides them again");
+        }
+        assert_eq!(seen, (0..INSERT_SLOTS).collect::<Vec<_>>(), "{menu}: every slot is in one section, in order");
+        pick(h.state_mut(), &format!("{menu} > All"));
+        h.run_steps(4);
+        assert_eq!(shown(&h).len(), INSERT_SLOTS, "{menu}: All shows every slot");
+    }
+}
+
+#[test]
+fn bypass_inserts_reaches_every_slot_five_at_a_time() {
+    let mut app = full_track();
+    let bypassed = |app: &SoundApp| -> Vec<usize> {
+        let inserts = &app.engine.session().tracks[0].mixer.inserts;
+        inserts.iter().enumerate().filter(|(_, i)| i.as_ref().is_some_and(|i| i.bypass)).map(|(k, _)| k).collect()
+    };
+    for (n, item) in insert_items("Track > Bypass Inserts").iter().enumerate() {
+        pick(&mut app, item);
+        assert_eq!(bypassed(&app), (0..(n + 1) * 5).collect::<Vec<_>>(), "after {item}");
+    }
+    assert_eq!(bypassed(&app).len(), INSERT_SLOTS);
+}
