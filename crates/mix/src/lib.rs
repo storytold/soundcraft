@@ -146,6 +146,9 @@ pub const CLIP_FX_MAX_GAIN_DB: f32 = 24.0;
 /// Top of a send fader, the same +12 dB `AutoParam::SendLevel` ranges up to (#884).
 pub const SEND_LEVEL_MAX_DB: f32 = 12.0;
 
+/// Where a track's fader stops in playback: its volume, trim and VCA levels together go no higher.
+pub const FADER_MAX_DB: f32 = 12.0;
+
 /// Default (stereo) main mix width. The actual width is [`main_channels`].
 pub const MAIN_CHANNELS: usize = 2;
 

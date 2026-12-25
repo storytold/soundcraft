@@ -976,7 +976,7 @@ fn apply_fader(t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize)
     let ramp = fader_ramp(&mut strip.fader_db, [volume, vca_level], strip.clock, frames);
     let levels =
         if strip.muted { [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0), Level::Fixed(0.0)] } else { [volume, trim, vca_level, ramp] };
-    apply_gain(&levels, strip.clock, frames, 12.0, &mut strip.buf);
+    apply_gain(&levels, strip.clock, frames, crate::FADER_MAX_DB, &mut strip.buf);
 }
 
 /// Whether mute automation mutes the track at `at`: its own, or that of its active VCA Master. `None` when neither lane
