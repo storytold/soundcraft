@@ -136,7 +136,7 @@ pub(crate) fn theme_with(mut theme: ThemeDef, look: &CustomLook) -> ThemeDef {
     theme
 }
 
-fn pinned(theme: &ThemeDef, mode: Mode, token: ColorToken, color: Color32) -> Result<ThemeDef, String> {
+pub(crate) fn pinned(theme: &ThemeDef, mode: Mode, token: ColorToken, color: Color32) -> Result<ThemeDef, String> {
     craft_theme::edit::apply(theme, &Edit::SetPin { slot: PinSlot::theme(), mode, token, color: to_rgba(color) }).map_err(|e| e.to_string())
 }
 
