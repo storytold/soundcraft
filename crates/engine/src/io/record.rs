@@ -202,9 +202,17 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
     let placed = placed.recording();
     let kept: Vec<Take> = plan.takes.iter().filter(|t| retry.contains(&t.track)).cloned().collect();
     let kept = (!kept.is_empty()).then(|| Recording { takes: kept, ..plan.clone() });
-    if unused.is_empty() {
-        return (placed, kept);
+    if !unused.is_empty() {
+        for err in delete_takes(e, &unused) {
+            log::warn!("recording: couldn't remove the unused take: {err}");
+        }
     }
+    (placed, kept)
+}
+
+/// Deletes `files`, take files nothing was placed from, and leaves those a source names, in the session, in a document
+/// Undo or Redo can bring back, or in the session as last saved. Returns those that couldn't be deleted, with the reason.
+pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
     // Each path a source names, resolved once, so a Stop with many takes, sources and undo steps
     // stays cheap. A relative path is taken both ways: a saved source's is relative to the session
     // folder, an import's since the last save to the working folder.
@@ -219,14 +227,8 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
             used.insert(super::resolved(&d.join(path)));
         }
     }
-    for path in unused {
-        if !used.contains(&super::resolved(&path))
-            && let Err(err) = super::remove_file(&path)
-        {
-            log::warn!("recording: couldn't remove the unused take: {err}");
-        }
-    }
-    (placed, kept)
+    let gone = |path: &&PathBuf| super::file_found(path) && !used.contains(&super::resolved(path));
+    files.iter().filter(gone).filter_map(|path| super::remove_file(path).err()).map(|err| err.to_string()).collect()
 }
 
 /// Turn recorded take files into clips at `start`, as one undo step ("Record"); each file is the

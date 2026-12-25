@@ -522,7 +522,9 @@ impl SoundApp {
     /// every pass of it goes. Destructive Record does not allow it. Otherwise it is Stop.
     fn cancel_take(&mut self) {
         if !self.engine.transport.recording {
-            self.stop_play();
+            if self.is_playing() {
+                self.stop_play();
+            }
             return;
         }
         if self.engine.session().edit.record_mode == "destructive" {
@@ -558,21 +560,16 @@ impl SoundApp {
         let plan = self.take_plan.take();
         self.punch = None;
         self.autosaved_rev = 0;
-        let files: Vec<std::path::PathBuf> = match (&mut self.recorder, &plan) {
-            (Some(r), _) => r.finish().0.into_iter().map(|(_, path)| path).collect(),
-            (None, Some(plan)) => plan.takes.iter().map(|t| t.path.clone()).collect(),
-            (None, None) => Vec::new(),
-        };
+        // The recorder names every file of a long take, but not one it got no input for.
+        let mut files: Vec<std::path::PathBuf> = plan.iter().flat_map(|p| &p.takes).map(|t| t.path.clone()).collect();
+        let recorded = self.recorder.as_mut().map(|r| r.finish().0).unwrap_or_default();
+        files.extend(recorded.into_iter().map(|(_, path)| path));
+        files.sort();
+        files.dedup();
         // The audio engine still answers for the pass, so the next one does not wait on it.
         let _ = self.await_midi_capture(midi_pass);
         self.discard_midi_take();
-        let left: Vec<String> = files
-            .iter()
-            .filter_map(|f| match std::fs::remove_file(f) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(format!("{}: {e}", f.display())),
-                _ => None,
-            })
-            .collect();
+        let left = soundcraft_engine::io::delete_takes(&self.engine, &files);
         (!left.is_empty()).then(|| crate::localized_format!("could not delete {files}", files = left.join("; ")))
     }
 
@@ -2605,6 +2602,28 @@ mod tests {
         assert!(take.exists());
         assert!(app.ui.status.contains("Destructive Record"), "{}", app.ui.status);
         let _ = std::fs::remove_dir_all(take.parent().unwrap());
+    }
+
+    /// The finished first file of a long take can be linked into the session while the take goes on.
+    #[test]
+    fn a_cancelled_take_leaves_a_file_the_session_links() {
+        let take = take_file("cancel-linked", 48_000);
+        let (mut app, _) = recording_into(&take, None);
+        app.run("file.import_audio", json!({"path": take, "link": true})).unwrap();
+        press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
+        assert!(!app.engine.transport.recording);
+        assert!(take.exists(), "a clip plays this file");
+        let _ = std::fs::remove_dir_all(take.parent().unwrap());
+    }
+
+    /// While stopped Cmd+. changes nothing, also with Insertion Follows Playback on.
+    #[test]
+    fn cmd_period_while_stopped_keeps_the_selection() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+        app.run("edit.select", json!({"tracks": ["Kick"], "start": 48_000, "end": 96_000})).unwrap();
+        press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
+        assert_eq!(app.engine.session().edit.selection, Range::new(48_000, 96_000));
     }
 
     /// A take file that cannot be removed is reported, not passed over: the take is still not
