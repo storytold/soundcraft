@@ -185,7 +185,7 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         return;
     }
     // With none selected, the keys of the focused roll edit the note the focus is on.
-    let on_focused = app.midi.selected.is_empty() && super::roll_focus::has_keyboard(ui.ctx());
+    let on_focused = app.midi.selected.is_empty() && !g.sequence.notes.is_empty() && super::roll_focus::has_keyboard(ui.ctx());
     if open_menu {
         if on_focused {
             app.midi.selected = app.midi.edited_notes(g.sequence.notes.len());

@@ -105,6 +105,39 @@ fn default_float(panel: Panel) -> Option<Rect> {
     }
 }
 
+/// `workspace` as a dock in `area` shows it, when a floating window doesn't fit there as saved: a window larger than
+/// the area shows as large as the area, and one still where it opens by default moves inside. A window placed by hand
+/// that fits stays where it is. The saved layout keeps its size for a larger screen.
+fn fit_floating(workspace: &Workspace, area: Rect) -> Option<Workspace> {
+    let mut fitted: Option<Workspace> = None;
+    for window in &workspace.layout().floating {
+        let Some(panel) = window.panels().next().copied() else { continue };
+        let size = window.rect.size().min(area.size());
+        if size == window.rect.size() && default_float(panel) != Some(window.rect) {
+            continue;
+        }
+        let at = window.rect.min.min(area.max - size).max(area.min);
+        let rect = Rect::from_min_size(at, size);
+        if rect != window.rect
+            && apply(fitted.get_or_insert_with(|| workspace.clone()), Action::move_floating_with_edge(panel, rect, window.edge)).is_err()
+        {
+            return None;
+        }
+    }
+    fitted
+}
+
+/// A move or resize of a floating window that `shown` has smaller than `saved`: a side the user left as shown keeps its
+/// saved length.
+fn keep_saved_size(action: Action<Panel>, saved: &Workspace, shown: &Workspace) -> Action<Panel> {
+    let Action::MoveFloating { panel, rect, edge, .. } = action else { return action };
+    let size = |w: &Workspace| w.layout().floating.iter().find(|f| f.panels().any(|p| *p == panel)).map(|f| f.rect.size());
+    let (Some(saved), Some(shown)) = (size(saved), size(shown)) else { return action };
+    let side = |now: f32, shown: f32, saved: f32| if (now - shown).abs() < 0.5 { saved } else { now };
+    let size = vec2(side(rect.width(), shown.x, saved.x), side(rect.height(), shown.y, saved.y));
+    Action::move_floating_with_edge(panel, Rect::from_min_size(rect.min, size), edge)
+}
+
 /// The dock side and column width a panel opens in when it has no recorded place.
 fn default_dock(panel: Panel) -> Option<(DockEdge, f32)> {
     match panel {
@@ -855,7 +888,8 @@ impl DockPanels<Panel> for Panels<'_> {
         // Tab is the view's to its release: the repeats of the one that reached the last stop stay here.
         let shortcuts_run = ui.ctx().viewport_id() == egui::ViewportId::ROOT;
         let held = self.app.docks.view_focus(self.edit).kept_tab && ui.input(|input| input.key_down(egui::Key::Tab));
-        let keeps_tab = |app: &crate::SoundApp| shortcuts_run && (held || crate::shortcuts::tab_has_work(app));
+        let keeps = |app: &crate::SoundApp, shift| shortcuts_run && (held || crate::shortcuts::tab_has_work(app, shift));
+        let keeps_tab = |app: &crate::SoundApp| (keeps(app, false), keeps(app, true));
         // Declared before the widgets drawn over it, for its place in Tab order, and again after this pass's input has
         // changed what Tab has to do.
         crate::framework::host_canvas(ui.ctx(), id, keeps_tab(self.app));
@@ -867,7 +901,7 @@ impl DockPanels<Panel> for Panels<'_> {
         }
         focus_session_view(self.app, ui, self.edit, rect);
         let kept_tab = keeps_tab(self.app);
-        self.app.docks.view_focus(self.edit).kept_tab = kept_tab;
+        self.app.docks.view_focus(self.edit).kept_tab = kept_tab.0;
         crate::framework::host_canvas(ui.ctx(), id, kept_tab);
         Some(rect.height())
     }
@@ -895,7 +929,8 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
         ui.ctx().data_mut(|data| data.remove::<egui::Rect>(egui::Id::unique("soundcraft-midi-body")));
     }
     refresh_specs(app);
-    let shown = app.docks.shown(edit, &workspace);
+    let fitted = fit_floating(&workspace, ui.available_rect_before_wrap());
+    let shown = app.docks.shown(edit, fitted.as_ref().unwrap_or(&workspace));
     // The specs leave the app while its panels borrow it, and come back with their revision.
     let specs = std::mem::take(&mut app.docks.specs);
     // Floating windows stay inside the app window; a drop at an empty window edge makes a dock there, and the top and
@@ -910,8 +945,13 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
     app.docks.specs = specs;
     let _ = sync(&mut workspace, app, edit, here);
     publish_visibility(app, &workspace, edit, here);
+    let actions: Vec<_> = output.actions.into_iter().chain(output.requested).collect();
+    let actions = match &fitted {
+        Some(fitted) => actions.into_iter().map(|action| keep_saved_size(action, &workspace, fitted)).collect(),
+        None => actions,
+    };
     store(app, workspace, edit);
-    for action in output.actions.into_iter().chain(output.requested) {
+    for action in actions {
         if let Err(error) = command_for(app, &DockCommand::Layout(action), edit) {
             app.ui.status = crate::localized_format!("Panel move was not applied: {error}", error = error);
         }
@@ -944,7 +984,7 @@ fn panel_limits(panel: &Panel) -> SizeLimits {
         Panel::Memory => (vec2(260.0, 160.0), SizeLimits::BOUND),
         Panel::History => (vec2(200.0, 160.0), 720.0),
         Panel::Plugins => (vec2(320.0, 240.0), SizeLimits::BOUND),
-        Panel::PluginBrowser => (vec2(720.0, 360.0), SizeLimits::BOUND),
+        Panel::PluginBrowser => (vec2(720.0, 240.0), SizeLimits::BOUND),
         Panel::PluginSlot => (vec2(340.0, 360.0), SizeLimits::BOUND),
     };
     SizeLimits::new(min, vec2(max_width, SizeLimits::BOUND))

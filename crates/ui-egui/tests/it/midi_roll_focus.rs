@@ -357,6 +357,7 @@ fn cut_from_a_focused_note_leaves_the_clip() {
         press_with(&mut h, Key::X, Modifiers::COMMAND);
         assert!(h.state().engine.session().find_clip(soundcraft_model::ClipId(clip)).is_some(), "Cut took the clip");
         assert_eq!(notes(&h, clip).len(), left);
+        assert!(!h.state().ui.status.contains("indices"), "{}", h.state().ui.status);
     }
     press_with(&mut h, Key::Z, Modifiers::COMMAND);
     assert_eq!(notes(&h, clip).len(), 1, "one Undo brings one note back");

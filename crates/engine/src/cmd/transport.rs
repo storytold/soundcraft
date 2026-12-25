@@ -1,15 +1,18 @@
 //! Transport commands. They update the session's stopped playhead and queue requests for the
 //! host's audio engine (which may be absent when headless).
-use super::{CommandSpec, always, bad, f64_or, position_param};
+use super::{CommandSpec, always, bad, bool_or, f64_or, position_param};
 
-use crate::{Engine, Result, TransportRequest, cmd};
+use crate::{Engine, EngineError, Result, TransportRequest, cmd};
 use serde_json::{Value, json};
 use soundcraft_time::{MAX_POSITION, TempoMap, TimeFormat};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(noundo "transport.play", "Play", [], Some("Space"), "{from?: position}", always, |e, p| {
+        cmd!(noundo "transport.play", "Play", [], Some("Space"), "{from?: position} — with `from`, playback starts over there, so a recording has to be stopped first", always, |e, p| {
             if let Some(at) = position_param(e, "transport.play", p, "from")? {
+                if e.records_on() {
+                    return Err(EngineError::Disabled("transport.play".into(), "stop recording first".into()));
+                }
                 e.transport_requests.push(TransportRequest::PlayFrom(at.max(0)));
             } else {
                 e.transport_requests.push(TransportRequest::Play);
@@ -22,13 +25,13 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "transport.pause", "Pause", [], None, "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Pause); Ok(json!({})) }),
         cmd!(noundo "transport.half_speed", "Half-Speed Playback", [], Some("Shift+Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::HalfSpeed); Ok(json!({})) }),
         cmd!(noundo "transport.play_selection", "Play Edit", ["Edit", "Selection"], Some("Alt+["), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::PlaySelection); Ok(json!({})) }),
-        cmd!(noundo "transport.rtz", "Return to Zero", [], Some("Home"), "{}", always, |e, _| move_to(e, 0, TransportRequest::ReturnToZero)),
-        cmd!(noundo "transport.go_to_end", "Go to End", [], Some("End"), "{}", always, |e, _| { let end = e.session().content_end(); locate(e, end) }),
+        cmd!(noundo "transport.rtz", "Return to Zero", [], Some("Home"), "{}", always, |e, _| return_to_zero(e)),
+        cmd!(noundo "transport.go_to_end", "Go to End", [], Some("End"), "{}", always, |e, _| { let end = e.session().content_end(); move_to(e, end, TransportRequest::GoToEnd(end)) }),
         cmd!(noundo "transport.rewind", "Rewind", [], None, "{seconds?: number} (default: previous bar in Bars|Beats, 16 frames in Feet+Frames, 1 nominal second aligned to a frame in Timecode, otherwise 1 second)", always, |e, p| step(e, p, false)),
         cmd!(noundo "transport.fast_forward", "Fast Forward", [], None, "{seconds?: number} (default: next bar in Bars|Beats, 16 frames in Feet+Frames, 1 nominal second aligned to a frame in Timecode, otherwise 1 second)", always, |e, p| step(e, p, true)),
-        cmd!(noundo "transport.locate", "Locate", [], None, "{at: position}", always, |e, p| {
-            let at = position_param(e, "transport.locate", p, "at")?.ok_or_else(|| bad("transport.locate", "`at` required"))?;
-            locate(e, at.max(0))
+        cmd!(noundo "transport.locate", "Locate", [], None, "{at: position, cue?: bool} — a locate during a record pass ends the pass there and the transport plays on from `at`. With cue, the move is a move of the edit selection (as Tab's): during a pass the transport stays put and recording goes on, and the selection applies after Stop; otherwise it is a locate", always, |e, p| {
+            let at = position_param(e, "transport.locate", p, "at")?.ok_or_else(|| bad("transport.locate", "`at` required"))?.max(0);
+            if bool_or(p, "cue", false) { move_to(e, at, TransportRequest::Cue(at)) } else { locate(e, at) }
         }),
         cmd!(noundo "transport.status", "Transport Status", [], None, "{}", always, |e, _| Ok(json!(e.transport))),
     ]
@@ -68,7 +71,7 @@ fn step(e: &mut Engine, params: &Value, forward: bool) -> Result<Value> {
             if forward { position + distance } else { (position - distance).max(0) }
         }
     };
-    let result = locate(e, at)?;
+    let result = move_to(e, at, TransportRequest::Step(at))?;
     // A stopped locate can move the playhead while retaining a containing selection.
     // Only continue that step until a new edit or transport action chooses an origin.
     e.stopped_step_revision = (stopped_step && !e.session().edit.selection.is_empty()).then_some(e.revision);
@@ -113,6 +116,17 @@ fn locate(e: &mut Engine, at: i64) -> Result<Value> {
     move_to(e, at, TransportRequest::Locate(at))
 }
 
+/// Return to Zero. A Record queued before it reads the edit selection only when the host starts
+/// its pass: it keeps the selection it was asked with. The selection itself moves now, in order
+/// with the commands before and after (and into Restore Last Selection).
+fn return_to_zero(e: &mut Engine) -> Result<Value> {
+    let asked = e.session().edit.selection;
+    for r in e.transport_requests.iter_mut().filter(|r| **r == TransportRequest::Record) {
+        *r = TransportRequest::RecordInto(asked);
+    }
+    move_to(e, 0, TransportRequest::ReturnToZero)
+}
+
 /// Move the stopped playhead (and an insertion that does not contain it) to `at`, and queue `request` for the host.
 fn move_to(e: &mut Engine, at: i64, request: TransportRequest) -> Result<Value> {
     let s = e.session_mut();
@@ -139,7 +153,7 @@ mod tests {
         assert_eq!(e.execute(command, &params).unwrap()["at"], to, "{command}");
         assert_eq!(e.session().edit.playhead, to);
         assert_eq!(e.session().edit.selection, selection);
-        assert!(matches!(e.transport_requests.as_slice(), [TransportRequest::Locate(at)] if *at == to));
+        assert!(matches!(e.transport_requests.as_slice(), [TransportRequest::Step(at)] if *at == to));
     }
 
     fn quarter_bar_selection() -> Engine {
