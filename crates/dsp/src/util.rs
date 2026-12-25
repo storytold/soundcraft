@@ -161,9 +161,22 @@ impl Switch {
         if self.fresh {
             return 0;
         }
-        let running = if self.from != self.to { ((1.0 - self.level) / self.step).ceil().max(0.0) as usize } else { 0 };
-        let waiting = if wanted != self.to { (1.0 / self.step).ceil() as usize } else { 0 };
+        let running = if self.from != self.to { self.steps_from(self.level) } else { 0 };
+        let waiting = if wanted != self.to { self.steps_from(0.0) } else { 0 };
         running.saturating_add(waiting)
+    }
+
+    /// How many `follow` calls take a fade from `level` to its end. It adds the same f32 steps
+    /// `follow` adds, since their rounding can need one call more than `(1 - level) / step`.
+    fn steps_from(&self, mut level: f32) -> usize {
+        // A bound so that a step too small to move the level cannot loop for ever.
+        let bound = (1.0 / self.step).ceil() as usize + 2;
+        let mut n = 0;
+        while level < 1.0 && n < bound {
+            level += self.step;
+            n += 1;
+        }
+        n
     }
 
     #[inline]

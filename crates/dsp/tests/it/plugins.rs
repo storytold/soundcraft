@@ -1095,6 +1095,13 @@ fn switches_do_not_click() {
             // The switch comes at several points of the tone's cycle.
             for at in 200..208 {
                 let out = play(id, &[set, &[(param, before)]].concat(), Some((param, after)), at);
+                // `f32::max` skips NaN, so the comparisons below need finite renders to mean anything.
+                for (what, render) in [("switched", &out), ("old", &start), ("new", &target)] {
+                    assert!(
+                        render.iter().all(|s| s.is_finite()),
+                        "{id}: {param} from {before} to {after} has non-finite samples in the {what} render"
+                    );
+                }
                 let step = steepest(&out[4_800..]);
                 assert!(step <= limit, "{id}: {param} from {before} to {after} steps by {step}, {limit} is smooth");
                 // The new setting does take over: the end of the render is the one of the setting alone.
