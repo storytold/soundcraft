@@ -465,6 +465,8 @@ impl SoundApp {
         };
         let (placed, kept) = soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &placing, takes);
         self.take_plan = kept;
+        // The takes are placed outside the command path, and can overwrite a clip an open dialog is for.
+        self.dialogs.session_changed(self.engine.session());
         // With no autosave folder the plan can't be kept past this Stop either.
         let unkept = self.drop_plan_without_autosave();
         let ids = placed.clips;
