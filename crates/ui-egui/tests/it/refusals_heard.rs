@@ -166,18 +166,22 @@ fn a_failing_autosave_is_heard_once() {
     std::fs::write(&blocked, "a file where the autosave folder should be").unwrap();
     let mut h = harness(demo_engine(), |app| app.autosave_dir = Some(blocked.clone()));
     let before = h.state().ui.announcements;
-    for edit in 0..3 {
-        h.state_mut().run("track.new", json!({"kind": "audio"})).unwrap();
+    h.state_mut().run("track.new", json!({"kind": "audio"})).unwrap();
+    h.state_mut().ui.status = "Something else".into();
+    until_status(&mut h, "Autosave failed");
+    h.run_steps(10);
+    assert_eq!(saying(&h, "Autosave failed").len(), 1, "{}", h.state().ui.status);
+    assert_eq!(h.state().ui.announcements, before + 1);
+    // The announcement is kept for a while, and goes. Then a plain message takes the status line, and the same failure
+    // after the next edit must not bring the old announcement back.
+    for edit in 1..4 {
         h.state_mut().ui.status = "Something else".into();
-        for _ in 0..200 {
-            h.run_steps(1);
-            if h.state().ui.status.starts_with("Autosave failed") {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        h.run_steps(60);
+        assert!(saying(&h, "Autosave failed").is_empty(), "edit {edit}: the kept announcement went");
+        h.state_mut().run("track.new", json!({"kind": "audio"})).unwrap();
+        until_status(&mut h, "Autosave failed");
         h.run_steps(10);
-        assert_eq!(saying(&h, "Autosave failed").len(), 1, "edit {edit}: {}", h.state().ui.status);
+        assert!(saying(&h, "Autosave failed").is_empty(), "edit {edit}: {}", h.state().ui.status);
         assert_eq!(h.state().ui.announcements, before + 1, "edit {edit}");
     }
     std::fs::remove_file(&blocked).unwrap();

@@ -87,6 +87,10 @@ impl SoundApp {
     fn say_autosave_failed(&mut self, e: impl std::fmt::Display) {
         let message = crate::localized_format!("Autosave failed: {e}", e = e);
         if std::mem::replace(&mut self.autosave_failure_heard, true) {
+            // The same words back on the status line would be published, and heard, again.
+            if self.ui.announcement == message {
+                self.ui.announcement.clear();
+            }
             self.ui.status = message;
         } else {
             self.ui.say_for_sure(message);
@@ -102,12 +106,19 @@ impl SoundApp {
 
     /// Write the session to its own folder under `root` and wait for it; false when that failed.
     fn autosave_to(&mut self, root: &std::path::Path) -> bool {
+        // A background write that worked before this one says nothing of how this one goes.
+        if let Some(w) = &self.autosaver {
+            w.worked();
+        }
         self.queue_autosave(root.to_path_buf());
         let Some(w) = &self.autosaver else { return false };
         let written = w.flush();
+        let worked = w.worked();
         match &written {
-            // It works again, so the next failure is news.
-            Ok(()) => self.autosave_failure_heard = false,
+            // It works again, so the next failure is news. (A write that only reported a failure, of the list of
+            // take folders, didn't work: that failure is still to come.)
+            Ok(()) if worked => self.autosave_failure_heard = false,
+            Ok(()) => {}
             Err(e) => self.say_autosave_failed(e),
         }
         written.is_ok()
