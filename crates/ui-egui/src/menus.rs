@@ -629,12 +629,14 @@ pub(crate) fn not_implemented(id: &str) -> Option<&'static str> {
 
 /// The `window.*` command that opens the window of engine command `id`, when only its menu item opens one: the engine
 /// command, run by itself, returns the window's state (or, for Beat Analysis, runs without its window). Found by the
-/// menu item's path, the command's menu and label; Beat Analysis is "Event > Beat Detective" in the menu.
+/// menu item's path, the command's menu and label; Beat Analysis is "Event > Beat Detective" in the menu. The item is
+/// one of [`MENU_WINDOWS`] or a window command's own (Undo History).
 pub(crate) fn window_command_of(id: &str) -> Option<&'static str> {
     let command = soundcraft_engine::find_command(id)?;
     let path =
         if id == "event.beat_detective" { "Event > Beat Detective".to_owned() } else { format!("{} > {}", command.menu.join(" > "), command.label) };
-    MENU_WINDOWS.iter().find(|(p, w)| *p == path && w.starts_with("window.") && *w != id).map(|(_, w)| *w)
+    let own = UI_COMMANDS.iter().map(|c| (c.2, c.0));
+    MENU_WINDOWS.iter().copied().chain(own).find(|(p, w)| *p == path && w.starts_with("window.")).map(|(_, w)| w)
 }
 
 /// Resolve the command behind a menu leaf, including UI dialog overrides.
