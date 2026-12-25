@@ -720,6 +720,24 @@ impl NotesByKey {
         release.map(|n| (n, true)).or_else(|| self.sounding(c.channel, key, c.tick).next().map(|n| (n, false)))
     }
 
+    /// The note each of `ctrls` was played on, as [`Self::played_on`] says. Aftertouch after a note's end, with no other
+    /// note there, belongs to the note of the event before it on its key: a keyboard may send the closing 0 a little late.
+    fn owners(&self, ctrls: &[soundcraft_midi::CtrlEvent]) -> Vec<Option<(&KeyNote, bool)>> {
+        let mut last: std::collections::HashMap<(u8, u8), &KeyNote> = std::collections::HashMap::new();
+        let mut owners: Vec<_> = ctrls.iter().map(|_| None).collect();
+        let mut order: Vec<_> = ctrls.iter().zip(owners.iter_mut()).collect();
+        order.sort_by_key(|(c, _)| c.tick);
+        for (c, owner) in order {
+            let soundcraft_midi::CtrlKind::PolyPressure(key) = c.kind else { continue };
+            let before = last.remove(&(c.channel, key));
+            *owner = self.played_on(c, key).or_else(|| before.map(|n| (n, c.value == 0)));
+            if let Some((n, _)) = *owner {
+                last.insert((c.channel, key), n);
+            }
+        }
+        owners
+    }
+
     /// The notes that sound at `tick` on a key, of any channel: playback sends the notes of every channel on one, so
     /// aftertouch of two channels meets there.
     fn sounding_key(&self, key: u8, tick: i64) -> impl Iterator<Item = &KeyNote> {
@@ -794,52 +812,68 @@ fn settle_pressure(ctrls: &mut [soundcraft_midi::CtrlEvent], mut places: Vec<Opt
 }
 
 /// Keeps the events of each note that moves in time on its key in order: where one stays, no pressure goes past a
-/// release that stays, and no release past an event that stays.
-fn keep_pressure_order(ctrls: &[soundcraft_midi::CtrlEvent], places: &mut [Option<Place>], before: &[Note], after: &[Note]) {
-    let mut of_notes: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
-    for (i, place) in places.iter().enumerate() {
-        if let Some(owner) = place.as_ref().and_then(|p| p.owner) {
+/// release that stays, and no release past an event that stays. A release where several notes end is each one's, so
+/// what it holds back for one can hold back another's: it goes on until none is added.
+fn keep_pressure_order(ctrls: &[soundcraft_midi::CtrlEvent], places: &mut [Option<Place>], were: &NotesByKey, before: &[Note], after: &[Note]) {
+    let mut of_notes: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for (i, (c, place)) in ctrls.iter().zip(places.iter()).enumerate() {
+        let owner = place.as_ref().and_then(|p| p.owner);
+        if let Some(owner) = owner {
             of_notes.entry(owner).or_default().push(i);
         }
-    }
-    for (owner, mut events) in of_notes {
-        let Some((old, new)) = before.get(owner).zip(after.get(owner)) else { continue };
-        if (old.channel, old.pitch) != (new.channel, new.pitch) {
-            continue;
-        }
-        let later = new.start > old.start;
-        // The side they move to first.
-        if later {
-            events.reverse();
-        }
-        events.sort_by_key(|&i| ctrls.get(i).map(|c| if later { c.tick.saturating_neg() } else { c.tick }));
-        // Where the nearest event and the nearest release that stay are.
-        let (mut any, mut release) = (None, None);
-        for i in events {
-            let (Some(c), Some(Some(Place { spot, .. }))) = (ctrls.get(i), places.get_mut(i)) else { continue };
-            let stop: Option<i64> = if c.value == 0 { any } else { release };
-            if stop.is_some_and(|stop| if later { spot.2 > stop } else { spot.2 < stop }) {
-                spot.2 = c.tick;
-            }
-            if spot.2 == c.tick {
-                any = Some(c.tick);
-                if c.value == 0 {
-                    release = any;
-                }
-            }
+        if let (0, soundcraft_midi::CtrlKind::PolyPressure(key)) = (c.value, c.kind) {
+            let ends = were.sounding(c.channel, key, c.tick).filter(|n| Some(n.index) != owner && n.note.end() == c.tick && n.note.start < c.tick);
+            ends.for_each(|n| of_notes.entry(n.index).or_default().push(i));
         }
     }
+    while of_notes.iter().fold(false, |held, (owner, events)| {
+        before.get(*owner).zip(after.get(*owner)).is_some_and(|(old, new)| hold_back(ctrls, places, events, old, new)) || held
+    }) {}
+}
+
+/// One round of [`keep_pressure_order`] over the `events` of a note that was `old` and is `new`. Returns whether it held one back.
+fn hold_back(ctrls: &[soundcraft_midi::CtrlEvent], places: &mut [Option<Place>], events: &[usize], old: &Note, new: &Note) -> bool {
+    if (old.channel, old.pitch) != (new.channel, new.pitch) {
+        return false;
+    }
+    let mut events = events.to_vec();
+    let later = new.start > old.start;
+    // The side they move to first.
+    if later {
+        events.reverse();
+    }
+    events.sort_by_key(|&i| ctrls.get(i).map(|c| if later { c.tick.saturating_neg() } else { c.tick }));
+    // Where the nearest event and the nearest release that stay are.
+    let (mut any, mut release, mut held) = (None, None, false);
+    for i in events {
+        let (Some(c), Some(place)) = (ctrls.get(i), places.get_mut(i)) else { continue };
+        // (one without a place is the release of a note that doesn't move)
+        let mut stays = c.tick;
+        let tick = place.as_mut().map_or(&mut stays, |p| &mut p.spot.2);
+        let stop: Option<i64> = if c.value == 0 { any } else { release };
+        if stop.is_some_and(|stop| if later { *tick > stop } else { *tick < stop }) {
+            held |= *tick != c.tick;
+            *tick = c.tick;
+        }
+        if *tick == c.tick {
+            any = Some(c.tick);
+            if c.value == 0 {
+                release = any;
+            }
+        }
+    }
+    held
 }
 
 /// Moves polyphonic aftertouch with the notes it was played on: `before` holds the notes as they were and `after` as
 /// they are, in the same order. An event belongs to the last note of its key and channel that began by then and had not
-/// ended; a value of 0 where one note ends and the next begins lets go of the one that ends. It keeps its time when
-/// only one end of that note moved: `trims_start` says the edit only moves note starts, with the ends staying, which
-/// the notes alone cannot show where an end is at the largest tick. It stays where it is when another note sounds
-/// with it, on its key or on the one it would go to, whatever that note's channel: aftertouch is per key, so it could
-/// no longer be told from that note's. It also stays where another event left behind on that key was played over the
-/// same note ([`settle_pressure`]), and where it would go past the release that ends it, or a release past the pressure
-/// it ends ([`keep_pressure_order`]).
+/// ended; a value of 0 where one note ends and the next begins lets go of the one that ends. After a note's end, with
+/// no other there, it belongs to the note of the event before it. It keeps its time when only one end of that note
+/// moved: `trims_start` says the edit only moves note starts, with the ends staying, which the notes alone cannot show
+/// where an end is at the largest tick. It stays where it is when another note sounds with it, on its key or on the one
+/// it would go to, whatever that note's channel: aftertouch is per key, so it could no longer be told from that note's.
+/// It also stays where another event left behind on that key was played over the same note ([`settle_pressure`]), and
+/// where it would go past the release that ends it, or a release past the pressure it ends ([`keep_pressure_order`]).
 pub(super) fn pressure_follows(ctrls: &mut [soundcraft_midi::CtrlEvent], before: &[Note], after: &[Note], trims_start: bool) {
     use soundcraft_midi::CtrlKind;
     let change = |i: usize| before.get(i).zip(after.get(i));
@@ -848,9 +882,9 @@ pub(super) fn pressure_follows(ctrls: &mut [soundcraft_midi::CtrlEvent], before:
         return;
     }
     let (were, are) = (NotesByKey::new(before), NotesByKey::new(after));
-    let place = |c: &soundcraft_midi::CtrlEvent, key: u8| -> Option<Place> {
+    let place = |c: &soundcraft_midi::CtrlEvent, key: u8, owner: Option<(&KeyNote, bool)>| -> Option<Place> {
         let at = c.tick;
-        let (owner, release) = were.played_on(c, key).filter(|(n, _)| moved(n.index))?;
+        let (owner, release) = owner.filter(|(n, _)| moved(n.index))?;
         let (old, new) = change(owner.index)?;
         let by = new.start.saturating_sub(old.start);
         // Not by `Note::end`, which stops at the largest tick.
@@ -858,7 +892,6 @@ pub(super) fn pressure_follows(ctrls: &mut [soundcraft_midi::CtrlEvent], before:
         let tick = at.saturating_add(by);
         // A release at a tick comes before the notes that begin there.
         let sounds = |n: &Note, tick: i64| tick < n.end() && !(release && n.start == tick);
-        let shared = were.sounding(c.channel, key, at).any(|n| n.index != owner.index && !moved(n.index) && sounds(&n.note, at));
         // Notes that were on its key and moved the same way shared the event before, too.
         let along = |i: usize| {
             change(i).is_some_and(|(o, n)| {
@@ -867,6 +900,9 @@ pub(super) fn pressure_follows(ctrls: &mut [soundcraft_midi::CtrlEvent], before:
                     && n.start.saturating_sub(o.start) == new.start.saturating_sub(old.start)
             })
         };
+        // Where notes that move differently sound together, it can't be told whose the event is. A release where both end is both's.
+        let both = |n: &Note| sounds(n, at) || (release && n.end() == at && n.start < at);
+        let shared = were.sounding(c.channel, key, at).any(|n| n.index != owner.index && !along(n.index) && both(&n.note));
         let taken = || {
             // On a new key the notes of every channel count; on the same key, those of its new channel.
             let other = |n: &KeyNote| n.index != owner.index && !along(n.index) && sounds(&n.note, tick);
@@ -877,12 +913,13 @@ pub(super) fn pressure_follows(ctrls: &mut [soundcraft_midi::CtrlEvent], before:
     };
     let mut places: Vec<_> = ctrls
         .iter()
-        .map(|c| match c.kind {
-            CtrlKind::PolyPressure(key) => place(c, key),
+        .zip(were.owners(ctrls))
+        .map(|(c, owner)| match c.kind {
+            CtrlKind::PolyPressure(key) => place(c, key, owner),
             _ => None,
         })
         .collect();
-    keep_pressure_order(ctrls, &mut places, before, after);
+    keep_pressure_order(ctrls, &mut places, &were, before, after);
     settle_pressure(ctrls, places, &are);
 }
 
@@ -898,7 +935,8 @@ pub(super) fn pressure_transposes(ctrls: &mut [soundcraft_midi::CtrlEvent], befo
     let (were, are) = (NotesByKey::new(before), NotesByKey::new(after));
     let places = ctrls
         .iter()
-        .map(|c| {
+        .zip(were.owners(ctrls))
+        .map(|(c, owner)| {
             let CtrlKind::PolyPressure(key) = c.kind else { return None };
             let to = (i64::from(key) + semitones).clamp(0, 127) as u8;
             // A release at a tick comes before the notes that begin there.
@@ -908,7 +946,7 @@ pub(super) fn pressure_transposes(ctrls: &mut [soundcraft_midi::CtrlEvent], befo
                     && !(c.value == 0 && n.note.start == c.tick)
                     && before.get(n.index).is_some_and(|o| o.pitch != key)
             };
-            let owner = were.played_on(c, key).map(|(n, _)| n.index);
+            let owner = owner.map(|(n, _)| n.index);
             (to != key).then(|| Place { owner, spot: (c.channel, if are.sounding_key(to, c.tick).any(foreign) { key } else { to }, c.tick) })
         })
         .collect();
@@ -1792,6 +1830,42 @@ mod tests {
         let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
         assert_eq!(seq.notes[0].start, 480);
         assert_eq!(seq.ctrls.last().map(|c| c.value), Some(0), "the key is let go last: {:?}", seq.ctrls);
+    }
+
+    /// Change Duration can leave the closing 0 behind the note's end, and a keyboard can send it a little late: it still
+    /// goes along with the note.
+    #[test]
+    fn quantize_takes_a_release_after_the_end_of_its_note_along() {
+        let (mut e, clip) = aftertouch_clip();
+        let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
+        seq.notes = vec![Note { start: 440, length: 440, ..seq.notes[0] }];
+        let event = |tick, value| soundcraft_midi::CtrlEvent { tick, value, ..seq.ctrls[0] };
+        seq.ctrls = vec![event(600, 40), event(865, 80), event(900, 0)];
+        e.execute("event.quantize", &json!({"clip": clip, "grid": "1/8"})).unwrap();
+        let seq = seq_mut(&mut e, ClipId(clip), "test").unwrap();
+        assert_eq!(seq.notes[0].start, 480);
+        assert_eq!(seq.ctrls.iter().map(|c| (c.tick, c.value)).collect::<Vec<_>>(), [(640, 40), (905, 80), (940, 0)]);
+    }
+
+    /// Aftertouch where two notes of a key sound together and Quantize moves them differently stays: it can't be told whose it is.
+    #[test]
+    fn quantize_leaves_the_aftertouch_two_notes_share() {
+        let press = |tick, value| soundcraft_midi::CtrlEvent { tick, kind: soundcraft_midi::CtrlKind::PolyPressure(60), value, channel: 0 };
+        let note = |start, length| Note { start, length, pitch: 60, velocity: 100, release_velocity: 0, channel: 0 };
+        let ticks = |starts: [i64; 2], notes: &[Note], ctrls: &[(i64, u8)]| {
+            let mut ctrls: Vec<_> = ctrls.iter().map(|&(tick, value)| press(tick, i32::from(value))).collect();
+            let after: Vec<_> = notes.iter().zip(starts).map(|(n, start)| Note { start, ..*n }).collect();
+            pressure_follows(&mut ctrls, notes, &after, false);
+            ctrls.iter().map(|c| c.tick).collect::<Vec<_>>()
+        };
+        let overlapping = [note(100, 800), note(800, 400)];
+        assert_eq!(ticks([0, 960], &overlapping, &[(200, 90), (850, 80), (1_000, 70), (1_200, 0)]), [100, 850, 1_160, 1_360]);
+        // A release where both notes end is both's. It stays, and no pressure of either goes past it.
+        let together = [note(300, 600), note(700, 200)];
+        assert_eq!(ticks([960, 480], &together, &[(500, 90), (900, 0)]), [500, 900]);
+        // So is one of a note that doesn't move: the pressure of the other doesn't go past it.
+        let one_stays = [note(200, 500), note(500, 200)];
+        assert_eq!(ticks([600, 500], &one_stays, &[(350, 90), (700, 0)]), [350, 700]);
     }
 
     /// The release of a note moved to another key can't go along, because another note sounds there by then: the pressure
