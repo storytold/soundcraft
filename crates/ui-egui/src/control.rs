@@ -475,9 +475,9 @@ fn err(e: impl std::fmt::Display) -> Value {
     json!({"ok": false, "error": e.to_string()})
 }
 
-/// Run at most 65 queued control requests on the UI thread, stopping while a scripted gesture is undelivered so later
-/// requests observe its result. A request its sender gave up on is dropped without running. A panicking handler still
-/// gets one error reply.
+/// Run at most 65 queued control requests on the UI thread, stopping while a scripted gesture is undelivered, or a
+/// take is about to end, so later requests observe its result. A request its sender gave up on is dropped without
+/// running. A panicking handler still gets one error reply.
 pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
     // The launcher's switch and the agent settings: the agents channel starts, moves or stops.
     #[cfg(not(target_arch = "wasm32"))]
@@ -490,6 +490,12 @@ pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
         // Do not let a request behind an undelivered gesture observe or mutate the state the
         // gesture is about to change. The request stays in the bounded transport queue.
         if gesture_pending(app) {
+            break;
+        }
+        // A Stop, or whatever else ends the take, runs after the drain. What follows it waits for the next frame, so a
+        // command that waits for the take to end is not refused.
+        if app.engine.take_is_ending() {
+            ctx.request_repaint();
             break;
         }
         let req = match rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
