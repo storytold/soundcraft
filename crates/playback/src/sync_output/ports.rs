@@ -5,6 +5,7 @@ pub(super) type Bindings = BTreeMap<String, String>;
 
 /// Return the selection labels and the opaque native IDs to open for each.
 fn assign(saved: &Bindings, found: impl IntoIterator<Item = (Option<String>, String)>) -> Bindings {
+    let saved = &trimmed(saved);
     let found: Vec<_> = found.into_iter().collect();
     // Some drivers report the same opaque ID for multiple logical ports. Opening one
     // by that ID could address its sibling, so keep such destinations unavailable.
@@ -54,6 +55,21 @@ fn assign(saved: &Bindings, found: impl IntoIterator<Item = (Option<String>, Str
         available.insert(label, id.clone());
     }
     available
+}
+
+/// `saved` with each label as the list names ports, without the spaces around it
+/// ([`crate::midi::tidy_port_name`]); a label saved with them could never match. A label saved
+/// without them wins over the same label saved with them, and a label of spaces only is dropped.
+fn trimmed(saved: &Bindings) -> Bindings {
+    let mut tidy: Bindings =
+        saved.iter().filter(|(label, _)| label.trim() == label.as_str() && !label.is_empty()).map(|(l, id)| (l.clone(), id.clone())).collect();
+    for (label, id) in saved {
+        let label = label.trim();
+        if !label.is_empty() {
+            tidy.entry(label.to_owned()).or_insert_with(|| id.clone());
+        }
+    }
+    tidy
 }
 
 /// Whether `label` is a numbered label of the port name `name`, such as "DIN (2)" for "DIN".
@@ -606,6 +622,29 @@ mod tests {
         let saved = Bindings::from([("Synth".into(), "gone".into()), ("Other".into(), "x".into())]);
         assert_eq!(assign(&saved, listed(&[("Synth", "x")])), Bindings::from([("Other".into(), "x".into())]));
         assert!(numbered("DIN (2)", "DIN") && !numbered("DIN (1)", "DIN") && !numbered("DINO (2)", "DIN") && !numbered("DIN", "DIN"));
+    }
+
+    #[test]
+    fn a_saved_label_with_spaces_around_it_names_the_port_without_them() {
+        // The list names ports without surrounding spaces (`tidy_port_name`), and a track's output
+        // is read without them (`MidiOutput::parse`). A binding saved with them (by hand, or under
+        // the system's own name with a trailing space) still names the port "UM-ONE".
+        for saved_label in [" UM-ONE", "UM-ONE ", "  UM-ONE  "] {
+            let saved = Bindings::from([(saved_label.to_owned(), "a".to_owned())]);
+            let ids = assign(&saved, listed(&[("UM-ONE", "a")]));
+            assert_eq!(selected(&ids, "UM-ONE"), Ok("a"), "{saved_label:?}: {ids:?}");
+            assert_eq!(ids.len(), 1, "{saved_label:?}: {ids:?}");
+            // Back under a new native ID, it follows by name as a binding without spaces does.
+            let back = assign(&saved, listed(&[("UM-ONE", "b")]));
+            assert_eq!(selected(&back, "UM-ONE"), Ok("b"), "{saved_label:?}: {back:?}");
+        }
+        // A binding saved without spaces beside one with them is the one that counts.
+        let saved = Bindings::from([("UM-ONE".to_owned(), "a".to_owned()), ("UM-ONE ".to_owned(), "b".to_owned())]);
+        let ids = assign(&saved, listed(&[("UM-ONE", "a"), ("UM-ONE", "b")]));
+        assert_eq!(selected(&ids, "UM-ONE"), Ok("a"), "{ids:?}");
+        // A saved label of spaces only names nothing.
+        let saved = Bindings::from([("  ".to_owned(), "a".to_owned())]);
+        assert_eq!(assign(&saved, listed(&[("UM-ONE", "a")])).keys().collect::<Vec<_>>(), ["UM-ONE"]);
     }
 
     #[test]
