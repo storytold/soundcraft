@@ -5585,3 +5585,73 @@ fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
     assert!((top - front).abs() < 0.01, "top {top} front {front}");
     assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
 }
+
+/// A clip plays through its EQ and a compressor with Lookahead while the two other clips of its track lose their
+/// effects within a block. It goes on as if nothing was edited.
+#[test]
+fn edits_of_other_clips_effects_leave_a_running_lookahead_alone() {
+    let mut s = Session::default();
+    let noise = (0..30_000_u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 16) as f32 / 65_536.0 - 0.5).collect();
+    s.pool.insert(SourceId(906), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![noise] })));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    for at in [0, 100_000, 200_000] {
+        let clip = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "x", SourceId(906), 0, at, 30_000));
+        for (param, value) in [("eq.low_mid_gain", 9.0), ("comp.threshold", -40.0), ("comp.lookahead", 5.0)] {
+            s.edit.values.insert(format!("clip_fx.{}.{param}", clip.0), value);
+        }
+    }
+    let [plain, edited] = [false, true].map(|with_edits| {
+        let mut s = s.clone();
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        let (mut maker, mut heard) = (PartsMaker::default(), Vec::new());
+        for block in 0..40 {
+            for edit in 0..3 {
+                if with_edits && block == 20 && edit > 0 {
+                    let other = format!("clip_fx.{}.", s.tracks[0].clips()[edit].id.0);
+                    s.edit.values.retain(|k, _| !k.starts_with(&other));
+                }
+                if let Some((parts, now)) = maker.parts(&s, 48_000.0, 512, &[], &[]) {
+                    assert!(eng.offer(parts).is_none());
+                    maker = now;
+                }
+            }
+            let mut out = vec![vec![0.0; 512]; 2];
+            eng.render(&s, block * 512, 512, &mut out);
+            eng.take_offered(&mut offers());
+            heard.extend_from_slice(&out[0]);
+        }
+        heard
+    });
+    assert!(plain[10_240..].iter().any(|x| *x != 0.0));
+    assert!(edited == plain, "the clip that plays sounds different after the edits");
+}
+
+/// A track is deleted and comes back without the EQ of its clip, both within a block. An EQ the clip gets later starts
+/// afresh, not with what the old one held.
+#[test]
+fn a_track_back_within_a_block_without_clip_effects_holds_none() {
+    let mut s = Session::default();
+    s.pool.insert(SourceId(906), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] })));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let clip = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, "x", SourceId(906), 0, 0, 48_000));
+    let (without_eq, mut without_track) = (s.clone(), s.clone());
+    without_track.tracks.clear();
+    s.edit.values.insert(format!("clip_fx.{}.eq.output_gain", clip.0), -20.0);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let mut maker = PartsMaker::default();
+    let mut out = vec![vec![0.0; 512]; 2];
+    for (block, sent) in [&[&s][..], &[&without_track, &without_eq]].into_iter().enumerate() {
+        for s in sent {
+            let (parts, now) = maker.parts(s, 48_000.0, 512, &[], &[]).unwrap();
+            assert!(eng.offer(parts).is_none());
+            maker = now;
+        }
+        eng.render(sent[sent.len() - 1], block as i64 * 512, 512, &mut out);
+        eng.take_offered(&mut offers());
+        assert_eq!(eng.strips[&t].clip_fx.len(), 1 - block);
+    }
+}

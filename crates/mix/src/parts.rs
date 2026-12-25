@@ -349,7 +349,8 @@ impl PartsMaker {
                 widths.push((t.id, room));
             }
             let (fx, had_fx) = (clip_fx.get(&t.id), had.clip_fx.get(&t.id));
-            if fx != had_fx || (fx.is_some() && had_ch != Some(&ch)) {
+            // A new track may still be in the engine from before it was deleted, so it always sends its clip effects, none too.
+            if fx != had_fx || had_ch.is_none() || (fx.is_some() && had_ch != Some(&ch)) {
                 let had_modules = |clip: &u64| had_fx.filter(|_| had_ch == Some(&ch)).and_then(|had| had.get(clip)).copied().unwrap_or_default();
                 let made = fx.into_iter().flatten().map(|(clip, (eq, comp))| {
                     let (had_eq, had_comp) = had_modules(clip);
