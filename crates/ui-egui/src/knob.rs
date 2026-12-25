@@ -1,0 +1,206 @@
+//! A plugin parameter's rotary knob: a scalloped body with a pointer, and an arc round it that shows how far it is
+//! turned.
+
+use crate::theme::Tokens;
+use crate::widgets::{focus_ring_colors, rounded_vgradient, shade};
+use egui::accesskit::{Action, ActionData};
+use egui::epaint::Vertex;
+use egui::{Color32, Mesh, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2};
+use soundcraft_dsp::ParamInfo;
+
+/// Where the travel starts and how far it goes, in radians clockwise from the right: from lower left over the top to
+/// lower right.
+const START: f32 = std::f32::consts::PI * 0.75;
+const SWEEP: f32 = std::f32::consts::PI * 1.5;
+/// The share of the travel one point of a drag turns the knob.
+const PER_POINT: f32 = 1.0 / 200.0;
+/// The share of the travel an arrow key turns it: half a dB of a -24 to +24 dB gain.
+const PER_KEY: f32 = 1.0 / 96.0;
+/// How much of a turn is left while Ctrl (Command on a Mac) is held, as on the sliders and faders.
+const FINE: f32 = 0.1;
+
+/// A knob for the parameter `p`. A drag up or right turns it up, a tenth as far while Ctrl (Command on a Mac) is held;
+/// the arrow keys turn it a step; an Alt-click or a double click returns it to its default, and Alt held holds it still.
+#[must_use = "show the knob with `show`"]
+pub(crate) struct Knob<'a> {
+    p: &'a ParamInfo,
+    name: &'a str,
+    color: Color32,
+    radius: f32,
+    /// The arc starts at the middle of the travel, for a value that goes both ways (a gain).
+    centered: bool,
+    cap: bool,
+    ticks: bool,
+    lit: bool,
+}
+
+impl<'a> Knob<'a> {
+    /// A knob of `radius` points for `p`, named `name` for screen readers, its arc in `color`.
+    pub fn new(p: &'a ParamInfo, name: &'a str, color: Color32, radius: f32) -> Self {
+        Self { p, name, color, radius, centered: p.min < 0.0 && p.max > 0.0, cap: false, ticks: false, lit: true }
+    }
+
+    /// A cap in the knob's colour, for the control of a group that matters most.
+    pub fn cap(mut self) -> Self {
+        self.cap = true;
+        self
+    }
+
+    /// Marks round the travel.
+    pub fn ticks(mut self) -> Self {
+        self.ticks = true;
+        self
+    }
+
+    /// Whether what the knob sets is switched on. A knob that isn't lit still turns; its arc has no colour.
+    pub fn lit(mut self, lit: bool) -> Self {
+        self.lit = lit;
+        self
+    }
+
+    /// Shows the knob centred on `center`, turning `value`.
+    pub fn show(self, ui: &mut Ui, center: Pos2, value: &mut f32) -> Response {
+        let rect = Rect::from_center_size(center, Vec2::splat(2.0 * (self.radius + 4.0)));
+        let id = ui.scope_id().with(("knob", self.p.id));
+        let resp = ui.interact(rect, id, Sense::click_and_drag());
+        let before = *value;
+        self.turn(ui, &resp, value);
+        let mut resp = resp;
+        if *value != before {
+            resp.mark_changed();
+        }
+        if resp.gained_focus() {
+            resp.scroll_to_me(None);
+        }
+        let shown = *value;
+        resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(shown), self.name));
+        ui.ctx().accesskit_node_builder(resp.id, |node| {
+            node.set_min_numeric_value(f64::from(self.p.min));
+            node.set_max_numeric_value(f64::from(self.p.max));
+            node.set_value(self.p.format(shown));
+            for action in [Action::SetValue, Action::Increment, Action::Decrement] {
+                node.add_action(action);
+            }
+        });
+        if ui.is_rect_visible(rect) {
+            self.paint(ui.painter(), center, shown, &resp);
+        }
+        resp.on_hover_text(self.name)
+    }
+
+    /// What the pointer, the keyboard and assistive technology did to the knob this pass.
+    fn turn(&self, ui: &Ui, resp: &Response, value: &mut f32) {
+        let (fine, alt) = ui.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.modifiers.alt));
+        if resp.double_clicked() || (alt && resp.clicked()) {
+            *value = self.p.default;
+            return;
+        }
+        let mut by = 0.0;
+        if resp.dragged() && !alt {
+            let d = resp.drag_delta();
+            by += (d.x - d.y) * PER_POINT;
+        }
+        if resp.has_focus() {
+            ui.memory_mut(|m| {
+                let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+                m.set_focus_lock_filter(resp.id, filter);
+            });
+            ui.input(|i| {
+                let presses = |keys: [egui::Key; 2]| keys.map(|k| i.num_presses(k)).into_iter().sum::<usize>() as f32;
+                by += PER_KEY * (presses([egui::Key::ArrowUp, egui::Key::ArrowRight]) - presses([egui::Key::ArrowDown, egui::Key::ArrowLeft]));
+            });
+        }
+        if fine {
+            by *= FINE;
+        }
+        ui.input(|i| {
+            let asked = |action| i.num_accesskit_action_requests(resp.id, action) as f32;
+            by += PER_KEY * (asked(Action::Increment) - asked(Action::Decrement));
+            for request in i.accesskit_action_requests(resp.id, Action::SetValue) {
+                if let Some(ActionData::NumericValue(v)) = request.data
+                    && v.is_finite()
+                {
+                    *value = self.p.clamp(v as f32);
+                }
+            }
+        });
+        if by != 0.0 {
+            *value = self.p.from_normalized(self.p.to_normalized(*value) + by);
+        }
+    }
+
+    fn paint(&self, painter: &Painter, c: Pos2, value: f32, resp: &Response) {
+        let t = Tokens::current();
+        let r = self.radius;
+        let at = self.p.to_normalized(value);
+        let spot = |share: f32, radius: f32| c + radius * Vec2::angled(START + SWEEP * share);
+        let arc = |from: f32, to: f32, radius: f32| -> Vec<Pos2> { (0..=40).map(|i| spot(egui::lerp(from..=to, i as f32 / 40.0), radius)).collect() };
+        let big = r > 18.0;
+        let ring = r + if big { 5.0 } else { 4.0 };
+        if self.ticks {
+            for i in 0..=10u8 {
+                let long = i % 5 == 0;
+                let share = f32::from(i) / 10.0;
+                let ends = [spot(share, ring + 3.5), spot(share, ring + if long { 7.5 } else { 5.5 })];
+                painter.line_segment(ends, Stroke::new(if long { 1.4 } else { 1.0 }, t.text_dim));
+            }
+        }
+        let width = if big { 3.5 } else { 3.0 };
+        painter.add(Shape::line(arc(0.0, 1.0, ring), Stroke::new(width, t.fader_track)));
+        let from = if self.centered { self.p.to_normalized(0.0) } else { 0.0 };
+        if (at - from).abs() > 0.004 {
+            let color = if self.lit { self.color } else { t.text_dim };
+            painter.add(Shape::line(arc(from, at, ring), Stroke::new(width, color)));
+        }
+        // A soft shadow below, then the body.
+        for (grow, alpha) in [(2.0, 26), (1.0, 40), (0.0, 60)] {
+            painter.circle_filled(c + vec2(0.0, r * 0.14), r + grow, Color32::from_black_alpha(alpha));
+        }
+        let lift = if resp.hovered() || resp.dragged() { 0.08 } else { 0.0 };
+        let [top, bottom] = [shade(t.slot_face[0], lift), shade(t.knob_bg, lift)];
+        scalloped(painter, c, r, if big { 20 } else { 14 }, [top, bottom], shade(t.knob_bg, -0.5));
+        let highlight = |radius: f32, alpha: u8| {
+            let over = |i: i32| c + radius * Vec2::angled(-std::f32::consts::FRAC_PI_2 + i as f32 * 0.08);
+            painter.add(Shape::line((-11..=11).map(over).collect(), Stroke::new(1.0, Color32::from_white_alpha(alpha))));
+        };
+        let pointer = if self.cap && self.lit {
+            let cap = r * 0.7;
+            let body = Rect::from_center_size(c, Vec2::splat(2.0 * cap));
+            rounded_vgradient(painter, body, cap, self.color, shade(self.color, -0.3));
+            painter.circle_stroke(c, cap, Stroke::new(1.0, shade(self.color, -0.5)));
+            highlight(cap - 2.0, 90);
+            t.text_on(self.color)
+        } else {
+            highlight(r - 3.0, 50);
+            t.knob_pointer
+        };
+        let near = if self.cap { 0.2 } else { 0.32 };
+        painter.line_segment([spot(at, r * near), spot(at, r * 0.86)], Stroke::new(if big { 3.0 } else { 2.2 }, pointer));
+        if resp.has_focus() {
+            let [outer, inner] = focus_ring_colors(&t);
+            painter.circle_stroke(c, r + 1.5, Stroke::new(1.5, inner));
+            painter.circle_stroke(c, r + 3.0, Stroke::new(1.5, outer));
+        }
+    }
+}
+
+/// A round body of radius `r` with `lobes` shallow scallops, shaded from top to bottom, with a rim.
+fn scalloped(painter: &Painter, c: Pos2, r: f32, lobes: u16, [top, bottom]: [Color32; 2], rim: Color32) {
+    let steps = u32::from(lobes) * 6;
+    let edge: Vec<Pos2> = (0..steps)
+        .map(|i| {
+            let a = i as f32 / steps as f32 * std::f32::consts::TAU;
+            c + r * (0.972 - 0.028 * (a * f32::from(lobes)).cos()) * Vec2::angled(a)
+        })
+        .collect();
+    let color = |y: f32| top.lerp_to_gamma(bottom, ((y - c.y) / (2.0 * r) + 0.5).clamp(0.0, 1.0));
+    let mut mesh = Mesh::default();
+    let vertex = |pos: Pos2| Vertex { pos, uv: egui::epaint::WHITE_UV, color: color(pos.y) };
+    mesh.vertices.push(vertex(pos2(c.x, c.y)));
+    mesh.vertices.extend(edge.iter().map(|p| vertex(*p)));
+    for i in 0..steps {
+        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % steps);
+    }
+    painter.add(mesh);
+    painter.add(Shape::closed_line(edge, Stroke::new(1.0, rim)));
+}
