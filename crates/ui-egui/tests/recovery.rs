@@ -3,7 +3,7 @@ use egui::vec2;
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 use soundcraft_engine::autosave::leftovers;
-use soundcraft_ui_egui::{Services, SoundApp};
+use soundcraft_ui_egui::{ControlRequest, Services, SoundApp};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -164,6 +164,88 @@ fn closing_the_session_or_quitting_drops_its_autosave() {
         next.close_autosave();
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "{end}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A script isn't asked to save, so its quit leaves unsaved work for the next launch, however it is
+/// sent, unless it says to discard it. With nothing unsaved nothing is left behind.
+#[test]
+fn a_quit_sent_by_a_script_keeps_unsaved_work() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-script-quit");
+    let root = dir.join("Autosave");
+    let command = |params| ("engine.execute", json!({"command": "app.quit", "params": params}));
+    for ((method, params), edited, kept) in [
+        (("app.quit", json!({})), true, true),
+        (("app.quit", json!({"discard": true})), true, false),
+        (("app.quit", json!({})), false, false),
+        (command(json!({})), true, true),
+        (command(json!({"discard": true})), true, false),
+        (command(json!({})), false, false),
+    ] {
+        let mut app = launch(&root);
+        if edited {
+            app.run("track.new", json!({"name": "Vocal"})).unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        app = app.with_control(rx);
+        let (request, reply) = ControlRequest::new(method, params.clone());
+        tx.send(request).unwrap();
+        soundcraft_ui_egui::control::drain(&mut app, &egui::Context::default());
+        let reply = reply.recv().unwrap();
+        assert!(app.quit_requested, "{method} {params}");
+        app.close_autosave();
+        drop(app);
+        let left = leftovers(&root);
+        assert_eq!((left.len(), &reply["result"]["unsaved_work_kept"]), (usize::from(kept), &json!(kept)), "{method} {params}, edited: {edited}");
+        if let Some(left) = left.first() {
+            let mut next = launch(&root);
+            next.recover(left);
+            assert!(next.engine.session().track_by_name("Vocal").is_some());
+            next.run("app.quit", json!({})).unwrap();
+            next.close_autosave();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A take still recording is kept whatever the request says, and the reply says so.
+#[test]
+fn the_reply_to_a_quit_counts_a_take_still_recording() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-script-quit-recording");
+    let root = dir.join("Autosave");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = launch(&root).with_control(rx);
+    app.run("track.new", json!({"name": "Vocal"})).unwrap();
+    app.engine.transport.recording = true;
+    let (request, reply) = ControlRequest::new("app.quit", json!({"discard": true}));
+    tx.send(request).unwrap();
+    soundcraft_ui_egui::control::drain(&mut app, &egui::Context::default());
+    app.close_autosave();
+    drop(app);
+    assert_eq!(leftovers(&root).len(), 1, "the next launch offers it");
+    assert_eq!(reply.recv().unwrap()["result"]["unsaved_work_kept"], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An autosave that can't be written keeps nothing, and the reply to a script's quit says so.
+#[test]
+fn the_reply_to_a_quit_says_when_the_work_couldnt_be_kept() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-script-quit-unwritable");
+    let root = dir.join("Autosave");
+    std::fs::write(&root, b"in the way").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = launch(&root).with_control(rx);
+    app.run("track.new", json!({"name": "Vocal"})).unwrap();
+    let (request, reply) = ControlRequest::new("app.quit", json!({}));
+    tx.send(request).unwrap();
+    soundcraft_ui_egui::control::drain(&mut app, &egui::Context::default());
+    app.close_autosave();
+    drop(app);
+    assert!(leftovers(&root).is_empty());
+    assert_eq!(reply.recv().unwrap()["result"]["unsaved_work_kept"], false);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
