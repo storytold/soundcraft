@@ -251,3 +251,35 @@ fn a_plugin_that_drops_out_is_named_when_a_track_plays_its_bus() {
     s.track_mut(rec).unwrap().mixer.input_monitor = false;
     assert_eq!(named(&s), [], "the track plays its clips");
 }
+
+/// Such a track is lined up with the auxes, so where it goes it waits for them once and no more: with a delay in its
+/// inserts it still cancels out a track that plays the opposite there, on an output path as in the main mix.
+#[test]
+fn a_track_that_hears_a_bus_lines_up_where_it_goes() {
+    for output in [Route::Main, Route::Hardware("Phones".into())] {
+        let Setup { mut s, rec, .. } = setup();
+        s.outputs.push(soundcraft_model::OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Stereo });
+        let opposite = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Opposite"));
+        add_ramp(&mut s, opposite, -0.5);
+        s.track_mut(rec).unwrap().mixer.inserts[0] = delay();
+        for t in [rec, opposite] {
+            s.track_mut(t).unwrap().mixer.output = output.clone();
+        }
+        let loudest = |s: &Session| {
+            let mut eng = MixEngine::new(48_000.0, 512);
+            eng.set_hardware_channels(4);
+            let mut out = vec![vec![0.0; 512]; 2];
+            let mut loudest = 0.0f32;
+            for pos in (0..FRAMES).step_by(512) {
+                eng.render(s, pos as i64, 512, &mut out);
+                let heard = if output == Route::Main { &out[..] } else { &eng.hardware_output()[2..4] };
+                loudest = heard.iter().flat_map(|c| &c[..512]).fold(loudest, |m, x| m.max(x.abs()));
+            }
+            loudest
+        };
+        let both = loudest(&s);
+        s.track_mut(opposite).unwrap().mixer.mute = true;
+        let alone = loudest(&s);
+        assert!(alone > 0.1 && both < 1e-3, "to {output:?}: {alone} alone, {both} left of both");
+    }
+}
