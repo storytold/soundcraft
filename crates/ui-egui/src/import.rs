@@ -364,10 +364,10 @@ pub(crate) fn place(app: &mut SoundApp, params: Value, prepared: Prepared) {
     }
 }
 
-/// Whether `decoded`, read while its file hovered, plays the original although the open session is saved
-/// and would have its own copy of a file that was picked: the original may be on a card about to be ejected.
+/// Whether `decoded`, read while its file hovered, plays the original although the open session would have
+/// its own copy of a file that was picked: the original may be on a card about to be ejected.
 fn lacks_copy(app: &SoundApp, decoded: &soundcraft_engine::io::DecodedImport) -> bool {
-    decoded.plays_original() && app.engine.path.is_some()
+    decoded.lacks_copy(app.engine.path.is_some())
 }
 
 /// Places `job`'s file from its audio, decoded already.
