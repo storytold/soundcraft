@@ -55,6 +55,7 @@ mod video;
 pub(crate) mod view;
 mod view_more;
 mod vst3;
+mod width_pan;
 mod zoom_toggle;
 
 /// See [`Engine::plugin_slots_moved`].
