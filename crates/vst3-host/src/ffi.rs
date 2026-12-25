@@ -184,7 +184,7 @@ mod window;
 /// the window. Messages are dispatched by the app's own event loop on the main thread.
 #[cfg(windows)]
 #[path = "ffi/window/windows.rs"]
-mod window;
+pub(crate) mod window;
 
 /// The X11 host window (Linux and the BSDs): a top-level window on our own connection to the X
 /// server (XWayland on Wayland desktops) whose id the plugin view embeds its window into. The
