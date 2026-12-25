@@ -62,7 +62,7 @@ fn edit_mode_tooltip(m: EditMode, locked: bool, cmd: &str, fkey: &str) -> String
 fn draw_mode_cell(p: &egui::Painter, cell: Rect, resp: &egui::Response, t: &Tokens, m: EditMode, state: &ModeCellState, label: &str) {
     let on = state.cur == m || (m == EditMode::Grid && state.cur == EditMode::GridRelative);
     // `on` means `cur == m`, or Grid showing Relative Grid: the active colour is always cur's.
-    key(p, cell, resp, if on { t.edit_mode_on(state.cur) } else { t.mode_off });
+    key_unfocused(p, cell, resp, if on { t.edit_mode_on(state.cur) } else { t.mode_off });
     let fg = if on { t.mode_on_text } else { t.mode_off_text };
     if m == EditMode::Grid && state.snap {
         // The Snap to Grid outline wears the Grid colour, so it never reads as the green of Slip.
@@ -75,6 +75,8 @@ fn draw_mode_cell(p: &egui::Painter, cell: Rect, resp: &egui::Response, t: &Toke
         let txt = if m == EditMode::Grid && state.cur == EditMode::GridRelative { "REL GRID" } else { label };
         p.text(cell.center(), Align2::CENTER_CENTER, crate::localization::text(txt), bold(10.5), fg);
     }
+    // Last, over the Snap to Grid outline.
+    show_focus(p, cell, resp);
 }
 
 /// The Shuffle, Spot, Slip and Grid mode selector with its keyboard hints and relative-grid state.
@@ -215,7 +217,8 @@ fn tools(app: &mut SoundApp, ui: &mut Ui) {
             let bracket = Rect::from_min_max(pos2(bx0 - 2.0, r.min.y + 1.0), pos2(bx1 + 2.0, r.min.y + 5.0));
             let resp = ui.interact(bracket.expand2(vec2(0.0, 2.0)), ui.scope_id().with("smart"), Sense::click());
             ui.painter().rect_filled(bracket, 1.0, if cur == Tool::Smart { t.accent } else { t.tool_bracket_off });
-            show_focus(ui.painter(), resp.rect, &resp);
+            // All four sides of it: the toolbar cuts off what sticks out at the top.
+            show_focus(ui.painter(), resp.rect.intersect(ui.clip_rect()), &resp);
             if resp.on_hover_text(tip_of_keys("Smart Tool (F6+F7 / F7+F8)", &["F6", "F7", "F8"])).clicked() {
                 let _ = app.run("edit.tool", json!({"tool": "smart"}));
             }

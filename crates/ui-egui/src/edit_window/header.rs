@@ -19,7 +19,9 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     if bg.clicked() {
         click_track(app, id, ui.input(|i| i.modifiers), in_edit_window);
     }
-    bg.context_menu(|ui| track_context_menu(app, ui, id, bg.id));
+    // What its menu opens gives the focus back to the name plate, because the background can't take it.
+    let name = ui.scope_id().with(("name", id.0));
+    bg.context_menu(|ui| track_context_menu(app, ui, id, name));
     // A nested track's strip sits right of its folder bands; its click area and buttons go with it.
     let strip = strip_rect(app.engine.session(), track, head);
     color_strip(app, ui, id, strip);
@@ -857,7 +859,6 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         raised_key(ui.painter(), out, t.slot_face, resp.hovered() || fresp.hovered());
         groove(ui.painter(), fader.min.x - 0.5, out.min.y + 1.0..=out.max.y - 1.0, t.slot_face[0]);
         show_focus(ui.painter(), sel, &resp);
-        show_focus(ui.painter(), fader, &fresp);
         if split_routes {
             compact_route_label(ui.painter(), sel, &output_name, t.text);
         } else {
@@ -869,6 +870,8 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         if shown {
             ui.painter().rect_stroke(fader.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
         }
+        // Over the outline of an open Output window.
+        show_focus(ui.painter(), fader, &fresp);
         let resp = if split_routes { resp.on_hover_text(output_name) } else { resp.on_hover_text(crate::localization::text("Output")) };
         crate::mix_window::route_popup(app, &resp, id, false);
         crate::mix_window::path_context_menu(app, &resp, id, false);

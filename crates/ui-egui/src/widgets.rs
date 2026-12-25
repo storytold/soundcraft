@@ -112,8 +112,6 @@ struct IconButtonStyle {
     pressed: Option<ButtonVisuals>,
     selected: ButtonVisuals,
     corner_radius: CornerRadius,
-    /// An inset outline while the button has keyboard focus.
-    focus_stroke: Stroke,
 }
 
 impl IconButtonStyle {
@@ -179,12 +177,9 @@ impl<'a> IconButton<'a> {
             }
         }
         paint_icon(ui, rect, visuals.icon);
-        if response.has_focus() && rect.width() > 4.0 && rect.height() > 4.0 {
-            let focus_rect = rect.shrink(2.0);
-            let stroke = bounded_stroke(self.style.focus_stroke, focus_rect);
-            if !stroke.is_empty() {
-                ui.painter().rect_stroke(focus_rect, self.style.corner_radius, stroke, StrokeKind::Inside);
-            }
+        // Not in the accent: a lit button is filled with it.
+        if rect.width() > 4.0 && rect.height() > 4.0 {
+            show_focus(ui.painter(), rect, &response);
         }
         response
     }
@@ -209,7 +204,6 @@ fn button_style(selected_fill: Color32, normal_icon: Color32, radius: u8) -> Ico
         pressed: Some(visuals(shade(t.button, -0.1), normal_icon)),
         selected: visuals(selected_fill, Color32::WHITE),
         corner_radius: CornerRadius::same(radius),
-        focus_stroke: Stroke::new(1.0, t.accent),
     }
 }
 
