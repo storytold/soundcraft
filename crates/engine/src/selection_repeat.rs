@@ -1,5 +1,6 @@
 //! Immutable, bounded arrangement duplication. General clipboard editing is independent.
 
+use crate::edit::keep_cut_crossfades;
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationLane, AutomationPoint, Clip, ClipContent, ClipId, EditMode, Session, TrackId};
@@ -623,8 +624,13 @@ fn check_target(s: &Session, track: &soundcraft_model::Track) -> Result<()> {
     Ok(())
 }
 
+/// The gain points a crossfade that an edge of `range` cuts adds to `c`.
+fn added_points(c: &Clip, clips: &[Clip], range: Range) -> usize {
+    keep_cut_crossfades(c, clips, range).map_or(0, |kept| kept.gain_env.len().saturating_sub(c.gain_env.len()))
+}
+
 /// Check and cost one clip of a target track: its copies, and how the destination edit touches it.
-fn cost_clip(s: &Session, c: &Clip, span: Span, limit: i64, budget: &mut Budget) -> Result<()> {
+fn cost_clip(s: &Session, c: &Clip, clips: &[Clip], span: Span, limit: i64, budget: &mut Budget) -> Result<()> {
     let Span { range, destination, count, shuffle, .. } = span;
     let end = c
         .start
@@ -636,9 +642,15 @@ fn cost_clip(s: &Session, c: &Clip, span: Span, limit: i64, budget: &mut Budget)
     // The clip stays once; a touched one may be split into two pieces. The session already holds its
     // metadata (a split piece carries none), so only the copies add entries and their bytes.
     let pieces = if touched { 2 } else { 1 };
-    budget.charge(pieces, points.saturating_mul(pieces), bytes.saturating_mul(pieces), 0, 1)?;
+    // A crossfade at an edge of the destination (outside Shuffle) adds points to the pieces that stay.
+    let added = if shuffle || !touched { 0 } else { added_points(c, clips, destination) };
+    let (kept_points, kept_bytes) = (points.saturating_add(added), bytes.saturating_add(added.saturating_mul(64)));
+    budget.charge(pieces, kept_points.saturating_mul(pieces), kept_bytes.saturating_mul(pieces), 0, 1)?;
     if let Some(piece) = c.range().intersect(&range) {
         check_fragment(s, c, piece)?;
+        // A crossfade the selection cuts adds points to the copy's gain line.
+        let added = added_points(c, clips, range);
+        let (points, bytes) = (points.saturating_add(added), bytes.saturating_add(added.saturating_mul(64)));
         budget.charge(1, points, bytes.saturating_add(metadata_bytes), metadata, count)?;
     }
     if !touched {
@@ -819,7 +831,7 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         let limit = if span.shuffle { shuffle_limit(s, *id, destination.start, destination.len())? } else { i64::MAX };
         shuffle_limits.insert(*id, limit);
         for c in &playlist.clips {
-            cost_clip(s, c, span, limit, &mut budget)?;
+            cost_clip(s, c, &playlist.clips, span, limit, &mut budget)?;
         }
         if follow {
             for lane in &track.automation {
@@ -852,11 +864,15 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         let limit = shuffle_limits.get(&id).copied().ok_or_else(|| unsupported("target insertion boundary disappeared"))?;
         let mut clips = Vec::new();
         for c in track.clips() {
-            place_existing(s, c, span, limit, &mut ids, &mut plan, &mut clips)?;
+            // Outside Shuffle the destination cuts the clips it overlaps, so a crossfade at its edges keeps its
+            // level as a gain line, like the copies. Shuffle cuts them at its insertion point instead.
+            let kept = if span.shuffle { None } else { keep_cut_crossfades(c, track.clips(), destination) };
+            place_existing(s, kept.as_ref().unwrap_or(c), span, limit, &mut ids, &mut plan, &mut clips)?;
         }
         let span = Span { delay: soundcraft_mix::rtp_delay(s, id), ..span };
         for c in track.clips() {
-            copied_ids.extend(place_copies(s, c, span, &positions, &mut ids, &mut plan, &mut clips)?);
+            let kept = keep_cut_crossfades(c, track.clips(), range);
+            copied_ids.extend(place_copies(s, kept.as_ref().unwrap_or(c), span, &positions, &mut ids, &mut plan, &mut clips)?);
         }
         clips.sort_by_key(|c| (c.start, c.id.0));
         let automation = if follow {

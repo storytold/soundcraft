@@ -49,7 +49,7 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 | Transport, Big Counter, Memory Locations, Automation, Video, Universe, Renderer, UI Customization | ✅ present | Video in an OS window of its own (Window › Video in Separate Window), full screen by double-click or the picture's own menu (secondary click), Esc to leave ✅; not offered where the backend has no OS windows (the web build), where the commands answer "not supported" |
 | Loudness (opened from Search) | 🟡 | Momentary, short-term and integrated LUFS, highest momentary loudness and true peak of the main mix during playback, as numbers and bars, measured after the master fader and without the click, as a bounce reports them; Reset starts them again (#1633). Commands `window.loudness`, `meters.loudness`, `meters.loudness_reset`. Not in the Window menu (it follows the Pro Tools catalog); no loudness range (LRA), targets or history graph |
 | Workspace / sound browser with previews | ❌ | G-16 |
-| I/O Setup | 🟡 | Busses and paths; no hardware channel matrix (G-01); LFE low-pass (Off, 80 Hz, 120 Hz) for what surround panners send to the LFE (#1311) |
+| I/O Setup | 🟡 | Busses and output paths with format and first hardware channel; Default restores the device's default output paths; no input mapping (G-01); LFE low-pass (Off, 80 Hz, 120 Hz) for what surround panners send to the LFE (#1311) |
 | Preferences | 🟡 | Many settings stored, fewer honoured |
 | Window configurations, Tile/Cascade | 🟡 | Configurations ✅; Tile/Cascade in PR #151 |
 | Plugin windows | 🟡 | Generic parameter sliders; Pro Tools plugins have bespoke GUIs (#138 asks for skeuomorphic design); multi-page plugin views (#6); Alt/Option-click returns a parameter to its default |
@@ -66,7 +66,7 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 | Meter types and ballistics (peak, RMS, VU, K-scales, gain reduction) | 🟡 | Peak/RMS; meter type choice and GR meters partial |
 | Clip indicators, track colours, waveform views (peak/power/rectified/outlines) | ✅ | |
 | Fader resolution, fine adjust, numeric entry | 🟡 | Ctrl/Cmd-drag moves the faders, the Strip Silence sliders and their value boxes, plugin parameter sliders, the Clip Effects sliders and the AudioSuite sliders a tenth as far |
-| macOS system menu bar | ✅ | #10 |
+| macOS system menu bar | ✅ | #10; items show their Command and Control shortcuts (#706) |
 
 ## Revision history
 
@@ -80,6 +80,7 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 | 2026-12-09 | minor | Import Video reads the movie and decodes its soundtrack in the background, in the same queue as Import Audio. Readiness estimate unchanged |
 | 2026-12-09 | minor | Audio files dragged in from outside land on the track and at the time they are released, and a ghost clip shows where while they hover (#2234). Readiness estimate unchanged |
 | 2026-12-09 | minor | Video window: Video in Separate Window, with full screen; its place is remembered. Readiness estimate unchanged |
+| 2026-10-30 | minor | macOS menu bar: items show their keyboard shortcuts (Command and Control chords). Readiness estimate unchanged |
 | 2026-10-27 | minor | Clip Effects gain supports Alt/Option-click reset to 0 dB and Ctrl/Cmd fine adjustment. Readiness estimate unchanged |
 | 2026-10-25 | minor | Zoom Toggle row: Alt+Shift+E and Alt-click cancel Zoom Toggle and keep the view. Readiness estimate unchanged |
 | 2026-10-25 | minor | Edit and Mix windows: Tracks and Groups and Clips in full-height dock columns. Readiness estimate unchanged |

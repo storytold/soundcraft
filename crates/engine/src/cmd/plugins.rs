@@ -91,9 +91,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scan Plugins",
             [],
             None,
-            "{mode?: new|all, plugin?, file?} — new (default) reads only plugin files that are new or changed, all reads every file again, plugin reads that plugin's file again, file reads again a file a scan couldn't load (a path from plugins.list failures); switched-off formats are skipped; loads plugin binaries, so it can take a while; a scan by mode also reads the system's list of Audio Units again (they have no files: new counts the ones not listed before, all every one) → {scanned: plugins in the files scanned, and the Audio Units counted, files: files scanned (mode only; a file kept from an earlier scan isn't counted), failures: of those files, the ones that couldn't be loaded (plugins.list failures has every one on record), reason?: why the one file named couldn't be}",
+            "{mode?: new|all, plugin?, file?, background?: bool} — new (default) reads only plugin files that are new or changed, all reads every file again, plugin reads that plugin's file again, file reads again a file a scan couldn't load (a path from plugins.list failures); switched-off formats are skipped; loads plugin binaries, so it can take a while; a scan by mode also reads the system's list of Audio Units again (they have no files: new counts the ones not listed before, all every one); background: true (mode new only, not under automation roots) replies {started: true} at once and scans in helper processes (plugins.scan_status says how far it got and what it read), or, where there are none, scans before replying (a format switched off after that is still read by the scan that started); refused while a scan runs in the background → {scanned: plugins in the files scanned, and the Audio Units counted, files: files scanned (mode only; a file kept from an earlier scan isn't counted), failures: of those files, the ones that couldn't be loaded (plugins.list failures has every one on record), reason?: why the one file named couldn't be}",
             always,
             |e, p| warned(e, p, scan)
+        ),
+        cmd!(
+            query "plugins.scan_status",
+            "Plugin Scan Status",
+            [],
+            None,
+            "{} — the scan plugins.scan {background: true} started → {running, done: files handled, total: files to handle (0 until the folders are listed), finished: background scans finished since the start, last: {scanned, files, failures, incomplete: a format's scan ended without a result} or null}",
+            always,
+            |e, _| Ok(json!(e.plugin_scan_status()))
         ),
         cmd!(
             query "plugins.mark_seen",
@@ -104,7 +113,29 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |e, p| warned(e, p, mark_seen)
         ),
+        cmd!(
+            query "plugins.last_crash",
+            "Plugins Active At Last Crash",
+            [],
+            None,
+            "{} → {plugins: [{plugin, format, action: load|set_up|restore_state|save_state|open_window|close_window}]} — what plugins were being asked to do when an earlier run of the desktop app ended without quitting, found when this one started; empty after a normal exit, in the command-line tools, when the app runs without saved settings, and for a crash in between those actions, which is not noted: while a plugin was only processing audio, or while its window was open and being used; refused under automation roots, since an earlier run may have been on a session outside them",
+            always,
+            last_crash
+        ),
     ]
+}
+
+/// What plugins were active at an earlier run's crash. That run may have been on a session outside a caller's roots, so
+/// only a caller held to no folders (the person at the keyboard, or on their own `--control` channel) is told; the list
+/// is the whole profile's, not the open session's.
+fn last_crash(e: &mut Engine, _p: &Value) -> Result<Value> {
+    if crate::file_access::current().is_some_and(|roots| !roots.is_local()) {
+        return Err(bad(
+            "plugins.last_crash",
+            "not available under automation roots: it tells what an earlier run was doing, which may have been on a session outside them",
+        ));
+    }
+    Ok(json!({"plugins": e.plugin_crashes}))
 }
 
 const FORMATS: [Format; 3] = [Format::Clap, Format::Vst3, Format::Au];
@@ -266,6 +297,9 @@ fn set_format(e: &mut Engine, p: &Value) -> Result<Value> {
 fn folder(e: &mut Engine, p: &Value, add: bool) -> Result<Value> {
     let id = if add { "plugins.add_folder" } else { "plugins.remove_folder" };
     let format = format_param(id, p, &[Format::Clap, Format::Vst3])?;
+    if !add {
+        not_while_scanning(e, id, &[format])?;
+    }
     // Taken exactly as given (a name may end in a space); only a blank one is refused.
     let given = str_param(p, "path").filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(id, "`path` required"))?;
     // Kept as the absolute folder it names now, so a later run from another working folder finds the same one.
@@ -337,10 +371,20 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
         "all" => true,
         m => return Err(bad(ID, format!("unknown mode `{m}` (new or all)"))),
     };
+    let background = match p.get("background") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(ID, "`background` must be true or false"))?,
+    };
+    if background && (all || file.is_some() || plugin.is_some()) {
+        return Err(bad(ID, "`background` scans for new and changed files only: leave out `plugin`, `file` and mode `all`"));
+    }
     let marks = marks_now(e);
     // What runs follows the switches last read, even for a call that can't read them (it never sees them).
     let policy = e.plugin_marks.in_force();
     let (clap_on, vst3_on) = (policy.format_on(Format::Clap), policy.format_on(Format::Vst3));
+    // A background scan waits for a menu's scan on its own thread, so only another one it would follow stops it.
+    let waits_for = if background { Vec::new() } else { scanned_formats(&policy) };
+    not_while_scanning(e, ID, &waits_for)?;
     if let Some(file) = file {
         // Only a file a scan already tried: the command loads what it reads, so it takes no other path.
         // Named as plugins.list shows it, which turns a name that isn't valid text into its lossy spelling: two files
@@ -382,23 +426,55 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
         e.plugin_marks.touch();
         return Ok(rescan_one(entry.format, &path));
     }
+    if background && let Some(why) = e.plugin_scan_blocked() {
+        return Err(bad(ID, why.reason()));
+    }
     e.plugin_marks.touch();
+    // Reading the system's list of Audio Units loads none of them, so it is done here, also for a background scan.
+    let units = if policy.format_on(Format::Au) && available(Format::Au) { audio_units_taken_in(all) } else { 0 };
+    if background {
+        if (clap_on || vst3_on) && e.plugin_scan.start(clap_on, vst3_on, units).map_err(|why| bad(ID, why))? {
+            return Ok(json!({"started": true}));
+        }
+        // It scans here after all, and would wait.
+        not_while_scanning(e, ID, &scanned_formats(&policy))?;
+    }
     // What this scan took in, not the whole catalog: a scan for new plugins that finds nothing new takes in nothing.
-    let (mut files, mut scanned, mut failed) = (0, 0, 0);
+    let mut took = crate::plugin_scan::PluginScanResult { scanned: units, ..Default::default() };
     if clap_on {
         let read = soundcraft_clap_host::scan_reporting(all);
-        (files, scanned, failed) = (files + read.files, scanned + read.plugins, failed + read.failures);
+        took.add(read.files, read.plugins, read.failures);
     }
     if vst3_on {
         let read = soundcraft_vst3_host::scan_reporting(all);
-        (files, scanned, failed) = (files + read.files, scanned + read.plugins, failed + read.failures);
+        took.add(read.files, read.plugins, read.failures);
     }
-    if policy.format_on(Format::Au) && available(Format::Au) {
-        scanned += audio_units_taken_in(all);
+    if background {
+        // Over already: plugins.scan_status gives it as it gives a scan that ran on.
+        e.plugin_scan.finish(took);
     }
     // Of this scan's files, not every failure on record (plugins.list failures): the ones an earlier scan found and
     // this one kept as they were weren't tried.
-    Ok(json!({"scanned": scanned, "files": files, "failures": failed}))
+    Ok(json!({"scanned": took.scanned, "files": took.files, "failures": took.failures}))
+}
+
+/// The hosted formats a scan reads: those switched on.
+fn scanned_formats(marks: &plugin_catalog::SavedMarks) -> Vec<Format> {
+    [Format::Clap, Format::Vst3].into_iter().filter(|f| marks.format_on(*f)).collect()
+}
+
+/// Refuses what would wait for a running scan (another scan, dropping a folder's plugins): the window would stop until
+/// it ends. `formats`: the hosts the command would wait for, whose scans the plugin menus start without the engine.
+pub(super) fn not_while_scanning(e: &mut Engine, id: &str, formats: &[Format]) -> Result<()> {
+    let scanning = |f: &Format| match f {
+        Format::Clap => soundcraft_clap_host::scan_running(),
+        Format::Vst3 => soundcraft_vst3_host::scan_running(),
+        _ => false,
+    };
+    if e.plugin_scan_status().running || formats.iter().any(scanning) {
+        return Err(bad(id, "a plugin scan is running (plugins.scan_status): try again when it ends"));
+    }
+    Ok(())
 }
 
 fn mark_seen(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -505,6 +581,9 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
     let (marks, readable) = &marks_for_call(e);
     let saved = e.plugin_marks.saved_as(*readable);
     let policy = e.plugin_marks.in_force();
+    if scan {
+        not_while_scanning(e, ID, &scanned_formats(&policy))?;
+    }
     let hidden_folders = hidden_folders(e, *readable);
     let entries = plugin_catalog::entries_with(scan, every, |f| policy.format_on(f));
     if scan {
@@ -1691,6 +1770,29 @@ mod tests {
         e.execute("plugins.list", &json!({"scan": true})).unwrap();
         assert!(e.plugin_marks.changes() > before, "a scanning list counts");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The crash notes come from an earlier run, maybe on a session outside an agent's folders: only a caller with no
+    /// roots in force is told them.
+    #[test]
+    fn the_plugins_active_at_the_last_crash_are_refused_under_automation_roots() {
+        use crate::file_access::{AutomationRoots, confine};
+        use soundcraft_dsp::plugin_activity::{Action, Note};
+        let agent = settings_dir("last-crash-agent");
+        let roots = AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
+        let mut e =
+            Engine { plugin_crashes: vec![Note { plugin: "Bad Reverb".into(), format: "VST3".into(), action: Action::Load }], ..Default::default() };
+        let told = e.execute("plugins.last_crash", &json!({})).unwrap();
+        assert_eq!(told["plugins"], json!([{"plugin": "Bad Reverb", "format": "VST3", "action": "load"}]));
+        let own_channel = confine(Some(&AutomationRoots::local()), || e.execute("plugins.last_crash", &json!({})));
+        assert_eq!(own_channel.unwrap(), told, "the person's own control channel is told too");
+        // Also an agent nobody has given a folder yet.
+        for held in [roots, AutomationRoots::none()] {
+            let refused = confine(Some(&held), || e.execute("plugins.last_crash", &json!({})));
+            let why = refused.expect_err("an agent held to roots isn't told").to_string();
+            assert!(why.contains("automation roots") && !why.contains("Bad Reverb"), "{why}");
+        }
+        let _ = std::fs::remove_dir_all(&agent);
     }
 
     /// A call under automation roots can't add a folder to scan: nothing is kept, so the desktop's scans never follow it.
