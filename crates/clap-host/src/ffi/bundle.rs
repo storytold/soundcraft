@@ -253,6 +253,7 @@ impl Bundle {
                 capturing: 0,
                 retired: Vec::new(),
                 dropped: Vec::new(),
+                title: String::new(),
                 #[cfg(all(unix, not(target_os = "macos")))]
                 timer: inst.extension::<clap_plugin_timer_support>(CLAP_EXT_TIMER_SUPPORT),
                 #[cfg(all(unix, not(target_os = "macos")))]

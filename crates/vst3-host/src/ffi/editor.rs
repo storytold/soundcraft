@@ -7,6 +7,7 @@ use super::{
     Arc, Class, ComPtr, ComWrapper, IComponentTrait, IEditControllerTrait, IPlugFrameTrait, IPlugViewTrait, Mutex, Ordering, PoisonError,
     STATE_MAGIC, c_void, ok, param_text_fits, read_c16, sb, sv, window, write_c16,
 };
+use soundcraft_dsp::plugin_activity::{Action, note};
 
 // ---- editor (IPlugView) --------------------------------------------------------------------
 
@@ -150,6 +151,8 @@ pub(super) struct EditorInner {
     /// nested event loop while it draws): dropped, removing the view and terminating the plugin,
     /// once the last capture is done, so the view's drawing never returns into a dead plugin.
     pub(super) dropped: Vec<Box<dyn Send>>,
+    /// The plugin's name, for the note that its view is being taken away.
+    pub(super) title: String,
 }
 
 /// The link between an instance and its editor and state handles. The instance may process on
@@ -230,7 +233,8 @@ impl EditorLink {
         }
         let platform = window::PLATFORM_TYPE.ok_or_else(|| "VST3 editors are not hosted on this platform yet".to_string())?;
         let mut g = self.lock();
-        if g.window.as_ref().is_some_and(|w| w.is_visible()) && !g.closing {
+        g.title = title.to_owned();
+        if g.window.as_ref().is_some_and(|w| w.is_open()) && !g.closing {
             if let Some(w) = &g.window {
                 w.raise();
             }
@@ -315,6 +319,7 @@ impl EditorLink {
     }
 
     fn teardown(g: &mut EditorInner) {
+        let _activity = g.view.is_some().then(|| note(crate::FORMAT, &g.title, Action::CloseWindow));
         g.closing = false;
         // No more user resizes reach the view once it is being removed.
         if let Some(f) = &g.frame {
@@ -393,7 +398,7 @@ impl EditorLink {
             return false;
         }
         match &g.window {
-            Some(w) if window::on_main_thread() => w.is_visible(),
+            Some(w) if window::on_main_thread() => w.is_open(),
             Some(_) => true,
             None => false,
         }
@@ -411,7 +416,7 @@ impl EditorLink {
         }
         let raw = {
             let mut g = self.lock();
-            let Some(raw) = g.window.as_ref().filter(|w| !g.closing && w.is_visible()).map(window::HostWindow::raw) else {
+            let Some(raw) = g.window.as_ref().filter(|w| !g.closing && w.is_open()).map(window::HostWindow::raw) else {
                 return Err("the plugin's window is not open".into());
             };
             g.capturing += 1;
@@ -426,7 +431,7 @@ impl EditorLink {
         g.capturing -= 1;
         // Open as `is_open` sees it (a close from the title bar meanwhile only hid the window),
         // with the view attached and the instance still kept.
-        let open = !g.closing && g.view.is_some() && g.window.as_ref().is_some_and(window::HostWindow::is_visible) && g.dropped.is_empty();
+        let open = !g.closing && g.view.is_some() && g.window.as_ref().is_some_and(window::HostWindow::is_open) && g.dropped.is_empty();
         let mut dropped = Vec::new();
         if g.capturing == 0 {
             for w in std::mem::take(&mut g.retired) {
@@ -480,7 +485,7 @@ impl EditorLink {
         }
         self.deliver_conn();
         let mut g = self.lock();
-        if g.closing || g.window.as_ref().is_some_and(|w| !w.is_visible()) {
+        if g.closing || g.window.as_ref().is_some_and(|w| !w.is_open()) {
             EditorLink::close_view(&mut g);
         } else {
             // a timer-driven editor's WM_TIMERs and the paints they invalidate are starved while
@@ -602,6 +607,37 @@ impl EditorLink {
     /// behind keeps a later `idle` from delivering to dead plugin objects.
     pub(super) fn take_conn(&self) -> Option<(ComWrapper<ConnProxy>, ComWrapper<ConnProxy>)> {
         self.lock().conn.take()
+    }
+
+    /// The instance was dropped on another thread. Whether it must wait for the UI thread to be
+    /// terminated: it was made there, or has its editor there. If so, its handles find it gone from
+    /// now on.
+    pub(super) fn leave_for_main(&self, made_on_ui: bool) -> bool {
+        let mut g = self.lock();
+        let open = g.view.is_some() || g.window.is_some();
+        let wait = made_on_ui || open;
+        if wait {
+            g.component = None;
+            g.controller = None;
+            g.closing = open;
+            if let Some(f) = &g.frame {
+                f.sizer.revoke();
+            }
+        }
+        wait
+    }
+
+    /// Whether a call into the plugin is still going, so it can't be terminated yet: this thread negotiates
+    /// a resize with its view, or its editor is in use (the plugin can run a nested event loop while its
+    /// view is removed, and that can get here: waiting for the lock would never end). So it is while a
+    /// capture draws its window.
+    pub(super) fn busy(&self) -> bool {
+        let in_use = |g: &EditorInner| g.capturing > 0 || g.frame.as_ref().is_some_and(|f| f.sizer.negotiating_here());
+        match self.inner.try_lock() {
+            Ok(g) => in_use(&g),
+            Err(std::sync::TryLockError::Poisoned(g)) => in_use(&g.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        }
     }
 
     /// Called by the instance before it terminates: closes the editor and cuts the handles off.
@@ -903,6 +939,7 @@ mod capture_tests {
             let host = link.lock().window.as_ref().map(window::HostWindow::raw).unwrap();
             assert!(link.capture_with(picture).is_ok(), "an open editor's picture was refused");
             let shot = link.capture_with(|raw| {
+                assert!(link.busy(), "a plugin let go of on another thread would be destroyed while its window is drawn");
                 link.close();
                 link.idle();
                 assert!(!link.is_open(), "a closed editor still reads as open");
