@@ -11,7 +11,7 @@ use serde_json::json;
 use soundcraft_engine::cmd::{INSERT_SECTIONS, SECTION_SLOTS};
 use soundcraft_model::{AutoParam, ChannelFormat, INSERT_SLOTS, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
-mod drop_notice;
+pub(crate) mod drop_notice;
 mod insert_drag;
 mod insert_list;
 mod instrument_drag;
@@ -76,6 +76,8 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         show(app, ui);
+        // Read here, while egui is in this window: its focus is kept per window.
+        app.text_focused_in_other_window = ui.ctx().input(|i| i.focused) && ui.ctx().text_edit_focused();
         // Embedded Mix shares the root pass and its floating controls. Only a native Mix
         // viewport has its own accessibility tree and needs to flush here.
         if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
@@ -101,6 +103,7 @@ pub(crate) fn separate_viewport() -> egui::ViewportId {
 /// The separate Mix window was closed: Mix goes back into the main window.
 pub fn separate_closed(app: &mut SoundApp) {
     app.ui.mix_separate = false;
+    app.text_focused_in_other_window = false;
     app.ui.window = crate::MainWindow::Mix;
 }
 

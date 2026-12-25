@@ -611,7 +611,8 @@ pub struct SoundApp {
     record_start: Samples,
     /// How far behind `record_start` the player was hearing when the pass was punched in on the
     /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
-    /// MIDI take starts that much earlier: MIDI is placed where it was heard.
+    /// MIDI take (and its preview while the pass records) starts that much earlier: MIDI is
+    /// placed where it was heard.
     record_heard_lag: Samples,
     /// Punch range to trim the take to (pre/post-roll recordings), or the loop range the passes
     /// start at when loop recording.
@@ -644,6 +645,8 @@ pub struct SoundApp {
     midi_take: Vec<soundcraft_playback::midi::RecordedMidi>,
     /// Recorded MIDI events of the current pass that were dropped before they got here.
     midi_take_lost: u64,
+    /// What the current pass has recorded so far, as the Edit window draws it.
+    midi_preview: app::MidiPreview,
     /// Per-track routes and the recording filter captured when this pass started.
     midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
     /// The loop the transport is playing round, when it was started with one.
@@ -716,6 +719,10 @@ pub struct SoundApp {
     pub preferences: preferences::PreferencesState,
     /// Bring the separate Mix window to the front on the next frame.
     pub(crate) focus_mix: bool,
+    /// Whether a text field had the keyboard in the separate Mix window when it last drew. egui
+    /// keeps keyboard focus per window, so the main window's `text_edit_focused` can't see it,
+    /// and the macOS menu bar needs to. Counts only while Mix is in its own window.
+    pub text_focused_in_other_window: bool,
     pub(crate) video_window: video_window::SeparateState,
     /// The first PRE value per changed send, to speak only its final state on the next focused draw.
     pending_send_pre_fader: HashMap<(TrackId, usize), bool>,
@@ -886,6 +893,9 @@ pub struct SoundApp {
     /// Plugins whose edit left their editor but whose state the session doesn't hold: the plugin gave
     /// none, or the session couldn't store it. Opening another session asks about them (see `opening`).
     editor_states_unread: Vec<(TrackId, usize)>,
+    /// The states width changes stored in each plugin slot, oldest first, each with the one it replaced (see
+    /// `update_player_session`).
+    replaced_states: std::collections::BTreeMap<(TrackId, usize), Vec<(Vec<u8>, Option<Vec<u8>>)>>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
     /// Source controls updated by the panel since the last editor poll.
