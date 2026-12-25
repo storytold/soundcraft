@@ -366,3 +366,42 @@ fn a_session_opened_before_the_crash_notice_is_closed_stays_open() {
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Recover used to delete the note about an unfinished recording when it couldn't read it, without
+/// a word. Now it says so, and the take is placed once the note can be read.
+#[test]
+fn a_recording_note_that_can_not_be_read_is_kept_and_reported() {
+    use soundcraft_engine::{autosave, io};
+    let _one = one_at_a_time();
+    let dir = folder("recovery-damaged-note");
+    for (case, damage) in [("cut-off", &b"{\"start\": 4"[..]), ("empty", &b""[..])] {
+        let root = dir.join(case).join("Autosave");
+        let mut first = launch(&root);
+        first.run("track.new", json!({"name": "Vocal", "format": "mono"})).unwrap();
+        let path = root.join("Untitled").join("Audio Files").join("Vocal_01.wav");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let take = io::Take { track: first.engine.session().tracks[0].id, path: path.clone(), channels: 1 };
+        std::fs::write(&path, [io::take_header(&path, 48_000, 1, 480).unwrap(), vec![0; 1_920]].concat()).unwrap();
+        let plan = io::Recording { start: 1_000, pass: None, punch: None, rate: 48_000, takes: vec![take] };
+        let writer = autosave::Autosaver::new(root.clone());
+        writer.write(first.engine.session_arc(), None, Some(plan));
+        writer.flush().unwrap();
+        drop(writer);
+        let left = leftovers(&root).remove(0);
+        let note = left.dir.join("recording.json");
+        let whole = std::fs::read(&note).unwrap();
+        std::fs::write(&note, damage).unwrap();
+        // A Save As while it recorded: the session would record elsewhere now, the take is where it was.
+        let saved_as = autosave::Leftover { origin: Some(dir.join(case).join("Moved/Song.scraft").display().to_string()), ..left.clone() };
+        let mut next = launch(&root);
+        next.recover(&saved_as);
+        assert!(next.engine.session().track_by_name("Vocal").is_some());
+        assert!(next.ui.status.contains(&path.parent().unwrap().display().to_string()), "{case}: {}", next.ui.status);
+        assert_eq!(std::fs::read(&note).unwrap(), damage, "{case}");
+        std::fs::write(&note, whole).unwrap();
+        next.recover(&left);
+        assert_eq!(next.engine.session().tracks[0].clips().len(), 1, "{case}: {}", next.ui.status);
+        assert!(!note.exists(), "{case}: nothing is left to recover");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
