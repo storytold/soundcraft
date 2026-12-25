@@ -1517,9 +1517,12 @@ mod tests {
         app.run("mix.insert", json!({"track": track.0, "slot": 0, "plugin": info.id})).unwrap();
         let insert =
             |app: &crate::SoundApp| serde_json::to_value(app.engine.session().track(track).unwrap().mixer.inserts[0].as_ref().unwrap()).unwrap();
-        let before = insert(&app);
         let good: serde_json::Map<String, serde_json::Value> = info.params.iter().map(|p| (p.id.to_string(), json!(p.max))).collect();
         let good = json!({"params": good});
+        // Without this, every file could be refused (a wrong folder, say) and the checks below would never run.
+        std::fs::write(folder.join("Hall.json"), good.to_string()).unwrap();
+        super::apply_preset(&mut app, info.id, track, 0, "Hall").unwrap();
+        let before = insert(&app);
         let mut files: Vec<String> = Vec::new();
         let text = good.to_string();
         files.extend((0..text.len()).step_by(7).map(|n| text[..n].to_string()));
@@ -1537,7 +1540,9 @@ mod tests {
             if i < refused_from_here {
                 assert!(loaded.is_err(), "a preset cut short is refused: {text}");
                 assert_eq!(insert(&app), before, "and leaves the plugin's settings alone");
-            } else if loaded.is_ok() {
+            } else {
+                // A value that isn't a number is replaced by the default, so none of these is refused.
+                assert!(loaded.is_ok(), "a preset with a damaged value loads: {loaded:?} from {text}");
                 let session = app.engine.session();
                 let insert = session.track(track).unwrap().mixer.inserts[0].as_ref().unwrap();
                 for p in info.params {

@@ -52,18 +52,26 @@ fn damaged_settings_values_draw() {
     assert!(read > paths.len(), "most damaged settings should still be read: {read} from {} values", paths.len());
 }
 
-/// `text` cut short at many places, and with single bytes changed.
-fn damaged(text: &str) -> Vec<Vec<u8>> {
+/// `text` cut short at many places. The text is taken without its final newline: a file that lacks only that is whole.
+fn cut(text: &str) -> Vec<Vec<u8>> {
+    let text = text.trim_end();
     let step = (text.len() / 64).max(1);
-    let cut = (0..text.len()).step_by(step).map(|n| text.as_bytes()[..n].to_vec());
-    let changed = (0..text.len()).step_by(step).flat_map(|n| {
-        [b'9', b'"', b'}', 0xff].map(|byte| {
-            let mut bytes = text.as_bytes().to_vec();
-            bytes[n] = byte;
-            bytes
+    (0..text.len()).step_by(step).map(|n| text.as_bytes()[..n].to_vec()).collect()
+}
+
+/// `text` with single bytes changed, at many places.
+fn changed(text: &str) -> Vec<Vec<u8>> {
+    let step = (text.len() / 64).max(1);
+    (0..text.len())
+        .step_by(step)
+        .flat_map(|n| {
+            [b'9', b'"', b'}', 0xff].map(|byte| {
+                let mut bytes = text.as_bytes().to_vec();
+                bytes[n] = byte;
+                bytes
+            })
         })
-    });
-    cut.chain(changed).collect()
+        .collect()
 }
 
 #[test]
@@ -78,15 +86,38 @@ fn damaged_theme_files_import_or_leave_the_look_alone() {
     let text = std::fs::read_to_string(&path).unwrap();
     app.run("ui.theme.color", json!({"token": "accent.solid", "color": "#00c040", "mode": "dark"})).unwrap();
     let before = app.ui.custom_look.clone();
-    let mut refused = 0;
-    for bytes in damaged(&text) {
+    // The whole file is imported: without this, every file could be refused.
+    std::fs::write(&path, &text).unwrap();
+    app.run("ui.theme.import", file.clone()).unwrap();
+    assert_ne!(app.ui.custom_look, before, "the whole file is imported");
+
+    // A file cut short is always refused, and leaves the look alone.
+    let cut = cut(&text);
+    for bytes in &cut {
+        app.ui.custom_look = before.clone();
+        std::fs::write(&path, bytes).unwrap();
+        assert!(app.run("ui.theme.import", file.clone()).is_err(), "a cut file is refused: {}", String::from_utf8_lossy(bytes));
+        assert_eq!(app.ui.custom_look, before, "a refused file leaves the look alone");
+    }
+
+    // A file with a byte changed is refused, or it is imported and the window still draws with it.
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    let (mut refused, mut accepted) = (0, 0);
+    for bytes in changed(&text) {
         app.ui.custom_look = before.clone();
         std::fs::write(&path, &bytes).unwrap();
         if app.run("ui.theme.import", file.clone()).is_err() {
             refused += 1;
             assert_eq!(app.ui.custom_look, before, "a refused file leaves the look alone");
+        } else {
+            accepted += 1;
+            draw(&ctx, &mut app);
         }
     }
+    // Back to the built-in look: the palette is shared by every test in this process.
+    app.ui.custom_look = Default::default();
+    draw(&ctx, &mut app);
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(refused > 64, "every cut file is refused: {refused}");
+    assert!(refused > 0 && accepted > 0, "some damaged files are refused and some are not: {refused} refused, {accepted} imported");
 }

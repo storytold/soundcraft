@@ -5,6 +5,10 @@ use crate::theme::{ThemeMode, Tokens};
 use egui::{Key, Modifiers, RichText, Stroke, vec2};
 use serde_json::json;
 
+/// Preferences window positions at or beyond this distance from the origin are ignored: egui's arithmetic on them
+/// can turn NaN and leave a window nobody can see or close.
+pub const MAX_WINDOW_POSITION: f32 = 1.0e6;
+
 const PREFERENCES_WINDOW_WIDTH: f32 = 900.0;
 const PREFERENCES_WINDOW_HEIGHT: f32 = 945.0;
 const PREFERENCES_BODY_HEIGHT: f32 = 800.0;
@@ -849,7 +853,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         .fixed_size(vec2(PREFERENCES_WINDOW_WIDTH, window_height));
     // A damaged settings file can hold a position so far out that egui's arithmetic makes it NaN, and the window
     // could then not be seen or closed.
-    if let Some([x, y]) = app.ui.preferences_window_pos.filter(|pos| pos.iter().all(|v| v.abs() < 1.0e6)) {
+    if let Some([x, y]) = app.ui.preferences_window_pos.filter(|pos| pos.iter().all(|v| v.abs() < MAX_WINDOW_POSITION)) {
         window = window.default_pos(egui::pos2(x, y));
     }
 

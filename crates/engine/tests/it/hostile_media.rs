@@ -70,6 +70,16 @@ fn read_into_session(command: &str, name: &str, bytes: &[u8]) -> Result<bool, Te
         return Ok(false);
     }
     prop_assert!(renders_finite(&e, &HashSet::new()), "{name}: {read:?}");
+    if command == "file.import_video" {
+        // The picture is drawn from its frames: each is decoded, or refused with an error, never a crash or an empty picture.
+        if let Ok(mut movie) = soundcraft_video::Movie::open(bytes.to_vec()) {
+            for index in 0..movie.info().frame_count.min(4) {
+                if let Ok(frame) = movie.frame(index) {
+                    prop_assert!(frame.width > 0 && frame.height > 0, "{name}: frame {index} is empty");
+                }
+            }
+        }
+    }
     let saved = dir.path().join("Saved.scraft");
     e.execute("session.save_as", &json!({"path": saved})).unwrap();
     let mut again = Engine::default();
@@ -142,7 +152,8 @@ proptest! {
         prop_assert_eq!(std::fs::read(dir.join("session.scraft")).unwrap(), session);
         let mut e = Engine::default();
         let recovered = autosave::recover(&mut e, &left[0]);
-        prop_assert!(recovered.is_ok(), "{note}: {recovered:?}");
+        prop_assert!(recovered.as_ref().is_ok_and(Vec::is_empty), "{note}: {recovered:?}");
+        prop_assert!(!clip_ids(&e).is_empty(), "{note}: the take was not placed");
         prop_assert!(e.session().tracks.iter().any(|t| t.name == "Vox"), "{note}");
         prop_assert!(renders_finite(&e, &HashSet::new()));
         // Recovery completes the header of a take cut off by a crash; its sound stays as it was recorded.

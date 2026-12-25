@@ -58,10 +58,28 @@ fn read_ui(path: &std::path::Path, recover_docking: bool) -> Result<Option<sound
             }
         }
     }
-    let state: soundcraft_ui_egui::UiState = serde_json::from_value(saved).map_err(|error| format!("Settings could not be restored: {error}"))?;
+    // A number too large for an `f32` is read as infinity and saved as `null`, which the next start can't read: drop
+    // that setting, so it falls back to its default and the rest is kept.
+    if let Some(fields) = saved.as_object_mut() {
+        fields.retain(|_, value| !overflows(value));
+    }
+    let mut state: soundcraft_ui_egui::UiState = serde_json::from_value(saved).map_err(|error| format!("Settings could not be restored: {error}"))?;
+    // A position this far out can't be shown (the same limit the Preferences window uses).
+    let limit = soundcraft_ui_egui::preferences::MAX_WINDOW_POSITION;
+    state.preferences_window_pos = state.preferences_window_pos.filter(|pos| pos.iter().all(|v| v.abs() < limit));
     docking::validate(&state.docking)?;
     docking::validate_mix(&state.mix_docking)?;
     Ok(Some(state))
+}
+
+/// Whether a number in `value` is too large for an `f32`: it would be read as infinity and saved as `null`.
+fn overflows(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Number(n) => n.as_f64().is_some_and(|n| n.abs() > f64::from(f32::MAX)),
+        serde_json::Value::Array(values) => values.iter().any(overflows),
+        serde_json::Value::Object(fields) => fields.values().any(overflows),
+        _ => false,
+    }
 }
 
 const MAX_UI_BYTES: u64 = 4 * 1024 * 1024;
@@ -128,6 +146,42 @@ mod config_tests {
         app.ui.shortcut_edit = None;
         save_ui(&path, &app.ui).unwrap();
         assert_eq!(load_ui(&path).unwrap().unwrap().shortcuts, app.ui.shortcuts, "accepted, it is saved");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A number beyond the 32-bit range (`1e300`) in a settings file would be read as infinity and saved as `null`,
+    /// which the next start can't read: the settings were lost and no new ones were kept.
+    #[test]
+    fn a_number_too_large_for_the_settings_is_dropped_and_the_rest_kept() {
+        use soundcraft_ui_egui::{Services, SoundApp};
+        let directory = std::env::temp_dir().join(format!("soundcraft-overflow-prefs-{}", std::process::id()));
+        let path = directory.join("ui.json");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.ui.narrow_mix = true;
+        let mut saved = serde_json::to_value(&app.ui).unwrap();
+        saved["preferences_window_pos"] = serde_json::json!([1e300, 100.0]);
+        saved["track_tint"] = serde_json::json!(1e300);
+        saved["video_window_rect"] = serde_json::json!([0.0, 0.0, 1e300, 100.0]);
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let loaded = load_ui(&path).unwrap().unwrap();
+        assert_eq!(loaded.preferences_window_pos, None);
+        assert!(loaded.track_tint.is_finite());
+        assert_eq!(loaded.video_window_rect, None);
+        assert!(loaded.narrow_mix, "the other settings are kept");
+        save_ui(&path, &loaded).unwrap();
+        let again = load_ui(&path).unwrap().unwrap();
+        assert_eq!(again.preferences_window_pos, None);
+        assert!(again.narrow_mix);
+        save_ui(&path, &again).unwrap();
+        // A position that is finite but too far out to be seen is dropped too.
+        saved["preferences_window_pos"] = serde_json::json!([1e30, 100.0]);
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(load_ui(&path).unwrap().unwrap().preferences_window_pos, None);
+        saved["preferences_window_pos"] = serde_json::json!([20.0, 100.0]);
+        std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(load_ui(&path).unwrap().unwrap().preferences_window_pos, Some([20.0, 100.0]));
         std::fs::remove_dir_all(directory).unwrap();
     }
 
