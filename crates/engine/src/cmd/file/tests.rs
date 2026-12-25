@@ -1954,6 +1954,34 @@ fn undo_after_the_first_save_plays_the_saved_copy() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// After Save As and Undo a long import plays the new session's copy. The autosave names that one, not the
+/// file in the first session's folder, which can be deleted now that the work was saved elsewhere.
+#[test]
+fn an_autosave_after_undo_past_a_save_as_names_the_copy_that_plays() {
+    let dir = fresh_dir("import-stream-save-as-undo");
+    let (wav, buf, _threshold) = long_wav(&dir);
+    let session = |folder: &str| dir.join(folder).join("Song.scraft").to_string_lossy().into_owned();
+    let mut e = Engine::default();
+    crate::io::save_session(&mut e, &session("First")).unwrap();
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    e.execute("track.new", &json!({"kind": "audio"})).unwrap();
+    crate::io::save_session(&mut e, &session("Second")).unwrap();
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert!(only_stream(&e).path().starts_with(dir.join("Second")));
+    let autosaves = dir.join("Autosave");
+    let autosaver = crate::autosave::Autosaver::new(autosaves.clone());
+    autosaver.write(e.session_arc(), e.path.clone(), None);
+    autosaver.flush().unwrap();
+    drop(autosaver);
+    std::fs::remove_dir_all(dir.join("First")).unwrap();
+    std::fs::remove_file(&wav).unwrap();
+    let mut r = Engine::default();
+    let left = crate::autosave::leftovers(&autosaves).remove(0);
+    assert_eq!(crate::autosave::recover(&mut r, &left).unwrap(), Vec::<String>::new());
+    assert!(same_samples(&only_stream(&r).decode_whole().unwrap(), &buf));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The copy is known again without reading it only while it is the file the save wrote.
 #[test]
 fn a_save_after_undo_does_not_take_a_replaced_file_for_its_copy() {

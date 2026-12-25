@@ -417,6 +417,17 @@ impl Autosave {
         for src in &mut s.sources {
             let file = if Path::new(&src.path).is_absolute() { Some(PathBuf::from(&src.path)) } else { base.as_ref().map(|b| b.join(&src.path)) };
             let audio = s.pool.get(src.id);
+            // After Undo past a Save As a saved source still names the file in the folder saved in before, and plays
+            // the copy the save made. That copy is kept: the old folder may be deleted now.
+            let plays = audio.filter(|_| !src.unsaved && !crate::io::linked(src)).and_then(|a| soundcraft_mix::streamed(a));
+            let elsewhere = |p: &&Path| p.is_file() && !file.as_ref().is_some_and(|f| crate::io::same_path(p, f));
+            let copy = plays.as_ref().map(|st| st.path()).filter(elsewhere);
+            if let Some(full) = copy.and_then(Path::to_str).filter(|full| opens(full)) {
+                src.path = full.to_owned();
+                // The copy isn't the file this was the digest of.
+                src.reference.digest = None;
+                continue;
+            }
             if let Some(f) = &file
                 && (crate::io::linked(src) || audio.is_none() || !src.unsaved && f.is_file())
             {
