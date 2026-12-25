@@ -535,7 +535,7 @@ impl SoundApp {
             return;
         }
         // Going in during a drag, a pick would cut the drag's Undo step in two.
-        let in_mix_window = self.ui.mix_separate && crate::mix_window::gesture_holds_merge(&self.engine);
+        let in_mix_window = self.ui.mix_separate && crate::mix_window::gesture_under_way(ctx, &self.engine);
         if self.pointer_down || in_mix_window {
             ctx.request_repaint_after_secs(0.1);
             return;
@@ -975,6 +975,33 @@ mod tests {
         app.doc_epoch += 1;
         app.run_tried_picks(|_| false);
         assert_eq!(held(&app, 3), None, "another session is open");
+    }
+
+    /// A surround panner in the separate Mix window that keeps the focus after an arrow key holds no pick back. A drag of
+    /// it does.
+    #[test]
+    fn a_pick_waits_for_a_drag_in_the_mix_window_but_not_for_its_focus() {
+        let mix = crate::mix_window::separate_viewport();
+        for dragging in [false, true] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let t = soundcraft_model::TrackId(app.run("track.new", json!({"kind": "audio"})).unwrap()["tracks"][0].as_u64().unwrap());
+            app.ui.mix_separate = true;
+            app.engine.execute_merged("mix.surround_pan", &json!({"track": t.0, "x": 0.1}), &format!("span:{}", t.0)).unwrap();
+            let insert = move |app: &mut crate::SoundApp| drop(app.run("mix.insert", json!({"track": t.0, "slot": 0, "plugin": "gain"})));
+            app.queue_pick("gain", Some((t, 0)), Box::new(insert));
+            app.picks_due = true;
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput { viewport_id: mix, ..Default::default() };
+            input.viewports.insert(mix, egui::ViewportInfo::default());
+            if dragging {
+                let (pos, modifiers) = (egui::pos2(5.0, 5.0), egui::Modifiers::NONE);
+                input.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers });
+            }
+            ctx.run_ui(input, |_| {}).textures_delta.clear();
+            assert_eq!(ctx.input_for(mix, |i| i.pointer.any_down()), dragging);
+            app.follow_tries(&ctx);
+            assert_eq!(crate::plugin_windows::slot_plugin(&app, (t, 0)).is_none(), dragging);
+        }
     }
 
     /// Undo while a pick waits takes back the pick, not the edit before it, and Redo survives.
