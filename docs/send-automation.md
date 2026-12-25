@@ -1,6 +1,6 @@
 # Send pan and mute automation
 
-Last reviewed: 2026-10-14. Last updated: 2026-12-23.
+Last reviewed: 2026-10-14. Last updated: 2026-12-24.
 
 Bus sends read supported `SendPan` and `SendMute` automation during mixing. Pan automation
 covers mono sources sent to ordinary stereo buses. Mute automation gates ordinary bus routes
@@ -47,7 +47,8 @@ compensation is off, a known path still accounts for its actual processor delay.
 
 No reader goes back past the position the transport was last moved to. Sound from before a seek
 or a loop's jump that a processor still holds takes the values at the new position. While the
-transport is stopped, the sound is the live input, and the lanes are read at the playhead.
+transport is stopped, the sound is the live input, and the lanes are read at the playhead for
+the whole block.
 
 Fader and send levels written during playback are stored by the same clock (`StripMeter::late`),
 so a move comes back with the sound it was applied to.
@@ -99,3 +100,4 @@ This contribution is limited to these send readers and bus-routing branches.
 - 2026-10-14: Document supported bus-send automation, fallback, stereo compatibility and callback-work limits.
 - 2026-10-14: Account for the actual delayed send tap and known upstream bus ages; retain mixed-age timing limits.
 - 2026-12-23: Send level reads at the time of the sound it is applied to, as the send's pan and mute do. Readers stop at the last jump.
+- 2026-12-24: While stopped, every lane keeps its value at the playhead for the whole block.
