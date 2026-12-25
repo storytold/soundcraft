@@ -1345,6 +1345,85 @@ fn displayed_volume_db(track: &Track, position: i64, overrides_automation: bool)
     track.mixer.volume_db
 }
 
+/// Levels set while stopped, each with the stored level it replaced: Undo back to that one releases the control to its
+/// automation again, and Redo takes the hold up again.
+pub(crate) struct StoppedLevels<K>(std::collections::HashMap<K, StoppedLevel>);
+
+struct StoppedLevel {
+    before: f32,
+    held: bool,
+    /// How many times it was set back to `before` by hand: Undo to one of those keeps the hold.
+    returns: u32,
+}
+
+impl<K> Default for StoppedLevels<K> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+impl<K: Eq + std::hash::Hash> StoppedLevels<K> {
+    pub(crate) fn contains(&self, key: &K) -> bool {
+        self.0.get(key).is_some_and(|l| l.held)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Holds a control at its stored level: `now`, and `before` until this move.
+    fn hold(&mut self, key: K, before: f32, now: f32) {
+        match self.0.get_mut(&key).filter(|l| l.held) {
+            Some(level) => level.returns += u32::from(before != now && now == level.before),
+            None => {
+                self.0.insert(key, StoppedLevel { before, held: true, returns: u32::from(before == now) });
+            }
+        }
+    }
+
+    /// After an Undo or a Redo; `levels` gives a control's stored level before and after it.
+    fn follow_history(&mut self, undone: bool, levels: impl Fn(&K) -> (Option<f32>, Option<f32>)) {
+        self.0.retain(|key, level| {
+            let (was, now) = levels(key);
+            if was != now && if undone { now } else { was } == Some(level.before) {
+                if undone {
+                    level.held = level.returns > 0;
+                    level.returns = level.returns.saturating_sub(1);
+                } else {
+                    level.returns += u32::from(level.held);
+                    level.held = true;
+                }
+            }
+            now.is_some()
+        });
+    }
+}
+
+fn stored_volume(s: &soundcraft_model::Session, id: TrackId) -> Option<f32> {
+    s.track(id).map(|t| t.mixer.volume_db)
+}
+
+fn stored_send_level(s: &soundcraft_model::Session, id: TrackId, slot: usize) -> Option<f32> {
+    s.track(id)?.mixer.sends.get(slot)?.as_ref().map(|send| send.level_db)
+}
+
+/// Undo of a move made while stopped gives the faders and sends it moved back to their automation. The next move then
+/// starts from the level their curves play, also when the button is still held.
+pub(crate) fn follow_stopped_levels(app: &mut SoundApp, before: &soundcraft_model::Session, undone: bool) {
+    if app.is_playing() {
+        return;
+    }
+    let now = app.engine.session();
+    app.stopped_volume_overrides.follow_history(undone, |t| (stored_volume(before, *t), stored_volume(now, *t)));
+    app.stopped_send_overrides.follow_history(undone, |(t, slot)| (stored_send_level(before, *t, *slot), stored_send_level(now, *t, *slot)));
+    app.carried.clear();
+}
+
 fn fader_is_grabbed(app: &SoundApp, id: TrackId) -> bool {
     let Some(crate::Gesture::Fader { track, .. }) = app.gesture else { return false };
     track == id || carried_members(app, track, None).any(|t| t.id == id)
@@ -1399,13 +1478,16 @@ pub(crate) fn move_track_fader(app: &mut SoundApp, id: TrackId, start_db: f32, d
         app.carried.clear();
     }
     let (members, levels): (Vec<_>, Vec<_>) = ridden_members(app, id, None)
-        .map(|t| (t.id, json!({"track": t.id.0, "db": mixer_display_volume_db(app, t, t.id).clamp(-144.0, 12.0)})))
+        .map(|t| ((t.id, t.mixer.volume_db), json!({"track": t.id.0, "db": mixer_display_volume_db(app, t, t.id).clamp(-144.0, 12.0)})))
         .unzip();
     if commit_volume_with(app, id, db, levels) {
-        app.carried = members.iter().map(|t| (*t, control_instance(app, *t, None))).collect();
-    }
-    if !app.is_playing() {
-        app.stopped_volume_overrides.extend(members);
+        app.carried = members.iter().map(|(t, _)| (*t, control_instance(app, *t, None))).collect();
+        if !app.is_playing() {
+            for (t, before) in members {
+                let now = stored_volume(app.engine.session(), t).unwrap_or(before);
+                app.stopped_volume_overrides.hold(t, before, now);
+            }
+        }
     }
     app.gesture = Some(crate::Gesture::Fader { track: id, start_db });
 }
@@ -1422,11 +1504,13 @@ pub(crate) fn commit_volume(app: &mut SoundApp, id: TrackId, db: f32) {
 /// Returns whether the move went through.
 fn commit_volume_with(app: &mut SoundApp, id: TrackId, db: f32, group_levels: Vec<serde_json::Value>) -> bool {
     let Some(track) = app.engine.session().track(id) else { return false };
+    let before = track.mixer.volume_db;
     let from = if track.mixer.volume_db == db { track.mixer.volume_db } else { mixer_display_volume_db(app, track, id) };
     let params = json!({"track": id.0, "db": db, "group_from_db": from, "group_levels": group_levels});
     let moved = app.engine.execute_merged("mix.volume", &params, &format!("fader:{}", id.0)).is_ok();
     if moved && !app.is_playing() {
-        app.stopped_volume_overrides.insert(id);
+        let now = stored_volume(app.engine.session(), id).unwrap_or(before);
+        app.stopped_volume_overrides.hold(id, before, now);
     }
     moved
 }
@@ -1856,6 +1940,35 @@ mod tests {
         let track = app.engine.session().track(id).unwrap();
         assert_eq!(mixer_display_volume_db(&app, track, id), -6.0, "Read automation takes over when playback begins");
         assert_eq!(track.mixer.volume_db, -9.0, "playback must not overwrite the stored manual level");
+    }
+
+    /// Undo goes back to the level set by hand before the move, also when that is the one stored all along.
+    #[test]
+    fn undo_keeps_a_level_set_by_hand_before_the_move_it_takes_back() {
+        for start in [0.0, -9.0] {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, Default::default());
+            let id = app.engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vocal"));
+            let track = app.engine.session_mut().track_mut(id).unwrap();
+            track.mixer.automation_mode = AutomationMode::Read;
+            track.lane_mut(&AutoParam::Volume).set_point(0, -20.0);
+            let shown = |app: &crate::SoundApp| mixer_display_volume_db(app, app.engine.session().track(id).unwrap(), id);
+            for db in [start, 0.0, -5.0] {
+                super::commit_volume(&mut app, id, db);
+                app.engine.end_merge();
+            }
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(shown(&app), 0.0, "set by hand after {start}");
+            app.run("edit.redo", json!({})).unwrap();
+            assert_eq!(shown(&app), -5.0);
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(shown(&app), 0.0, "again after Redo");
+            if start != 0.0 {
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(shown(&app), start);
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(shown(&app), -20.0, "nothing set by hand is left: the curve");
+            }
+        }
     }
 
     #[test]

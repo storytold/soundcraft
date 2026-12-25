@@ -353,44 +353,67 @@ pub(crate) fn move_send_fader(app: &mut SoundApp, id: TrackId, slot: usize, db: 
     if !matches!(app.gesture, Some(crate::Gesture::SendFader { track, slot: s }) if track == id && s == slot) {
         app.carried.clear();
     }
-    let position = app.position();
-    let stopped = !app.is_playing();
     let members: Vec<_> = super::ridden_members(app, id, Some(slot))
         .filter(|t| t.mixer.sends.get(slot).is_some_and(Option::is_some))
         .map(|t| (t.id, super::control_instance(app, t.id, Some(slot))))
         .collect();
-    let levels: Vec<_> = super::ridden_members(app, id, Some(slot))
-        .filter(|t| !super::carries(app, t.id, Some(slot)))
+    let params = json!({"track": id.0, "slot": slot, "db": db, "group_levels": linked_levels(app, id, slot, true)});
+    let before = linked_stored_levels(app, id, slot);
+    let moved = app.engine.execute_merged("mix.send_level", &params, &format!("send:{}:{slot}", id.0)).is_ok();
+    if moved {
+        app.carried = members.into_iter().collect();
+        keep_stopped_send_levels(app, slot, before);
+    }
+    app.gesture = Some(crate::Gesture::SendFader { track: id, slot });
+}
+
+/// The levels the curves of the linked sends play, for those that a move takes on from there: not one that was set while
+/// stopped, nor one that the held send (`held`) already carries along.
+fn linked_levels(app: &SoundApp, id: TrackId, slot: usize, held: bool) -> Vec<serde_json::Value> {
+    let position = app.position();
+    let stopped = !app.is_playing();
+    super::ridden_members(app, id, Some(slot))
+        .filter(|t| !held || !super::carries(app, t.id, Some(slot)))
         .filter(|t| t.mixer.automation_mode == soundcraft_model::AutomationMode::Touch || !app.touched_sends.contains(&(t.id, slot)))
         .filter(|t| !stopped || !app.stopped_send_overrides.contains(&(t.id, slot)))
         .filter_map(|t| {
             let stored = t.mixer.sends.get(slot)?.as_ref()?.level_db;
             let lane = t.lane(&soundcraft_model::AutoParam::SendLevel(slot.try_into().ok()?)).filter(|l| !l.points.is_empty())?;
-            Some((t.id, lane.value_at(position, stored).clamp(-144.0, 12.0)))
+            Some(json!({"track": t.id.0, "db": lane.value_at(position, stored).clamp(-144.0, 12.0)}))
         })
-        .collect();
-    let group: Vec<_> = levels.iter().map(|(t, db)| json!({"track": t.0, "db": db})).collect();
-    let params = json!({"track": id.0, "slot": slot, "db": db, "group_levels": group});
-    let moved = app.engine.execute_merged("mix.send_level", &params, &format!("send:{}:{slot}", id.0)).is_ok();
-    if moved {
-        app.carried = members.into_iter().collect();
-        keep_stopped_send_levels(app, id, slot);
-    }
-    app.gesture = Some(crate::Gesture::SendFader { track: id, slot });
+        .collect()
+}
+
+/// A send level that was typed or picked, not dragged. While stopped the linked sends move from the level their curves
+/// play, as in a drag; during playback nothing is written along, so they keep moving from their stored one.
+fn picked_send_level(app: &SoundApp, id: TrackId, slot: usize, db: f32) -> serde_json::Value {
+    let linked = if app.is_playing() { Vec::new() } else { linked_levels(app, id, slot, false) };
+    json!({"track": id.0, "slot": slot, "db": db, "group_levels": linked})
 }
 
 /// Sets a send to a level that was typed or picked, not dragged.
 fn set_send_level(app: &mut SoundApp, id: TrackId, slot: usize, db: f32) {
-    if app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": db})).is_ok() {
-        keep_stopped_send_levels(app, id, slot);
+    let before = linked_stored_levels(app, id, slot);
+    if app.run("mix.send_level", picked_send_level(app, id, slot, db)).is_ok() {
+        keep_stopped_send_levels(app, slot, before);
     }
 }
 
-/// After a send was moved by hand while stopped: it and the sends linked to it go on from where they are now.
-fn keep_stopped_send_levels(app: &mut SoundApp, id: TrackId, slot: usize) {
+/// The stored levels of a send and the sends linked to it.
+fn linked_stored_levels(app: &SoundApp, id: TrackId, slot: usize) -> Vec<(TrackId, f32)> {
+    let s = app.engine.session();
+    let linked = soundcraft_engine::cmd::group_members(s, id, Some(slot));
+    linked.into_iter().chain([id]).filter_map(|t| Some((t, super::stored_send_level(s, t, slot)?))).collect()
+}
+
+/// After a send was moved by hand while stopped: it and the sends linked to it go on from where they are now. `before`
+/// holds the levels they had.
+fn keep_stopped_send_levels(app: &mut SoundApp, slot: usize, before: Vec<(TrackId, f32)>) {
     if !app.is_playing() {
-        let linked = soundcraft_engine::cmd::group_members(app.engine.session(), id, Some(slot));
-        app.stopped_send_overrides.extend(linked.into_iter().chain([id]).map(|t| (t, slot)));
+        for (t, db) in before {
+            let now = super::stored_send_level(app.engine.session(), t, slot).unwrap_or(db);
+            app.stopped_send_overrides.hold((t, slot), db, now);
+        }
     }
 }
 
@@ -403,9 +426,10 @@ fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, 
     crate::widgets::FineSlider::new(&mut db, -60.0..=12.0).text(crate::localization::text("Level")).suffix(" dB").show(ui);
     let db = db as f32;
     if (db - before).abs() > f32::EPSILON {
-        let params = json!({"track": id.0, "slot": slot, "db": db});
+        let params = picked_send_level(app, id, slot, db);
+        let before = linked_stored_levels(app, id, slot);
         if app.engine.execute_merged("mix.send_level", &params, &format!("send:{}:{slot}", id.0)).is_ok() {
-            keep_stopped_send_levels(app, id, slot);
+            keep_stopped_send_levels(app, slot, before);
         }
     }
     send_level_scale(ui, send.level_db);
@@ -1312,6 +1336,27 @@ mod tests {
             (app, kick),
         );
         (h, kick)
+    }
+
+    /// A level typed while stopped moves the linked sends from the level their curves play, as a drag does, so a ride that
+    /// starts there keeps the balance.
+    #[test]
+    fn a_level_typed_while_stopped_moves_the_linked_sends_from_their_curves() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.run("mix.new_bus", json!({"name": "Aux"})).unwrap();
+        let id = |app: &SoundApp, name: &str| app.engine.session().track_by_name(name).unwrap().id;
+        let (kick, snare) = (id(&app, "Kick"), id(&app, "Snare"));
+        for t in [kick, snare] {
+            app.run("mix.send", json!({"track": t.0, "slot": 0, "bus": "Aux", "level_db": 0.0})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": [t.0], "mode": "touch"})).unwrap();
+        }
+        app.run("automation.set_point", json!({"track": snare.0, "param": "send_a_level", "at": 0, "value": -30.0})).unwrap();
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["send_a_level"]})).unwrap();
+        let level = |app: &SoundApp| app.engine.session().track(snare).unwrap().mixer.sends[0].as_ref().unwrap().level_db;
+        set_send_level(&mut app, kick, 0, -5.0);
+        assert!((level(&app) - -35.0).abs() < 0.01, "typed: {}", level(&app));
+        move_send_fader(&mut app, kick, 0, -7.0);
+        assert!((level(&app) - -37.0).abs() < 0.01, "then dragged: {}", level(&app));
     }
 
     /// A send set with an Alt-click while stopped goes on from there when a linked one is moved next, not from its curve.

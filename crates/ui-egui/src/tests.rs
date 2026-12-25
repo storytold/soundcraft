@@ -4605,3 +4605,68 @@ fn a_member_that_joins_a_held_ride_starts_from_its_curve_at_the_next_move() {
         stop_pass(&mut app);
     }
 }
+
+/// Undo of a group move made while stopped gives every member back to its curve: that is what its fader shows, and what
+/// the next move starts from. A level set before that move stays, and Redo brings the moved one back.
+#[test]
+fn undo_of_a_stopped_group_move_gives_the_members_back_to_their_curves() {
+    use soundcraft_model::AutoParam;
+    for (param, send) in [("volume", false), ("send_f_level", true)] {
+        let lane = if send { AutoParam::SendLevel(5) } else { AutoParam::Volume };
+        let (mut app, kick, sec) = kick_ride("touch");
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("mix.new_bus", json!({"name": "Ride"})).unwrap();
+        for t in [kick, snare] {
+            app.run("mix.send", json!({"track": t.0, "slot": 5, "bus": "Ride", "level_db": 3.0})).unwrap();
+            app.run("mix.volume", json!({"tracks": [t.0], "db": 3.0})).unwrap();
+            app.run("automation.clear", json!({"track": t.0, "param": param})).unwrap();
+            app.run("automation.set_point", json!({"track": t.0, "param": param, "at": 0, "value": -20.0})).unwrap();
+            app.run("mix.automation_mode", json!({"tracks": [t.0], "mode": "touch"})).unwrap();
+        }
+        app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": [param]})).unwrap();
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        let stored = |app: &SoundApp, t| {
+            let mixer = &app.engine.session().track(t).unwrap().mixer;
+            if send { mixer.sends[5].as_ref().unwrap().level_db } else { mixer.volume_db }
+        };
+        let shown = |app: &SoundApp, t| crate::mix_window::mixer_display_volume_db(app, app.engine.session().track(t).unwrap(), t);
+        let drag = |app: &mut SoundApp, t, db| {
+            app.pointer_down = true;
+            if send {
+                crate::mix_window::move_send_fader(app, t, 5, db);
+            } else {
+                let start = shown(app, t);
+                crate::mix_window::move_track_fader(app, t, start, db);
+            }
+            let_go(app);
+            app.engine.end_merge();
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+
+        // Undone, then moved again: by the same amount as the first time, from the curve.
+        drag(&mut app, kick, -22.0);
+        let first = stored(&app, snare);
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(near(stored(&app, snare), 3.0), "{param}: Undo restores the stored level");
+        assert!(send || near(shown(&app, snare), -20.0), "{param}: after Undo the Snare shows {}", shown(&app, snare));
+        drag(&mut app, kick, -22.0);
+        assert!(near(stored(&app, snare), first), "{param}: moved again, the Snare is at {}, not {first}", stored(&app, snare));
+
+        // Only the second move undone: the first one's levels stay, and the next move goes on from them.
+        drag(&mut app, kick, -25.0);
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(send || near(shown(&app, snare), first), "{param}: the Snare keeps the first move, not {}", shown(&app, snare));
+        drag(&mut app, kick, -24.0);
+        assert!(near(stored(&app, snare), first - 2.0), "{param}: from the first move, the Snare goes to {}", stored(&app, snare));
+
+        // Undone all the way and redone: the moved levels are held again.
+        for _ in 0..2 {
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        app.run("edit.redo", json!({})).unwrap();
+        assert!(send || near(shown(&app, snare), first), "{param}: redone, the Snare shows {}", shown(&app, snare));
+        drag(&mut app, kick, -23.0);
+        assert!(near(stored(&app, snare), first - 1.0), "{param}: after Redo, the Snare goes to {}", stored(&app, snare));
+        assert_eq!(app.engine.session().track(snare).unwrap().lane(&lane).unwrap().points.len(), 1, "{param}: nothing is written while stopped");
+    }
+}

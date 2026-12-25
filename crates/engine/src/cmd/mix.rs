@@ -16,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Volume",
             [],
             None,
-            "{tracks?, db: -144..12 | delta_db, group_from_db?: displayed level for one absolute target, group_levels?: [{track, db: the level a member of its group moves from}]}",
+            "{tracks?, db: -144..12 | delta_db, group_from_db?: displayed level for one absolute target, group_levels?: [{track, db: the level a member of its group moves from}] (one target only)}",
             has_selection,
             volume
         ),
