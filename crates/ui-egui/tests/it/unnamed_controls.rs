@@ -229,4 +229,17 @@ fn a_clip_effect_says_its_value_with_its_unit() {
     h.run_steps(4);
     let threshold = soundcraft_dsp::plugin_info("compressor").unwrap().params.iter().find(|p| p.unit == soundcraft_dsp::Unit::Db).unwrap();
     assert_eq!(value(&h, Role::Slider, threshold.name), threshold.format(threshold.default));
+
+    // The number box beside it, one Tab on, says what is typed in it.
+    h.get_by_role_and_label(Role::Slider, threshold.name).focus();
+    h.run_steps(2);
+    h.key_press(Key::Tab);
+    h.run_steps(3);
+    for typed in ["-", "-1"] {
+        h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+        h.event(egui::Event::Text(typed.into()));
+        h.run_steps(2);
+        let focused = h.get_all(by().predicate(|n| n.is_focused())).next().expect("the number box");
+        assert_eq!(focused.accesskit_node().value().as_deref(), Some(typed));
+    }
 }

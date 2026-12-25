@@ -229,7 +229,12 @@ pub(crate) fn named_text_field(resp: egui::Response, name: &str) -> egui::Respon
 /// Give the slider `resp` the value the window shows for it ("On", "-6 dB"): without it a screen reader reads the bare
 /// number.
 pub(crate) fn say_value(resp: &Response, shown: impl FnOnce() -> String) {
-    let _ = resp.ctx.accesskit_node_builder(resp.id, |node| node.set_value(shown()));
+    let _ = resp.ctx.accesskit_node_builder(resp.id, |node| {
+        // While its number box has the focus, `resp` is that box, which says what is typed in it.
+        if node.role() == egui::accesskit::Role::Slider {
+            node.set_value(shown());
+        }
+    });
 }
 
 /// A toolbar button with an icon; `on` draws the blue selected state.
