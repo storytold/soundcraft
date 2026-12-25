@@ -1,3 +1,4 @@
+use rustix::process::{Resource, getrlimit};
 use thread_priority::{Error, NormalThreadSchedulePolicy, RealtimeThreadSchedulePolicy, ThreadPriority, ThreadSchedulePolicy};
 
 /// Why Linux gave a thread no realtime priority.
@@ -5,6 +6,9 @@ use thread_priority::{Error, NormalThreadSchedulePolicy, RealtimeThreadScheduleP
 pub enum PriorityRefused {
     /// The user may not have it (`RLIMIT_RTPRIO`, "rtprio" in limits.conf).
     NotAllowed,
+    /// Linux ends the program when a realtime thread works this many microseconds without a pause
+    /// (`RLIMIT_RTTIME`). Not asked for then.
+    Capped(u64),
     /// The system's error number, or 0 for a value it would not take.
     Failed(i32),
 }
@@ -13,6 +17,9 @@ impl std::fmt::Display for PriorityRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PriorityRefused::NotAllowed => write!(f, "this user may not use it (set \"rtprio\" in /etc/security/limits.d to allow it)"),
+            PriorityRefused::Capped(us) => {
+                write!(f, "Linux would end SoundCraft if a block took over {} ms (RLIMIT_RTTIME, set by what started SoundCraft)", us / 1000)
+            }
             PriorityRefused::Failed(code) => write!(f, "error {code}"),
         }
     }
@@ -22,7 +29,7 @@ impl std::fmt::Display for PriorityRefused {
 const PRIORITY: u8 = 10;
 const REALTIME: ThreadSchedulePolicy = ThreadSchedulePolicy::Realtime(RealtimeThreadSchedulePolicy::RoundRobin);
 /// The crate's number for an ordinary thread's usual place (nice 0).
-const ORDINARY: u8 = 49;
+const ORDINARY: u8 = 48;
 
 /// Gives the calling thread realtime priority, where the user's limits allow it, so that a busy
 /// computer doesn't hold it up. A thread that already has it (an audio server's own) keeps what it
@@ -30,12 +37,17 @@ const ORDINARY: u8 = 49;
 ///
 /// Not through RealtimeKit, which grants it to users without the limit: it wants a cap on the
 /// realtime the whole process may use without a pause (`RLIMIT_RTTIME`), and Linux ends a process
-/// that goes over it. A plug-in that hangs would then take the session with it.
+/// that goes over it. A plug-in that hangs would then take the session with it. A desktop can have
+/// set that cap for the programs it starts, and then the thread stays as it is too.
 pub fn raise_audio_priority() -> Result<(), PriorityRefused> {
     let thread = thread_priority::thread_native_id();
     // A policy the crate doesn't know has flags that only another library sets.
     if !matches!(thread_priority::thread_schedule_policy(), Ok(ThreadSchedulePolicy::Normal(_))) {
         return Ok(());
+    }
+    let cap = getrlimit(Resource::Rttime);
+    if let Some(us) = cap.current.or(cap.maximum) {
+        return Err(PriorityRefused::Capped(us));
     }
     let priority = PRIORITY.try_into().map(ThreadPriority::Crossplatform).map_err(|_| PriorityRefused::Failed(0))?;
     thread_priority::set_thread_priority_and_policy(thread, priority, REALTIME).map_err(|e| match e {
@@ -67,6 +79,7 @@ pub fn lower_audio_priority() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustix::process::{Rlimit, getpriority_process, setrlimit};
     use thread_priority::{set_thread_priority_and_policy, thread_native_id, thread_schedule_policy_param};
 
     fn on_a_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -106,11 +119,30 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_that_linux_would_end_the_program_for_stays_as_it_was() {
+        let (before, cap, asked, after) = on_a_thread(|| {
+            let now = || thread_schedule_policy_param(thread_native_id()).unwrap();
+            let (before, limit) = (now(), getrlimit(Resource::Rttime));
+            let minute = 60_000_000;
+            let cap = limit.maximum.map_or(minute, |most| most.min(minute));
+            // For the whole process: the other tests here allow for a refusal.
+            setrlimit(Resource::Rttime, Rlimit { current: Some(cap), maximum: limit.maximum }).unwrap();
+            let asked = raise_audio_priority();
+            let after = now();
+            setrlimit(Resource::Rttime, limit).unwrap();
+            (before, cap, asked, after)
+        });
+        assert_eq!((asked, after), (Err(PriorityRefused::Capped(cap)), before));
+    }
+
+    #[test]
     fn a_thread_gives_the_priority_back() {
         let (before, raised, lowered, after) = on_a_thread(|| {
-            let now = || thread_schedule_policy_param(thread_native_id()).unwrap();
+            let now = || (thread_schedule_policy_param(thread_native_id()).unwrap(), getpriority_process(None).unwrap());
             (now(), raise_audio_priority().is_ok(), lower_audio_priority(), now())
         });
-        assert_eq!((lowered, after), (raised, before));
+        assert_eq!((lowered, after.0), (raised, before.0));
+        // A thread that wasn't at the usual place goes there if the user may move it.
+        assert!(before.1 != 0 || after.1 == 0, "nice value {}", after.1);
     }
 }

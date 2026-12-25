@@ -6823,6 +6823,7 @@ dependencies = [
  "craft-audio",
  "log",
  "rayon",
+ "rustix 1.1.6",
  "soundcraft-au-host",
  "soundcraft-clap-host",
  "soundcraft-dsp",
