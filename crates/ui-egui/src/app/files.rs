@@ -13,6 +13,7 @@ impl SoundApp {
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
+        (self.edit_layout.press_view, self.edit_layout.stopped) = (None, None);
         self.stopped_volume_overrides.clear();
         self.stopped_send_overrides.clear();
         // The Output window shows a track of the old session: a track of the new one can have
@@ -323,7 +324,8 @@ impl SoundApp {
                     self.release_autosave(true);
                 }
                 self.document_replaced();
-                // One with a take on a drive that isn't connected is kept to be recovered again.
+                // One with a take on a drive that isn't connected, or with a plan that can't be read,
+                // is kept to be recovered again.
                 if self.write_autosave() && keep_plan.is_none() {
                     soundcraft_engine::autosave::discard(left);
                 }
@@ -348,6 +350,11 @@ impl SoundApp {
                         ),
                         PlanKept::Away => crate::localized_format!(
                             "A take recorded into a Media Folder that isn't connected stays on disk: save your work, reconnect that folder and restart SoundCraft, then recover “{name}” again to place it.",
+                            name = left.name
+                        ),
+                        PlanKept::Unreadable => crate::localized_format!(
+                            "The note about a take that was being recorded can't be read, so that take isn't placed. Its audio may be in {folder}. SoundCraft offers “{name}” again at every start until you discard it.",
+                            folder = soundcraft_engine::autosave::takes_folder(left).display(),
                             name = left.name
                         ),
                     };

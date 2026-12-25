@@ -26,6 +26,7 @@ mod commands_filter;
 mod commit_plugin_settings;
 mod damaged_sessions;
 mod delete_playlists_dialog;
+mod dialog_access;
 mod docking_columns;
 mod docking_workflows;
 mod edit_menu;

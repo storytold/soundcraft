@@ -5443,7 +5443,7 @@ fn a_freeze_that_joins_a_waiting_edit_is_noted() {
 /// it makes no strip, plugin, bus or processing order itself, and what it no longer needs goes back.
 #[test]
 fn structural_edits_during_playback_use_parts_made_ahead() {
-    use soundcraft_model::{ChannelFormat, Clip, Insert, Route, SendSlot, SourceAudio, SourceId, TrackKind};
+    use soundcraft_model::{ChannelFormat, Clip, Insert, OutputPath, Route, SendSlot, SourceAudio, SourceId, TrackKind};
     type Edit = (&'static str, fn(&mut Session));
     clap_fixture::fixture_dir();
     let (tx, rx) = channel();
@@ -5458,7 +5458,7 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
     s.pool.insert(SourceId(908), Arc::new(SourceAudio::new(audio)));
     let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 480_000]] };
     s.pool.insert(SourceId(905), Arc::new(SourceAudio::new(audio)));
-    let edits: [Edit; 18] = [
+    let edits: [Edit; 22] = [
         ("open", |_| {}),
         ("a plugin", |s| s.tracks[0].mixer.inserts[1] = Some(Insert::new("compressor"))),
         ("another plugin in its place", |s| s.tracks[0].mixer.inserts[1] = Some(Insert::new("eq_7band"))),
@@ -5481,6 +5481,13 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
             let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
             s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
         }),
+        ("sends to the main mix", |s| s.tracks.iter_mut().for_each(|t| t.mixer.sends[1] = Some(SendSlot::new(Route::Main)))),
+        ("an output path and a send to it", |s| {
+            s.outputs.push(OutputPath { name: "Cue".into(), first_channel: 2, format: ChannelFormat::Stereo });
+            s.tracks[0].mixer.sends[2] = Some(SendSlot::new(Route::Hardware("Cue".into())));
+        }),
+        ("a send in another slot", |s| s.tracks[1].mixer.sends.swap(1, 3)),
+        ("fewer sends", |s| s.tracks[0].mixer.sends.truncate(1)),
         ("a wider bus", |s| s.busses[0].format = ChannelFormat::Surround51),
         ("a frozen aux", |s| {
             let aux = s.tracks.last().unwrap().id;

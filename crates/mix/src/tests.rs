@@ -3151,6 +3151,12 @@ fn parts_made_ahead_sound_like_the_engines_own() {
     for step in 0..80_i64 {
         match step {
             10 => s.track_mut(first).unwrap().mixer.inserts[0] = Some(Insert::new("compressor")),
+            // Sends that wait as a track output does: a first one, another next to it, in both widths below, and none.
+            12 => s.track_mut(first).unwrap().mixer.sends[1] = Some(soundcraft_model::SendSlot::new(Route::Main)),
+            40 => s.track_mut(first).unwrap().mixer.sends[3] = Some(soundcraft_model::SendSlot::new(Route::Main)),
+            64 => s.track_mut(first).unwrap().mixer.sends[1] = None,
+            68 => s.track_mut(first).unwrap().mixer.sends.truncate(2),
+            74 => s.track_mut(first).unwrap().mixer.sends[1] = Some(soundcraft_model::SendSlot::new(Route::Main)),
             15 => second = Some(add(&mut s)),
             20 => s.track_mut(first).unwrap().mixer.output = Route::Bus(bus),
             25 => s.track_mut(aux).unwrap().mixer.inserts[2] = Some(Insert::new("room_reverb")),

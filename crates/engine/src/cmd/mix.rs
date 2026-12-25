@@ -310,7 +310,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy to Send...",
             ["Edit", "Automation"],
             Some("Cmd+Alt+H"),
-            "{tracks?, send: slot}",
+            "{tracks?, send?: 0..9|a..j (absent: Send A)} — gives the level of that send the volume automation of its track, or a flat line at the volume without any, always for the whole track, also with a time selection; tracks without that send are left alone → {tracks, slot, skipped}",
             has_selection,
             copy_to_send
         ),
@@ -2923,12 +2923,18 @@ fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
             bad("automation.copy_to_send", format!("`send` must be 0..{} or a..{}", SEND_SLOTS - 1, (b'a' + SEND_SLOTS as u8 - 1) as char))
         })?,
     } as u8;
+    let has_send = |t: &TrackId| e.session().track(*t).is_some_and(|tr| tr.mixer.sends.get(usize::from(slot)).is_some_and(Option::is_some));
+    let (tracks, skipped): (Vec<TrackId>, Vec<TrackId>) = tracks.into_iter().partition(has_send);
+    if tracks.is_empty() {
+        return Err(bad("automation.copy_to_send", format!("none of the tracks has a send in slot {}", (b'A' + slot) as char)));
+    }
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
             let pts = tr.lane(&AutoParam::Volume).map(|l| l.points.clone()).unwrap_or_default();
             let v = tr.mixer.volume_db;
             let lane = tr.lane_mut(&AutoParam::SendLevel(slot));
+            lane.points.clear();
             if pts.is_empty() {
                 lane.set_point(0, v);
             }
@@ -2937,7 +2943,7 @@ fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
-    Ok(json!({}))
+    Ok(json!({"tracks": tracks, "slot": slot, "skipped": skipped}))
 }
 
 mod headphone_mix;

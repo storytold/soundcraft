@@ -367,11 +367,6 @@ fn reserve_delays(strip: &mut Strip, t: &Track, ch: usize, mb: usize) {
     } else {
         strip.align.reserve(ch);
         strip.pre.resize_with(ch, || Vec::with_capacity(mb));
-        for (line, send) in strip.send_extra.iter_mut().zip(&t.mixer.sends) {
-            if send.as_ref().is_some_and(|x| matches!(x.target, Route::Main | Route::Hardware(_))) {
-                line.reserve(ch);
-            }
-        }
         // Made with the track, needed yet or not: the first aux, or a send added to every
         // track at once, would otherwise make them for the whole session in one block.
         if !is_aux(t) {
@@ -533,6 +528,14 @@ impl MixEngine {
     pub fn set_hardware_channels(&mut self, channels: usize) {
         self.device_channels = channels;
         self.physical.resize_with(channels.min(MAX_HARDWARE_CHANNELS), || vec![0.0; self.max_block]);
+    }
+
+    /// Goes on with the device's output channels of `old`, an engine for blocks of the same length, and leaves it its
+    /// own. Allocates and frees nothing.
+    pub fn take_hardware_channels(&mut self, old: &mut MixEngine) {
+        std::mem::swap(&mut self.device_channels, &mut old.device_channels);
+        std::mem::swap(&mut self.physical, &mut old.physical);
+        self.clear_hardware_output(self.max_block);
     }
 
     /// The device's output channels, as given to [`MixEngine::set_hardware_channels`].
@@ -808,8 +811,9 @@ impl MixEngine {
                     strip.buf = vec![vec![0.0; mb]; ch];
                 }
             }
-            if strip.send_extra.len() != t.mixer.sends.len() {
-                strip.send_extra.resize_with(t.mixer.sends.len(), strip::DelayLine::default);
+            cx.offered.place_send_lines(t.id, ch, strip);
+            if strip.fit_send_lines(t, ch) && cx.external {
+                cx.offered.made_here();
             }
             // An inactive track is left out of every block, so nothing settles its LFE feeds:
             // they forget here what they filtered, and none of it rings on when it is active
@@ -1697,6 +1701,11 @@ pub fn has_pan_and_sends(kind: TrackKind) -> bool {
     !matches!(kind, TrackKind::Master | TrackKind::Vca)
 }
 
+/// Whether a send waits as a track output to the main mix or an output path does.
+fn waits_as_output(send: &soundcraft_model::SendSlot) -> bool {
+    matches!(send.target, Route::Main | Route::Hardware(_))
+}
+
 fn is_live(t: &Track) -> bool {
     !t.inactive && has_pan_and_sends(t.kind)
 }
@@ -1765,6 +1774,10 @@ fn delay_send(
     frames: usize,
     heard: std::ops::Range<usize>,
 ) -> bool {
+    if wait == 0 && !line.has_rings() {
+        // A send to a bus never waits, so it may be without rings.
+        return false;
+    }
     line.set(wait, tap.len());
     if wait == 0 {
         line.process_around(tap, frames, heard);
