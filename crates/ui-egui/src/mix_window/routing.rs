@@ -212,7 +212,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
             ui.close();
         }
         ui.rule();
-        ui.small(egui::RichText::new(many).weak());
+        ui.caption(egui::RichText::new(many).small().weak());
         return;
     }
     let mut picked = None;
@@ -269,7 +269,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
         ui.close();
     }
     ui.rule();
-    ui.small(egui::RichText::new(many).weak());
+    ui.caption(egui::RichText::new(many).small().weak());
 }
 
 /// How to route more tracks than the clicked one, as the menu and its search field say it.

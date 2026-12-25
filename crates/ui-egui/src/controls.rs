@@ -333,6 +333,7 @@ impl Picker {
         self.width = Some(width);
         self
     }
+    #[cfg(any(unix, windows))]
     pub fn truncate(mut self) -> Self {
         self.truncate = true;
         self
