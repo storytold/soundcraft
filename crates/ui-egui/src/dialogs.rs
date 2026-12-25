@@ -31,6 +31,7 @@ pub use strip_silence::{StripRects, strip_silence_rectangles};
 pub mod new_tracks;
 pub mod ops_windows;
 pub mod plugin_crash;
+pub mod position_forms;
 pub(super) mod recent;
 pub mod recovery;
 mod rename_forms;
@@ -176,6 +177,8 @@ pub enum Dialog {
         opened: (&'static str, [bool; 8]),
         document_epoch: u64,
     },
+    // Setup › Current Timecode Position…, Current Feet+Frames Position… and Video Sync Offset….
+    Position(position_forms::PositionForm),
     // Clip › Loop…: `length` is typed in `format`, measured from `start` (the first selected clip's).
     // `filled` is the text the field opened with and the exact length it stands for.
     Loop {
@@ -328,6 +331,9 @@ pub struct Dialogs {
     turned_down: Option<craft_ui::dialog::DialogId>,
     /// Set once the hosted form closes on the host (a client's OK or Cancel), which can be before the app's next pass.
     hosted_closed: setup_forms::Closed,
+    /// The position form whose value its command refused, with the reason as the status line says it, which goes with
+    /// the form.
+    refused: Option<(setup_forms::Hosted, String)>,
     /// The forms closed on the dialog host whose results are still to be taken.
     closing: Vec<craft_ui::dialog::DialogId>,
     /// The open dialog was set again in the place of the hosted form while that form was still open, so the form stays
@@ -377,6 +383,7 @@ impl Dialogs {
             Dialog::Group { id: Some(_), .. } => "modify_group",
             Dialog::Session { .. } => "session",
             Dialog::MidiInputFilter { .. } => "midi_input_filter",
+            Dialog::Position(p) => p.name(),
             Dialog::Loop { .. } => "clip_looping",
             Dialog::ScoreSetup { .. } => "score_setup",
             Dialog::SaveChanges { .. } => "save_changes",
@@ -396,7 +403,7 @@ impl Dialogs {
     }
 
     /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
-    /// session can reuse those ids for other objects.
+    /// session can reuse those ids for other objects, or a reading of the old session.
     pub(crate) fn session_replaced(&mut self, document_epoch: u64) {
         self.document_epoch = document_epoch;
         self.ids_epoch = self.ids_epoch.wrapping_add(1);
@@ -417,6 +424,7 @@ impl Dialogs {
                     | Dialog::Spot(_)
                     | Dialog::Group { .. }
                     | Dialog::MidiInputFilter { .. }
+                    | Dialog::Position(_)
             )
         ) {
             self.open = None;
@@ -778,7 +786,7 @@ impl Dialogs {
                 let length = soundcraft_time::format_length(clip.start, exact, format, s.sample_rate, &s.tempo, s.frame_rate);
                 Dialog::Loop { by: LoopBy::Count, count: 4, length: length.clone(), format, start: clip.start, filled: (length, exact) }
             }
-            _ => match path_dialog(id, &home, &name) {
+            _ => match position_forms::open(e.session(), id, self.document_epoch).or_else(|| path_dialog(id, &home, &name)) {
                 Some(d) => {
                     self.clip_bit_depth = "24".into();
                     d
@@ -1294,6 +1302,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::Group { id: Some(_), .. } => "Modify Group",
         Dialog::Session { .. } => "Session Setup",
         Dialog::MidiInputFilter { .. } => "MIDI Input Filter",
+        Dialog::Position(p) => p.title(),
         Dialog::Loop { .. } => "Clip Looping",
         Dialog::ScoreSetup { .. } => "Score Setup",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
@@ -1551,6 +1560,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 | Dialog::Elastic { .. }
                 | Dialog::Session { .. }
                 | Dialog::MidiInputFilter { .. }
+                | Dialog::Position(_)
                 | Dialog::ScoreSetup { .. }
                 | Dialog::NewSession { .. }
                 | Dialog::MemoryLocation(_)
