@@ -735,6 +735,28 @@ mod tests {
         assert!(app.engine.session().track_by_name("Kick").is_some());
     }
 
+    /// A key bound to Revert to Saved reads the session on a worker, so a big one doesn't freeze the window.
+    /// A stopped read still holds the thread, so the revert can't have been done at once.
+    #[test]
+    fn revert_to_saved_by_a_key_is_read_by_a_worker() {
+        let saved = Saved::new("revert-key");
+        let mut app = app();
+        app.run("session.open", json!({"path": saved.song()})).unwrap();
+        assert!(!app.engine.is_dirty());
+        app.run("ui.shortcut", json!({"command": "session.revert", "shortcut": "Cmd+Alt+K"})).unwrap();
+        let tx = start(&mut app, &saved.song());
+        assert!(cancel(&mut app));
+        let mut h = harness(app);
+        h.run_steps(2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::K);
+        h.run_steps(2);
+        assert!(h.state().opening.busy(), "the session was read on the window's thread");
+        assert!(h.state().opening.job.as_ref().unwrap().worker.is_none(), "the read did not wait for the stopped one");
+        drop(tx);
+        settle(h.state_mut());
+        assert!(h.state().engine.session().track_by_name("Kick").is_some());
+    }
+
     /// The question to save before quitting is about the open session: the one being read waits for
     /// the answer, Save saves the open one, and only Cancel lets the other in.
     #[test]

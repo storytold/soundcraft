@@ -1770,22 +1770,6 @@ mod tests {
         app
     }
 
-    /// A key bound to Revert to Saved reads the session on a worker, so a big one doesn't freeze the window.
-    #[test]
-    fn revert_to_saved_by_a_key_is_read_by_a_worker() {
-        let dir = std::env::temp_dir().join(format!("sc-ui-shortcut-revert-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let song = dir.join("Song.scraft");
-        let mut app = crate::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
-        app.run("session.save", serde_json::json!({"path": song})).unwrap();
-        assert!(!app.engine.is_dirty());
-        super::run_shortcut(&mut app, "session.revert");
-        let reading = app.opening.busy();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(reading, "the session was read on the window's thread");
-    }
-
     #[test]
     fn plain_arrows_centre_selection_but_modified_arrows_do_not() {
         for mac in [false, true] {
