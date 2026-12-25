@@ -58,6 +58,16 @@ impl SoundApp {
         }
     }
 
+    /// Says, as a take starts, which input it records from when that isn't the one expected: a take
+    /// from another microphone is only noticed afterwards.
+    pub(super) fn say_fallback_input(&mut self) {
+        let Some(r) = self.recorder.as_ref().filter(|r| r.fell_back) else { return };
+        self.ui.say(match &self.ui.audio.input {
+            Some(chosen) => crate::localized_format!("Recording from “{name}”: “{chosen}” is not connected.", name = r.device_name, chosen = chosen),
+            None => crate::localized_format!("Recording from “{name}”: the default audio input did not open.", name = r.device_name),
+        });
+    }
+
     /// Stop the transport, keeping a take in progress, when the audio output fails.
     pub(super) fn watch_output(&mut self) {
         let Some(p) = &self.player else { return };

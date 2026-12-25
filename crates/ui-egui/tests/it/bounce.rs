@@ -267,6 +267,17 @@ fn bounce_does_not_publish_when_recording_is_queued_in_the_same_frame() {
     assert!(app.bounce.is_none());
     assert!(!path.exists());
     assert!(app.ui.status.contains("before recording"));
+    // Return to Zero turns a queued Record into RecordInto; that take cancels the bounce as well.
+    soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
+    assert!(app.bounce.is_some());
+    app.ui.status.clear();
+    app.engine.transport_requests.clear();
+    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::RecordInto(soundcraft_time::Range::new(0, 48_000)));
+    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::ReturnToZero);
+    soundcraft_ui_egui::bounce::step(app, &egui::Context::default());
+    assert!(app.bounce.is_none());
+    assert!(!path.exists());
+    assert!(app.ui.status.contains("before recording"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -646,6 +657,33 @@ fn the_status_line_names_a_plugin_that_dropped_out_of_a_bounce() {
         h.state_mut().run(command, params).unwrap();
         assert_eq!((h.state().ui.status.as_str(), h.state().ui.announcement.as_str()), (says, says), "{command}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The status line says when a clip's file is missing from a bounce, before the "Bounced" that looks fine.
+#[test]
+fn the_status_line_names_audio_that_is_missing_from_a_bounce() {
+    let dir = scratch("bounce-missing-audio");
+    let mut h = harness();
+    let app = h.state_mut();
+    app.engine = soundcraft_engine::Engine::default();
+    let s = app.engine.session_mut();
+    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Vox"));
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 9_600]] };
+    let source = soundcraft_engine::io::add_source(s, "Take", audio, None, soundcraft_model::FileFormat::Wav);
+    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "Take", source, 0, 0, 9_600);
+    soundcraft_engine::edit::place_clip(s, track, clip);
+    s.pool.remove(source);
+    let says = "The audio file of Take on Vox is missing, so this was rendered without it.";
+
+    soundcraft_ui_egui::bounce::start(h.state_mut(), &json!({"path": dir.join("Mix.wav")}));
+    finish_bounce(&mut h);
+    let status = &h.state().ui.status;
+    assert!(status.starts_with(&format!("{says} Bounced Mix.wav (")), "{status}");
+    assert_eq!(&h.state().ui.announcement, status, "screen readers hear it");
+    h.state_mut().ui.say(String::new());
+    h.state_mut().run("file.bounce_stems", json!({"dir": dir.join("stems")})).unwrap();
+    assert_eq!(h.state().ui.status, says);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
