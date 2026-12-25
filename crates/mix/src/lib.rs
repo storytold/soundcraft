@@ -131,6 +131,9 @@ use strip::{DelayLine, MAX_LATENCY};
 use threads::run_strips;
 pub use threads::{mark_audio_thread, on_audio_thread};
 
+/// How many times [`MixEngine::warm_up_instruments`] waits for an instrument that keeps restarting.
+const WARM_UP_ROUNDS: usize = 3;
+
 /// Top of the clip effects gain slider; a stored or wired gain is clamped to it (#884).
 pub const CLIP_FX_MAX_GAIN_DB: f32 = 24.0;
 /// Top of a send fader, the same +12 dB `AutoParam::SendLevel` ranges up to (#884).
@@ -558,26 +561,47 @@ impl MixEngine {
     /// and resets them. Some instruments (MODO BASS 2) finish setting up in the background once
     /// they process audio, and then cut off every note that sounds. A render is far ahead by then,
     /// so silence alone doesn't cover it. Offline only: it allocates and sleeps.
-    pub(crate) fn warm_up_instruments(&mut self, s: &Session, pos: Samples, seconds: f64, settle: std::time::Duration) {
+    ///
+    /// Some ask to be restarted once they process (CLAP), which [`Plugin::idle`] does. A restarted
+    /// instrument starts anew, so it runs on silence and is waited for again, a few times at most.
+    /// True when an instrument's latency changed meanwhile, in `idle` or while processing (VST3):
+    /// it may only delay by it once prepared again.
+    pub(crate) fn warm_up_instruments(&mut self, s: &Session, pos: Samples, seconds: f64, settle: std::time::Duration) -> bool {
         self.ensure_synced(s);
         let frames = (f64::from(self.sample_rate) * seconds) as usize;
         let mut warmed = Vec::new();
         for t in s.tracks.iter().filter(|t| is_live(t)) {
-            if let Some(strip) = self.strips.get_mut(&t.id)
-                && strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block)
-            {
-                warmed.push(t.id);
+            let Some(strip) = self.strips.get_mut(&t.id) else { continue };
+            let before = strip.instrument.as_ref().map(|i| i.plugin.latency());
+            if strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block) {
+                warmed.push((t.id, before));
             }
         }
         if warmed.is_empty() {
-            return;
+            return false;
         }
-        std::thread::sleep(settle);
-        for id in warmed {
+        let mut waiting: Vec<TrackId> = warmed.iter().map(|(id, _)| *id).collect();
+        for _ in 0..WARM_UP_ROUNDS {
+            if waiting.is_empty() {
+                break;
+            }
+            std::thread::sleep(settle);
+            waiting.retain(|id| {
+                let (Some(t), Some(strip)) = (s.track(*id), self.strips.get_mut(id)) else { return false };
+                let Some(inst) = &mut strip.instrument else { return false };
+                let restarts = inst.plugin.restarts();
+                inst.plugin.idle();
+                inst.plugin.restarts() != restarts && strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block)
+            });
+        }
+        let mut changed = false;
+        for (id, before) in warmed {
             if let Some(inst) = self.strips.get_mut(&id).and_then(|strip| strip.instrument.as_mut()) {
+                changed |= Some(inst.plugin.latency()) != before;
                 inst.plugin.reset();
             }
         }
+        changed
     }
 
     /// Main-thread time for every plugin ([`Plugin::idle`]): offline renders give it between
