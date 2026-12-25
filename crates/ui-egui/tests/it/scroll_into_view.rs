@@ -180,6 +180,11 @@ fn a_video_track_leaves_the_scroll_the_mix_has_waiting() {
 #[test]
 fn a_new_session_drops_the_scroll_an_offscreen_window_has_waiting() {
     let mut h = harness(20);
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+    let first = plate(&h, "T01").expect("the first strip's name").x;
+    h.state_mut().ui.window = MainWindow::Edit;
+    h.run_steps(4);
     h.state_mut().run("view.scroll_into_view", json!({"track": "T08"})).unwrap();
     h.state_mut().run("session.new", json!({"name": "Other"})).unwrap();
     for i in 1..=20 {
@@ -187,7 +192,30 @@ fn a_new_session_drops_the_scroll_an_offscreen_window_has_waiting() {
     }
     h.state_mut().ui.window = MainWindow::Mix;
     h.run_steps(4);
-    assert!(plate(&h, "N01").is_some(), "the Mix starts at its first strip: the old session's request is gone");
+    let now = plate(&h, "N01").expect("the first strip's name").x;
+    assert!((now - first).abs() < 1.0, "the Mix starts at its first strip: N01 at {now}, T01 was at {first}");
+    h.state_mut().ui.window = MainWindow::Edit;
+    h.run_steps(4);
+    assert_eq!(h.state().edit_layout.scroll_y, 0.0);
+}
+
+#[test]
+fn undo_drops_the_scroll_an_offscreen_window_has_waiting_for_a_track_it_removes() {
+    let mut h = harness(20);
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+    let first = plate(&h, "T01").expect("the first strip's name").x;
+    h.state_mut().ui.window = MainWindow::Edit;
+    h.run_steps(4);
+    h.state_mut().run("track.new", json!({"name": "Extra"})).unwrap();
+    h.state_mut().run("view.scroll_into_view", json!({"track": "Extra"})).unwrap();
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    // Undo rolls the id counter back: the next track takes the removed one's id.
+    h.state_mut().run("track.new", json!({"name": "Again"})).unwrap();
+    h.state_mut().ui.window = MainWindow::Mix;
+    h.run_steps(4);
+    let now = plate(&h, "T01").expect("the first strip's name").x;
+    assert!((now - first).abs() < 1.0, "the Mix stayed at its first strip: T01 at {now}, was at {first}");
     h.state_mut().ui.window = MainWindow::Edit;
     h.run_steps(4);
     assert_eq!(h.state().edit_layout.scroll_y, 0.0);

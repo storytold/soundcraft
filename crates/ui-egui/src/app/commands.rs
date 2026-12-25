@@ -323,6 +323,10 @@ impl SoundApp {
                 }
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
+                    // Undo and Redo roll the id counter back too: a track made afterwards can take the id of one a
+                    // window not on screen still has a scroll request for.
+                    self.edit_scroll_into_view = None;
+                    self.mix_scroll_into_view = None;
                 }
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" => self.announce_clip_move(&v),
