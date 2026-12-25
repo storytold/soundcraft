@@ -4,7 +4,7 @@ use crate::ffi::{Bundle, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN
 use crate::plugin::Vst3Plugin;
 use crate::scan as paths;
 use crate::{AUDIO_MODULE_CLASS, Vst3Descriptor, Vst3Error, parse_id};
-use soundcraft_dsp::plugin_activity::{Action, note};
+use soundcraft_dsp::plugin_activity::{self, Action, note};
 use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -152,6 +152,21 @@ fn info_for(r: &Registry, id: &str) -> Option<&'static PluginInfo> {
 /// `id` failed to start, and the copy that failed is the one it would be made from now.
 fn failed_now(r: &Registry, id: &str) -> bool {
     r.failed.get(id).is_some_and(|p| copy_for(r, id).is_some_and(|d| d.path == *p))
+}
+
+/// The name of `id` while it is kept switched off after a crash ([`plugin_activity::hold`]).
+fn held_now(r: &Registry, id: &str) -> Option<String> {
+    copy_for(r, id).map(|d| d.name).filter(|name| plugin_activity::is_held(crate::FORMAT, name))
+}
+
+pub fn held_name(id: &str) -> Option<String> {
+    parse_id(id)?;
+    let mut r = lock();
+    // The name comes from the list. When nothing has asked for it yet, it is only worth reading for a switched-off plugin.
+    if copy_for(&r, id).is_none() && plugin_activity::any_held(crate::FORMAT) {
+        r = ensure_scanned(r);
+    }
+    held_now(&r, id)
 }
 
 fn registry() -> &'static Mutex<Registry> {
@@ -1085,6 +1100,9 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
         if r.failed.get(id) == Some(&desc.path) {
             return Err(Vst3Error::Instantiate(id.to_string(), "failed before".into()));
         }
+        if held_now(&r, id).is_some() {
+            return Err(Vst3Error::Instantiate(id.to_string(), plugin_activity::HELD_REASON.into()));
+        }
         (desc, r.infos.contains_key(id))
     };
     // The first successful instance pins the verified copy and its info for this id.
@@ -1159,7 +1177,7 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         {
             return Some(i);
         }
-        if failed_now(&r, id) {
+        if failed_now(&r, id) || held_now(&r, id).is_some() {
             return None;
         }
         cached

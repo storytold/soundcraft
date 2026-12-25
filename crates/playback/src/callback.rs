@@ -1699,6 +1699,8 @@ pub(crate) struct Side {
     failed: Vec<(TrackId, usize)>,
     /// The transport runs, as of the last [`super::Player::idle`].
     pub(crate) playing: bool,
+    /// [`soundcraft_dsp::plugin_activity::releases`] when the instances were last made.
+    releases: u64,
 }
 
 /// The longest [`Side::service_windows`] goes on to a next window.
@@ -1784,6 +1786,7 @@ impl Side {
             #[cfg(test)]
             failed: Vec::new(),
             playing: false,
+            releases: soundcraft_dsp::plugin_activity::releases(),
         }
     }
 
@@ -2090,10 +2093,12 @@ impl Side {
             drop(pending);
             drop(old);
             self.tracks = tracks;
+            self.releases = plan.releases;
             return true;
         }
         if same_hosted && self.replace_waiting(&session, &tracks, auditions) {
             self.tracks = tracks;
+            self.releases = plan.releases;
             return true;
         }
         // If the previous slot had already been consumed, it cannot be replaced.
@@ -2217,7 +2222,10 @@ impl Side {
     fn plan(&mut self, s: &Session, gens: &StateGenerations) -> PreparedSlots {
         let rate = s.sample_rate.as_f64() as f32;
         let same_rate = (rate - self.rate).abs() <= 0.5;
-        let mut plan = PreparedSlots { rate, keep: HashSet::new(), handles: Vec::new(), instances: Vec::new(), failed: Vec::new() };
+        // A plugin that was kept switched off may load now: what couldn't be made is tried again.
+        let releases = soundcraft_dsp::plugin_activity::releases();
+        let retry = releases != self.releases;
+        let mut plan = PreparedSlots { rate, releases, keep: HashSet::new(), handles: Vec::new(), instances: Vec::new(), failed: Vec::new() };
         let specs = soundcraft_mix::instance_specs(s);
         // A rate change makes every instance anew, so there is nothing live to read settings from.
         let (specs, stored) = if same_rate { self.with_live_settings(specs, gens) } else { (specs, HashMap::new()) };
@@ -2231,7 +2239,8 @@ impl Side {
                 _ => false,
             };
             let same_slot = self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch == spec.ch);
-            if same_rate && same_slot && self.made_for.get(&key).copied().unwrap_or(0) == generation && same_impulse {
+            let try_again = retry && self.shadow.get(&key).is_some_and(|(_, _, made)| !made);
+            if same_rate && same_slot && !try_again && self.made_for.get(&key).copied().unwrap_or(0) == generation && same_impulse {
                 plan.keep.insert(key);
                 continue;
             }
@@ -2278,6 +2287,7 @@ impl Side {
             self.forget(key);
         }
         self.rate = plan.rate;
+        self.releases = plan.releases;
         for slot in plan.handles {
             self.shadow.insert(slot.key, (slot.id, slot.ch, slot.active));
             self.made_for.insert(slot.key, slot.generation);
@@ -2299,6 +2309,7 @@ impl Side {
 
 struct PreparedSlots {
     rate: f32,
+    releases: u64,
     keep: HashSet<(TrackId, usize)>,
     handles: Vec<PreparedSlot>,
     instances: Vec<PreparedInstance>,

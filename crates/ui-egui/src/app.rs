@@ -167,6 +167,7 @@ impl SoundApp {
             held_auditions: Vec::new(),
             shown_plugin_windows: Vec::new(),
             last_gen_count: 0,
+            last_releases: soundcraft_dsp::plugin_activity::releases(),
             fonts_ready: false,
             fonts_installed: false,
             system_fonts: true,
@@ -409,7 +410,9 @@ impl SoundApp {
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
         // A state given again unchanged moves only the generations, which the player must have too.
-        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
+        let releases = soundcraft_dsp::plugin_activity::releases();
+        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count || releases != self.last_releases {
+            self.last_releases = releases;
             self.update_player_session();
         }
         // After the player has the session as it is now: the plugin states a late output takes

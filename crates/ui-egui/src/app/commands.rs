@@ -534,7 +534,7 @@ impl SoundApp {
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
                 }
-                bounce::explain_what_is_missing(self, &v);
+                bounce::explain_what_is_missing(self, id, &v);
                 self.report_settings_not_saved(id, &unread, &mut v);
                 match id {
                     "edit.move_clips" | "edit.move_clips_up" | "edit.move_clips_down" | "edit.move_block" => self.announce_clip_move(&v),

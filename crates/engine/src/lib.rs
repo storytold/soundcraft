@@ -1346,6 +1346,17 @@ impl Engine {
         self.undo.iter().map(|h| h.label.clone()).collect()
     }
 
+    /// The names of the session's plugins that are kept switched off after a crash.
+    pub fn switched_off_plugins(&self) -> Vec<String> {
+        let names: std::collections::BTreeSet<String> = cmd::clap::held_by_track(&self.doc).into_iter().map(|(_, name)| name).collect();
+        names.into_iter().collect()
+    }
+
+    /// Those of [`Engine::switched_off_plugins`] on one track, and whether each is its instrument.
+    pub fn switched_off_on(&self, track: TrackId) -> Vec<(String, bool)> {
+        self.doc.track(track).map(cmd::clap::held_heard).unwrap_or_default()
+    }
+
     /// Rebase a cancelled Zoom Toggle height over nearby history that didn't change that track's
     /// document height, stopping at the first height edit so Undo still restores it.
     pub(crate) fn preserve_track_heights_in_history(&mut self, heights: &[(TrackId, TrackHeight, TrackHeight)]) {

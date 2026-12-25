@@ -284,9 +284,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("automation.write_to_current", "Write to Current", ["Edit", "Automation"], Some("Cmd+/"), "{tracks?}", has_range, |e, p| write_current(
             e, p, false
         )),
-        cmd!("automation.write_to_all", "Write to All Enabled", ["Edit", "Automation"], Some("Cmd+Alt+/"), "{tracks?}", has_range, |e, p| {
-            write_current(e, p, true)
-        }),
+        cmd!(
+            "automation.write_to_all",
+            "Write to All Enabled",
+            ["Edit", "Automation"],
+            Some("Cmd+Alt+/"),
+            "{tracks?} → {left_out?: [name] of plugins switched off after a crash (plugins.load_again loads them), whose lanes stay as they are}",
+            has_range,
+            |e, p| { write_current(e, p, true) }
+        ),
         cmd!(
             "automation.volume_to_clip_gain",
             "Convert Volume Automation to Clip Gain",
@@ -1522,7 +1528,7 @@ fn plan_many<'a>(
 /// reason; the whole call is one undo step. Each reply entry gives the width its strip processes.
 fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
     let plugin = str_param(p, "plugin").ok_or_else(|| bad("mix.insert", "`plugin` required"))?.to_string();
-    let info = super::clap::plugin_info(&plugin).ok_or_else(|| bad("mix.insert", format!("unknown plugin `{plugin}`")))?;
+    let info = super::clap::plugin_info(&plugin).ok_or_else(|| super::clap::unknown_plugin("mix.insert", &plugin))?;
     let targets = insert_targets(e, p)?;
     let explicit = optional_slot(p, "mix.insert", INSERT_SLOTS)?;
     let wide = super::clap::mono_to_stereo(info.id);
@@ -1773,7 +1779,7 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
     let plugin = plugin_ref(e.session(), t, slot, "mix.insert_param")?.plugin.clone();
     let index = plugin_slot_index(slot);
     let Some(info) = super::clap::plugin_info(&plugin) else {
-        return Err(bad("mix.insert_param", format!("unknown plugin `{plugin}`")));
+        return Err(super::clap::unknown_plugin("mix.insert_param", &plugin));
     };
     let pi = lookup_param("mix.insert_param", info, &param)?;
     // A knob drag sends a number on every tick: store it without copying the insert (and its
@@ -1852,7 +1858,7 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     let obj = p.get("params").and_then(Value::as_object).cloned().ok_or_else(|| bad("mix.insert_params", "`params` must be an object"))?;
     let preset = str_param(p, "preset").map(str::to_string);
     let ins = plugin_ref(e.session(), t, slot, "mix.insert_params")?.clone();
-    let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| bad("mix.insert_params", format!("unknown plugin `{}`", ins.plugin)))?;
+    let info = super::clap::plugin_info(&ins.plugin).ok_or_else(|| super::clap::unknown_plugin("mix.insert_params", &ins.plugin))?;
     // Keys first, including duplicates, so a later failure cannot store an earlier value.
     let bound = bind_param_values("mix.insert_params", info, &obj)?;
     let index = plugin_slot_index(slot);
@@ -2303,7 +2309,11 @@ pub(super) fn resolve_automation_lane(tr: &soundcraft_model::Track, param: &Auto
         return Err(bad(cmd, super::param_key::ResolveError::TooLong.to_string()));
     }
     let Some(info) = tr.plugin_at(*slot).and_then(|insert| super::clap::plugin_info(&insert.plugin)) else {
-        return Ok(param.clone());
+        // It is installed and comes back: values written without its parameter ids and ranges would be wrong then.
+        return match tr.plugin_at(*slot).and_then(|insert| super::clap::held_error(cmd, &insert.plugin)) {
+            Some(held) => Err(held),
+            None => Ok(param.clone()),
+        };
     };
     let resolved = super::param_key::resolve_automation_param(info, key).map_err(|err| bad(cmd, err.to_string()))?;
     Ok(AutoParam::Plugin { slot: *slot, param: resolved.id.to_string() })
@@ -2405,7 +2415,8 @@ fn write_range(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
-/// The static (non-automated) value of a parameter on a track.
+/// The static (non-automated) value of a parameter on a track. Not to be written for a plugin that is switched off
+/// after a crash, whose value isn't known ([`super::clap::held_lane`]).
 pub(crate) fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> f32 {
     match param {
         AutoParam::Volume => tr.mixer.volume_db,
@@ -2516,6 +2527,7 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
     let r = range_param(e, cmd, p)?;
     // The shown lane may name a plugin parameter. Existing lanes are already stored keys.
     let mut plan = Vec::with_capacity(tracks.len());
+    let mut left_out = std::collections::BTreeSet::new();
     for t in &tracks {
         let tr = e.session().track(*t).ok_or_else(|| bad(cmd, "no track"))?;
         let params = if all {
@@ -2525,6 +2537,12 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
                 v.push(AutoParam::Pan(1));
             }
             v.extend(tr.automation.iter().map(|l| l.param.clone()));
+            v.retain(|param| {
+                let off = super::clap::held_lane(tr, param);
+                let known = off.is_none();
+                left_out.extend(off);
+                known
+            });
             v.sort();
             v.dedup();
             v
@@ -2547,7 +2565,7 @@ fn write_current(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
             }
         }
     }
-    Ok(json!({}))
+    Ok(if left_out.is_empty() { json!({}) } else { json!({"left_out": left_out}) })
 }
 
 /// Clip-gain envelope value in dB. An empty envelope contributes nothing, and the last point holds.

@@ -5,7 +5,7 @@
 use craft_audio::AudioBuffer;
 use serde_json::json;
 use soundcraft_engine::Engine;
-use soundcraft_model::{AutoParam, ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
 use soundcraft_time::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -258,6 +258,50 @@ fn a_track_that_is_left_and_reached_at_once_keeps_what_its_clip_could_not_take_a
         let under: Vec<_> = points.iter().map(|p| (p.at, p.value)).filter(|(at, _)| *at < 1000).collect();
         assert!(under.contains(&left) && under.iter().all(|(_, value)| *value == left.1), "brings: {brings}: {under:?}");
         assert_eq!(mode_and_gain_points(&e, bottom, 0)[0], None, "brings: {brings}");
+    }
+}
+
+/// While a plugin is switched off nobody knows where its settings stand, so there is no value to go back to around the
+/// clip: an empty lane stays empty. A lane that has points gives its own.
+#[test]
+fn a_switched_off_plugin_gets_automation_from_another_track_only_where_it_has_some() {
+    use soundcraft_dsp::plugin_activity::{Action, Note, hold};
+    // Holds are for the whole process: a plugin no other test here uses.
+    hold(&[Note { plugin: "Fixture Wide 49 ports".into(), format: "CLAP".into(), action: Action::SetUp }]);
+    for (how, params) in [
+        ("edit.paste", json!({"at": 2000})),
+        ("edit.paste", json!({"at": 2000, "copied_with": "edit.copy_all_automation"})),
+        ("edit.move_clips", json!({"by": 0})),
+        ("edit.move_clips", json!({"by": 0, "copy": true})),
+        ("edit.move_clips_down", json!({})),
+    ] {
+        for mode in ["slip", "shuffle"] {
+            let what = format!("{how} {params} {mode}");
+            let (mut e, [from, to], clip) = a_clip_with_plugin_automation_beside_the_fixture();
+            let slot = &mut e.session_mut().track_mut(to).unwrap().mixer.inserts[0];
+            *slot = Some(soundcraft_model::Insert::new("clap:org.soundcraft.test.wide49ports"));
+            let mut lane = AutomationLane::new(AutoParam::Plugin { slot: 0, param: "7".into() });
+            lane.set_point(9000, 0.25);
+            e.session_mut().track_mut(to).unwrap().automation.push(lane);
+            e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+            let mut params = params.clone();
+            if how == "edit.paste" {
+                let copy = params.as_object_mut().unwrap().remove("copied_with");
+                let copy = copy.as_ref().and_then(|c| c.as_str()).unwrap_or("edit.copy");
+                e.execute(copy, &json!({"tracks": [from.0], "start": 0, "end": 1000})).unwrap();
+                params["tracks"] = json!([to.0]);
+            } else {
+                params["clips"] = json!([clip.0]);
+                params["track"] = json!(to.0);
+            }
+            let r = e.execute(how, &params).unwrap();
+            assert_eq!(r["skipped_lanes"], 1, "{what}");
+            let [mode, gain] = mode_and_gain_points(&e, to, 0);
+            assert!(mode.unwrap_or(0) == 0 && gain > Some(1), "{what}: {mode:?}, {gain:?}");
+            assert!(e.session().find_clip(clip).is_some(), "{what}");
+            let lane = e.session().track(to).unwrap().lane(&AutoParam::Plugin { slot: 0, param: "7".into() }).unwrap();
+            assert!(lane.points.iter().all(|p| p.value == 1.0 || p.value == 0.25), "{what}: {:?}", lane.points);
+        }
     }
 }
 

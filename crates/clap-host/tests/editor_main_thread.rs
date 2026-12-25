@@ -5,6 +5,8 @@
 mod common;
 
 use soundcraft_dsp::Plugin;
+use soundcraft_dsp::plugin_activity::{self, Action, Note};
+use std::path::Path;
 use std::sync::Mutex;
 
 const GAIN: &str = "clap:org.soundcraft.test.gain";
@@ -42,6 +44,16 @@ fn main() {
         println!("editor_main_thread: test");
         return;
     }
+    if let Some(dir) = std::env::var_os(CRASH_NOTE_DIR) {
+        ends_in_a_callback(Path::new(&dir));
+        return;
+    }
+    if std::env::var_os(UNLISTED).is_some() {
+        knows_a_switched_off_plugin_before_any_list();
+        return;
+    }
+    a_crash_in_a_callback_is_named_by_the_next_launch();
+    a_switched_off_plugin_is_known_before_anything_read_the_list();
     log::set_logger(&Logger).expect("logger");
     log::set_max_level(log::LevelFilter::Debug);
     common::fixture_dir();
@@ -263,4 +275,65 @@ fn hand_out_messages() {
             DispatchMessageW(&msg);
         }
     }
+}
+
+const CRASH_NOTE_DIR: &str = "SOUNDCRAFT_TEST_CRASH_NOTE_DIR";
+/// Set for the callbacks an offline render runs; else the ones the app runs once per frame.
+const OFFLINE: &str = "SOUNDCRAFT_TEST_CRASH_OFFLINE";
+
+/// The process that crashes: this test binary again. The plugin is loaded, its window never opened.
+fn ends_in_a_callback(dir: &Path) {
+    common::fixture_dir();
+    let mut p = soundcraft_clap_host::create(GAIN).expect("fixture");
+    plugin_activity::start(dir).unwrap();
+    let mut ed = p.editor().expect("editor handle");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    if std::env::var_os(OFFLINE).is_some() {
+        p.idle();
+    } else {
+        ed.idle();
+    }
+    plugin_activity::finish();
+}
+
+fn a_crash_in_a_callback_is_named_by_the_next_launch() {
+    let run = |crash: &str, offline: bool| {
+        let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let dir = tmp.join(format!("callback-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        if offline {
+            command.env(OFFLINE, "1");
+        }
+        let mut child = command.env(CRASH_NOTE_DIR, &dir).env("CLAP_FIXTURE_CRASH_IN", crash).spawn().unwrap();
+        let ended_well = child.wait().unwrap().success();
+        // The process that crashes can't remove the fixture it installed.
+        let _ = std::fs::remove_dir_all(tmp.join(format!("clap-fixture-install-{}", child.id())));
+        let notes = plugin_activity::take_previous(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        (ended_well, notes)
+    };
+    let named = vec![Note { plugin: "Fixture Gain".into(), format: "CLAP".into(), action: Action::Callback }];
+    assert_eq!(run("on_main_thread", false), (false, named.clone()));
+    assert_eq!(run("on_main_thread", true), (false, named.clone()));
+    if cfg!(all(unix, not(target_os = "macos"))) {
+        assert_eq!(run("on_timer", false), (false, named));
+    }
+    assert_eq!(run("never", false), (true, Vec::new()), "a normal run leaves nothing to report");
+}
+
+const UNLISTED: &str = "SOUNDCRAFT_TEST_UNLISTED";
+
+/// In its own process, since the list is kept for the whole run: nothing has asked for it yet.
+fn knows_a_switched_off_plugin_before_any_list() {
+    assert_eq!(soundcraft_clap_host::held_name(GAIN), None);
+    assert!(!soundcraft_clap_host::is_scanned(), "with nothing switched off there is no need to read the plugin files");
+    plugin_activity::hold(&[Note { plugin: "Fixture Gain".into(), format: "CLAP".into(), action: Action::Load }]);
+    assert_eq!(soundcraft_clap_host::held_name(GAIN).as_deref(), Some("Fixture Gain"));
+}
+
+fn a_switched_off_plugin_is_known_before_anything_read_the_list() {
+    let exe = std::env::current_exe().unwrap();
+    let ran = std::process::Command::new(exe).env(UNLISTED, "1").env("CLAP_PATH", common::fixture_dir()).status().unwrap();
+    assert!(ran.success());
 }
