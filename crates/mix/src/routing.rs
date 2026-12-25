@@ -176,6 +176,10 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
         heard.extend(masters().map(|t| t.id));
     }
     let mut routes = vec![to];
+    // The main mix is also the first output path, by name.
+    let main_path =
+        |route: &Route| matches!(route, Route::Hardware(name) if s.outputs.first().is_some_and(|path| path.name.eq_ignore_ascii_case(name)));
+    let reaches = |routes: &[Route], route: &Route| routes.contains(if main_path(route) { &Route::Main } else { route });
     loop {
         let before = heard.len();
         for t in s.tracks.iter().filter(|t| !t.inactive && !matches!(t.kind, TrackKind::Master | TrackKind::Vca)) {
@@ -183,9 +187,10 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
                 continue;
             }
             let muted = muted(t) || !fader_opens(s, t, range);
-            let sent =
-                |(slot, send): (usize, &SendSlot)| routes.contains(&send.target) && (!muted || send.pre_fader) && send_opens(s, t, slot, send, range);
-            if (!muted && routes.contains(&t.mixer.output)) || t.mixer.sends.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?))).any(sent)
+            let sent = |(slot, send): (usize, &SendSlot)| {
+                reaches(&routes, &send.target) && (!muted || send.pre_fader) && send_opens(s, t, slot, send, range)
+            };
+            if (!muted && reaches(&routes, &t.mixer.output)) || t.mixer.sends.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?))).any(sent)
             {
                 heard.insert(t.id);
                 if reads_bus(t) && matches!(t.mixer.input, Route::Bus(_)) {
@@ -199,11 +204,11 @@ pub(crate) fn tracks_heard_in(s: &Session, to: Route, range: Range, muted: impl 
     }
 }
 
-/// Whether send `slot` of `t` plays anywhere in `range`: it goes to a bus, and neither its mute nor its level keeps it
-/// silent all through. Its mute automation counts only where the mixer reads it.
+/// Whether send `slot` of `t` plays anywhere in `range`: neither its mute nor its level keeps it silent all through.
+/// Its mute automation counts only where the mixer reads it: on its way to a bus.
 fn send_opens(s: &Session, t: &Track, slot: usize, send: &SendSlot, range: Range) -> bool {
-    let Route::Bus(bus) = &send.target else { return false };
-    let ordinary = !t.format.is_ambisonic() && !s.busses.iter().any(|b| b.id == *bus && b.format.is_ambisonic());
+    let ordinary = matches!(&send.target, Route::Bus(bus)
+        if !t.format.is_ambisonic() && !s.busses.iter().any(|b| b.id == *bus && b.format.is_ambisonic()));
     if send.mute && (!ordinary || send_automation::Reader::for_send(t, AutoParam::SendMute, slot, 0).is_none()) {
         return false;
     }
@@ -214,11 +219,15 @@ fn send_opens(s: &Session, t: &Track, slot: usize, send: &SendSlot, range: Range
     ever_opens(&[level], range)
 }
 
+/// The VCA Master `t` is a member of. An inactive one counts for nothing.
+pub(crate) fn active_vca<'a>(s: &'a Session, t: &Track) -> Option<&'a Track> {
+    let id = t.mixer.vca?;
+    s.tracks.iter().find(|v| v.id.0 == id && v.kind == TrackKind::Vca && !v.inactive)
+}
+
 /// Whether the fader of `t`, with its trim automation and its VCA master, is above silence anywhere in `range`.
-/// As in the mix, an inactive VCA master counts for nothing.
 fn fader_opens(s: &Session, t: &Track, range: Range) -> bool {
-    let vca = s.tracks.iter().find(|v| t.mixer.vca == Some(v.id.0) && v.kind == TrackKind::Vca && !v.inactive);
-    ever_opens(&[volume_level(t), trim_level(t), vca.map_or(Level::Fixed(0.0), volume_level)], range)
+    ever_opens(&[volume_level(t), trim_level(t), active_vca(s, t).map_or(Level::Fixed(0.0), volume_level)], range)
 }
 
 /// Implicit solo: an aux is not muted when a soloed track feeds its input bus.
@@ -235,7 +244,7 @@ fn feeds(from: &Track, to: &Track) -> bool {
 
 /// A track's own solo, or the solo of the active VCA master it belongs to: soloing a VCA solos its members.
 fn soloed(s: &Session, t: &Track) -> bool {
-    t.mixer.solo || t.mixer.vca.is_some_and(|vid| s.tracks.iter().any(|v| v.id.0 == vid && v.kind == TrackKind::Vca && !v.inactive && v.mixer.solo))
+    t.mixer.solo || active_vca(s, t).is_some_and(|v| v.mixer.solo)
 }
 
 /// `t` makes the solo: it plays and is soloed, by itself or through its VCA. A VCA passes no audio, so it is no source.

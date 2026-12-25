@@ -404,8 +404,9 @@ fn a_hidden_plugin_found_by_a_scan_after_the_menu_opened_stays_hidden() {
     h.run_steps(3);
     h.event(Event::Text("fixture gain".into()));
     h.run_steps(3);
-    let found = h.get_by_label_contains("Fixture Gain").accesskit_node().label().unwrap_or_default();
-    assert!(found.contains("hidden"), "found and marked: {found}");
+    // Another test may have installed the VST3 fixture, whose "Fixture Gain" isn't hidden.
+    let found: Vec<String> = h.get_all_by_label_contains("Fixture Gain").filter_map(|n| n.accesskit_node().label()).collect();
+    assert!(found.iter().any(|l| l.contains("(CLAP)") && l.contains("hidden")), "the CLAP build is found and marked: {found:?}");
 }
 
 /// The highlighted search match stays highlighted when a mark set meanwhile (here by an agent) moves it up the list:
