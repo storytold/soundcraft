@@ -18,7 +18,9 @@ mod plugins;
 
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
-pub(crate) use plugins::LinkEchoes;
+#[cfg(test)]
+pub(crate) use plugins::is_current;
+pub(crate) use plugins::{LinkEchoes, unanswered_note};
 #[cfg(test)]
 pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status};
 

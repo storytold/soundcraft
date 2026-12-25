@@ -1172,7 +1172,8 @@ fn changed_states_are_reported_once_and_read_for_the_session() {
     assert_eq!(changed, vec![(a, 0), (b, 0)]);
     assert!(side.changed_states().is_empty(), "each change is reported once");
     let want = vec![(a, 0, b"a0".to_vec()), (a, soundcraft_mix::INSTRUMENT_SLOT, b"synth".to_vec())];
-    assert_eq!(side.capture_states_of(&[(a, 0), synth, (b, 0)]), want);
+    let read = [(a, 0), synth, (b, 0)].into_iter().filter_map(|k| Some((k.0, k.1, side.capture_state(k)?)));
+    assert_eq!(read.collect::<Vec<_>>(), want);
 }
 
 #[test]

@@ -59,7 +59,7 @@ impl SoundApp {
         std::mem::take(&mut self.export_edits).into_iter().filter(|e| e.current(self)).map(|e| e.edit).collect()
     }
 
-    pub(crate) fn export_engine(&self) -> Engine {
+    pub(crate) fn export_engine(&mut self) -> Engine {
         let states = self.export_states();
         let mut copy = detached_engine(&self.engine, states);
         let mut instruments = Vec::new();
@@ -106,16 +106,17 @@ impl SoundApp {
         }
     }
 
-    fn export_states(&self) -> soundcraft_playback::PluginStates {
+    fn export_states(&mut self) -> soundcraft_playback::PluginStates {
         #[cfg(test)]
         if let Some(states) = &self.captured_states_for_test {
-            return current_states(&self.engine, states.clone(), |track, slot| {
-                self.captured_generation_for_test.filter(|&(t, s, _)| t == track && s == slot).map(|(_, _, generation)| generation)
-            });
+            // (the captures of a test, by the same rule as those of the live plugins)
+            let made_for = |track, slot| self.captured_generation_for_test.filter(|&(t, s, _)| t == track && s == slot).map(|(_, _, g)| g);
+            let mut states = states.clone();
+            states.retain(|&(t, s, _)| crate::app::is_current(&self.engine, (t, s), made_for(t, s)));
+            return states;
         }
-        self.player
-            .as_ref()
-            .map_or_else(Vec::new, |player| current_states(&self.engine, player.capture_states(), |track, slot| player.state_generation(track, slot)))
+        let slots = self.player.as_ref().map(soundcraft_playback::Player::state_slots).unwrap_or_default();
+        self.read_plugin_states(&slots).0
     }
 
     pub(crate) fn run_detached_export(&mut self, id: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -130,16 +131,6 @@ impl SoundApp {
         }
         result
     }
-}
-
-// Compare against the open engine: the detached copy starts with fresh generations.
-fn current_states(
-    engine: &Engine,
-    mut states: soundcraft_playback::PluginStates,
-    generation: impl Fn(TrackId, usize) -> Option<u64>,
-) -> soundcraft_playback::PluginStates {
-    states.retain(|&(track, slot, _)| generation(track, slot).is_none_or(|g| g == engine.state_generation(track, slot)));
-    states
 }
 
 fn detached_engine(original: &Engine, states: Vec<(TrackId, usize, Vec<u8>)>) -> Engine {

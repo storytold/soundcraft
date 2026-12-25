@@ -857,21 +857,21 @@ impl Player {
         self.side().capture_states()
     }
 
-    /// As [`Player::capture_states`], also naming the slots whose live instance failed to give
-    /// its state (their stored state may be out of date).
-    pub fn capture_states_checked(&self) -> (PluginStates, Vec<(TrackId, usize)>) {
-        self.side().capture_states_checked()
+    /// The slots whose live plugins can be asked for their state ([`Player::capture_state`]).
+    pub fn state_slots(&self) -> Vec<(TrackId, usize)> {
+        self.side().state_slots()
+    }
+
+    /// Reads the state of the live plugin in this slot; `None` when it fails to give one (its stored state may be out of
+    /// date).
+    pub fn capture_state(&self, track: TrackId, slot: usize) -> Option<Vec<u8>> {
+        self.side().capture_state((track, slot))
     }
 
     /// The plugins that said their state changed since the last call, so the session can keep
     /// changes made only in plugin editors.
     pub fn changed_states(&self) -> Vec<(TrackId, usize)> {
         self.side().changed_states()
-    }
-
-    /// Reads the state of the plugins in `slots`.
-    pub fn capture_states_of(&self, slots: &[(TrackId, usize)]) -> PluginStates {
-        self.side().capture_states_of(slots)
     }
 
     /// Per-UI-frame housekeeping: drops retired instances and services hosted plugins and their
