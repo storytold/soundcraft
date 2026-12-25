@@ -649,6 +649,8 @@ pub struct SoundApp {
     /// a session replacement should clear. A later command error, an explicit status or a
     /// replacement resets it.
     document_command_status: Option<String>,
+    /// What the last save said about plugin settings it couldn't read, taken off the status line by one that reads them.
+    save_note: Option<String>,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.
