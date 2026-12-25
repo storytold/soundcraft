@@ -193,6 +193,8 @@ pub(crate) struct Strip {
     /// The last block played the clips: stopped monitoring has their sustain pedal to let go of.
     pub(crate) clips_played: bool,
     pub(crate) muted: bool,
+    /// The interface is monitoring this live input. Keep its input meter, skip software routing.
+    pub(crate) direct_monitor: bool,
     /// Reads the track's lanes at the time of the sound its fader gets in this block.
     pub(crate) clock: Clock,
     pub(crate) gr: f32,
@@ -418,6 +420,7 @@ impl Strip {
             restore_controllers: false,
             clips_played: false,
             muted: false,
+            direct_monitor: false,
             clock: Clock::from(0),
             gr: 0.0,
             fader_db: None,
@@ -545,6 +548,7 @@ pub(crate) struct LiveInput<'a> {
     pub(crate) audition_lost: bool,
     pub(crate) monitor_only: bool,
     pub(crate) recording: bool,
+    pub(crate) direct_monitor_available: bool,
     /// Where in the block record-armed tracks hear their input while recording.
     pub(crate) armed_input: ArmedInput,
 }
@@ -979,12 +983,48 @@ pub(crate) fn listens(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
     let Block { pos, frames, soloed_out, .. } = blk;
     zero_buf(&mut strip.buf, frames);
-    // A track that stops hearing its input (the option or its monitor switch turned off, or the
-    // recording pass over) drops the input its delay compensation still holds, instead of playing
-    // it out after the switch. Only when the last block ended on that input: after a pre-roll,
-    // post-roll or punch-out the lines hold clip audio, which plays out.
-    if strip.listening && !listens(s, t, live) {
+    let hears_input = t.kind == TrackKind::Audio
+        && !live.input.is_empty()
+        && (t.mixer.input_monitor
+            // Record-enable alone is heard only with Options > Monitor Input on Record-Enabled Tracks (#42).
+            || (t.mixer.record_arm && (live.monitor_only || live.armed_input == ArmedInput::Input) && crate::monitors_armed_input(s)));
+    // The interface's own monitor mix, where it has one, plays the physical input. Suppress only
+    // the software copy of a live input, retaining clip playback around a punch and in Auto Input playback.
+    let direct_input = live.direct_monitor_available
+        && s.edit.flag("options.low_latency_monitoring")
+        // A hardware input reaches the interface's own monitor mix; a bus input does not.
+        && !matches!(&t.mixer.input, Route::Bus(_) | Route::Main);
+    let direct_monitor = hears_input && direct_input;
+    // A track that stops hearing its input in software (the option or its monitor switch turned off,
+    // the recording pass over, or the interface monitoring it from now on) drops the input its delay
+    // compensation still holds, instead of playing it out after the switch. Only when the last block
+    // ended on that input: after a pre-roll, post-roll or punch-out the lines hold clip audio, which
+    // plays out.
+    if strip.listening && (direct_input || !listens(s, t, live)) {
         strip.forget_delay();
+    }
+    if !direct_monitor && strip.direct_monitor {
+        // The inserts heard nothing while the interface monitored: start them afresh, so a
+        // lookahead delay does not replay input from before the hand-off.
+        for p in strip.plugins.iter_mut().flatten() {
+            p.plugin.reset();
+        }
+    }
+    if direct_monitor && !strip.direct_monitor {
+        strip.forget_delay();
+    }
+    strip.direct_monitor = direct_monitor;
+    if direct_monitor {
+        // While playing, its clips are rendered under the input that replaces them, as below.
+        if !live.monitor_only {
+            render_audio_clips(s, t, strip, blk);
+        }
+        monitor_input(t, strip, live, frames);
+        strip.gr = 0.0;
+        strip.listening = false;
+        strip.heard = 0..0;
+        note_insert_latency(t, strip, blk, SignalAge::Known(0));
+        return;
     }
     // Whether this block ends on live input, set by the arm that feeds it.
     let mut ends_on_input = false;
@@ -993,12 +1033,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     let mut input_age = SignalAge::Known(0);
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
     match t.kind {
-        // Record-enable alone is heard only with Options > Monitor Input on Record-Enabled Tracks (#42).
-        TrackKind::Audio
-            if !live.input.is_empty()
-                && (t.mixer.input_monitor
-                    || (t.mixer.record_arm && (live.monitor_only || live.armed_input == ArmedInput::Input) && crate::monitors_armed_input(s))) =>
-        {
+        TrackKind::Audio if hears_input => {
             // While playing, its clips are rendered under the input that replaces them, as below.
             if !live.monitor_only {
                 render_audio_clips(s, t, strip, blk);
@@ -1011,13 +1046,14 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         // Inside the punch an armed track never plays the take it replaces. With Options > Monitor
         // Input on Record-Enabled Tracks on it plays its input there, or nothing (no input, or no
         // device to give it); with the option off, nothing: its input is only captured (#42). Its
-        // clips play before and after the punch either way. Only the source is replaced: the
+        // clips play before and after the punch either way. An input the interface monitors itself is
+        // left out as with the option off: its own monitor mix plays it. Only the source is replaced: the
         // inserts below keep running, so a reverb or delay fed by the pre-roll decays naturally
         // into the punch, as punching in on hardware does.
         TrackKind::Audio if t.mixer.record_arm && matches!(live.armed_input, ArmedInput::Punch { .. }) => {
             render_audio_clips(s, t, strip, blk);
             if let ArmedInput::Punch { from, to } = live.armed_input {
-                if crate::monitors_armed_input(s) {
+                if crate::monitors_armed_input(s) && !direct_input {
                     monitor_input_span(t, strip, live, from, to);
                     if !live.input.is_empty() {
                         ends_on_input = to == frames;

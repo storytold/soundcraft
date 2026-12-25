@@ -183,7 +183,8 @@ enum Cmd {
     OldSessions(SyncSender<Arc<Session>>),
     /// Where the callback counts the Play, Stop and Locate commands it has taken ([`asked`]).
     Taken(Arc<AtomicU64>),
-    Input(Arc<record::InputRing>),
+    /// Live input, and whether the interface can monitor it directly (Low Latency Monitoring).
+    Input(Arc<record::InputRing>, bool),
     Midi(Arc<midi::MidiFeed>),
     /// Recording on or off. Switching it off carries the number of the pass that ends
     /// (`MidiFeed::end_pass`; 0: nobody waits for it), which the callback acknowledges.
@@ -981,11 +982,12 @@ impl Player {
         self.asked.ask(&self.tx, Some(true), Some(from), Cmd::Play { from, end, looped });
     }
 
-    /// Feed live input (from a `record::Recorder`) into the mix for input monitoring.
+    /// Feed live input into the mix for software input monitoring, which Low Latency Monitoring
+    /// never hands to the interface.
     pub fn set_input(&self, ring: Arc<record::InputRing>) {
         let mut side = self.side();
         side.seal_publication();
-        let _ = self.tx.send(Cmd::Input(ring));
+        let _ = self.tx.send(Cmd::Input(ring, false));
     }
 
     /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.
