@@ -42,7 +42,8 @@ fn fold_change<T: Clone + PartialEq>(start: &mut T, end: &mut T, before: &T, aft
 pub(crate) type MidiNames = BTreeSet<String>;
 
 /// The MIDI Track Offset (`midi.offset.<track>`) and MIDI Real-Time Properties (`rtp.<track>.<name>`)
-/// of every track, by their names in the edit values.
+/// of every track, by their names in the edit values. One that plays the same as none is left out, so
+/// storing it or taking it off is not a change.
 #[derive(Debug, Clone, PartialEq)]
 struct TrackMidi(BTreeMap<String, f64>);
 
@@ -51,7 +52,14 @@ impl TrackMidi {
 
     fn of(ed: &EditState) -> Self {
         let named = |prefix: &'static str| ed.values.range(prefix.to_string()..).take_while(move |(name, _)| name.starts_with(prefix));
-        TrackMidi(Self::PREFIXES.into_iter().flat_map(named).map(|(name, v)| (name.clone(), *v)).collect())
+        let set = Self::PREFIXES.into_iter().flat_map(named).filter(|(name, v)| !Self::is_neutral(name, **v));
+        TrackMidi(set.map(|(name, v)| (name.clone(), *v)).collect())
+    }
+
+    /// Whether playback, and writing into the notes, treat `v` as no value: a duration of 100 %, or
+    /// else less than one step from 0, as the fraction is cut off.
+    fn is_neutral(name: &str, v: f64) -> bool {
+        if name.starts_with("rtp.") && name.ends_with(".duration") { v == 100.0 } else { v.trunc() == 0.0 }
     }
 
     fn apply(&self, ed: &mut EditState) {

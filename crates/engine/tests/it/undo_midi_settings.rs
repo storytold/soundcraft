@@ -108,6 +108,24 @@ fn redo_of_writing_them_into_the_notes_never_plays_them_twice() {
     assert_eq!(settings(&e, t).1, 3.0, "the new setting comes back with the old notes");
 }
 
+/// A property stored at its neutral value was not written into the notes, the same as one never set: Redo keeps what was
+/// set for it since.
+#[test]
+fn redo_of_writing_them_keeps_what_was_neutral_when_written() {
+    let mut e = Engine::default();
+    let t = new_track(&mut e);
+    let clip = run(&mut e, "midi.new_clip", json!({"track": t, "start": 0, "length": 96_000}))["clip"].clone();
+    run(&mut e, "midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": 960, "velocity": 100}));
+    run(&mut e, "event.midi_rtp", json!({"track": t, "transpose": 7, "velocity": 0, "duration": 100, "delay": 0}));
+    run(&mut e, "track.write_midi_rtp", json!({"tracks": [t]}));
+    undo(&mut e);
+    run(&mut e, "event.midi_rtp", json!({"track": t, "velocity": -20, "duration": 50, "delay": 240}));
+    redo(&mut e);
+    let value = |name: &str, d: f64| e.session().edit.value(&format!("rtp.{t}.{name}"), d);
+    let now = (value("transpose", 0.0), value("velocity", 0.0), value("duration", 100.0), value("delay", 0.0));
+    assert_eq!(now, (0.0, -20.0, 50.0, 240.0));
+}
+
 /// Undo of the write gives the transpose back, also after an Undo and Redo with the same value set on the track.
 #[test]
 fn undoing_the_write_later_still_gives_the_transpose_back() {
