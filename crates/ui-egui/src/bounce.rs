@@ -17,6 +17,12 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
         app.ui.say(crate::opening::wait_for_it().into());
         return false;
     }
+    // Once the mix is being published no command runs, and a freeze that finished then could not
+    // be stored.
+    if app.freeze.is_some() {
+        app.ui.say(crate::localization::text("Finish or cancel the freeze first").to_owned());
+        return false;
+    }
     // Publication refuses to run during a take.
     if app.engine.transport.recording {
         app.ui.say(crate::localization::text("Finish recording before bouncing").to_owned());
@@ -213,10 +219,14 @@ pub(crate) fn explain_what_is_missing(app: &mut SoundApp, reply: &Value) {
     }
 }
 
-/// Refuses to replace the session while a bounce holds its own copy, or another session is being
+/// Refuses to replace the session while a bounce or a freeze holds its own copy, or another session is being
 /// opened: two large sessions could run out of memory. A control request is also refused while one
 /// that is read waits for an answer. True when refused; the status line says why.
 pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
+    if app.freeze.is_some() {
+        app.ui.say(crate::localization::text("Finish or cancel the freeze first").into());
+        return true;
+    }
     let opening = app.opening.busy() || (app.remote_request && app.opening.pending());
     if let Some(job) = &app.bounce {
         let message = if job.is_publishing() { "Wait for the bounce to finish publishing" } else { "Finish or cancel the bounce first" };
@@ -229,14 +239,14 @@ pub fn refuses_session_switch(app: &mut SoundApp) -> bool {
 
 /// Whether to render another block in this call: for 30 ms.
 #[cfg(not(target_arch = "wasm32"))]
-fn slice() -> impl FnMut() -> bool {
+pub(crate) fn slice() -> impl FnMut() -> bool {
     let until = std::time::Instant::now() + std::time::Duration::from_millis(30);
     move || std::time::Instant::now() < until
 }
 
 /// The browser has no `Instant` (it panics there), so a call renders 32 blocks.
 #[cfg(target_arch = "wasm32")]
-fn slice() -> impl FnMut() -> bool {
+pub(crate) fn slice() -> impl FnMut() -> bool {
     let mut blocks = 32;
     move || {
         blocks -= 1;

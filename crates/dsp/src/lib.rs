@@ -282,6 +282,9 @@ pub trait Plugin: Send {
     /// of playing on without it.
     /// Called before `prepare`; plugins are realtime until told otherwise.
     fn set_offline(&mut self, _offline: bool) {}
+    /// Drops what the plugin reported so far, so that the values it starts with come after its next
+    /// block, as if none had run: the silent one that starts it isn't playback.
+    fn forget_start(&mut self) {}
     fn reset(&mut self);
     /// Called instead of `reset` before the first block after some that went past the plugin (a
     /// bypass): what it holds of the sound is old. A compressor or gate keeps the gain it holds, so

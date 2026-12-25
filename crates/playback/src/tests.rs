@@ -4392,6 +4392,108 @@ fn a_new_pass_from_an_earlier_place_is_not_held_behind_where_the_last_one_ended(
     assert!(first >= 96_000 && second < 96_000, "the second pass is recorded where it was played: {first} then {second}");
 }
 
+/// Some synths take a second or more for their first block. An instrument plays nothing while the
+/// transport is stopped, so without this the first block came in the middle of playback.
+#[test]
+fn a_synth_that_is_slow_to_start_has_started_before_the_audio_thread_gets_it() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:org.soundcraft.test.menu_isolation_b"));
+    let mut live = side.prepare(&s, &StateGenerations::new()).pop().expect("the test plugin loads").plugin;
+    // This one's state ends with how often it has started.
+    let mut state = live.state_reader().expect("it gives its state");
+    let mut starts = move || state.save_state().and_then(|s| s.last().copied());
+    assert_eq!(starts(), Some(1), "started when it was made");
+    gain_of(live.as_mut());
+    assert_eq!(starts(), Some(1), "its first block for the audio thread doesn't start it again");
+}
+
+/// Until the audio thread has the disarmed track it can still play it the MIDI input, which may change
+/// its plugins: what they hold is read after that, and a freeze made meanwhile doesn't forget them.
+#[test]
+fn a_disarmed_frozen_track_is_read_once_the_audio_thread_has_it() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let (tx, rx) = channel();
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let track = s.track_mut(t).unwrap();
+    track.mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    track.frozen = true;
+    track.mixer.record_arm = true;
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+        audition: Default::default(),
+        preview: Default::default(),
+    });
+    let mut audio = AudioState::new(rx, shared, Arc::new(Session::default()), 48_000.0, channel().0);
+    let mut out = vec![0.0f32; 2 * 512];
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    audio.fill(&mut out, 2);
+    assert!(side.take_settled().is_empty(), "armed");
+    s.track_mut(t).unwrap().mixer.record_arm = false;
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(side.take_settled().is_empty(), "the audio thread still has the armed one");
+    side.forget_touched(&[t], &[]);
+    audio.fill(&mut out, 2);
+    assert_eq!(side.take_settled(), [(t, 0)]);
+}
+
+/// Arming a frozen track lets MIDI input change its plugins as soon as the audio thread has the
+/// session, so what they held is read before it can: from a session sent on its own, from one that
+/// takes the place of a waiting one, and from a plugin that comes with it.
+#[test]
+fn what_a_frozen_plugin_holds_is_read_before_the_audio_thread_can_have_the_armed_track() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    for waiting in [false, true] {
+        let (tx, rx) = channel();
+        let mut side = Side::new(48_000.0, channel().1);
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        let track = s.track_mut(t).unwrap();
+        track.mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+        track.frozen = true;
+        assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+        let slot = side.last_publication().unwrap();
+        if !waiting {
+            side.seal_publication();
+        }
+        // The first session was sent; nothing newer may be there when the plugin is read.
+        assert!(rx.try_recv().is_ok());
+        side.states.insert(
+            (t, 0),
+            Box::new(move || {
+                let armed = |s: &Arc<Session>| s.tracks.iter().any(|t| t.mixer.record_arm);
+                let late = rx.try_recv().is_ok() || slot.lock().unwrap().session.as_ref().is_some_and(armed);
+                Some(vec![u8::from(late)])
+            }),
+        );
+        s.track_mut(t).unwrap().mixer.record_arm = true;
+        assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+        assert_eq!(side.take_untouched(), [(t, 0, vec![0])], "waiting: {waiting}");
+    }
+    // A new plugin's settings are read with the plan, which comes before anything is sent.
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let track = s.track_mut(t).unwrap();
+    track.mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));
+    track.frozen = true;
+    track.mixer.record_arm = true;
+    let held = side.held_when_planned(&s).remove(0).expect("read with the plan");
+    side.prepare(&s, &StateGenerations::new());
+    assert_eq!(side.take_untouched(), [(t, 0, held)], "given once");
+}
+
 /// Reports once, from what happens while its window is first drawn.
 struct Burst(bool, Vec<(String, f32)>);
 
@@ -5321,6 +5423,22 @@ fn sealing_for_transport_does_not_reclaim_before_the_command_is_sent() {
     assert_eq!(old.strong_count(), 0, "idle collection owns reclamation");
 }
 
+/// Freezing a track makes no new plugin, so it can be sent along with an edit that still waits.
+#[test]
+fn a_freeze_that_joins_a_waiting_edit_is_noted() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let (tx, _rx) = channel();
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    assert!(side.publish_session(&tx, Arc::new(s.clone()), &StateGenerations::new(), None));
+    let waiting = side.last_publication().unwrap();
+    s.track_mut(t).unwrap().frozen = true;
+    assert!(side.publish_session(&tx, Arc::new(s), &StateGenerations::new(), None));
+    assert!(Arc::ptr_eq(&waiting, &side.last_publication().unwrap()), "they go as one");
+    assert!(side.frozen.contains(&t));
+}
+
 /// Edits that change the session's structure while it plays bring along what the audio thread needs for them, so that
 /// it makes no strip, plugin, bus or processing order itself, and what it no longer needs goes back.
 #[test]
@@ -5336,9 +5454,11 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
     for _ in 0..2 {
         s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     }
+    let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 48_000]; 2] };
+    s.pool.insert(SourceId(908), Arc::new(SourceAudio::new(audio)));
     let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 480_000]] };
     s.pool.insert(SourceId(905), Arc::new(SourceAudio::new(audio)));
-    let edits: [Edit; 19] = [
+    let edits: [Edit; 22] = [
         ("open", |_| {}),
         ("a plugin", |s| s.tracks[0].mixer.inserts[1] = Some(Insert::new("compressor"))),
         ("another plugin in its place", |s| s.tracks[0].mixer.inserts[1] = Some(Insert::new("eq_7band"))),
@@ -5369,6 +5489,15 @@ fn structural_edits_during_playback_use_parts_made_ahead() {
         ("a send in another slot", |s| s.tracks[1].mixer.sends.swap(1, 3)),
         ("fewer sends", |s| s.tracks[0].mixer.sends.truncate(1)),
         ("a wider bus", |s| s.busses[0].format = ChannelFormat::Surround51),
+        ("a frozen aux", |s| {
+            let aux = s.tracks.last().unwrap().id;
+            soundcraft_mix::set_frozen_source(s, aux, Some(SourceId(908)));
+        }),
+        ("a fader move while it is frozen", |s| s.tracks[0].mixer.volume_db = -6.0),
+        ("no longer frozen", |s| {
+            let aux = s.tracks.last().unwrap().id;
+            soundcraft_mix::set_frozen_source(s, aux, None);
+        }),
         ("an instrument", |s| {
             let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
             s.track_mut(t).unwrap().instrument = Some(Insert::new("subtractive_synth"));

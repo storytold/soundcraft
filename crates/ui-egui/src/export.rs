@@ -67,18 +67,22 @@ impl SoundApp {
     /// or it couldn't be stored.
     fn export_engine_checked(&self) -> (Engine, Vec<(TrackId, usize)>) {
         let (states, mut unread) = self.export_states();
-        let (mut copy, refused) = detached_engine(&self.engine, states);
+        // The copy knows nothing of the live plugins, so it is told whose sound is still the frozen one.
+        let same_sound = |t, slot, state: &[u8]| self.engine.plugin_state_keeps_freeze(t, slot, state, !self.untouched(t, slot));
+        let (mut copy, refused) = detached_engine(&self.engine, states, same_sound);
         unread.extend(refused);
         let mut instruments = Vec::new();
         for report in self.export_edits.iter().filter(|e| e.current(self)) {
             let (track, slot, ref param, value) = report.edit;
             if slot == soundcraft_mix::INSTRUMENT_SLOT {
                 instruments.extend(self.editor_instrument_param(track, param.clone(), value));
-            } else if held_value(&copy, track, slot, param) != Some(value)
-                && !self.linked_echoes.is_echo(&(track, slot, param.clone()), value)
-                && let Err(error) = copy.execute("mix.insert_param", &json!({"track":track.0,"slot":slot,"param":param,"value":value}))
-            {
-                log::warn!("export: editor value skipped: {error}");
+            } else if held_value(&copy, track, slot, param) != Some(value) && !self.linked_echoes.is_echo(&(track, slot, param.clone()), value) {
+                if self.untouched(track, slot) {
+                    copy.keep_freeze_of(track, slot);
+                }
+                if let Err(error) = copy.execute("mix.insert_param", &json!({"track":track.0,"slot":slot,"param":param,"value":value})) {
+                    log::warn!("export: editor value skipped: {error}");
+                }
             }
         }
         self.overlay_held_params(&mut copy, &instruments);
@@ -99,8 +103,12 @@ impl SoundApp {
         }
         // One write per track, as a normal save makes: every write copies the session.
         for (track, values) in held {
-            let mut write =
-                |values: &Map<String, Value>| copy.execute("mix.insert_params", &json!({"track": track.0, "slot": "instrument", "params": values}));
+            let mut write = |values: &Map<String, Value>| {
+                if self.untouched(track, soundcraft_mix::INSTRUMENT_SLOT) {
+                    copy.keep_freeze_of(track, soundcraft_mix::INSTRUMENT_SLOT);
+                }
+                copy.execute("mix.insert_params", &json!({"track": track.0, "slot": "instrument", "params": values}))
+            };
             if write(&values).is_ok() {
                 continue;
             }
@@ -157,8 +165,13 @@ fn current_states(
     states
 }
 
-/// A copy of `original` with `states` stored in it, and the slots whose state couldn't be stored.
-fn detached_engine(original: &Engine, states: Vec<(TrackId, usize, Vec<u8>)>) -> (Engine, Vec<(TrackId, usize)>) {
+/// A copy of `original` with `states` stored in it, and the slots whose state couldn't be stored. `same_sound` says
+/// whether a state is only the settings a freeze was made with, maybe written differently.
+fn detached_engine(
+    original: &Engine,
+    states: Vec<(TrackId, usize, Vec<u8>)>,
+    same_sound: impl Fn(TrackId, usize, &[u8]) -> bool,
+) -> (Engine, Vec<(TrackId, usize)>) {
     let mut refused = Vec::new();
     let mut copy = Engine::new(original.session().clone());
     copy.path = original.path.clone();
@@ -173,6 +186,9 @@ fn detached_engine(original: &Engine, states: Vec<(TrackId, usize, Vec<u8>)>) ->
             log::warn!("export: oversized live plug-in state skipped; retaining saved state");
             refused.push((track, slot));
             continue;
+        }
+        if same_sound(track, slot, &bytes) {
+            copy.keep_freeze_of(track, slot);
         }
         let key = (track, slot);
         let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) };

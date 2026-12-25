@@ -130,6 +130,9 @@ struct Fx {
     plugin: clap_plugin,
     host: *const clap_host,
     synth: bool,
+    /// The saved state ends with how often it has started to process.
+    tells_starts: bool,
+    starts: u8,
     /// The input port is mono (the output stays stereo).
     mono_in: bool,
     /// `(ports per direction, channels per port)` for the wide fixtures.
@@ -151,9 +154,9 @@ struct Fx {
     made_on: std::thread::ThreadId,
     gui_visible: bool,
     gui_edit_pending: bool,
-    /// Reports its parameters by itself (see `REPORTER_DESC`), and whether the start values are due.
+    /// Reports its parameters by itself (see `REPORTER_DESC`), and for how many blocks the start values are due.
     reporter: bool,
-    start_report_due: bool,
+    start_reports_due: u8,
     /// `clap.render` set the offline mode (wide fixtures only).
     offline: bool,
 }
@@ -226,6 +229,7 @@ unsafe extern "C" fn deactivate(p: *const clap_plugin) {
 unsafe extern "C" fn start_processing(p: *const clap_plugin) -> bool {
     let f = unsafe { fx(p) };
     assert!(f.active, "start_processing while inactive");
+    f.starts += 1;
     f.processing = true;
     true
 }
@@ -366,7 +370,8 @@ unsafe extern "C" fn process(p: *const clap_plugin, pr: *const clap_process) -> 
         f.gain = 0.25;
         unsafe { push_gui_edit(pr, gain_id) };
     }
-    if std::mem::take(&mut f.start_report_due) {
+    if f.start_reports_due > 0 {
+        f.start_reports_due -= 1;
         unsafe { push_param(pr, gain_id, 1.0) };
     }
     let mode = f.mode;
@@ -398,6 +403,8 @@ unsafe extern "C" fn process(p: *const clap_plugin, pr: *const clap_process) -> 
     }
     if f.reporter && f.mode != mode {
         f.gain = 0.25;
+        // The value it loaded with is gone, so it isn't announced again.
+        f.start_reports_due = 0;
         unsafe { push_param(pr, gain_id, 0.25) };
     }
     if latency_for(f.mode) != f.latency && !f.restart_wanted {
@@ -570,7 +577,8 @@ unsafe extern "C" fn state_save(p: *const clap_plugin, stream: *const clap_ostre
     // Write in two pieces to exercise appending.
     let a = unsafe { (s.write.unwrap())(stream, bytes.as_ptr().cast(), 5) };
     let b = unsafe { (s.write.unwrap())(stream, bytes[5..].as_ptr().cast(), 11) };
-    a == 5 && b == 11
+    let told = !f.tells_starts || unsafe { (s.write.unwrap())(stream, (&raw const f.starts).cast(), 1) } == 1;
+    a == 5 && b == 11 && told
 }
 
 unsafe extern "C" fn state_load(p: *const clap_plugin, stream: *const clap_istream) -> bool {
@@ -588,7 +596,7 @@ unsafe extern "C" fn state_load(p: *const clap_plugin, stream: *const clap_istre
             break;
         }
     }
-    if got != 16 {
+    if got != 16 + usize::from(f.tells_starts) {
         return false;
     }
     let gain = f64::from_le_bytes(bytes[..8].try_into().unwrap());
@@ -701,7 +709,7 @@ unsafe extern "C" fn get_extension(p: *const clap_plugin, id: *const c_char) -> 
         &LATENCY as *const _ as *const c_void
     } else if id == CLAP_EXT_NOTE_PORTS && synth {
         &NOTES as *const _ as *const c_void
-    } else if id == CLAP_EXT_STATE && (!synth || unsafe { fx(p) }.reporter) {
+    } else if id == CLAP_EXT_STATE && (!synth || unsafe { fx(p) }.tells_starts || unsafe { fx(p) }.reporter) {
         &STATE as *const _ as *const c_void
     } else if id == CLAP_EXT_GUI && (!synth || unsafe { fx(p) }.reporter) {
         &GUI as *const _ as *const c_void
@@ -810,8 +818,10 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         made_on: std::thread::current().id(),
         gui_visible: false,
         gui_edit_pending: false,
+        tells_starts: id == c"org.soundcraft.test.menu_isolation_b",
+        starts: 0,
         reporter,
-        start_report_due: reporter,
+        start_reports_due: if reporter { 2 } else { 0 },
         offline: false,
     });
     let raw = Box::into_raw(b);

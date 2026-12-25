@@ -20,6 +20,7 @@ pub mod edit;
 pub mod feature_names;
 pub mod file_access;
 pub mod folders;
+pub mod freeze;
 pub mod inspect;
 pub mod io;
 #[cfg(test)]
@@ -645,6 +646,36 @@ pub use cmd::midi_clipboard::NoteClipboard;
 /// Where send slot 0 sits in [`StateGenerations`]: past every plugin slot, below `soundcraft_mix::INSTRUMENT_SLOT`.
 const SEND_GENERATION_BASE: usize = 1 << 20;
 
+type KnownStates = std::collections::HashMap<u64, std::collections::HashSet<u64>>;
+
+fn hash_of(value: impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    value.hash(&mut h);
+    h.finish()
+}
+
+/// The parameters and the state stored for a plugin, as hashes.
+fn plugin_settings(plugin: &soundcraft_model::Insert) -> (u64, u64) {
+    let params: Vec<(&str, u32)> = plugin.params.iter().map(|(k, v)| (k.as_str(), v.to_bits())).collect();
+    (hash_of(params), hash_of(plugin.state_bytes().unwrap_or_default().as_slice()))
+}
+
+/// Whether an instance whose `known` states these are holds the settings stored as `state` with
+/// `params`. With parameters it had at no read, a state from any of them will do: the host sets them.
+fn holds(known: &KnownStates, params: u64, state: u64) -> bool {
+    known.get(&params).map_or_else(|| known.values().any(|s| s.contains(&state)), |s| s.contains(&state))
+}
+
+/// A track an edit unfroze.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unfrozen {
+    /// Its name.
+    pub track: String,
+    /// The plugin that may have changed without saying what, when that is the reason.
+    pub plugin: Option<String>,
+}
+
 /// Engine state: the document, history, clipboard and transport plumbing.
 pub struct Engine {
     /// This computer's Media Folders, from its preferences.
@@ -761,6 +792,22 @@ pub struct Engine {
     imports: Vec<io::DecodedImport>,
     /// A session read off the UI thread, waiting for its `session.open` (see `offer_session`).
     offered_session: Option<io::LoadedSession>,
+    /// Tracks rendered behind the app's progress window, waiting for their `track.freeze`.
+    frozen: Option<freeze::RenderedFreeze>,
+    /// The tracks an edit unfroze, until [`Engine::take_unfrozen`].
+    unfrozen: Vec<Unfrozen>,
+    /// The plugin whose settings the command now running stores, when they may have changed without
+    /// the plugin saying what.
+    maybe_changed: Option<String>,
+    /// The slot whose change by the command now running is no change to its sound.
+    same_sound: Option<(TrackId, usize)>,
+    /// The document as a command left it that settled the frozen tracks itself: it opened another
+    /// session, or went through the undo history. Only what changed since then can unfreeze them.
+    settled: Option<Arc<Session>>,
+    /// For each instance a slot had (its generation), the states read from it since it was last
+    /// edited, by the parameters the session had for it then (both as hashes). A plugin may write the
+    /// same settings differently after it loaded them.
+    known_states: std::collections::HashMap<(TrackId, usize, u64), KnownStates>,
     /// The movie the app's import queue handed over for the `file.import_video` it runs next ([`Engine::offer_movie`]).
     movie: Option<MovieOffer>,
     /// Live plugin instances of the desktop player, when one is running. Empty for the CLI and MCP.
@@ -913,7 +960,8 @@ impl Engine {
         open_with_zoom_toggle_off(&mut session);
         open_with_view_in_range(&mut session);
         open_with_armed_input_monitoring_off(&mut session);
-        let doc = Arc::new(session);
+        let mut doc = Arc::new(session);
+        freeze::settle(None, &mut doc);
         Engine {
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
@@ -974,6 +1022,12 @@ impl Engine {
             last_selection: None,
             imports: Vec::new(),
             offered_session: None,
+            frozen: None,
+            unfrozen: Vec::new(),
+            same_sound: None,
+            settled: None,
+            maybe_changed: None,
+            known_states: std::collections::HashMap::new(),
             movie: None,
             live_plugins: None,
             temporary_plugins: true,
@@ -1068,6 +1122,17 @@ impl Engine {
         self.imports.push(d);
         let extra = self.imports.len().saturating_sub(MAX_OFFERED_IMPORTS);
         self.imports.drain(..extra);
+    }
+
+    /// Hands over what a [`freeze::FreezeJob`] rendered: the `track.freeze` that asks for the same
+    /// tracks next uses it instead of rendering them again, unless they changed since.
+    pub fn offer_freeze(&mut self, rendered: freeze::RenderedFreeze) {
+        self.frozen = Some(rendered);
+    }
+
+    /// The tracks edits unfroze since the last call, for the app to tell the user.
+    pub fn take_unfrozen(&mut self) -> Vec<Unfrozen> {
+        std::mem::take(&mut self.unfrozen)
     }
 
     /// The file the last [`TransportRequest::Preview`] is about, as `file.preview_audio`
@@ -1239,6 +1304,11 @@ impl Engine {
         self.transport_requests.clear();
         self.transport_requests.push(TransportRequest::ResetSession);
         self.doc = Arc::new(s);
+        freeze::settle(None, &mut self.doc);
+        self.frozen = None;
+        self.settled = Some(Arc::clone(&self.doc));
+        self.unfrozen.clear();
+        self.known_states.clear();
         self.saved = Arc::clone(&self.doc);
         self.clear_auditions();
         self.inserts_retaken += 1;
@@ -1483,18 +1553,23 @@ impl Engine {
     }
 
     /// A state read from the live instance of a slot is also what that instance held in the steps taken back since with
-    /// the same parameters. They get it too, or Redo would make the plugin again from what they had stored before.
-    pub(crate) fn store_state_in_undone_steps(&mut self, at: (TrackId, usize), state: Option<&[u8]>) {
+    /// the same parameters. They get it too, or Redo would make the plugin again from what they had stored before. A freeze
+    /// in one of them only stays when its settings are the document's and `same_sound` says that `state` sounds like those.
+    pub(crate) fn store_state_in_undone_steps(&mut self, at: (TrackId, usize), state: Option<&[u8]>, same_sound: bool) {
         let doc = Arc::clone(&self.doc);
         let Some(now) = plugin_at(&doc, at) else { return };
         let state = state.filter(|b| !b.is_empty()).map(soundcraft_model::b64::encode);
         let steps = self.undone_with(at, self.state_generation(at.0, at.1));
         let steps = steps.take_while(|h| plugin_at(&h.doc, at).is_some_and(|i| i.plugin == now.plugin && i.params == now.params)).count();
         for h in self.redo.iter_mut().rev().take(steps) {
-            if plugin_at(&h.doc, at).is_some_and(|i| i.state != state)
-                && let Some(ins) = plugin_at_mut(Arc::make_mut(&mut h.doc), at)
-            {
+            let Some(its) = plugin_at(&h.doc, at).map(|i| &i.state).filter(|its| **its != state) else { continue };
+            let as_rendered = same_sound && *its == now.state;
+            let was = Arc::clone(&h.doc);
+            if let Some(ins) = plugin_at_mut(Arc::make_mut(&mut h.doc), at) {
                 ins.state.clone_from(&state);
+            }
+            if !as_rendered {
+                freeze::settle(Some(&was), &mut h.doc);
             }
         }
     }
@@ -1613,11 +1688,17 @@ impl Engine {
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
+        self.forget_dropped_plugins(&cur, &gens);
+        let restored = self.with_frozen_tracks();
         let (before, after) = self.keep_options(&cur, &h.before, &h.after, &mut h.midi_moved);
+        if let Some(restored) = restored {
+            self.settle_restored(restored);
+        }
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
+        self.settled = Some(Arc::clone(&self.doc));
         self.redo.push(HistoryEntry { doc: cur, gens, before, after, ..h });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -1636,11 +1717,17 @@ impl Engine {
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
+        self.forget_dropped_plugins(&cur, &gens);
+        let restored = self.with_frozen_tracks();
         let (after, before) = self.keep_options(&cur, &h.after, &h.before, &mut h.midi_moved);
+        if let Some(restored) = restored {
+            self.settle_restored(restored);
+        }
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);
+        self.settled = Some(Arc::clone(&self.doc));
         self.undo.push(HistoryEntry { doc: cur, gens, before, after, ..h });
         self.join_redone_states();
         self.revision = self.revision.wrapping_add(1);
@@ -1778,10 +1865,123 @@ impl Engine {
         if Arc::ptr_eq(&before, &self.doc) {
             return;
         }
+        self.settle_frozen(&before);
         let gens = Arc::clone(&self.state_gens);
         self.push_history(label, before, gens);
         // Inside `execute_merged` that call decides which gesture goes on.
         self.merge_key = None;
+    }
+
+    /// The document as it is, if it has frozen tracks that a change to it may make wrong.
+    fn with_frozen_tracks(&self) -> Option<Arc<Session>> {
+        self.doc.tracks.iter().any(|t| t.frozen).then(|| Arc::clone(&self.doc))
+    }
+
+    /// Unfreezes the tracks whose render the edit since `before` made wrong, and says so.
+    fn settle_frozen(&mut self, before: &Arc<Session>) {
+        if Arc::ptr_eq(before, &self.doc) {
+            return;
+        }
+        let mut before = Arc::clone(before);
+        if let Some((track, slot)) = self.same_sound {
+            freeze::take_plugin(Arc::make_mut(&mut before), &self.doc, track, slot);
+        }
+        for name in freeze::settle(Some(&before), &mut self.doc) {
+            let plugin = self.maybe_changed.clone();
+            self.message(match &plugin {
+                Some(plugin) => format!("{name} was unfrozen, because {plugin} may have changed in its own window or while you played it"),
+                None => format!("{name} was unfrozen, because what it plays changed"),
+            });
+            self.unfrozen.push(Unfrozen { track: name, plugin });
+        }
+    }
+
+    /// The next command changes what the session stores for the plugin in `slot`, but not how it
+    /// sounds: the plugin itself reported it, with nobody having touched it. Frozen tracks it is
+    /// heard on stay frozen.
+    pub fn keep_freeze_of(&mut self, track: TrackId, slot: usize) {
+        self.same_sound = Some((track, slot));
+    }
+
+    /// The command now running stores settings `plugin` may have changed without saying what: if that
+    /// unfreezes tracks, this is why.
+    pub(crate) fn maybe_changed(&mut self, plugin: String) {
+        self.maybe_changed = Some(plugin);
+    }
+
+    /// Whether the command now running was announced with [`Engine::keep_freeze_of`] this slot.
+    pub(crate) fn keeps_freeze_of(&self, track: TrackId, slot: usize) -> bool {
+        self.same_sound == Some((track, slot))
+    }
+
+    /// Whether `now`, read from the live instance of `generation`, holds the same settings as the
+    /// `stored` ones: it was read before (or loaded) since the plugin was last `edited`.
+    pub(crate) fn same_plugin_state(
+        &mut self,
+        (track, slot): (TrackId, usize),
+        generation: u64,
+        stored: Option<&soundcraft_model::Insert>,
+        now: Option<&[u8]>,
+        edited: bool,
+    ) -> bool {
+        let (params, had) = stored.map(plugin_settings).unwrap_or_default();
+        let now = hash_of(now.unwrap_or_default());
+        // The first state read from an instance: it was made with the one stored.
+        let known = self
+            .known_states
+            .entry((track, slot, generation))
+            .or_insert_with(|| KnownStates::from([(params, std::collections::HashSet::from([had]))]));
+        let mut same = holds(known, params, had);
+        if edited && !known.get(&params).is_some_and(|states| states.contains(&now)) {
+            known.clear();
+            same = false;
+        }
+        known.entry(params).or_default().insert(now);
+        same
+    }
+
+    /// Whether storing `state`, read from the live instance of the plugin in `slot`, would leave the
+    /// tracks frozen that it is heard on. With `edited`, somebody may have changed it.
+    pub fn plugin_state_keeps_freeze(&self, track: TrackId, slot: usize, state: &[u8], edited: bool) -> bool {
+        let Some(plugin) = freeze::plugin(&self.doc, track, slot) else { return false };
+        let ((params, had), now) = (plugin_settings(plugin), hash_of(state));
+        match self.known_states.get(&(track, slot, self.state_generation(track, slot))) {
+            Some(known) => holds(known, params, had) && (!edited || known.get(&params).is_some_and(|states| states.contains(&now))),
+            None => !edited || now == had,
+        }
+    }
+
+    /// Undo and Redo went from `cur`, with its `gens`, to the document as it is now. A plugin that
+    /// `cur` didn't have is made again from what the document stores: that is all its instance holds,
+    /// whatever the one before it was set to. One made again only for another width goes on from the
+    /// settings of the one before it.
+    fn forget_dropped_plugins(&mut self, cur: &Session, gens: &StateGenerations) {
+        for (&(track, slot, generation), known) in &mut self.known_states {
+            let now = self.state_gens.get(&(track, slot)).copied().unwrap_or(0);
+            let Some(plugin) = freeze::plugin(&self.doc, track, slot).filter(|_| now == generation) else { continue };
+            let kept = gens.get(&(track, slot)).copied().unwrap_or(0) == generation
+                && freeze::plugin(cur, track, slot).is_some_and(|p| p.plugin == plugin.plugin);
+            if !kept {
+                let (params, state) = plugin_settings(plugin);
+                *known = KnownStates::from([(params, std::collections::HashSet::from([state]))]);
+            }
+        }
+    }
+
+    /// Undo and Redo don't change what a plugin was set to in its own window. Unfreezes the tracks
+    /// of the document they brought back whose render was made with other settings than it holds.
+    fn settle_restored(&mut self, mut rendered: Arc<Session>) {
+        for (&(track, slot, generation), known) in &self.known_states {
+            if generation != self.state_generation(track, slot) {
+                continue;
+            }
+            let Some(plugin) = freeze::plugin(&self.doc, track, slot) else { continue };
+            let (params, had) = plugin_settings(plugin);
+            if !holds(known, params, had) {
+                freeze::forget_plugin(Arc::make_mut(&mut rendered), track, slot);
+            }
+        }
+        self.settle_frozen(&rendered);
     }
 
     fn push_history(&mut self, label: &str, before: Arc<Session>, gens: Arc<StateGenerations>) {
@@ -1888,6 +2088,8 @@ impl Engine {
     /// Run a command by id. Never panics: escaped panics become `EngineError::Internal` and the
     /// document is restored.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let same_sound = self.same_sound.take();
+        self.maybe_changed = None;
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         if self.blocked_while_recording(id) {
             return Err(EngineError::Disabled(id.to_string(), "stop recording first".into()));
@@ -1911,6 +2113,8 @@ impl Engine {
         self.undo_name = None;
         let side_effects = (self.clipboard.clone(), self.messages.clone(), self.transport_requests.clone(), self.last_selection.clone());
         let messages_total = self.messages_total;
+        self.same_sound = same_sound;
+        self.settled = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)));
         // Asking for the document copies it, so a command that then finds nothing to do leaves an equal copy. That is no
         // change: its step would undo nothing, and making it would drop Redo. A plug-in given its state anew is one.
@@ -1923,6 +2127,7 @@ impl Engine {
         let result = match result {
             Ok(r) => r,
             Err(p) => {
+                self.same_sound = None;
                 self.doc = before;
                 self.state_gens = gens;
                 self.revision = rev.wrapping_add(1);
@@ -1947,6 +2152,10 @@ impl Engine {
         }
         match result {
             Ok(v) => {
+                let settled = self.settled.take();
+                self.settle_frozen(settled.as_ref().unwrap_or(&before));
+                self.same_sound = None;
+                self.maybe_changed = None;
                 // A command that adds or reorders tracks may leave a folder apart from its members
                 // (a new track inserted after a member, say): put the folder order back, in the same
                 // step.
@@ -1999,6 +2208,7 @@ impl Engine {
             }
             Err(e) => {
                 // Commands must not leave half-applied edits behind.
+                self.same_sound = None;
                 self.state_gens = gens;
                 if !Arc::ptr_eq(&before, &self.doc) {
                     self.doc = io::still_write_again(before, &self.doc);
@@ -2117,15 +2327,15 @@ impl Engine {
     /// key is set. Otherwise `change` is applied to that document and to the same entry in the
     /// backup a Cancel Zoom Toggle tick in the gesture keeps for a rollback (see `cancel_merge`),
     /// so a rollback restores the change too, and the result is true.
-    pub(crate) fn update_merge_snapshot(&mut self, mut change: impl FnMut(&mut Session)) -> bool {
+    pub(crate) fn update_merge_snapshot(&mut self, mut change: impl FnMut(&mut Arc<Session>)) -> bool {
         if !self.merge_continuing {
             return false;
         }
         let Some(entry) = self.undo.last_mut() else { return false };
-        change(Arc::make_mut(&mut entry.doc));
+        change(&mut entry.doc);
         // The backup was copied from the history while this entry was its newest one.
         if let Some(backup) = self.merge_backup.as_mut().and_then(|b| b.last_mut()) {
-            change(Arc::make_mut(&mut backup.doc));
+            change(&mut backup.doc);
         }
         true
     }

@@ -575,3 +575,23 @@ fn a_curve_of_a_folder_acts_where_it_is_drawn_when_only_a_return_that_gets_nothi
     assert!(loudest(&want[0][BLOCK..]) > loudest(&want[0][..BLOCK]) + 0.05, "the jump is heard");
     assert_eq!(differs(&want, &got), None);
 }
+
+/// Nor has one that is frozen: its render plays, but nothing goes into it. Without delay compensation the track is late
+/// and the render isn't.
+#[test]
+fn a_curve_of_a_folder_acts_on_the_same_sound_when_a_return_in_it_that_gets_nothing_is_frozen() {
+    let mut m = in_a_folder();
+    let vox = &mut m.session.track_mut(m.vox).unwrap().mixer;
+    // A monitored track has the return play live.
+    vox.input_monitor = false;
+    vox.sends[0].as_mut().unwrap().mute = true;
+    vox.inserts[0] = Some(delay(LATE));
+    for compensated in [true, false] {
+        m.session.edit.delay_compensation = compensated;
+        let mut frozen = m.session.clone();
+        super::freeze::freeze(&mut frozen, m.aux);
+        let [want, got] = [&m.session, &frozen].map(|s| render_range(s, Range::new(0, LEN as i64), BLOCK));
+        assert!(want[0][JUMP + LATE] > want[0][JUMP - 1] + 0.05, "the jump is heard");
+        assert_eq!(differs(&want, &got), None, "compensated: {compensated}");
+    }
+}

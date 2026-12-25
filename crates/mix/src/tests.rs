@@ -7112,6 +7112,43 @@ fn side_surrounds_weigh_more_in_loudness_and_rear_and_height_speakers_do_not() {
     assert_eq!(loudness_weight(Speaker::Ls), 1.41, "5.1's surrounds sit at 110 degrees");
 }
 
+/// What feeds a frozen return is in its render: a plugin there that drops out later isn't missing from the mix. One
+/// that is heard on its own way too is.
+#[test]
+fn a_plugin_that_only_feeds_a_frozen_return_is_not_missed() {
+    let mut s = synth_session(-6.0);
+    let synth = s.tracks[0].id;
+    s.track_mut(synth).unwrap().instrument = Some(Insert::new("clap:test.nan"));
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    s.track_mut(synth).unwrap().mixer.output = Route::Bus(bus);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    let failed = |s: &Session| {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.adopt(nan(synth, INSTRUMENT_SLOT, 2));
+        render_block(&mut eng, s, 0);
+        render_block(&mut eng, s, 512);
+        eng.failed_plugins(s, None, Range::new(0, 1024))
+    };
+    let missed = [(synth, INSTRUMENT_SLOT)];
+    assert_eq!(failed(&s), missed, "the return plays live");
+    let audio = SourceId(1_000);
+    s.pool.insert(
+        audio,
+        std::sync::Arc::new(soundcraft_model::SourceAudio::new(craft_audio::AudioBuffer {
+            sample_rate: 48_000,
+            channels: vec![vec![0.25; 4_096]; 2],
+        })),
+    );
+    freeze::set_frozen_source(&mut s, aux, Some(audio));
+    assert_eq!(failed(&s), [], "its render has the synth");
+    s.track_mut(synth).unwrap().mixer.output = Route::Main;
+    s.track_mut(synth).unwrap().mixer.sends[0] =
+        Some(soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Bus(bus)) });
+    assert_eq!(failed(&s), missed, "it plays into the main mix itself");
+}
+
 /// A hosted gain that glides to a new value. Its state is the value it was last given. With `relayed`
 /// a new value only reaches the sound through the main thread.
 struct Glider {
@@ -7225,6 +7262,40 @@ fn a_bounce_that_starts_at_a_jump_starts_with_the_new_value() {
     assert!((first - last).abs() < last.abs() * 1e-2, "starts at {first}, stays at {last}");
 }
 
+/// A freeze starts the same wherever playback left a knob, as a bounce does: also with the knob on a track that
+/// feeds the frozen one.
+#[test]
+fn a_freeze_starts_the_same_wherever_playback_left_a_knob() {
+    const ID: &str = "clap:test.freeze-glider";
+    instances::register_test_plugin(ID, || {
+        Box::new(Glider { inner: soundcraft_dsp::create("gain").unwrap(), relayed: false, given: 1.0, target: 1.0, now: 1.0 })
+    });
+    for on_feeder in [false, true] {
+        let [there, high] = [0.35f32, 0.9].map(|knob| {
+            let (mut s, t) = session_with_dc(0.5, 24_000);
+            let mut ins = Insert::new(ID);
+            ins.set_state_bytes(&knob.to_le_bytes());
+            ins.params.insert("gain".into(), 0.35);
+            s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+            let frozen = if on_feeder {
+                let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+                s.track_mut(t).unwrap().mixer.output = Route::Bus(bus);
+                let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+                s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+                aux
+            } else {
+                t
+            };
+            crate::FreezeRender::new(&s, frozen).unwrap().step(|| true).unwrap().unwrap()
+        });
+        let peak = there[0].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(peak > 0.05, "it plays: {peak}");
+        let apart = there[0].iter().zip(&high[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(apart < peak * 1e-3, "on a feeder {on_feeder}: {apart} apart at a peak of {peak}");
+    }
+    instances::unregister_test_plugin(ID);
+}
+
 /// A hosted plugin that takes a knob change only on the thread that made it, as plugins do that
 /// pass one they get on another thread on to a message loop. Its level is the knob, and as an
 /// instrument also the last controller. Its latency shows once it ran, so a bounce starts it over.
@@ -7310,6 +7381,37 @@ fn a_bounce_moves_hosted_knobs_however_many_tracks_there_are() {
     let (mut s, t) = plain();
     s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().params.insert(knob.into(), 0.25);
     assert_ne!(bounce_with_more_tracks(s)[0][4000], untouched[0][4000], "the stored knob is heard");
+}
+
+/// Freezing is an offline render too, also of a return that many tracks play into.
+#[test]
+fn a_freeze_moves_hosted_knobs_however_many_tracks_there_are() {
+    const ID: &str = "clap:test.knobs-frozen";
+    instances::register_test_plugin(ID, || {
+        let inner = soundcraft_dsp::create("gain").unwrap();
+        Box::new(KnobsOnMainThread { inner, made_on: std::thread::current().id(), level: 1.0, next: 1.0, ran: false, latency: 0 })
+    });
+    let knob = soundcraft_dsp::create("gain").unwrap().info().params[0].id;
+    let (mut s, t) = session_with_dc(0.5, 4096);
+    let bus = s.add_bus("Group", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: 0, param: knob.into() });
+    lane.set_point(0, 1.0);
+    lane.set_point(4095, 0.0);
+    let track = s.track_mut(t).unwrap();
+    track.mixer.inserts[0] = Some(Insert::new(ID));
+    track.mixer.output = Route::Bus(bus);
+    track.automation.push(lane);
+    let freeze = |s: &Session| freeze::FreezeRender::new(s, aux).unwrap().step(|| true).unwrap().unwrap();
+    let alone = freeze(&s);
+    assert_ne!(alone[0][100], alone[0][4000], "the lane is heard");
+    for _ in 0..7 {
+        let more = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(more).unwrap().mixer.output = Route::Bus(bus);
+    }
+    assert!(freeze(&s) == alone, "seven empty tracks change nothing");
+    instances::unregister_test_plugin(ID);
 }
 
 #[test]

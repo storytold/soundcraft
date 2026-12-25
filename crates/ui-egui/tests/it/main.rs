@@ -40,6 +40,7 @@ mod focused_control_keys;
 mod focused_dialog_buttons;
 mod folder_block;
 mod frame_time_option;
+mod freeze;
 mod group_dialog;
 mod groups_list_actions;
 mod header_meters;

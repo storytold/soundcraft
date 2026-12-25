@@ -908,6 +908,13 @@ impl Player {
         self.side().changed_states()
     }
 
+    /// The plugins on frozen tracks that someone may have changed and that nobody can change any
+    /// more, each once: read their state now. They stay [`Player::touched`]: what was
+    /// started in them, like a preset that loads for a while, may still come.
+    pub fn take_settled(&self) -> Vec<(TrackId, usize)> {
+        self.side().take_settled()
+    }
+
     /// Reads the state of the plugins in `slots`.
     pub fn capture_states_of(&self, slots: &[(TrackId, usize)]) -> PluginStates {
         self.side().capture_states_of(slots)
@@ -916,6 +923,24 @@ impl Player {
     /// As [`Player::capture_states_of`], also naming the slots whose live instance failed to give its state.
     pub fn capture_states_of_checked(&self, slots: &[(TrackId, usize)]) -> (PluginStates, Vec<(TrackId, usize)>) {
         self.side().capture_states_of_checked(slots)
+    }
+
+    /// Whether someone may have changed what this slot's instance holds, in its editor or from a
+    /// MIDI input. A state it gives otherwise is the one it loaded, maybe written differently.
+    pub fn touched(&self, track: TrackId, slot: usize) -> bool {
+        self.side().touched.contains(&(track, slot))
+    }
+
+    /// The states plugins on frozen tracks had just before they were first touched, and right after
+    /// their window opened, each once.
+    pub fn take_untouched_states(&self) -> PluginStates {
+        self.side().take_untouched()
+    }
+
+    /// Call when the session has just taken every plugin's state but the `unread` ones, to freeze
+    /// what `tracks` play: their editors that are closed no longer count for [`Player::touched`].
+    pub fn forget_touched(&self, tracks: &[TrackId], unread: &[(TrackId, usize)]) {
+        self.side().forget_touched(tracks, unread);
     }
 
     /// Per-UI-frame housekeeping: drops retired instances and services hosted plugins and their

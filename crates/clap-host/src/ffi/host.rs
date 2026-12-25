@@ -70,6 +70,12 @@ fn packed(width: u32, height: u32) -> u64 {
 }
 
 impl HostState {
+    /// As if no block had run yet, and nothing had been reported in it.
+    pub fn forget_start(&self) {
+        self.edits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.blocks.store(0, Ordering::Release);
+    }
+
     /// An embedded editor's `request_resize` to `width`×`height`, for the next `idle`.
     pub(super) fn request_resize(&self, width: u32, height: u32) {
         if width > 0 && height > 0 {

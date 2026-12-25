@@ -353,6 +353,30 @@ impl SoundApp {
         result
     }
 
+    /// A freeze from a script or an agent, while the window renders another: it would read the
+    /// plugins' states, which the running one no longer compares with.
+    fn refuse_second_freeze(&mut self, id: &str) -> Result<(), String> {
+        if id != "track.freeze" || self.freeze.is_none() || self.freeze_storing {
+            return Ok(());
+        }
+        let refused = crate::localization::text("Finish or cancel the freeze first").to_string();
+        self.ui.say(refused.clone());
+        Err(refused)
+    }
+
+    /// Before a freeze: `params` with the value it sets, and the plugins' states taken.
+    fn ready_to_freeze(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        if id != "track.freeze" || self.freeze_storing {
+            return Ok(params);
+        }
+        let params = soundcraft_engine::freeze::with_value(&self.engine, params);
+        if let Err(e) = self.capture_plugin_states_to_freeze(&params) {
+            self.ui.say(e.clone());
+            return Err(e);
+        }
+        Ok(params)
+    }
+
     /// Stores the live state of the plugins the command `id` copies, replaces, removes or makes again: a copy is made
     /// from the stored state, and Undo brings a plugin back with it. Refuses a width change whose plugins' state can't
     /// be read or stored, as those made for the new width would go back to older settings.
@@ -391,6 +415,7 @@ impl SoundApp {
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
         }
+        self.refuse_second_freeze(id)?;
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             if id == "ui.set" && r.is_ok() && params.get("status").is_some() {
                 self.document_command_status = None;
@@ -424,7 +449,7 @@ impl SoundApp {
         } else {
             self.store_taken_plugin_states(id, &params)?;
         }
-        let mut params = params;
+        let mut params = self.ready_to_freeze(id, params)?;
         if id == "view.zoom_toggle" {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
         }

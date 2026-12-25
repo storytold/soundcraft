@@ -824,6 +824,8 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
     for (label, cmd) in items {
         let label = if cmd == "track.make_inactive" {
             crate::menus::track_activation_label(app.engine.session(), selection.iter().copied().map(TrackId))
+        } else if cmd == "track.freeze" && soundcraft_engine::freeze::with_value(&app.engine, json!({"tracks": selection}))["value"] == false {
+            "Unfreeze"
         } else {
             label
         };
@@ -833,6 +835,8 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
                 app.dialogs.open_rename_track(id, &name);
                 app.dialogs.return_focus_to(opener);
+            } else if cmd == "track.freeze" {
+                crate::freeze::start(app, json!({"tracks": selection}));
             } else if cmd == "track.group" {
                 // The "…" promises a dialog, as Cmd+G opens: the group is made only on its OK.
                 let tracks: Vec<TrackId> = selection.iter().copied().map(TrackId).collect();

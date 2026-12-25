@@ -1794,33 +1794,37 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
     let (linked, skipped) = match slot {
         PluginSlot::Insert(i) => {
             let mut edits = if changed { vec![(t, pi.id.to_string(), v)] } else { Vec::new() };
-            let linked = link_plugin_controls(e.session_mut(), t, i, &plugin, &[(pi.id.to_string(), v)], None, &mut edits);
+            let (mut linked, skipped) = linked_plugin_tracks(e.session(), t, i, &plugin);
+            if e.keeps_freeze_of(t, i) {
+                // The plugin reported the value by itself. It must not reach a track a freeze holds
+                // the sound of, which it would unfreeze.
+                let held = crate::freeze::held(e.session(), |t| t.frozen);
+                linked.retain(|t| !held.contains(t));
+            }
+            link_plugin_controls(e.session_mut(), &linked, i, &[(pi.id.to_string(), v)], None, &mut edits);
             for (id, k, v) in edits {
                 e.stage_insert_edit(id, i, k, v);
             }
-            linked
+            (linked, skipped)
         }
         PluginSlot::Instrument => (Vec::new(), 0),
     };
     Ok(json!({"value": v, "param": pi.id, "id": pi.id, "name": pi.name, "linked": linked, "skipped": skipped}))
 }
 
-/// Linked plugin controls: siblings holding the same plugin in the same slot take the same values,
-/// by parameter id. An empty slot or a different plugin there is skipped. Returns how many
-/// siblings were linked and how many skipped. The siblings' values are set here, in this one
-/// command, so they share its undo step and nothing re-propagates from them. Each sibling value
-/// that changes is pushed to `edits`, for the in-place edit log.
+/// Linked plugin controls: the siblings in `linked` ([`linked_plugin_tracks`]) take the same values,
+/// by parameter id. Their values are set here, in this one command, so they share its undo step and
+/// nothing re-propagates from them. Each sibling value that changes is pushed to `edits`, for the
+/// in-place edit log.
 fn link_plugin_controls(
     s: &mut Session,
-    t: TrackId,
+    linked: &[TrackId],
     slot: usize,
-    plugin: &str,
     values: &[(String, f32)],
     preset: Option<&str>,
     edits: &mut Vec<(TrackId, String, f32)>,
-) -> (Vec<TrackId>, usize) {
-    let (linked, skipped) = linked_plugin_tracks(s, t, slot, plugin);
-    for &id in &linked {
+) {
+    for &id in linked {
         if let Some(i) = s.track_mut(id).and_then(|tr| tr.mixer.inserts.get_mut(slot)).and_then(Option::as_mut) {
             for (k, v) in values {
                 if i.params.insert(k.clone(), *v) != Some(*v) {
@@ -1832,7 +1836,6 @@ fn link_plugin_controls(
             }
         }
     }
-    (linked, skipped)
 }
 
 /// The tracks whose insert follows the controls of `plugin` in `slot` of `t`, and how many linked ones hold another.
@@ -1884,7 +1887,9 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
             let linked = if set.is_empty() {
                 (Vec::new(), 0)
             } else {
-                link_plugin_controls(e.session_mut(), t, i, &plugin, &set, preset.as_deref(), &mut edits)
+                let (linked, skipped) = linked_plugin_tracks(e.session(), t, i, &plugin);
+                link_plugin_controls(e.session_mut(), &linked, i, &set, preset.as_deref(), &mut edits);
+                (linked, skipped)
             };
             for (id, k, v) in edits {
                 e.stage_insert_edit(id, i, k, v);

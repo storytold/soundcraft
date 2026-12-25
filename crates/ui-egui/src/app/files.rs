@@ -64,7 +64,10 @@ impl SoundApp {
     pub(crate) fn autosave(&mut self) {
         let Some(dir) = self.autosave_dir.clone() else { return };
         let last = *self.last_autosave.get_or_insert_with(std::time::Instant::now);
-        if last.elapsed().as_secs() < 120 || !self.has_unsaved_changes() || self.engine.transport.recording {
+        // A freeze under way renders the settings read when it began, and is refused when they change: they
+        // are read once it is over. What else changes is still saved within a second ([`Self::autosave_changes`]).
+        let busy = self.engine.transport.recording || self.freeze.is_some();
+        if last.elapsed().as_secs() < 120 || !self.has_unsaved_changes() || busy {
             return;
         }
         self.last_autosave = Some(std::time::Instant::now());

@@ -10,6 +10,7 @@
 //! Parts are only an offer: what doesn't fit, or isn't there, `sync` makes as before.
 
 use super::clips::{ClipFx, clip_fx_modules};
+use super::freeze;
 use super::instances::{INSTRUMENT_SLOT, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::routing::{processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
@@ -55,6 +56,9 @@ pub struct Parts {
     /// Once placed (the flag): the ones they replaced.
     send_lines: Vec<(TrackId, Vec<DelayLine>, bool)>,
     larger: Option<Larger>,
+    /// What each frozen track hears, see [`freeze::feeds`].
+    frozen_feeds: Vec<(TrackId, Vec<TrackId>)>,
+    old_feeds: Vec<Vec<TrackId>>,
     old_strips: Vec<Strip>,
     old_meters: Vec<StripMeter>,
     old_busses: Vec<BusBuf>,
@@ -217,6 +221,14 @@ impl Offered {
 
     pub(crate) fn hand_back_name(&mut self, name: String) {
         keep(&mut self.offers, name, |p| &mut p.old_names);
+    }
+
+    pub(crate) fn frozen_feeds(&mut self, t: TrackId) -> Option<Vec<TrackId>> {
+        self.take(|p| &mut p.frozen_feeds, |(track, _)| *track == t).map(|(_, feeds)| feeds)
+    }
+
+    pub(crate) fn hand_back_feeds(&mut self, feeds: Vec<TrackId>) {
+        keep(&mut self.offers, feeds, |p| &mut p.old_feeds);
     }
 
     pub(crate) fn hand_back_strip(&mut self, strip: Strip) {
@@ -382,13 +394,16 @@ impl PartsMaker {
         let fresh = PartsMaker::default();
         let had = if same_engine { self } else { &fresh };
         let mut now = PartsMaker { sample_rate, key, room: had.room, ..Default::default() };
-        let (mut strips, mut slots, mut widths) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut strips, mut slots, mut widths, mut frozen_feeds) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut new_clip_fx, mut send_lines) = (Vec::new(), Vec::new());
         let main_ch = main_channels(s);
         let lfe = super::lfe_lowpass_hz(s) > 0.0;
         for t in &s.tracks {
             let ch = strip_channels(t, main_ch);
             now.tracks.insert(t.id, ch);
+            if freeze::frozen_audio(s, t, ch).is_some() {
+                frozen_feeds.push((t.id, freeze::feeds(s, t.id)));
+            }
             let had_ch = had.tracks.get(&t.id);
             if had_ch.is_some_and(|had| *had != ch) {
                 let mut room = Strip::new();
@@ -466,6 +481,9 @@ impl PartsMaker {
             clip_fx_placed: false,
             send_lines,
             larger,
+            frozen_feeds,
+            // Also the empty ones of the other tracks.
+            old_feeds: Vec::with_capacity(now.tracks.len()),
             old_strips: Vec::with_capacity(had.tracks.len()),
             old_meters: Vec::with_capacity(had.tracks.len()),
             old_busses: Vec::with_capacity(had.busses.len()),

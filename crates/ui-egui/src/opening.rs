@@ -920,6 +920,58 @@ mod tests {
         assert_eq!(app.dialogs.open_name(), Some("save_changes"));
     }
 
+    /// The plugin on a frozen track is read when its window closes, in case something changed there. One that gives no
+    /// settings is asked about only when it said that something did.
+    #[test]
+    fn a_look_at_a_frozen_plugin_that_gives_no_settings_is_not_asked_about() {
+        struct Window {
+            open: bool,
+            changed: bool,
+        }
+        impl soundcraft_dsp::PluginEditor for Window {
+            fn open(&mut self) -> Result<(), String> {
+                self.open = true;
+                Ok(())
+            }
+            fn close(&mut self) {
+                self.open = false;
+            }
+            fn is_open(&self) -> bool {
+                self.open
+            }
+            fn idle(&mut self) -> Vec<(String, f32)> {
+                Vec::new()
+            }
+            fn state_changed(&mut self) -> bool {
+                self.open && std::mem::take(&mut self.changed)
+            }
+        }
+        let saved = Saved::new("looked-at");
+        for changed in [false, true] {
+            let mut e = soundcraft_engine::demo::demo_engine();
+            e.execute("track.freeze", &json!({"tracks": ["Kick"], "value": true})).unwrap();
+            e.execute("session.save", &json!({"path": saved.0.join("Mine.scraft"), "replace": true})).unwrap();
+            let kick = e.session().track_by_name("Kick").unwrap().id;
+            let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+            player.set_state_reader(kick, 0, Box::new(|| None));
+            player.set_editor(kick, 0, Box::new(Window { open: false, changed }));
+            let mut app = SoundApp::new(e, Some(player), Services::default());
+            let poll = |app: &mut SoundApp| {
+                app.editor_poll_due = true;
+                app.apply_editor_edits();
+            };
+            app.player().unwrap().open_editor(kick, 0).unwrap();
+            poll(&mut app);
+            app.player().unwrap().close_editor(kick, 0);
+            (0..8).for_each(|_| poll(&mut app));
+            assert!(!app.engine.is_dirty() && app.engine.session().track(kick).unwrap().frozen);
+            let tx = start(&mut app, &saved.song());
+            tx.send(saved.read()).unwrap();
+            step(&mut app);
+            assert_eq!(app.dialogs.open_name(), changed.then_some("save_changes"));
+        }
+    }
+
     /// The edit is in the session as the instrument's parameters, or a save took what it could: no question follows.
     #[test]
     fn a_plugin_edit_the_session_holds_in_its_parameters_or_a_save_took_is_not_asked_about() {

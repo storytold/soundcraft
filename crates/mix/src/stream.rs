@@ -986,11 +986,9 @@ pub fn read_failures_since(s: &soundcraft_model::Session, range: soundcraft_time
 fn sources_in(s: &soundcraft_model::Session, range: Option<soundcraft_time::Range>) -> std::collections::BTreeSet<soundcraft_model::SourceId> {
     s.tracks
         .iter()
-        .flat_map(|t| t.clips())
-        .filter(|c| range.is_none_or(|r| c.range().overlaps(&r)))
-        .filter_map(|c| match c.content {
-            soundcraft_model::ClipContent::Audio { source, .. } => Some(source),
-            _ => None,
+        .flat_map(|t| {
+            let clips = t.clips().iter().filter(|c| range.is_none_or(|r| c.range().overlaps(&r)));
+            clips.filter_map(soundcraft_model::Clip::source).chain(crate::frozen_source(s, t))
         })
         .collect()
 }
@@ -1058,6 +1056,13 @@ pub fn cue_streams(s: &soundcraft_model::Session, positions: &[soundcraft_time::
         let mut near: Vec<(usize, bool, Arc<StreamedAudio>, u64)> = Vec::new();
         for (n, &pos) in positions.iter().enumerate() {
             for t in &s.tracks {
+                // A frozen track plays its render from the start of the timeline, and none of its clips.
+                if let Some(st) = crate::frozen_source(s, t).and_then(|id| s.pool.get(id)).filter(|a| is_stub(a)).and_then(|a| find(&streams, a)) {
+                    near.push((n, false, st, pos.max(0) as u64));
+                    if !t.mixer.record_arm && !t.mixer.input_monitor {
+                        continue;
+                    }
+                }
                 for c in t.clips() {
                     let soundcraft_model::ClipContent::Audio { source, offset } = c.content else { continue };
                     if pos >= c.end() || c.start > pos.saturating_add((AHEAD * STREAM_BLOCK as u64) as i64) {
@@ -1423,13 +1428,19 @@ fn render_round() -> u64 {
 /// audio thread for a clip that starts within a block after the one being rendered.
 pub(crate) fn hint_upcoming(s: &soundcraft_model::Session, clip: &soundcraft_model::Clip) {
     let soundcraft_model::ClipContent::Audio { source, offset } = clip.content else { return };
-    let Some(audio) = s.pool.get(source).filter(|a| is_stub(a)) else { return };
-    if !crate::on_audio_thread() {
+    if let Some(audio) = s.pool.get(source) {
+        hint_audio(audio, offset);
+    }
+}
+
+/// Lets the worker read `audio` from `frame` on, which may play soon. Does nothing off the audio thread.
+pub(crate) fn hint_audio(audio: &std::sync::Arc<SourceAudio>, frame: i64) {
+    if !is_stub(audio) || !crate::on_audio_thread() {
         return;
     }
     let Ok(streams) = STREAMS.try_read() else { return };
     if let Some((_, st)) = streams.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), &**audio) && w.strong_count() > 0) {
-        st.hint(u64::try_from(offset).unwrap_or(0), false);
+        st.hint(u64::try_from(frame).unwrap_or(0), false);
     }
 }
 
@@ -1516,12 +1527,16 @@ mod tests {
         path
     }
 
+    /// How long a test waits for the others to leave the stream registry alone.
+    const BUSY_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
     /// Runs `f` as the audio thread until a run sees no stream registry miss: another test that
     /// drops a source makes the worker change the registry, and the audio thread then plays
     /// silence on purpose ([`a_busy_registry_plays_silence_that_is_counted`]).
     fn on_audio_thread<T: Send + 'static>(f: impl Fn() -> T + Send + Sync + 'static) -> T {
         let f = Arc::new(f);
-        for _ in 0..50 {
+        let started = std::time::Instant::now();
+        while started.elapsed() < BUSY_LIMIT {
             let before = registry_misses();
             let g = Arc::clone(&f);
             let out = std::thread::spawn(move || {
@@ -1533,6 +1548,7 @@ mod tests {
             if registry_misses() == before {
                 return out;
             }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         panic!("the stream registry stayed busy");
     }
@@ -2495,6 +2511,58 @@ mod tests {
         (block * STREAM_BLOCK as u64) as i64
     }
 
+    /// A soloed track makes a frozen return play live. When the solo ends, the return's delays are
+    /// filled from its render, which can be further back than the block before the playhead.
+    #[test]
+    fn a_frozen_return_keeps_what_its_delays_need_while_it_plays_live() {
+        struct Late(Box<dyn soundcraft_dsp::Plugin>);
+        impl soundcraft_dsp::Plugin for Late {
+            fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+                self.0.info()
+            }
+            fn prepare(&mut self, sr: f32, block: usize, ch: usize) {
+                self.0.prepare(sr, block, ch);
+            }
+            fn reset(&mut self) {
+                self.0.reset();
+            }
+            fn set_param(&mut self, id: &str, v: f32) -> bool {
+                self.0.set_param(id, v)
+            }
+            fn param(&self, id: &str) -> Option<f32> {
+                self.0.param(id)
+            }
+            fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+                self.0.process(io, frames);
+            }
+            fn latency(&self) -> usize {
+                3 * STREAM_BLOCK
+            }
+        }
+        let dir = Scratch::new("frozen-return");
+        let (mut s, st) = shared_source(&dir, 60);
+        let vox = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let verb = s.add_track(TrackKind::Aux, ChannelFormat::Mono, None);
+        let slot = s.track_mut(vox).unwrap();
+        slot.mixer.inserts[0] = Some(soundcraft_model::Insert::new("clap:test.late"));
+        slot.mixer.solo = true;
+        crate::set_frozen_source(&mut s, verb, Some(SourceId(7)));
+        let _paused = lock(&st.gate);
+        on_audio_thread(move || {
+            let mut eng = crate::MixEngine::new(48_000.0, 512);
+            eng.set_external_instances(true);
+            let mut gain = soundcraft_dsp::create("gain").unwrap();
+            gain.prepare(48_000.0, 512, 1);
+            eng.adopt(vec![crate::PreparedInstance { track: vox, slot: 0, id: "clap:test.late".into(), ch: 1, plugin: Box::new(Late(gain)) }]);
+            let mut out = vec![vec![0.0f32; 512]; 2];
+            for n in 0..3 {
+                eng.render(&s, block_offset(50) + 512 * n, 512, &mut out);
+            }
+        });
+        let want = st.wanted();
+        assert!((47..=51).all(|b| want.contains(&b)), "{want:?}");
+    }
+
     /// Clips of one source playing in the same block each keep their read-ahead: one clip's
     /// hint does not push another's out. The clips are further apart than one clip's read-ahead,
     /// so each block wanted comes from its own clip's hint.
@@ -2607,17 +2675,19 @@ mod tests {
         let mut s = Session::default();
         s.pool.insert(SourceId(7), Arc::clone(&stub));
         one_clip_tracks(&mut s, &[(2_000, 4 * STREAM_BLOCK as i64)]);
-        // A hint is skipped while another test's dropped source has the registry locked; the
-        // blocks before the clip each hint again, as playback renders them.
+        // A hint is skipped while another test has the registry locked, which can take long on a
+        // busy computer; the blocks before the clip each hint again, as playback renders them.
         let hinted = Arc::clone(&st);
         on_audio_thread(move || {
             let mut eng = crate::MixEngine::new(48_000.0, 512);
             let mut out = vec![vec![0.0; 512]; 2];
-            for pos in (0..1_536).step_by(512).cycle().take(300) {
+            let started = std::time::Instant::now();
+            for pos in (0..1_536).step_by(512).cycle().take_while(|_| started.elapsed() < BUSY_LIMIT) {
                 eng.render(&s, pos, 512, &mut out);
                 if hinted.wanted().contains(&4) {
                     break;
                 }
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
         });
         assert!(st.wanted().contains(&4), "{:?}", st.wanted());

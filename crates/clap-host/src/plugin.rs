@@ -287,6 +287,10 @@ impl Plugin for ClapPlugin {
         self.info
     }
 
+    fn forget_start(&mut self) {
+        self.inst.link().host().forget_start();
+    }
+
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize) {
         let _activity = note(crate::FORMAT, self.info.name, Action::SetUp);
         self.prepared = Some((sample_rate, max_block, channels));
