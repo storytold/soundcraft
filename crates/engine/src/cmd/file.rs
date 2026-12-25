@@ -731,7 +731,7 @@ fn bounce_range(e: &Engine, id: &str, p: &Value) -> Result<soundcraft_time::Rang
         return Ok(r);
     }
     let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
-    let end = e.session().content_end().max(1);
+    let end = crate::io::sounding_end(e.session()).max(1);
     if !given("start") || given("end") || given("length") {
         return Ok(soundcraft_time::Range::new(0, end));
     }

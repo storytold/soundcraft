@@ -81,7 +81,10 @@ that received nothing gets no clip. The clip covers the pass, the punch range, o
 stopped before its end (Stop, or Record pressed again) replaces only up to the stop: the notes after
 it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
-from the start of the range.
+from the start of the range. An earlier note that still sounds where the take begins ends there,
+unless its clip is locked. No note is deleted for this, and none is stored shorter than one tick.
+So when the track's Real-Time Properties lengthen its notes, one that starts right before the take
+can still sound a moment into it: at most 9 ticks (960 make a quarter note), at 1000 % duration.
 One **Undo** removes the take.
 
 Each event goes where the player heard the music when it arrived. The audio engine renders ahead of

@@ -149,12 +149,13 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
     }
     for t in chosen {
         let mut seq = soundcraft_midi::Sequence::default();
+        let mut notes = Vec::new();
         let mut end = 0;
         // A muted clip isn't heard, so it isn't in the file, as in the score export.
         for c in t.clips().iter().filter(|c| !c.muted) {
             if let ClipContent::Midi { sequence } = &c.content {
                 let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
-                // Only what plays: notes starting inside the clip (cut at its end), and the
+                // Only what plays: notes starting inside the clip (which ring on after it), and the
                 // controllers and SysEx inside it.
                 let clip_end = s.tempo.samples_to_ticks(c.end(), s.sample_rate);
                 for event in sequence.sysex.iter().filter(|event| event.tick.saturating_add(base) < clip_end) {
@@ -162,11 +163,13 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
                     event.tick = event.tick.saturating_add(base);
                     seq.sysex.push(event);
                 }
+                let last = crate::io::last_ring_tick(s, c);
                 for n in sequence.notes.iter().filter(|n| n.start.saturating_add(base) < clip_end) {
                     let mut n = *n;
                     n.start = n.start.saturating_add(base);
-                    n.length = n.length.min(clip_end - n.start).max(1);
-                    seq.notes.push(n);
+                    // No longer than the time between two events of a MIDI file can be.
+                    n.length = n.length.min(last.saturating_sub(n.start)).clamp(1, 0x0FFF_FFFF);
+                    notes.push(crate::edit::ClipNote { note: n, clip: c.id, clip_end, muted: c.muted });
                 }
                 for ev in sequence.ctrls.iter().filter(|ev| ev.tick.saturating_add(base) < clip_end) {
                     let mut ev = *ev;
@@ -176,6 +179,8 @@ pub fn export_midi(e: &Engine, only: Option<&[TrackId]>) -> Result<Vec<u8>> {
                 end = end.max(clip_end);
             }
         }
+        crate::edit::end_overlong_notes(&mut notes);
+        seq.notes = notes.into_iter().map(|n| n.note).collect();
         release_sustain(&mut seq.ctrls, end);
         seq.sort();
         smf.tracks.push(soundcraft_midi::SmfTrack { name: t.name.clone(), sequence: seq });

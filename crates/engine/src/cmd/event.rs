@@ -415,6 +415,7 @@ fn cut_time(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids: Vec<_> = s.tracks.iter().map(|t| t.id).collect();
     for t in ids {
         on_every_playlist(s, t, |s| {
+            crate::edit::end_held_notes(s, t, r.start, false);
             crate::edit::clear_all_range(s, t, r, false);
             crate::edit::shift_from(s, t, r.end, -r.len());
         });

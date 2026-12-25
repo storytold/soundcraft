@@ -2,7 +2,7 @@ use super::automation::{FaderEnd, Level, apply_gain, fader_ramp, transport_at, t
 use super::clips::{ClipFx, clip_fx_params, render_clip, within_lookahead};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
-use super::midi::{chase_controllers, schedule_notes};
+use super::midi::{ClipNotes, chase_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
 use super::parts::Offered;
 use super::routing::active_vca;
@@ -180,9 +180,8 @@ pub(crate) struct Strip {
     pub(crate) instrument: Option<PluginSlot>,
     /// The pool audio handed to the instrument with `set_sample` (sample-playing instruments).
     pub(crate) sample: Option<Arc<SourceAudio>>,
-    /// MIDI notes currently sounding on the instrument (pitch), for note-offs at stops/seek. Room
-    /// for [`HELD_NOTES`] from the start, so the audio thread never grows it.
-    pub(crate) held: Vec<u8>,
+    /// MIDI notes currently sounding on the instrument (pitch), for note-offs at stops/seek.
+    pub(crate) held: ClipNotes,
     /// Notes held by live MIDI input.
     pub(crate) live: LiveNotes,
     /// The instrument's next block starts somewhere new: send it the controllers in effect there.
@@ -229,9 +228,6 @@ pub(crate) struct Strip {
     pub(crate) lfe: super::lfe::LfeFeeds,
     pub(crate) failures: PluginFailures,
 }
-
-/// Most clip notes a strip keeps track of for their note-offs.
-pub(crate) const HELD_NOTES: usize = 128;
 
 /// Most latency delay compensation handles: 2^20 samples, about 22 s at 48 kHz. A strip reports
 /// at most this, whatever its plugins claim, so a bogus value can't stall offline renders.
@@ -412,7 +408,7 @@ impl Strip {
             plugins: Vec::new(),
             instrument: None,
             sample: None,
-            held: Vec::with_capacity(HELD_NOTES),
+            held: ClipNotes::new(),
             live: LiveNotes::default(),
             chase: true,
             restore_controllers: false,
@@ -455,7 +451,8 @@ impl Strip {
         let lines = [&self.align, &self.align_pre, &self.out_extra].map(|d| &d.bufs);
         let planar = [&self.buf, &self.pre, &self.clipbuf, &self.outbuf].into_iter().chain(lines);
         let slots = self.plugins.iter().flatten().chain(&self.instrument);
-        let mut out = vec![place(&self.scratch), place(&self.held), place(&self.plugins)];
+        let mut out = vec![place(&self.scratch), place(&self.plugins)];
+        out.extend(self.held.places());
         out.extend(planar.flat_map(|b| std::iter::once(place(b)).chain(b.iter().map(place))));
         out.extend(slots.flat_map(|p| [place(&p.applied), place(&p.lanes), place(&p.holds)]));
         out
@@ -751,11 +748,12 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             // Stopped: the clips are silent, only live MIDI input plays. Playback that ran to its
             // end left the clips' notes without their note-offs: end them here, except a pitch a
             // live key still holds.
-            for note in strip.held.drain(..) {
+            for &note in strip.held.pitches() {
                 if !strip.live.holds(note) {
                     inst.plugin.note_off(0, note);
                 }
             }
+            strip.held.clear();
             // The clips' sustain pedal goes up too (its own pedal-up will not be played), or the
             // instrument would hold those notes for good. Live input keeps its pedal in
             // `strip.live`, not on the instrument, so keys held live are not released by this.
@@ -765,7 +763,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
                 inst.plugin.midi(0, [0xB0, 64, 0]);
             }
         }
-        strip.live.set_clip_notes(&strip.held);
+        strip.live.set_clip_notes(strip.held.pitches());
         if midi_thru(t) {
             strip.live.play(t, inst.plugin.as_mut(), live.midi, live.ports, frames);
         } else if strip.live.touched() && strip.live.release(inst.plugin.as_mut()) {

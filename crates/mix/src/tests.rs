@@ -1174,6 +1174,40 @@ fn a_program_change_in_an_overlapping_clip_reaches_the_instrument_before_the_not
     assert!(index_of(&heard, "midi C0 24") < index_of(&heard, "on 60"), "{heard:?}");
 }
 
+#[test]
+fn a_note_ringing_past_its_clip_ends_before_the_controllers_and_notes_of_the_same_sample() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
+    let note = |pitch, start, length| Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length };
+    // The first clip is over at sample 12 000. Its note ends at tick 960, or a note of its pitch ends it there.
+    for length in [960, 1920] {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.order"));
+        let ringing = Sequence { notes: vec![note(60, 0, length)], ..Sequence::default() };
+        let mut next = Sequence { notes: vec![note(60, 480, 240), note(64, 480, 240)], ..Sequence::default() };
+        for (kind, value) in [(CtrlKind::Program, 24), (CtrlKind::Cc(64), 127)] {
+            next.ctrls.push(CtrlEvent { tick: 480, channel: 0, kind, value });
+        }
+        for (start, len, seq) in [(0, 12_000, ringing), (12_000, 48_000, next)] {
+            let cid = s.new_clip_id();
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", start, len, seq));
+        }
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let order = Order { inner: soundcraft_dsp::create("gain").unwrap(), seen: Arc::clone(&seen) };
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.order".into(), ch: 2, plugin: Box::new(order) }]);
+        // Tick 960 of the session is sample 24 000, 192 samples into this block.
+        render_block(&mut eng, &s, 23_808);
+        let heard: Vec<String> = seen.lock().unwrap().iter().filter(|(offset, _)| *offset == 192).map(|(_, what)| what.clone()).collect();
+        let off = index_of(&heard, "off 60");
+        for ctrl in ["midi C0 24", "midi B0 64"] {
+            let ctrl = index_of(&heard, ctrl);
+            assert!(off < ctrl && ctrl < index_of(&heard, "on 60") && ctrl < index_of(&heard, "on 64"), "{length}: {heard:?}");
+        }
+    }
+}
+
 /// An instrument replaced while a clip note sounds (moved or copied in, say) is struck with it.
 #[test]
 fn a_replaced_instrument_takes_up_the_notes_held() {
@@ -3005,7 +3039,7 @@ fn playback_keeps_its_render_buffers_where_they_are() {
             assert_eq!(places(&eng), before, "a reset clears in place");
         }
         eng.render(&s, b * 512, 512, &mut out);
-        most_held = most_held.max(eng.strips[&inst].held.len());
+        most_held = most_held.max(eng.strips[&inst].held.pitches().len());
         assert_eq!(places(&eng), before, "block {b}");
     }
     assert_eq!(most_held, 12, "the notes sounded after the first blocks");

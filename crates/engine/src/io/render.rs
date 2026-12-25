@@ -72,7 +72,9 @@ pub(crate) fn missing_audio(s: &Session, heard: &HashSet<TrackId>, range: Range)
         let shifted = Range::new(range.start.saturating_sub(offset), range.end.saturating_sub(offset));
         let plays = |c: &&Clip| !c.muted && c.range().overlaps(if matches!(c.content, ClipContent::Midi { .. }) { &shifted } else { &range });
         // A plugin's sample is heard only while its track plays something; a track without a playlist is fed by others.
-        let sounding = !t.kind.has_playlist() || t.clips().iter().any(|c| plays(&c));
+        // A note can ring on into the range from a clip that ends before it.
+        let rings = || !soundcraft_mix::notes_ringing_at(s, t, shifted.start).is_empty();
+        let sounding = !t.kind.has_playlist() || t.clips().iter().any(|c| plays(&c)) || rings();
         let samples = crate::track_plugins(t).filter(|plugin| sounding && plugin.active && !plugin.bypass).filter_map(|plugin| plugin.sample);
         let clips = t.clips().iter().filter(plays).filter_map(Clip::source);
         for source in clips.chain(samples).filter(|source| s.pool.get(*source).is_none()) {
@@ -277,6 +279,36 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId,
     Ok(true)
 }
 
+/// How long after its clip a render, a score or an exported file lets a note go on, in seconds. A
+/// note whose end got lost (a file without its note-off) must not make them endless.
+const MOST_RING_SECS: f64 = 600.0;
+
+/// The last tick a note of `clip` can reach (see [`MOST_RING_SECS`]).
+pub(crate) fn last_ring_tick(s: &Session, clip: &Clip) -> i64 {
+    s.tempo.samples_to_ticks(clip.end().saturating_add(s.sample_rate.samples(MOST_RING_SECS)), s.sample_rate)
+}
+
+/// The end of the last clip of `t`, or of its last note if that is later. 0 without clips.
+fn track_end(s: &Session, t: &soundcraft_model::Track) -> Samples {
+    let end = t.clips().iter().map(Clip::end).max().unwrap_or(0);
+    end.max(soundcraft_mix::notes_end(s, t, s.sample_rate.samples(MOST_RING_SECS)))
+}
+
+/// Whether anything of `t` can reach the mix: it isn't muted, or it has a send before the fader that
+/// goes somewhere, which plays on under a mute.
+fn may_be_heard(t: &soundcraft_model::Track) -> bool {
+    !t.mixer.mute || t.mixer.sends.iter().flatten().any(|send| send.pre_fader && send.target != soundcraft_model::Route::None)
+}
+
+/// Where the session stops sounding: the end of the last clip, or of the last note, which can be
+/// longer than its clip. What a bounce without a range covers, so a note alone never makes that
+/// longer than a bounce can be.
+pub fn sounding_end(s: &Session) -> Samples {
+    let end = s.content_end();
+    let notes = s.tracks.iter().filter(|t| t.instrument.is_some() && !t.inactive && may_be_heard(t)).map(|t| track_end(s, t)).max().unwrap_or(0);
+    end.max(notes.min(s.sample_rate.samples(super::MAX_BOUNCE_SECS)))
+}
+
 /// Move the curve of `lane` along with the sound it acts on. Each `(from, by)` holds from sample `from` to the next one's:
 /// there the lane takes the value that it had `by` samples earlier. The first is at 0. What ends up before 0 or past
 /// the end of the timeline is cut off there, so that no two points come to the same time.
@@ -351,7 +383,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
     if !sounds || tr.kind == TrackKind::Master || tr.inactive {
         return Ok(None);
     }
-    let end = tr.clips().iter().map(Clip::end).max().unwrap_or(0);
+    let end = track_end(s, tr);
     if end <= 0 {
         return Ok(None);
     }

@@ -333,8 +333,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 // From the first clip copied to the last, the main playlist takes what the source holds,
                 // its gaps included. The empty edges of the range, before the first clip and after the
                 // last, leave the main playlist's material where it is.
+                let first = clips.iter().map(|c| c.start).min().unwrap_or(0);
+                let last = clips.iter().map(|c| c.end()).max().unwrap_or(0);
+                let part = soundcraft_time::Range::new(r.start + first, r.start + last);
+                // Neither playlist's held notes ring into the other's material.
+                crate::edit::end_held_notes(s, t, part.start, true);
                 let ids = crate::edit::paste(s, t, r.start, &clips, r.len(), false).unwrap_or_default();
                 crate::clip_effects::share(s, clips.iter().map(|c| c.id).zip(ids.iter().copied()));
+                crate::edit::end_held_notes(s, t, part.end, true);
                 Ok(json!({"clips": ids}))
             }
         ),

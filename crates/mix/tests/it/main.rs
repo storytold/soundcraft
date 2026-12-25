@@ -18,6 +18,8 @@ mod master_insert_latency;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod midi_clip_start;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod midi_past_clip;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod prefader_sends;
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod send_level_automation;

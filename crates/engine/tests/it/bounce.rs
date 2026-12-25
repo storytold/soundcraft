@@ -1297,6 +1297,33 @@ fn a_plugin_sample_is_heard_where_the_midi_track_offset_puts_the_notes() {
     assert_eq!(bounce(&mut e, 0)["missing_audio"], named, "earlier: the notes play before the clip");
 }
 
+/// A note rings on after its clip ends, and with it the plugin's sample: a bounce that starts there names it.
+#[test]
+fn a_plugin_sample_is_heard_while_a_note_rings_past_its_clip() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = with_missing_audio(dir.path(), &["Vox"]);
+    let s = e.session_mut();
+    s.tracks[0].mixer.mute = true;
+    let source = s.sources[0].id;
+    let keys = s.add_track(soundcraft_model::TrackKind::Instrument, soundcraft_model::ChannelFormat::Stereo, Some("Keys"));
+    let mut sequence = soundcraft_midi::Sequence::default();
+    // From the start of the clip to 3 s, and the clip is 1 s long.
+    let length = s.tempo.samples_to_ticks(144_000, s.sample_rate);
+    sequence.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length });
+    let clip = soundcraft_model::Clip::midi(s.new_clip_id(), "Keys", 0, 48_000, sequence);
+    soundcraft_engine::edit::place_clip(s, keys, clip);
+    let mut sampler = soundcraft_model::Insert::new("ir_reverb");
+    sampler.sample = Some(source);
+    s.track_mut(keys).unwrap().instrument = Some(sampler);
+    let path = dir.path().join("Mix.wav");
+    let mut bounce =
+        |start: i64| e.execute("file.bounce_mix", &json!({"path": path, "replace": true, "start": start, "end": start + 48_000})).unwrap();
+
+    assert_eq!(bounce(96_000)["missing_audio"], json!([{"audio": "Vox take", "track": "Keys"}]), "the note still sounds");
+    assert!(bounce(192_000).get("missing_audio").is_none(), "the note is over");
+}
+
 /// A session copied without its audio can miss hundreds of files: the sentence stays short, the list doesn't.
 #[test]
 fn a_bounce_without_many_files_lists_them_all_in_a_short_warning() {
