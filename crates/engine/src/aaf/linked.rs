@@ -66,7 +66,7 @@ pub(super) fn hint(engine: &Engine, media: &Media, media_dir: &Path) -> Result<S
     // A missing hint is valid for offline edits. An existing entry must resolve
     // inside the selected folder or one of the explicitly enabled Media Folders.
     if path.try_exists().map_err(|e| bad(e.to_string()))? && !engine.media_catalog.holds(&path) {
-        crate::io::check_in_media_dir(&path, media_dir)?;
+        crate::io::check_in_media_dir(&path, media_dir, false)?;
     }
     path.to_str().map(str::to_owned).ok_or_else(|| bad(format!("{}: its name isn't valid Unicode", path.display())))
 }
