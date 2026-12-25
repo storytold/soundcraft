@@ -208,7 +208,7 @@ impl GuiLink {
     /// plugin, so hiding it first is the only way to raise it. Returns `false`, having done nothing
     /// more, when a floating editor declined to be hidden: it may be on screen, or it may have hidden
     /// itself and have nothing left to hide, and `show` would be a second call in the first case.
-    /// Also when the plugin lost its GUI over it.
+    /// Also when the plugin lost its GUI, over `hide` or before: `show` is never called on it.
     /// Main thread only.
     fn bring_forward(&self, g: &mut GuiInner, vt: clap_plugin_gui) -> bool {
         if g.visible
@@ -230,6 +230,10 @@ impl GuiLink {
             g.visible = false;
         }
         if !g.visible {
+            // A GUI the plugin said is gone, now or since the last idle, is only to be destroyed: no `show`.
+            if self.host.gui_closed.load(Ordering::Relaxed) == GUI_DESTROYED {
+                return false;
+            }
             g.visible = match vt.show {
                 // SAFETY: as above.
                 Some(show) => unsafe { show(g.plugin) },
