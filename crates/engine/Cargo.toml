@@ -13,6 +13,7 @@ soundcraft-interchange.workspace = true
 craft-score.workspace = true
 craft-xml.workspace = true
 soundcraft-time.workspace = true
+soundcraft-ltc.workspace = true
 craft-audio.workspace = true
 craft-scraft-format.workspace = true
 soundcraft-midi.workspace = true
@@ -35,12 +36,13 @@ craft-media-catalog.workspace = true
 craft-media = { workspace = true, features = ["mxf"] }
 blake3 = "1"
 same-file.workspace = true
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "0.0.29", features = ["kernel"] }
 
-# Linux only: safe access to the extended attributes that hold access lists and security labels.
-[target.'cfg(target_os = "linux")'.dependencies]
+# Unix: inspect native publication errors; Linux also preserves access lists and security labels.
+[target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
@@ -48,6 +50,13 @@ tempfile = "3"
 cfb.workspace = true
 proptest.workspace = true
 zip.workspace = true
+
+# Peak memory, for the session benchmark and its test.
+[target.'cfg(windows)'.dev-dependencies]
+winsafe = { version = "0.0.29", features = ["psapi"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+nix = { version = "0.31", features = ["resource"] }
 
 [lints]
 workspace = true

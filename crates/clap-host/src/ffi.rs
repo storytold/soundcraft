@@ -46,12 +46,14 @@ use soundcraft_dsp::Transport;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+mod activation;
 mod bundle;
 mod events;
 mod gui;
+pub(crate) use gui::on_main_thread;
 mod host;
 mod instance;
 /// The timers and descriptors a plugin registered through `clap.timer-support` and
@@ -69,14 +71,14 @@ pub(crate) use events::Event;
 #[cfg(test)]
 use events::transport_event;
 pub(crate) use gui::GuiLink;
-pub(crate) use instance::{Instance, NotePort, PortBuffers, PortInfo, ProcessInput, RawParam};
+pub(crate) use instance::{Hosted, Instance, NotePort, PortBuffers, PortInfo, ProcessInput, RawParam, release_dropped};
 
 /// Most plugins one factory may report (hostile-input cap).
 const MAX_PLUGINS_PER_FACTORY: u32 = 1024;
 /// Most parameters read from one plugin.
 pub(crate) const MAX_PARAMS: u32 = 4096;
 /// Most audio ports per direction we provide buffers for.
-pub(crate) const MAX_PORTS: u32 = 16;
+pub(crate) const MAX_PORTS: u32 = 64;
 /// Most channels per audio port.
 pub(crate) const MAX_PORT_CHANNELS: u32 = 64;
 /// Most feature strings read from a descriptor.

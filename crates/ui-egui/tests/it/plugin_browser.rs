@@ -77,6 +77,7 @@ fn search(h: &mut Harness<'_, SoundApp>, text: &str) {
 
 #[test]
 fn typing_then_down_and_enter_inserts_the_match_on_the_selected_track() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = opened(true);
     assert_eq!(focused(&h), Some(plugin_browser::search_id()), "typing filters at once");
     let (id, name) = unique_effect();
@@ -91,6 +92,7 @@ fn typing_then_down_and_enter_inserts_the_match_on_the_selected_track() {
 
 #[test]
 fn a_search_with_no_match_says_so_in_the_live_region() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = opened(true);
     search(&mut h, "zzzzqq");
     assert!(h.state().plugin_browser.note.contains("No plugins match"), "{}", h.state().plugin_browser.note);
@@ -98,6 +100,7 @@ fn a_search_with_no_match_says_so_in_the_live_region() {
 
 #[test]
 fn up_and_down_move_the_focus_and_escape_returns_to_the_search() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = opened(true);
     press(&mut h, Key::ArrowDown);
     let first = focused(&h).expect("a row has focus");
@@ -165,6 +168,7 @@ fn the_list_is_read_once_not_every_frame() {
 
 #[test]
 fn engine_warnings_show_in_the_window_and_the_status_line() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let dir = std::env::temp_dir().join(format!("sc-plugin-browser-warn-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -315,6 +319,7 @@ fn a_change_from_elsewhere_recounts_the_search_in_the_live_region() {
 /// Down walks the whole list, scrolling as it goes, in a window too short to show it all.
 #[test]
 fn down_reaches_the_last_line_of_a_list_longer_than_the_window() {
+    let _hosts = crate::plugin_manager::stable_hosts();
     let mut h = open(harness_sized(app(true), vec2(1600.0, 360.0)));
     let mut e = soundcraft_engine::Engine::default();
     let v = e.execute("plugins.list", &json!({})).unwrap();
@@ -332,4 +337,146 @@ fn down_reaches_the_last_line_of_a_list_longer_than_the_window() {
     }
     assert_eq!(h.state().plugin_browser.selected.as_deref(), Some(last.as_str()), "the selection follows the keyboard to the end");
     assert_eq!(focused(&h), Some(plugin_browser::line_id(&last, None)), "and so does egui's focus");
+}
+
+/// A folder the CLAP host searches, empty when it was added, now holding a working plugin file and a broken one. The
+/// caller holds [`crate::plugin_manager::scanning_hosts`]. `name` is the test's own: a plugin file another test loaded
+/// can't be replaced.
+fn folder_with_new_plugins(name: &str) {
+    let fixture = crate::common::fixture_dir().join("vendor/Fixture.clap");
+    let library = if cfg!(target_os = "macos") { fixture.join("Contents/MacOS/Fixture") } else { fixture };
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("browser-scan-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    soundcraft_clap_host::add_search_dir(&dir);
+    std::fs::copy(library, dir.join("New.clap")).unwrap();
+    std::fs::write(dir.join("Broken.clap"), b"not a plugin").unwrap();
+}
+
+/// Tab reaches Scan from the search, Enter runs it, and the open list takes in what it found: the search, the
+/// selection and the keyboard stay, and the live region and the status line say what was found.
+#[test]
+fn a_scan_from_the_keyboard_refreshes_the_list_and_keeps_the_search() {
+    let _hosts = crate::plugin_manager::scanning_hosts();
+    folder_with_new_plugins("keyboard");
+    let mut h = opened(true);
+    // With VST3 off, the scan loads none of this machine's VST3 plugins.
+    h.state_mut().engine.execute("plugins.set_format", &json!({"format": "vst3", "on": false})).unwrap();
+    search(&mut h, "Fixture");
+    let (selected, _) = unique_effect();
+    h.state_mut().plugin_browser.selected = Some(selected.clone());
+    press(&mut h, Key::Tab);
+    assert!(h.get_by_label("Scan for new plugins").is_focused(), "the scan comes after the search");
+    let reads = h.state().plugin_browser.lists_read();
+    press(&mut h, Key::Enter);
+    h.run_steps(4);
+    let read = h.state_mut().engine.plugin_scan_status().last.expect("the scan ran");
+    assert!(read.scanned > 0 && read.failures > 0, "it read both files: {read:?}");
+    let browser = &h.state().plugin_browser;
+    assert!(browser.lists_read() > reads, "the list was read again");
+    assert_eq!((browser.search.as_str(), browser.selected.as_ref()), ("Fixture", Some(&selected)));
+    assert!(h.get_by_label("Scan for new plugins").is_focused(), "the keyboard stays on the button");
+    let status = h.state().ui.status.clone();
+    assert!(status.contains(&format!("{} new", read.scanned)) && status.contains(&format!("{} files", read.failures)), "{status}");
+    let read_out = h.query_all_by_label_contains(&status).filter(|n| n.accesskit_node().live() == egui::accesskit::Live::Polite).count();
+    assert_eq!(read_out, 1, "and it is read out, once");
+}
+
+/// A scan that ends while the browser is closed is read out by the status line then, not by the browser when it opens.
+#[test]
+fn a_scan_that_ends_with_the_browser_closed_is_said_at_once() {
+    let _hosts = crate::plugin_manager::scanning_hosts();
+    folder_with_new_plugins("closed");
+    let mut h = harness(app(true));
+    // With VST3 off, the scan loads none of this machine's VST3 plugins.
+    h.state_mut().engine.execute("plugins.set_format", &json!({"format": "vst3", "on": false})).unwrap();
+    h.state_mut().engine.execute("plugins.scan", &json!({"background": true})).unwrap();
+    h.run_steps(2);
+    let status = h.state().ui.status.clone();
+    assert!(status.contains("Scan finished"), "{status}");
+    let said = |h: &Harness<'_, SoundApp>| {
+        h.query_all_by_label_contains("Scan finished").filter(|n| n.accesskit_node().live() == egui::accesskit::Live::Polite).count()
+    };
+    assert_eq!(said(&h), 1, "read out with the browser closed");
+    let mut h = open(h);
+    search(&mut h, "Fixture");
+    let note = h.state().plugin_browser.note.clone();
+    assert!(!note.contains("Scan finished"), "the browser doesn't say it again: {note}");
+}
+
+/// A search typed as the scan ends adds its count to what the scan found, instead of taking its place.
+#[test]
+fn a_search_typed_as_the_scan_ends_keeps_its_result() {
+    let _hosts = crate::plugin_manager::scanning_hosts();
+    folder_with_new_plugins("typed");
+    let mut h = opened(true);
+    // With VST3 off, the scan loads none of this machine's VST3 plugins.
+    h.state_mut().engine.execute("plugins.set_format", &json!({"format": "vst3", "on": false})).unwrap();
+    assert_eq!(focused(&h), Some(plugin_browser::search_id()));
+    h.state_mut().engine.execute("plugins.scan", &json!({"background": true})).unwrap();
+    h.event(egui::Event::Text("Fixture".into()));
+    h.step();
+    let browser = &h.state().plugin_browser;
+    assert_eq!(browser.search, "Fixture");
+    assert!(browser.note.contains("Scan finished") && browser.note.contains("match"), "{}", browser.note);
+}
+
+/// A search that finds nothing offers the scan, one Down away, and gives the keyboard back once the list fills.
+/// Favorites are the user's own marks, so no scan is offered for them.
+#[test]
+fn an_empty_list_offers_the_scan() {
+    let _hosts = crate::plugin_manager::stable_hosts();
+    let mut h = opened(true);
+    assert!(h.query_by_label("Scan for new").is_none(), "not while plugins are listed");
+    search(&mut h, "zzzzqq");
+    assert!(h.query_by_label_contains("Not seeing your plugin?").is_some());
+    let none = |s: &egui::epaint::ClippedShape| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.job.text == "No plugins match.");
+    assert_eq!(h.output().shapes.iter().filter(|s| none(s)).count(), 1, "said by the list, not drawn again above it");
+    press(&mut h, Key::ArrowDown);
+    assert!(h.get_by_label("Scan for new").is_focused(), "Down goes to the offer");
+    press(&mut h, Key::Escape);
+    assert_eq!(focused(&h), Some(plugin_browser::search_id()), "Escape returns to the search");
+    press(&mut h, Key::ArrowDown);
+    h.state_mut().plugin_browser.search.clear();
+    h.run_steps(3);
+    assert_eq!(focused(&h), Some(plugin_browser::search_id()), "the button is gone, so the search has the keyboard");
+    h.state_mut().plugin_browser.side = Side::Favorites;
+    h.run_steps(3);
+    assert!(h.query_all_by_label("No plugins match.").next().is_some() && h.query_by_label("Scan for new").is_none());
+}
+
+#[test]
+fn with_both_formats_off_the_browser_says_why_it_cant_scan() {
+    let _hosts = crate::plugin_manager::stable_hosts();
+    let mut h = opened(true);
+    for format in ["clap", "vst3"].into_iter().chain(cfg!(target_os = "macos").then_some("au")) {
+        h.state_mut().engine.execute("plugins.set_format", &json!({"format": format, "on": false})).unwrap();
+    }
+    search(&mut h, "zzzzqq");
+    assert!(h.get_by_label("Scan for new plugins").accesskit_node().is_disabled());
+    assert!(h.query_by_label_contains("CLAP and VST3 are switched off").is_some(), "the reason is on screen");
+    assert!(h.query_by_label("Scan for new").is_none(), "and the empty list doesn't offer what can't run");
+}
+
+/// The Plugin Manager button opens the window, and never closes one that is open already.
+#[test]
+fn the_manager_button_opens_the_plugin_manager_and_keeps_it_open() {
+    let _hosts = crate::plugin_manager::stable_hosts();
+    let mut h = opened(true);
+    for again in [false, true] {
+        let reads = h.state().plugin_manager.lists_read();
+        if again {
+            h.state_mut().plugin_manager.note = "What it said".into();
+        }
+        h.get_by_label("Plugin Manager…").focus();
+        h.run_steps(2);
+        press(&mut h, Key::Enter);
+        h.run_steps(3);
+        assert!(h.state().ui.show_plugins);
+        assert_eq!(focused(&h), Some(soundcraft_ui_egui::plugin_manager::search_id()), "with the keyboard in it");
+        if again {
+            let manager = &h.state().plugin_manager;
+            assert_eq!((manager.note.as_str(), manager.lists_read()), ("What it said", reads), "and what it shows stays");
+        }
+    }
 }
