@@ -1311,7 +1311,7 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
             crate::no_input::assign_first_input(s, id);
             let mut clips = src.clips().to_vec();
             for c in &mut clips {
-                c.id = crate::clip_effects::id_for_copy(s, c.id);
+                c.id = crate::clip_effects::id_for_copy(s, c);
                 if let ClipContent::Audio { source, .. } = &mut c.content {
                     let audio =
                         s.pool.get(*source).ok_or_else(|| bad("track.split_into_mono", format!("audio unavailable for clip `{}`", c.name)))?;
@@ -2011,7 +2011,7 @@ fn new_playlist(e: &mut Engine, p: &Value, dup: bool) -> Result<Value> {
             clips = tr.clips().to_vec();
         }
         for c in &mut clips {
-            c.id = crate::clip_effects::id_for_copy(s, c.id);
+            c.id = crate::clip_effects::id_for_copy(s, c);
         }
         if let Some(tr) = s.track_mut(*t) {
             let n = name.clone().unwrap_or_else(|| new_playlist_name(tr));

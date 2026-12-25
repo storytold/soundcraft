@@ -12,6 +12,7 @@ mod clip_effects;
 mod clip_group_round_trip;
 mod commit_mix;
 mod commit_multichannel;
+mod conformed_copies;
 mod consolidate_selection;
 mod crossfade_handles;
 mod current_feet_frames_position;

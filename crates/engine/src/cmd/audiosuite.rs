@@ -191,7 +191,9 @@ fn process(e: &mut Engine, p: &Value) -> Result<Value> {
             nc.gain_db = 0.0;
             nc.gain_env.clear();
         }
+        let new_len = nc.length;
         super::more_util::replace_clip(s, track, id, nc);
+        super::more_util::audio_rendered(s, &clip, new_len);
         done += 1;
     }
     Ok(json!({"processed": done, "process": name}))

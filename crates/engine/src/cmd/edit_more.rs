@@ -782,7 +782,7 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
                 let mut clips: Vec<Clip> =
                     if dest == Dest::Duplicate { s.track(*t).map(|tr| tr.clips().to_vec()).unwrap_or_default() } else { Vec::new() };
                 for c in &mut clips {
-                    c.id = crate::clip_effects::id_for_copy(s, c.id);
+                    c.id = crate::clip_effects::id_for_copy(s, c);
                 }
                 let Some(tr) = s.track_mut(*t) else { continue };
                 let name = new_playlist_name(tr);
@@ -800,13 +800,16 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
         }
         // A move carries only what it clears from the main playlist; locked clips stay there.
         let clips = if mv { ops::take_range(s, *t, r) } else { ops::copy_range(s, *t, r) };
+        let effects: Vec<_> = clips.iter().map(|c| crate::ClipEffects::of_copy(s, c)).collect();
         let main = s.track(*t).map_or(0, |tr| tr.active_playlist);
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = idx;
         }
         // All at once, so clips that overlap (crossfades) don't cut each other. Without Shuffle nothing refuses.
         let placed = ops::paste(s, *t, r.start, &clips, r.len(), false).unwrap_or_default();
-        crate::clip_effects::share(s, clips.iter().map(|c| c.id).zip(placed));
+        for (effects, copy) in effects.iter().zip(placed) {
+            effects.give(s, copy);
+        }
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = main;
         }
@@ -852,6 +855,7 @@ fn tce(e: &mut Engine, p: &Value) -> Result<Value> {
     nc.fade_out.len = scale(c.fade_out.len).clamp(0, nc.length);
     nc.sync_point = scale(c.sync_point).clamp(0, nc.length);
     replace_clip(s, t, c.id, nc);
+    super::more_util::audio_rendered(s, &c, target.len());
     s.edit.selected_clips = vec![c.id];
     Ok(json!({"clip": c.id, "source": src, "ratio": ratio}))
 }
