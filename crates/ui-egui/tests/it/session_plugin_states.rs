@@ -433,7 +433,7 @@ fn a_choice_in_the_plugins_window_stays_with_the_steps_after_the_knob() {
 /// A plugin whose settings can't be read would go on with older ones at the new width.
 #[test]
 fn a_width_change_waits_for_plugin_settings_that_can_be_read() {
-    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-unread-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("soundcraft-session-plugin-states-width-unread-{}", std::process::id()));
     let (mut app, [first, _]) = two_sessions(&dir);
     app.run("session.open", json!({"path": first})).unwrap();
     next_frame(&app);
