@@ -1320,3 +1320,26 @@ fn track_bounce_refuses_audio_that_is_missing() {
     let old = e.session().track(vox).unwrap();
     assert!(!old.inactive && !old.hidden, "the original stays");
 }
+
+/// A track that monitors the bus that is its input plays that instead of its clips, so their files aren't missing from the
+/// bounce. Its plugins run on what comes from the bus, clips or not, so their samples are.
+#[test]
+fn a_bounce_through_a_track_that_monitors_a_bus_names_no_clip_it_does_not_play() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = with_missing_audio(dir.path(), &["Vox", "Print"]);
+    let (vox, print) = (e.session().tracks[0].id, e.session().tracks[1].id);
+    e.execute("track.input", &json!({"tracks": [print.0], "input": "Mix"})).unwrap();
+    e.execute("track.output", &json!({"tracks": [vox.0], "output": "Mix"})).unwrap();
+    e.session_mut().track_mut(print).unwrap().mixer.input_monitor = true;
+    let named = |track: &str| json!({"audio": format!("{track} take"), "track": track});
+    let mix = json!({"path": dir.path().join("Mix.wav"), "replace": true});
+
+    assert_eq!(e.execute("file.bounce_mix", &mix).unwrap()["missing_audio"], json!([named("Vox")]));
+    let source = e.session().sources[1].id;
+    e.execute("mix.insert", &json!({"track": print.0, "slot": 0, "plugin": "ir_reverb"})).unwrap();
+    let s = e.session_mut();
+    s.track_mut(print).unwrap().mixer.inserts[0].as_mut().unwrap().sample = Some(source);
+    s.track_mut(print).unwrap().playlist_mut().unwrap().clips.clear();
+    assert_eq!(e.execute("file.bounce_mix", &mix).unwrap()["missing_audio"], json!([named("Vox"), named("Print")]));
+}

@@ -71,10 +71,13 @@ pub(crate) fn missing_audio(s: &Session, heard: &HashSet<TrackId>, range: Range)
         let offset = soundcraft_mix::midi_offset(s, t);
         let shifted = Range::new(range.start.saturating_sub(offset), range.end.saturating_sub(offset));
         let plays = |c: &&Clip| !c.muted && c.range().overlaps(if matches!(c.content, ClipContent::Midi { .. }) { &shifted } else { &range });
-        // A plugin's sample is heard only while its track plays something; a track without a playlist is fed by others.
-        let sounding = !t.kind.has_playlist() || t.clips().iter().any(|c| plays(&c));
+        // A track that monitors the bus that is its input plays that instead of its clips (`tracks_heard_in`).
+        let on_bus = soundcraft_mix::can_play_bus(t) && t.mixer.input_monitor;
+        // A plugin's sample is heard only while its track plays something; a track without a playlist, or one on a bus, is
+        // fed by others.
+        let sounding = on_bus || !t.kind.has_playlist() || t.clips().iter().any(|c| plays(&c));
         let samples = crate::track_plugins(t).filter(|plugin| sounding && plugin.active && !plugin.bypass).filter_map(|plugin| plugin.sample);
-        let clips = t.clips().iter().filter(plays).filter_map(Clip::source);
+        let clips = t.clips().iter().filter(|c| !on_bus && plays(c)).filter_map(Clip::source);
         for source in clips.chain(samples).filter(|source| s.pool.get(*source).is_none()) {
             let place = (t.id, source);
             if seen.insert(place) {
