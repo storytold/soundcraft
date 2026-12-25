@@ -1297,7 +1297,7 @@ mod save_tests {
         let mut e = reopen(&path);
         let moved = dir.0.join("Moved/Moved.scraft").to_string_lossy().into_owned();
         save_session(&mut e, &moved).unwrap();
-        let st = soundcraft_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap();
+        let st = &takes(&e)[0];
         assert!(st.path().starts_with(dir.0.join("Moved")), "{}", st.path().display());
         std::fs::remove_dir_all(dir.0.join("Long")).unwrap();
         assert_eq!(soundcraft_mix::render_range(e.session(), range, 1_024), want);

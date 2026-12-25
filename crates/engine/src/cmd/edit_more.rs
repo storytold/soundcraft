@@ -4,7 +4,7 @@ use super::{
     CommandSpec, always, bad, clip_ids_param, has_clipboard, has_range, has_selection, position_param, range_param, str_param, tracks_required,
 };
 
-use super::more_util::{clip_db, new_playlist_name, render_stretched, replace_clip, set_clip_env, target_playlist};
+use super::more_util::{clip_db, env_db, new_playlist_name, render_stretched, replace_clip, set_clip_env, target_playlist};
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, TransportRequest, cmd};
 use serde_json::{Value, json};
@@ -410,11 +410,24 @@ fn paste_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
             old.push((0, clip_db(c, 0)));
             old.push((c.length, clip_db(c, c.length)));
             pts.extend(old.into_iter().filter(|(o, _)| *o < a || *o > b));
-            if a > 0 {
+            // A paste that reaches an edge with points hidden beyond it anchors the hidden curve there too, so the
+            // pasted level at the edge doesn't bend it.
+            let hidden_before = c.gain_env.first().is_some_and(|p| p.0 < 0);
+            let hidden_after = c.gain_env.last().is_some_and(|p| p.0 > c.length);
+            if a > 0 || hidden_before {
                 pts.push((a - 1, clip_db(c, a - 1)));
             }
-            if b < c.length {
+            if b < c.length || hidden_after {
                 pts.push((b, clip_db(c, b)));
+            }
+            // A paste that reaches an edge with points hidden beyond it covers the last sample in sight there, so the
+            // pasted level at that sample is the clipboard's, also where its last point lies short of the edge: not
+            // a slope towards the anchor.
+            if hidden_before && a == 0 && !env.is_empty() {
+                pts.push((a, env_db(env, a - (at - c.start))));
+            }
+            if hidden_after && b == c.length && !env.is_empty() {
+                pts.push((b - 1, env_db(env, b - 1 - (at - c.start))));
             }
             for &(o, v) in env {
                 let rel = at + o - c.start;
@@ -866,7 +879,11 @@ fn coalesce_volume_to_clip_gain(e: &mut Engine, p: &Value) -> Result<Value> {
             let mut offs: Vec<Samples> = vec![0, c.length];
             offs.extend(c.gain_env.iter().map(|x| x.0));
             if let Some(l) = &lane {
-                offs.extend(l.points.iter().filter(|pt| c.range().contains(pt.at)).map(|pt| pt.at - c.start));
+                // The volume the hidden gain points lie under goes with them: the lane is removed, and an edge pulled
+                // out again must play what it did.
+                let lo = c.start + c.gain_env.first().map_or(0, |p| p.0.min(0));
+                let hi = c.start + c.gain_env.last().map_or(c.length, |p| p.0.max(c.length));
+                offs.extend(l.points.iter().filter(|pt| (lo..=hi).contains(&pt.at)).map(|pt| pt.at - c.start));
             }
             offs.sort_unstable();
             offs.dedup();
@@ -896,7 +913,8 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
         for c in &clips {
             times.push(c.start);
             times.push(c.end() - 1);
-            times.extend(c.gain_env.iter().map(|x| c.start + x.0));
+            // Not the points a start trim has hidden: they lie before the clip.
+            times.extend(c.gain_env.iter().filter(|x| x.0 >= 0).map(|x| c.start + x.0));
         }
         times.sort_unstable();
         times.dedup();
