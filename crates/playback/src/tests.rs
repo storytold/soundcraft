@@ -2331,6 +2331,7 @@ fn a_refused_state_is_kept_when_another_page_follows_a_report_of_the_same_value(
 /// made that reaches the plugin only then, and is reported at the next poll.
 struct SizeAtClose {
     shown: Arc<AtomicBool>,
+    first_block: Option<Arc<AtomicBool>>,
     there: bool,
     state: Arc<Mutex<Vec<u8>>>,
     edit: Arc<Mutex<Option<f32>>>,
@@ -2360,9 +2361,18 @@ impl PluginEditor for SizeAtClose {
     fn param(&self, id: &str) -> Option<f32> {
         (id == "tone").then_some(0.25)
     }
+    fn edits_come_with_a_block(&self) -> bool {
+        self.first_block.is_some()
+    }
+    fn blocks_run(&self) -> u64 {
+        self.first_block.as_ref().is_some_and(|ran| ran.load(Ordering::Relaxed)).into()
+    }
     fn idle(&mut self) -> Vec<(String, f32)> {
         if !self.is_open() {
             self.close(); // The user closed its window.
+        }
+        if self.edits_come_with_a_block() && self.blocks_run() == 0 {
+            return Vec::new();
         }
         std::mem::take(&mut self.reports)
     }
@@ -2370,13 +2380,21 @@ impl PluginEditor for SizeAtClose {
 
 #[test]
 fn an_edit_that_arrives_as_the_editor_closes_ends_a_refused_state() {
-    for own_button in [false, true] {
+    for (own_button, delayed) in [(false, false), (true, false), (false, true)] {
         let mut side = Side::new(48_000.0, channel().1);
         let k = (TrackId(1), 0);
         let (state, shown, edit) = (Arc::new(Mutex::new(b"defaults".to_vec())), Arc::new(AtomicBool::new(false)), Arc::default());
         let live = Arc::clone(&state);
         side.states.insert(k, Box::new(move || Some(live.lock().unwrap().clone())));
-        let editor = SizeAtClose { shown: Arc::clone(&shown), there: false, state, edit: Arc::clone(&edit), reports: Vec::new() };
+        let ran = Arc::new(AtomicBool::new(false));
+        let editor = SizeAtClose {
+            first_block: delayed.then(|| Arc::clone(&ran)),
+            shown: Arc::clone(&shown),
+            there: false,
+            state,
+            edit: Arc::clone(&edit),
+            reports: Vec::new(),
+        };
         side.editors.insert(k, Box::new(editor));
         side.refused.insert(k, callback::Refused::Unopened(vec!["tone"]));
         side.open_editor(k).unwrap();
@@ -2389,8 +2407,12 @@ fn an_edit_that_arrives_as_the_editor_closes_ends_a_refused_state() {
         } else {
             side.close_editor(k);
         }
+        if delayed {
+            assert!(side.editor_edits().is_empty(), "the editor closed before the next audio block");
+            ran.store(true, Ordering::Relaxed);
+        }
         assert_eq!(side.editor_edits().len(), 1);
-        assert!(!side.capture_states().is_empty(), "own button: {own_button}");
+        assert!(!side.capture_states().is_empty(), "own button: {own_button}, delayed: {delayed}");
     }
 }
 
