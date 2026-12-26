@@ -2331,9 +2331,16 @@ fn write_session(session: &Session, path: &str, overwrite: bool, given: &mut New
     write_session_at(session, session_file(path), overwrite, given, false)
 }
 
+// Browser downloads cannot reuse a file in a native session folder.
+#[cfg(target_arch = "wasm32")]
+fn holds_memory_audio(_: &Path, _: &SourceAudio) -> bool {
+    false
+}
+
 /// A same-folder copy can reuse a saved file, including a 24-bit take, only
 /// while it still decodes to what is playing. Compare bounded blocks and
 /// fall back to writing from the pool on any discrepancy.
+#[cfg(not(target_arch = "wasm32"))]
 fn holds_memory_audio(path: &Path, audio: &SourceAudio) -> bool {
     if soundcraft_mix::streamed(audio).is_some()
         || crate::file_access::check_read(path).is_err()
