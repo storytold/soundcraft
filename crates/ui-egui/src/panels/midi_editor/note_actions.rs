@@ -6,7 +6,8 @@ use super::Roll;
 use super::properties;
 use super::range::{self, RangeAction};
 use crate::SoundApp;
-use crate::shortcuts::{Clip, mods_match, note_clipboard_chord};
+use crate::keymap::keeps_default;
+use crate::shortcuts::{NoteKey, Press, note_key, pressed_for_itself};
 use egui::Ui;
 use serde_json::{Value, json};
 use soundcraft_model::ClipId;
@@ -40,6 +41,8 @@ enum Action {
     Properties,
     /// Change every selected note's length by this many ticks.
     Lengthen(i64),
+    /// Move the start by that many ticks; the end stays.
+    MoveStart(i64),
     /// Move the selected notes by this many ticks.
     Move(i64),
 }
@@ -108,6 +111,7 @@ fn run(app: &mut SoundApp, g: &Roll<'_>, cid: ClipId, action: Action) {
         Action::VelocityRamp(from, to) => ("midi.notes_set", json!({"clip": clip, "indices": indices, "velocity_ramp": [from, to]})),
         Action::Range(_) | Action::Properties => return,
         Action::Lengthen(by) => ("midi.notes_set", json!({"clip": clip, "indices": indices, "length_add": by})),
+        Action::MoveStart(by) => ("midi.notes_set", json!({"clip": clip, "indices": indices, "start_add": by})),
         Action::Move(by) => ("midi.notes_move", json!({"clip": clip, "indices": indices, "ticks": by})),
     };
     let Ok(result) = app.run(id, params) else { return };
@@ -132,7 +136,7 @@ fn nudge_ticks(app: &SoundApp, cid: ClipId) -> i64 {
 
 /// The note-editing keys. The Edit window's shortcuts yield these (see `shortcuts`).
 pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
-    if crate::framework::widget_has_keyboard(ui.ctx()) || super::note_drag_held(app, ui) {
+    if super::note_keys_held(app, ui) {
         return;
     }
     // The part of the roll on screen: a small editor scrolls it, and the shortcuts go by what shows.
@@ -141,36 +145,23 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     let windows = ui.ctx().os() == egui::os::OperatingSystem::Windows;
     let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     // The browser reports Cut, Copy and Paste as their own events; the desktop as key presses.
-    let (cut, copy, paste, duplicate, split, join) = ui.input(|i| {
-        let chord = |key| {
-            i.events.iter().any(|e| {
-                matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers: m, .. }
-                    if *k == key && mods_match(egui::Modifiers::COMMAND, *m, mac))
-            })
+    let pressed: Vec<NoteKey> = ui.input(|i| {
+        let note_command = |e: &egui::Event| match e {
+            egui::Event::Cut => keeps_default("edit.cut").then_some(NoteKey::Cut),
+            egui::Event::Copy => keeps_default("edit.copy").then_some(NoteKey::Copy),
+            egui::Event::Paste(_) => keeps_default("edit.paste").then_some(NoteKey::Paste),
+            _ => Press::of(e).filter(|(_, repeat)| !repeat).and_then(|(press, _)| note_key(press, mac, windows)),
         };
-        let event = |f: fn(&egui::Event) -> bool| i.events.iter().any(f);
-        let clipboard = |clip| {
-            i.events.iter().any(|e| {
-                matches!(e, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
-                    if note_clipboard_chord(*key, *modifiers, windows, mac) == Some(clip))
-            })
-        };
-        (
-            event(|e| matches!(e, egui::Event::Cut)) || clipboard(Clip::Cut),
-            event(|e| matches!(e, egui::Event::Copy)) || clipboard(Clip::Copy),
-            event(|e| matches!(e, egui::Event::Paste(_))) || clipboard(Clip::Paste),
-            chord(egui::Key::D),
-            chord(egui::Key::E),
-            chord(egui::Key::H),
-        )
+        i.events.iter().filter_map(note_command).collect()
     });
+    let has = |key| pressed.contains(&key);
+    let press = |i: &egui::InputState, key, fits: fn(egui::Modifiers) -> bool| pressed_for_itself(i, key, mac, fits).is_some();
+    let plain = |m: egui::Modifiers| m.is_none();
     let (range_start, range_end, open_menu) = ui.input(|i| {
-        let m = i.modifiers;
-        let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
         (
-            plain && i.key_pressed(egui::Key::I),
-            plain && i.key_pressed(egui::Key::O),
-            (plain && i.key_pressed(egui::Key::Menu)) || (m.shift && !m.command && !m.alt && i.key_pressed(egui::Key::F10)),
+            press(i, egui::Key::I, plain),
+            press(i, egui::Key::O, plain),
+            press(i, egui::Key::Menu, plain) || press(i, egui::Key::F10, |m| m.shift && !m.command && !m.alt),
         )
     });
     // I and O set the range's ends at the pointer.
@@ -191,7 +182,7 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         ui.ctx().request_repaint();
         return;
     }
-    if paste
+    if has(NoteKey::Paste)
         && let Some(p) = pointer
         && !app.engine.note_clipboard.is_empty()
     {
@@ -201,19 +192,26 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     if app.midi.selected.is_empty() {
         return;
     }
-    // Alt+Left/Right shortens or lengthens by a grid step; +/- move by the Edit window's Nudge value.
+    // Alt+Left/Right moves the notes' ends by a grid step, with Shift their starts; +/- move the
+    // notes by the Edit window's Nudge value.
+    let (start_earlier, start_later) = ui.input(|i| {
+        let both = |m: egui::Modifiers| m.alt && m.shift && !m.command && !m.ctrl;
+        (press(i, egui::Key::ArrowLeft, both), press(i, egui::Key::ArrowRight, both))
+    });
     let (shorter, longer, back, forward) = ui.input(|i| {
-        let m = i.modifiers;
-        let alt = m.alt && !m.command && !m.shift;
-        let plain = !m.alt && !m.command && !m.ctrl && !m.shift;
+        let alt = |m: egui::Modifiers| m.alt && !m.command && !m.shift;
         (
-            alt && i.key_pressed(egui::Key::ArrowLeft),
-            alt && i.key_pressed(egui::Key::ArrowRight),
-            plain && i.key_pressed(egui::Key::Minus),
-            plain && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
+            press(i, egui::Key::ArrowLeft, alt),
+            press(i, egui::Key::ArrowRight, alt),
+            press(i, egui::Key::Minus, plain),
+            press(i, egui::Key::Plus, plain) || press(i, egui::Key::Equals, plain),
         )
     });
-    let action = if shorter {
+    let action = if start_earlier {
+        Action::MoveStart(-g.grid_ticks)
+    } else if start_later {
+        Action::MoveStart(g.grid_ticks)
+    } else if shorter {
         Action::Lengthen(-g.grid_ticks)
     } else if longer {
         Action::Lengthen(g.grid_ticks)
@@ -221,15 +219,15 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
         Action::Move(-nudge_ticks(app, cid))
     } else if forward {
         Action::Move(nudge_ticks(app, cid))
-    } else if cut {
+    } else if has(NoteKey::Cut) {
         Action::Cut
-    } else if copy {
+    } else if has(NoteKey::Copy) {
         Action::Copy
-    } else if duplicate {
+    } else if has(NoteKey::Duplicate) {
         Action::Duplicate
-    } else if let Some(p) = pointer.filter(|_| split) {
+    } else if let Some(p) = pointer.filter(|_| has(NoteKey::Split)) {
         Action::SplitAt(split_tick(g, p))
-    } else if join {
+    } else if has(NoteKey::Join) {
         Action::Join
     } else {
         return;
@@ -237,8 +235,10 @@ pub(super) fn keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     run(app, g, cid, action);
 }
 
-/// The roll's right-click menu. A right-click on a note outside the selection selects it first.
+/// The roll's right-click menu. A right-click on a note outside the selection selects it first. Opened from the
+/// keyboard, its first enabled item takes the focus.
 pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid: ClipId) {
+    let focus_first = egui::Popup::default_response_id(resp).with("focus_first");
     if resp.secondary_clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
@@ -248,6 +248,8 @@ pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid:
             app.midi.selected = vec![i];
         }
         app.midi.menu_at = Some(p);
+        // A menu the pointer opens takes no focus, whatever an earlier one left pending.
+        resp.ctx.data_mut(|d| d.remove::<bool>(focus_first));
     }
     let Some(at) = app.midi.menu_at else { return };
     let selected = !app.midi.selected.is_empty();
@@ -257,28 +259,31 @@ pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid:
     let mut popup = egui::Popup::context_menu(resp);
     if std::mem::take(&mut app.midi.open_menu) {
         popup = popup.open_memory(Some(egui::SetOpenCommand::Bool(true)));
+        resp.ctx.data_mut(|d| d.insert_temp(focus_first, true));
     }
-    popup.at_position(at).show(|ui| {
-        let mut item = |ui: &mut Ui, enabled: bool, label: &str, key: &str, action: Action| {
+    let shown = popup.at_position(at).show(|ui| {
+        // `command` is the Edit command whose keys the action has.
+        let mut item = |ui: &mut Ui, enabled: bool, label: &str, command: &str, action: Action| {
             let mut button = egui::Button::new(label);
-            if !key.is_empty() {
-                let command = if ui.ctx().os() == egui::os::OperatingSystem::Mac { "⌘" } else { "Ctrl+" };
-                button = button.shortcut_text(format!("{command}{key}"));
+            let keys =
+                if command.is_empty() { String::new() } else { crate::keymap::shown(command, ui.ctx().os() == egui::os::OperatingSystem::Mac) };
+            if !keys.is_empty() {
+                button = button.shortcut_text(keys);
             }
             if ui.add_enabled(enabled, button).clicked() {
                 chosen = Some(action);
                 ui.close();
             }
         };
-        item(ui, selected, crate::localization::text("Cut"), "X", Action::Cut);
-        item(ui, selected, crate::localization::text("Copy"), "C", Action::Copy);
-        item(ui, copied, crate::localization::text("Paste Here"), "V", Action::Paste(paste_tick(g, at.x)));
-        item(ui, selected, crate::localization::text("Duplicate"), "D", Action::Duplicate);
+        item(ui, selected, crate::localization::text("Cut"), "edit.cut", Action::Cut);
+        item(ui, selected, crate::localization::text("Copy"), "edit.copy", Action::Copy);
+        item(ui, copied, crate::localization::text("Paste Here"), "edit.paste", Action::Paste(paste_tick(g, at.x)));
+        item(ui, selected, crate::localization::text("Duplicate"), "edit.duplicate", Action::Duplicate);
         item(ui, selected, crate::localization::text("Delete"), "", Action::Delete);
         ui.separator();
-        item(ui, selected, crate::localization::text("Split Here"), "E", Action::SplitAt(split_tick(g, at)));
+        item(ui, selected, crate::localization::text("Split Here"), "edit.separate", Action::SplitAt(split_tick(g, at)));
         item(ui, selected, crate::localization::text("Split on Grid"), "", Action::SplitOnGrid);
-        item(ui, selected, crate::localization::text("Join Notes"), "H", Action::Join);
+        item(ui, selected, crate::localization::text("Join Notes"), "edit.heal", Action::Join);
         item(ui, selected, crate::localization::text("Fix Overlaps"), "", Action::FixOverlaps);
         ui.separator();
         ui.menu_button(crate::localization::text("Time Range"), |ui| {
@@ -310,6 +315,10 @@ pub(super) fn menu(app: &mut SoundApp, resp: &egui::Response, g: &Roll<'_>, cid:
         });
         item(ui, selected, crate::localization::text("Note Properties"), "", Action::Properties);
     });
+    match shown {
+        Some(shown) => crate::widgets::focus_first_item(&shown.response, focus_first),
+        None => resp.ctx.data_mut(|d| d.remove::<bool>(focus_first)),
+    }
     if let Some(action) = chosen {
         run(app, g, cid, action);
     }

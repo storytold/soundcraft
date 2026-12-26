@@ -5,9 +5,10 @@ use crate::{Engine, Result};
 
 use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
+#[cfg(test)]
 use soundcraft_model::FileFormat;
-use soundcraft_model::{Clip, ClipContent, EditState, Session, SourceId, TrackId};
-use soundcraft_time::Samples;
+use soundcraft_model::{Clip, ClipContent, EditState, Session, SourceId, Track, TrackId};
+use soundcraft_time::{Range, Samples};
 
 /// Toggle (or set from `value`) a flag in `edit.flags`; returns the new state. Toggles only when
 /// `value` is left out: any other non-boolean (`"false"`, `0`, `null`) is an error that changes nothing.
@@ -112,6 +113,19 @@ pub fn target_playlist(s: &Session, t: TrackId) -> Option<usize> {
     s.track(t).filter(|tr| i < tr.playlists.len()).map(|_| i)
 }
 
+/// The name of the next playlist of `t`: its number is the first from the count on that no playlist of the track has, as
+/// earlier ones may be deleted.
+pub fn new_playlist_name(t: &Track) -> String {
+    let mut number = t.playlists.len().saturating_add(1);
+    loop {
+        let name = format!("{}.{number:02}", t.name);
+        if t.playlists.iter().all(|p| p.name != name) {
+            return name;
+        }
+        number = number.saturating_add(1);
+    }
+}
+
 /// Make `idx` the active playlist, remembering the previous one for Toggle Recent Playlist.
 pub fn activate_playlist(s: &mut Session, t: TrackId, idx: usize) -> bool {
     let Some(tr) = s.track_mut(t) else { return false };
@@ -144,11 +158,21 @@ pub fn clip_db(c: &Clip, rel: Samples) -> f32 {
     c.gain_db + if c.gain_env.is_empty() { 0.0 } else { env_db(&c.gain_env, rel) }
 }
 
-/// Replace a clip's gain with an absolute envelope (sorted, deduplicated, clamped).
+/// Replace a clip's gain with an absolute envelope (sorted, deduplicated, clamped). Points past the clip's edges are
+/// those a trim or a cut has hidden: they stay, and don't change the level in sight.
 pub fn set_clip_env(c: &mut Clip, mut pts: Vec<(Samples, f32)>) {
-    pts.retain(|(o, v)| *o >= 0 && *o <= c.length && v.is_finite());
+    pts.retain(|(_, v)| v.is_finite());
     pts.sort_by_key(|p| p.0);
     pts.dedup_by_key(|p| p.0);
+    let in_sight = |p: &&(Samples, f32)| (0..=c.length).contains(&p.0);
+    let first = pts.iter().find(in_sight).map_or(0.0, |p| p.1);
+    let last = pts.iter().rev().find(in_sight).map_or(0.0, |p| p.1);
+    if pts.first().is_some_and(|p| p.0 < 0) && !pts.iter().any(|p| p.0 == 0) {
+        pts.insert(pts.partition_point(|p| p.0 < 0), (0, first));
+    }
+    if pts.last().is_some_and(|p| p.0 > c.length) && !pts.iter().any(|p| p.0 == c.length) {
+        pts.insert(pts.partition_point(|p| p.0 < c.length), (c.length, last));
+    }
     for p in &mut pts {
         p.1 = p.1.clamp(-144.0, 36.0);
     }
@@ -169,8 +193,15 @@ fn max_render(s: &Session) -> Samples {
 }
 
 /// Render the audio a clip plays, time-stretched (pitch preserved) to `out_len` samples, into a new
-/// source. Returns `Ok(None)` for MIDI clips or missing audio.
-pub fn render_stretched(s: &mut Session, cmd: &str, c: &Clip, out_len: Samples) -> Result<Option<SourceId>> {
+/// source, played from `folder` when it is long ([`crate::io::add_rendered`]). Returns `Ok(None)`
+/// for MIDI clips or missing audio.
+pub(crate) fn render_stretched(
+    s: &mut Session,
+    folder: Option<&crate::io::RenderFolder>,
+    cmd: &str,
+    c: &Clip,
+    out_len: Samples,
+) -> Result<Option<SourceId>> {
     let ClipContent::Audio { source, offset } = c.content else { return Ok(None) };
     let Some(audio) = s.pool.get(source).cloned() else { return Ok(None) };
     let max = max_render(s);
@@ -203,7 +234,16 @@ pub fn render_stretched(s: &mut Session, cmd: &str, c: &Clip, out_len: Samples) 
         o.resize(want, 0.0);
     }
     let buf = AudioBuffer { sample_rate: sr.hz(), channels: out };
-    Ok(Some(crate::io::add_source(s, &format!("{}-TCE", c.name), buf, None, FileFormat::Wav)))
+    Ok(Some(crate::io::add_rendered(s, folder, &format!("{}-TCE", c.name), buf)))
+}
+
+/// Whether a clip at `c` is the other half of a crossfade with one at `was`, and stays so when that one goes to `to`: it
+/// overlaps `was` across one edge only, starting before `was` and ending inside it, or starting inside it and ending
+/// after it, and `to` does not reach past that edge. A clip inside `was`, or covering all of it, shares no crossfade.
+pub fn keeps_crossfade(c: Range, was: Range, to: Range) -> bool {
+    let earlier = c.start < was.start && c.end < was.end && to.start >= was.start;
+    let later = c.start > was.start && c.end > was.end && to.end <= was.end;
+    c.overlaps(&was) && (earlier || later)
 }
 
 /// Replace clip `old` on track `t` with `new`, overwriting whatever `new` covers, except a clip that
@@ -214,16 +254,7 @@ pub fn replace_clip(s: &mut Session, t: TrackId, old: soundcraft_model::ClipId, 
         Some(pl) => {
             let was = pl.clips.iter().find(|c| c.id == old).map(Clip::range);
             let to = new.range();
-            // The other half of a crossfade: it overlaps `old` across one edge only, starting before `old` and ending
-            // inside it, or starting inside it and ending after it, and `new` does not reach past that edge. A clip
-            // inside `old`, or covering all of it, shares no crossfade with it and is overwritten as usual.
-            let keep = |c: &Clip| {
-                was.is_some_and(|w| {
-                    let earlier = c.start < w.start && c.end() < w.end && to.start >= w.start;
-                    let later = c.start > w.start && c.end() > w.end && to.end <= w.end;
-                    c.range().intersect(&w).is_some() && (earlier || later)
-                })
-            };
+            let keep = |c: &Clip| was.is_some_and(|w| keeps_crossfade(c.range(), w, to));
             let (kept, rest) = std::mem::take(&mut pl.clips).into_iter().filter(|c| c.id != old).partition(keep);
             pl.clips = rest;
             kept
@@ -286,7 +317,7 @@ mod tests {
     fn a_stretch_over_the_render_limit_is_refused_before_allocating() {
         let hour = Session::default().sample_rate.samples(3600.0);
         let (mut s, clip) = stretched_clip(hour, 0.1);
-        let err = render_stretched(&mut s, "clip.remove_pitch_shift", &clip, clip.length).unwrap_err();
+        let err = render_stretched(&mut s, None, "clip.remove_pitch_shift", &clip, clip.length).unwrap_err();
         assert!(err.to_string().contains("too long to stretch"), "{err}");
 
         let mut e = crate::Engine::new(s);
@@ -296,7 +327,7 @@ mod tests {
 
         // An ordinary stretch still renders, at the length asked for.
         let (mut s, clip) = stretched_clip(1_000, 0.5);
-        let src = render_stretched(&mut s, "clip.remove_pitch_shift", &clip, clip.length).unwrap().unwrap();
+        let src = render_stretched(&mut s, None, "clip.remove_pitch_shift", &clip, clip.length).unwrap().unwrap();
         assert!(s.pool.get(src).unwrap().buffer.channels.iter().all(|c| c.len() == 1_000));
     }
 }

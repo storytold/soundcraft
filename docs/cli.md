@@ -54,6 +54,13 @@ Synth to other tracks. The WAV contains the resulting session mix. With neither 
 release or effects to decay, add `--start 0 --end 12.5`, replacing `12.5` with an end time in seconds
 that extends far enough past the last note.
 
+## Commands that need the open window
+
+There is no audio device here, so nothing can play or record. The commands that start playback or
+recording (`transport.play`, `transport.record`, `edit.play_timeline` and so on) fail and say they need
+the open window, as `window.plugin` does. `soundcraft-cli app` sends them to a running app. To render
+a session without the window, use `--bounce`.
+
 ## Output and exit codes
 
 Results go to standard output, as JSON where a program is meant to read them. `info` (on an audio
@@ -186,6 +193,39 @@ argument to run the bundled command-line program. For example:
 
 The second command lists bounce commands without opening a window. Relative paths remain relative
 to the directory from which you launched the AppImage.
+
+## Phase 1 checks for testers
+
+Two of the Phase 1 finish lines can't run in CI: they need the desktop app, a screen and, for the
+second, an audio device. `phase1-runner` starts the app itself on a scratch settings folder (your
+own settings, presets and autosaves stay untouched), drives it over the control channel
+([control-protocol.md](control-protocol.md)) and prints `PASS` or `FAIL` with the readings. Its exit
+status is 0 only for `PASS`. Build the app, then run a step:
+
+```sh
+cargo build --release -p soundcraft
+cargo run --release -p soundcraft-cli --example phase1-runner -- --app target/release/soundcraft crash
+cargo run --release -p soundcraft-cli --example phase1-runner -- --app target/release/soundcraft dropouts
+```
+
+| Step | What it does | PASS when |
+|---|---|---|
+| `crash` | Edits a session (two tracks, volumes, a marker), waits for the autosave, kills the app it started, starts it again on the same settings folder and asks you to click Recover | the recovered `session.inspect` (`detail: "full"`, ignoring `path`, `dirty`, `undo`, `redo` and each source's `path`, which moves into the autosave folder; the notes of MIDI clips come from `clip.inspect`) equals the one taken before the kill. What that view leaves out is not compared, for example which folder a track is in, the clips on playlists not shown, fade shapes and an instrument's settings |
+| `dropouts` | Opens the output at 48 kHz and 256 samples, plays the session, calls `audio.health {reset: true}` five seconds into playback and reads it a second before the end (or after `--seconds`) | `xruns` and `late_callbacks` are both 0 and the output ran callbacks; `worst_load` and the device are printed. A run counts as `FAIL` when the output did not open at 256 frames and 48 kHz (or fell back to the silent clock), or when at the end of the reading the transport stands still, the playhead moved over 1 s less than the clock (as after a longer stop or a loop) or the output asked for less than 98% of that time's audio (as after it was opened again). A shorter stop or jump back, or a jump forward, can go unnoticed, so leave the app alone while it reads |
+
+Both steps run on the typical test project (#2880), which the runner builds itself: 2 minutes, 10
+tracks and a Master fader. `--tracks 100` builds the big one from the same parts (the Master is not
+counted), and `--session FILE` takes a session of your own.
+The built project plays quietly (a Master fader at -40 dB); a session of your own plays as loud as it is.
+For the packaged macOS app, `--app` is `SoundCraft.app/Contents/MacOS/SoundCraft`. Ctrl-C leaves the
+scratch folder (`soundcraft-phase1…`, a few hundred MB) in the temp folder, and ending only the runner
+leaves the app open.
+On Windows, ASIO4ALL and WASAPI can report 0 `xruns` while
+callbacks run late: read `late_callbacks`, not only `xruns`. Close other audio programs first and
+say which device ran in your report (`audio.health` names it). Some devices run at one buffer size
+only, such as 480 samples: the run then does not count, so make another output the system's default.
+Without a graphics card, drawing can take all the CPU and cause dropouts of its own: set
+`LP_NUM_THREADS=1`. The runner kills only the app it started.
 
 ## Man pages and completions
 

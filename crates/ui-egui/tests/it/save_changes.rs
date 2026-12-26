@@ -195,6 +195,31 @@ fn save_in_the_question_saves_before_closing() {
 }
 
 #[test]
+fn dont_save_lets_open_session_replace_the_modified_one() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-save-changes-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+
+    let mut h = harness();
+    h.state_mut().run("session.save_as", json!({"path": path})).unwrap();
+    mute_kick(&mut h);
+    dialogs::run_or_ask(h.state_mut(), "session.open", json!({"path": path})).unwrap();
+    steps(&mut h);
+    assert_eq!(h.state().dialogs.open_name(), Some("save_changes"));
+    click(&mut h, "Don't Save");
+    // The session is read on a thread of its own, which can take a while.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while h.state().opening.busy() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.step();
+    }
+    assert!(h.state().dialogs.open.is_none());
+    assert!(!h.state().engine.is_dirty(), "the open went through and dropped the change");
+    assert!(!h.state().engine.session().track_by_name("Kick").unwrap().mixer.mute);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn enter_on_a_focused_cancel_neither_saves_nor_closes() {
     let mut h = harness();
     let tracks = h.state().engine.session().tracks.len();
@@ -264,4 +289,44 @@ fn save_in_the_question_saves_before_opening_a_session_read_in_the_browser() {
     h.state_mut().run("session.open", json!({"path": path})).unwrap();
     assert!(h.state().engine.session().track_by_name("Kick").unwrap().mixer.mute);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The song is saved, then its audio goes missing and can't be written again: only memory has it. Saving fails,
+/// and from then on Close and Quit ask first and keep the song until a save has worked.
+#[test]
+fn close_and_quit_keep_a_song_whose_save_failed() {
+    for leave in ["session.close", "app.quit"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Song.scraft").to_string_lossy().into_owned();
+        let audio = dir.path().join("Audio Files");
+        let mut h = harness();
+        h.state_mut().run("session.save_as", json!({"path": path})).unwrap();
+        let tracks = h.state().engine.session().tracks.len();
+        std::fs::remove_dir_all(&audio).unwrap();
+        std::fs::write(&audio, b"in the way").unwrap();
+
+        h.state_mut().run("session.save", json!({})).unwrap_err();
+        for _ in 0..2 {
+            menus::invoke_menu(h.state_mut(), leave, "");
+            steps(&mut h);
+            assert_eq!(h.state().dialogs.open_name(), Some("save_changes"), "{leave}");
+            click(&mut h, "Save");
+            assert!(!h.state().quit_requested, "{leave}");
+            assert_eq!(h.state().engine.session().tracks.len(), tracks, "{leave}");
+            assert!(h.state().engine.is_dirty(), "{leave}");
+            h.state_mut().dialogs.open = None;
+        }
+
+        std::fs::remove_file(&audio).unwrap();
+        menus::invoke_menu(h.state_mut(), leave, "");
+        steps(&mut h);
+        click(&mut h, "Save");
+        let quit = leave == "app.quit";
+        assert_eq!(h.state().quit_requested, quit, "{leave}: a save that worked lets it go");
+        assert!(quit || h.state().engine.session().tracks.is_empty(), "{leave}: the song is closed");
+        let mut e = soundcraft_engine::Engine::default();
+        soundcraft_engine::io::open_session(&mut e, &path).unwrap();
+        let s = e.session();
+        assert!(s.sources.iter().all(|src| s.pool.get(src.id).is_some()), "{leave}: all audio is in the saved song");
+    }
 }
