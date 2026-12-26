@@ -1276,8 +1276,9 @@ fn follow_automation(s: &mut Session, track: TrackId, from: Samples, (by, lock):
 
 /// [`follow_automation`] for a Shuffle trim: the points from `from` (the cut, or the clip's start when it comes out)
 /// up to the clip's old end move by `head` with its audio, and those from there up to the lock by `by`, each by where it
-/// was before the trim. The points under a trimmed head or the last `-tail` of the clip go. When the start moves, each
-/// stretch that moves by its own amount (before the clip, its kept audio, what was after it up to the lock, and the
+/// was before the trim. The points under a trimmed head or the last `-tail` of the clip go, but where only the end is
+/// trimmed and nothing after it moves the lane stays as it is. When the start moves, or a locked clip stops what moves
+/// right, each stretch that moves by its own amount (before the clip, its kept audio, what was after it up to the lock, and the
 /// lock on) keeps the values heard at its edges, as for [`cut_time_from_lane`], so every sample that stays is heard at
 /// the level it had. The new audio of a start pulled out has the clip's level at its start.
 fn follow_trim_automation(
@@ -1293,14 +1294,14 @@ fn follow_trim_automation(
     let start = from.saturating_add(head.min(0));
     // What was after the clip moving right goes up to the lock and no further: the rest of it is silence, as a clip
     // there could not move, and it would land on the locked clip.
-    let reach = if head != 0 && by > 0 && lock != Samples::MAX { lock.saturating_sub(by).max(end) } else { lock };
+    let reach = if by > 0 && lock != Samples::MAX { lock.saturating_sub(by).max(end) } else { lock };
     // The stretches of the old timeline that stay, each with how far it moves.
     let kept = [(Samples::MIN, start, 0), (from, end.saturating_add(tail.min(0)).max(from), head), (end, reach, by), (lock, Samples::MAX, 0)];
     let Some(t) = s.track_mut(track) else { return };
     for l in t.automation.iter_mut().filter(|l| !l.points.is_empty()) {
         // What is heard at the edges of each stretch, and where that is after the trim.
         let mut edges = Vec::new();
-        for &(a, b, by) in kept.iter().filter(|k| head != 0 && k.0 < k.1) {
+        for &(a, b, by) in kept.iter().filter(|k| (head != 0 || reach < lock) && k.0 < k.1) {
             if a != Samples::MIN {
                 edges.push((a.saturating_add(by), l.value_at(a, 0.0)));
             }

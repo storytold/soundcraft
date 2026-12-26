@@ -920,6 +920,23 @@ fn shuffle_start_trim_keeps_the_level_before_a_locked_clip() {
 /// end), every sample of audio that is still there plays at the level it played at before. Points can go anywhere,
 /// inside the clips or outside them.
 #[test]
+fn shuffle_end_trim_out_leaves_a_locked_clip_at_its_level() {
+    let (mut s, t, [_, b, c]) = three_clips();
+    s.find_clip_mut(c).unwrap().time_locked = true;
+    // The point at 4800, in the gap before the locked clip, would land on that clip's own at 5300.
+    level_b(&mut s, t, &[(2000, -6.0), (3200, -9.0), (4800, -12.0), (5300, -3.0)]);
+    let before = s.track(t).unwrap().lane(&AutoParam::Volume).unwrap().clone();
+    trim_clip(&mut s, b, None, Some(3500), true);
+    assert_eq!((s.find_clip(b).unwrap().1.range(), s.find_clip(c).unwrap().1.start), (Range::new(1000, 3500), 5000));
+    let lane = s.track(t).unwrap().lane(&AutoParam::Volume).unwrap();
+    for at in (0..3000).chain(5000..6000) {
+        assert!((lane.value_at(at, 0.0) - before.value_at(at, 0.0)).abs() < 1e-3, "at {at}: {:?}", lane.points);
+    }
+    assert!(lane.points.iter().any(|p| (p.at, p.value) == (5300, -3.0)), "{:?}", lane.points);
+    assert!(lane.points.iter().any(|p| (p.at, p.value) == (3700, -9.0)), "what is not up against it moves: {:?}", lane.points);
+}
+
+#[test]
 fn shuffle_start_trim_keeps_the_level_of_every_sample_that_stays() {
     let mut seed = 0x2545_f491_4f6c_dd1d_u64;
     let mut next = |n: i64| {
