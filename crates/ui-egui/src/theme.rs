@@ -1068,9 +1068,11 @@ pub(crate) fn control_edge(v: &egui::Visuals) -> Color32 {
     v.panel_fill.lerp_to_gamma(ink, hi)
 }
 
-/// The outline of the text field or colour swatch that has the keyboard: egui's own.
+/// The outline of the text field or colour swatch that has the keyboard: egui's own colour, but wider than the
+/// outline at rest, which it would hardly differ from in Light.
 pub(crate) fn focus_edge(light: bool) -> egui::Stroke {
-    if light { egui::Visuals::light() } else { egui::Visuals::dark() }.selection.stroke
+    let own = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
+    egui::Stroke::new(2.0, own.selection.stroke.color)
 }
 
 /// egui's own tick box style, with an outline where egui draws none.
@@ -1101,7 +1103,7 @@ impl egui::theme::StyleProvider<TextEditStyle> for FieldStyle {
         }
         let frame = &mut style.atom_layout.frame;
         if args.state == WidgetState::Active {
-            frame.stroke = self.focus;
+            *frame = frame.apply_stroke_and_expansion_without_layout_shift(self.focus, 0.0);
         } else if frame.stroke.width == 0.0 {
             let edge = egui::Stroke::new(1.0, control_edge(&args.style.visuals));
             *frame = frame.apply_stroke_and_expansion_without_layout_shift(edge, 0.0);
