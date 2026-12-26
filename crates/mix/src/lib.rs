@@ -1682,8 +1682,9 @@ fn delay_send(
     frames: usize,
     heard: std::ops::Range<usize>,
 ) -> bool {
-    if wait == 0 && !line.has_rings() {
-        // A send to a bus never waits, so it may be without rings.
+    if wait == 0 && !line.has_room(tap.len()) {
+        // A send to a bus never waits, so it may be without rings, or have those of another width.
+        line.clear();
         return false;
     }
     line.set(wait, tap.len());
