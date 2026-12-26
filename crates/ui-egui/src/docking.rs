@@ -511,7 +511,12 @@ pub(crate) fn in_front(app: &crate::SoundApp, panel: Panel) -> bool {
     if sync(&mut workspace, app, edit, None).is_err() {
         return false;
     }
-    let layout = workspace.layout();
+    shows(workspace.layout(), panel)
+}
+
+/// Whether `panel` is drawn in `layout`: open and not behind another tab, or the active tab of a group in a collapsed
+/// column, which the layout calls open and shows in a flyout.
+fn shows(layout: &Layout<Panel>, panel: Panel) -> bool {
     match layout.panel_state(&panel) {
         PanelState::Front => true,
         PanelState::Open => {
@@ -560,7 +565,14 @@ fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool, here: Opti
         // Revealed, not only activated: a column collapsed to icons opens too.
         checked(workspace, |next| next.apply(Action::reveal(Panel::PluginSlot), false, permissions).map(drop))?;
     }
-    // Opened on request (the menu, Full browser) while a tab behind another: brought to the front.
+    // Its heading says what the Mix window is narrowed to.
+    if !edit && app.mix_find.reveal && workspace.layout().panel_state(&Panel::Tracks) == PanelState::Open {
+        checked(workspace, |next| next.apply(Action::reveal(Panel::Tracks), false, permissions).map(drop))?;
+    }
+    // Opened on request (the menu, Full browser, the Browser's Plugin Manager button) while a tab behind another: brought to the front.
+    if app.plugin_manager.reveal && workspace.layout().panel_state(&Panel::Plugins) == PanelState::Open {
+        checked(workspace, |next| next.apply(Action::reveal(Panel::Plugins), false, permissions).map(drop))?;
+    }
     if app.plugin_browser.reveal && workspace.layout().panel_state(&Panel::PluginBrowser) == PanelState::Open {
         checked(workspace, |next| next.apply(Action::reveal(Panel::PluginBrowser), false, permissions).map(drop))?;
     }
@@ -578,6 +590,17 @@ fn sync(workspace: &mut Workspace, app: &crate::SoundApp, edit: bool, here: Opti
 fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bool, here: Option<egui::ViewportId>) {
     let layout = workspace.layout();
     app.ui.show_tracks_list = layout.contains(&Panel::Tracks);
+    // `sync` has opened a panel asked for by now, so one that isn't there was closed since.
+    app.mix_find.reveal &= app.ui.show_tracks_list;
+    if !edit {
+        app.mix_find.out_of_sight = layout.panel_state(&Panel::Tracks) != PanelState::Front;
+    }
+    // A picker that isn't drawn can't have the keyboard: the mark its last draw left must not hold Escape back.
+    let other = layout_shown(app, !edit).then(|| if edit { app.ui.mix_docking.layout() } else { app.ui.docking.layout() });
+    let in_front = |p: Panel| shows(layout, p) || other.is_some_and(|l| shows(l, p));
+    let (browser, slot) = (in_front(Panel::PluginBrowser), in_front(Panel::PluginSlot));
+    app.plugin_browser.line_focused &= browser;
+    app.plugin_slot.item_focused &= slot;
     app.ui.show_memory_locations = layout.contains(&Panel::Memory);
     app.ui.show_undo_history = layout.contains(&Panel::History);
     // A plugin window put back by docking reads the marks again, as opening it from the menu does.
@@ -611,6 +634,9 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
         } else {
             app.plugin_slot.reveal
         };
+    }
+    if app.ui.show_plugins {
+        app.plugin_manager.reveal = false;
     }
     if app.ui.show_plugin_browser {
         app.plugin_browser.reveal = false;
@@ -865,7 +891,8 @@ impl DockPanels<Panel> for Panels<'_> {
             Panel::Clips => crate::panels::clip_list(app, ui),
             Panel::Midi => {
                 ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("soundcraft-midi-body"), ui.max_rect()));
-                minimum_body(ui, vec2(420.0, 260.0), |ui| crate::midi_editor::show(app, ui));
+                let least = crate::midi_editor::least_size(app.engine.session());
+                minimum_body(ui, least, |ui| crate::midi_editor::show(app, ui));
             }
             Panel::Memory => crate::panels::memory_locations(app, ui),
             Panel::History => crate::panels::undo_history(app, ui),
@@ -884,11 +911,11 @@ impl DockPanels<Panel> for Panels<'_> {
         let id = crate::framework::session_view_id(self.edit);
         let view = ui.interact(rect, id, egui::Sense::focusable_noninteractive());
         view.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Canvas, true, crate::localization::text(Panel::Canvas.label())));
-        // The shortcuts read the root window's keys only, so a Mix window of its own leaves Tab to the focus. A press of
+        // Tab moves the edit cursor, which a Mix window of its own doesn't show: it leaves Tab to the focus. A press of
         // Tab is the view's to its release: the repeats of the one that reached the last stop stay here.
-        let shortcuts_run = ui.ctx().viewport_id() == egui::ViewportId::ROOT;
+        let main_window = ui.ctx().viewport_id() == egui::ViewportId::ROOT;
         let held = self.app.docks.view_focus(self.edit).kept_tab && ui.input(|input| input.key_down(egui::Key::Tab));
-        let keeps = |app: &crate::SoundApp, shift| shortcuts_run && (held || crate::shortcuts::tab_has_work(app, shift));
+        let keeps = |app: &crate::SoundApp, shift| main_window && (held || crate::shortcuts::tab_has_work(app, shift));
         let keeps_tab = |app: &crate::SoundApp| (keeps(app, false), keeps(app, true));
         // Declared before the widgets drawn over it, for its place in Tab order, and again after this pass's input has
         // changed what Tab has to do.
@@ -918,7 +945,7 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
         if edit { std::mem::replace(&mut app.ui.docking, edit_default()) } else { std::mem::replace(&mut app.ui.mix_docking, mix_default()) };
     let before_sync = workspace.clone();
     if let Err(error) = (if edit { validate(&workspace) } else { validate_mix(&workspace) }).and_then(|()| sync(&mut workspace, app, edit, here)) {
-        app.ui.status = crate::localized_format!("Panel layout could not be restored: {error}", error = error);
+        app.ui.say(crate::localized_format!("Panel layout could not be restored: {error}", error = error));
         workspace = if edit { edit_default() } else { mix_default() };
         let _ = sync(&mut workspace, app, edit, here);
     }
@@ -953,7 +980,7 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
     store(app, workspace, edit);
     for action in actions {
         if let Err(error) = command_for(app, &DockCommand::Layout(action), edit) {
-            app.ui.status = crate::localized_format!("Panel move was not applied: {error}", error = error);
+            app.ui.say(crate::localized_format!("Panel move was not applied: {error}", error = error));
         }
     }
 }
