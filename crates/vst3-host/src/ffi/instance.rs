@@ -76,6 +76,8 @@ pub(crate) struct Instance {
     pub(super) controller_initialized: bool,
     pub(super) active: bool,
     pub(super) processing: bool,
+    /// `process` was called since processing started, so the plugin may hold audio.
+    pub(super) processed: bool,
     pub(super) max_frames: usize,
     /// `kRealtime` or `kOffline`, for `setupProcessing` and every `process` call.
     pub(super) process_mode: i32,
@@ -425,12 +427,29 @@ impl Instance {
         }
     }
 
-    /// Leaves the processing state (`setProcessing(false)`); the next [`Instance::process`]
-    /// enters it again. The API allows this on the audio thread and means it for what a host
-    /// does at a stop or a jump: plugins drop what they still hold there (delay lines, reverb
-    /// tails), where `setActive(false)` would have them free and allocate their buffers.
+    /// Enters the processing state (`setProcessing(true)`). Plugins may clear their delay lines
+    /// here, which takes time. True when it was not in that state yet.
+    pub fn start_processing(&mut self) -> bool {
+        if !self.active || self.processing {
+            return false;
+        }
+        let Some(p) = self.processor() else { return false };
+        // Many plugins return kNotImplemented here; that is not an error.
+        // SAFETY: valid, active processor.
+        unsafe { p.setProcessing(1) };
+        self.processing = true;
+        self.processed = false;
+        true
+    }
+
+    /// Leaves the processing state (`setProcessing(false)`), unless nothing was processed since it
+    /// was entered: there is nothing to drop then. [`Instance::start_processing`] or the next
+    /// [`Instance::process`] enters it again. The API allows this on the audio thread and means it
+    /// for what a host does at a stop or a jump: plugins drop what they still hold there (delay
+    /// lines, reverb tails), where `setActive(false)` would have them free and allocate their
+    /// buffers.
     pub fn stop_processing(&mut self) {
-        if !self.processing {
+        if !self.processing || !self.processed {
             return;
         }
         if let Some(p) = self.processor() {
@@ -498,12 +517,8 @@ impl Instance {
             return Err(Vst3Error::Process("block larger than the configured size".into()));
         }
         let p = self.processor.clone().ok_or_else(|| Vst3Error::Process("no audio processor".into()))?;
-        if !self.processing {
-            // Many plugins return kNotImplemented here; that is not an error.
-            // SAFETY: valid, active processor.
-            unsafe { p.setProcessing(1) };
-            self.processing = true;
-        }
+        self.start_processing();
+        self.processed = true;
         self.in_params.clear();
         for &(id, v, order) in params.iter().take(PARAM_QUEUE_CAP) {
             self.in_params.set(id, 0, v.clamp(0.0, 1.0), order);

@@ -402,6 +402,26 @@ fn reset_drops_what_an_effect_still_holds() {
     assert!(io[0][1] > 0.1);
 }
 
+/// Started while the transport stands still, a plugin has nothing left to start in the first block
+/// after Play, whose own reset must not undo it (#4065).
+#[test]
+fn a_plugin_started_ahead_does_not_start_again_in_the_first_block() {
+    let mut p = fixture_gain();
+    block(&mut p);
+    take_fixture_calls();
+    p.reset();
+    assert!(p.start_ahead());
+    assert_eq!(take_fixture_calls(), ["setProcessing(false)", "setProcessing(true)"]);
+    assert!(!p.start_ahead(), "it runs already");
+    p.reset();
+    block(&mut p);
+    let calls = take_fixture_calls();
+    assert!(!calls.iter().any(|c| c.starts_with("setProcessing")), "{calls:?}");
+    // It has processed again, so a reset drops what it holds.
+    p.reset();
+    assert_eq!(take_fixture_calls(), ["setProcessing(false)"]);
+}
+
 #[test]
 fn many_instances_create_and_drop_cleanly() {
     let (g, s) = (id_of("Fixture Gain"), id_of("Fixture Synth"));
