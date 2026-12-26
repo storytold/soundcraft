@@ -493,16 +493,20 @@ fn a_drag_whose_finger_the_system_takes_back_drops_nothing_in_the_separate_windo
 /// Touch writes a fader while it is held.
 #[test]
 fn touch_writes_no_more_for_a_fader_whose_finger_the_system_takes_back() {
-    let written = |end| {
+    let written = |end, mouse_held: bool| {
         let ride = [("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "touch"})), ("transport.play", json!({"from": 0}))];
         let [tracks, ..] = tracks_and_panels(&ride, &|at| {
             let (fader, mute) = (at(MainWindow::Mix, "Kick level"), at(MainWindow::Mix, "Mute for Snare"));
             let down = fader + vec2(0.0, 40.0);
             let next = [vec![finger(1, end, down), finger(2, TouchPhase::Start, mute)], vec![(MainWindow::Mix, Vec::new()); 10]].concat();
-            [finger_drag(1, fader, down), next].concat()
+            let (beside, moved) = (at(MainWindow::Edit, "Hats track name"), Event::PointerMoved);
+            let mouse = if mouse_held { vec![(MainWindow::Edit, vec![moved(beside), button(beside, true)])] } else { Vec::new() };
+            [mouse, finger_drag(1, fader, down), next].concat()
         });
         let kick = serde_json::from_value::<Vec<soundcraft_model::Track>>(tracks).unwrap().remove(0);
         kick.lane(&soundcraft_model::AutoParam::Volume).expect("Touch writes the drag").points.len()
     };
-    assert_eq!(written(TouchPhase::Cancel), written(TouchPhase::End), "the next finger holds Snare's Mute");
+    let lifted = written(TouchPhase::End, false);
+    assert_eq!(written(TouchPhase::Cancel, false), lifted, "the next finger holds Snare's Mute");
+    assert_eq!(written(TouchPhase::Cancel, true), lifted, "the mouse holds a track in the main window");
 }

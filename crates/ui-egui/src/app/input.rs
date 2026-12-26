@@ -1,4 +1,4 @@
-use super::{SoundApp, json, sampler_window};
+use super::{Gesture, SoundApp, json, sampler_window};
 
 #[derive(Default)]
 pub(crate) struct HeldPress {
@@ -122,7 +122,11 @@ impl SoundApp {
 
     /// `raw_input_hook` doesn't run for the separate Mix window. This comes after the last widget of its pass, which has had all input.
     pub(crate) fn end_mix_pass(&mut self, ctx: &egui::Context) {
+        let on_a_control = self.held_press_in_mix.held.as_ref().is_some_and(|held| !held.free);
         if self.held_press_in_mix.taken_back(ctx, &mut ctx.input(|i| i.events.clone())) {
+            if on_a_control && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
+                self.gesture = None;
+            }
             ctx.input_mut(|i| i.pointer = Default::default());
             ctx.stop_dragging();
             // The mouse can drag something in the main window meanwhile.
