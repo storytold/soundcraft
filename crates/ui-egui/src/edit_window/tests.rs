@@ -9768,3 +9768,119 @@ fn undo_while_a_tempo_change_is_held_ends_the_drag() {
     assert_eq!(tempos(&h.state().engine), before, "the drag is over");
     assert!(!h.state().ui.status.contains("tempo_move"), "{}", h.state().ui.status);
 }
+
+/// A demo clip cut in two where both halves have audio past the cut, and the foot of the boundary between them.
+fn cut_clip() -> (Harness<'static, SoundApp>, TrackId, Clip, Clip, Pos2) {
+    let mut h = smart_demo();
+    let tl = timeline(&h);
+    let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 30.0 && xe < tl.max.x - 100.0 && xe - xs > 160.0);
+    let track = h.state().engine.session().find_clip(clip.id).unwrap().0;
+    let cut = clip.start + clip.length / 2;
+    h.state_mut().engine.execute("edit.separate", &json!({"tracks": [track.0], "at": cut})).unwrap();
+    h.step();
+    let s = h.state().engine.session();
+    let clips = s.track(track).unwrap().clips();
+    let a = clips.iter().find(|c| c.end() == cut).unwrap().clone();
+    let b = clips.iter().find(|c| c.start == cut).unwrap().clone();
+    let foot = pos2(x_of(s, tl, cut), lane.max.y - 3.0);
+    (h, track, a, b, foot)
+}
+
+fn crossfade_pointer(h: &Harness<SoundApp>) -> bool {
+    let crossing = |at: Pos2, points: &[Pos2; 2]| points[0].lerp(points[1], 0.5).distance(at) < 0.01;
+    let at = h.input().events.iter().rev().find_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None });
+    let at = at.or_else(|| h.ctx.input(|i| i.pointer.hover_pos())).unwrap();
+    h.output().platform_output.cursor_icon == egui::CursorIcon::None
+        && h.output().shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment { points, .. } if crossing(at, points)))
+}
+
+#[test]
+fn the_smart_tool_pulls_a_crossfade_out_of_the_foot_of_a_boundary() {
+    // From either side of the boundary, and pulled either way.
+    for (press, pull) in [(0.0, 30.0), (-3.0, -30.0), (3.0, 30.0)] {
+        let (mut h, track, a, b, foot) = cut_clip();
+        let before = h.state().engine.session().clone();
+        let undo = h.state().engine.undo_history().len();
+        let from = foot + vec2(press, 0.0);
+        h.hover_at(from);
+        h.step();
+        assert!(crossfade_pointer(&h), "the pointer shows the crossfade");
+        let to = foot + vec2(pull, 0.0);
+        h.drag_at(from);
+        h.hover_at(to);
+        h.run_steps(2);
+        assert!(matches!(h.state().gesture, Some(Gesture::Crossfade { .. })), "{:?}", h.state().gesture);
+        assert_eq!(h.state().engine.session(), &before, "nothing changes before the release");
+        let at = sample_at(&before, timeline(&h), to.x);
+        let shown = super::drag::crossfade_drag_span(&before, track, (a.id, b.id), at).unwrap();
+        fade_shot(&mut h, &format!("crossfade{pull}-preview"));
+        h.drop_at(to);
+        h.step();
+        fade_shot(&mut h, &format!("crossfade{pull}-released"));
+        let s = h.state().engine.session();
+        let (a2, b2) = (s.find_clip(a.id).unwrap().1, s.find_clip(b.id).unwrap().1);
+        assert_eq!(Range::new(b2.start, a2.end()), shown, "the release makes what the drag showed");
+        assert_eq!((shown.start, shown.end), (2 * a.end() - shown.end, shown.end), "as far on both sides");
+        let len = shown.end - shown.start;
+        assert!(len > 0);
+        assert_eq!((a2.fade_out.len, b2.fade_in.len), (len, len));
+        assert_eq!((a2.start, b2.end(), a2.fade_in, b2.fade_out), (a.start, b.end(), a.fade_in, b.fade_out));
+        assert_eq!(h.state().engine.undo_history().len(), undo + 1);
+        assert!(h.state_mut().engine.undo());
+        assert_eq!(h.state().engine.session().track(track), before.track(track));
+    }
+}
+
+#[test]
+fn only_the_foot_of_a_boundary_crossfades() {
+    let (mut h, track, a, b, foot) = cut_clip();
+    let lane = h.state().engine.session().track(track).unwrap().clone();
+    let row = h.state().edit_layout.rows.iter().find(|(i, _)| *i == track.0).map(|(_, r)| rect(*r)).unwrap();
+    let lane = lane_rect(h.state().engine.session(), &lane, row, timeline(&h));
+    // Higher up the edge still trims, and so does the foot of an edge with no clip beside it.
+    let outer = x_of(h.state().engine.session(), timeline(&h), b.end()) - 2.0;
+    let mut places = vec![pos2(foot.x + 2.0, lane.center().y), pos2(foot.x + 2.0, lane.min.y + lane.height() * 0.75)];
+    if !h.state().engine.session().track(track).unwrap().clips().iter().any(|c| c.start == b.end()) {
+        places.push(pos2(outer, foot.y));
+    }
+    for at in places {
+        h.hover_at(at);
+        h.step();
+        assert!(!crossfade_pointer(&h));
+        h.drag_at(at);
+        h.hover_at(at - vec2(20.0, 0.0));
+        h.step();
+        assert!(matches!(h.state().gesture, Some(Gesture::TrimStart { .. } | Gesture::TrimEnd { .. })), "{:?}", h.state().gesture);
+        h.key_press(egui::Key::Escape);
+        h.drop_at(at);
+        h.step();
+    }
+    assert_eq!(h.state().engine.session().find_clip(a.id).unwrap().1.length, a.length);
+    // The Trim tool trims there too.
+    h.state_mut().engine.execute("edit.tool", &json!({"tool": "trim"})).unwrap();
+    h.hover_at(foot);
+    h.step();
+    assert!(!crossfade_pointer(&h));
+}
+
+#[test]
+fn a_pulled_crossfade_keeps_clear_of_other_fades_and_clips() {
+    let (h, track, a, b, _) = cut_clip();
+    let mut t = h.state().engine.session().track(track).unwrap().clone();
+    let cut = a.end();
+    let far = cut + a.length + b.length;
+    let fade = |len| soundcraft_model::Fade { len, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
+    let clips = &mut t.playlist_mut().unwrap().clips;
+    clips.retain(|c| c.id == a.id || c.id == b.id);
+    clips.iter_mut().find(|c| c.id == a.id).unwrap().fade_in = fade(1000);
+    clips.iter_mut().find(|c| c.id == b.id).unwrap().fade_out = fade(2000);
+    let ids = (a.id, b.id);
+    assert_eq!(super::drag::crossfade_drag_range(&t, ids, far), Some(Range::new(a.start + 1000, b.end() - 2000)));
+    assert_eq!(super::drag::crossfade_drag_range(&t, ids, cut), None, "not pulled");
+    // A clip crossfaded into the first one reaches further in than its fade.
+    let mut z = a.clone();
+    z.id = ClipId(9_999_999);
+    z.start = a.start - a.length + 3000;
+    t.playlist_mut().unwrap().clips.insert(0, z);
+    assert_eq!(super::drag::crossfade_drag_range(&t, ids, far), Some(Range::new(a.start + 3000, b.end() - 2000)));
+}
