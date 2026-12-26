@@ -155,6 +155,29 @@ fn convert_warns_about_damaged_packets_and_never_replaces_the_source_with_them()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The converted length counts, so a high rate makes a short file too long (#3888).
+#[test]
+fn convert_refuses_what_it_would_cut_short_and_writes_nothing() {
+    let dir = tmpdir("too-long");
+    let (src, out) = (dir.join("take.wav"), dir.join("out.wav"));
+    write_wav16(&src, &[1000; 96_000]);
+    let bytes = std::fs::read(&src).unwrap();
+    // 2 s at 200 MHz: 400,000,000 samples, past the 268,435,456 a conversion gives.
+    let run = |args: &[&std::ffi::OsStr]| {
+        let mut cli = Command::new(common::soundcraft_cli_binary());
+        cli.env("SOUNDCRAFT_NO_PREFS", "1").arg("convert").args(args).args(["--rate", "200000000", "--bit-depth", "16"]).output().unwrap()
+    };
+    for args in [&[src.as_os_str(), out.as_os_str()][..], &[src.as_os_str(), src.as_os_str(), "--in-place".as_ref()]] {
+        let o = run(args);
+        assert_eq!(o.status.code(), Some(1));
+        let want = format!("error: {}: too long to convert to 200000000 Hz (at most 1 s)\n", src.display());
+        assert_eq!(String::from_utf8_lossy(&o.stderr), want);
+    }
+    assert!(!out.exists());
+    assert_eq!(std::fs::read(&src).unwrap(), bytes);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn convert_keeps_the_speaker_layout() {
     use craft_audio::ChannelLayout;

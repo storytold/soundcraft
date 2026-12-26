@@ -157,3 +157,27 @@ fn same_folder_stream_copy_is_complete_deduplicated_and_never_publishes_a_trunca
     let after: std::collections::HashSet<_> = std::fs::read_dir(&audio_dir).unwrap().map(|item| item.unwrap().file_name()).collect();
     assert_eq!(after, before, "failed writes clean up their isolated stage");
 }
+
+#[test]
+fn a_linked_source_is_reported_and_stays_external_on_reopen() {
+    let dir = Scratch::new("linked");
+    let mut e = fixture();
+    let wav = dir.0.join("original.wav");
+    let id = e.session().sources[0].id;
+    let options = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+    std::fs::write(&wav, craft_audio::encode(&e.session().pool.get(id).unwrap().buffer, &options).unwrap()).unwrap();
+    let source = &mut e.session_mut().sources[0];
+    source.path = wav.to_string_lossy().into_owned();
+    source.reference.external = true;
+    source.unsaved = false;
+    let preview = e.execute("session.save_copy_preview", &json!({})).unwrap();
+    assert_eq!(preview["linked_audio"], 1);
+    let copy = dir.0.join("dest/Copy.scraft");
+    let result = e.execute("session.save_copy", &json!({"path":copy})).unwrap();
+    assert_eq!(result["linked_audio"], 1);
+    assert_eq!(result["audio_complete"], false);
+    let mut reopened = Engine::default();
+    assert!(io::open_session(&mut reopened, copy).unwrap().is_empty());
+    assert_eq!(PathBuf::from(&reopened.session().sources[0].path), wav);
+    assert!(reopened.session().sources[0].reference.external);
+}

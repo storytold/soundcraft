@@ -1,6 +1,7 @@
 # Save Session Copy In
-Use **File → Save Session Copy In** to package the open session's audio without retargeting the working document. A copy refuses missing or inconsistent audio instead of exporting a session that depends on absent files. This is separate from ordinary Save, Save As and recovery, which can keep references that you want to restore later. The native writer re-encodes the associated audio into Float32 WAV, checking existing candidates by content before reusing them. Disk-backed takes are decoded and written a block at a time, including copies in the same folder. The web build downloads a session bundle.
 
-The command **session.save_copy_preview** returns audio readiness, the missing or invalid source counts, a bounded list of issues and the count of video references. It does not read the destination or write files. Disk-backed audio is checked against its opened metadata in the preview and decoded on export; a later read failure still fails the copy. **session.save_copy** repeats the preflight before writing. A successful result applies only to session audio: external video and plugin assets are not checked or packaged.
+File → Save Session Copy In checks for missing audio, inconsistent source lengths and references to undeclared sources before writing. Restore missing material first. Ordinary Save remains available for sessions with offline sources.
 
-On desktop, available live plugin state is applied only to the copy, not to the open session. Copy does not change the open session’s dirty state, undo history or path.
+On desktop, linked audio stays where it is. The dialog reports the number of links. Keep the linked files available when moving a copy. Long recordings are copied in blocks. The open session keeps its original path, edits and undo history.
+
+Use `session.save_copy_preview` for a read-only check of loaded audio. Its `ready` field does not guarantee a later disk read or write will succeed. The desktop `session.save_copy` result reports `linked_audio` and sets `audio_complete` to false if any audio remains linked. Neither command verifies video files or external plug-in assets.
