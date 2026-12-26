@@ -16,7 +16,9 @@ les sorties de la carte son, et la ramène par ses entrées, comme un plug-in.
 5. Notez les réglages de l'appareil, ou joignez-en une photo (JPEG ou PNG). La photo reste à sa place : la session garde son chemin.
 
 La mesure est à refaire quand la carte son, sa fréquence ou son buffer changent : la fenêtre le dit. Avec ASIO, l'entrée et la sortie
-avancent ensemble, donc la mesure reste valable d'une ouverture à l'autre. Avec les autres pilotes, elle vaut jusqu'à la fermeture.
+avancent ensemble, donc la mesure reste valable d'une ouverture à l'autre. Avec les autres pilotes, elle vaut jusqu'à la fermeture
+ou au prochain décrochage. Sous Linux, un serveur de son comme PulseAudio peut décaler le retour sans le signaler : préférez-y
+l'accès direct à la carte.
 
 ## Bounce
 
