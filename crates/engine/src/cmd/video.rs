@@ -80,6 +80,7 @@ mod tests {
     use crate::Engine;
     use serde_json::json;
     use soundcraft_model::{ChannelFormat, Clip, ClipContent, Session, SourceId, TrackKind, VideoSource};
+    use soundcraft_time::MAX_POSITION;
 
     fn video_engine() -> (Engine, soundcraft_model::TrackId) {
         let mut e = Engine::default();
@@ -418,6 +419,12 @@ mod tests {
                 assert_eq!(picture, if *path == alone { vec![] } else { vec![4_800] }, "{path}");
             }
         }
+        // Where the timeline ends before the sound starts, only the picture comes in, and the reason is told.
+        let mut e = Engine::default();
+        let r = e.execute("file.import_video", &json!({"path": late, "at": MAX_POSITION - 12_000})).unwrap();
+        assert!(r["audio"].is_null() && r["audio_error"].as_str().unwrap().contains("past the end"), "{r}");
+        assert!(e.messages.iter().any(|m| m.contains("past the end")), "{:?}", e.messages);
+        assert!(e.session().tracks.iter().all(|t| t.kind == TrackKind::Video));
     }
 
     /// Without a folder to convert into, only a soundtrack that is too long is left out, with the reason.
