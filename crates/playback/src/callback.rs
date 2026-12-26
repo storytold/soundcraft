@@ -2172,6 +2172,14 @@ impl Side {
         }
     }
 
+    /// Gives every open editor window its turn, however long that takes: what a plugin reports only
+    /// from its window's timer can't wait for a next call when its instance is about to go away.
+    pub(crate) fn service_every_window(&mut self) {
+        for e in self.editors.values_mut().filter(|e| e.is_open()) {
+            e.service_window();
+        }
+    }
+
     /// Services the editors; returns the parameter edits made in them since the last call. A plugin
     /// also reports values nobody turned, as when it loads or builds its window, and taken as edits
     /// those would replace the ones the session holds. So a report counts only from a window that has
@@ -2187,6 +2195,12 @@ impl Side {
             } else {
                 None
             };
+            let settled = heard.opened.is_none_or(|at| at.elapsed() >= OPENING);
+            if settled && !heard.was_settled && e.is_open() {
+                // Among many slow windows it may not have had its turn yet (see `service_windows`). What the plugin
+                // does as its window opens belongs to this look: later it would pass for the user's edit.
+                e.service_window();
+            }
             // Before the reports are read: those of every block counted here are among them.
             let blocks = e.blocks_run();
             let mut edits = e.idle();
@@ -2201,7 +2215,6 @@ impl Side {
                 heard.start = None;
             }
             heard.drop_start_values(&mut edits);
-            let settled = heard.opened.is_none_or(|at| at.elapsed() >= OPENING);
             let is_open = e.is_open();
             let note_open = is_open && settled && std::mem::take(&mut heard.first_open);
             if is_open && settled {

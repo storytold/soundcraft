@@ -247,6 +247,11 @@ pub struct Clipboard {
     pub midi_tick_lengths: std::collections::BTreeMap<soundcraft_model::ClipId, i64>,
     /// The Clip Effects of the copied clips that have any, as they were at the copy.
     pub effects: std::collections::BTreeMap<soundcraft_model::ClipId, ClipEffects>,
+    /// Where the copied MIDI clips were in musical time, from the start of the copied range: a paste where the tempo is
+    /// another one fits them to it.
+    pub midi_places: std::collections::BTreeMap<soundcraft_model::ClipId, edit::TickSpan>,
+    /// The tempos at copy time and where the copied range started: automation pasted with MIDI clips stays with their notes.
+    pub copied_at: Option<(soundcraft_time::TempoMap, soundcraft_time::SampleRate, Samples)>,
     pub automation: Vec<Vec<soundcraft_model::AutomationLane>>,
     /// Per track, the curve of each lane with breakpoints as it played over the copied range, its
     /// edge values included (Cut and Copy only). Automation Follows Edit pastes it outside Shuffle;
@@ -368,6 +373,7 @@ impl Clipboard {
                 let end = start.saturating_add(clip.length);
                 let ticks = |at| session.tempo.samples_to_ticks(at, session.sample_rate);
                 self.midi_tick_lengths.insert(clip.id, ticks(end).saturating_sub(ticks(start)));
+                self.midi_places.insert(clip.id, edit::TickSpan::of(session, soundcraft_time::Range::new(start, end), range_start));
             }
         }
         self.tracks.push(clips);
@@ -385,7 +391,20 @@ impl Clipboard {
     /// An empty clipboard for material copied from `range`.
     pub fn of_range(s: &Session, range: soundcraft_time::Range) -> Clipboard {
         let line = s.grid_line_at_or_before(range.start);
-        Clipboard { length: range.len(), grid_offset: range.start.saturating_sub(line), ..Clipboard::default() }
+        Clipboard {
+            length: range.len(),
+            copied_at: Some((s.tempo.clone(), s.sample_rate, range.start)),
+            grid_offset: range.start.saturating_sub(line),
+            ..Clipboard::default()
+        }
+    }
+
+    /// How long the copied range is in `s` from `at` on when it keeps its length in ticks, as MIDI does.
+    pub(crate) fn range_at(&self, s: &Session, at: Samples) -> Samples {
+        self.copied_at.as_ref().map_or(self.length, |(tempo, sr, start)| {
+            let copied = soundcraft_time::Range::new(*start, start.saturating_add(self.length));
+            edit::TickSpan::between(edit::TimeCtx { tempo, sr: *sr }, copied).length_at(s, at, self.length)
+        })
     }
 
     /// Keep a copy of the Auto Rename schemes that the copied clips use, as `s` holds them.
@@ -785,7 +804,10 @@ pub struct Engine {
     pub(crate) zoom_fit: ZoomFit,
     /// The identity of a source's file as decoded at the file's own rate, kept for the audio it
     /// was found for, so a track preset doesn't decode the file again (see `cmd::track_more`).
-    pub(crate) file_audio: std::cell::RefCell<HashMap<soundcraft_model::SourceId, cmd::track_more::FileAudio>>,
+    pub(crate) file_audio: std::cell::RefCell<HashMap<soundcraft_model::SourceId, Vec<cmd::track_more::FileAudio>>>,
+    /// The fingerprint of a source the session plays from disk, kept for that audio in the same
+    /// way: finding it takes reading the whole file.
+    pub(crate) streamed_audio: std::cell::RefCell<HashMap<soundcraft_model::SourceId, cmd::track_more::Known<String>>>,
     /// A finished search of the Media Folders ([`Engine::offer_refresh`]).
     #[cfg(any(unix, windows))]
     refreshed: Option<managed::Refreshed>,
@@ -987,6 +1009,7 @@ impl Engine {
             settings_dir: None,
             zoom_fit: ZoomFit::default(),
             file_audio: Default::default(),
+            streamed_audio: Default::default(),
             #[cfg(any(unix, windows))]
             refreshed: None,
         }
@@ -1258,6 +1281,7 @@ impl Engine {
         self.tap_event = None;
         self.zoom_fit = ZoomFit::default();
         self.file_audio.borrow_mut().clear();
+        self.streamed_audio.borrow_mut().clear();
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
         self.file_replaced = false;
@@ -1572,8 +1596,13 @@ impl Engine {
     /// (with those a gesture's step displaced, which cancelling it puts back), and the session as
     /// last saved, which reopening it brings back.
     pub(crate) fn kept_docs(&self) -> impl Iterator<Item = &Session> {
+        self.kept_doc_arcs().map(Arc::as_ref)
+    }
+
+    /// [`Engine::kept_docs`], to hold on to them while the live one changes.
+    pub(crate) fn kept_doc_arcs(&self) -> impl Iterator<Item = &Arc<Session>> {
         let displaced = self.merge_start.iter().flat_map(|m| m.redo.iter().chain(&m.evicted).chain(m.undo_before_zoom_cancel.iter().flatten()));
-        self.undo.iter().chain(&self.redo).chain(displaced).map(|h| h.doc.as_ref()).chain(std::iter::once(self.saved.as_ref()))
+        self.undo.iter().chain(&self.redo).chain(displaced).map(|h| &h.doc).chain(std::iter::once(&self.saved))
     }
 
     /// Uses `settings` as this computer's Media Folders, for the thread that writes waveform
@@ -1915,6 +1944,7 @@ impl Engine {
         self.undo_name = None;
         let side_effects = (self.clipboard.clone(), self.messages.clone(), self.transport_requests.clone(), self.last_selection.clone());
         let messages_total = self.messages_total;
+        let rendered = io::begin_rendered();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)));
         // Asking for the document copies it, so a command that then finds nothing to do leaves an equal copy. That is no
         // change: its step would undo nothing, and making it would drop Redo. A plug-in given its state anew is one.
@@ -1933,6 +1963,7 @@ impl Engine {
                 self.dirty = dirty;
                 (self.clipboard, self.messages, self.transport_requests, self.last_selection) = side_effects;
                 self.messages_total = messages_total;
+                io::end_rendered(rendered, true);
                 return Err(EngineError::Internal(id.to_string(), panic_message(&*p)));
             }
         };
@@ -1951,6 +1982,7 @@ impl Engine {
         }
         match result {
             Ok(v) => {
+                io::end_rendered(rendered, false);
                 // A command that adds or reorders tracks may leave a folder apart from its members
                 // (a new track inserted after a member, say): put the folder order back, in the same
                 // step.
@@ -2005,10 +2037,13 @@ impl Engine {
                 // Commands must not leave half-applied edits behind.
                 self.state_gens = gens;
                 if !Arc::ptr_eq(&before, &self.doc) {
-                    self.doc = io::still_write_again(before, &self.doc);
+                    let marked = io::still_write_again(Arc::clone(&before), &self.doc);
+                    // Audio that has to be written again is a change only a save settles.
+                    self.dirty = dirty || !Arc::ptr_eq(&before, &marked);
+                    self.doc = marked;
                     self.revision = self.revision.wrapping_add(1);
-                    self.dirty = dirty;
                 }
+                io::end_rendered(rendered, true);
                 Err(e)
             }
         }

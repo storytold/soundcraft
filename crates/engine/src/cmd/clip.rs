@@ -216,6 +216,7 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = clip_ids_param(e, p);
     let ratio = f64_or(p, "ratio", 1.0).clamp(0.05, 20.0);
     refuse_covered_clips(e.session(), &ids, ratio)?;
+    let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut rendered = 0;
     let mut skipped = 0;
@@ -236,7 +237,7 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
             continue;
         }
         let out_len = soundcraft_time::to_samples(base.length as f64 * ratio).max(1);
-        let Some(src) = super::more_util::render_stretched(s, "clip.elastic_properties", &base, out_len)? else {
+        let Some(src) = super::more_util::render_stretched(s, folder.as_ref(), "clip.elastic_properties", &base, out_len)? else {
             skipped += 1;
             continue;
         };

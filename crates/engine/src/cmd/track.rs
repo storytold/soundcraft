@@ -1292,6 +1292,7 @@ fn keep_strip_of_channel(new: &mut Track, src: &Track, ch: usize) {
 fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.split_into_mono", p)?;
     split_preflight(e.session(), &tracks)?;
+    let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut out = Vec::new();
     let mut mono_sources = std::collections::BTreeMap::new();
@@ -1341,7 +1342,7 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
                             let original = s.source(*source);
                             let name = format!("{}.{suffix}.wav", original.map_or(c.name.as_str(), |source| source.name.as_str()));
                             let time_reference = original.map_or(0, |source| source.time_reference);
-                            let id = crate::io::add_source(s, &name, buf, None, soundcraft_model::FileFormat::Wav);
+                            let id = crate::io::add_rendered(s, folder.as_ref(), &name, buf);
                             if let Some(source) = s.sources.iter_mut().find(|source| source.id == id) {
                                 source.time_reference = time_reference;
                             }

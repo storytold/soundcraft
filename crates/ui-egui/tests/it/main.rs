@@ -83,6 +83,7 @@ mod midi_view_switch;
 mod mix_all_views_insert_instrument;
 mod mix_color_bands;
 mod mix_comments;
+mod mix_find;
 mod mix_folders;
 mod mix_instrument_section;
 mod mix_narrow_headers;

@@ -853,6 +853,8 @@ pub struct SoundApp {
     /// next draws, so a window not on screen catches up when it is shown.
     pub(crate) edit_scroll_into_view: Option<TrackId>,
     pub(crate) mix_scroll_into_view: Option<TrackId>,
+    /// The strips the Mix window is narrowed to.
+    pub(crate) mix_find: mix_window::MixFind,
     pub synthetic: Vec<egui::Event>,
     /// The one synthetic batch handed to egui and not yet applied by a settled UI pass. Hidden
     /// logic-only ticks neither apply nor drop it.
