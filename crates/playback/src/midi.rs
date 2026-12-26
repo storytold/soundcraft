@@ -188,6 +188,8 @@ pub struct MidiFeed {
     overflow_at: Vec<AtomicI64>,
     /// Where the playhead the player heard stood when the audio thread finished `stop_pass`.
     stop_at: AtomicI64,
+    /// Where the render position stood then: how far the transport had got.
+    stop_rendered: AtomicI64,
     stop_pass: AtomicU64,
     /// A clock set by a test in place of the real one (`i64::MIN`: the real one).
     #[cfg(test)]
@@ -217,6 +219,7 @@ impl Default for MidiFeed {
             begin_pending: AtomicBool::new(false),
             overflow_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
             stop_at: AtomicI64::new(0),
+            stop_rendered: AtomicI64::new(0),
             stop_pass: AtomicU64::new(0),
             #[cfg(test)]
             test_clock: AtomicI64::new(i64::MIN),
@@ -503,8 +506,13 @@ impl MidiFeed {
     /// recorded. `at` is where the heard playhead stood then (the render position less the
     /// output latency), and not before anything the take holds in that round: the positions in
     /// the take, and the marks of the loop going round, are all from before it or at it.
-    pub(crate) fn capture_done(&self, pass: u64, at: Samples) {
+    /// `rendered` is the render position then: how far the transport had got, which tells a
+    /// pass that ran to the end of its range from one stopped just before (the heard position
+    /// alone cannot: it is held at the first position heard, and lags by the output latency at the
+    /// transport speed of the capture).
+    pub(crate) fn capture_done(&self, pass: u64, at: Samples, rendered: Samples) {
         self.stop_at.store(at, Ordering::Release);
+        self.stop_rendered.store(rendered, Ordering::Release);
         self.stop_pass.store(pass, Ordering::Release);
         // The last pass that was ended: its cutoff goes, before the UI can see the answer and
         // begin another pass.
@@ -520,6 +528,13 @@ impl MidiFeed {
     /// confirmed, or when it was let go without an answer ([`Self::forgive_passes`]).
     pub fn stopped_at(&self, pass: u64) -> Option<Samples> {
         (self.captured(pass) && self.stop_pass.load(Ordering::Acquire) == pass).then(|| self.stop_at.load(Ordering::Acquire))
+    }
+
+    /// Where the render position stood when the audio thread confirmed `pass`
+    /// ([`Self::stopped_at`] is the heard position of the same answer): how far the transport
+    /// had got by the end of the pass. `None` as for [`Self::stopped_at`].
+    pub fn stopped_rendered_at(&self, pass: u64) -> Option<Samples> {
+        (self.captured(pass) && self.stop_pass.load(Ordering::Acquire) == pass).then(|| self.stop_rendered.load(Ordering::Acquire))
     }
 
     /// Whether the audio thread has seen the end of `pass` ([`Self::end_pass`]) and has written
@@ -570,6 +585,38 @@ pub struct MidiPort {
     pub open: bool,
 }
 
+/// Devices that went away or came back since the UI last asked ([`MidiInputs::take_news`]), by
+/// port name. A port the user switched off is not among them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PortNews {
+    /// Ports that were open and are no longer listed: the device was unplugged or closed.
+    pub gone: Vec<String>,
+    /// Ports in an earlier `gone` that are listed and open again.
+    pub back: Vec<String>,
+}
+
+impl PortNews {
+    pub fn is_empty(&self) -> bool {
+        self.gone.is_empty() && self.back.is_empty()
+    }
+
+    /// A port went away: it is news as gone, not as back.
+    fn gone(&mut self, name: &str) {
+        self.back.retain(|b| b != name);
+        if !self.gone.iter().any(|g| g == name) {
+            self.gone.push(name.to_string());
+        }
+    }
+
+    /// A port came back: it is news as back, not as gone.
+    fn back(&mut self, name: &str) {
+        self.gone.retain(|g| g != name);
+        if !self.back.iter().any(|b| b == name) {
+            self.back.push(name.to_string());
+        }
+    }
+}
+
 /// The MIDI input ports of this machine and the connections to the enabled ones.
 pub struct MidiInputs {
     feed: Arc<MidiFeed>,
@@ -580,6 +627,14 @@ pub struct MidiInputs {
     backend: backend::Backend,
     /// A given list of port names stands in for the system's (see [`MidiInputs::with_port_names`]).
     stand_in: Option<Vec<String>>,
+    /// The ports of the last scan that answered, which the next one that answers is compared with
+    /// for [`MidiInputs::take_news`]: a failed scan lists none, and must not hide a device that went
+    /// away during it.
+    followed: Vec<MidiPort>,
+    /// Ports that went away while open and have not come back, by name.
+    missing: Vec<String>,
+    /// What changed since [`MidiInputs::take_news`] was last called.
+    news: PortNews,
 }
 
 impl MidiInputs {
@@ -592,6 +647,9 @@ impl MidiInputs {
             error: None,
             backend: backend::Backend::default(),
             stand_in: None,
+            followed: Vec::new(),
+            missing: Vec::new(),
+            news: PortNews::default(),
         };
         m.rescan();
         m
@@ -609,6 +667,9 @@ impl MidiInputs {
             error: None,
             backend: backend::Backend::default(),
             stand_in: Some(names),
+            followed: Vec::new(),
+            missing: Vec::new(),
+            news: PortNews::default(),
         };
         m.rescan();
         m
@@ -666,10 +727,18 @@ impl MidiInputs {
                 .collect()),
             None => self.backend.sync(&self.disabled, &self.feed),
         };
+        self.take_scan(before, found)
+    }
+
+    /// Take in what a scan `found` (the ports, or why the system's MIDI could not be read), after
+    /// one that found `before`. True when the list changed.
+    fn take_scan(&mut self, before: Vec<MidiPort>, found: Result<Vec<MidiPort>, String>) -> bool {
         match found {
             Ok(ports) => {
                 self.ports = ports;
                 self.error = None;
+                let followed = std::mem::replace(&mut self.followed, self.ports.clone());
+                self.follow_devices(&followed);
             }
             Err(e) => {
                 if self.error.as_deref() != Some(e.as_str()) {
@@ -684,6 +753,44 @@ impl MidiInputs {
         }
         self.feed.set_connected(self.ports.iter().filter(|p| p.open).count());
         before != self.ports
+    }
+
+    /// The devices that went away or came back since the last call (for the status line), and
+    /// none of them again until something else changes.
+    pub fn take_news(&mut self) -> PortNews {
+        std::mem::take(&mut self.news)
+    }
+
+    /// Note which ports went away since the scan that answered with `before`, and which of the ports that
+    /// went away earlier are back. A port that is still listed did not go away, whether or not it
+    /// is open: switched off by the user, or failing to open (that is said where it fails).
+    fn follow_devices(&mut self, before: &[MidiPort]) {
+        for b in before.iter().filter(|b| b.open) {
+            if !self.ports.iter().any(|p| p.name == b.name) {
+                log::warn!("MIDI input {}: disconnected", b.name);
+                if !self.missing.contains(&b.name) {
+                    self.missing.push(b.name.clone());
+                }
+                self.news.gone(&b.name);
+            }
+        }
+        let ports = &self.ports;
+        let mut back = Vec::new();
+        self.missing.retain(|name| match ports.iter().find(|p| p.name == *name) {
+            // Listed and open: back. Listed but switched off: the user's choice, nothing to say.
+            Some(p) if p.open || !p.enabled => {
+                if p.open {
+                    back.push(name.clone());
+                }
+                false
+            }
+            // Not listed yet, or listed and not open yet (it may still fail): still missing.
+            _ => true,
+        });
+        for name in back {
+            log::info!("MIDI input {name}: connected again");
+            self.news.back(&name);
+        }
     }
 
     /// Close every connection and open them again (after a device was replugged in place).
@@ -795,6 +902,39 @@ fn assign_names(known: &mut Vec<(String, String)>, found: &[(String, String)]) -
     found.iter().map(|(identity, _)| known.iter().find(|(k, _)| k == identity).map(|(_, name)| name.clone()).unwrap_or_default()).collect()
 }
 
+/// The ports that are there but could not be opened: `(identity, error, attempts)`. Every scan tries them again, which
+/// is every two seconds, and the log gets a line only when that is news (#1837).
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[derive(Default)]
+struct FailedPorts(Vec<(String, String, u32)>);
+
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl FailedPorts {
+    /// Forgets the ports that went away: one that comes back and fails again is news.
+    fn keep_listed(&mut self, found: &[(String, String)]) {
+        self.0.retain(|(identity, ..)| found.iter().any(|(f, _)| f == identity));
+    }
+
+    /// Counts a failed attempt. Whether to log it: the port's first, or the first with this error.
+    fn failed(&mut self, identity: &str, error: &str) -> bool {
+        let Some((_, last, attempts)) = self.0.iter_mut().find(|(i, ..)| i == identity) else {
+            self.0.push((identity.to_owned(), error.to_owned(), 1));
+            return true;
+        };
+        *attempts = attempts.saturating_add(1);
+        let changed = last != error;
+        if changed {
+            *last = error.to_owned();
+        }
+        changed
+    }
+
+    /// The port is open: how many attempts failed before.
+    fn opened(&mut self, identity: &str) -> u32 {
+        self.0.iter().position(|(i, ..)| i == identity).map_or(0, |at| self.0.swap_remove(at).2)
+    }
+}
+
 /// The names a first scan gives the ports with these system names, in order.
 #[cfg(test)]
 fn unique_names(raw: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -803,7 +943,7 @@ fn unique_names(raw: impl IntoIterator<Item = String>) -> Vec<String> {
 }
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod backend {
-    use super::{Gate, MidiFeed, MidiPort, assign_names};
+    use super::{FailedPorts, Gate, MidiFeed, MidiPort, assign_names};
     use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
@@ -819,6 +959,8 @@ mod backend {
         names: Vec<(String, String)>,
         /// The open connections: `(identity, name, gate, connection)`.
         open: Vec<(String, String, Gate, MidiInputConnection<()>)>,
+        /// The enabled ports that are there and not open.
+        failed: FailedPorts,
     }
 
     /// What tells a port apart from another with the same name: the system's id for it (an ALSA
@@ -867,6 +1009,7 @@ mod backend {
             // scans comes back under the same name, and its old connection's releases never
             // come. What the new connection sends is stamped after this and is kept.
             super::retire(&mut self.open, &listed, disabled, feed);
+            self.failed.keep_listed(&listed);
             let mut out = Vec::with_capacity(names.len());
             for ((name, port), (id, _)) in names.into_iter().zip(found.iter()).zip(listed.iter()) {
                 let enabled = !disabled.contains(&name);
@@ -874,11 +1017,18 @@ mod backend {
                 if enabled && !open {
                     match connect(&name, port, feed) {
                         Ok((gate, c)) => {
-                            log::info!("MIDI input: {name}");
+                            match self.failed.opened(id) {
+                                0 => log::info!("MIDI input: {name}"),
+                                n => log::info!("MIDI input {name}: opened after {n} failed attempt(s)"),
+                            }
                             self.open.push((id.clone(), name.clone(), gate, c));
                             open = true;
                         }
-                        Err(e) => log::warn!("MIDI input {name}: {e}"),
+                        Err(e) => {
+                            if self.failed.failed(id, &e) {
+                                log::warn!("MIDI input {name}: {e}");
+                            }
+                        }
                     }
                 }
                 out.push(MidiPort { name, enabled, open });
@@ -921,6 +1071,27 @@ mod backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A port that cannot be opened is tried with every scan, and logged when that is news (#1837).
+    #[test]
+    fn a_port_that_stays_unopenable_is_logged_once() {
+        let listed = |ports: &[&str]| -> Vec<(String, String)> { ports.iter().map(|p| ((*p).to_owned(), String::new())).collect() };
+        let (keys, pads) = ("1 Keys", "2 Pads");
+        let mut ports = FailedPorts::default();
+        let mut scan = |found: &[&str], failing: &[(&str, &str)]| -> Vec<String> {
+            ports.keep_listed(&listed(found));
+            failing.iter().filter(|(port, error)| ports.failed(port, error)).map(|(port, _)| (*port).to_owned()).collect()
+        };
+        assert_eq!(scan(&[keys, pads], &[(keys, "in use"), (pads, "in use")]), [keys, pads], "each port's first failure");
+        for _ in 0..100 {
+            assert!(scan(&[keys, pads], &[(keys, "in use"), (pads, "in use")]).is_empty(), "nothing changed");
+        }
+        assert_eq!(scan(&[keys, pads], &[(keys, "no driver"), (pads, "in use")]), [keys], "another error");
+        assert!(scan(&[keys], &[(keys, "no driver")]).is_empty(), "the other port went away");
+        assert_eq!(scan(&[keys, pads], &[(keys, "no driver"), (pads, "in use")]), [pads], "it came back");
+        assert_eq!((ports.opened(keys), ports.opened(keys)), (104, 0), "the attempts that failed, once");
+        assert!(ports.failed(keys, "no driver"), "a port that had opened fails again");
+    }
 
     #[test]
     fn port_names_lose_addresses_and_repeated_client_names() {
@@ -998,6 +1169,58 @@ mod tests {
         f.receive(0, &[0xD0, 0x40]);
         let got: Vec<(u8, u8, u8)> = std::iter::from_fn(|| f.next()).map(|(_, e)| (e.status, e.data1, e.data2)).collect();
         assert_eq!(got, [(0x9F, 0x7F, 0x00), (0xC2, 0x05, 0x19), (0xD0, 0x40, 0x00)]);
+    }
+
+    #[test]
+    fn a_device_that_goes_away_or_comes_back_is_news_and_a_switch_is_not() {
+        let names = |list: &[&str]| list.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
+        let mut m = MidiInputs::with_port_names(Vec::new(), names(&["Keys", "Pad"]));
+        assert!(m.take_news().is_empty(), "the devices found at the start are not news");
+        // Pad is switched off: not gone.
+        m.set_enabled("Pad", false);
+        assert!(m.take_news().is_empty(), "a port the user switched off did not go away");
+        // Keys is unplugged; Pad, switched off, goes away too.
+        m.set_port_names(Vec::new());
+        m.rescan();
+        assert_eq!(m.take_news(), PortNews { gone: names(&["Keys"]), back: Vec::new() });
+        assert!(m.take_news().is_empty(), "said once");
+        m.rescan();
+        assert!(m.take_news().is_empty(), "still gone is not news");
+        // Pad comes back switched off: nothing to say. Keys comes back: back.
+        m.set_port_names(names(&["Pad", "Keys"]));
+        m.rescan();
+        assert_eq!(m.take_news(), PortNews { gone: Vec::new(), back: names(&["Keys"]) });
+        // Gone and back again between two looks: the last thing that happened is the news.
+        m.set_port_names(names(&["Pad"]));
+        m.rescan();
+        m.set_port_names(names(&["Pad", "Keys"]));
+        m.rescan();
+        assert_eq!(m.take_news(), PortNews { gone: Vec::new(), back: names(&["Keys"]) });
+        m.set_port_names(names(&["Pad"]));
+        m.rescan();
+        assert_eq!(m.take_news(), PortNews { gone: names(&["Keys"]), back: Vec::new() });
+        // A new device that was never there before is not "back".
+        m.set_port_names(names(&["Pad", "Drums"]));
+        m.rescan();
+        assert!(m.take_news().is_empty());
+    }
+
+    /// The system's MIDI fails to answer for a while (the list is then empty): a device that went
+    /// away meanwhile is still news on the next scan that answers, and so is its return.
+    #[test]
+    fn a_device_that_goes_away_during_a_failed_scan_is_still_news() {
+        let names = |list: &[&str]| list.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
+        let mut m = MidiInputs::with_port_names(Vec::new(), names(&["Keys", "Pad"]));
+        let before = std::mem::take(&mut m.ports);
+        m.take_scan(before, Err("the MIDI service failed".into()));
+        assert!(m.ports().is_empty() && m.error().is_some(), "a failed scan lists nothing, as before");
+        assert!(m.take_news().is_empty(), "a failed scan is not news about devices");
+        m.set_port_names(names(&["Pad"]));
+        m.rescan();
+        assert_eq!(m.take_news(), PortNews { gone: names(&["Keys"]), back: Vec::new() });
+        m.set_port_names(names(&["Pad", "Keys"]));
+        m.rescan();
+        assert_eq!(m.take_news(), PortNews { gone: Vec::new(), back: names(&["Keys"]) });
     }
 
     #[test]

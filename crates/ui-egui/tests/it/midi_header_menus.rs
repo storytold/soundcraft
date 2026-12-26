@@ -122,3 +122,57 @@ fn quantize_options_pass_their_strength() {
     let start = note(&mut h, &clip)["start"].as_i64().unwrap();
     assert!(from < start && start < quarter, "half strength moves the note part of the way: {start}");
 }
+
+/// A note with room for it shows its pitch name inside its rectangle (#2118); a short one shows none.
+/// Actions › Show Note Names hides them from the keyboard, and says whether they are shown.
+#[test]
+fn notes_show_their_names_until_the_menu_hides_them() {
+    let (mut h, clip) = harness(480);
+    h.state_mut().run("midi.note_edit", json!({"clip": clip, "index": 0, "pitch": 61})).unwrap();
+    h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": 63, "start_ticks": 960, "length_ticks": 10, "velocity": 80})).unwrap();
+    h.run_steps(3);
+    let painted = |h: &Harness<'_, SoundApp>, name: &str| {
+        h.output()
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == name && s.clip_rect.contains(t.visual_bounding_rect().center())))
+    };
+    assert!(painted(&h, "C#3"), "the long note is named");
+    assert!(!painted(&h, "D#3"), "a note narrower than its name is not");
+
+    let box_state = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::CheckBox, "Show Note Names").accesskit_node().toggled();
+    // Edited while the names show, so Undo below goes back to a session that shows them.
+    h.state_mut().run("midi.note_edit", json!({"clip": clip, "index": 0, "velocity": 50})).unwrap();
+    let steps = h.state().engine.undo_history().len();
+    open(&mut h, "Actions");
+    assert_eq!(box_state(&h), Some(egui::accesskit::Toggled::True));
+    h.get_by_role_and_label(Role::CheckBox, "Show Note Names").focus();
+    h.run_steps(2);
+    press(&mut h, Key::Space);
+    assert_eq!(h.state_mut().run("midi.editor_note_names", json!({"value": false})).unwrap()["value"], false);
+    assert!(!painted(&h, "C#3"), "hidden");
+    assert_eq!(h.state().engine.undo_history().len(), steps, "how the editor looks is no undo step");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+    assert!(!painted(&h, "C#3"), "edit.undo leaves them hidden");
+    h.state_mut().run("midi.editor_note_names", json!({})).unwrap();
+    h.run_steps(2);
+    assert!(painted(&h, "C#3"), "the command turns them back on");
+    // The step to redo was saved with the names hidden; the newer choice stays.
+    h.state_mut().run("edit.redo", json!({})).unwrap();
+    h.run_steps(2);
+    assert!(painted(&h, "C#3"), "edit.redo leaves them shown");
+}
+
+/// The fretboard always names its notes, so its Actions menu doesn't offer to hide them.
+#[test]
+fn the_fretboard_does_not_offer_to_hide_note_names() {
+    let (mut h, _) = harness(480);
+    for (view, offered) in [("fretboard", false), ("piano_roll", true)] {
+        h.state_mut().run("midi.editor_view", json!({"view": view})).unwrap();
+        h.run_steps(3);
+        open(&mut h, "Actions");
+        assert_eq!(h.query_by_role_and_label(Role::CheckBox, "Show Note Names").is_some(), offered, "{view}");
+        press(&mut h, Key::Escape);
+    }
+}

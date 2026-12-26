@@ -3,10 +3,10 @@
 SoundCraft plays MIDI keyboards and pads through its instruments and records what is played into
 MIDI clips.
 
-**Where it works.** Linux (ALSA sequencer), macOS (CoreMIDI) and Windows (WinMM). It has been
-played and recorded on Linux only; on macOS and Windows the code builds but has not been tried
-with a device yet. There is no MIDI input on FreeBSD or in the web version. MIDI output, MIDI
-clock and loop or merge recording are not there yet (see [gaps.md](gaps.md), G-02).
+**Where it works.** Linux (ALSA sequencer), macOS (CoreMIDI) and Windows (WinMM).
+See [MIDI input verification](#midi-input-verification) for which paths were tested.
+There is no MIDI input on FreeBSD or in the web version. MIDI output, MIDI clock, and loop
+or merge recording are not there yet (see [gaps.md](gaps.md), G-02).
 
 ## 1. Switch a device on
 
@@ -53,7 +53,9 @@ Scripts and agents set the same thing with the `track.input` command. The input 
 ```
 
 The device name is the one shown in Setup › Playback Engine. A channel outside 1–16 means every
-channel.
+channel. An audio input or a bus is refused on these tracks, and they keep the input they had. To
+hear a hardware synth, put the audio input it is plugged into on an audio track and switch that
+track's input monitor on.
 
 ## 3. Play
 
@@ -75,10 +77,15 @@ When the pass stops, each track that was record-enabled and active when it start
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and
 program changes. What a pass records is settled when it starts: a track put in record while it
 runs is recorded from the next pass, and one taken out of record keeps what it recorded. A track
-that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A key
+that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A punch
+stopped before its end (Stop, or Record pressed again) replaces only up to the stop: the notes after
+it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
 from the start of the range.
-One **Undo** removes the take.
+One **Undo** removes the take. To throw a take away while it records, press **Cmd+.** (**Ctrl+.**
+on Windows and Linux): the transport stops and nothing is kept, in loop record every pass of it.
+With **Options › Destructive Record** on, the key is refused: recording goes on, the status bar
+says why, and the take is kept when you stop.
 
 Each event goes where the player heard the music when it arrived. The audio engine renders ahead of
 what comes out of the speakers by the output latency the audio driver reports with each buffer (the
@@ -93,6 +100,14 @@ this. An audio callback that runs late takes what arrived meanwhile as that much
 place it up to its lateness early, but never before what was played ahead of it: the take keeps the
 order things were played in.
 
+While the pass records, each of those tracks shows a record clip that grows with the playhead,
+with the notes played so far drawn in it as the take will hold them; a key still held reaches the
+playhead. In Loop Record, or when recording starts while a loop plays, the clip runs from where
+recording started (or from the start of the loop after a pre-roll) to the playhead in the first
+round and covers the whole loop once it has gone round, with the notes of every round. With Input
+Quantize on, the notes show where they were played and go to the grid when the pass ends. In Blocks view the clip is drawn without its notes, as other
+clips are there; another track view shows them. Nothing is in the session until the pass stops.
+
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
 recordings. Choose **All** to record every recordable kind, **Only** to record only the checked
 kinds, or **All Except** to record every recordable kind except those checked. The choice is saved
@@ -102,12 +117,42 @@ so it cannot remove notes already played in this one.
 Opening the dialog and cancelling it leaves the current filter unchanged. MIDI Thru continues to
 play incoming messages independently of this recording filter.
 
+With **Input Quantize** on, the notes of a take go to the nearest line of its grid when the pass ends,
+or part of the way when its strength is under 100. The grid counts from the start of the session,
+wherever the recording starts. Controllers stay where they were played, and so do a key held into the
+recording and a note that would leave the clip. Repeats of one pitch played one after another stay
+apart: when several would go to the same line only the nearest does, and a note ends by the time the
+next one starts. Notes of one pitch that sounded together may still share a line. **Event › MIDI
+Operations › Restore Performance…** puts the notes of the take back as they were played; do that
+before you trim or split the clip or record over part of it. As with any clip that keeps its
+performance, Duplicate and Repeat refuse a selection that covers only part of it, and Heal Separation
+doesn't join its pieces again.
+
+Switch it with the **Input Quantize** key in the Edit toolbar. The grid under the key opens the
+settings: Grid, Strength and Swing. Where the window is too narrow for the key it only shows while
+Input Quantize is on, after the transport buttons; **Event › MIDI Operations › Input Quantize…** opens the same settings
+anywhere. Scripts and agents use
+`event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. The settings
+are saved with the session, and a change during recording applies to the next pass.
+
 ## If something is lost
 
-The path from a device to the engine has a fixed size. If a device sends more than it holds
-(thousands of messages in a few milliseconds), SoundCraft drops the excess and then ends every
-note that device is holding, so nothing is left sounding. Press the keys again to go on. The
-same happens when a device is unplugged with keys down.
+The path from a device to the engine has a fixed size. From all MIDI inputs together it plays about
+24 messages a millisecond without a gap at 48 kHz with a buffer of 512 to 2048 samples, about 15
+with 3072, fewer with a larger one, and more with 256 or less. A short burst above that is played
+late, by up to about a tenth of a second, as long as no more than about 1,000 messages arrive
+during one buffer and no more than about 2,000 are waiting at once. Input that stays above that
+rate fills the waiting list in the end. When either limit is passed, SoundCraft drops the excess
+and then ends every note that device is holding, so nothing is left sounding. Press the keys again
+to go on. The same happens when a device is unplugged with keys down. When a device in use is
+unplugged, the status line names it and says the notes held on it were released; when it is plugged
+in again, the status line says so. Switching a device off in Setup › Playback Engine says nothing.
+The exception is a problem with an audio device (a recording that stopped, a device to reconnect,
+an input that didn't open): while the status line still shows it, that line stays and the MIDI news
+goes only to the log, whichever device the news is about. This keeps what to do about the audio on
+screen, for example when an audio interface with MIDI ports is unplugged. The hold ends when
+anything else is said, and with Play, Record, Apply or Reconnect audio device. A disk problem
+doesn't hold the line.
 
 If that happens during a record pass, the status line says the take is incomplete, and the notes
 that were held end at that point in the clip. The status line also says so when the audio engine
@@ -122,3 +167,29 @@ and `midi_events_dropped`. See [control-protocol.md](control-protocol.md).
 
 `setup.midi_input_devices {"enable": [names], "disable": [names]}` switches devices as the
 checkboxes do; the reply lists each device's `name`, `enabled` and `open`.
+
+## MIDI input verification
+
+- Linux: live play was checked with an Akai MPK mini 3; recording used a virtual input.
+- The original macOS timing reproducer in
+  [#1893](https://github.com/storytold/soundcraft/issues/1893#current-behaviour) lists a CoreMIDI
+  virtual source for MIDI input and a Fireface UFX hardware loopback for audio.
+  [#1994](https://github.com/storytold/soundcraft/pull/1994#platforms) reports the macOS
+  loopback follow-up without naming its MIDI source, and explicitly names teVirtualMIDI
+  for the Windows runs. Physical controller results in
+  [#1475](https://github.com/storytold/soundcraft/issues/1475) were reported on candidate builds.
+- **2026-12-14, macOS 27.2.1 (Apple silicon):** native desktop build of
+  [`54ea9b82`](https://github.com/storytold/soundcraft/commit/54ea9b8283bc3ddcc6136bcdfc749b9b648cdb4d).
+  Audio output was Dolby Audio Bridge at 48 kHz and 512 frames. A virtual CoreMIDI source sent
+  nine MIDI 1.0 messages to an instrument track set to channel 1: three note-on/off pairs,
+  CC1, and a channel-2 note-on/off pair as a control. SoundCraft reported nine messages
+  received and zero dropped. The take and its MIDI export kept only notes 60, 64 and 67,
+  their velocities (96, 84 and 72), their note-offs, and CC1 value 50. A disarmed track
+  recorded nothing. After disconnecting the source, disarming the track and reopening the
+  session, the saved clip drove the built-in subtractive synth during transport playback.
+  The Mix meter showed signal only with the clip unmuted; a separate offline bounce was
+  silent when muted and non-silent when unmuted.
+
+This macOS check verifies record, save, reopen and playback through a virtual input. It does
+not retest a physical controller, drivers, or Windows playback on the same revision. The
+[alpha gate](roadmap.md#alpha-gate) remains open.
