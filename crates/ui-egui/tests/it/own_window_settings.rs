@@ -457,3 +457,18 @@ fn a_width_change_goes_back_past_a_reported_pick_the_plugin_refuses() {
     song.run(3);
     assert_eq!((song.live(), song.stored()), (Some(state(OLD)), Some(state(OLD))));
 }
+
+/// Two picks that the plugin both refuses at another width: it goes back past both.
+#[test]
+fn a_width_change_goes_back_past_two_refused_picks() {
+    let mut song = Song::new("picks-refused");
+    song.run(3);
+    for picked in [0xff, 0xfe] {
+        *song.holds.lock().unwrap() = vec![picked; 16];
+        song.run(15);
+        assert_eq!(song.stored(), Some(vec![picked; 16]));
+    }
+    song.command("track.change_width", json!({"tracks": ["Vox"], "format": "mono"}));
+    song.run(3);
+    assert_eq!((song.live(), song.stored()), (Some(state(OLD)), Some(state(OLD))));
+}
