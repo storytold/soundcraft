@@ -13,10 +13,11 @@
 //! visibility is asked, which the UI does every frame while an editor is open.
 //!
 //! Waiting on the compositor (finding its globals, the first configure of a window) is bounded,
-//! so one that stops answering cannot hang the UI. Once the connection fails (a read error, a
-//! plugin's protocol error, or such a timeout) Wayland windows are off for the rest of the
-//! session: open windows report closed, so their editors are torn down, and later editors open
-//! on X11. Plugins hold the connection we handed them, so it is not replaced.
+//! so one that stops answering cannot hang the UI; a wait that runs out is tried again by the
+//! next editor. Once the connection fails (a read error, or a plugin's protocol error) Wayland
+//! windows are off for the rest of the session: open windows report closed, so their editors are
+//! torn down, and later editors open on X11. Plugins hold the connection we handed them, so it
+//! is not replaced.
 
 use super::x11::on_main_thread;
 use std::cell::RefCell;
@@ -65,10 +66,11 @@ pub fn display() -> *mut c_void {
     conn().map_or(std::ptr::null_mut(), |c| c.backend().display_ptr().cast::<c_void>())
 }
 
-/// Whether the compositor draws title bars for our windows (`xdg-decoration`). Without them an
-/// editor window can't be moved or closed by its frame, so views that can also use X11 do.
+/// Whether the compositor draws title bars for our windows (`xdg-decoration`), as far as we know:
+/// it offers them, and has not given one of our windows none. Without them an editor window can't
+/// be moved or closed by its frame, so views that can also use X11 do.
 pub fn offers_title_bars() -> bool {
-    on_main_thread() && with_shared(|sh| sh.globals.decorations.is_some()).unwrap_or(false)
+    on_main_thread() && with_shared(|sh| sh.globals.decorations.is_some() && !sh.globals.bare).unwrap_or(false)
 }
 
 /// The window's objects a view reaches through its frame (`IWaylandFrame`), as addresses: they
@@ -106,6 +108,8 @@ pub struct Key {
 struct WindowFlags {
     configured: AtomicBool,
     closed: AtomicBool,
+    /// The compositor left the window's title bar to us (client-side decorations): it has none.
+    bare: AtomicBool,
 }
 
 /// The key held down in one of our windows, while it repeats.
@@ -122,6 +126,8 @@ struct Globals {
     shm: Option<wl_shm::WlShm>,
     wm: Option<xdg_wm_base::XdgWmBase>,
     decorations: Option<deco_mgr::ZxdgDecorationManagerV1>,
+    /// The compositor gave one of our windows no title bar, though it offers them.
+    bare: bool,
     seat: Option<wl_seat::WlSeat>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     xkb: Option<Xkb>,
@@ -185,6 +191,9 @@ impl Waited {
 
 enum State {
     Unopened,
+    /// Connected, but the compositor has not yet told us its globals in time: tried again on the
+    /// next use.
+    Starting(Box<Shared>),
     Open(Box<Shared>),
     /// The connection failed (or the compositor lacks what we need): why.
     Failed(String),
@@ -200,15 +209,27 @@ fn with_shared<R>(f: impl FnOnce(&mut Shared) -> R) -> Result<R, String> {
         let mut s = s.try_borrow_mut().map_err(|_| "the Wayland editor windows are busy".to_string())?;
         if matches!(*s, State::Unopened) {
             let c = conn().ok_or("plugin editors need a Wayland compositor (WAYLAND_DISPLAY)")?;
-            *s = match Shared::connect(c.clone(), CONNECT_WAIT) {
-                Ok(sh) => State::Open(Box::new(sh)),
-                Err(e) => fail(e),
-            };
+            *s = State::Starting(Box::new(Shared::start(c.clone())));
+        }
+        if let State::Starting(sh) = &mut *s {
+            match sh.finish(Instant::now() + CONNECT_WAIT) {
+                Ok(()) => {
+                    if let State::Starting(sh) = std::mem::replace(&mut *s, State::Unopened) {
+                        *s = State::Open(sh);
+                    }
+                }
+                // Slow, not broken: Wayland stays on, and the next editor waits again.
+                Err(Waited::Late) => {
+                    log::info!("vst3: the Wayland compositor did not answer in time; trying again with the next editor");
+                    return Err(Waited::Late.why());
+                }
+                Err(Waited::Lost(e)) => *s = fail(e),
+            }
         }
         let sh = match &mut *s {
             State::Open(sh) => sh,
             State::Failed(e) => return Err(e.clone()),
-            State::Unopened => return Err("no Wayland connection".into()),
+            State::Unopened | State::Starting(_) => return Err("no Wayland connection".into()),
         };
         let out = f(sh);
         if let Some(e) = sh.dead.take() {
@@ -238,19 +259,23 @@ fn would_block(e: &WaylandError) -> bool {
 }
 
 impl Shared {
-    /// Finds the compositor's globals and the keyboard's keymap, waiting at most `wait`.
-    fn connect(conn: Connection, wait: Duration) -> Result<Shared, String> {
+    /// Asks the compositor for its globals; [`Shared::finish`] waits for them.
+    fn start(conn: Connection) -> Shared {
         let queue = conn.new_event_queue();
         conn.display().get_registry(&queue.handle(), ());
-        let mut sh = Shared { conn, queue, globals: Globals::default(), dead: None };
-        let until = Instant::now() + wait;
-        sh.roundtrip(until).map_err(Waited::why)?;
+        Shared { conn, queue, globals: Globals::default(), dead: None }
+    }
+
+    /// Waits, not past `until`, for the compositor's globals and the keyboard's keymap. After
+    /// [`Waited::Late`] it may be called again.
+    fn finish(&mut self, until: Instant) -> Result<(), Waited> {
+        self.roundtrip(until)?;
         // The seat's capabilities, then its keyboard's keymap.
-        sh.roundtrip(until).map_err(Waited::why)?;
-        if sh.globals.compositor.is_none() || sh.globals.shm.is_none() || sh.globals.wm.is_none() {
-            return Err("the Wayland compositor lacks xdg-shell windows".into());
+        self.roundtrip(until)?;
+        if self.globals.compositor.is_none() || self.globals.shm.is_none() || self.globals.wm.is_none() {
+            return Err(Waited::Lost("the Wayland compositor lacks xdg-shell windows".into()));
         }
-        Ok(sh)
+        Ok(())
     }
 
     /// Sends what is queued and handles what was read.
@@ -305,7 +330,9 @@ impl Shared {
         self.globals.repeat_keys(Instant::now());
     }
 
-    fn open(&mut self, title: &str, width: i32, height: i32) -> Result<HostWindow, String> {
+    /// Opens a window; when the view can also use X11 (`needs_title_bar`), one the compositor
+    /// gives no title bar is closed again, so the editor opens on X11.
+    fn open(&mut self, title: &str, width: i32, height: i32, needs_title_bar: bool) -> Result<HostWindow, String> {
         let qh = self.queue.handle();
         let (Some(compositor), Some(wm)) = (self.globals.compositor.clone(), self.globals.wm.clone()) else {
             return Err("no Wayland compositor".into());
@@ -318,7 +345,7 @@ impl Shared {
         top.set_app_id("soundcraft".into());
         // A title bar with a close button, from the desktop (where it offers them).
         let decoration = self.globals.decorations.as_ref().map(|m| {
-            let d = m.get_toplevel_decoration(&top, &qh, ());
+            let d = m.get_toplevel_decoration(&top, &qh, Arc::clone(&flags));
             d.set_mode(deco::Mode::ServerSide);
             d
         });
@@ -342,6 +369,11 @@ impl Shared {
                     return Err(e);
                 }
             }
+        }
+        // The decoration's configure comes before the window's: by now we know.
+        if needs_title_bar && window.flags.bare.load(Ordering::Relaxed) {
+            self.destroy(&window);
+            return Err("the Wayland compositor gives the editor window no title bar".into());
         }
         if let Err(e) = self.paint(&window, width, height) {
             self.destroy(&window);
@@ -504,12 +536,13 @@ impl Window {
 pub struct HostWindow(Arc<Window>);
 
 impl HostWindow {
-    pub fn new(title: &str, w: f64, h: f64) -> Result<HostWindow, String> {
+    /// A window of `w`×`h`; with `needs_title_bar`, an error where the compositor gives it none.
+    pub fn new(title: &str, w: f64, h: f64, needs_title_bar: bool) -> Result<HostWindow, String> {
         if !on_main_thread() {
             return Err("not on the main thread".into());
         }
         let (width, height) = dims(w, h);
-        with_shared(|sh| sh.open(title, width, height))?
+        with_shared(|sh| sh.open(title, width, height, needs_title_bar))?
     }
 
     /// The `wl_surface` the plugin view puts its subsurface under (`kPlatformTypeWaylandSurfaceID`).
@@ -626,6 +659,16 @@ impl Dispatch<xdg_toplevel::XdgToplevel, Arc<WindowFlags>> for Globals {
     }
 }
 
+impl Dispatch<deco::ZxdgToplevelDecorationV1, Arc<WindowFlags>> for Globals {
+    fn event(g: &mut Globals, _: &deco::ZxdgToplevelDecorationV1, e: deco::Event, f: &Arc<WindowFlags>, _: &Connection, _: &QueueHandle<Globals>) {
+        // `set_mode` is a request: the compositor may still leave the title bar to us.
+        if let deco::Event::Configure { mode: WEnum::Value(deco::Mode::ClientSide) } = e {
+            f.bare.store(true, Ordering::Relaxed);
+            g.bare = true;
+        }
+    }
+}
+
 impl Dispatch<wl_seat::WlSeat, ()> for Globals {
     fn event(g: &mut Globals, seat: &wl_seat::WlSeat, e: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Globals>) {
         if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(c) } = e {
@@ -701,7 +744,6 @@ delegate_noop!(Globals: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Globals: ignore wl_buffer::WlBuffer);
 delegate_noop!(Globals: ignore wl_surface::WlSurface);
 delegate_noop!(Globals: ignore deco_mgr::ZxdgDecorationManagerV1);
-delegate_noop!(Globals: ignore deco::ZxdgToplevelDecorationV1);
 
 // ---- keys (xkbcommon, loaded at run time) -------------------------------------------------------
 
@@ -779,8 +821,8 @@ impl Xkb {
     fn key(&self, code: u32, down: bool) -> Option<Key> {
         use vst3::Steinberg::KeyModifier_::{kAlternateKey, kCommandKey, kShiftKey};
         use vst3::Steinberg::VirtualKeyCodes_::{
-            KEY_ALT, KEY_BACK, KEY_CONTROL, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESCAPE, KEY_HOME, KEY_INSERT, KEY_LEFT, KEY_PAGEDOWN,
-            KEY_PAGEUP, KEY_RETURN, KEY_RIGHT, KEY_SHIFT, KEY_TAB, KEY_UP,
+            KEY_ALT, KEY_BACK, KEY_CONTROL, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESCAPE, KEY_F1, KEY_HOME, KEY_INSERT, KEY_LEFT,
+            KEY_PAGEDOWN, KEY_PAGEUP, KEY_RETURN, KEY_RIGHT, KEY_SHIFT, KEY_TAB, KEY_UP,
         };
         // SAFETY: our live state; `code` is any key code (unknown ones give no symbol).
         let (sym, typed, held) = unsafe {
@@ -816,7 +858,7 @@ impl Xkb {
             0xffe1 | 0xffe2 => KEY_SHIFT,
             0xffe3 | 0xffe4 => KEY_CONTROL,
             0xffe9 | 0xffea => KEY_ALT,
-            _ => 0,
+            _ => function_key(sym).map_or(0, |n| KEY_F1 + n),
         } as i16;
         let ch = if code == 0 {
             // SAFETY: a pure lookup of the keysym's own character.
@@ -826,6 +868,12 @@ impl Xkb {
         };
         (code != 0 || ch != 0).then_some(Key { ch, code, modifiers, down })
     }
+}
+
+/// Which function key an X keysym is, counted from F1 = 0 (VST3 codes stop at F12).
+fn function_key(sym: u32) -> Option<u32> {
+    const F1: u32 = 0xffbe;
+    sym.checked_sub(F1).filter(|&n| n < 12)
 }
 
 /// The character a view gets for a key: what the key typed, or, when Control made that a control
@@ -879,11 +927,15 @@ mod tests {
         use std::os::unix::net::UnixStream;
         let (ours, silent) = UnixStream::pair().expect("socket pair");
         let c = Connection::from_socket(ours).expect("a connection over our socket");
-        assert!(Shared::connect(c, Duration::from_millis(50)).is_err(), "a compositor that never answers");
+        let mut sh = Shared::start(c);
+        let soon = || Instant::now() + Duration::from_millis(50);
+        assert!(matches!(sh.finish(soon()), Err(Waited::Late)), "a compositor that never answers is late, not lost");
+        assert!(matches!(sh.finish(soon()), Err(Waited::Late)), "and can be waited on again");
         drop(silent);
         let (ours, gone) = UnixStream::pair().expect("socket pair");
         drop(gone);
         let c = Connection::from_socket(ours).expect("a connection over our socket");
-        assert!(Shared::connect(c, Duration::from_secs(60)).is_err(), "a compositor that hung up");
+        let until = Instant::now() + Duration::from_secs(60);
+        assert!(matches!(Shared::start(c).finish(until), Err(Waited::Lost(_))), "a compositor that hung up is lost");
     }
 }

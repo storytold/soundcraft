@@ -34,8 +34,9 @@
 //! may instead put its editor under the surface of a Wayland window of ours (the host context is
 //! its `IWaylandHost`, the frame its `IWaylandFrame`): always when it supports nothing else, and
 //! first when the compositor draws title bars; a view that fails to attach there is tried on X11
-//! with a fresh view. On macOS and Windows, when the view `canResize`, the window gets a resize
-//! handle: user resizes are constrained live by `checkSizeConstraint` (the window delegate's
+//! with a fresh view, and one whose window the compositor gives no title bar after all is tried
+//! on X11 too. On macOS and Windows, when the view `canResize`, the window gets a resize handle:
+//! user resizes are constrained live by `checkSizeConstraint` (the window delegate's
 //! `windowWillResize:toSize:` / `WM_SIZING`) and applied with `onSize` once the window has its
 //! new size (`windowDidResize:` / `WM_SIZE`); the zoom button zooms to a constrained size. Window
 //! notifications caused by the host's own resizes (a plugin's `resizeView`, or snapping the

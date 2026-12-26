@@ -54,9 +54,10 @@ impl HostWindow {
         x11::HostWindow::new(title, w, h).map(HostWindow::X11)
     }
 
-    /// A Wayland window, for views attached with [`WAYLAND_TYPE`].
-    pub fn wayland(title: &str, w: f64, h: f64) -> Result<HostWindow, String> {
-        wayland::HostWindow::new(title, w, h).map(|w| HostWindow::Wayland(Box::new(w)))
+    /// A Wayland window, for views attached with [`WAYLAND_TYPE`]. With `needs_title_bar` (the
+    /// view can also use X11), an error where the compositor gives the window none.
+    pub fn wayland(title: &str, w: f64, h: f64, needs_title_bar: bool) -> Result<HostWindow, String> {
+        wayland::HostWindow::new(title, w, h, needs_title_bar).map(|w| HostWindow::Wayland(Box::new(w)))
     }
 
     /// The X11 window id (for the plug frame's resizes); null for a Wayland window, which the

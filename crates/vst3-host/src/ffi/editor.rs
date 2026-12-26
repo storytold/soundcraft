@@ -238,14 +238,15 @@ fn platform_types(supports: impl Fn(*const std::ffi::c_char) -> bool, _opening: 
     window::PLATFORM_TYPE.into_iter().filter(|&p| supports(p)).collect()
 }
 
-/// Opens a host window for a view attached with `platform`.
-fn host_window(platform: *const std::ffi::c_char, title: &str, w: f64, h: f64) -> Result<window::HostWindow, String> {
+/// Opens a host window for a view attached with `platform`; `fallback`: another window type
+/// follows (see [`EditorLink::attach`]).
+fn host_window(platform: *const std::ffi::c_char, title: &str, w: f64, h: f64, fallback: bool) -> Result<window::HostWindow, String> {
     #[cfg(target_os = "linux")]
     if window::is_wayland(platform) {
-        return window::HostWindow::wayland(title, w, h);
+        return window::HostWindow::wayland(title, w, h, fallback);
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = platform;
+    let _ = (platform, fallback);
     window::HostWindow::new(title, w, h)
 }
 
@@ -429,18 +430,26 @@ impl EditorLink {
                 }
                 Ok(v)
             },
-            |view, p| EditorLink::attach(g, view, p, title),
+            // Another type to try after this one: a Wayland window without a title bar gives way.
+            |view, p| EditorLink::attach(g, view, p, title, platforms.last().is_some_and(|&l| l != p)),
         )
     }
 
     /// Opens a host window of type `platform`, at the size `view` asks for, and attaches `view`
     /// to it. The size is read from each view, since a fresh one may want another.
-    fn attach(g: &mut EditorInner, view: ComPtr<sb::IPlugView>, platform: *const std::ffi::c_char, title: &str) -> Attempt<ComPtr<sb::IPlugView>> {
+    /// `fallback`: another window type follows, so a window without a title bar is refused.
+    fn attach(
+        g: &mut EditorInner,
+        view: ComPtr<sb::IPlugView>,
+        platform: *const std::ffi::c_char,
+        title: &str,
+        fallback: bool,
+    ) -> Attempt<ComPtr<sb::IPlugView>> {
         let mut r = sb::ViewRect { left: 0, top: 0, right: 400, bottom: 300 };
         // SAFETY: valid view; `r` is writable. On failure the default size stays.
         unsafe { view.getSize(&mut r) };
         let (w, h) = rect_size(&r);
-        let mut win = match host_window(platform, title, w, h) {
+        let mut win = match host_window(platform, title, w, h, fallback) {
             Ok(win) => win,
             Err(e) => return Attempt::NoWindow(e, view),
         };
