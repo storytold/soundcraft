@@ -3208,6 +3208,26 @@ fn to_current_commands_skip_a_plugin_param_the_insert_does_not_store() {
     }
 }
 
+/// The track trim lane has a slot address past the inserts and no plugin behind it. The "All"
+/// commands take it to its neutral 0 dB, as they did before plugin lanes were checked.
+#[test]
+fn write_and_trim_to_all_take_the_track_trim_lane_to_zero_db() {
+    let trim = crate::cmd::track_more::trim_param();
+    for id in ["automation.write_to_all", "edit.automation_trim_to_all", "edit.automation_glide_to_all"] {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(t).unwrap().lane_mut(&trim).set_point(0, -6.0);
+        s.edit.selection = Range::new(100, 200);
+        let mut e = Engine::new(s);
+        let r = e.execute(id, &json!({"tracks": [t.0], "start": 100, "end": 200})).unwrap();
+        assert_eq!(r["skipped"], 0, "{id}: the trim lane is not skipped");
+        // A glide ramps to 0 dB at the end of the selection; the others hold it throughout.
+        let at = if id == "edit.automation_glide_to_all" { 200 } else { 150 };
+        let v = e.session().track(t).unwrap().lane(&trim).map(|l| l.value_at(at, f32::NAN)).unwrap();
+        assert!(v.abs() < 1e-3, "{id}: trim is {v} dB at {at}, not 0");
+    }
+}
+
 /// Write to Current still writes a lane whose current value is known: a value stored for the
 /// track's instrument, and a built-in plugin's default, which is what it plays with.
 #[test]

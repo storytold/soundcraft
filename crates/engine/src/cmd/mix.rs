@@ -2254,9 +2254,12 @@ pub(crate) fn current_value(tr: &soundcraft_model::Track, param: &AutoParam) -> 
 /// empty slot, and for a hosted plugin's parameter the session doesn't store: its current value is
 /// the plugin's own setting, and the default the plugin reports needn't be it, so those commands
 /// leave such a lane alone rather than fill it with a value the user never had (#2917). A built-in
-/// plugin does start from its default.
+/// plugin does start from its default. The track trim lane has a slot address of its own (past
+/// the insert slots) and no plugin behind it: it goes to its neutral 0 dB, as it always did.
 pub(crate) fn stored_current(tr: &soundcraft_model::Track, param: &AutoParam) -> Option<f32> {
-    if let AutoParam::Plugin { slot, param: key } = param {
+    if let AutoParam::Plugin { slot, param: key } = param
+        && *slot != u8::MAX
+    {
         let ins = tr.plugin_at(*slot)?;
         if soundcraft_mix::is_third_party(&ins.plugin) && !ins.params.contains_key(key) {
             return None;
