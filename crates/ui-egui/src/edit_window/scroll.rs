@@ -241,6 +241,11 @@ fn pan(app: &mut SoundApp, px: f64) {
     }
 }
 
+/// How far this pass drags a scroll bar. The pass of a press can bring the pointer's way to the bar too, which is no drag.
+pub(super) fn bar_drag(resp: &egui::Response) -> egui::Vec2 {
+    if resp.drag_started() { egui::Vec2::ZERO } else { resp.drag_delta() }
+}
+
 /// Draw and drag the horizontal timeline scrollbar; its thumb reflects the visible sample range plus trailing space.
 pub(super) fn hscrollbar(app: &mut SoundApp, ui: &mut Ui, sb: Rect, tl: Rect) {
     let t = Tokens::current();
@@ -257,7 +262,7 @@ pub(super) fn hscrollbar(app: &mut SoundApp, ui: &mut Ui, sb: Rect, tl: Rect) {
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ScrollBar, true, crate::localization::text("Scroll the timeline")));
     ui.painter().rect_filled(thumb, 3.0, t.scroll_thumb(t.panel_bg, resp.hovered() || resp.dragged()));
     if resp.dragged() {
-        let dx = resp.drag_delta().x / sb.width();
+        let dx = bar_drag(&resp).x / sb.width();
         let by_px = f64::from(dx) * total / s.edit.zoom.samples_per_px;
         pan(app, by_px);
     }

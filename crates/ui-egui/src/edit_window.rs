@@ -66,7 +66,7 @@ use rulers::{arrow_half, selection_marker_colour, selection_markers};
 use rulers::{column_titles, draw_rulers, views_button};
 #[cfg(test)]
 use scroll::{FollowFrame, follow_update};
-use scroll::{follow_zoom_toggle, hscrollbar, scroll_and_zoom, scroll_into_view};
+use scroll::{bar_drag, follow_zoom_toggle, hscrollbar, scroll_and_zoom, scroll_into_view};
 pub(crate) use scroll::{leave_room_for_gutters, show_stopped};
 pub use scroll::{zoom_toggle, zoom_toggle_to_track_area};
 #[cfg(test)]
@@ -346,7 +346,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ScrollBar, true, crate::localization::text("Scroll the tracks")));
         ui.painter().rect_filled(thumb, 3.0, t.scroll_thumb(t.panel_bg, resp.hovered() || resp.dragged()));
         if resp.dragged() {
-            app.edit_layout.scroll_by(resp.drag_delta().y / frac, tl.height());
+            app.edit_layout.scroll_by(bar_drag(&resp).y / frac, tl.height());
         }
     }
 }
