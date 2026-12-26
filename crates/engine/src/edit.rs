@@ -1906,17 +1906,26 @@ pub fn delta_to_end_at(s: &Session, track: TrackId, c: &Clip, end: Samples) -> S
         return delta;
     }
     let (t, place) = (TimeCtx::of(s), TickSpan::of(s, c.range(), c.start));
-    delta = t.sample_at(t.tempo.samples_to_ticks_f(end, t.sr) - place.length).saturating_sub(c.start);
-    // Rounding may leave it a sample past `end`.
-    for _ in 0..4 {
+    let lands_at = |delta: Samples| {
         let mut there = c.clone();
         there.start = c.start.saturating_add(delta);
         place.fit(s, track, &mut there, c.start.saturating_add(delta));
-        let past = there.end().saturating_sub(end);
+        there.end()
+    };
+    delta = t.sample_at(t.tempo.samples_to_ticks_f(end, t.sr) - place.length).saturating_sub(c.start);
+    // Rounding may leave it a sample past `end`, or short of it.
+    for _ in 0..4 {
+        let past = lands_at(delta).saturating_sub(end);
         if past <= 0 {
             break;
         }
         delta = delta.saturating_sub(past);
+    }
+    for _ in 0..4 {
+        if lands_at(delta) >= end || lands_at(delta.saturating_add(1)) > end {
+            break;
+        }
+        delta = delta.saturating_add(1);
     }
     delta
 }
@@ -1962,13 +1971,19 @@ fn delta_to_end(t: TimeCtx<'_>, c: Moving, origin: Samples, end: Samples) -> Sam
     } else {
         t.sample_at(ticks(end) - place.length).saturating_sub(c.range.start)
     };
-    // Rounding may leave it a sample past `end`.
+    // Rounding may leave it a sample past `end`, or short of it.
     for _ in 0..4 {
         let past = landing(t, c, origin, delta).end.saturating_sub(end);
         if past <= 0 {
             break;
         }
         delta = delta.saturating_sub(past);
+    }
+    for _ in 0..4 {
+        if landing(t, c, origin, delta).end >= end || landing(t, c, origin, delta.saturating_add(1)).end > end {
+            break;
+        }
+        delta = delta.saturating_add(1);
     }
     delta
 }
