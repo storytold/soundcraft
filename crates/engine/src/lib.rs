@@ -763,6 +763,10 @@ pub struct Engine {
     note_steps: Option<cmd::NoteSteps>,
     /// The tick of the tempo change the current tap series sets; a tap that lands on another one starts a new series.
     tap_event: Option<i64>,
+    /// The run of impulse responses the last `mix.impulse_step` belongs to: later steps join its undo step.
+    impulse_run: Option<cmd::ImpulseRun>,
+    /// The responses that steps brought into the session, by the audio they had: one that is replaced leaves again.
+    impulses_tried: HashMap<soundcraft_model::SourceId, std::sync::Weak<soundcraft_model::SourceAudio>>,
     /// The undo label the running command chose for this call (see [`Engine::name_undo`]).
     undo_name: Option<&'static str>,
     /// What the current gesture's step displaced; dropped when the gesture ends or the history
@@ -991,6 +995,8 @@ impl Engine {
             tap_step: None,
             note_steps: None,
             tap_event: None,
+            impulse_run: None,
+            impulses_tried: HashMap::new(),
             undo_name: None,
             merge_start: None,
             merge_capture: None,
@@ -1279,6 +1285,8 @@ impl Engine {
         self.tap_step = None;
         self.note_steps = None;
         self.tap_event = None;
+        self.impulse_run = None;
+        self.impulses_tried.clear();
         self.zoom_fit = ZoomFit::default();
         self.file_audio.borrow_mut().clear();
         self.streamed_audio.borrow_mut().clear();
@@ -1641,6 +1649,8 @@ impl Engine {
         self.merge_start = None;
         // The next edit's step can restore this same document, so a later tap must not take it for the series' own.
         self.tap_step = None;
+        // Nor may a later step through impulse responses.
+        self.impulse_run = None;
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
         self.zoom_fit.forget_gone(&cur, &self.doc);
