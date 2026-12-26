@@ -1112,8 +1112,9 @@ impl MixEngine {
             }
         }
         let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
-        let lmax_a =
-            if pdc { self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(is_aux)).map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
+        // An inactive aux isn't rendered: its strip keeps the latency it had last, which nothing waits for.
+        let sounding = |id: &TrackId| s.track(*id).is_some_and(|t| is_aux(t) && !t.inactive);
+        let lmax_a = if pdc { self.strips.iter().filter(|(id, _)| sounding(id)).map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
         // The master faders' inserts delay the whole main mix, so their latency is part of the
         // mix's too (the faders run one after the other: it adds up).
         let mut lmax_m = 0usize;
