@@ -1,6 +1,6 @@
 # Target-app parity: SoundCraft vs Avid Pro Tools
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-23 · **Change:** trivial (Recording row: Cmd+. / Ctrl+. cancels the take while recording; scores unchanged; previously minor: disk streaming and the track count benchmark updated; previously trivial: IR Reverb among the built-in processors; previously trivial: record-enable no longer forces input monitoring; an Options toggle turns it back on, #42; previously minor: archived the 27 October–15 November progress recap; Performance row: recording is to disk (#84, #888); scores unchanged; previously minor: strict external-WAV AAF import; previously trivial: Frequency Shifter: 28 built-in processors; G-09/localization: pt-BR catalog; readiness estimates unchanged) · **Target:** Avid Pro Tools Ultimate 2026.4.1 (bundle 26.4.1.179, macOS)
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-26 · **Change:** trivial (Hardware row: mix blocks follow the device callback, and device and MIDI input choice are in; scores unchanged; previously trivial: Recording row: Cmd+. / Ctrl+. cancels the take while recording; scores unchanged; previously minor: disk streaming and the track count benchmark updated; previously trivial: IR Reverb among the built-in processors; previously trivial: record-enable no longer forces input monitoring; an Options toggle turns it back on, #42; previously minor: archived the 27 October–15 November progress recap; Performance row: recording is to disk (#84, #888); scores unchanged; previously minor: strict external-WAV AAF import; previously trivial: Frequency Shifter: 28 built-in processors; G-09/localization: pt-BR catalog; readiness estimates unchanged) · **Target:** Avid Pro Tools Ultimate 2026.4.1 (bundle 26.4.1.179, macOS)
 
 The authoritative assessment of how close SoundCraft is to Pro Tools. [`ROADMAP.md`](../ROADMAP.md)
 summarizes it, [`gaps.md`](gaps.md) itemizes every shortfall, and the per-dimension docs go deeper:
@@ -82,7 +82,7 @@ post-production, tracking) can switch. "Ready" is depth, correctness and fidelit
 | Features | 45 % | **~45 %** | estimated | 520–810 | [area table](#feature-areas) | Menu breadth 94 % measured, but depth is thin: see the area table |
 | UI/UX fidelity | 10 % | **~55 %** | estimated | 60–100 | [ui-parity.md](ui-parity.md) | Edit/Mix windows, every menu, floating windows; open UX bugs #3 #5 #6 #7 #140 #144; shortcuts only recently right on Windows/Linux (#15, #41); generic plugin UIs |
 | File formats | 10 % | **~40 %** | estimated | 70–120 | [file-format-parity.md](file-format-parity.md) | WAV/BWF/RF64/AIFF/FLAC read+write, compressed formats read; limited AAF import (external PCM WAV or selected embedded PCM tracks, one path per composition); no `.ptx`, AAF/OMF export, OMF import, ADM BWF, MP3/AAC export, video export |
-| Hardware | 10 % | **~12 %** | estimated | 110–180 | [hardware-parity.md](hardware-parity.md) | Default output and default input device only, fixed 512-sample block, no ASIO, no MIDI devices, no control surfaces, no sync |
+| Hardware | 10 % | **~12 %** | estimated | 110–180 | [hardware-parity.md](hardware-parity.md) | Device, rate and buffer choice, mix blocks that follow the device callback up to 512 samples, MIDI input devices, ASIO as an opt-in build feature; separate input and output streams, no MIDI output, no control surfaces, no sync |
 | Stability | 10 % | **~45 %** | estimated | 50–80 | [gaps.md](gaps.md) | Never-crash rules and proptests (random edits, mutated sessions, hostile params); but ~25 open correctness bugs, a launch failure (#142), an X11 llvmpipe failure (#107) |
 | Performance | 5 % | **~35 %** | estimated (unmeasured) | 40–70 | [hardware-parity.md](hardware-parity.md) | Parallel strip rendering and PDC exist; long PCM recordings at the session's rate play from disk (conditions in the linked page), other files are decoded into RAM; recording to disk (#84; long takes #888); `cargo xtask bench` measures track count and memory (#3107), no latency benchmark |
 | Ecosystem / plugins | 4 % | **~30 %** | estimated | in Features + Hardware | [plugin-parity.md](plugin-parity.md) | CLAP/VST3/AU hosting; no AAX (Pro Tools' only format), no ARA, no sidechain, no control-surface ecosystem, no content library |
@@ -199,10 +199,11 @@ Weights by what Pro Tools users actually spend time on. **Breadth** = the featur
 ([`roadmap.md`](roadmap.md#alpha-gate)) fails three of six Pro Tools workflows on macOS, the main
 platform:
 
-- Tracking from a chosen interface at a chosen buffer size: **no**. Only the default devices are
-  used, the mix runs in fixed 512-sample blocks, and input and output are separate
-  streams.
-- MIDI recording: **no**. There is no MIDI device layer.
+- Tracking from a chosen interface at a chosen buffer size: **no**. Devices, rate and buffer size are chosen
+  in the Playback Engine, and mix blocks follow the device callback up to 512 samples, but input and
+  output are separate streams.
+- MIDI recording: **unverified**. MIDI input devices play and record; the checks still needed are in
+  the [alpha gate](roadmap.md#alpha-gate).
 - Session interchange with Pro Tools or picture editors: **no**. [Limited AAF import](file-format-parity.md) handles external PCM WAV or selected tracks with embedded packed PCM. A composition that uses embedded audio cannot import its external WAV tracks. AAF export, OMF and `.ptx` remain unavailable.
 
 Editing, mixing with plugins, bouncing, and saving and reopening pass (with known bugs).
