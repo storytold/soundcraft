@@ -41,7 +41,7 @@ fn app(path: &std::path::Path) -> (SoundApp, SourceId) {
     let mut session = engine.session().clone();
     session.pool.remove(id);
     engine.replace_session(session);
-    let selected = path.to_string_lossy().into_owned();
+    let selected = path.to_path_buf();
     let services = Services {
         pick_open: Some(Box::new(move |purpose, _| {
             assert_eq!(purpose, "media.relink");

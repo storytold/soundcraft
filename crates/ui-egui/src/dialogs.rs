@@ -1486,9 +1486,17 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                             && ui.button(crate::localization::text("Browse…")).clicked()
                             && let Some(selected) = pick("media.relink", &[])
                         {
-                            *path = selected;
                             *confirmed = false;
-                            error.clear();
+                            match selected.into_os_string().into_string() {
+                                Ok(file) => {
+                                    *path = file;
+                                    error.clear();
+                                }
+                                Err(_) => {
+                                    path.clear();
+                                    *error = crate::localization::text("The selected path is not valid Unicode.").to_string();
+                                }
+                            }
                         }
                     });
                     ui.checkbox(confirmed, crate::localization::text("I have checked that this is the original audio"));
