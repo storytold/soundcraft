@@ -10,7 +10,7 @@
 use std::f64::consts::{PI, TAU};
 
 use crate::params::{Params, choice, lin, log, param_plumbing};
-use crate::util::{FALLBACK_SR, Smoother, frames_in, sane_channels, sane_sr};
+use crate::util::{FALLBACK_SR, GONE, Smoother, frames_in, is_silent, sane_channels, sane_sr};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit};
 
 const MODE_CHOICES: &[&str] = &["Up", "Down", "Up & Down", "Stereo"];
@@ -174,6 +174,14 @@ struct Channel {
     last: f64,
 }
 
+impl Channel {
+    /// Whether what is left in the filters and the feedback is too quiet to matter.
+    fn is_quiet(&self) -> bool {
+        let gone = |x: f64| x.abs() < f64::from(GONE);
+        gone(self.delayed) && gone(self.last) && self.in_phase.iter().chain(&self.quadrature).all(|s| [s.x1, s.x2, s.y1, s.y2].into_iter().all(gone))
+    }
+}
+
 /// Which sideband `channel` of `channels` keeps, as the weight of the quadrature product:
 /// `1` keeps the upper sideband, `-1` the lower one and `0` both at half level. The output is
 /// `i cos - s q sin`, so it is linear in `s`, and moving `s` smoothly from one mode's value to
@@ -223,6 +231,8 @@ pub struct FreqShifter {
     /// Each channel's sideband weight (see [`sideband`]).
     sides: Vec<Smoother>,
     tail: usize,
+    /// The last block was silent and left nothing ringing.
+    quiet: bool,
 }
 
 impl Default for FreqShifter {
@@ -247,6 +257,7 @@ impl FreqShifter {
             mix: Smoother::new(1.0),
             sides: Vec::new(),
             tail: 0,
+            quiet: false,
         };
         s.design();
         s.update();
@@ -288,6 +299,40 @@ impl FreqShifter {
         let n = (ring / (1.0 - fb)).ceil();
         if n.is_finite() && n > 0.0 { n.min(f64::from(u32::MAX)) as usize } else { 0 }
     }
+
+    /// Whether nothing rings and no setting is on its way.
+    fn at_rest(&self) -> bool {
+        self.quiet && [&self.freq, &self.feedback, &self.mix].into_iter().chain(&self.sides).all(|s| s.is_still())
+    }
+
+    /// Shifts `frames` samples of each channel in place. One carrier and one set of smoothed
+    /// parameters serve every channel; each channel has its own filters, feedback sample and
+    /// sideband weight.
+    fn render(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let ch = self.channels.len().min(io.len());
+        let frames = frames_in(io, frames, ch);
+        for n in 0..frames {
+            let (sin, cos) = (TAU * self.phase).sin_cos();
+            let step = f64::from(self.freq.next()) / self.sr;
+            self.phase = (self.phase + step).fract();
+            let fb = f64::from(self.feedback.next());
+            let mix = self.mix.next();
+            for c in 0..ch {
+                let (Some(buf), Some(st), Some(side)) = (io.get_mut(c), self.channels.get_mut(c), self.sides.get_mut(c)) else {
+                    continue;
+                };
+                let Some(x) = buf.get_mut(n) else { continue };
+                let dry = if x.is_finite() { *x } else { 0.0 };
+                let input = f64::from(dry) + fb * st.last;
+                let i = chain(&mut st.in_phase, &self.in_phase_coefs, input);
+                let q = chain(&mut st.quadrature, &self.quadrature_coefs, st.delayed);
+                st.delayed = input;
+                let wet = i * cos - f64::from(side.next()) * q * sin;
+                st.last = flush64(wet);
+                *x = dry * (1.0 - mix) + st.last as f32 * mix;
+            }
+        }
+    }
 }
 
 impl Plugin for FreqShifter {
@@ -314,37 +359,27 @@ impl Plugin for FreqShifter {
     fn reset(&mut self) {
         self.channels.iter_mut().for_each(|c| *c = Channel::default());
         self.phase = 0.0;
+        self.quiet = false;
         for s in [&mut self.freq, &mut self.feedback, &mut self.mix].into_iter().chain(self.sides.iter_mut()) {
             s.snap();
         }
     }
 
-    /// Shifts `frames` samples of each channel in place. One carrier and one set of smoothed
-    /// parameters serve every channel; each channel has its own filters, feedback sample and
-    /// sideband weight.
+    /// Silence that nothing rings into only turns the carrier.
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.channels.len().min(io.len());
-        let frames = frames_in(io, frames, ch);
-        for n in 0..frames {
-            let (sin, cos) = (TAU * self.phase).sin_cos();
-            let step = f64::from(self.freq.next()) / self.sr;
-            self.phase = (self.phase + step).fract();
-            let fb = f64::from(self.feedback.next());
-            let mix = self.mix.next();
-            for c in 0..ch {
-                let (Some(buf), Some(st), Some(side)) = (io.get_mut(c), self.channels.get_mut(c), self.sides.get_mut(c)) else {
-                    continue;
-                };
-                let Some(x) = buf.get_mut(n) else { continue };
-                let dry = if x.is_finite() { *x } else { 0.0 };
-                let input = f64::from(dry) + fb * st.last;
-                let i = chain(&mut st.in_phase, &self.in_phase_coefs, input);
-                let q = chain(&mut st.quadrature, &self.quadrature_coefs, st.delayed);
-                st.delayed = input;
-                let wet = i * cos - f64::from(side.next()) * q * sin;
-                st.last = flush64(wet);
-                *x = dry * (1.0 - mix) + st.last as f32 * mix;
+        let silent = is_silent(io, frames, ch);
+        if silent && self.at_rest() {
+            let step = f64::from(self.freq.value()) / self.sr;
+            for _ in 0..frames_in(io, frames, ch) {
+                self.phase = (self.phase + step).fract();
             }
+            return;
+        }
+        self.render(io, frames);
+        self.quiet = silent && self.channels.iter().all(Channel::is_quiet);
+        if self.quiet {
+            self.channels.fill(Channel::default());
         }
     }
 
@@ -355,7 +390,13 @@ impl Plugin for FreqShifter {
 
 #[cfg(test)]
 mod tests {
+    use super::super::rest_tests::rests_once_the_tail_has_ended;
     use super::*;
+
+    #[test]
+    fn it_rests_on_silence_and_sounds_as_if_it_never_did() {
+        rests_once_the_tail_has_ended(FreqShifter::new, FreqShifter::render, FreqShifter::at_rest, &[]);
+    }
 
     /// The in-phase and quadrature responses of the network at `f` cycles per sample.
     fn response(coefs: &[f64; 2 * SECTIONS], f: f64) -> ((f64, f64), (f64, f64)) {

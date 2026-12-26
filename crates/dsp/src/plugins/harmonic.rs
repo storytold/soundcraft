@@ -3,7 +3,7 @@
 
 use crate::biquad::{Biquad, FilterType};
 use crate::params::{Params, choice, lin, log, param_plumbing, toggle};
-use crate::util::{DcBlocker, Rng, Smoother, Switch, flush, frames_in, sane_channels, sane_sr, time_coef};
+use crate::util::{DcBlocker, GONE, Rng, Smoother, Switch, flush, frames_in, is_silent, sane_channels, sane_sr, time_coef};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain};
 
 static SAT_PARAMS: [ParamInfo; 5] = [
@@ -416,7 +416,8 @@ impl SubBand {
         let b = self.band.process_sample(x);
         let a = b.abs();
         self.env = flush(if a > self.env { a } else { self.env * rel });
-        let th = self.env * SUB_HYSTERESIS;
+        // Not on the rounding noise a narrow filter keeps, so silence leaves the divider where it is.
+        let th = (self.env * SUB_HYSTERESIS).max(crate::biquad::AT_REST);
         if b < -th {
             self.armed = true;
         } else if self.armed && b > th {
@@ -453,6 +454,13 @@ impl SubChannel {
     }
 }
 
+impl SubChannel {
+    /// Whether nothing rings in the filters. What the DC blocker holds goes on for long, unheard.
+    fn at_rest(&self) -> bool {
+        self.bands.iter().flat_map(|b| [&b.band, &b.smooth]).chain([&self.direct, &self.hp, &self.lp]).all(Biquad::at_rest) && self.dc.is_below(GONE)
+    }
+}
+
 /// Subharmonic synthesizer. The Range sets a lower and an upper band frequency. Each band
 /// band-passes the input at its frequency, and a divide-by-two flip-flop on the band's rising zero
 /// crossings multiplies the band, which moves it an octave down at a level that follows the band.
@@ -476,6 +484,8 @@ pub struct SubHarmonic {
     wet: Smoother,
     out: Smoother,
     env_rel: f32,
+    /// The last block was silent and left nothing ringing.
+    quiet: bool,
 }
 
 impl Default for SubHarmonic {
@@ -497,6 +507,7 @@ impl SubHarmonic {
             wet: Smoother::new(1.0),
             out: Smoother::new(1.0),
             env_rel: 0.0,
+            quiet: false,
         };
         s.update();
         s
@@ -550,6 +561,44 @@ impl SubHarmonic {
     fn smoothers(&mut self) -> impl Iterator<Item = &mut Smoother> {
         [&mut self.input, &mut self.drive, &mut self.dry, &mut self.wet, &mut self.out].into_iter().chain(self.bands.iter_mut())
     }
+
+    /// Whether nothing rings and no setting is on its way.
+    fn at_rest(&self) -> bool {
+        self.quiet && [&self.input, &self.drive, &self.dry, &self.wet, &self.out].into_iter().chain(&self.bands).all(|s| s.is_still())
+    }
+
+    fn render(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let ch = self.ch.len().min(io.len());
+        let frames = frames_in(io, frames, ch);
+        let character = self.p.choice(9);
+        let rel = self.env_rel;
+        for n in 0..frames {
+            let gin = self.input.next();
+            let g = [self.bands[0].next(), self.bands[1].next(), self.bands[2].next()];
+            let drive = self.drive.next();
+            let dg = self.dry.next();
+            let wg = self.wet.next();
+            let o = self.out.next();
+            for c in 0..ch {
+                let (Some(buf), Some(st)) = (io.get_mut(c), self.ch.get_mut(c)) else { continue };
+                let Some(x) = buf.get_mut(n) else { continue };
+                let dry = if x.is_finite() { *x * gin } else { 0.0 };
+                let mut sum = st.direct.process_sample(dry) * g[2];
+                for (band, gain) in st.bands.iter_mut().zip(g) {
+                    sum += band.process(dry, rel) * gain;
+                }
+                let mut y = sub_saturate(character, sum * drive);
+                if character == 4 {
+                    y = st.dc.process(y);
+                } else {
+                    // What it held would keep the effect from resting.
+                    st.dc.reset();
+                }
+                let wet = st.lp.process_sample(st.hp.process_sample(y));
+                *x = (dry * dg + wet * wg) * o;
+            }
+        }
+    }
 }
 
 /// Saturation curve of each Drive Character (index into `SUB_CHARACTERS`).
@@ -578,6 +627,7 @@ impl Plugin for SubHarmonic {
 
     fn reset(&mut self) {
         self.ch.iter_mut().for_each(SubChannel::reset);
+        self.quiet = false;
         for s in self.smoothers() {
             s.snap();
         }
@@ -585,32 +635,18 @@ impl Plugin for SubHarmonic {
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.ch.len().min(io.len());
-        let frames = frames_in(io, frames, ch);
-        let character = self.p.choice(9);
-        let rel = self.env_rel;
-        for n in 0..frames {
-            let gin = self.input.next();
-            let g = [self.bands[0].next(), self.bands[1].next(), self.bands[2].next()];
-            let drive = self.drive.next();
-            let dg = self.dry.next();
-            let wg = self.wet.next();
-            let o = self.out.next();
-            for c in 0..ch {
-                let (Some(buf), Some(st)) = (io.get_mut(c), self.ch.get_mut(c)) else { continue };
-                let Some(x) = buf.get_mut(n) else { continue };
-                let dry = if x.is_finite() { *x * gin } else { 0.0 };
-                let mut sum = st.direct.process_sample(dry) * g[2];
-                for (band, gain) in st.bands.iter_mut().zip(g) {
-                    sum += band.process(dry, rel) * gain;
+        let silent = is_silent(io, frames, ch);
+        if silent && self.at_rest() {
+            let rel = self.env_rel;
+            for band in self.ch.iter_mut().flat_map(|c| &mut c.bands).filter(|b| b.env > 0.0) {
+                for _ in 0..frames_in(io, frames, ch) {
+                    band.env = flush(band.env * rel);
                 }
-                let mut y = sub_saturate(character, sum * drive);
-                if character == 4 {
-                    y = st.dc.process(y);
-                }
-                let wet = st.lp.process_sample(st.hp.process_sample(y));
-                *x = (dry * dg + wet * wg) * o;
             }
+            return;
         }
+        self.render(io, frames);
+        self.quiet = silent && self.ch.iter().all(SubChannel::at_rest);
     }
 
     fn tail_samples(&self) -> usize {
@@ -619,5 +655,49 @@ impl Plugin for SubHarmonic {
         let f = self.p.v(10).min(self.p.v(12)).min(lo * SUB_SMOOTH).max(1.0);
         let q = self.p.v(11).max(self.p.v(13)).max(self.smooth_q()).max(SUB_BAND_Q);
         (6.9 * q / (std::f32::consts::PI * f) * self.sr) as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::rest_tests::rests_once_the_tail_has_ended;
+    use super::*;
+
+    #[test]
+    fn the_subharmonic_rests_on_silence_and_sounds_as_if_it_never_did() {
+        rests_once_the_tail_has_ended(SubHarmonic::new, SubHarmonic::render, SubHarmonic::at_rest, &[]);
+    }
+
+    #[test]
+    fn the_subharmonic_rests_after_a_change_from_distort() {
+        let mut p = SubHarmonic::new();
+        p.prepare(48_000.0, 256, 1);
+        p.set_param("character", 4.0);
+        let play = |p: &mut SubHarmonic, level: f32, blocks: usize| {
+            for block in 0..blocks {
+                let mut io = vec![(0..256).map(|n| level * ((block * 256 + n) as f32 * 0.008).sin()).collect()];
+                p.process(&mut io, 256);
+            }
+        };
+        play(&mut p, 0.8, 50);
+        assert!(!p.ch[0].dc.is_below(GONE), "it holds something");
+        p.set_param("character", 0.0);
+        play(&mut p, 0.8, 50);
+        play(&mut p, 0.0, 2_000);
+        assert!(p.at_rest());
+    }
+
+    /// Far below what is heard, but far above the noise of rounding.
+    #[test]
+    fn the_divider_still_turns_on_a_faint_tone() {
+        let mut band = SubBand::new();
+        band.band.set(FilterType::BandPass, 60.0, SUB_BAND_Q, 0.0, 48_000.0);
+        let mut turns = 0;
+        for n in 0..48_000 {
+            let before = band.flip;
+            band.process(1.0e-10 * (std::f32::consts::TAU * 60.0 * n as f32 / 48_000.0).sin(), 0.999);
+            turns += usize::from(band.flip != before);
+        }
+        assert!((50..=60).contains(&turns), "{turns}");
     }
 }

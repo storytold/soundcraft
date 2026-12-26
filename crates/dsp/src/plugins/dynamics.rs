@@ -5,7 +5,7 @@
 
 use crate::biquad::{Biquad, Coeffs, FilterType};
 use crate::params::{Params, lin, log, param_plumbing, toggle};
-use crate::util::{DelayLine, Smoother, Switch, frames_in, ms_to_samples, sane_channels, sane_sr, time_coef};
+use crate::util::{DelayLine, Smoother, Switch, frames_in, is_silent, ms_to_samples, sane_channels, sane_sr, time_coef};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain, gain_to_db};
 
 /// Static soft-knee gain computer: returns the gain reduction amount in dB (≥ 0).
@@ -68,6 +68,8 @@ pub struct Compressor {
     mix: Smoother,
     lookahead: usize,
     gr_meter: f32,
+    /// Frames of silence in a row the delay lines took last.
+    quiet: usize,
 }
 
 impl Default for Compressor {
@@ -90,6 +92,7 @@ impl Compressor {
             mix: Smoother::new(1.0),
             lookahead: 0,
             gr_meter: 0.0,
+            quiet: 0,
         };
         c.update();
         c
@@ -113,16 +116,77 @@ impl Compressor {
         self.lookahead = (ms_to_samples(self.p.v(9), sr).round() as usize).min(max);
     }
 
-    /// Processes one frame of gain computation from a sidechain level (linear).
+    /// The gain reduction a sidechain level (linear) asks for.
     #[inline]
-    fn gain_for(&mut self, level: f32) -> f32 {
+    fn target_for(&self, level: f32) -> f32 {
         let ratio = if self.limiting() { 1000.0 } else { self.p.v(1) };
-        let target = compress_gr(gain_to_db(level), self.p.v(0), ratio, self.p.v(4));
+        compress_gr(gain_to_db(level), self.p.v(0), ratio, self.p.v(4))
+    }
+
+    /// Moves the gain reduction one frame towards `target`.
+    #[inline]
+    fn follow(&mut self, target: f32) -> f32 {
         self.gr = ballistic(self.gr, target, self.att, self.rel);
         if !self.gr.is_finite() {
             self.gr = 0.0;
         }
         self.gr
+    }
+
+    /// Whether no sound is left in the filters and delay lines and no setting is on its way: silence
+    /// then only moves the gain reduction.
+    fn at_rest(&self) -> bool {
+        self.quiet >= self.delay.iter().map(DelayLine::room).max().unwrap_or(0)
+            && self.makeup.is_still()
+            && self.mix.is_still()
+            && (!self.p.on(6) || self.sc.iter().all(Biquad::at_rest))
+    }
+
+    /// The gain reduction over `frames` of silence, as [`Self::render`] moves it.
+    fn recover(&mut self, frames: usize) {
+        let target = self.target_for(0.0);
+        let mut max_gr = 0.0f32;
+        for _ in 0..frames {
+            let before = self.gr;
+            max_gr = max_gr.max(self.follow(target));
+            if self.gr == before {
+                break;
+            }
+        }
+        self.gr_meter = max_gr;
+    }
+
+    fn render(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let ch = self.sc.len().min(io.len());
+        let frames = frames_in(io, frames, ch);
+        let hpf = self.p.on(6);
+        let la = self.lookahead;
+        let mut max_gr = 0.0f32;
+        for n in 0..frames {
+            let mut level = 0.0f32;
+            for c in 0..ch {
+                let x = io.get(c).and_then(|b| b.get(n)).copied().unwrap_or(0.0);
+                let s = match self.sc.get_mut(c) {
+                    Some(f) if hpf => f.process_sample(x),
+                    _ => x,
+                };
+                if s.is_finite() {
+                    level = level.max(s.abs());
+                }
+            }
+            let gr = self.follow(self.target_for(level));
+            max_gr = max_gr.max(gr);
+            let g = db_to_gain(-gr) * self.makeup.next();
+            let m = self.mix.next();
+            for c in 0..ch {
+                let (Some(buf), Some(d)) = (io.get_mut(c), self.delay.get_mut(c)) else { continue };
+                let Some(x) = buf.get_mut(n) else { continue };
+                d.push(*x);
+                let dry = if la == 0 { *x } else { d.tap(la + 1) };
+                *x = dry * (1.0 - m) + dry * g * m;
+            }
+        }
+        self.gr_meter = max_gr;
     }
 }
 
@@ -163,35 +227,14 @@ impl Plugin for Compressor {
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.sc.len().min(io.len());
-        let frames = frames_in(io, frames, ch);
-        let hpf = self.p.on(6);
-        let la = self.lookahead;
-        let mut max_gr = 0.0f32;
-        for n in 0..frames {
-            let mut level = 0.0f32;
-            for c in 0..ch {
-                let x = io.get(c).and_then(|b| b.get(n)).copied().unwrap_or(0.0);
-                let s = match self.sc.get_mut(c) {
-                    Some(f) if hpf => f.process_sample(x),
-                    _ => x,
-                };
-                if s.is_finite() {
-                    level = level.max(s.abs());
-                }
-            }
-            let gr = self.gain_for(level);
-            max_gr = max_gr.max(gr);
-            let g = db_to_gain(-gr) * self.makeup.next();
-            let m = self.mix.next();
-            for c in 0..ch {
-                let (Some(buf), Some(d)) = (io.get_mut(c), self.delay.get_mut(c)) else { continue };
-                let Some(x) = buf.get_mut(n) else { continue };
-                d.push(*x);
-                let dry = if la == 0 { *x } else { d.tap(la + 1) };
-                *x = dry * (1.0 - m) + dry * g * m;
-            }
+        let silent = is_silent(io, frames, ch);
+        if silent && self.at_rest() {
+            // Silence stays silent, but the gain still recovers for the sound after it.
+            self.recover(frames_in(io, frames, ch));
+            return;
         }
-        self.gr_meter = max_gr;
+        self.render(io, frames);
+        self.quiet = if silent { self.quiet.saturating_add(frames_in(io, frames, ch)) } else { 0 };
     }
 
     fn latency(&self) -> usize {
@@ -381,6 +424,8 @@ pub struct DeEsser {
     listen: Switch,
     /// What Listen plays, one chunk per channel.
     heard: Vec<[f32; DEESS_CHUNK]>,
+    /// The last block was silent and left nothing ringing in the filters.
+    quiet: bool,
 }
 
 impl Default for DeEsser {
@@ -403,6 +448,7 @@ impl DeEsser {
             gr_meter: 0.0,
             listen: Switch::new(),
             heard: Vec::new(),
+            quiet: false,
         };
         d.update();
         d
@@ -426,32 +472,13 @@ impl DeEsser {
             b.coeffs = c;
         }
     }
-}
 
-impl Plugin for DeEsser {
-    param_plumbing!(DEESS_INFO);
-
-    fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
-        self.sr = sane_sr(sample_rate);
-        let ch = sane_channels(channels);
-        self.hp = vec![Biquad::default(); ch];
-        self.shelf = vec![Biquad::default(); ch];
-        self.heard = vec![[0.0; DEESS_CHUNK]; ch];
-        self.listen.prepare(self.sr);
-        self.update();
-        self.reset();
+    /// Whether nothing rings, the shelf is flat and stays so, and Listen has come to where it is set.
+    fn at_rest(&self) -> bool {
+        self.quiet && self.shelf_gr == 0.0 && gain_to_db(self.env) <= self.p.v(2) && self.listen.fade_left(usize::from(self.p.on(3))) == 0
     }
 
-    fn reset(&mut self) {
-        self.hp.iter_mut().for_each(Biquad::reset);
-        self.shelf.iter_mut().for_each(Biquad::reset);
-        self.env = 0.0;
-        self.gr_meter = 0.0;
-        self.listen.reset();
-        self.set_shelf(0.0);
-    }
-
-    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+    fn render(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.hp.len().min(io.len());
         let frames = frames_in(io, frames, ch);
         let (thr, range, listen) = (self.p.v(2), self.p.v(1), usize::from(self.p.on(3)));
@@ -496,6 +523,49 @@ impl Plugin for DeEsser {
             n += len;
         }
         self.gr_meter = max_gr;
+    }
+}
+
+impl Plugin for DeEsser {
+    param_plumbing!(DEESS_INFO);
+
+    fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
+        self.sr = sane_sr(sample_rate);
+        let ch = sane_channels(channels);
+        self.hp = vec![Biquad::default(); ch];
+        self.shelf = vec![Biquad::default(); ch];
+        self.heard = vec![[0.0; DEESS_CHUNK]; ch];
+        self.listen.prepare(self.sr);
+        self.update();
+        self.reset();
+    }
+
+    fn reset(&mut self) {
+        self.hp.iter_mut().for_each(Biquad::reset);
+        self.shelf.iter_mut().for_each(Biquad::reset);
+        self.env = 0.0;
+        self.gr_meter = 0.0;
+        self.listen.reset();
+        self.quiet = false;
+        self.set_shelf(0.0);
+    }
+
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let ch = self.hp.len().min(io.len());
+        let silent = is_silent(io, frames, ch);
+        if silent && self.at_rest() {
+            for _ in 0..frames_in(io, frames, ch) {
+                self.env = ballistic(self.env, 0.0, self.att, self.rel);
+            }
+            // Far below any threshold.
+            if self.env < 1.0e-20 {
+                self.env = 0.0;
+            }
+            self.gr_meter = 0.0;
+            return;
+        }
+        self.render(io, frames);
+        self.quiet = silent && self.hp.iter().chain(&self.shelf).all(Biquad::at_rest);
     }
 
     fn gain_reduction_db(&self) -> f32 {
@@ -704,6 +774,41 @@ impl Plugin for Maximizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::rest_tests::rests_like_the_full_render;
+
+    #[test]
+    fn a_compressor_resting_on_silence_does_not_change_the_sound() {
+        rests_like_the_full_render(Compressor::new, Compressor::render, Compressor::at_rest);
+    }
+
+    #[test]
+    fn the_de_esser_rests_on_silence_and_sounds_as_if_it_never_did() {
+        rests_like_the_full_render(DeEsser::new, DeEsser::render, DeEsser::at_rest);
+    }
+
+    /// A call without samples before the first sound is no silence to rest on: Listen, turned on in the silence after it,
+    /// fades in as it does without resting.
+    #[test]
+    fn a_de_esser_called_without_samples_still_fades_listen_in() {
+        let (mut rests, mut full) = (DeEsser::new(), DeEsser::new());
+        for p in [&mut rests, &mut full] {
+            p.prepare(48_000.0, 256, 1);
+        }
+        rests.process(&mut [vec![0.0; 256]], 0);
+        full.render(&mut [vec![0.0; 256]], 0);
+        for block in 0..8 {
+            if block == 4 {
+                rests.set_param("listen", 1.0);
+                full.set_param("listen", 1.0);
+            }
+            let sound = |n: usize| if block < 5 { 0.0 } else { ((block * 256 + n) as f32 * 0.9).sin() * 0.5 };
+            let mut a = [(0..256).map(sound).collect::<Vec<f32>>()];
+            let mut b = a.clone();
+            rests.process(&mut a, 256);
+            full.render(&mut b, 256);
+            assert_eq!(a, b, "block {block}");
+        }
+    }
 
     /// The window minimum as first written: the last `la` requests in a ring, scanned whole.
     #[test]
