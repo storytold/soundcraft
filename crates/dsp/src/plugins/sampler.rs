@@ -395,18 +395,11 @@ impl Plugin for Sampler {
             b.iter_mut().take(frames).for_each(|x| *x = 0.0);
         }
         let mut evs = [Event { offset: 0, kind: EventKind::AllOff }; MAX_EVENTS];
-        let count = {
-            let sorted = self.events.sorted();
-            for (d, s) in evs.iter_mut().zip(sorted) {
-                *d = *s;
-            }
-            sorted.len().min(MAX_EVENTS)
-        };
-        self.events.clear();
+        let count = self.events.take(frames, &mut evs);
         let mut next = 0;
         for n in 0..frames {
             while let Some(e) = evs.get(next).filter(|_| next < count) {
-                if e.offset > n && n + 1 < frames {
+                if e.offset > n {
                     break;
                 }
                 let kind = e.kind;

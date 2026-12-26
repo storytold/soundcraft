@@ -1,13 +1,15 @@
 //! The IR Reverb in its plugin window: which impulse response it plays, drawn as a waveform with
 //! the part that Length leaves out dimmed, and the buttons that load one from an audio file and
-//! take it away. An audio file dropped on the window loads too. All of it goes through
-//! `mix.impulse_load` and `mix.impulse_clear`, so it undoes and scripts like any edit.
+//! take it away. An audio file dropped on the window loads too, and Previous and Next go through a
+//! folder of responses. All of it goes through `mix.impulse_load`, `mix.impulse_step` and
+//! `mix.impulse_clear`, so it undoes and scripts like any edit.
 
 use crate::SoundApp;
 use crate::theme::{Tokens, mono, regular};
 use egui::{Align2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
 use soundcraft_model::{Insert, TrackId};
+use std::path::Path;
 
 /// The built-in IR Reverb's plugin id.
 pub const REVERB: &str = "ir_reverb";
@@ -52,18 +54,74 @@ pub fn impulse_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
                 Ok(path) => {
                     let _ = app.run("mix.impulse_load", json!({"track": tid.0, "slot": slot, "path": path}));
                 }
-                Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+                Err(e) => app.ui.say(crate::localization::error_text(&e.to_string())),
             }
         }
         if ins.sample.is_some() && ui.button(crate::localization::text("Clear Impulse Response")).clicked() {
             let _ = app.run("mix.impulse_clear", json!({"track": tid.0, "slot": slot}));
         }
     });
-    let line = response_line(app, ins);
+    folder_rows(app, ui, tid, slot);
+    // The buttons may have changed what the slot plays: from here on it is about what it plays now.
+    let now = app.engine.session().track(tid).and_then(|t| t.mixer.inserts.get(slot)?.clone());
+    let ins = now.as_ref().unwrap_or(ins);
+    let mut line = response_line(app, ins);
+    if let Some((place, of)) = ins.sample.and_then(|id| app.engine.impulse_place(id, Path::new(&app.ui.impulse_folder))) {
+        line.push_str(&crate::localized_format!(" · {place} of {of}", place = place, of = of));
+    }
     let said = ui.label(egui::RichText::new(line).font(mono(11.0)).color(Tokens::current().text_dim));
     // A screen reader hears the new response when one is loaded or cleared.
     ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
     response_picture(app, ui, ins);
+}
+
+/// The folder of responses, and below it the buttons that go through it. Without a folder chooser
+/// (the browser, which has no folders to read) they are there only once a folder is set.
+fn folder_rows(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize) {
+    if app.services.pick_folder.is_none() && app.ui.impulse_folder.is_empty() {
+        return;
+    }
+    ui.horizontal(|ui| {
+        if let Some(pick) = &app.services.pick_folder
+            && ui.button(crate::localization::text("Response Folder…")).clicked()
+            && let Some(folder) = pick(Path::new(&app.ui.impulse_folder))
+        {
+            match crate::dialogs::unicode(&folder) {
+                Ok(folder) => app.ui.impulse_folder = folder.to_string(),
+                Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+            }
+        }
+        if let Some(name) = Path::new(&app.ui.impulse_folder).file_name() {
+            let name = egui::RichText::new(name.to_string_lossy()).color(Tokens::current().text_dim);
+            ui.add(egui::Label::new(name).truncate()).on_hover_text(&app.ui.impulse_folder);
+        }
+    });
+    ui.horizontal(|ui| {
+        let chosen = !app.ui.impulse_folder.is_empty();
+        for (label, by) in [("Previous Response", -1), ("Next Response", 1)] {
+            let button = ui.add_enabled(chosen, egui::Button::new(crate::localization::text(label)));
+            if button.on_disabled_hover_text(crate::localization::text("Choose a folder of impulse responses first")).clicked() {
+                step(app, tid, slot, by);
+            }
+        }
+    });
+}
+
+/// Loads the next (`by` 1) or the previous (-1) response of the folder. The status line says when
+/// there is none, and which files were passed over.
+fn step(app: &mut SoundApp, tid: TrackId, slot: usize, by: i64) {
+    let params = json!({"track": tid.0, "slot": slot, "folder": app.ui.impulse_folder, "by": by});
+    let Ok(done) = app.run("mix.impulse_step", params) else { return };
+    if let Some([first, more @ ..]) = done["skipped"].as_array().map(Vec::as_slice) {
+        let first = crate::localization::error_text(first.as_str().unwrap_or_default());
+        app.ui.say(match more.len() {
+            0 => crate::localized_format!("Skipped {file}", file = first),
+            n => crate::localized_format!("Skipped {file}, and {n} more", file = first, n = n),
+        });
+    } else if done["source"].is_null() {
+        let end = if by > 0 { "This is the last impulse response in the folder" } else { "This is the first impulse response in the folder" };
+        app.ui.say(crate::localization::text(end).to_string());
+    }
 }
 
 /// The share of the response that the Length parameter of `ins` lets through, 0 to 1.

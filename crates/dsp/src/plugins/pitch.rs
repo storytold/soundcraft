@@ -71,7 +71,9 @@ impl Plugin for PitchShifter {
 
     fn prepare(&mut self, sample_rate: f32, _max_block: usize, channels: usize) {
         self.sr = sane_sr(sample_rate);
-        self.window = ms_to_samples(WINDOW_MS, self.sr).max(16.0);
+        // Even, so half of it is a whole number of samples: read between two samples, the sound
+        // would lose its top (44.1 kHz has 2,205 samples in 50 ms).
+        self.window = ((ms_to_samples(WINDOW_MS, self.sr) * 0.5).round() * 2.0).max(16.0);
         self.lines = (0..sane_channels(channels))
             .map(|_| {
                 let mut d = DelayLine::default();

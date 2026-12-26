@@ -124,7 +124,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Merge into Stereo",
             ["Track"],
             None,
-            "{tracks?: [two mono audio tracks]} — makes a stereo track below them with their clips rendered at the same times (clip gain, fades and mutes as heard; no inserts, faders or pan). The upper track is the left side, unless the names end in L and R. The mono tracks stay as they are",
+            "{tracks?: [two mono audio tracks]} — makes a stereo track below them with their clips rendered at the same times (clip gain, fades and mutes as heard). Mixer settings, sends and automation the two share are kept, and each side keeps its pan (hard left and right if both are centered); `started_fresh` lists what differed or can't be kept, and `plugins_left_out` counts the plug-ins, which stay on the mono tracks. The upper track is the left side, unless the names end in L and R. The mono tracks stay as they are",
             has_mono_pair,
             merge_to_stereo
         ),
@@ -248,6 +248,10 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(noundo "track.scroll_to", "Scroll to Track...", ["Track"], Some("Cmd+Alt+F"), "{track}", has_tracks, |e, p| {
             let t = track_param(e, "track.scroll_to", p, "track")?.ok_or_else(|| bad("track.scroll_to", "`track` required"))?;
+            // A track no window can show is refused before the selection changes: the command has no undo step to restore it.
+            if !super::track_paths::can_be_shown(e.session(), t) {
+                return Err(bad("track.scroll_to", "the track is in folders nested too deeply to show"));
+            }
             let s = e.session_mut();
             s.edit.selected_tracks = vec![t];
             Ok(json!({"track": t}))
@@ -554,7 +558,7 @@ fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
 pub(crate) const GROUPS_SUSPENDED: &str = "groups_suspended";
 
 /// The edit flag marking `group` as turned off by the suspension (see [`GROUPS_SUSPENDED`]).
-fn suspended_flag(group: soundcraft_model::GroupId) -> String {
+pub(super) fn suspended_flag(group: soundcraft_model::GroupId) -> String {
     format!("{GROUPS_SUSPENDED}.{}", group.0)
 }
 
@@ -750,7 +754,7 @@ fn has_free_group_letter(e: &Engine) -> std::result::Result<(), String> {
 }
 
 /// The first letter, a to z, no group has yet.
-fn free_group_letter(s: &Session) -> Option<char> {
+pub(super) fn free_group_letter(s: &Session) -> Option<char> {
     (b'a'..=b'z').map(char::from).find(|c| !s.groups.iter().any(|g| g.letter == *c))
 }
 
@@ -1222,6 +1226,14 @@ fn merge_to_stereo(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let new = crate::io::merge_to_stereo(e, id, left, right, &name)?;
     let s = e.session_mut();
+    let mut fresh = Vec::new();
+    let mut plugins = 0;
+    if let (Some(l), Some(r)) = (s.track(left).cloned(), s.track(right).cloned())
+        && let Some(track) = s.track_mut(new)
+    {
+        fresh = super::merge_strip::join(track, &l, &r);
+        plugins = [l, r].iter().flat_map(|t| t.mixer.inserts.iter().flatten()).count();
+    }
     // In the lower track's folder, and through its output, which is the bus of a folder that sums its tracks.
     let (folder, output) = s.track(lower).map_or((None, Route::Main), |t| (t.folder, t.mixer.output.clone()));
     if let Some(from) = s.track_index(new) {
@@ -1233,7 +1245,7 @@ fn merge_to_stereo(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     s.edit.selected_tracks = vec![new];
     s.edit.selected_clips.clear();
-    Ok(json!({"track": new, "left": left, "right": right}))
+    Ok(json!({"track": new, "left": left, "right": right, "started_fresh": fresh, "plugins_left_out": plugins}))
 }
 
 /// Give `new`, the mono track of channel `ch` of `src`, everything of `src` that shapes the mix except its plug-ins: a stereo
@@ -1292,6 +1304,7 @@ fn keep_strip_of_channel(new: &mut Track, src: &Track, ch: usize) {
 fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.split_into_mono", p)?;
     split_preflight(e.session(), &tracks)?;
+    let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut out = Vec::new();
     let mut mono_sources = std::collections::BTreeMap::new();
@@ -1341,7 +1354,7 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
                             let original = s.source(*source);
                             let name = format!("{}.{suffix}.wav", original.map_or(c.name.as_str(), |source| source.name.as_str()));
                             let time_reference = original.map_or(0, |source| source.time_reference);
-                            let id = crate::io::add_source(s, &name, buf, None, soundcraft_model::FileFormat::Wav);
+                            let id = crate::io::add_rendered(s, folder.as_ref(), &name, buf);
                             if let Some(source) = s.sources.iter_mut().find(|source| source.id == id) {
                                 source.time_reference = time_reference;
                             }
@@ -1385,7 +1398,7 @@ fn flag(
 }
 
 /// A routing folder owns its summing bus; never reuse a user bus with the same name.
-fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
+pub(super) fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
     for suffix in 1..=s.busses.len().saturating_add(2) {
         let candidate = if suffix == 1 { base.to_string() } else { format!("{base} {suffix}") };
         if !s.busses.iter().any(|bus| bus.name == candidate && Some(bus.id) != own) {
@@ -2680,6 +2693,24 @@ mod tests {
         assert!(e.execute("track.reveal", &json!({"track": "Snare"})).is_err());
         assert!(e.session().track_by_name("Snare").unwrap().hidden, "a refused reveal changes nothing");
         assert_eq!(e.undo_label().map(str::to_string), before);
+    }
+
+    /// Scroll to Track selects a hidden track, which a reveal can show, but refuses one nested deeper than the model
+    /// shows before it touches the selection: the command has no undo step to give it back.
+    #[test]
+    fn scroll_to_refuses_a_track_nested_too_deep_without_changing_the_selection() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Snare"], "name": "D0"})).unwrap();
+        for i in 1..64 {
+            e.execute("track.move_to_new_folder", &json!({"tracks": [format!("D{}", i - 1)], "name": format!("D{i}")})).unwrap();
+        }
+        e.execute("track.hide", &json!({"tracks": ["Kick"], "hidden": true})).unwrap();
+        e.execute("track.scroll_to", &json!({"track": "Kick"})).unwrap();
+        let kick = e.session().track_by_name("Kick").unwrap().id;
+        assert_eq!(e.session().edit.selected_tracks, vec![kick], "a hidden track is selected, to be revealed");
+
+        assert!(e.execute("track.scroll_to", &json!({"track": "Snare"})).is_err());
+        assert_eq!(e.session().edit.selected_tracks, vec![kick], "the refused call left the selection as it was");
     }
 
     /// A reveal that finds no flag to change still checks the track is shown: a track already in
