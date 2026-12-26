@@ -1062,11 +1062,26 @@ fn apply_fader(t: &Track, vca: Option<&Track>, strip: &mut Strip, frames: usize)
     apply_gain(&levels, strip.clock, frames, crate::FADER_MAX_DB, &mut strip.buf);
 }
 
+/// The mute lane of `t`, when it is read and has points.
+fn mute_lane(t: &Track) -> Option<&AutomationLane> {
+    t.lane(&AutoParam::Mute).filter(|lane| t.mixer.automation_mode.reads() && !lane.points.is_empty())
+}
+
+/// Whether mute automation keeps the track muted all through `range`: its own, or that of its active VCA Master.
+/// (The two taking turns isn't looked for.)
+pub(crate) fn automation_keeps_muted(t: &Track, vca: Option<&Track>, range: Range) -> bool {
+    let last = range.end.saturating_sub(1).max(range.start);
+    [mute_lane(t), vca.and_then(mute_lane)].into_iter().flatten().any(|lane| {
+        let inside = lane.points.iter().filter(|p| range.start <= p.at && p.at <= last).map(|p| p.value);
+        // A lane goes straight from one point to the next, so it is lowest at one of them or an end of the range.
+        inside.chain([range.start, last].map(|at| lane.value_at(at, 0.0))).all(|value| value >= 0.5)
+    })
+}
+
 /// Whether mute automation mutes the track at `at`: its own, or that of its active VCA Master. `None` when neither lane
 /// is read and has points.
 pub(crate) fn mute_automation_at<'a>(t: &'a Track, vca: Option<&'a Track>) -> Option<impl Fn(Samples) -> bool + 'a> {
-    let lane = |t: &'a Track| t.lane(&AutoParam::Mute).filter(|lane| t.mixer.automation_mode.reads() && !lane.points.is_empty());
-    let lanes = [lane(t), vca.and_then(lane)];
+    let lanes = [mute_lane(t), vca.and_then(mute_lane)];
     lanes.iter().any(Option::is_some).then_some(move |at| lanes.iter().flatten().any(|lane| lane.value_at(at, 0.0) >= 0.5))
 }
 
