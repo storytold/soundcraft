@@ -296,10 +296,9 @@ fn save_in_the_question_saves_before_opening_a_session_read_in_the_browser() {
 #[test]
 fn close_and_quit_keep_a_song_whose_save_failed() {
     for leave in ["session.close", "app.quit"] {
-        let dir = std::env::temp_dir().join(format!("soundcraft-save-failed-{leave}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("Song.scraft").to_string_lossy().into_owned();
-        let audio = dir.join("Audio Files");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Song.scraft").to_string_lossy().into_owned();
+        let audio = dir.path().join("Audio Files");
         let mut h = harness();
         h.state_mut().run("session.save_as", json!({"path": path})).unwrap();
         let tracks = h.state().engine.session().tracks.len();
@@ -322,11 +321,12 @@ fn close_and_quit_keep_a_song_whose_save_failed() {
         menus::invoke_menu(h.state_mut(), leave, "");
         steps(&mut h);
         click(&mut h, "Save");
-        assert!(h.state().quit_requested || h.state().engine.session().tracks.is_empty(), "{leave}: a save that worked lets it go");
+        let quit = leave == "app.quit";
+        assert_eq!(h.state().quit_requested, quit, "{leave}: a save that worked lets it go");
+        assert!(quit || h.state().engine.session().tracks.is_empty(), "{leave}: the song is closed");
         let mut e = soundcraft_engine::Engine::default();
         soundcraft_engine::io::open_session(&mut e, &path).unwrap();
         let s = e.session();
         assert!(s.sources.iter().all(|src| s.pool.get(src.id).is_some()), "{leave}: all audio is in the saved song");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2160,7 +2160,7 @@ impl Side {
         open.sort_unstable();
         let next = self.served.map_or(0, |last| open.partition_point(|key| *key <= last));
         open.rotate_left(next);
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         for key in open {
             if let Some(e) = self.editors.get_mut(&key) {
                 e.service_window();
@@ -2195,6 +2195,12 @@ impl Side {
             } else {
                 None
             };
+            let settled = heard.opened.is_none_or(|at| at.elapsed() >= OPENING);
+            if settled && !heard.was_settled && e.is_open() {
+                // Among many slow windows it may not have had its turn yet (see `service_windows`). What the plugin
+                // does as its window opens belongs to this look: later it would pass for the user's edit.
+                e.service_window();
+            }
             // Before the reports are read: those of every block counted here are among them.
             let blocks = e.blocks_run();
             let mut edits = e.idle();
@@ -2209,7 +2215,6 @@ impl Side {
                 heard.start = None;
             }
             heard.drop_start_values(&mut edits);
-            let settled = heard.opened.is_none_or(|at| at.elapsed() >= OPENING);
             let is_open = e.is_open();
             let note_open = is_open && settled && std::mem::take(&mut heard.first_open);
             if is_open && settled {
