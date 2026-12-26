@@ -476,9 +476,27 @@ fn add_recording_in(
         let unshifted = shift.saturating_add(record_offset);
         let kept_without_offset = record_offset != 0 && held > 0 && !kept_spans(start, unshifted, held, pass, punch).is_empty();
         let kept_without_offset = kept_without_offset && all_read && e.session().track(tid).is_some();
-        let (clips, skipped, placing) = place_take(e.session_mut(), tid, files, start, shift, pass, punch, stream);
+        // A temporary split take has no stable link for matching a prefix
+        // after Save gathers it. Publish the track together or retry it as
+        // a whole, without duplicating earlier parts or consuming an Undo.
+        let (clips, skipped, placing) = if temporary && count > 1 {
+            if all_read {
+                let mut candidate = e.session().clone();
+                let result = place_take(&mut candidate, tid, files, start, shift, pass, punch, stream);
+                if result.2.is_empty() {
+                    *e.session_mut() = candidate;
+                    result
+                } else {
+                    (Vec::new(), Vec::new(), result.2)
+                }
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            }
+        } else {
+            place_take(e.session_mut(), tid, files, start, shift, pass, punch, stream)
+        };
         let failed = !problems.is_empty() || !placing.is_empty();
-        if (managed || allocated || temporary) && failed && linked && !deleted && (pass.is_none() || clips.is_empty()) {
+        if failed && (temporary || ((managed || allocated) && linked && !deleted && (pass.is_none() || clips.is_empty()))) {
             retry.push(tid);
         }
         for (path, error) in problems.into_iter().chain(placing) {
@@ -1072,8 +1090,19 @@ mod record_tests {
         };
         super::super::bind_take_destinations(&mut e, &plan.takes, root.path());
         save_session(&mut e, root.path().join("Saved/Song.scraft").to_str().unwrap()).unwrap();
-        let (_, retry) = finish_recording_keeping(&mut e, &plan, vec![(track, path)]);
-        assert_eq!(retry, Some(plan));
+        let (_, retry) = finish_recording_keeping(&mut e, &plan, vec![(track, path.clone())]);
+        assert_eq!(retry.as_ref(), Some(&plan));
+        write_take(&path, 48);
+        let second = take_part(&path, 2);
+        let parts = vec![(track, path.clone()), (track, second.clone())];
+        let (placed, retry) = finish_recording_keeping(&mut e, &plan, parts.clone());
+        assert!(placed.clips.is_empty() && e.session().sources.is_empty() && path.is_file());
+        assert_eq!(retry.as_ref(), Some(&plan));
+        write_take(&second, 24);
+        let (placed, retry) = finish_recording_keeping(&mut e, &plan, parts);
+        assert!(retry.is_none());
+        assert_eq!(placed.clips.len(), 2);
+        assert_eq!(e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>(), [(100, 48), (148, 24)]);
     }
 
     #[test]

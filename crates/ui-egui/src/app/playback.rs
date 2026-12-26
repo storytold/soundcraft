@@ -889,9 +889,11 @@ impl SoundApp {
         let mut silent_inputs = Vec::new();
         let mut take_inputs = Vec::new();
         let mut device_channels = 0;
+        let mut empty = Vec::new();
         let (takes, problem) = match (&mut self.recorder, &plan) {
             (Some(r), _) => {
-                let done = r.finish();
+                let (done, files) = r.finish_before_cleanup();
+                empty = files;
                 // An input that went dead (or never came) for the whole take, on a device that
                 // delivers elsewhere: the device-wide check above does not see it.
                 silent_inputs = r.silent_in_take().to_vec();
@@ -935,7 +937,8 @@ impl SoundApp {
             Some(punch) => soundcraft_engine::io::Recording { punch: Some(punch), ..plan.clone() },
             None => plan.clone(),
         };
-        let (placed, kept, unused) = soundcraft_engine::io::place_before_cleanup(&mut self.engine, &placing, takes);
+        let (placed, kept, mut unused) = soundcraft_engine::io::place_before_cleanup(&mut self.engine, &placing, takes);
+        unused.extend(empty);
         // The takes are placed outside the command path, and can overwrite a clip an open dialog is for.
         self.dialogs.session_changed(self.engine.session());
         // A pass stopped before its range, a punch or a loop (still in the pre-roll), that never
@@ -1141,8 +1144,11 @@ impl SoundApp {
         self.autosaved_rev = 0;
         // The recorder names every file of a long take, but not one it got no input for.
         let mut files: Vec<std::path::PathBuf> = plan.iter().flat_map(|p| &p.takes).map(|t| t.path.clone()).collect();
-        let recorded = self.recorder.as_mut().map(|r| r.finish().0).unwrap_or_default();
-        files.extend(recorded.into_iter().map(|(_, path)| path));
+        if let Some(recorder) = &mut self.recorder {
+            let ((recorded, _), empty) = recorder.finish_before_cleanup();
+            files.extend(empty);
+            files.extend(recorded.into_iter().map(|(_, path)| path));
+        }
         files.sort();
         files.dedup();
         // The audio engine still answers for the pass, so the next one does not wait on it.
@@ -5593,6 +5599,34 @@ mod tests {
         assert!(take.exists(), "it could not be removed");
         assert!(app.ui.status.contains("take.wav"), "{}", app.ui.status);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_before_first_input_also_reserves_the_name_on_failed_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let take = dir.path().join("Vox_01.wav");
+        let (mut app, track) = recording_into(&take, None);
+        app.engine.execute("setup.disk_allocation", &json!({"path":dir.path()})).unwrap();
+        soundcraft_engine::io::bind_take_destinations(&mut app.engine, &app.take_plan.as_ref().unwrap().takes, dir.path());
+        let mut recorder = soundcraft_playback::record::Recorder::without_device(48_000, 1);
+        let files = soundcraft_playback::record::TakeFiles {
+            create_parent: false,
+            samples: soundcraft_engine::io::take_file_samples(48_000, 48_000),
+            part: soundcraft_engine::io::take_part,
+            header: soundcraft_engine::io::take_header,
+        };
+        recorder.arm(vec![(track, vec![0], take.clone())], files).unwrap();
+        app.recorder = Some(recorder);
+        let root = dir.path().join("Autosave");
+        app.autosave_dir = Some(root.clone());
+        app.queue_autosave(root.clone());
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        let saved = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        std::fs::create_dir(saved.join("session.tmp")).unwrap();
+        press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
+        assert!(saved.join("recording.json").is_file());
+        assert!(take.is_file());
+        assert!(std::fs::File::create_new(&take).is_err());
     }
 
     #[test]

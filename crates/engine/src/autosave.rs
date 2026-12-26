@@ -1007,7 +1007,7 @@ fn unfinished_takes(
                 }
             }
             let next = take_part(&t.path, n);
-            match next_part(&next, &path, in_media) {
+            match next_part(&next, &path, in_media || allocated) {
                 Ok(true) => path = next,
                 Ok(false) => break,
                 // The rest of a take in a Media Folder that went away is recovered again from the plan.
@@ -2668,12 +2668,25 @@ mod tests {
                 }
                 std::fs::set_permissions(&take, original).unwrap();
             }
+            if !wrong {
+                let folder = take.parent().unwrap().to_owned();
+                let away = dir.join("Disconnected");
+                AWAY_FOR_NEXT_PART.set(Some((folder.clone(), away.clone(), false)));
+                let mut interrupted = Engine::default();
+                let outcome = recover_with_status(&mut interrupted, &left[0]);
+                AWAY_FOR_NEXT_PART.set(None);
+                assert!(folder.is_dir() && !away.exists());
+                assert_eq!(outcome.unwrap().1, Some(PlanKept::Away));
+            }
             let mut r = Engine::default();
-            recover(&mut r, &left[0]).unwrap();
+            assert!(recover_with_status(&mut r, &left[0]).unwrap().1.is_none());
             if wrong {
                 assert!(clips(&r).is_empty());
                 assert!(std::fs::read(&take).unwrap().starts_with(&craft_audio::wav_float_header(48_000, 1, 100).unwrap()));
             } else {
+                let recovered = r.session().pool.get(r.session().sources[0].id).unwrap();
+                let samples: Vec<_> = (0..480).map(|i| i as f32 / 1000.0).collect();
+                assert_eq!(recovered.buffer.channels[0], samples);
                 assert_eq!(r.session().sources[0].frames, 480);
                 assert_eq!(std::fs::canonicalize(&r.session().sources[0].path).unwrap(), std::fs::canonicalize(&take).unwrap());
                 assert_eq!(clips(&r), [(48_000, 352, 128)], "keep the corrected origin and all audio after the trim");

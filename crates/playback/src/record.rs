@@ -18,6 +18,12 @@ use soundcraft_model::TrackId;
 /// order, and the first problem met.
 pub type Takes = (Vec<(TrackId, PathBuf)>, Option<String>);
 
+#[derive(Default)]
+struct TakeReport {
+    silent: Vec<usize>,
+    empty: Vec<PathBuf>,
+}
+
 /// How big a take's files get: each holds at most `samples` samples (frames × channels), so it can
 /// be read back whole, and a take that fills one goes on in the file `part(first, n)` names, its
 /// `n`-th (2, 3, …) after `first`.
@@ -358,7 +364,7 @@ pub struct Recorder {
     buffer_range: Option<(u32, u32)>,
     buffer_running: Option<u32>,
     /// The take writer, and each track's take: the files made for it and what it holds so far.
-    writer: Option<(std::thread::JoinHandle<(Takes, Vec<usize>)>, Vec<(TrackId, MadeFiles, Arc<Mutex<LiveTake>>)>)>,
+    writer: Option<(std::thread::JoinHandle<(Takes, TakeReport)>, Vec<(TrackId, MadeFiles, Arc<Mutex<LiveTake>>)>)>,
     /// The callback count last seen, and since when.
     seen: (u64, Instant),
     /// The device channels the last take recorded only exact zeros from (see
@@ -837,9 +843,19 @@ impl Recorder {
     }
 
     pub fn finish(&mut self) -> Takes {
+        let (done, empty) = self.finish_before_cleanup();
+        for path in empty {
+            let _ = std::fs::remove_file(path);
+        }
+        done
+    }
+
+    /// Like [`Self::finish`], but leave empty files in place and return them
+    /// separately so a shared folder can reserve names until plan retirement.
+    pub fn finish_before_cleanup(&mut self) -> (Takes, Vec<PathBuf>) {
         self.stop_capture();
         self.shared.watch(&[]);
-        let ((takes, problem), silent) = self.writer.take().map_or_else(Default::default, |(writer, takes)| {
+        let ((takes, problem), report) = self.writer.take().map_or_else(Default::default, |(writer, takes)| {
             // Without the writer's answer, hand over every file it made for each take: their headers
             // are a second old at most. A take handed over in part would be placed, and its unused
             // file removed, as if it were whole; a file somebody else put there is no part of it.
@@ -849,16 +865,16 @@ impl Recorder {
                     files.extend(std::mem::take(&mut *made.lock().unwrap_or_else(PoisonError::into_inner)).into_iter().map(|path| (id, path)));
                 }
                 // It can't tell which inputs were silent either: none is called so.
-                ((files, Some("the take writer hit an internal error (see the log)".into())), Vec::new())
+                ((files, Some("the take writer hit an internal error (see the log)".into())), TakeReport::default())
             })
         });
         // `problem` says it: a failure in the last moment isn't reported a second time.
         *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        self.silent_in_take = silent.into_iter().filter(|&channel| channel < self.channels).collect();
+        self.silent_in_take = report.silent.into_iter().filter(|&channel| channel < self.channels).collect();
         let lost = self.shared.dropped.swap(0, Ordering::Relaxed) / self.channels.max(1);
         let slow =
             (lost > 0).then(|| format!("{} ms of input lost: the disk was too slow", lost.saturating_mul(1000) / self.sample_rate.max(1) as usize));
-        (takes, problem.or(slow))
+        ((takes, problem.or(slow)), report.empty)
     }
 }
 
@@ -871,7 +887,7 @@ impl Drop for Recorder {
 /// Write the armed takes until the recording stops. Returns them, and the device channels that
 /// recorded only exact zeros into every take that records them and holds frames (sorted, each
 /// once).
-fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> (Takes, Vec<usize>) {
+fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> (Takes, TakeReport) {
     let (mut block, mut header_written, mut reported) = (Vec::new(), Instant::now(), false);
     loop {
         let stopping = !shared.armed.load(Ordering::Acquire);
@@ -894,6 +910,7 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    let mut empty = Vec::new();
     let (mut done, mut problem, mut silent, mut heard) = (Vec::new(), None, Vec::new(), Vec::new());
     for mut t in takes {
         t.guarded(TakeWriter::write_header);
@@ -904,7 +921,7 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
         }
         done.extend(t.full.drain(..).map(|path| (t.id, path)));
         if t.frames == 0 {
-            let _ = std::fs::remove_file(&t.path);
+            empty.push(t.path);
         } else {
             done.push((t.id, t.path));
         }
@@ -914,7 +931,7 @@ fn write_takes(shared: &Shared, mut takes: Vec<TakeWriter>, channels: usize) -> 
     silent.retain(|channel| !heard.contains(channel));
     silent.sort_unstable();
     silent.dedup();
-    ((done, problem), silent)
+    ((done, problem), TakeReport { silent, empty })
 }
 
 /// The files a take writer made for a take, in order, for [`Recorder::finish`] should the writer be gone.
