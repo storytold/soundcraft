@@ -22,7 +22,7 @@ log.workspace = true
 rayon.workspace = true
 # How much memory the computer has, for the cache of files played from disk. craft-platform
 # already builds it with the same features.
-sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 
 [lints]
 workspace = true
