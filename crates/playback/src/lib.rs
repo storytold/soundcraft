@@ -279,6 +279,8 @@ pub struct Player {
     /// That state once it has come back: the output is gone, nothing renders sessions any more.
     held: Mutex<Option<AudioState>>,
     pub device_name: String,
+    #[cfg(all(windows, feature = "asio"))]
+    asio_device: Option<cpal::Device>,
     /// The open device's id in [`devices::DeviceInfo::id`]: another device can have the same name
     /// (empty for the silent clock, and when the system gives none).
     pub device_id: String,
@@ -294,6 +296,19 @@ pub struct Player {
     pub device_buffer_running: Option<u32>,
     /// True when no audio device could be opened (silent clock).
     pub silent: bool,
+}
+
+#[cfg(any(test, all(windows, feature = "asio")))]
+fn reuses_output_device(selected_input: Option<&str>, opened_output: &str, id: &str) -> bool {
+    selected_input.is_none_or(|saved| devices::saved_as(saved, opened_output, id))
+}
+
+#[test]
+fn shared_asio_capture_requires_the_opened_output_or_default_input() {
+    assert!(reuses_output_device(None, "USB Mixer", "usb"));
+    assert!(reuses_output_device(Some("USB Mixer"), "USB Mixer", "usb"));
+    assert!(reuses_output_device(Some("USB Mixer (usb)"), "USB Mixer", "usb"), "a choice saved with the device's id");
+    assert!(!reuses_output_device(Some("Other Input"), "USB Mixer", "usb"));
 }
 
 /// How long opening the output device may hold the calling thread (the UI thread: at startup the
@@ -368,6 +383,9 @@ struct OpenOutput {
     name: String,
     /// For [`Player::device_id`].
     id: String,
+    /// The open ASIO device, for [`Player::open_input`]; `None` on another audio system.
+    #[cfg(all(windows, feature = "asio"))]
+    asio_device: Option<cpal::Device>,
     config: cpal::StreamConfig,
     buffer_range: Option<(u32, u32)>,
     running: Option<u32>,
@@ -421,11 +439,32 @@ impl Player {
     /// Input width at the selected rate without opening a recording stream: the width the
     /// recorder would open, for the routing menus.
     pub fn input_channels(&self, cfg: &AudioConfig) -> usize {
+        #[cfg(all(windows, feature = "asio"))]
+        if let Some(device) = self.shared_input_device(cfg) {
+            return record::input_config(device, cfg, Some(self.device_rate)).map_or(0, |config| usize::from(config.channels()));
+        }
         devices::candidates(cfg, false)
             .0
             .into_iter()
-            .find_map(|device| record::input_config(&device, cfg).ok())
+            .find_map(|device| record::input_config(&device, cfg, None).ok())
             .map_or(0, |config| usize::from(config.channels()))
+    }
+
+    /// Open recording and monitoring on the configured input. Reuse the active ASIO device
+    /// when it is the selected input. Enumerating other drivers can fail with an active stream.
+    pub fn open_input(&self, cfg: &AudioConfig) -> Result<record::Recorder, record::InputOpenError> {
+        #[cfg(all(windows, feature = "asio"))]
+        if let Some(device) = self.shared_input_device(cfg) {
+            let buffer = self.device_buffer.map_or(cpal::BufferSize::Default, cpal::BufferSize::Fixed);
+            return record::Recorder::open_on_device(device, cfg, (self.device_rate, buffer));
+        }
+        record::Recorder::open_with(cfg).map_err(Into::into)
+    }
+
+    /// The ASIO device the output plays on, when the input `cfg` chooses is that device too.
+    #[cfg(all(windows, feature = "asio"))]
+    fn shared_input_device(&self, cfg: &AudioConfig) -> Option<&cpal::Device> {
+        self.asio_device.as_ref().filter(|_| reuses_output_device(cfg.input.as_deref(), &self.device_name, &self.device_id))
     }
 
     /// How much of each device callback's time the render takes, and how many were late
@@ -589,6 +628,8 @@ impl Player {
                 load,
                 name,
                 id,
+                #[cfg(all(windows, feature = "asio"))]
+                asio_device: None,
                 config,
                 buffer_range: None,
                 running: None,
@@ -684,7 +725,22 @@ impl Player {
         };
         match tried {
             Tried::Opened(output) => {
-                let OpenOutput { shared, stream, returned, tx, grx, fault, load, name, id, config, buffer_range, running } = *output;
+                let OpenOutput {
+                    shared,
+                    stream,
+                    returned,
+                    tx,
+                    grx,
+                    fault,
+                    load,
+                    name,
+                    id,
+                    #[cfg(all(windows, feature = "asio"))]
+                    asio_device,
+                    config,
+                    buffer_range,
+                    running,
+                } = *output;
                 Player {
                     shared,
                     asked: asked::Asked::new(&tx),
@@ -702,6 +758,8 @@ impl Player {
                     held: Mutex::new(None),
                     device_name: name,
                     device_id: id,
+                    #[cfg(all(windows, feature = "asio"))]
+                    asio_device,
                     device_rate: config.sample_rate,
                     device_channels: config.channels,
                     device_buffer: match config.buffer_size {
@@ -790,6 +848,8 @@ impl Player {
             tx,
             side,
             _stream: None,
+            #[cfg(all(windows, feature = "asio"))]
+            asio_device: None,
             late: Mutex::new(None),
             clock,
             returned,
@@ -1378,6 +1438,7 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
                     let out = Output { channels, rate: f64::from(rate), fault: &fault, shared: &shared, load: &load };
                     let stream = match format {
                         cpal::SampleFormat::I32 => build_output::<i32>(device, *config, state, &out),
+                        cpal::SampleFormat::I24 => build_output::<cpal::I24>(device, *config, state, &out),
                         cpal::SampleFormat::I16 => build_output::<i16>(device, *config, state, &out),
                         _ => build_output::<f32>(device, *config, state, &out),
                     }?;
@@ -1419,7 +1480,27 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig) -> Tried {
     #[cfg(not(target_arch = "wasm32"))]
     let stream: Held = Box::new(stream);
     let id = devices::device_id(&device);
-    Tried::Opened(Box::new(OpenOutput { shared, stream, returned, tx, grx, fault, load, name, id, config, buffer_range, running }))
+    #[cfg(all(windows, feature = "asio"))]
+    let asio_device = {
+        use cpal::traits::DeviceTrait;
+        device.id().ok().filter(|id| id.host() == cpal::HostId::Asio).map(|_| device)
+    };
+    Tried::Opened(Box::new(OpenOutput {
+        shared,
+        stream,
+        returned,
+        tx,
+        grx,
+        fault,
+        load,
+        name,
+        id,
+        #[cfg(all(windows, feature = "asio"))]
+        asio_device,
+        config,
+        buffer_range,
+        running,
+    }))
 }
 
 /// How long a dropped player waits for its stream to hand the audio state back.

@@ -140,7 +140,7 @@ where
                 let Some(s) = scratch.get_mut(..out.len()) else { return };
                 guarded_block(&failed, &guard, s, |d| state.fill(d, channels));
                 for (o, x) in out.iter_mut().zip(s.iter()) {
-                    *o = T::from_sample(*x);
+                    *o = output_sample(*x);
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -175,6 +175,30 @@ where
         },
         None,
     )
+}
+
+fn output_sample<T: cpal::SizedSample + cpal::FromSample<f32>>(sample: f32) -> T {
+    // The I24 conversion scales +1.0 to 0x800000, which is negative full scale
+    // when ASIO packs it into three bytes.
+    const I24_POSITIVE_FULL_SCALE: f32 = 8_388_607.0 / 8_388_608.0;
+    let sample = if T::FORMAT == cpal::SampleFormat::I24 {
+        if sample.is_finite() { sample.clamp(-1.0, I24_POSITIVE_FULL_SCALE) } else { 0.0 }
+    } else {
+        sample
+    };
+    T::from_sample(sample)
+}
+
+#[cfg(test)]
+#[test]
+fn output_sample_preserves_packed_i24_full_scale() {
+    assert_eq!(output_sample::<cpal::I24>(1.0).inner(), 8_388_607);
+    assert_eq!(output_sample::<cpal::I24>(-1.0).inner(), -8_388_608);
+    assert_eq!(output_sample::<cpal::I24>(0.5).inner(), 4_194_304);
+    assert_eq!(output_sample::<cpal::I24>(-1.5).inner(), -8_388_608);
+    assert_eq!(output_sample::<cpal::I24>(1.5).inner(), 8_388_607);
+    assert_eq!(output_sample::<cpal::I24>(f32::NAN).inner(), 0);
+    assert_eq!(output_sample::<f32>(1.0), 1.0);
 }
 
 /// Why no candidate worked: whether any could be configured (then only its streams failed to
@@ -282,7 +306,7 @@ pub(crate) fn output_config(
         None => {
             let d = device.default_output_config().map_err(|e| e.to_string())?;
             let format = d.sample_format();
-            // cpal 0.18's default can name a format these callbacks do not decode (I24, F64);
+            // cpal 0.18's default can name a format these callbacks do not decode (e.g. F64);
             // open the same rate and channels in a format they do, rather than lose output.
             let c = if devices::format_rank(format).is_some() {
                 d
