@@ -741,3 +741,244 @@ fn trimmed_clip_scales_a_stretched_clips_offset() {
     let c = trimmed_clip(&s, id, Some(0), None, false).unwrap();
     assert_eq!((c.start, c.source_offset()), (8000, 0));
 }
+
+/// Clip b (1000..3000) of [`three_clips`] with its second half turned down, and a point 500 into clip c (3000..4000).
+fn turned_down_b() -> (Session, TrackId, ClipId) {
+    let (mut s, t, [_, b, _]) = three_clips();
+    s.edit.automation_follows_edit = true;
+    let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume);
+    for (at, db) in [(1000, 0.0), (1999, 0.0), (2000, -20.0), (2999, -20.0), (3000, 0.0), (3500, -6.0)] {
+        lane.set_point(at, db);
+    }
+    (s, t, b)
+}
+
+fn volume(s: &Session, t: TrackId) -> Vec<(Samples, f32)> {
+    s.track(t).unwrap().lane(&AutoParam::Volume).unwrap().points.iter().map(|p| (p.at, p.value)).collect()
+}
+
+/// In Shuffle a start trim slides the rest of the clip's audio back to the clip's start, and the later clips with it.
+/// With Automation Follows Edit the curve goes with that audio, as for a Shuffle cut of the trimmed head.
+#[test]
+fn shuffle_start_trim_moves_the_automation_with_the_audio() {
+    let (mut s, t, b) = turned_down_b();
+    let before = volume(&s, t);
+    let mut cut = s.clone();
+    remove_range(&mut cut, t, Range::new(1000, 1500), true, false);
+    trim_clip(&mut s, b, Some(1500), None, true);
+    let c = s.find_clip(b).unwrap().1.clone();
+    assert_eq!((c.start, c.end(), c.source_offset()), (1000, 2500, 1500), "Shuffle keeps the clip's start");
+    let lane = s.track(t).unwrap().lane(&AutoParam::Volume).unwrap();
+    assert!(lane.value_at(1700, 0.0) < -10.0, "file sample 2200 of b, now at 1700, was turned down: {:?}", lane.points);
+    assert!(lane.points.iter().any(|p| p.at == c.end() - 1 && p.value < -10.0), "the curve at b's end stays: {:?}", lane.points);
+    assert!(lane.points.iter().any(|p| p.at == 3000 && p.value < -3.0), "clip c's point is still 500 into it: {:?}", lane.points);
+    assert_eq!(volume(&s, t), volume(&cut, t), "the same as a Shuffle cut of the trimmed head");
+
+    // Extending the start back out puts the curve back under the audio it was on.
+    trim_clip(&mut s, b, Some(500), None, true);
+    assert_eq!(s.find_clip(b).unwrap().1.range(), Range::new(1000, 3000));
+    let tail = |v: Vec<(Samples, f32)>| v.into_iter().filter(|p| p.0 >= 1500).collect::<Vec<_>>();
+    assert_eq!(tail(volume(&s, t)), tail(before));
+}
+
+#[test]
+fn shuffle_start_trim_leaves_the_automation_without_automation_follows_edit() {
+    let (mut s, t, b) = turned_down_b();
+    s.edit.automation_follows_edit = false;
+    let before = volume(&s, t);
+    trim_clip(&mut s, b, Some(1500), None, true);
+    assert_eq!(volume(&s, t), before);
+}
+
+/// A Shuffle trim of both edges at once, with clip c locked at 5000: each point moves by where it was before the trim.
+/// Before the clip it stays, under the kept audio it moves with that audio, under trimmed audio it goes, after the clip
+/// it moves with the later clips, and from the locked clip on it stays.
+#[test]
+fn shuffle_trim_of_both_edges_moves_each_point_by_where_it_was() {
+    let lock_c = |s: &mut Session, c: ClipId| {
+        let c = s.find_clip_mut(c).unwrap();
+        c.start = 5000;
+        c.time_locked = true;
+    };
+    // The head comes back out 500 and the end goes in 500: the clip keeps its length and nothing after it moves.
+    let (mut s, t, [_, b, c]) = three_clips();
+    lock_c(&mut s, c);
+    s.edit.automation_follows_edit = true;
+    let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume);
+    for at in [200, 1200, 2700, 3200, 4700, 5000, 5500] {
+        lane.set_point(at, -(at as f32) / 1000.0);
+    }
+    trim_clip(&mut s, b, Some(500), Some(3000), true);
+    assert_eq!(s.find_clip(b).unwrap().1.range(), Range::new(1000, 3000));
+    let at = |s: &Session| volume(s, t).into_iter().map(|p| p.0).collect::<Vec<_>>();
+    // The curve slopes, so 999, 1000 and 1500 get a point to keep what is heard at the clip's start, 2999 at its new end
+    // and 3000 where the material after it starts.
+    assert_eq!(at(&s), [200, 999, 1000, 1500, 1700, 2999, 3000, 3200, 4700, 5000, 5500], "the point at 2700 was under the trimmed end");
+    assert!(volume(&s, t).iter().any(|&(at, v)| at == 3200 && v == -3.2), "the point after the clip stays: {:?}", volume(&s, t));
+
+    // The head goes in 500 and the end comes out 400 (the end is given where the trimmed clip now plays it): the later
+    // material, with clip a now at 3500, moves back 100.
+    let (mut s, t, [a, b, c]) = three_clips();
+    lock_c(&mut s, c);
+    s.find_clip_mut(a).unwrap().start = 3500;
+    s.edit.automation_follows_edit = true;
+    let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume);
+    for at in [200, 1200, 2000, 3200, 4950, 5000, 5500] {
+        lane.set_point(at, 0.0);
+    }
+    trim_clip(&mut s, b, Some(1500), Some(2900), true);
+    assert_eq!(s.find_clip(b).unwrap().1.range(), Range::new(1000, 2900));
+    assert_eq!(at(&s), [200, 1500, 3100, 4850, 5000, 5500], "the point at 1200 was under the trimmed head");
+}
+
+/// A Shuffle trim of both edges with nothing after the clip to move: the audio from the trimmed end is gone, so its
+/// points go too, though the ripple has nothing to move.
+#[test]
+fn shuffle_trim_of_both_edges_clears_the_trimmed_end_with_no_later_clips() {
+    let (mut s, t, [_, b, _]) = three_clips();
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips.retain(|x| x.id == b);
+    s.edit.automation_follows_edit = true;
+    let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume);
+    for at in [1200, 2200] {
+        lane.set_point(at, -6.0);
+    }
+    trim_clip(&mut s, b, Some(500), Some(2500), true);
+    assert_eq!(s.find_clip(b).unwrap().1.range(), Range::new(1000, 2500));
+    let at = volume(&s, t).into_iter().map(|p| p.0).filter(|&at| at >= 1500).collect::<Vec<_>>();
+    assert_eq!(at, [1700], "file sample 2200 of b was trimmed off the end, so its point goes");
+}
+
+/// Turns clip b (1000..3000) down to -20 dB, which puts a point on either side of both its edges.
+fn level_b(s: &mut Session, t: TrackId, points: &[(Samples, f32)]) {
+    s.edit.automation_follows_edit = true;
+    let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume);
+    for &(at, db) in points {
+        lane.set_point(at, db);
+    }
+}
+
+const B_DOWN: [(Samples, f32); 4] = [(999, 0.0), (1000, -20.0), (2999, -20.0), (3000, 0.0)];
+
+#[test]
+fn shuffle_start_trim_keeps_the_level_of_the_clip() {
+    let (mut s, t, [_, b, _]) = three_clips();
+    level_b(&mut s, t, &B_DOWN);
+    trim_clip(&mut s, b, Some(1500), None, true);
+    let lane = s.track(t).unwrap().lane(&AutoParam::Volume).unwrap();
+    assert_eq!([999, 1000, 1700, 2499, 2500].map(|at| lane.value_at(at, 0.0)), [0.0, -20.0, -20.0, -20.0, 0.0]);
+
+    // Pulled back out, the clip keeps its level and what is before it keeps its own.
+    trim_clip(&mut s, b, Some(500), None, true);
+    assert_eq!(s.find_clip(b).unwrap().1.range(), Range::new(1000, 3000));
+    let lane = s.track(t).unwrap().lane(&AutoParam::Volume).unwrap();
+    assert_eq!([999, 1000, 1500, 2999, 3000].map(|at| lane.value_at(at, 0.0)), [0.0, -20.0, -20.0, -20.0, 0.0]);
+}
+
+/// When the clip's level is set by the last point on the lane, in the trimmed head, it holds after the trim.
+#[test]
+fn shuffle_start_trim_keeps_a_level_set_by_the_last_point() {
+    let (mut s, t, [_, b, _]) = three_clips();
+    level_b(&mut s, t, &[(999, 0.0), (1000, -20.0)]);
+    trim_clip(&mut s, b, Some(1500), None, true);
+    let lane = s.track(t).unwrap().lane(&AutoParam::Volume).unwrap();
+    assert_eq!([999, 1000, 2499, 4000].map(|at| lane.value_at(at, 0.0)), [0.0, -20.0, -20.0, -20.0]);
+}
+
+/// Points go in only where the level would change otherwise: an empty lane stays empty, and a steady one gets none.
+#[test]
+fn shuffle_start_trim_adds_no_points_where_the_level_holds() {
+    let (mut s, t, [_, b, _]) = three_clips();
+    s.edit.automation_follows_edit = true;
+    s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume);
+    trim_clip(&mut s, b, Some(1500), None, true);
+    assert_eq!(volume(&s, t), []);
+
+    let (mut s, t, [_, b, _]) = three_clips();
+    level_b(&mut s, t, &[(200, -6.0), (4000, -6.0)]);
+    trim_clip(&mut s, b, Some(1500), None, true);
+    assert_eq!(volume(&s, t), [(200, -6.0), (3500, -6.0)]);
+}
+
+/// With clip a moved to 3500 and clip c locked at 5000, the level of b still holds, and the points from the lock on stay.
+#[test]
+fn shuffle_start_trim_keeps_the_level_before_a_locked_clip() {
+    let (mut s, t, [a, b, c]) = three_clips();
+    s.find_clip_mut(a).unwrap().start = 3500;
+    let lock = s.find_clip_mut(c).unwrap();
+    lock.start = 5000;
+    lock.time_locked = true;
+    level_b(&mut s, t, &[B_DOWN.as_slice(), &[(5000, -3.0), (5500, -9.0)]].concat());
+    trim_clip(&mut s, b, Some(1500), None, true);
+    let lane = s.track(t).unwrap().lane(&AutoParam::Volume).unwrap();
+    assert_eq!([999, 1000, 2499, 2500].map(|at| lane.value_at(at, 0.0)), [0.0, -20.0, -20.0, 0.0]);
+    let after = volume(&s, t).into_iter().filter(|p| p.0 >= 5000).collect::<Vec<_>>();
+    assert_eq!(after, [(5000, -3.0), (5500, -9.0)]);
+}
+
+/// Random volume curves, with no locked clip, with clip c locked after a gap, with clip a moved between b and a locked c,
+/// and with c locked straight after b: after a Shuffle trim that moves clip b's start (in or out, with or without its
+/// end), every sample of audio that is still there plays at the level it played at before. Points can go anywhere,
+/// inside the clips or outside them.
+#[test]
+fn shuffle_start_trim_keeps_the_level_of_every_sample_that_stays() {
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = |n: i64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n.unsigned_abs()) as i64
+    };
+    let mut wrong = Vec::new();
+    for case in 0..2000 {
+        let (mut s, t, [a, b, c]) = three_clips();
+        match case % 4 {
+            1 => s.find_clip_mut(c).unwrap().time_locked = true,
+            2 => {
+                s.find_clip_mut(a).unwrap().start = 3500;
+                s.find_clip_mut(c).unwrap().time_locked = true;
+            }
+            3 => {
+                let lock = s.find_clip_mut(c).unwrap();
+                lock.start = 3000;
+                lock.time_locked = true;
+            }
+            _ => {}
+        }
+        let points: Vec<(Samples, f32)> = (0..next(8)).map(|_| (next(6500), -(next(400) as f32) / 10.0)).collect();
+        level_b(&mut s, t, &points);
+        let (start, end) = (next(3000), (next(2) == 1).then(|| 1000 + next(3500)));
+        let before = s.clone();
+        if trim_clip(&mut s, b, Some(start), end, true).is_none() || s.find_clip(b).unwrap().1.source_offset() == 1000 {
+            continue;
+        }
+        let [old, new] = [&before, &s].map(|s| s.track(t).unwrap().lane(&AutoParam::Volume).unwrap().clone());
+        // Each sample of each clip, found again by where it is in the file.
+        for x in before.track(t).unwrap().clips() {
+            let y = s.find_clip(x.id).unwrap().1;
+            for at in x.start..x.end() {
+                let file = at - x.start + x.source_offset();
+                if (y.source_offset()..y.source_offset() + y.length).contains(&file) {
+                    let now = y.start + file - y.source_offset();
+                    if (new.value_at(now, 0.0) - old.value_at(at, 0.0)).abs() > 1e-3 {
+                        wrong.push((case, points.clone(), (start, end), at, now));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} clips play at another level, the first: {:?}", wrong.len(), wrong.first());
+}
+
+/// Clip c locked straight after clip b, so nothing ripples, and the only points outside both clips: the rest of b moves
+/// back 500 but clip c doesn't move, and each keeps the level it had.
+#[test]
+fn shuffle_start_trim_keeps_the_ramp_where_the_clip_and_a_locked_clip_move_apart() {
+    let (mut s, t, [_, b, c]) = three_clips();
+    s.find_clip_mut(c).unwrap().time_locked = true;
+    level_b(&mut s, t, &[(0, 0.0), (4000, -40.0)]);
+    trim_clip(&mut s, b, Some(1500), None, true);
+    let lane = s.track(t).unwrap().lane(&AutoParam::Volume).unwrap();
+    let near = |at: Samples, db: f32| (lane.value_at(at, 0.0) - db).abs() < 1e-3;
+    assert!(near(2000, -25.0) && near(3500, -35.0), "b's sample from 2500 and c's at 3500: {:?}", lane.points);
+}
