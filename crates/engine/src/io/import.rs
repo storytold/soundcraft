@@ -1,4 +1,6 @@
 use super::render::sanitize_name;
+#[cfg(not(target_arch = "wasm32"))]
+use super::render::{numbered, with_ending};
 use super::{
     Arc, AudioBuffer, ChannelFormat, Clip, Engine, EngineError, FileFormat, OsStr, Path, PathBuf, Result, Samples, Session, Source, SourceAudio,
     SourceId, TrackId, TrackKind, Value, file_found, file_key, json, read_file, stored_path,
@@ -508,12 +510,22 @@ pub struct PreparedMovie {
     pub(crate) stamp: Option<super::MovieStamp>,
     pub(crate) picture: std::result::Result<soundcraft_video::MovieInfo, String>,
     pub(crate) audio: Result<(craft_audio::AudioInfo, Arc<SourceAudio>)>,
+    /// Whether the audio is missing because it is too long to hold in memory.
+    pub(crate) too_long: bool,
 }
 
 impl PreparedMovie {
     /// Whether the file has neither a readable picture nor audio: importing it fails.
     pub fn is_empty(&self) -> bool {
         self.picture.is_err() && self.audio.is_err()
+    }
+
+    /// Why the file at `path` has no usable picture, when all there is to import from it is sound too long to hold in
+    /// memory: a movie import places nothing of such a file, and [`decode_import_into`] converts it to one played from
+    /// disk. `None` also for a file written since it was read, which can be a whole movie by now.
+    pub fn only_long_sound(&self, path: &Path) -> Option<&str> {
+        let why = self.picture.as_ref().err()?;
+        (self.too_long && self.read_from_the_file_as_it_is(path)).then_some(why.as_str())
     }
 
     /// Whether the file at `path` still has the stamp it had before this was read from it. A file that can no
@@ -546,8 +558,9 @@ pub fn prepare_movie(path: &str, rate: u32) -> Result<PreparedMovie> {
 pub(crate) fn prepare_movie_bytes(path: &str, bytes: Vec<u8>, rate: u32) -> PreparedMovie {
     let bytes: Arc<[u8]> = bytes.into();
     let picture = soundcraft_video::Movie::open(Arc::clone(&bytes)).map(|m| m.info().clone()).map_err(|e| e.to_string());
-    let audio = decode_import_bytes(&soundtrack_name(path), &bytes, rate);
-    PreparedMovie { key: file_key(Path::new(path)), rate, stamp: None, picture, audio }
+    let audio = decode_in_memory(&soundtrack_name(path), &bytes, rate);
+    let too_long = matches!(audio, Err(Decoded::TooLarge(_)));
+    PreparedMovie { key: file_key(Path::new(path)), rate, stamp: None, picture, audio: audio.map_err(EngineError::from), too_long }
 }
 
 /// Place a prepared movie's soundtrack on a new audio track, as `import_audio_bytes` does.
@@ -630,7 +643,7 @@ fn length_at(path: &Path, rate: u32) -> Length {
 fn new_wav(dir: &Path, stem: &str, named: &std::collections::HashSet<String>) -> Result<(PathBuf, super::OpenFile)> {
     let stem = sanitize_name(stem);
     for n in 1..=10_000u32 {
-        let path = if n == 1 { dir.join(format!("{stem}.wav")) } else { dir.join(format!("{stem}-{n}.wav")) };
+        let path = dir.join(with_ending(&stem, &numbered(n, "wav")));
         if path.file_name().and_then(OsStr::to_str).is_some_and(|name| named.contains(&super::fold_case(name))) {
             continue;
         }

@@ -1,7 +1,7 @@
 //! Crash-recovery copies of open sessions, one folder each, written in the background, and the
 //! recovery of the ones left behind with unsaved work.
 
-use crate::io::{Recording, followed_from, name_part, open_session_linked, sanitize_name, take_file, take_header, take_part};
+use crate::io::{Recording, followed_from, name_part, open_session_linked, sanitize_name, take_file, take_header, take_part, with_ending};
 use crate::{Engine, EngineError, Result};
 use craft_audio::{BitDepth, EncodeOptions};
 use soundcraft_model::{Session, SourceAudio, SourceId};
@@ -9,6 +9,7 @@ use soundcraft_time::MAX_POSITION;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -34,6 +35,10 @@ pub struct Autosaver {
     jobs: Option<Sender<Job>>,
     thread: Option<std::thread::JoinHandle<()>>,
     failure: Arc<Mutex<Option<String>>>,
+    worked: Arc<AtomicBool>,
+    /// How many writes were handed over, and the count the newest one on disk had.
+    handed: AtomicU64,
+    saved: Arc<AtomicU64>,
 }
 
 enum Job {
@@ -48,18 +53,31 @@ impl Autosaver {
     pub fn new(root: PathBuf) -> Autosaver {
         let (tx, rx) = channel();
         let failure = Arc::new(Mutex::new(None));
-        let writer =
-            Writer { root, failure: Arc::clone(&failure), folder: None, pending: None, take_folders: Vec::new(), last: None, written: Ok(()) };
+        let worked = Arc::new(AtomicBool::new(false));
+        let saved = Arc::new(AtomicU64::new(0));
+        let writer = Writer {
+            root,
+            failure: Arc::clone(&failure),
+            worked: Arc::clone(&worked),
+            received: 0,
+            saved: Arc::clone(&saved),
+            folder: None,
+            pending: None,
+            take_folders: Vec::new(),
+            last: None,
+            written: Ok(()),
+        };
         let thread = std::thread::Builder::new().name("soundcraft-autosave".into()).spawn(move || writer.run(&rx));
         if let Err(e) = &thread {
             report(&failure, format!("{STOPPED}: {e}"));
         }
-        Autosaver { jobs: Some(tx), thread: thread.ok(), failure }
+        Autosaver { jobs: Some(tx), thread: thread.ok(), failure, worked, handed: AtomicU64::new(0), saved }
     }
 
     /// Autosave `session`, opened from the session file `origin`, soon, with the plan of the
     /// recording running in it.
     pub fn write(&self, session: Arc<Session>, origin: Option<String>, recording: Option<Recording>) {
+        self.handed.fetch_add(1, Ordering::Relaxed);
         self.send(Job::Write(session, origin, recording));
     }
 
@@ -99,6 +117,17 @@ impl Autosaver {
         self.failure.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
+    /// Whether an autosave was written without a failure since the last call.
+    pub fn worked(&self) -> bool {
+        self.worked.swap(false, Ordering::Acquire)
+    }
+
+    /// Whether the newest write handed over is the one on disk: [`Self::worked`] can be about an older one while the
+    /// newest still waits, or is being written.
+    pub fn newest_saved(&self) -> bool {
+        self.saved.load(Ordering::Relaxed) == self.handed.load(Ordering::Relaxed)
+    }
+
     fn send(&self, job: Job) {
         if self.jobs.as_ref().is_none_or(|tx| tx.send(job).is_err()) {
             report(&self.failure, STOPPED.into());
@@ -135,6 +164,11 @@ impl Drop for Autosaver {
 struct Writer {
     root: PathBuf,
     failure: Arc<Mutex<Option<String>>>,
+    /// Set by every write without a failure (`Autosaver::worked`).
+    worked: Arc<AtomicBool>,
+    /// How many writes came in, and what that was at the last one without a failure (`Autosaver::newest_saved`).
+    received: u64,
+    saved: Arc<AtomicU64>,
     /// The open session's folder.
     folder: Option<Autosave>,
     /// The newest session not written yet.
@@ -155,6 +189,7 @@ impl Writer {
             };
             match jobs.recv_timeout(wait) {
                 Ok(Job::Write(session, origin, recording)) => {
+                    self.received += 1;
                     // Noted for every change handed over, as only the newest of them is written.
                     if recording.is_some() {
                         let folder = take_folder(&self.root, &session.name, origin.as_deref());
@@ -193,6 +228,7 @@ impl Writer {
     fn write_pending(&mut self) {
         let Some((session, origin, recording)) = self.pending.take() else { return };
         self.last = Some(Instant::now());
+        let mut folders_noted = true;
         // This write goes over the last one: how that went no longer matters.
         self.failure.lock().unwrap_or_else(PoisonError::into_inner).take();
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
@@ -215,6 +251,7 @@ impl Writer {
                         return Err(err);
                     }
                     report(&self.failure, err.to_string());
+                    folders_noted = false;
                 }
             }
             a.write(&session, origin.as_deref(), recording.as_ref())?;
@@ -228,8 +265,13 @@ impl Writer {
             Ok(written) => written.map_err(|e| e.to_string()),
             Err(_) => Err("internal error (see the log)".into()),
         };
-        if let Err(e) = &self.written {
-            report(&self.failure, e.clone());
+        match &self.written {
+            Ok(()) if folders_noted => {
+                self.saved.store(self.received, Ordering::Relaxed);
+                self.worked.store(true, Ordering::Release);
+            }
+            Ok(()) => {}
+            Err(e) => report(&self.failure, e.clone()),
         }
     }
 }
@@ -383,9 +425,9 @@ impl Autosave {
     /// same millisecond get folders of their own, never a shared one.
     fn create(root: &Path, name: &str) -> Result<Autosave> {
         let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
-        let base = format!("{} {stamp}-{}", sanitize_name(name), std::process::id());
+        let (name, stamp) = (sanitize_name(name), format!(" {stamp}-{}", std::process::id()));
         create_folder(root).map_err(|err| io_error(root, err))?;
-        let mut dir = root.join(&base);
+        let mut dir = root.join(with_ending(&name, &stamp));
         let mut n = 1;
         loop {
             // Not recursive, so a folder that already exists is reported and the next name tried.
@@ -397,7 +439,7 @@ impl Autosave {
                 Ok(()) => break,
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     n += 1;
-                    dir = root.join(format!("{base}-{n}"));
+                    dir = root.join(with_ending(&name, &format!("{stamp}-{n}")));
                 }
                 Err(err) => return Err(io_error(&dir, err)),
             }
@@ -454,7 +496,7 @@ impl Autosave {
                 Some((copy, name)) if copy.upgrade().is_some_and(|a| Arc::ptr_eq(&a, audio)) => name.clone(),
                 _ if written.contains_key(&Arc::as_ptr(audio)) => written.get(&Arc::as_ptr(audio)).cloned().unwrap_or_default(),
                 _ => {
-                    let name = format!("{} {}.wav", sanitize_name(&src.name), next);
+                    let name = with_ending(&sanitize_name(&src.name), &format!(" {next}.wav"));
                     next += 1;
                     fresh.push((name.clone(), Arc::clone(audio)));
                     name
@@ -634,7 +676,7 @@ pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
 }
 
 /// Why a recovery keeps the plan of a recording: a take in a Media Folder couldn't be placed, and
-/// a later recovery may still place it.
+/// a later recovery may still place it, or the plan itself couldn't be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanKept {
     /// Its Media Folder isn't connected (or its drive went away while the take was read).
@@ -643,6 +685,8 @@ pub enum PlanKept {
     NotListed,
     /// The Media Catalog is off, so no Media Folder is in use.
     CatalogOff,
+    /// The plan is there but can't be read or is damaged, so which takes it names isn't known.
+    Unreadable,
 }
 
 /// Like [`recover`], also reporting whether a skipped managed take still needs
@@ -731,8 +775,9 @@ fn saved_since(file: &Path, time: SystemTime, len: Option<u64>) -> bool {
 /// Folders), is left untouched and added to `skipped`, and ends its take there. So does a Media
 /// Folder that isn't available while its take's next part is looked for ([`next_part`]). For a
 /// Media Folder take, `keep_plan` says why a later recovery may still place it ([`why_kept`]); it
-/// stays empty when none can. When the plan's start lies beyond ±[`MAX_POSITION`], none of its
-/// takes is placed: each is added to `skipped`, its file untouched, and `None` is returned.
+/// stays empty when none can. A plan that can't be read is kept too ([`PlanKept::Unreadable`]).
+/// When the plan's start lies beyond ±[`MAX_POSITION`], none of its takes is placed: each is added
+/// to `skipped`, its file untouched, and `None` is returned.
 fn unfinished_takes(
     e: &Engine,
     left: &Leftover,
@@ -741,7 +786,14 @@ fn unfinished_takes(
     skipped: &mut Vec<String>,
     keep_plan: &mut Option<PlanKept>,
 ) -> Option<(Recording, Vec<(soundcraft_model::TrackId, PathBuf)>, Vec<PathBuf>)> {
-    let plan = unfinished_plan(left)?;
+    let plan = match unfinished_plan(left) {
+        Ok(plan) => plan?,
+        Err(err) => {
+            log::warn!("recovery couldn't read the plan of a recording, so its takes aren't placed: {err}");
+            *keep_plan = Some(PlanKept::Unreadable);
+            return None;
+        }
+    };
     // A start off the timeline is a damaged plan: placing the takes at the nearest end instead
     // would overwrite what is there, so they are left where they are and reported.
     if !(-MAX_POSITION..=MAX_POSITION).contains(&plan.start) {
@@ -908,9 +960,20 @@ fn find_next_part(part: &Path, previous: &Path, managed: bool, mut exists: impl 
     Ok(false)
 }
 
-/// The plan of the recording that never finished in `left`.
-fn unfinished_plan(left: &Leftover) -> Option<Recording> {
-    serde_json::from_str(&std::fs::read_to_string(left.dir.join(RECORDING)).ok()?).ok()
+/// The plan of the recording that never finished in `left`, `None` when it holds none.
+fn unfinished_plan(left: &Leftover) -> std::io::Result<Option<Recording>> {
+    match std::fs::read(left.dir.join(RECORDING)) {
+        Ok(text) => Ok(Some(serde_json::from_slice(&text)?)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// The folder a recording that never finished in `left` most likely wrote its takes into: the first
+/// its list ([`TAKE_FOLDERS`]) names, as a rename or Save As while it ran moves only where the next one goes.
+pub fn takes_folder(left: &Leftover) -> PathBuf {
+    let listed = listed_take_folders(&left.dir).into_iter().next();
+    listed.unwrap_or_else(|| take_folder(left.dir.parent().unwrap_or(&left.dir), &left.name, left.origin.as_deref()))
 }
 
 /// The Media Folders `e` has in use that are connected.
@@ -935,15 +998,21 @@ fn take_folder(root: &Path, name: &str, origin: Option<&str>) -> PathBuf {
 /// list ([`TAKE_FOLDERS`]) names. A session never saved had its folder under the autosave root
 /// without the `_` in front of a device's name (`AUX`) before [`sanitize_name`] put it there.
 fn named_take_folders(dir: &Path, name: &str, origin: Option<&str>) -> Vec<PathBuf> {
-    let mut folders: Vec<PathBuf> =
-        std::fs::read_to_string(dir.join(TAKE_FOLDERS)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-    // Takes only ever go into a folder of this name: a damaged list opens no other to recovery.
-    folders.retain(|d| d.file_name().is_some_and(|name| name == "Audio Files"));
+    let mut folders = listed_take_folders(dir);
     if let Some(root) = dir.parent() {
         folders.push(take_folder(root, name, None));
         folders.push(take_folder(root, name, origin));
         folders.push(root.join(name_part(name)).join("Audio Files"));
     }
+    folders
+}
+
+/// The folders the list ([`TAKE_FOLDERS`]) in the autosave folder `dir` names.
+fn listed_take_folders(dir: &Path) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> =
+        std::fs::read_to_string(dir.join(TAKE_FOLDERS)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+    // Takes only ever go into a folder of this name: a damaged list opens no other to recovery.
+    folders.retain(|d| d.file_name().is_some_and(|name| name == "Audio Files"));
     folders
 }
 
@@ -1733,7 +1802,15 @@ mod tests {
             let file = dir.join("AUX/Audio Files/Vox_01.wav");
             let audio: Vec<u8> = (0..480).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect();
             std::fs::write(&file, [craft_audio::wav_float_header(48_000, 1, 100).unwrap(), audio].concat()).unwrap();
-            let plan = Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: file, channels: 1 }] };
+            let plan = Recording {
+                start: 48_000,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![Take { track, path: file, channels: 1 }],
+            };
             let root = dir.join("Plan");
             let mut a = Autosave::create(&root, "Vox").unwrap();
             a.write(t.session(), Some(&song), Some(&plan)).unwrap();
@@ -1881,6 +1958,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// An older write that worked says nothing of a newer one still waiting for its turn.
+    #[test]
+    fn the_newest_write_counts_as_saved_only_once_it_is_written() {
+        let root = folder("autosave-newest");
+        let w = Autosaver::new(root.clone());
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        w.write(e.session_arc(), None, None);
+        w.flush().unwrap();
+        assert!(w.newest_saved());
+        w.write(e.session_arc(), None, None);
+        assert!(w.worked() && !w.newest_saved(), "only the older one is on disk");
+        w.flush().unwrap();
+        assert!(w.worked() && w.newest_saved());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_flush_that_succeeds_drops_the_failure_of_an_older_write() {
         let dir = folder("autosave-superseded");
@@ -2016,8 +2110,16 @@ mod tests {
         std::fs::create_dir_all(take.parent().unwrap()).unwrap();
         let audio: Vec<u8> = (0..480).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect();
         std::fs::write(&take, [craft_audio::wav_float_header(48_000, 1, 100).unwrap(), audio].concat()).unwrap();
-        let plan = Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
-        let clips = |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
+        let plan = Recording {
+            start: 48_000,
+            pass: None,
+            punch: None,
+            placement_offset: 128,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track, path: take, channels: 1 }],
+        };
+        let clips = |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect::<Vec<_>>();
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan.clone()));
         drop(w);
@@ -2025,14 +2127,14 @@ mod tests {
         assert!(left[0].recording);
         let mut r = Engine::default();
         recover(&mut r, &left[0]).unwrap();
-        assert_eq!(clips(&r), [(48_000, 480)], "all of the take, its last second included");
+        assert_eq!(clips(&r), [(48_000, 352, 128)], "keep the corrected origin and all audio after the trim");
         discard(&left[0]);
         let w = Autosaver::new(root.clone());
         w.write(r.session_arc(), None, Some(plan));
         drop(w);
         let mut again = Engine::default();
         recover(&mut again, &leftovers(&root)[0]).unwrap();
-        assert_eq!((clips(&again), again.session().sources.len()), (vec![(48_000, 480)], 1), "placed once");
+        assert_eq!((clips(&again), again.session().sources.len()), (vec![(48_000, 352, 128)], 1), "placed once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2052,7 +2154,11 @@ mod tests {
         std::fs::write(&take, [craft_audio::wav_float_header(48_000, 1, 480).unwrap(), vec![0; 480 * 4]].concat()).unwrap();
         let takes = vec![crate::io::Take { track, path: take, channels: 1 }];
         let w = Autosaver::new(root.clone());
-        w.write(e.session_arc(), None, Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes }));
+        w.write(
+            e.session_arc(),
+            None,
+            Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes }),
+        );
         drop(w);
         let mut r = Engine::default();
         recover(&mut r, &leftovers(&root)[0]).unwrap();
@@ -2077,7 +2183,15 @@ mod tests {
             let take = take_folder(&root, &e.session().name, origin.as_deref()).join("Vox_01.wav");
             std::fs::create_dir_all(take.parent().unwrap()).unwrap();
             std::fs::write(&take, [take_header(1, 48_000, 100).unwrap(), vec![0; 480 * 4]].concat()).unwrap();
-            let plan = Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+            let plan = Recording {
+                start: 48_000,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![Take { track, path: take, channels: 1 }],
+            };
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), origin, Some(plan.clone()));
             for to in ["Second", "Third"] {
@@ -2111,7 +2225,15 @@ mod tests {
             let path = dir.0.join(folder).join("Audio Files/Vox_01.wav");
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, [take_header(1, 48_000, 100).unwrap(), vec![0; 480 * 4]].concat()).unwrap();
-            Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path, channels: 1 }] }
+            Recording {
+                start: 48_000,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![Take { track, path, channels: 1 }],
+            }
         };
         let first = plan("First");
         let w = Autosaver::new(root.clone());
@@ -2144,6 +2266,8 @@ mod tests {
             start: 0,
             pass: None,
             punch: None,
+            placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track, path: dir.0.join(folder).join("Audio Files/Vox_01.wav"), channels: 1 }],
         };
@@ -2178,7 +2302,15 @@ mod tests {
             let path = dir.0.join(folder).join("Audio Files/Vox_01.wav");
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, [take_header(1, 48_000, 100).unwrap(), vec![0; 480 * 4]].concat()).unwrap();
-            Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path, channels: 1 }] }
+            Recording {
+                start: 48_000,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![Take { track, path, channels: 1 }],
+            }
         };
         let w = Autosaver::new(root.clone());
         // An earlier recording leaves its list behind.
@@ -2206,7 +2338,7 @@ mod tests {
         let root = dir.0.join("Autosave");
         let mut e = Engine::default();
         e.execute("track.new", &json!({"name": "Vox"})).unwrap();
-        let plan = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: Vec::new() };
+        let plan = Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: Vec::new() };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan.clone()));
         w.flush().unwrap();
@@ -2229,7 +2361,11 @@ mod tests {
         let mut e = Engine::default();
         e.execute("track.new", &json!({"name": "Vox"})).unwrap();
         let w = Autosaver::new(root.clone());
-        w.write(e.session_arc(), None, Some(Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: Vec::new() }));
+        w.write(
+            e.session_arc(),
+            None,
+            Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: Vec::new() }),
+        );
         w.flush().unwrap();
         drop(w);
         let mut r = Engine::default();
@@ -2254,7 +2390,15 @@ mod tests {
         std::fs::write(&take, [take_header(1, 48_000, 300).unwrap(), audio(300)].concat()).unwrap();
         std::fs::write(take_part(&take, 2), [take_header(1, 48_000, 300).unwrap(), audio(300)].concat()).unwrap();
         std::fs::write(take_part(&take, 3), [take_header(1, 48_000, 100).unwrap(), audio(250)].concat()).unwrap();
-        let plan = Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+        let plan = Recording {
+            start: 48_000,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track, path: take, channels: 1 }],
+        };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
         drop(w);
@@ -2288,6 +2432,8 @@ mod tests {
             start: 48_000,
             pass: None,
             punch: Some(soundcraft_time::Range::new(48_400, 48_550)),
+            placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track, path: take.clone(), channels: 1 }],
         };
@@ -2327,7 +2473,15 @@ mod tests {
         // The last second of the take isn't in its header yet.
         let header = crate::io::take_header(&take, 48_000, 1, 400).unwrap();
         std::fs::write(&take, [header, audio.iter().flat_map(|v| v.to_le_bytes()).collect()].concat()).unwrap();
-        let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+        let plan = Recording {
+            start: 120,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track, path: take, channels: 1 }],
+        };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
         drop(w);
@@ -2385,7 +2539,15 @@ mod tests {
             let header = crate::io::take_header(&path, 48_000, 1, part.len() as u64).unwrap();
             std::fs::write(&path, [header, part.iter().flat_map(|v| v.to_le_bytes()).collect()].concat()).unwrap();
         }
-        let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+        let plan = Recording {
+            start: 120,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track, path: take, channels: 1 }],
+        };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
         drop(w);
@@ -2461,6 +2623,8 @@ mod tests {
             start: 120,
             pass: None,
             punch: None,
+            placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: vec![Take { track: vox, path: vox_take.clone(), channels: 1 }, Take { track: gtr, path: gtr_take.clone(), channels: 1 }],
         };
@@ -2496,6 +2660,57 @@ mod tests {
         assert!(waves.len() == 3 && waves.iter().all(|f| !f.starts_with('.')), "each part published once: {files:?}");
     }
 
+    /// The plan Stop keeps for a Media Folder take it couldn't read carries the take's measured
+    /// placement offset, and recovery places the rest by it: each part once, moved as the part Stop
+    /// placed was, and cropped at the record start the same way.
+    #[test]
+    fn a_kept_media_folder_plan_places_the_rest_by_its_placement_offset() {
+        use crate::io::Take;
+        // Placement offset, then the clips Stop and recovery leave together.
+        for (offset, expected) in [(-50, vec![(170, 1_200), (1_370, 400)]), (100, vec![(120, 1_100), (1_220, 400)])] {
+            let dir = folder(&format!("autosave-managed-offset-{offset}"));
+            let _gone = Gone(dir.clone());
+            let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+            std::fs::create_dir_all(&media).unwrap();
+            let engine = || {
+                let mut e = Engine::default();
+                e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+                e
+            };
+            let mut e = engine();
+            let vox =
+                soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+            let voice: Vec<f32> = (0..1_600).map(|i| i as f32 / 1_600.0).collect();
+            let take = managed_take(&media, "Vox_01.wav", &voice, &[1_200, 400]);
+            let plan = Recording {
+                start: 120,
+                pass: None,
+                punch: None,
+                placement_offset: offset,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+            };
+            let clips = |e: &Engine| e.session().track(vox).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
+            let (part, aside) = (take_part(&take, 2), dir.join("aside.wav"));
+            // (a file that is gone from a connected folder counts as deleted: this one is there, unreadable)
+            std::fs::rename(&part, &aside).unwrap();
+            std::fs::write(&part, b"unreadable").unwrap();
+            let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(vox, take.clone()), (vox, part.clone())]);
+            std::fs::rename(&aside, &part).unwrap();
+            assert_eq!(placed.clips.len(), 1, "{offset}");
+            assert_eq!(kept.as_ref().map(|k| k.placement_offset), Some(offset), "{offset}: the kept plan keeps the measured offset");
+            assert_eq!(clips(&e), expected[..1], "{offset}: the part Stop read, moved by the offset");
+            let w = Autosaver::new(root.clone());
+            w.write(e.session_arc(), None, kept);
+            drop(w);
+            let left = leftovers(&root).remove(0);
+            let mut r = engine();
+            assert_eq!(recover_with_status(&mut r, &left).unwrap(), (Vec::<String>::new(), None), "{offset}");
+            assert_eq!(clips(&r), expected, "{offset}: the rest by the same offset, nothing placed twice");
+        }
+    }
+
     /// A take whose file is gone from a Media Folder that is connected and holds other files was
     /// deleted: recovery gives it up, so Stop keeps no plan for it and doesn't promise one. In an
     /// empty folder, which may be the mount point of a drive that is away, the plan is kept.
@@ -2523,7 +2738,7 @@ mod tests {
                 takes.push((gtr, present.clone()));
                 plan_takes.push(Take { track: gtr, path: present, channels: 1 });
             }
-            let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes: plan_takes };
+            let plan = Recording { start: 120, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: plan_takes };
             let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, takes);
             assert_eq!(placed.clips.len(), usize::from(other), "other file: {other}");
             assert_eq!(placed.load_errors.len(), 1, "the missing file is reported: {:?}", placed.load_errors);
@@ -2548,7 +2763,15 @@ mod tests {
         let audio: Vec<f32> = (0..1_000).map(|i| i as f32 / 1_000.0).collect();
         for punch in [Some(soundcraft_time::Range::new(5_000, 6_000)), None] {
             let take = managed_take(&media, "Vox_01.wav", &audio, &[1_000]);
-            let plan = Recording { start: 120, pass: None, punch, rate: 48_000, takes: vec![Take { track: vox, path: take.clone(), channels: 1 }] };
+            let plan = Recording {
+                start: 120,
+                pass: None,
+                punch,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+            };
             let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(vox, take.clone())]);
             assert_eq!((placed.clips.len(), kept), (usize::from(punch.is_none()), None), "{punch:?}");
             assert!(!take.exists(), "{punch:?}: removed or published");
@@ -2574,7 +2797,15 @@ mod tests {
             soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
         let audio: Vec<f32> = (0..1_000).map(|i| i as f32 / 1_000.0).collect();
         let take = managed_take(&media, "Vox_01.wav", &audio, &[1_000]);
-        let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take.clone(), channels: 1 }] };
+        let plan = Recording {
+            start: 120,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track, path: take.clone(), channels: 1 }],
+        };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
         drop(w);
@@ -2614,7 +2845,15 @@ mod tests {
             std::fs::write(&take, [take_header(1, 48_000, 300).unwrap(), audio(300)].concat()).unwrap();
             std::fs::write(take_part(&take, 2), &second).unwrap();
             std::fs::write(take_part(&take, 3), [take_header(1, 48_000, 200).unwrap(), audio(200)].concat()).unwrap();
-            let plan = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+            let plan = Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![Take { track, path: take, channels: 1 }],
+            };
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), None, Some(plan));
             drop(w);
@@ -2664,6 +2903,8 @@ mod tests {
             start: 0,
             pass: None,
             punch: None,
+            placement_offset: 0,
+            record_offset: 0,
             rate: 48_000,
             takes: paths.iter().map(|p| Take { track, path: p.clone(), channels: 1 }).collect(),
         };
@@ -2720,6 +2961,9 @@ mod tests {
             let mut w = Writer {
                 root: dir.0.join("Writer"),
                 failure: Arc::clone(&failure),
+                worked: Arc::default(),
+                received: 0,
+                saved: Arc::default(),
                 folder: None,
                 pending,
                 take_folders: Vec::new(),
@@ -2889,7 +3133,7 @@ mod tests {
     fn crashed(root: &Path) -> PathBuf {
         let mut e = Engine::default();
         record(&mut e, 0.5);
-        let plan = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: Vec::new() };
+        let plan = Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: Vec::new() };
         let mut a = Autosave::create(root, "Song").unwrap();
         a.write(e.session(), None, Some(&plan)).unwrap();
         a.dir.clone()

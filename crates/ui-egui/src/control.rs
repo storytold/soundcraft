@@ -475,9 +475,9 @@ fn err(e: impl std::fmt::Display) -> Value {
     json!({"ok": false, "error": e.to_string()})
 }
 
-/// Run at most 65 queued control requests on the UI thread, stopping while a scripted gesture is undelivered so later
-/// requests observe its result. A request its sender gave up on is dropped without running. A panicking handler still
-/// gets one error reply.
+/// Run at most 65 queued control requests on the UI thread, stopping while a scripted gesture is undelivered, or a
+/// take is about to end, so later requests observe its result. A request its sender gave up on is dropped without
+/// running. A panicking handler still gets one error reply.
 pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
     // The launcher's switch and the agent settings: the agents channel starts, moves or stops.
     #[cfg(not(target_arch = "wasm32"))]
@@ -490,6 +490,12 @@ pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
         // Do not let a request behind an undelivered gesture observe or mutate the state the
         // gesture is about to change. The request stays in the bounded transport queue.
         if gesture_pending(app) {
+            break;
+        }
+        // A Stop, or whatever else ends the take, runs after the drain. What follows it waits for the next frame, so a
+        // command that waits for the take to end is not refused.
+        if app.engine.take_is_ending() {
+            ctx.request_repaint();
             break;
         }
         let req = match rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -636,11 +642,37 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "audio.health" => match &app.player {
             Some(player) => {
                 let h = if p.get("reset").and_then(Value::as_bool) == Some(true) { player.take_health() } else { player.health() };
+                // Whether the input delivered a signal since it opened ("waiting", "heard", "silent"), its
+                // callbacks and frames since then (never reset), and, while a take records, each recorded
+                // input with how long it has delivered only exact zeros.
+                let input = app.recorder.as_ref().map(|r| {
+                    // One reading of the recorder gives both lists, so `silent_inputs` is always the
+                    // subset of `recorded` at `SILENT_AFTER` or more, even as the callback runs on.
+                    let silence = r.input_silence();
+                    let recorded: Vec<_> = silence
+                        .iter()
+                        .map(|(channel, silent)| json!({"input": format!("In {}", channel + 1), "silent_ms": silent.as_millis() as u64}))
+                        .collect();
+                    let silent_inputs: Vec<_> = silence
+                        .iter()
+                        .filter(|(_, silent)| *silent >= soundcraft_playback::record::SILENT_AFTER)
+                        .map(|(channel, _)| format!("In {}", channel + 1))
+                        .collect();
+                    json!({
+                        "signal": r.signal().name(),
+                        "callbacks": r.input_callbacks(),
+                        "frames": r.input_frames(),
+                        "channels": r.channels,
+                        "recorded": recorded,
+                        "silent_inputs": silent_inputs,
+                    })
+                });
                 ok(json!({
                     "device": player.device_name,
                     "silent": player.silent,
                     // The device has not answered yet; the silent clock runs until it does.
                     "pending": player.output_pending(),
+                    "input": input,
                     "sample_rate": player.device_rate,
                     // On the device default, the size the open stream runs at.
                     "buffer_frames": player.device_buffer.or(player.device_buffer_running),
@@ -787,7 +819,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             if crate::bounce::refuse_during_publication(app) {
                 err(app.ui.status.clone())
             } else {
-                app.quit_requested = true;
+                app.request_quit();
                 ok(quit_unasked(app, p, json!({})))
             }
         }
@@ -802,7 +834,7 @@ fn quit_unasked(app: &mut SoundApp, params: &Value, mut reply: Value) -> Value {
     let discard = params.get("discard").and_then(Value::as_bool) == Some(true);
     app.quit_keeps_work = !discard;
     // A take stays whatever the request says (`close_autosave`).
-    let take = app.engine.transport.recording || app.take_plan.is_some();
+    let take = app.take_at_quit || app.engine.transport.recording || app.take_plan.is_some();
     let keep = take || (!discard && app.has_unsaved_changes());
     // Written now, so `true` is only said of work that is on disk.
     reply["unsaved_work_kept"] = json!(keep && app.write_autosave());
