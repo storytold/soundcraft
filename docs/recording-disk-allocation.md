@@ -19,10 +19,13 @@ redirect that track to the session folder. File creation and disk-write failures
 by the take writer. Resetting a track's allocation with `null` restores the session setting;
 resetting the session setting restores `Audio Files`.
 
-Paths retain their exact spelling, including spaces, and are saved with the session. The
-settings command rejects empty, NUL-containing, non-string, or over-32768-byte paths rather
-than silently shortening them. Existing take files are never overwritten. Normal session
-saving retains its existing media-gathering behavior; allocation controls new take locations.
+Whitespace at either end is trimmed. An empty setting resets the destination.
+Paths with a parent traversal, NUL or more than 32,768 bytes are refused.
+A configured recording Media Folder takes precedence over these settings.
+Allocated recordings remain linked to their files after Save. Keep that drive
+available when reopening a session or recovering a recording. A relative setting
+selects the folder for future recordings. Moving the session does not move
+previous recordings or change their links.
 
 This connects the existing command to capture planning. It does not add automatic
 round-robin volume selection, volume roles, free-space reservation, or a dedicated allocation

@@ -5,7 +5,7 @@
 
 use crate::biquad::{Biquad, Coeffs, FilterType};
 use crate::params::{Params, lin, log, param_plumbing, toggle};
-use crate::util::{DelayLine, Smoother, frames_in, ms_to_samples, sane_channels, sane_sr, time_coef};
+use crate::util::{DelayLine, Smoother, Switch, frames_in, ms_to_samples, sane_channels, sane_sr, time_coef};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit, db_to_gain, gain_to_db};
 
 /// Static soft-knee gain computer: returns the gain reduction amount in dB (≥ 0).
@@ -156,6 +156,11 @@ impl Plugin for Compressor {
         self.mix.snap();
     }
 
+    fn resume(&mut self) {
+        self.sc.iter_mut().for_each(Biquad::reset);
+        self.delay.iter_mut().for_each(DelayLine::clear);
+    }
+
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.sc.len().min(io.len());
         let frames = frames_in(io, frames, ch);
@@ -191,6 +196,10 @@ impl Plugin for Compressor {
 
     fn latency(&self) -> usize {
         self.lookahead
+    }
+
+    fn latency_params(&self) -> &'static [&'static str] {
+        &["lookahead"]
     }
 
     fn gain_reduction_db(&self) -> f32 {
@@ -307,6 +316,9 @@ impl Plugin for ExpanderGate {
         self.gr_meter = 0.0;
     }
 
+    /// It holds no sound, only its gain.
+    fn resume(&mut self) {}
+
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.ch.min(io.len());
         let frames = frames_in(io, frames, ch);
@@ -349,6 +361,9 @@ pub static DEESS_INFO: PluginInfo = PluginInfo {
     audiosuite: true,
 };
 
+/// Samples between two looks at the de-esser's level.
+const DEESS_CHUNK: usize = 16;
+
 /// Dynamic-EQ de-esser: a high-pass sidechain detects sibilance and a high shelf at `freq`
 /// dips by up to `range` dB while it exceeds the threshold. At rest the shelf is flat, so the
 /// signal passes untouched.
@@ -362,6 +377,10 @@ pub struct DeEsser {
     rel: f32,
     shelf_gr: f32,
     gr_meter: f32,
+    /// Whether Listen is on, faded.
+    listen: Switch,
+    /// What Listen plays, one chunk per channel.
+    heard: Vec<[f32; DEESS_CHUNK]>,
 }
 
 impl Default for DeEsser {
@@ -382,6 +401,8 @@ impl DeEsser {
             rel: 0.0,
             shelf_gr: 0.0,
             gr_meter: 0.0,
+            listen: Switch::new(),
+            heard: Vec::new(),
         };
         d.update();
         d
@@ -415,6 +436,8 @@ impl Plugin for DeEsser {
         let ch = sane_channels(channels);
         self.hp = vec![Biquad::default(); ch];
         self.shelf = vec![Biquad::default(); ch];
+        self.heard = vec![[0.0; DEESS_CHUNK]; ch];
+        self.listen.prepare(self.sr);
         self.update();
         self.reset();
     }
@@ -424,28 +447,26 @@ impl Plugin for DeEsser {
         self.shelf.iter_mut().for_each(Biquad::reset);
         self.env = 0.0;
         self.gr_meter = 0.0;
+        self.listen.reset();
         self.set_shelf(0.0);
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        const CHUNK: usize = 16;
         let ch = self.hp.len().min(io.len());
         let frames = frames_in(io, frames, ch);
-        let (thr, range, listen) = (self.p.v(2), self.p.v(1), self.p.on(3));
+        let (thr, range, listen) = (self.p.v(2), self.p.v(1), usize::from(self.p.on(3)));
         let mut max_gr = 0.0f32;
         let mut n = 0;
         while n < frames {
-            let len = CHUNK.min(frames - n);
-            for i in n..n + len {
+            let len = DEESS_CHUNK.min(frames - n);
+            for i in 0..len {
                 let mut level = 0.0f32;
                 for c in 0..ch {
-                    let (Some(b), Some(f)) = (io.get_mut(c), self.hp.get_mut(c)) else { continue };
-                    let Some(x) = b.get_mut(i) else { continue };
+                    let (Some(b), Some(f), Some(heard)) = (io.get(c), self.hp.get_mut(c), self.heard.get_mut(c)) else { continue };
+                    let (Some(x), Some(heard)) = (b.get(n + i), heard.get_mut(i)) else { continue };
                     let h = f.process_sample(*x);
                     level = level.max(h.abs());
-                    if listen {
-                        *x = h;
-                    }
+                    *heard = h;
                 }
                 self.env = ballistic(self.env, level, self.att, self.rel);
                 if !self.env.is_finite() {
@@ -457,11 +478,19 @@ impl Plugin for DeEsser {
             if (gr - self.shelf_gr).abs() > 0.05 || (gr == 0.0 && self.shelf_gr != 0.0) {
                 self.set_shelf(gr);
             }
-            if !listen {
-                for (b, f) in io.iter_mut().zip(self.shelf.iter_mut()).take(ch) {
-                    if let Some(seg) = b.get_mut(n..n + len) {
-                        f.process_block(seg);
-                    }
+            // While Listen is on, the shelf runs unheard, so it is ready when Listen goes off.
+            for (b, f) in io.iter_mut().zip(self.shelf.iter_mut()).take(ch) {
+                if let Some(seg) = b.get_mut(n..n + len) {
+                    f.process_block(seg);
+                }
+            }
+            for i in 0..len {
+                self.listen.follow(listen);
+                let switch = self.listen;
+                for (b, heard) in io.iter_mut().zip(&self.heard).take(ch) {
+                    let (Some(x), Some(h)) = (b.get_mut(n + i), heard.get(i)) else { continue };
+                    let pick = |on: usize| if on == 1 { *h } else { *x };
+                    *x = if switch.fading() { switch.mix(pick(switch.from), pick(switch.to)) } else { pick(switch.to) };
                 }
             }
             n += len;
@@ -502,7 +531,10 @@ pub struct Maximizer {
     sr: f32,
     la: usize,
     delay: Vec<DelayLine>,
-    req: Vec<f32>,
+    win: Vec<(u64, f32)>,
+    win_head: usize,
+    win_len: usize,
+    clock: u64,
     smooth: Vec<f32>,
     idx: usize,
     sum: f64,
@@ -526,7 +558,10 @@ impl Maximizer {
             sr: 48_000.0,
             la: 1,
             delay: Vec::new(),
-            req: vec![1.0],
+            win: vec![(0, 1.0)],
+            win_head: 0,
+            win_len: 0,
+            clock: 0,
             smooth: vec![1.0],
             idx: 0,
             sum: 1.0,
@@ -547,6 +582,40 @@ impl Maximizer {
         self.ceiling.snap();
         self.rel = time_coef(self.p.v(2), self.sr);
     }
+
+    fn window_min(&mut self, req: f32, la: usize) -> f32 {
+        let cap = self.win.len();
+        let t = self.clock;
+        self.clock = t.saturating_add(1);
+        if cap == 0 {
+            return req.min(1.0);
+        }
+        while self.win_len > 0 && self.win.get(self.win_head).is_some_and(|&(at, _)| at.saturating_add(la as u64) <= t) {
+            self.win_head = wrap(self.win_head + 1, cap);
+            self.win_len -= 1;
+        }
+        if !req.is_nan() {
+            while self.win_len > 0 && self.win.get(wrap(self.win_head + self.win_len - 1, cap)).is_some_and(|&(_, v)| v >= req) {
+                self.win_len -= 1;
+            }
+            if self.win_len == cap {
+                self.win_head = wrap(self.win_head + 1, cap);
+                self.win_len -= 1;
+            }
+            if let Some(slot) = self.win.get_mut(wrap(self.win_head + self.win_len, cap)) {
+                *slot = (t, req);
+                self.win_len += 1;
+            }
+        }
+        match self.win.get(self.win_head) {
+            Some(&(_, v)) if self.win_len > 0 => v.min(1.0),
+            _ => 1.0,
+        }
+    }
+}
+
+fn wrap(i: usize, n: usize) -> usize {
+    if i < n { i } else { i % n }
 }
 
 impl Plugin for Maximizer {
@@ -562,7 +631,7 @@ impl Plugin for Maximizer {
                 d
             })
             .collect();
-        self.req = vec![1.0; self.la];
+        self.win = vec![(0, 1.0); self.la];
         self.smooth = vec![1.0; self.la];
         self.drive.set_time(20.0, self.sr);
         self.ceiling.set_time(20.0, self.sr);
@@ -572,7 +641,9 @@ impl Plugin for Maximizer {
 
     fn reset(&mut self) {
         self.delay.iter_mut().for_each(DelayLine::clear);
-        self.req.iter_mut().for_each(|v| *v = 1.0);
+        self.win_head = 0;
+        self.win_len = 0;
+        self.clock = 0;
         self.smooth.iter_mut().for_each(|v| *v = 1.0);
         self.sum = self.la as f64;
         self.held = 1.0;
@@ -598,16 +669,13 @@ impl Plugin for Maximizer {
                 peak = peak.max(x.abs());
             }
             let req = if peak > ceil { ceil / peak } else { 1.0 };
-            if let Some(r) = self.req.get_mut(self.idx) {
-                *r = req;
-            }
-            let hold = self.req.iter().copied().fold(1.0f32, f32::min);
+            let hold = self.window_min(req, la);
             self.held = if hold < self.held { hold } else { hold + (self.held - hold) * self.rel };
             if let Some(s) = self.smooth.get_mut(self.idx) {
                 self.sum += f64::from(self.held) - f64::from(*s);
                 *s = self.held;
             }
-            self.idx = (self.idx + 1) % la;
+            self.idx = wrap(self.idx + 1, la);
             if self.idx == 0 {
                 // Re-sum once per window to cancel floating-point drift.
                 self.sum = self.smooth.iter().map(|&v| f64::from(v)).sum();
@@ -630,5 +698,46 @@ impl Plugin for Maximizer {
 
     fn gain_reduction_db(&self) -> f32 {
         self.gr_meter
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window minimum as first written: the last `la` requests in a ring, scanned whole.
+    #[test]
+    fn window_min_matches_a_scan_of_the_last_requests() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for la in [1usize, 2, 3, 7, 64, 480] {
+            let mut m = Maximizer::new();
+            m.win = vec![(0, 1.0); la];
+            let mut ring = vec![1.0f32; la];
+            let mut at = 0;
+            for i in 0..6_000 {
+                if i == 3_000 {
+                    m.reset();
+                    ring.iter_mut().for_each(|v| *v = 1.0);
+                    at = 0;
+                }
+                let r = next();
+                let req = match r % 16 {
+                    0 => f32::NAN,
+                    1 => 1.0,
+                    2 => 0.25,
+                    _ => (r >> 40) as f32 / (1u64 << 24) as f32 * 1.5,
+                };
+                ring[at] = req;
+                at = (at + 1) % la;
+                let want = ring.iter().copied().fold(1.0f32, f32::min);
+                assert_eq!(m.window_min(req, la).to_bits(), want.to_bits(), "la {la}, sample {i}");
+            }
+        }
     }
 }
