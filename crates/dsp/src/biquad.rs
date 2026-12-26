@@ -162,7 +162,12 @@ impl Biquad {
     /// Whether the filter has rung out, to 400 dB below full scale. Not a test for zero: rounding keeps a
     /// narrow filter going around 1e-24 for good.
     pub(crate) fn at_rest(&self) -> bool {
-        self.z1.abs() < 1.0e-20 && self.z2.abs() < 1.0e-20
+        self.is_below(1.0e-20)
+    }
+
+    /// Whether what is left in the filter is smaller than `level`.
+    pub(crate) fn is_below(&self, level: f32) -> bool {
+        self.z1.abs() < level && self.z2.abs() < level
     }
 
     pub fn process_block(&mut self, buf: &mut [f32]) {

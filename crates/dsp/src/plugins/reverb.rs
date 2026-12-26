@@ -3,7 +3,7 @@
 
 use crate::biquad::{Biquad, FilterType};
 use crate::params::{Params, lin, log};
-use crate::util::{DelayLine, Smoother, flush, frames_in, ms_to_samples, sane_channels, sane_sr};
+use crate::util::{DelayLine, GONE, Smoother, flush, frames_in, is_silent, ms_to_samples, sane_channels, sane_sr, wrote_nothing};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit};
 
 const LINES: usize = 8;
@@ -172,6 +172,8 @@ pub struct Reverb {
     pre_ms: Smoother,
     width: Smoother,
     lfo: f32,
+    /// Frames in a row in which only silence came in and nothing that can be heard went round.
+    quiet: usize,
 }
 
 impl Reverb {
@@ -202,6 +204,7 @@ impl Reverb {
             pre_ms: Smoother::new(0.0),
             width: Smoother::new(1.0),
             lfo: 0.0,
+            quiet: 0,
         };
         r.update();
         r.mix.snap();
@@ -236,6 +239,89 @@ impl Reverb {
         for (g, ms) in self.gains.iter_mut().zip(self.cfg.delays_ms) {
             let secs = ms * size * 0.001;
             *g = 10f32.powf(-3.0 * secs / rt60).min(0.9999);
+        }
+    }
+
+    /// Whether the last `frames` left nothing that can be heard in the diffusers, the lines and their filters.
+    fn went_quiet(&self, frames: usize) -> bool {
+        self.lp.iter().all(|v| v.abs() < GONE)
+            && self.lowcut.iter().all(|b| b.is_below(GONE))
+            && self.lines.iter().all(|l| l.pushed_nothing(frames))
+            && self.diff.iter().flatten().all(|ap| wrote_nothing(&ap.buf, ap.pos, frames))
+    }
+
+    /// Whether the tail has ended and no setting is on its way: silence then only moves the modulation.
+    fn at_rest(&self) -> bool {
+        let longest = self.lines.iter().chain(&self.pre).map(DelayLine::room).max().unwrap_or(0);
+        self.quiet >= longest && self.mix.is_still() && !self.size.settling() && self.pre_ms.is_still() && self.width.is_still()
+    }
+
+    /// Moves the modulation one sample on.
+    #[inline]
+    fn turn(&mut self, inc: f32) {
+        self.lfo += inc;
+        if self.lfo >= 1.0 {
+            self.lfo -= 1.0;
+        }
+    }
+
+    fn render(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let ch = self.ch.min(io.len());
+        if ch == 0 {
+            return;
+        }
+        let frames = frames_in(io, frames, ch);
+        let sr = self.sr;
+        let g_diff = 0.7 * self.p.v(5) / 100.0;
+        let mod_depth = ms_to_samples(self.cfg.mod_ms, sr);
+        let lfo_inc = self.cfg.mod_hz / sr;
+        let damp = self.damp;
+        let delays = |size: f32| self.cfg.delays_ms.map(|ms| ms_to_samples(ms * size, sr));
+        let mut base: [f32; LINES] = delays(self.size.value());
+        for n in 0..frames {
+            // Once per sample, not per block: the delays would jump, and by another amount at
+            // every block size.
+            if self.size.settling() {
+                base = delays(self.size.next());
+                self.update_gains();
+            }
+            let (xl, xr) = input_pair(io, ch, n);
+            let pre = ms_to_samples(self.pre_ms.next(), sr);
+            let mut ins = [xl, xr];
+            for (side, x) in ins.iter_mut().enumerate() {
+                let d = &mut self.pre[side];
+                d.push(*x);
+                let mut v = if pre < 1.0 { *x } else { d.read(pre) };
+                for ap in &mut self.diff[side] {
+                    v = ap.process(v, g_diff);
+                }
+                *x = v;
+            }
+            self.turn(lfo_inc);
+            let (s, c) = (self.lfo * std::f32::consts::TAU).sin_cos();
+            let mods = [0.0, s, 0.0, c, 0.0, -s, 0.0, -c];
+            let mut o = [0.0f32; LINES];
+            for i in 0..LINES {
+                let raw = self.lines[i].read(base[i] + mod_depth * (1.0 + mods[i]));
+                self.lp[i] = flush(raw + (self.lp[i] - raw) * damp);
+                o[i] = raw;
+            }
+            let mut fb: [f32; LINES] = std::array::from_fn(|i| self.lp[i] * self.gains[i]);
+            hadamard8(&mut fb);
+            for (i, (line, f)) in self.lines.iter_mut().zip(fb).enumerate() {
+                let inj = if i % 2 == 0 { ins[0] } else { ins[1] };
+                line.push(flush(f + inj * 0.5));
+            }
+            let wl = 0.4 * (o[0] - o[2] + o[4] - o[6]);
+            let wr = 0.4 * (o[1] - o[3] + o[5] - o[7]);
+            let wl = self.lowcut[0].process_sample(wl);
+            let wr = self.lowcut[1].process_sample(wr);
+            let w = self.width.next();
+            let mid = 0.5 * (wl + wr);
+            let side = 0.5 * (wl - wr) * w;
+            let (wl, wr) = (mid + side, mid - side);
+            let m = self.mix.next();
+            mix_out(io, ch, n, [mid, wl, wr], m);
         }
     }
 }
@@ -323,73 +409,38 @@ impl Plugin for Reverb {
         self.width.snap();
         self.update_gains();
         self.lfo = 0.0;
+        self.quiet = usize::MAX;
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.ch.min(io.len());
-        if ch == 0 {
+        let silent = is_silent(io, frames, ch);
+        let frames = frames_in(io, frames, ch);
+        if silent && self.at_rest() {
+            // Silence stays silent, but the modulation goes on for the sound after it.
+            let inc = self.cfg.mod_hz / self.sr;
+            (0..frames).for_each(|_| self.turn(inc));
             return;
         }
-        let frames = frames_in(io, frames, ch);
-        let sr = self.sr;
-        let g_diff = 0.7 * self.p.v(5) / 100.0;
-        let mod_depth = ms_to_samples(self.cfg.mod_ms, sr);
-        let lfo_inc = self.cfg.mod_hz / sr;
-        let damp = self.damp;
-        let delays = |size: f32| self.cfg.delays_ms.map(|ms| ms_to_samples(ms * size, sr));
-        let mut base: [f32; LINES] = delays(self.size.value());
-        for n in 0..frames {
-            // Once per sample, not per block: the delays would jump, and by another amount at
-            // every block size.
-            if self.size.settling() {
-                base = delays(self.size.next());
-                self.update_gains();
-            }
-            let (xl, xr) = input_pair(io, ch, n);
-            let pre = ms_to_samples(self.pre_ms.next(), sr);
-            let mut ins = [xl, xr];
-            for (side, x) in ins.iter_mut().enumerate() {
-                let d = &mut self.pre[side];
-                d.push(*x);
-                let mut v = if pre < 1.0 { *x } else { d.read(pre) };
-                for ap in &mut self.diff[side] {
-                    v = ap.process(v, g_diff);
-                }
-                *x = v;
-            }
-            self.lfo += lfo_inc;
-            if self.lfo >= 1.0 {
-                self.lfo -= 1.0;
-            }
-            let (s, c) = (self.lfo * std::f32::consts::TAU).sin_cos();
-            let mods = [0.0, s, 0.0, c, 0.0, -s, 0.0, -c];
-            let mut o = [0.0f32; LINES];
-            for i in 0..LINES {
-                let raw = self.lines[i].read(base[i] + mod_depth * (1.0 + mods[i]));
-                self.lp[i] = flush(raw + (self.lp[i] - raw) * damp);
-                o[i] = raw;
-            }
-            let mut fb: [f32; LINES] = std::array::from_fn(|i| self.lp[i] * self.gains[i]);
-            hadamard8(&mut fb);
-            for (i, (line, f)) in self.lines.iter_mut().zip(fb).enumerate() {
-                let inj = if i % 2 == 0 { ins[0] } else { ins[1] };
-                line.push(flush(f + inj * 0.5));
-            }
-            let wl = 0.4 * (o[0] - o[2] + o[4] - o[6]);
-            let wr = 0.4 * (o[1] - o[3] + o[5] - o[7]);
-            let wl = self.lowcut[0].process_sample(wl);
-            let wr = self.lowcut[1].process_sample(wr);
-            let w = self.width.next();
-            let mid = 0.5 * (wl + wr);
-            let side = 0.5 * (wl - wr) * w;
-            let (wl, wr) = (mid + side, mid - side);
-            let m = self.mix.next();
-            mix_out(io, ch, n, [mid, wl, wr], m);
-        }
+        self.render(io, frames);
+        self.quiet = if silent && self.went_quiet(frames) { self.quiet.saturating_add(frames) } else { 0 };
     }
 
     fn tail_samples(&self) -> usize {
         let secs = self.p.v(2) * 1.3 + self.p.v(1) * 0.001 + 0.1;
         (secs * self.sr) as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::rest_tests::rests_once_the_tail_has_ended;
+
+    #[test]
+    fn resting_after_the_tail_does_not_change_the_sound() {
+        for new in [Reverb::room, Reverb::plate] {
+            rests_once_the_tail_has_ended(new, Reverb::render, Reverb::at_rest, &[("decay", 0.4)]);
+        }
     }
 }

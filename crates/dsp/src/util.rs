@@ -38,6 +38,17 @@ pub(crate) fn flush(x: f32) -> f32 {
     if (a > 1.0e-25) & (a < f32::INFINITY) { x } else { 0.0 }
 }
 
+/// 180 dB below full scale, far under what 24 bits can hold: a tail that has faded this far has ended.
+pub(crate) const GONE: f32 = 1.0e-9;
+
+/// Whether the last `n` samples written to a ring, the next one going to `pos`, are all below [`GONE`].
+pub(crate) fn wrote_nothing(ring: &[f32], pos: usize, n: usize) -> bool {
+    let gone = |part: &[f32]| part.iter().fold(true, |all, x| all & (x.abs() < GONE));
+    let (before, after) = ring.split_at(pos.min(ring.len()));
+    let round = n.saturating_sub(before.len()).min(after.len());
+    gone(&before[before.len().saturating_sub(n)..]) && gone(&after[after.len() - round..])
+}
+
 /// Whether the first `channels` buffers hold nothing but zeros in their first `frames` samples. Stops at the
 /// first sound, so it costs next to nothing while a track plays.
 pub(crate) fn is_silent(io: &[Vec<f32>], frames: usize, channels: usize) -> bool {
@@ -241,6 +252,11 @@ impl DelayLine {
     /// How many samples the line holds: after this many zeros it holds only zeros.
     pub(crate) fn room(&self) -> usize {
         self.buf.len()
+    }
+
+    /// Whether the last `n` samples pushed are too quiet to matter.
+    pub(crate) fn pushed_nothing(&self, n: usize) -> bool {
+        wrote_nothing(&self.buf, self.pos, n)
     }
 
     /// Largest delay (in samples) that `read` supports.

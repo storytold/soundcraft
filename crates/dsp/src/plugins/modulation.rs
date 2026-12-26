@@ -1,7 +1,7 @@
 //! Delay and modulation effects: Mod Delay, Chorus, Flanger, Phaser, Ring Modulator.
 
 use crate::params::{Params, choice, lin, log, param_plumbing};
-use crate::util::{DelayLine, Lfo, Rng, Smoother, Switch, flush, frames_in, ms_to_samples, sane_channels, sane_sr, time_coef};
+use crate::util::{DelayLine, GONE, Lfo, Rng, Smoother, Switch, flush, frames_in, is_silent, ms_to_samples, sane_channels, sane_sr, time_coef};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Unit};
 
 /// Per-channel LFO phase offset for stereo movement (channel 1 is offset by `spread` cycles).
@@ -206,6 +206,8 @@ pub struct ModFx {
     spread: Smoother,
     /// Nothing has played since the last reset, so the spread starts where it is set.
     fresh: bool,
+    /// Frames in a row in which only silence came in and nothing that can be heard went round.
+    quiet: usize,
 }
 
 impl ModFx {
@@ -232,6 +234,7 @@ impl ModFx {
             mix: Smoother::new(0.0),
             spread: Smoother::new(0.25),
             fresh: true,
+            quiet: 0,
         };
         m.update();
         m
@@ -244,6 +247,46 @@ impl ModFx {
         self.mix.set(self.p.v(4) / 100.0);
         if self.kind == ModKind::Chorus {
             self.spread.set(0.25 * self.p.v(5) / 100.0);
+        }
+    }
+
+    /// Whether the echoes have ended and no setting is on its way: silence then only moves the sweep.
+    fn at_rest(&self) -> bool {
+        !self.fresh
+            && self.quiet >= self.lines.iter().map(DelayLine::room).max().unwrap_or(0)
+            && [&self.delay, &self.depth, &self.fb, &self.mix, &self.spread].into_iter().all(|s| s.is_still())
+    }
+
+    fn render(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let ch = self.lines.len().min(io.len());
+        let frames = frames_in(io, frames, ch);
+        let inc = self.p.v(0) / self.sr;
+        if frames > 0 && std::mem::take(&mut self.fresh) {
+            self.spread.snap();
+        }
+        for n in 0..frames {
+            let spread = self.spread.next();
+            let phase = self.lfo.tick(inc);
+            let base = self.delay.next();
+            let depth = self.depth.next();
+            let fb = self.fb.next();
+            let m = self.mix.next();
+            for c in 0..ch {
+                let (Some(buf), Some(line), Some(fbs)) = (io.get_mut(c), self.lines.get_mut(c), self.fbs.get_mut(c)) else { continue };
+                let Some(x) = buf.get_mut(n) else { continue };
+                let dry = if x.is_finite() { *x } else { 0.0 };
+                let s = Lfo::sin_at(channel_phase(phase, c, spread));
+                let ms = match self.kind {
+                    // Up to ±6 ms of sweep around the base delay.
+                    ModKind::Chorus => base + depth * 6.0 * 0.5 * (1.0 + s),
+                    // Sweep from (1 - depth)·delay up to delay.
+                    ModKind::Flanger => (base * (1.0 - depth * 0.5 * (1.0 - s))).max(0.05),
+                };
+                line.push(flush(dry + fb * *fbs));
+                let y = line.read_cubic(ms_to_samples(ms, self.sr).max(2.0));
+                *fbs = flush(y);
+                *x = dry * (1.0 - m) + y * m;
+            }
         }
     }
 }
@@ -292,39 +335,24 @@ impl Plugin for ModFx {
             s.snap();
         }
         self.fresh = true;
+        self.quiet = usize::MAX;
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let ch = self.lines.len().min(io.len());
+        let silent = is_silent(io, frames, ch);
         let frames = frames_in(io, frames, ch);
-        let inc = self.p.v(0) / self.sr;
-        if frames > 0 && std::mem::take(&mut self.fresh) {
-            self.spread.snap();
+        if silent && self.at_rest() {
+            // Silence stays silent, but the sweep goes on for the sound after it.
+            let inc = self.p.v(0) / self.sr;
+            (0..frames).for_each(|_| {
+                self.lfo.tick(inc);
+            });
+            return;
         }
-        for n in 0..frames {
-            let spread = self.spread.next();
-            let phase = self.lfo.tick(inc);
-            let base = self.delay.next();
-            let depth = self.depth.next();
-            let fb = self.fb.next();
-            let m = self.mix.next();
-            for c in 0..ch {
-                let (Some(buf), Some(line), Some(fbs)) = (io.get_mut(c), self.lines.get_mut(c), self.fbs.get_mut(c)) else { continue };
-                let Some(x) = buf.get_mut(n) else { continue };
-                let dry = if x.is_finite() { *x } else { 0.0 };
-                let s = Lfo::sin_at(channel_phase(phase, c, spread));
-                let ms = match self.kind {
-                    // Up to ±6 ms of sweep around the base delay.
-                    ModKind::Chorus => base + depth * 6.0 * 0.5 * (1.0 + s),
-                    // Sweep from (1 - depth)·delay up to delay.
-                    ModKind::Flanger => (base * (1.0 - depth * 0.5 * (1.0 - s))).max(0.05),
-                };
-                line.push(flush(dry + fb * *fbs));
-                let y = line.read_cubic(ms_to_samples(ms, self.sr).max(2.0));
-                *fbs = flush(y);
-                *x = dry * (1.0 - m) + y * m;
-            }
-        }
+        self.render(io, frames);
+        let quiet = silent && self.lines.iter().all(|l| l.pushed_nothing(frames)) && self.fbs.iter().all(|v| v.abs() < GONE);
+        self.quiet = if quiet { self.quiet.saturating_add(frames) } else { 0 };
     }
 
     fn tail_samples(&self) -> usize {
@@ -732,5 +760,18 @@ impl Plugin for RingMod {
         // The effect being left still sounds until its fade is over, and a second change waits for
         // the first fade and then fades on its own.
         tail.saturating_add(self.effect.fade_left(effect))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::rest_tests::rests_once_the_tail_has_ended;
+
+    #[test]
+    fn a_chorus_or_flanger_resting_on_silence_does_not_change_the_sound() {
+        for new in [ModFx::chorus, ModFx::flanger] {
+            rests_once_the_tail_has_ended(new, ModFx::render, ModFx::at_rest, &[]);
+        }
     }
 }
