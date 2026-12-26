@@ -655,7 +655,9 @@ impl MixEngine {
     /// (see [`strip::warm_up_instrument`]), waits until `settle` has passed, once for all of them,
     /// and resets them. Some instruments (MODO BASS 2) finish setting up in the background once
     /// they process audio, and then cut off every note that sounds. A render is far ahead by then,
-    /// so silence alone doesn't cover it. Offline only: it allocates and sleeps.
+    /// so silence alone doesn't cover it. What they processed before that doesn't warm them up either
+    /// (Ample Guitar VC), so they run on silence once more after the wait. Offline only: it allocates
+    /// and sleeps.
     ///
     /// Some ask to be restarted once they process (CLAP), which [`Plugin::idle`] does. A restarted
     /// instrument starts anew, so it runs on silence and is waited for again, a few times at most.
@@ -686,7 +688,8 @@ impl MixEngine {
                 let Some(inst) = &mut strip.instrument else { return false };
                 let restarts = inst.plugin.restarts();
                 inst.plugin.idle();
-                inst.plugin.restarts() != restarts && strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block)
+                let restarted = inst.plugin.restarts() != restarts;
+                strip::warm_up_instrument(s, t, strip, pos, frames, self.max_block) && restarted
             });
         }
         let mut changed = false;
