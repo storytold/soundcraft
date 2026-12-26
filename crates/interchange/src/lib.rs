@@ -1,6 +1,7 @@
 //! Reusable interchange plan -> SoundCraft session. No processes, UI, or filesystem access.
 //! Readers supply rational seconds. Endpoints are rounded independently (nearest, ties away
-//! from zero), so adjacent edits share exactly the same boundary without cumulative drift.
+//! from zero), so adjacent edits share exactly the same boundary without cumulative drift. The
+//! composition's start is rounded up, so it reads as its own timecode.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 pub mod aaf;
 
@@ -21,13 +22,24 @@ fn invalid(s: &str) -> ImportError {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Rational(pub i64, pub i64);
 impl Rational {
+    /// The sample nearest to this time.
     pub fn samples(self, hz: u32) -> Result<i64> {
+        self.sample(hz, i128::from(self.1) / 2)
+    }
+    /// The first sample that is not before this time. For a composition's start, which is a frame:
+    /// the nearest sample can still be in the frame before it (29.97 drop at 01:00:00;00), and
+    /// [`FrameRate::samples_at_frame`] rounds a frame's start up too.
+    pub fn first_sample(self, hz: u32) -> Result<i64> {
+        self.sample(hz, i128::from(self.1) - 1)
+    }
+    /// This time in samples, rounded down after `round` is added to the numerator.
+    fn sample(self, hz: u32, round: i128) -> Result<i64> {
         if self.0 < 0 || self.1 <= 0 {
             return Err(invalid("negative time or invalid denominator"));
         }
         let n = i128::from(self.0) * i128::from(hz);
         let d = i128::from(self.1);
-        let v = (n + d / 2) / d;
+        let v = (n + round) / d;
         if v > i128::from(MAX_POSITION) {
             return Err(invalid("time exceeds SoundCraft limit"));
         }
@@ -170,7 +182,7 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
     name(&plan.name)?;
     let sr = SampleRate::new(plan.sample_rate).map_err(|e| ImportError(e.to_string()))?;
     let mut s = Session::new(&plan.name, sr);
-    s.timecode_start = plan.timecode_start.samples(sr.hz())?;
+    s.timecode_start = plan.timecode_start.first_sample(sr.hz())?;
     if let Some(tc) = &plan.frame_rate {
         s.frame_rate = frame_rate(tc)?;
     }
@@ -240,6 +252,7 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use soundcraft_time::{TimeFormat, Timecode};
     fn plan() -> Plan {
         Plan {
             schema_version: 1,
@@ -288,6 +301,31 @@ mod tests {
             assert_eq!(b - a, 2002);
         }
         assert_eq!(Rational(1, 96000).samples(48000).unwrap(), 1);
+    }
+    /// The start of an empty plan that starts at `start`, with its timecode there.
+    fn start(hz: u32, rate: FrameRate, start: Rational) -> (i64, String) {
+        let (n, d) = rate.rational();
+        let frame_rate = Some(TimecodeRate { rate: Rational(n, d), drop: rate.is_drop() });
+        let plan = Plan { sample_rate: hz, timecode_start: start, frame_rate, sources: vec![], tracks: vec![], ..plan() };
+        let s = build_session(plan).unwrap().session;
+        (s.timecode_start, s.format_position(0, TimeFormat::Timecode))
+    }
+    #[test]
+    fn a_start_on_a_frame_keeps_its_timecode_at_every_rate() {
+        for (hz, rate) in [44100, 48000, 96000].into_iter().flat_map(|hz| FrameRate::ALL.map(|rate| (hz, rate))) {
+            let (n, d) = rate.rational();
+            // Every whole hour, and eight seconds before the first one, where a leader starts.
+            for tc in (0..24).map(|h| format!("{h:02}:00:00:00")).chain(["00:59:52:00".into()]) {
+                let tc = Timecode::parse(&tc).unwrap();
+                let want = (tc.to_samples(rate, SampleRate::new(hz).unwrap()), tc.format(rate));
+                assert_eq!(start(hz, rate, Rational(tc.to_frames(rate) * d, n)), want, "{hz} Hz, {}", rate.label());
+            }
+        }
+    }
+    #[test]
+    fn a_start_between_two_frames_is_not_moved_to_a_frame() {
+        let at = 3600 * 48000 + 700;
+        assert_eq!(start(48000, FrameRate::Fps25, Rational(at, 48000)).0, at);
     }
     #[test]
     fn fractional_sample_boundaries_use_absolute_endpoints() {
