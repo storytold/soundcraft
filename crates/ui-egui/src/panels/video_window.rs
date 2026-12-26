@@ -150,7 +150,10 @@ fn header(app: &mut SoundApp, ui: &mut egui::Ui, p: &Picture) {
             app.ui.video_fullscreen = true;
         }
         let text = video_status_text(app, p.pic.as_ref());
-        ui.label(egui::RichText::new(text).font(regular(10.5)).color(crate::theme::Tokens::current().text_dim));
+        // A window of its own is painted like a panel, the one inside SoundCraft like a raised panel.
+        let t = crate::theme::Tokens::current();
+        let behind = if app.ui.video_separate { t.panel_bg } else { t.panel_bg2 };
+        ui.label(egui::RichText::new(text).font(regular(10.5)).color(crate::theme::caption(t.text_dim, t.text, &[behind])));
     });
 }
 
