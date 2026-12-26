@@ -30,7 +30,7 @@ fn lane_line(s: &Session, track: soundcraft_model::TrackId, param: &AutoParam) -
     let lane = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0));
     let h = Harness::builder()
         .with_context_setup(|ctx| crate::fonts::install(ctx, true))
-        .build_ui(|ui| super::draw_automation(ui.painter(), s, s.track(track).unwrap(), param, lane, lane));
+        .build_ui(|ui| super::draw_automation(ui.painter(), s, s.track(track).unwrap(), param, lane, lane, None));
     let lines = h.output().shapes.iter().filter_map(|x| if let egui::Shape::Path(line) = &x.shape { Some(&line.points) } else { None });
     let heights: Vec<f32> = lines.flatten().map(|p| p.y).collect();
     assert!(heights.iter().all(|y| *y == heights[0]), "{param:?}: {heights:?}");
@@ -2979,6 +2979,189 @@ fn a_pencil_stroke_replaces_the_breakpoints_under_it_in_one_undo_step() {
         h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(volume_points(&h, kick), want, "one undo step for each stroke");
     }
+}
+
+#[test]
+fn pencil_cursor_follows_the_pointer_and_leaves_the_lane() {
+    let (mut h, _, y) = pencil_over_breakpoints();
+    let tl = timeline(&h);
+    let start = pos2(tl.min.x + 100.0, y);
+    let end = start + vec2(55.0, -7.0);
+    let check = |h: &Harness<SoundApp>, at: Pos2| {
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::None);
+        assert!(h.output().shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Path(path) if path.fill==egui::Color32::WHITE && path.points.len()==3 && path.points[0].distance(at)<0.01)));
+    };
+    h.hover_at(start);
+    h.step();
+    check(&h, start);
+    h.drag_at(start);
+    h.hover_at(end);
+    h.run_steps(2);
+    check(&h, end);
+    h.drop_at(end);
+    h.hover_at(pos2(4.0, 4.0));
+    h.run_steps(2);
+    assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::None);
+}
+
+#[test]
+fn pencil_stroke_previews_before_release_and_matches_the_committed_curve() {
+    let (mut h, kick, y) = pencil_over_breakpoints();
+    let tl = timeline(&h);
+    let before = volume_points(&h, kick);
+    let start = pos2(tl.min.x + 100.0, y);
+    let end = pos2(tl.min.x + 200.0, y);
+    let retrace = pos2(tl.min.x + 140.0, y - 8.0);
+    h.hover_at(start);
+    h.drag_at(start);
+    h.step();
+    h.hover_at(end);
+    h.step();
+    h.step(); // the first movement can start the drag before its first follow pass
+    h.hover_at(retrace);
+    h.step();
+
+    let points = match &h.state().gesture {
+        Some(crate::Gesture::Pencil { points, .. }) => points.clone(),
+        _ => panic!("expected held Pencil"),
+    };
+    assert!(points.len() >= 3);
+    assert_eq!(volume_points(&h, kick), before, "held Pencil must not modify the session");
+    let s = h.state().engine.session_arc();
+    let track = s.track(kick).unwrap();
+    let preview = super::automation::preview_stroke(track, &AutoParam::Volume, &points);
+    let expected = preview.points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>();
+    let at = sample_at(&s, tl, retrace.x);
+    assert!(expected.iter().any(|(a, db)| *a == at && *db > -30.0));
+    // The curve is an open path. The closed Pencil tip also touches the pointer.
+    assert!(
+        h.output().shapes.iter().any(|shape| matches!(
+            &shape.shape, Shape::Path(path) if !path.closed && path.points.iter().any(|p| (*p - retrace).length() < 1.0)
+        )),
+        "the held Pencil should already be visible"
+    );
+    h.drop_at(retrace);
+    h.step();
+    assert_eq!(volume_points(&h, kick), expected, "release commits the same curve as the preview");
+    h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(volume_points(&h, kick), before);
+}
+
+/// An instrument-parameter lane uses its real plugin range and the exact same preview and commit path.
+#[test]
+fn pencil_stroke_previews_instrument_parameter_lane() {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"kind": "instrument", "name": "Synth"})).unwrap();
+    let id = engine.session().tracks[0].id;
+    let param_name = "plugin:instrument:cutoff";
+    let param = soundcraft_model::parse_auto_param(param_name).unwrap();
+    engine.execute("track.view", &json!({"track": id.0, "view": param_name})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "pencil"})).unwrap();
+    let mut h = harness_with(engine);
+    let s = h.state().engine.session_arc();
+    let track = s.track(id).unwrap();
+    let tl = timeline(&h);
+    let lane = lane_rect(&s, track, row(&h, 0), tl);
+    let (lo, hi) = super::automation::lane_range(track, &param);
+    let history = h.state().engine.undo_history().len();
+    assert!(hi > 1.0, "cutoff is a frequency, not a normalized parameter");
+    let at = |dx, k| pos2(lane.min.x + dx, lane.max.y - 4.0 - (lane.height() - 8.0) * k);
+    let start = at(100.0, 0.25);
+    let end = at(200.0, 0.75);
+    h.hover_at(start);
+    h.drag_at(start);
+    h.step();
+    h.hover_at(end);
+    h.run_steps(2);
+    let preview = match &h.state().gesture {
+        Some(crate::Gesture::Pencil { track, points }) if *track == id => super::automation::preview_stroke(s.track(id).unwrap(), &param, points),
+        _ => panic!("expected held instrument Pencil stroke"),
+    };
+    assert!(preview.points.iter().any(|pt| (pt.value - (lo + (hi - lo) * 0.75)).abs() < 0.1));
+    assert!(h.state().engine.session().track(id).unwrap().lane(&param).is_none(), "no lane persisted yet");
+    assert_eq!(h.state().engine.undo_history().len(), history, "no undo step before release");
+    assert!(
+        h.output().shapes.iter().any(|shape| matches!(
+            &shape.shape, Shape::Path(path) if !path.closed && path.points.iter().any(|p| (*p - end).length() < 1.0)
+        )),
+        "held instrument lane is already visible"
+    );
+    h.drop_at(end);
+    h.step();
+    let committed = h.state().engine.session_arc();
+    let persisted = committed.track(id).unwrap().lane(&param).unwrap();
+    assert_eq!(
+        persisted.points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>(),
+        preview.points.iter().map(|p| (p.at, p.value)).collect::<Vec<_>>()
+    );
+    assert_eq!(h.state().engine.undo_history().len(), history + 1);
+    h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
+    assert!(h.state().engine.session().track(id).unwrap().lane(&param).is_none());
+}
+
+/// Escape removes the visual preview without persisting a breakpoint or consuming an undo step.
+#[test]
+fn pencil_stroke_escape_discards_preview_even_with_release_in_the_same_frame() {
+    for same_frame in [false, true] {
+        let (mut h, kick, y) = pencil_over_breakpoints();
+        let before = volume_points(&h, kick);
+        let history = h.state().engine.undo_history().len();
+        let tl = timeline(&h);
+        let start = pos2(tl.min.x + 100.0, y);
+        let end = pos2(tl.min.x + 200.0, y - 8.0);
+        h.hover_at(start);
+        h.drag_at(start);
+        h.step();
+        h.hover_at(end);
+        h.run_steps(2);
+        assert!(matches!(h.state().gesture, Some(crate::Gesture::Pencil { .. })));
+        assert!(
+            h.output().shapes.iter().any(|shape| matches!(
+                &shape.shape, Shape::Path(path) if !path.closed && path.points.iter().any(|p| (*p - end).length() < 1.0)
+            )),
+            "the preview is visible before cancellation"
+        );
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        if !same_frame {
+            h.step();
+        }
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(2);
+        assert!(h.state().gesture.is_none());
+        assert_eq!(volume_points(&h, kick), before, "same-frame release: {same_frame}");
+        assert_eq!(h.state().engine.undo_history().len(), history);
+        assert!(
+            !h.output().shapes.iter().any(|shape| matches!(
+                &shape.shape, Shape::Path(path) if !path.closed && path.points.iter().any(|p| (*p - end).length() < 1.0)
+            )),
+            "the preview disappears after cancellation"
+        );
+    }
+}
+
+/// Dense vertical strokes and retracing must leave the same curve as the original replay algorithm.
+#[test]
+fn pencil_stroke_normalization_preserves_vertical_and_retraced_points() {
+    let samples = [(0, 1.0), (10, 2.0), (30, 3.0), (20, 4.0), (20, 5.0), (5, 6.0), (25, 7.0), (25, 8.0)];
+    let mut expected = std::collections::BTreeMap::new();
+    let mut last = None;
+    for (at, value) in samples {
+        let previous = last.replace(at).unwrap_or(at);
+        expected.retain(|t, _| *t <= previous.min(at) || *t >= previous.max(at));
+        expected.insert(at, value);
+    }
+    assert_eq!(super::drag::stroke_curve(&samples), expected);
 }
 
 #[test]

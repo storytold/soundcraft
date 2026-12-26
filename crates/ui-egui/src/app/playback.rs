@@ -143,9 +143,10 @@ impl SoundApp {
             return;
         }
         if let Some((text, _)) = self.lost_refusal.take()
-            && self.ui.status == text
+            && let Some(note) = self.note_after(&text)
         {
-            self.ui.status = self.take_notice.clone().filter(|_| self.take_notice_shown()).unwrap_or_default();
+            let notice = self.take_notice.as_deref().filter(|_| self.take_notice_shown()).unwrap_or_default();
+            self.ui.status = format!("{notice} {note}").trim().to_string();
         }
     }
 

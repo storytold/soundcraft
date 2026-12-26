@@ -38,6 +38,10 @@ impl SoundApp {
         self.mix_scroll_into_view = None;
         self.dialogs.session_replaced(self.doc_epoch);
         self.ops.clear_beat_analysis_range();
+        // A Change Meter draft holds the old session's meter: Apply must not write it into the new one.
+        if self.ops.discard_meter_draft() {
+            self.ui.show_time_ops = false;
+        }
         self.ops.forget_offset_drag();
         // A plan kept from a Stop that couldn't read a take is the old session's.
         self.take_plan = None;

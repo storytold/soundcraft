@@ -1150,7 +1150,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "The end is not a position." => "终点不是有效位置。",
         "The file stays on disk." => "文件仍保留在磁盘上。",
         "The files stay on disk." => "文件仍保留在磁盘上。",
-        "The mix runs in 512-sample blocks; the buffer size sets the device's own latency." => "混音以 512 个采样为一块运行；缓冲区大小决定设备自身的延迟。",
+        "Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks." => "混音块按会话采样率跟随设备回调，每块最多 512 个采样。更大的回调会分成多个块处理。",
         "The start cannot be negative." => "起点不能为负数。",
         "The start is not a position." => "起点不是有效位置。",
         "Theme" => "主题",

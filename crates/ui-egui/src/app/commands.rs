@@ -60,6 +60,15 @@ impl SoundApp {
         }
     }
 
+    /// Say on the status line, and through its live region, how many seams Heal Separation healed
+    /// and how many it skipped.
+    fn announce_heal(&mut self, v: &Value) {
+        if let (Some(healed), Some(skipped)) = (v["healed"].as_u64(), v["skipped"].as_array()) {
+            let count = skipped.len();
+            self.ui.say(crate::localized_format!("Healed: {healed}. Skipped: {count}.", healed = healed, count = count));
+        }
+    }
+
     /// A punch still in its tail belongs to this document: it is placed before a save, a bounce or
     /// an export, which then hold it, before an edit, which then comes after it, and before the document is replaced (`replacing`; the
     /// control channel comes here with no `ask_to_save`), so it is neither dropped nor put into the
@@ -545,6 +554,7 @@ impl SoundApp {
                 if id == "view.zoom_toggle_cancel" && v["canceled"] == true {
                     self.edit_layout.forget_zoom_back();
                 }
+                self.answer_direct_monitoring(id, &mut v);
                 if id == "file.import_midi" && v["tempo_map_changed"] == true {
                     // #1702: say so when the file's tempo or meter replaced the session's, on the status
                     // line and through its live region, so a screen reader hears it too.
@@ -567,6 +577,7 @@ impl SoundApp {
                     "edit.trim_block" => self.announce_block_trim(&v),
                     "mix.insert" => self.show_insert_section(&mut v),
                     "edit.paste" => self.announce_paste(&v),
+                    "edit.heal" => self.announce_heal(&v),
                     "track.playlist_promote" => self.announce_promotion(&v),
                     "file.send_to_sibelius" => self.report_sent_score(&v),
                     "mix.load_plugin_preset" => self.reopen_loaded_editors(id, &params),

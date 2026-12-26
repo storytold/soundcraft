@@ -60,7 +60,7 @@ impl SoundApp {
         match soundcraft_playback::record::Recorder::open_with(&self.ui.audio) {
             Ok(r) => {
                 if let Some(p) = &self.player {
-                    p.set_input(std::sync::Arc::clone(&r.monitor));
+                    p.set_input(&r);
                 }
                 self.recorder = Some(r);
                 self.signal_measured_anew();
@@ -69,6 +69,51 @@ impl SoundApp {
                 self.recorder_failed = true;
                 self.say_audio_problem(crate::localized_format!("No audio input: {e}", e = e), false);
             }
+        }
+    }
+
+    /// Whether Low Latency Monitoring leaves the monitored inputs to the interface now. `None` while
+    /// the option is off or no input is open.
+    pub(super) fn low_latency_monitoring(&self) -> Option<bool> {
+        let (player, recorder) = (self.player.as_ref()?, self.recorder.as_ref()?);
+        self.engine.session().edit.flag(LOW_LATENCY_MONITORING).then(|| player.shares_interface(recorder))
+    }
+
+    /// Adds to the option's own answer whether the interface plays the monitored inputs now: not with two devices or
+    /// without an input. The answer in the status line is then the option's alone, not one after what stood there.
+    pub(super) fn answer_direct_monitoring(&mut self, id: &str, answer: &mut serde_json::Value) {
+        if id == LOW_LATENCY_MONITORING {
+            let direct = self.low_latency_monitoring();
+            answer["direct_monitoring"] = direct.unwrap_or(false).into();
+            if direct.is_some() && self.low_latency_said.is_none() {
+                self.ui.status.clear();
+            }
+        }
+    }
+
+    /// Says who plays the monitored inputs when Low Latency Monitoring comes on, by the option, by undo,
+    /// with a session or as the input opens, and takes that back once it no longer holds.
+    pub(super) fn say_low_latency_monitoring(&mut self) {
+        let now = self.low_latency_monitoring().zip(self.player.as_ref()).zip(self.recorder.as_ref());
+        let now = now.map(|((direct, player), recorder)| (direct, player.device_name.as_str(), recorder.device_name.as_str()));
+        if now == self.low_latency_said.as_ref().map(LowLatency::parts) {
+            return;
+        }
+        self.show_low_latency_monitoring(now.map(|(direct, output, input)| LowLatency { direct, output: output.into(), input: input.into() }));
+    }
+
+    /// After what the status line says already: an input also opens as a take starts, a session is opened or a device
+    /// answers, and what is said then (another microphone, lost settings, why a take ended) has to stay readable.
+    fn show_low_latency_monitoring(&mut self, now: Option<LowLatency>) {
+        let before = std::mem::replace(&mut self.low_latency_said, now).map(|b| b.note());
+        let said = before.and_then(|b| self.ui.status.strip_suffix(&b).map(|rest| rest.trim_end().to_string()));
+        match (&self.low_latency_said, said) {
+            (Some(now), said) => {
+                let first = said.unwrap_or_else(|| self.ui.status.clone());
+                self.ui.say(if first.is_empty() { now.note() } else { format!("{first} {}", now.note()) });
+            }
+            (None, Some(first)) => self.ui.status = first,
+            (None, None) => {}
         }
     }
 
@@ -213,7 +258,7 @@ impl SoundApp {
     pub(super) fn say_audio_problem(&mut self, said: String, stopped_take: bool) {
         // A line that begins with the notice of a take Stop couldn't read back says already that the recording stopped.
         let noticed = self.take_notice.as_ref().is_some_and(|notice| said.starts_with(notice.as_str()));
-        let shown = self.audio_problem.as_ref().filter(|(line, _)| !noticed && *line == self.ui.status);
+        let shown = self.audio_problem.as_ref().filter(|(line, _)| !noticed && self.note_after(line).is_some());
         let (line, stopped_take) = audio_problem_line(shown, said, stopped_take);
         self.ui.say(line.clone());
         self.audio_problem = Some((line, stopped_take));
@@ -221,7 +266,7 @@ impl SoundApp {
 
     /// Whether the status line still shows what was said about an audio device problem.
     pub(super) fn shows_audio_problem(&self) -> bool {
-        self.audio_problem.as_ref().is_some_and(|(line, _)| *line == self.ui.status)
+        self.audio_problem.as_ref().is_some_and(|(line, _)| self.note_after(line).is_some())
     }
 
     /// Whether the status still shows what Stop said about the take it couldn't read back.
@@ -629,9 +674,23 @@ impl SoundApp {
     /// idle ASIO recovery): a new stream, measured anew. What was measured about the old input's
     /// signal is no longer news, and leaves the status line if it still shows it.
     fn signal_measured_anew(&mut self) {
-        if self.signal.opened().contains(&Some(self.ui.status.clone())) {
-            self.ui.status.clear();
+        for shown in self.signal.opened().into_iter().flatten() {
+            self.take_back(&shown);
         }
+    }
+
+    /// Takes `said` out of the status line, if it still shows it. Low Latency Monitoring's own note
+    /// after it stays: that is still so.
+    fn take_back(&mut self, said: &str) {
+        if let Some(note) = self.note_after(said) {
+            self.ui.status = note.to_string();
+        }
+    }
+
+    /// While the status line still shows `said`: Low Latency Monitoring's own note after it, or nothing.
+    pub(super) fn note_after(&self, said: &str) -> Option<&str> {
+        let note = self.ui.status.strip_prefix(said)?.trim_start();
+        (note.is_empty() || self.low_latency_said.as_ref().is_some_and(|l| l.note() == note)).then_some(note)
     }
 
     /// Say what the open input delivers, from what its stream measured
@@ -654,10 +713,8 @@ impl SoundApp {
                     log::info!("audio input signal: “{}” delivers a signal at {} Hz", here.device, here.rate);
                     self.signal.heard = Some(here);
                 }
-                if let Some(shown) = self.signal.shown.take()
-                    && shown == self.ui.status
-                {
-                    self.ui.status.clear();
+                if let Some(shown) = self.signal.shown.take() {
+                    self.take_back(&shown);
                 }
             }
             InputSignal::Silent => {
@@ -702,10 +759,8 @@ impl SoundApp {
         }
         self.signal.quiet = now;
         if self.signal.quiet.is_empty() {
-            if let Some(shown) = self.signal.quiet_shown.take()
-                && shown == self.ui.status
-            {
-                self.ui.status.clear();
+            if let Some(shown) = self.signal.quiet_shown.take() {
+                self.take_back(&shown);
             }
             return;
         }
@@ -1034,6 +1089,47 @@ mod tests {
     }
 }
 
+/// The session flag behind Options > Low Latency Monitoring.
+const LOW_LATENCY_MONITORING: &str = "options.low_latency_monitoring";
+
+/// What Low Latency Monitoring does with the open devices.
+#[derive(Debug)]
+pub(crate) struct LowLatency {
+    /// The interface plays the monitored inputs, and SoundCraft doesn't.
+    direct: bool,
+    output: String,
+    input: String,
+}
+
+impl LowLatency {
+    fn parts(&self) -> (bool, &str, &str) {
+        (self.direct, &self.output, &self.input)
+    }
+
+    /// The status line for it. An interface without a monitor mix of its own plays the inputs nowhere,
+    /// and with two devices the option can do nothing: both have to be said.
+    fn note(&self) -> String {
+        if self.direct {
+            crate::localized_format!(
+                "Low Latency Monitoring: SoundCraft no longer plays monitored inputs on “{device}”; only the interface's own monitor mix does. An interface without one plays them nowhere.",
+                device = self.input
+            )
+        } else if self.input == self.output {
+            // The output has moved to another device since, or the name stands for more than one interface.
+            crate::localized_format!(
+                "Low Latency Monitoring has no effect: it isn't certain that you listen on “{device}” itself, so SoundCraft plays monitored inputs itself.",
+                device = self.input
+            )
+        } else {
+            crate::localized_format!(
+                "Low Latency Monitoring has no effect: “{input}” and “{output}” are not known to be one interface, so SoundCraft plays monitored inputs itself.",
+                input = self.input,
+                output = self.output
+            )
+        }
+    }
+}
+
 /// Whether a track needs the audio input opened: an audio track (or an aux) that is
 /// record-enabled or input-monitored, or an aux or folder that plays a hardware input. A MIDI or
 /// instrument track listens to MIDI devices, so arming one does not open an audio device or
@@ -1224,8 +1320,38 @@ mod unread_settings_tests {
 
 #[cfg(test)]
 mod audio_input_tests {
-    use super::wants_audio_input;
+    use super::{LowLatency, wants_audio_input};
     use soundcraft_model::{ChannelFormat, Route, Session, TrackKind};
+
+    /// Low Latency Monitoring can leave a monitored track silent, or do nothing at all: the status line says which, and
+    /// stops saying it once the option is off, without wiping anything said since.
+    #[test]
+    fn low_latency_monitoring_says_who_plays_the_monitored_inputs() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let with = |direct| Some(LowLatency { direct, output: "Speakers".into(), input: "Mic".into() });
+        app.show_low_latency_monitoring(with(true));
+        let direct = app.ui.status.clone();
+        assert!(direct.contains("“Mic”"), "{direct}");
+        app.show_low_latency_monitoring(with(false));
+        assert!(app.ui.status != direct && app.ui.status.contains("“Mic”") && app.ui.status.contains("“Speakers”"), "{}", app.ui.status);
+        // Core Audio has moved the output to another device: the interface is named once, not told apart from itself.
+        app.show_low_latency_monitoring(Some(LowLatency { direct: false, output: "Mic".into(), input: "Mic".into() }));
+        assert!(app.ui.status != direct && app.ui.status.matches("“Mic”").count() == 1, "{}", app.ui.status);
+        app.show_low_latency_monitoring(None);
+        assert_eq!(app.ui.status, "");
+        app.show_low_latency_monitoring(with(true));
+        app.ui.status = "Recording stopped".into();
+        app.show_low_latency_monitoring(None);
+        assert_eq!(app.ui.status, "Recording stopped");
+        // The input opens with something to read already there: both can be read, and only ours goes again.
+        app.show_low_latency_monitoring(with(false));
+        app.show_low_latency_monitoring(with(true));
+        assert_eq!(app.ui.status, format!("Recording stopped {direct}"));
+        app.show_low_latency_monitoring(None);
+        assert_eq!(app.ui.status, "Recording stopped");
+        let on = app.run("options.low_latency_monitoring", serde_json::json!({"value": true})).unwrap();
+        assert_eq!((&on["value"], &on["direct_monitoring"]), (&true.into(), &false.into()), "no input is open: {on}");
+    }
 
     #[test]
     fn only_audio_tracks_ask_for_the_audio_input() {
@@ -1411,6 +1537,56 @@ mod signal_tests {
         app.watch_signal();
         assert_eq!(app.ui.status, "");
         assert_eq!(app.signal.heard, Some(OpenInput { system: app.ui.audio.system.clone(), device: DEV.into(), rate: dead }));
+    }
+
+    /// Low Latency Monitoring can add its note after a silence status, as when the output moves to
+    /// another device. The silence status still goes once the signal is back, and the note stays.
+    #[test]
+    fn a_silence_status_goes_from_before_the_low_latency_note() {
+        let note = |direct| Some(super::LowLatency { direct, output: "Speakers".into(), input: DEV.into() });
+        let mut app = app();
+        app.show_low_latency_monitoring(note(false));
+        let alone = app.ui.status.clone();
+        app.recorder = Some(zeros(48_000, 1.0));
+        app.watch_signal();
+        let silent = app.ui.status.clone();
+        assert!(silent.contains("delivers only silence"), "{silent}");
+        app.show_low_latency_monitoring(note(true));
+        app.show_low_latency_monitoring(note(false));
+        assert_eq!(app.ui.status, format!("{silent} {alone}"));
+        noise(app.recorder.as_ref().unwrap());
+        app.watch_signal();
+        assert_eq!(app.ui.status, alone);
+        // The same for one recorded input, and for what was said about the last take once the devices open again.
+        app.ui.status = format!("In 3 is quiet {alone}");
+        (app.signal.quiet, app.signal.quiet_shown) = (vec![2], Some("In 3 is quiet".into()));
+        app.watch_signal();
+        assert_eq!(app.ui.status, alone);
+        app.ui.status = "Recorded 1 clip(s)".into();
+        app.say_silent_take(DEV, 48_000);
+        app.ui.status = format!("{} {alone}", app.ui.status);
+        app.signal_measured_anew();
+        assert_eq!(app.ui.status, alone);
+        // Something else said after it is not ours to wipe.
+        (app.ui.status, app.signal.shown) = (format!("{silent} Saved"), Some(silent.clone()));
+        app.watch_signal();
+        assert_eq!(app.ui.status, format!("{silent} Saved"));
+    }
+
+    /// So does what is said about an audio device: MIDI news still doesn't replace it, and a refused Play
+    /// still goes once the output runs again.
+    #[test]
+    fn what_is_said_about_a_device_holds_with_the_low_latency_note_after_it() {
+        let note = |direct| Some(super::LowLatency { direct, output: "Speakers".into(), input: DEV.into() });
+        let mut app = app();
+        app.say_audio_problem("the audio stopped".into(), false);
+        app.show_low_latency_monitoring(note(true));
+        assert!(app.ui.status != "the audio stopped" && app.shows_audio_problem(), "{}", app.ui.status);
+        app.refuse_lost_output("UFX", false);
+        app.show_low_latency_monitoring(note(false));
+        assert!(app.ui.status.starts_with("Cannot play") && app.shows_audio_problem(), "{}", app.ui.status);
+        app.settle_lost_refusal();
+        assert_eq!(app.ui.status, note(false).unwrap().note());
     }
 
     /// A long take plays from its file, so the session holds none of its samples. That says nothing about its signal, also
