@@ -2172,6 +2172,14 @@ impl Side {
         }
     }
 
+    /// Gives every open editor window its turn, however long that takes: what a plugin reports only
+    /// from its window's timer can't wait for a next call when its instance is about to go away.
+    pub(crate) fn service_every_window(&mut self) {
+        for e in self.editors.values_mut().filter(|e| e.is_open()) {
+            e.service_window();
+        }
+    }
+
     /// Services the editors; returns the parameter edits made in them since the last call. A plugin
     /// also reports values nobody turned, as when it loads or builds its window, and taken as edits
     /// those would replace the ones the session holds. So a report counts only from a window that has

@@ -283,8 +283,7 @@ impl SoundApp {
         // before anything is read, the editors included.
         let before = self.stored_plugin_states();
         // The new player makes its plugins from the stored states and parameters.
-        self.editor_poll_due = true;
-        self.apply_editor_edits();
+        self.apply_last_editor_edits();
         let polled = self.stored_plugin_states();
         self.capture_plugin_states();
         let captured = self.stored_plugin_states();
@@ -328,8 +327,7 @@ impl SoundApp {
         // state now keeps what the session last stored for it, and the user is told which. A state
         // that its new instance refuses is taken back, as in `reopen_player`.
         let before = self.stored_plugin_states();
-        self.editor_poll_due = true;
-        self.apply_editor_edits();
+        self.apply_last_editor_edits();
         let polled = self.stored_plugin_states();
         let unread = self.capture_plugin_states_checked();
         let captured = self.stored_plugin_states();

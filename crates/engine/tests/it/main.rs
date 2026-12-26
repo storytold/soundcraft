@@ -30,6 +30,7 @@ mod import_midi;
 mod long_renders;
 mod media_catalog;
 mod merge_to_stereo;
+mod midi_across_tempo;
 mod midi_offset;
 mod midi_performance;
 mod midi_quantize_in_clips;

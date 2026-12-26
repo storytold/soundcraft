@@ -2881,6 +2881,48 @@ fn an_audio_file_dropped_on_a_lane_lands_on_that_track_at_the_pointer() {
     assert_eq!(clips.iter().map(|c| c.start).collect::<Vec<_>>(), vec![land.at]);
 }
 
+/// Beside the question about unsaved work, a file still shows its ghost and lands where it is let go. One dragged away
+/// again leaves the question as it was.
+#[test]
+fn an_audio_file_dropped_beside_the_recovery_question_lands_at_the_pointer() {
+    use crate::edit_window::file_drop::landing;
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, super::Services::default());
+    app.leftovers = vec![soundcraft_engine::autosave::Leftover {
+        dir: std::env::temp_dir().join("no-such-autosave"),
+        name: "Song".into(),
+        origin: None,
+        saved: std::time::SystemTime::now(),
+        recording: false,
+    }];
+    let wav = drop_tone("beside-recovery.wav");
+    for _ in 0..4 {
+        drop_frame(&mut app, &ctx, None, &[], &[]);
+    }
+    let p = (0..900)
+        .rev()
+        .step_by(8)
+        .map(|y| egui::pos2(900.0, y as f32))
+        .find(|p| landing(&app, *p, false).is_some_and(|l| l.at > 48_000))
+        .expect("the timeline takes files");
+    let at = landing(&app, p, false).unwrap().at;
+    for _ in 0..3 {
+        drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
+    }
+    drop_frame(&mut app, &ctx, None, &[], &[]);
+    assert!(crate::framework::modal_open(&ctx), "the file went away: the question holds the keyboard again");
+    for _ in 0..3 {
+        drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
+    }
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&wav]);
+    assert!(app.take_dropped_files().is_empty(), "the Edit window took the file");
+    drop_settle(&mut app, &ctx);
+    let s = app.engine.session();
+    assert_eq!(s.tracks.iter().flat_map(|t| t.clips()).map(|c| c.start).collect::<Vec<_>>(), vec![at]);
+    assert_eq!(app.leftovers.len(), 1, "and the question stays");
+}
+
 /// Released below the last track, the file makes its own track and still lands at the pointer;
 /// released over a track that takes no audio, it is left to the shell as before.
 #[test]

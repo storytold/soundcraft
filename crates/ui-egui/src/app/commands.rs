@@ -315,8 +315,7 @@ impl SoundApp {
         } else {
             Default::default()
         };
-        self.editor_poll_due = true;
-        self.apply_editor_edits();
+        self.apply_last_editor_edits();
         let failed = self.capture_plugin_states_checked();
         self.keep_replaced_states(before);
         if self.engine.plugin_slots_moved(id, params).iter().any(|k| failed.contains(k)) {
@@ -373,8 +372,7 @@ impl SoundApp {
         // An edit made in a plugin's editor that the next poll would commit becomes the newest step, which is the one
         // Undo takes back: settle it before the slots are chosen, or they would be those of another step.
         if id == "edit.undo" {
-            self.editor_poll_due = true;
-            self.apply_editor_edits();
+            self.apply_last_editor_edits();
         }
         let slots = self.engine.plugin_slots_taken(id, params);
         let rewidens = matches!(id, "track.change_width" | "setup.main_format");
@@ -434,8 +432,7 @@ impl SoundApp {
             // saved and heard however the command was reached. An edit made in a plugin's editor
             // since the last poll is taken first, or a queued older value would be stored beside
             // the newer state.
-            self.editor_poll_due = true;
-            self.apply_editor_edits();
+            self.apply_last_editor_edits();
             unread = self.capture_plugin_states_checked();
         } else {
             self.store_taken_plugin_states(id, &params)?;
