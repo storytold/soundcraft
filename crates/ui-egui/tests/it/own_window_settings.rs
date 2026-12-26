@@ -251,6 +251,7 @@ fn undoing_something_else_keeps_what_was_picked() {
     assert!(song.app.engine.undo());
     song.run(15);
     assert!(song.modified(), "the plugin sounds different from the saved song");
+    assert_eq!(song.stored(), Some(state(NEW)), "not only in an autosave from before");
     assert!(song.brings_back(NEW));
     assert!(song.app.engine.can_redo(), "and Redo is still there");
 }
@@ -268,9 +269,11 @@ fn undo_after_the_window_closed_keeps_what_was_picked() {
     assert!(song.app.engine.undo());
     song.run(15);
     assert!(song.modified(), "the plugin sounds different from the saved song");
+    assert_eq!(song.stored(), Some(state(NEW)), "not only in an autosave from before");
     assert!(song.brings_back(NEW));
     assert!(song.app.engine.redo());
     song.run(15);
+    assert_eq!(song.stored(), Some(state(NEW)), "and after Redo");
     assert!(song.brings_back(NEW), "and after Redo");
 }
 
@@ -306,6 +309,7 @@ fn a_plugin_that_refused_after_an_undo_is_asked_again() {
     assert_eq!(song.stored(), Some(state(OLD)), "nothing to store so far");
     refuses.store(false, Ordering::Relaxed);
     song.run(15);
+    assert_eq!(song.stored(), Some(state(NEW)));
     assert!(song.brings_back(NEW));
 }
 
@@ -368,5 +372,56 @@ fn undo_of_a_width_change_brings_back_what_was_picked_before_it() {
             assert_eq!((song.live(), song.stored()), (Some(state(gain)), Some(state(gain))), "{id}, window closed: {closed}");
             assert!(song.brings_back(gain), "{id}, window closed: {closed}");
         }
+    }
+}
+
+/// A knob turned after the pick, then Undo of the knob and of the step before the pick: the plugin still has the pick.
+#[test]
+fn undo_past_a_knob_keeps_what_was_picked() {
+    let holds = |gain: f64, preset: f64| [gain, preset].into_iter().flat_map(f64::to_le_bytes).collect::<Vec<u8>>();
+    let mut song = Song::new("undo-knob");
+    song.command("track.rename", json!({"track": "Vox", "name": "Lead"}));
+    song.run(3);
+    *song.holds.lock().unwrap() = holds(OLD, 1.0);
+    song.run(15);
+    song.command("mix.insert_param", json!({"track": "Lead", "slot": "a", "param": "7", "value": 1.25}));
+    *song.holds.lock().unwrap() = holds(1.25, 1.0);
+    song.run(15);
+    song.command("edit.undo", json!({}));
+    *song.holds.lock().unwrap() = holds(OLD, 1.0);
+    song.command("edit.undo", json!({}));
+    song.run(15);
+    assert_eq!((song.stored(), song.modified()), (Some(holds(OLD, 1.0)), true));
+}
+
+/// Settings the plugin refuses at another width: it goes back to those it takes, also when its window stored the refused ones.
+#[test]
+fn a_width_change_goes_back_past_a_pick_the_plugin_refuses() {
+    let mut song = Song::new("pick-refused");
+    song.run(3);
+    *song.holds.lock().unwrap() = vec![0xff; 16];
+    song.run(15);
+    song.command("track.change_width", json!({"tracks": ["Vox"], "format": "mono"}));
+    song.run(3);
+    assert_eq!((song.live(), song.stored()), (Some(state(OLD)), Some(state(OLD))));
+}
+
+/// The same for a knob turned before the pick, once the window is closed: Undo and Redo move the knob, the pick stays.
+#[test]
+fn undo_of_an_earlier_knob_keeps_what_was_picked_after_the_window_closed() {
+    let holds = |gain: f64, preset: f64| [gain, preset].into_iter().flat_map(f64::to_le_bytes).collect::<Vec<u8>>();
+    let mut song = Song::new("undo-earlier-knob");
+    song.command("mix.insert_param", json!({"track": "Vox", "slot": "a", "param": "7", "value": 1.25}));
+    *song.holds.lock().unwrap() = holds(1.25, 0.0);
+    song.run(3);
+    *song.holds.lock().unwrap() = holds(1.25, 1.0);
+    song.run(15);
+    song.window.store(false, Ordering::Relaxed);
+    song.run(15);
+    for (id, gain) in [("edit.undo", OLD), ("edit.redo", 1.25)] {
+        song.command(id, json!({}));
+        *song.holds.lock().unwrap() = holds(gain, 1.0);
+        song.run(15);
+        assert_eq!((song.stored(), song.modified()), (Some(holds(gain, 1.0)), true), "{id}");
     }
 }
