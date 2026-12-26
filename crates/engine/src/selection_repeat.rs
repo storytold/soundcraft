@@ -1,5 +1,6 @@
 //! Immutable, bounded arrangement duplication. General clipboard editing is independent.
 
+use crate::clip_effects::STEP_ROW;
 use crate::edit::keep_cut_crossfades;
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
@@ -73,7 +74,7 @@ impl Budget {
 }
 
 fn metadata_suffix(key: &str, id: ClipId) -> Option<String> {
-    for family in ["clip_fx", "elastic"] {
+    for family in PREFIXED_FAMILIES {
         let prefix = format!("{family}.{}.", id.0);
         if let Some(suffix) = key.strip_prefix(&prefix) {
             return Some(format!("{family}.{{id}}.{suffix}"));
@@ -88,7 +89,7 @@ fn metadata_suffix(key: &str, id: ClipId) -> Option<String> {
 }
 
 /// The families of per-clip metadata whose keys are `<family>.<clip>.<setting>`.
-const PREFIXED_FAMILIES: [&str; 2] = ["clip_fx", "elastic"];
+const PREFIXED_FAMILIES: [&str; 3] = ["clip_fx", "elastic", "midi.step_row"];
 /// The families whose key is `<family>.<clip>`.
 const EXACT_FAMILIES: [&str; 6] = ["clip.bpm", "clip.len0", "clip.conformed_len", "clip.pitch", "clip_fx.bypass", "midi.step_swing"];
 
@@ -132,7 +133,7 @@ fn metadata_owner(key: &str) -> Option<u64> {
             return rest.parse().ok();
         }
     }
-    for prefix in ["clip_fx.", "elastic."] {
+    for prefix in ["clip_fx.", "elastic.", STEP_ROW] {
         if let Some(rest) = key.strip_prefix(prefix) {
             return rest.split_once('.').and_then(|(id, _)| id.parse().ok());
         }
@@ -257,8 +258,9 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
     }
     // Per-clip effect and elastic settings describe the whole clip, so a piece can't carry them. The
     // tempo of its audio is the same for every piece, and the lengths that Conform to Tempo recorded
-    // only count for a clip that is still that long. The swing of its steps counts from the bar.
-    let of_pieces = ["clip.bpm.", "clip.len0.", "clip.conformed_len.", "midi.step_swing."];
+    // only count for a clip that is still that long. The swing of its steps counts from the bar, and [`fragment`]
+    // says which pieces go without the step rows.
+    let of_pieces = ["clip.bpm.", "clip.len0.", "clip.conformed_len.", "midi.step_swing.", STEP_ROW];
     let whole_only = |key: &String| !of_pieces.iter().any(|c| key.starts_with(c));
     let keys = clip_value_keys(s, c.id).into_iter().map(|(key, _)| key).chain(clip_flag_keys(s, c.id));
     if keys.into_iter().any(whole_only) {
@@ -279,6 +281,7 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId, delay: 
     let mut out = c.clone();
     out.id = id;
     if range.start > out.start {
+        plan.cut.insert(id);
         crate::edit::trim_start(&mut out, range.start);
         out.fade_in = soundcraft_model::Fade::default();
     }
@@ -414,6 +417,8 @@ struct Plan {
     /// Each new clip identity, the clip it came from, and whether it is all of that clip (not a piece of it).
     mappings: Vec<(ClipId, ClipId, bool)>,
     removed: BTreeSet<ClipId>,
+    /// The identities of the pieces that start mid-clip: they have ordinary step rows.
+    cut: BTreeSet<ClipId>,
     values: Vec<(String, f64)>,
     flags: Vec<String>,
     performances: Vec<(u64, soundcraft_midi::Sequence)>,
@@ -824,6 +829,9 @@ fn map_metadata(s: &Session, plan: &mut Plan) -> Result<()> {
     let pieces: BTreeSet<u64> = plan.performances.iter().map(|(id, _)| *id).collect();
     for (old, new, whole) in &plan.mappings {
         for (key, value) in clip_value_keys(s, *old) {
+            if plan.cut.contains(new) && key.starts_with(STEP_ROW) {
+                continue;
+            }
             if let Some(template) = metadata_suffix(key, *old).filter(|t| *whole || !CONFORMED_LENGTHS.iter().any(|family| t.starts_with(family))) {
                 plan.values.push((template.replacen("{id}", &new.0.to_string(), 1), value));
             }
@@ -900,6 +908,7 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         tracks: Vec::new(),
         mappings: Vec::new(),
         removed: BTreeSet::new(),
+        cut: BTreeSet::new(),
         values: Vec::new(),
         flags: Vec::new(),
         performances: Vec::new(),
@@ -972,7 +981,9 @@ pub(crate) fn run(e: &mut Engine, p: &Value, kind: Kind) -> Result<Value> {
     // A removed clip's entries are found by their owner, one lookup per entry.
     let removed_entry =
         |key: &str| metadata_owner(key).is_some_and(|owner| plan.removed.contains(&ClipId(owner)) && metadata_suffix(key, ClipId(owner)).is_some());
-    s.edit.values.retain(|key, _| !removed_entry(key));
+    // A piece that keeps its clip's identity but not its start loses the step rows.
+    let cut_row = |key: &str| key.starts_with(STEP_ROW) && metadata_owner(key).is_some_and(|owner| plan.cut.contains(&ClipId(owner)));
+    s.edit.values.retain(|key, _| !removed_entry(key) && !cut_row(key));
     s.edit.flags.retain(|key| !removed_entry(key));
     s.midi_originals.retain(|id, _| !plan.removed.contains(&ClipId(*id)));
     s.edit.values.extend(plan.values);

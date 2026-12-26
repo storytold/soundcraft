@@ -970,3 +970,267 @@ fn swing_takes_the_pressure_of_a_note_along() {
     let back = 2 * SIXTEENTH - 1 - SIXTEENTH / 3;
     assert_eq!(ticks(&e), [(early, CtrlKind::PolyPressure(36)), (early + 20, CtrlKind::Cc(1)), (back, CtrlKind::PolyPressure(36))]);
 }
+
+const S: i64 = SIXTEENTH;
+
+fn row(e: &mut Engine, clip: u64, params: Value) -> Value {
+    let mut p = json!({"clip": clip, "pitch": 36});
+    p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+    e.execute("midi.step_row", &p).unwrap()
+}
+
+/// The row of `pitch` as `midi.step_grid` shows it.
+fn read_row(e: &mut Engine, clip: u64, pitch: u64) -> Value {
+    let grid = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+    grid["rows"].as_array().unwrap().iter().find(|r| r["pitch"] == pitch).cloned().unwrap_or_default()
+}
+
+fn cells(row: &Value) -> Vec<i64> {
+    row["steps"].as_array().unwrap().iter().map(|s| s["step"].as_i64().unwrap()).collect()
+}
+
+/// A one-bar clip whose row of pitch 36 is three sixteenths long with a hit on the first.
+fn three_step_row() -> (Engine, u64) {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 0, true);
+    row(&mut e, clip, json!({"length": 3}));
+    (e, clip)
+}
+
+fn every_third() -> Vec<i64> {
+    (0..6).map(|i| 3 * i * S).collect()
+}
+
+#[test]
+fn a_row_of_three_steps_repeats_to_the_end_of_the_clip() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 0, true);
+    set(&mut e, clip, 36, 7, true);
+    set(&mut e, clip, 38, 7, true);
+    let r = row(&mut e, clip, json!({"length": 3}));
+    assert_eq!(starts(&mut e, clip, 36), every_third());
+    assert_eq!(starts(&mut e, clip, 38), [7 * S], "another row is left alone");
+    assert_eq!((&r["length"], &r["step_size"]), (&json!(3), &json!("1/16")));
+    let read = read_row(&mut e, clip, 36);
+    assert_eq!((&read["length"], &read["step_size"], cells(&read)), (&json!(3), &json!("1/16"), vec![0]));
+}
+
+#[test]
+fn a_step_set_or_cleared_in_a_row_changes_in_every_repeat() {
+    let (mut e, clip) = three_step_row();
+    set(&mut e, clip, 36, 2, true);
+    let both: Vec<i64> = (0..16).filter(|s| s % 3 != 1).map(|s| s * S).collect();
+    assert_eq!(starts(&mut e, clip, 36), both);
+    set(&mut e, clip, 36, 0, false);
+    assert_eq!(starts(&mut e, clip, 36), (0..16).filter(|s| s % 3 == 2).map(|s| s * S).collect::<Vec<_>>());
+    assert!(e.execute("midi.step_set", &json!({"clip": clip, "pitch": 36, "step": 3, "on": true})).is_err(), "the row has three steps");
+}
+
+#[test]
+fn a_row_of_triplets_steps_by_a_third_of_an_eighth() {
+    let (mut e, clip) = fixture();
+    row(&mut e, clip, json!({"length": 3, "step_size": "1/8T"}));
+    set(&mut e, clip, 36, 1, true);
+    let third = TICKS_PER_QUARTER / 3;
+    let hits = starts(&mut e, clip, 36);
+    assert!(hits.len() > 1 && hits.iter().enumerate().all(|(i, t)| *t == third + i as i64 * 3 * third), "{hits:?}");
+    assert_eq!(read_row(&mut e, clip, 36)["step_size"], "1/8T");
+}
+
+#[test]
+fn a_new_step_width_keeps_the_pattern_by_step() {
+    let (mut e, clip) = three_step_row();
+    row(&mut e, clip, json!({"step_size": "1/8"}));
+    assert_eq!(starts(&mut e, clip, 36), [0, 6 * S, 12 * S]);
+    assert!(notes(&mut e, clip).iter().all(|n| n["length"] == 2 * S), "a note one step long stays one step long");
+}
+
+#[test]
+fn rows_repeat_from_the_bar_in_a_clip_that_starts_off_the_beat() {
+    // Half a bar after the line: step 0 of the clip is the ninth sixteenth of its bar, so cell 8 % 3.
+    let start = 48_000;
+    let (mut e, clip) = fixture_at(start, CLIP_LEN);
+    row(&mut e, clip, json!({"length": 3}));
+    set(&mut e, clip, 36, 0, true);
+    assert_eq!(starts(&mut e, clip, 36)[0], S, "the next repeat starts at the bar's tenth sixteenth");
+    assert_eq!(cells(&read_row(&mut e, clip, 36)), [0]);
+}
+
+#[test]
+fn notes_off_the_grid_are_not_repeated_or_moved() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 0, true);
+    let beside = 4 * S + 100;
+    e.execute("midi.note_add", &json!({"clip": clip, "pitch": 36, "start_ticks": beside, "length_ticks": 30})).unwrap();
+    row(&mut e, clip, json!({"length": 3}));
+    let mut expected = every_third();
+    expected.push(beside);
+    expected.sort_unstable();
+    assert_eq!(starts(&mut e, clip, 36), expected);
+}
+
+#[test]
+fn a_row_is_one_undo_step_and_reset_keeps_the_notes() {
+    let (mut e, clip) = fixture();
+    set(&mut e, clip, 36, 0, true);
+    row(&mut e, clip, json!({"length": 3}));
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(starts(&mut e, clip, 36), [0]);
+    assert!(read_row(&mut e, clip, 36)["length"].is_null());
+    e.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(starts(&mut e, clip, 36), every_third());
+    row(&mut e, clip, json!({"reset": true}));
+    assert!(read_row(&mut e, clip, 36)["length"].is_null());
+    assert_eq!(starts(&mut e, clip, 36), every_third());
+}
+
+#[test]
+fn a_row_survives_saving_and_loading() {
+    let (e, clip) = three_step_row();
+    let session: soundcraft_model::Session = serde_json::from_str(&serde_json::to_string(e.session()).unwrap()).unwrap();
+    let mut loaded = Engine::default();
+    *loaded.session_mut() = session;
+    assert_eq!(read_row(&mut loaded, clip, 36)["length"], 3);
+}
+
+fn clip_ids(e: &Engine) -> Vec<(u64, i64)> {
+    let mut ids: Vec<_> = e.session().tracks.iter().flat_map(|t| t.clips()).map(|c| (c.id.0, c.start)).collect();
+    ids.sort_by_key(|(_, start)| *start);
+    ids
+}
+
+#[test]
+fn whole_copies_keep_a_row_and_pieces_from_mid_clip_do_not() {
+    let (whole, first, last) =
+        (json!({"start": 0, "end": CLIP_LEN}), json!({"start": 0, "end": CLIP_LEN / 2}), json!({"start": CLIP_LEN / 2, "end": CLIP_LEN}));
+    for (how, params, range, rows) in [
+        ("edit.duplicate", json!({}), &whole, [true, true].as_slice()),
+        ("edit.duplicate", json!({}), &first, &[true, true]),
+        // The copy lands inside the clip: what is left behind it starts mid-clip.
+        ("edit.duplicate", json!({}), &json!({"start": 0, "end": CLIP_LEN / 4}), &[true, true, false]),
+        ("edit.duplicate", json!({}), &last, &[true, false]),
+        ("edit.repeat", json!({"count": 1}), &whole, &[true, true]),
+        ("edit.separate", json!({"at": CLIP_LEN / 2}), &whole, &[true, false]),
+        ("track.duplicate", json!({}), &whole, &[true, true]),
+    ] {
+        let (mut e, clip) = three_step_row();
+        e.execute("edit.select", &json!({"clips": [clip]})).unwrap();
+        e.execute("edit.select", range).unwrap();
+        e.execute(how, &params).unwrap_or_else(|err| panic!("{how} {range}: {err}"));
+        let mut kept = Vec::new();
+        for (id, _) in clip_ids(&e) {
+            kept.push(!read_row(&mut e, id, 36)["length"].is_null());
+        }
+        kept.sort_unstable();
+        let mut rows = rows.to_vec();
+        rows.sort_unstable();
+        assert_eq!(kept, rows, "{how} {range}");
+    }
+}
+
+#[test]
+fn a_pasted_piece_from_mid_clip_is_an_ordinary_row() {
+    for (from, kept) in [(0, true), (CLIP_LEN / 2, false)] {
+        let (mut e, clip) = three_step_row();
+        e.execute("edit.select", &json!({"clips": [clip]})).unwrap();
+        e.execute("edit.select", &json!({"start": from, "end": CLIP_LEN})).unwrap();
+        e.execute("edit.copy", &json!({})).unwrap();
+        e.execute("edit.select", &json!({"start": 2 * CLIP_LEN, "end": 2 * CLIP_LEN})).unwrap();
+        e.execute("edit.paste", &json!({})).unwrap();
+        let (pasted, _) = *clip_ids(&e).last().unwrap();
+        assert_ne!(pasted, clip);
+        assert_eq!(!read_row(&mut e, pasted, 36)["length"].is_null(), kept, "copied from {from}");
+    }
+}
+
+#[test]
+fn a_clip_trimmed_at_the_front_has_ordinary_rows_and_one_trimmed_at_the_end_keeps_them() {
+    for (params, kept) in [(json!({"start": CLIP_LEN / 4}), false), (json!({"end": CLIP_LEN / 2}), true)] {
+        let (mut e, clip) = three_step_row();
+        let mut p = params.clone();
+        p["clip"] = json!(clip);
+        e.execute("edit.trim_clip", &p).unwrap();
+        assert_eq!(!read_row(&mut e, clip, 36)["length"].is_null(), kept, "{params}");
+    }
+    for command in ["edit.trim_start_to_insertion", "edit.trim_to_selection"] {
+        let (mut e, clip) = three_step_row();
+        e.execute("edit.select", &json!({"clips": [clip]})).unwrap();
+        e.execute("edit.select", &json!({"start": CLIP_LEN / 4, "end": CLIP_LEN / 4 * 3})).unwrap();
+        e.execute(command, &json!({})).unwrap();
+        assert!(read_row(&mut e, clip, 36)["length"].is_null(), "{command}");
+    }
+}
+
+#[test]
+fn swing_moves_rows_of_sixteenths_and_leaves_triplets() {
+    let (mut e, clip) = three_step_row();
+    set(&mut e, clip, 36, 1, true);
+    e.execute("midi.step_row", &json!({"clip": clip, "pitch": 38, "length": 3, "step_size": "1/8T"})).unwrap();
+    set(&mut e, clip, 38, 1, true);
+    let (straight, triplets) = (starts(&mut e, clip, 36), starts(&mut e, clip, 38));
+    swing(&mut e, clip, 100);
+    assert_ne!(starts(&mut e, clip, 36), straight);
+    assert_eq!(starts(&mut e, clip, 38), triplets);
+    let swung = starts(&mut e, clip, 36);
+    set(&mut e, clip, 36, 1, false);
+    set(&mut e, clip, 36, 1, true);
+    assert_eq!(starts(&mut e, clip, 36), swung, "a step set later lands where the swing puts it");
+}
+
+#[test]
+fn fill_and_randomize_stay_within_the_rows_pattern() {
+    let (mut e, clip) = three_step_row();
+    e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 3, "rotation": 1})).unwrap();
+    assert_eq!(starts(&mut e, clip, 36), (0..5).map(|i| (3 * i + 1) * S).collect::<Vec<_>>());
+    for seed in 0..5 {
+        e.execute("midi.step_randomize", &json!({"clip": clip, "pitches": [36], "seed": seed})).unwrap();
+        let steps: Vec<(i64, Value)> = notes(&mut e, clip).iter().map(|n| (n["start"].as_i64().unwrap() / S, n["velocity"].clone())).collect();
+        for (step, velocity) in &steps {
+            let repeats = (step % 3..16).step_by(3);
+            assert!(repeats.into_iter().all(|r| steps.contains(&(r, velocity.clone()))), "seed {seed}: {steps:?}");
+        }
+    }
+}
+
+#[test]
+fn a_row_refuses_what_it_cannot_hold() {
+    let (mut e, clip) = three_step_row();
+    for bad in [
+        json!({}),
+        json!({"length": 0}),
+        json!({"length": 17}),
+        json!({"length": 2.5}),
+        json!({"step_size": "1/3"}),
+        json!({"step_size": "1/16TT"}),
+        json!({"reset": "yes"}),
+    ] {
+        let mut p = json!({"clip": clip, "pitch": 36});
+        p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert!(e.execute("midi.step_row", &p).is_err(), "{bad}");
+    }
+    assert_eq!(starts(&mut e, clip, 36), every_third());
+}
+
+#[test]
+fn a_damaged_row_setting_reads_as_an_ordinary_row() {
+    for (name, value) in [("length", 0.0), ("length", -3.0), ("length", 1e300), ("length", f64::NAN), ("size", 0.0), ("size", 7.0)] {
+        let (mut e, clip) = three_step_row();
+        e.session_mut().edit.values.insert(format!("midi.step_row.{clip}.36.{name}"), value);
+        assert!(read_row(&mut e, clip, 36)["length"].is_null(), "{name} {value}");
+        set(&mut e, clip, 36, 1, true);
+        assert_eq!(starts(&mut e, clip, 36).len(), 7, "{name} {value}: only the one step is set");
+    }
+}
+
+#[test]
+fn a_range_copied_to_another_playlist_keeps_a_row_only_from_the_clips_start() {
+    for (from, kept) in [(0, true), (CLIP_LEN / 2, false)] {
+        let (mut e, clip) = three_step_row();
+        let track = e.session().tracks.iter().find(|t| !t.clips().is_empty()).unwrap().id.0;
+        e.execute("edit.select", &json!({"clips": [clip]})).unwrap();
+        e.execute("edit.copy_to_new_playlist", &json!({"tracks": [track], "start": from, "end": CLIP_LEN})).unwrap();
+        let copy = e.session().all_clips().map(|c| c.id.0).find(|id| *id != clip).unwrap();
+        let prefix = format!("midi.step_row.{copy}.");
+        assert_eq!(e.session().edit.values.keys().any(|k| k.starts_with(&prefix)), kept, "copied from {from}");
+    }
+}

@@ -640,6 +640,9 @@ fn trim_performance(performances: &mut Performances, clip: &Clip, start: Samples
 
 /// [`trim_performance`] for clip `id` of the session, before the trim that cuts its start at `cut` is put in place.
 pub(crate) fn trim_kept_performance(s: &mut Session, id: ClipId, cut: Samples) {
+    if s.find_clip(id).is_some_and(|(_, c)| c.start != cut) {
+        crate::clip_effects::drop_step_rows(s, id);
+    }
     let Some((_, old)) = s.find_clip(id).filter(|_| s.midi_originals.contains_key(&id.0)) else { return };
     let old = old.clone();
     let mut performances = std::mem::take(&mut s.midi_originals);
@@ -708,8 +711,16 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
     s.midi_originals = performances;
     let count = pieces.len();
     share_tempo(s, &pieces);
-    crate::clip_effects::share(s, pieces);
+    share_with_pieces(s, pieces);
     count
+}
+
+/// Gives each new piece of a split the Clip Effects and swing of its clip. It starts mid-clip, so no step rows.
+fn share_with_pieces(s: &mut Session, pieces: Vec<(ClipId, ClipId)>) {
+    crate::clip_effects::share(s, pieces.iter().copied());
+    for (_, piece) in pieces {
+        crate::clip_effects::drop_step_rows(s, piece);
+    }
 }
 
 /// Gives each new piece, the second of a pair, the tempo that Conform to Tempo recorded for the clip it was cut from.
@@ -786,7 +797,7 @@ fn split_at_points(s: &mut Session, track: TrackId, points: &[Samples], skip: im
     pl.sort();
     s.midi_originals = performances;
     share_tempo(s, &pieces);
-    crate::clip_effects::share(s, pieces);
+    share_with_pieces(s, pieces);
     n_split
 }
 
@@ -1558,6 +1569,7 @@ pub fn trim_to(s: &mut Session, track: TrackId, range: Range) -> usize {
         return 0;
     };
     let mut n = 0;
+    let mut cut = Vec::new();
     for c in &mut pl.clips {
         // Locked clips keep their extent, like they don't move for nudge.
         if locked(c) {
@@ -1570,12 +1582,18 @@ pub fn trim_to(s: &mut Session, track: TrackId, range: Range) -> usize {
             trim_performance(&mut performances, c, i.start, tc);
             trim_start(c, i.start);
             rebase_midi_start(c, old, tc);
+            if c.start != old {
+                cut.push(c.id);
+            }
             c.trim_end_to(i.end);
             n += 1;
         }
     }
     pl.sort();
     s.midi_originals = performances;
+    for id in cut {
+        crate::clip_effects::drop_step_rows(s, id);
+    }
     n
 }
 
@@ -1589,6 +1607,7 @@ pub fn trim_start_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
         return 0;
     };
     let mut n = 0;
+    let mut cut = Vec::new();
     for c in &mut pl.clips {
         if locked(c) {
             continue;
@@ -1598,10 +1617,14 @@ pub fn trim_start_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
             trim_performance(&mut performances, c, at, tc);
             trim_start(c, at);
             rebase_midi_start(c, old, tc);
+            cut.push(c.id);
             n += 1;
         }
     }
     s.midi_originals = performances;
+    for id in cut {
+        crate::clip_effects::drop_step_rows(s, id);
+    }
     n
 }
 

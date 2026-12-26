@@ -1184,8 +1184,10 @@ fn copy_to_new_playlist(e: &mut Engine, p: &Value) -> Result<Value> {
         let clips = ops::copy_range(s, *t, r);
         let mut fresh = Vec::new();
         for mut c in clips {
-            c.id = crate::clip_effects::id_for_copy(s, c.id);
+            let old = c.id;
+            c.id = crate::clip_effects::id_for_copy(s, old);
             c.start += r.start;
+            crate::clip_effects::drop_step_rows_if_cut(s, old, c.start, c.id);
             fresh.push(c);
         }
         if let Some(tr) = s.track_mut(*t) {
