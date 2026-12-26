@@ -310,21 +310,29 @@ pub fn folder_found(path: impl AsRef<Path>) -> bool {
 /// A folder outside the automation read root is refused, and any other failure to list it, or to read one of its
 /// entries, is an error rather than a shorter list.
 pub(crate) fn folder_files(folder: &Path) -> Result<Vec<PathBuf>> {
+    Ok(folder_contents(folder)?.0)
+}
+
+/// [`folder_files`], and the folders directly in `folder`. Links are neither.
+pub(crate) fn folder_contents(folder: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     crate::file_access::check_read(folder).map_err(EngineError::Io)?;
     let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", folder.display()));
+    let (mut files, mut folders) = (Vec::new(), Vec::new());
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((files, folders)),
         Err(e) => return Err(err(e)),
     };
-    let mut files = Vec::new();
     for entry in entries {
         let entry = entry.map_err(err)?;
-        if entry.file_type().map_err(err)?.is_file() {
+        let kind = entry.file_type().map_err(err)?;
+        if kind.is_file() {
             files.push(entry.path());
+        } else if kind.is_dir() {
+            folders.push(entry.path());
         }
     }
-    Ok(files)
+    Ok((files, folders))
 }
 
 /// A search of folders for files: what it left out, and how many more entries it may look at.
@@ -2473,8 +2481,9 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool, given: &mut 
             }
         };
         let (name, new) = store().inspect_err(|_| {
-            // With the session's whole folder away, its files come back with it.
-            if crate::file_access::check_read(&dir).is_ok() && !dir.is_dir() {
+            // With the session's whole folder away, its files come back with it. The empty folder of a bare
+            // file name is the working folder, which is there.
+            if !dir.as_os_str().is_empty() && crate::file_access::check_read(&dir).is_ok() && !dir.is_dir() {
                 return;
             }
             // Its own file went away while the session was open, so for now only memory has this audio.

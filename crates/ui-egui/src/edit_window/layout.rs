@@ -108,6 +108,12 @@ pub struct EditLayout {
     /// The current swipe's movement per axis until either passes 6 points; it scrolls only along the larger.
     #[serde(skip)]
     pub(super) swipe: egui::Vec2,
+    /// The fingers on a touch screen that went down on the timeline.
+    #[serde(skip)]
+    pub(super) fingers: super::scroll::Fingers,
+    /// What was selected before the press on the timeline that goes on, and whether a pinch takes that press back.
+    #[serde(skip)]
+    pub(super) selected_before: Option<(Vec<serde_json::Value>, bool)>,
     /// This frame's marker lines, worked out once for the window and every lane.
     #[serde(skip)]
     pub(super) marker_lines: super::overlay::MarkerLines,
@@ -117,6 +123,7 @@ impl EditLayout {
     pub(crate) fn cancel_middle_pan(&mut self) {
         self.middle_pan = None;
         self.middle_pan_frame = false;
+        self.fingers.clear();
     }
 
     /// Drops the press once no button is held any more: a drag goes on while any button is down, also one pressed
