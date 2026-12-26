@@ -1074,15 +1074,23 @@ fn strips_beside(picked: Color32, base: Color32, ours: [Color32; 3]) -> [Color32
     steps.map(|c| rgb(c.map(|v| (v - back).clamp(0, 255) as u8)))
 }
 
-/// `surfaces` moved together, away from `ink`, until it reads on each of them, their tops lightened by `top` too, as
-/// far as it does on `panel`: on a mid-tone panel the step up to a strip would otherwise hide the numbers beside the
-/// fader.
-fn readable<const N: usize>(surfaces: [Color32; N], ink: Color32, panel: Color32, top: f32) -> [Color32; N] {
-    let goal = contrast_ratio(ink, panel).min(4.5);
+/// `surfaces` moved together, away from the first of `inks`, until each ink reads on all of them, their tops lightened
+/// by `top` too, as far as it does on `panel`: on a mid-tone panel the step up to a strip would otherwise hide the
+/// numbers beside the fader. Where one ink is dark and another light there may be no such place, and they move back
+/// toward the panel.
+fn readable<const N: usize>(surfaces: [Color32; N], inks: &[Color32], panel: Color32, top: f32) -> [Color32; N] {
+    let ink = inks[0];
     let away = if contrast_ratio(ink, Color32::BLACK) > contrast_ratio(ink, Color32::WHITE) { Color32::BLACK } else { Color32::WHITE };
-    let moved = |i: u8| surfaces.map(|c| c.lerp_to_gamma(away, f32::from(i) / 100.0));
-    let reads = |c: &Color32| [*c, crate::widgets::shade(*c, top)].iter().all(|bg| contrast_ratio(ink, *bg) >= goal);
-    (0..=60u8).map(moved).find(|surfaces| surfaces.iter().all(reads)).unwrap_or(surfaces)
+    let moved = |end: Color32, i: u8| surfaces.map(|c| c.lerp_to_gamma(end, f32::from(i) / 100.0));
+    let all_read = |surfaces: &[Color32; N]| surfaces.iter().all(|c| reads_as_on(panel, inks, *c, top));
+    let apart = (0..=60u8).map(|i| moved(away, i)).find(all_read);
+    apart.or_else(|| (0..=100u8).map(|i| moved(panel, i)).find(all_read)).unwrap_or([panel; N])
+}
+
+/// Whether each of `inks` reads on `surface`, its top lightened by `top` too, as far as it does on `panel`.
+fn reads_as_on(panel: Color32, inks: &[Color32], surface: Color32, top: f32) -> bool {
+    let faces = [surface, crate::widgets::shade(surface, top)];
+    inks.iter().all(|ink| faces.iter().all(|bg| contrast_ratio(*ink, *bg) >= contrast_ratio(*ink, panel).min(4.5)))
 }
 
 /// About how much lighter than its colour a button is behind the upper part of its text.
@@ -1106,14 +1114,14 @@ fn steps_for(text: Color32, surface: Color32) -> Tokens {
     if is_light_under(text, surface) { Tokens::LIGHT } else { Tokens::DARK }
 }
 
-/// A button's face beside the picked Panel colour of `t`: dim text reads on it, and it stands out from the panels and
+/// A button's face beside the picked Panel colour of `t`: dim and normal text read on it, and it stands out from the panels and
 /// the windows, as far as SoundCraft's own (`base`) does or 1.1 to 1. Where there is no room for that away from the
 /// text, as on a white panel, it moves toward it.
 fn button_beside(t: &Tokens, base: &Tokens) -> Color32 {
     let (ink, face) = (t.text_dim, beside(t.panel_bg, base.panel_bg, base.button));
-    let goal = contrast_ratio(ink, t.panel_bg).min(4.5);
+    let inks = [ink, t.text];
     let grounds = [(t.panel_bg, base.panel_bg), (t.panel_bg2, base.panel_bg2)];
-    let reads = |c: Color32| [c, crate::widgets::shade(c, KEY_TOP)].iter().all(|bg| contrast_ratio(ink, *bg) >= goal);
+    let reads = |c: Color32| reads_as_on(t.panel_bg, &inks, c, KEY_TOP);
     let shows = |c: Color32| grounds.iter().all(|(on, own)| contrast_ratio(c, *on) >= contrast_ratio(base.button, *own).min(1.1));
     let (away, toward) = if contrast_ratio(ink, Color32::BLACK) > contrast_ratio(ink, Color32::WHITE) {
         (Color32::BLACK, Color32::WHITE)
@@ -1121,7 +1129,7 @@ fn button_beside(t: &Tokens, base: &Tokens) -> Color32 {
         (Color32::WHITE, Color32::BLACK)
     };
     let moved = |end: Color32| (0..=60u8).map(move |i| face.lerp_to_gamma(end, f32::from(i) / 100.0));
-    moved(away).chain(moved(toward)).find(|c| reads(*c) && shows(*c)).unwrap_or_else(|| readable([face], ink, t.panel_bg, KEY_TOP)[0])
+    moved(away).chain(moved(toward)).find(|c| reads(*c) && shows(*c)).unwrap_or_else(|| readable([face], &inks, t.panel_bg, KEY_TOP)[0])
 }
 
 /// `theme` with buttons and text fields in a shade of a picked Panel colour. They are craft-theme tokens the
@@ -1136,8 +1144,8 @@ pub(crate) fn controls_follow_panel(mut theme: ThemeDef) -> ThemeDef {
         let base = steps_for(t.text, t.panel_bg);
         let step = |ours| beside(t.panel_bg, base.panel_bg, ours);
         let button = button_beside(&t, &base);
-        let [hover] = readable([step(base.button_hi)], t.text, t.panel_bg, KEY_TOP);
-        let [field] = readable([step(base.slot_bg)], t.text_dim, t.panel_bg, 0.0);
+        let [hover] = readable([step(base.button_hi)], &[t.text], t.panel_bg, KEY_TOP);
+        let [field] = readable([step(base.slot_bg)], &[t.text_dim, t.text], t.panel_bg, 0.0);
         for (token, color) in [
             (ColorToken::SurfaceControl, button),
             (ColorToken::StateHover, hover),
@@ -1161,8 +1169,9 @@ fn surfaces_follow_panel(t: &mut Tokens) {
     let step = |ours| beside(panel, base.panel_bg, ours);
 
     let [top, bottom] = base.slot_face;
-    [t.slot_face[0], t.slot_face[1], t.slot_empty, t.slot_well] = readable([top, bottom, base.slot_empty, base.slot_well].map(step), dim, panel, 0.0);
-    t.slot_bypassed = readable(base.slot_bypassed, text, panel, 0.0);
+    [t.slot_face[0], t.slot_face[1], t.slot_empty, t.slot_well] =
+        readable([top, bottom, base.slot_empty, base.slot_well].map(step), &[dim, text], panel, 0.0);
+    t.slot_bypassed = readable(base.slot_bypassed, &[text], panel, 0.0);
     t.slot_mark = legible(base.slot_mark, &[t.slot_face[0], t.slot_face[1], t.slot_empty], 3.0);
     t.muted_send = legible(base.mute, &t.slot_face, 4.5);
     // The automation mode is written on the button that picks it.
@@ -1171,6 +1180,9 @@ fn surfaces_follow_panel(t: &mut Tokens) {
         [base.auto_read, base.auto_write, base.auto_touch, base.auto_latch].map(|ink| legible(ink, &picker, 4.5));
     // Under the pointer the button is lighter.
     let hovered = [t.slot_face[0], t.slot_face[1]].map(|c| crate::widgets::shade(c, KEY_TOP));
+    // The timebase key's marks, the only place these two are drawn, are on the slot's face.
+    let key = [t.slot_face[0], t.slot_face[1], hovered[0], hovered[1]];
+    [t.readouts.samples, t.readouts.ticks] = [base.readouts.samples, base.readouts.ticks].map(|ink| legible(ink, &key, 3.0));
     let hovered = [hovered[0], hovered[1], t.button_hi];
     [t.auto_write_hover, t.auto_touch_hover, t.auto_latch_hover] =
         [base.auto_write_hover, base.auto_touch_hover, base.auto_latch_hover].map(|ink| legible(ink, &hovered, 4.5));
@@ -1181,7 +1193,7 @@ fn surfaces_follow_panel(t: &mut Tokens) {
     [t.ruler_bg, t.ruler_label_bg, t.ruler_tick] = [base.ruler_bg, base.ruler_label_bg, base.ruler_tick].map(step);
     // The tempo and meter rulers keep their colours, and the markers in the tracks share their ink.
     (t.tempo_ruler, t.meter_ruler, t.marker_text) = (base.tempo_ruler, base.meter_ruler, base.marker_text);
-    [t.marker_ruler] = readable([step(base.marker_ruler)], t.marker_text, panel, 0.0);
+    [t.marker_ruler] = readable([step(base.marker_ruler)], &[t.marker_text], panel, 0.0);
     t.ruler_text = legible(base.ruler_text, &[t.ruler_bg, t.ruler_label_bg], 4.5);
 
     [t.counter_bg, t.big_counter_bg, t.counter_border, t.counter_rule] =
@@ -1232,7 +1244,7 @@ fn resolve_palette(theme: &ThemeDef, mode: Mode) -> (Tokens, Vec<craft_theme::Co
     if t.panel_bg != table.panel_bg {
         let base = steps_for(t.text, t.panel_bg);
         let strips = strips_beside(t.panel_bg, base.panel_bg, [base.strip_bg, base.strip_selected, base.strip_section]);
-        [t.strip_bg, t.strip_selected, t.strip_section] = readable(strips, t.text_dim, t.panel_bg, crate::mix_window::BODY_SHADE);
+        [t.strip_bg, t.strip_selected, t.strip_section] = readable(strips, &[t.text_dim], t.panel_bg, crate::mix_window::BODY_SHADE);
         surfaces_follow_panel(&mut t);
     }
     if t.toolbar_bg != table.toolbar_bg {
@@ -1748,6 +1760,35 @@ mod tests {
                         let (ratio, goal) = (contrast_ratio(ink, on), contrast_ratio(t.text, on).min(4.5));
                         assert!(ratio >= goal, "{name} in {mode:?}, automation mode under the pointer: {ink:?} on {on:?} is {ratio:.2}");
                     }
+                }
+            }
+        }
+    }
+
+    /// Dark dim text and light normal text both read on a mid-tone panel, and neither may be lost on what is beside it.
+    #[test]
+    fn dark_and_light_text_both_read_on_controls_beside_a_mid_tone_panel() {
+        for mode in [Mode::Dark, Mode::Light] {
+            for (text, dim) in [(Color32::WHITE, Color32::BLACK), (Color32::BLACK, Color32::WHITE)] {
+                let picks = [(ColorToken::SurfacePanel, rgb([117; 3])), (ColorToken::TextNormal, text), (ColorToken::TextMuted, dim)];
+                let (t, _) = picked(mode, &picks);
+                for (what, ink, on) in control_pairs(&t).into_iter().filter(|(_, ink, _)| [text, dim].contains(ink)) {
+                    let (ratio, goal) = (contrast_ratio(ink, on), contrast_ratio(ink, t.panel_bg).min(4.5));
+                    assert!(ratio >= goal, "{mode:?}, {what}: {ink:?} on {on:?} is {ratio:.2}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_timebase_keys_marks_show_on_a_panel_of_their_own_colour() {
+        for mode in [Mode::Dark, Mode::Light] {
+            for panel in [Tokens::DARK.readouts.samples, Tokens::DARK.readouts.ticks, Tokens::LIGHT.readouts.samples, Tokens::LIGHT.readouts.ticks] {
+                let picks = [(ColorToken::SurfacePanel, panel), (ColorToken::TextNormal, Color32::BLACK), (ColorToken::TextMuted, Color32::BLACK)];
+                let (t, _) = picked(mode, &picks);
+                for (mark, on) in [t.readouts.samples, t.readouts.ticks].into_iter().flat_map(|mark| t.slot_face.map(|on| (mark, on))) {
+                    let ratio = contrast_ratio(mark, on);
+                    assert!(ratio >= 3.0, "{panel:?} in {mode:?}: {mark:?} on {on:?} is {ratio:.2}");
                 }
             }
         }
