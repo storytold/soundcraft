@@ -254,7 +254,14 @@ pub fn session_copy_preview(e: &Engine) -> serde_json::Value {
         }
         let Some(audio) = s.pool.get(src.id) else {
             missing += 1;
-            note(&mut issues, || format!("Missing audio source {}", src.id.0));
+            note(&mut issues, || {
+                // The source path would need to be made absolute in another folder.
+                if Path::new(&src.path).is_relative() && s.folder.as_ref().is_some_and(|base| base.to_str().is_none()) {
+                    format!("Missing audio source {}: its file path is not valid Unicode", src.id.0)
+                } else {
+                    format!("Missing audio source {}", src.id.0)
+                }
+            });
             continue;
         };
         let buffer = &audio.buffer;
