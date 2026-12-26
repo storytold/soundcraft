@@ -40,6 +40,10 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
         if ui.button(crate::localization::text("Bypass")).clicked() {
             run_pick(app, ui, "mix.insert_bypass", json!({"track": id.0, "slot": slot}));
         }
+        let active = app.engine.session().track(id).and_then(|t| t.mixer.inserts.get(slot)).and_then(Option::as_ref).is_none_or(|i| i.active);
+        if ui.button(crate::localization::text(if active { "Make Inactive" } else { "Make Active" })).clicked() {
+            run_pick(app, ui, "mix.insert_active", json!({"track": id.0, "slot": slot}));
+        }
         if ui.button(crate::localization::text("no insert")).clicked() {
             run_pick(app, ui, "mix.insert_remove", json!({"track": id.0, "slot": slot}));
         }

@@ -138,6 +138,15 @@ pub fn specs() -> Vec<CommandSpec> {
             insert_bypass
         ),
         cmd!(
+            "mix.insert_active",
+            "Make Insert Active or Inactive",
+            [],
+            None,
+            "{track?, slot, value?: bool (absent: the other state)}. An inactive plugin keeps its place, settings and automation, but isn't run and adds no latency. Its bypass state is kept beside it",
+            has_selection,
+            insert_active
+        ),
+        cmd!(
             "mix.insert_param",
             "Set Plugin Parameter",
             [],
@@ -1737,6 +1746,21 @@ fn bypass_plan(s: &Session, tracks: &[TrackId], slots: &[usize], value: Option<b
 /// Bypass the plugins in `slots` on `tracks` as one change: `value` sets them all alike, and no
 /// `value` flips each on its own, so a chain of mixed states swaps them. Empty slots are skipped.
 /// Linked group partners follow, and every plugin changes once (see the body).
+fn insert_active(e: &mut Engine, p: &Value) -> Result<Value> {
+    let cmd = "mix.insert_active";
+    let track = *tracks_required(e, cmd, p)?.first().ok_or_else(|| bad(cmd, "no track"))?;
+    let slot = slot_of(p, "slot", INSERT_SLOTS).ok_or_else(|| slot_error(cmd, INSERT_SLOTS))?;
+    let value = match p.get("value") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(bad(cmd, "`value` must be true or false")),
+    };
+    let ins = e.session_mut().track_mut(track).and_then(|t| t.mixer.inserts.get_mut(slot)).and_then(Option::as_mut);
+    let ins = ins.ok_or_else(|| bad(cmd, "empty slot"))?;
+    ins.active = value.unwrap_or(!ins.active);
+    Ok(json!({"track": track, "slot": slot, "active": ins.active}))
+}
+
 fn insert_bypass(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = bypass_tracks(e, p)?;
     let slots = bypass_slots(p)?;

@@ -445,3 +445,54 @@ fn a_drag_across_the_instrument_sections_copy_of_an_insert_reaches_it() {
     assert_eq!(bypassed(&h, 0), Some(true), "the pressed slot is bypassed");
     assert_eq!(bypassed(&h, 5), Some(true), "and the drag set F alike through its other copy");
 }
+
+/// Issue 1981: on macOS, Cmd+Ctrl-click makes a plugin inactive, and a second one active again.
+#[test]
+fn cmd_ctrl_click_on_macos_makes_a_plugin_inactive_and_active_again() {
+    const CMD_CTRL: Modifiers = Modifiers { ctrl: true, mac_cmd: true, command: true, alt: false, shift: false };
+    let mut h = harness(&[0, 1], &[0], &[1]);
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    let active = |h: &Harness<SoundApp>| {
+        let tracks = &h.state().engine.session().tracks;
+        [&tracks[0].mixer.inserts[0], &tracks[0].mixer.inserts[1], &tracks[1].mixer.inserts[0]].map(|i| i.as_ref().unwrap().active)
+    };
+    let value = |h: &Harness<SoundApp>, slot: &str| h.get_by_label(slot).accesskit_node().value().unwrap_or_default();
+    let steps = undo_steps(&h);
+    click(&mut h, "Insert B for One", CMD_CTRL);
+    assert_eq!(active(&h), [true, false, true], "only the clicked plugin");
+    assert_eq!(states(&h, 0)[..2], [Some(false), Some(true)], "and it is not bypassed or let go of the bypass");
+    assert_eq!(undo_steps(&h), steps + 1);
+    assert!(value(&h, "Insert B for One").contains("inactive"), "{}", value(&h, "Insert B for One"));
+    assert!(h.state().ui.status.contains("inactive"), "{}", h.state().ui.status);
+    // The keys that count are the ones held at the press.
+    let pos = at(&h, "Insert B for One");
+    press(&mut h, pos, CMD_CTRL);
+    h.run_steps(1);
+    release(&mut h, pos, Modifiers::NONE);
+    h.run_steps(3);
+    assert_eq!(active(&h), [true; 3]);
+    assert!(value(&h, "Insert B for One").contains("bypassed"));
+    // Cmd-click alone still bypasses.
+    click(&mut h, "Insert A for One", CMD);
+    assert_eq!((active(&h), states(&h, 0)[0]), ([true; 3], Some(true)));
+    // From the keyboard, on the focused slot.
+    h.get_by_label("Insert A for One").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(CMD_CTRL, Key::Enter);
+    h.run_steps(3);
+    assert_eq!(active(&h), [false, true, true]);
+}
+
+/// Where there is no such key, the slot's menu has it.
+#[test]
+fn the_slots_menu_makes_a_plugin_inactive_and_active_again() {
+    let mut h = harness(&[0], &[], &[]);
+    let active = |h: &Harness<SoundApp>| h.state().engine.session().tracks[0].mixer.inserts[0].as_ref().unwrap().active;
+    for (item, after) in [("Make Inactive", false), ("Make Active", true)] {
+        h.get_by_label("Insert A for One").click_secondary();
+        h.run_steps(3);
+        h.get_by_label(item).click();
+        h.run_steps(3);
+        assert_eq!(active(&h), after, "{item}");
+    }
+}

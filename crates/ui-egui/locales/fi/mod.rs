@@ -613,6 +613,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Machine Track Arming" => "Koneraitojen viritys",
         "Machine Track Arming Profiles..." => "Koneraitojen viritysprofiilit...",
         "Main Counter" => "Päälaskuri",
+        "Make Active" => "Tee aktiiviseksi",
         "Make Inactive" => "Tee passiiviseksi",
         "Marker Controls" => "Merkkien ohjaimet",
         "Marker Displays" => "Merkkinäkymät",
