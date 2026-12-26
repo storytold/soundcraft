@@ -859,6 +859,10 @@ pub(crate) fn place_movie(e: &mut Engine, path: &str, movie: PreparedMovie, at: 
         file.keep();
         placed
     });
+    // Said like a missing soundtrack, so that it reaches who doesn't read the result.
+    if let Some(warning) = audio.as_ref().ok().and_then(|a| a["warning"].as_str()) {
+        e.message(warning);
+    }
     let info = match (movie.picture, &audio) {
         (Ok(info), _) => info,
         (Err(verr), Ok(a)) => {
