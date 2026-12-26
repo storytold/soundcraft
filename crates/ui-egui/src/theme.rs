@@ -5,7 +5,7 @@ use craft_theme::{
     TextSize, ThemeDef, ThemeId, Variants,
 };
 use egui::class::HasClasses;
-use egui::widget_style::{StyleArgs, TextEditStyle, WidgetState};
+use egui::widget_style::{ButtonStyle, CheckboxStyle, StyleArgs, TextEditStyle, WidgetState};
 use egui::{Color32, FontFamily, FontId};
 use soundcraft_model::EditMode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -134,6 +134,10 @@ pub struct Tokens {
     pub mode_on: Color32,
     pub mode_on_text: Color32,
     pub mode_off_text: Color32,
+    /// The Play key while playing and the mark on it, and the Record key while recording.
+    pub play_on: Color32,
+    pub play_on_mark: Color32,
+    pub record_on: Color32,
     pub button: Color32,
     pub button_hi: Color32,
     pub button_border: Color32,
@@ -146,6 +150,10 @@ pub struct Tokens {
     pub tempo_ruler: Color32,
     pub meter_ruler: Color32,
     pub marker_ruler: Color32,
+    /// The small readouts and the clip gain fader (see [`ReadoutColours`]).
+    pub readouts: ReadoutColours,
+    /// The rulers' own colours: the tempo flags, the tempo graph and the chords row (see [`RulerColours`]).
+    pub rulers: RulerColours,
     pub playlist_bg: Color32,
     pub playlist_alt: Color32,
     pub grid_line: Color32,
@@ -171,6 +179,10 @@ pub struct Tokens {
     pub auto_write: Color32,
     pub auto_touch: Color32,
     pub auto_latch: Color32,
+    /// Write, Touch and Latch while the pointer is on their selector, whose face is lighter then.
+    pub auto_write_hover: Color32,
+    pub auto_touch_hover: Color32,
+    pub auto_latch_hover: Color32,
     pub meter_green: Color32,
     pub meter_yellow: Color32,
     pub meter_red: Color32,
@@ -255,6 +267,78 @@ pub struct Tokens {
     /// EQ 7-Band's bands, low to high: a band's circle and area on the graph and its knobs are one colour. `text_on`
     /// gives the text on them.
     pub eq_bands: [Color32; 7],
+}
+
+/// The colours of the small readouts beside a track and of the clip gain fader, which are dark in both modes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReadoutColours {
+    /// A track header's volume and pan readout: its edge, ground and text, the line between its rows and a row
+    /// under the pointer or with the keyboard focus.
+    pub edge: Color32,
+    pub ground: Color32,
+    pub text: Color32,
+    pub rule: Color32,
+    pub hover: Color32,
+    /// A send's small level icon: its ground and the part the level fills.
+    pub level: Color32,
+    pub level_fill: Color32,
+    /// The marks of a track's timebase: ticks and samples.
+    pub ticks: Color32,
+    pub samples: Color32,
+    /// The clip gain fader: its panel and edge, the mark at 0 dB, and its cap and edge.
+    pub fader_panel: Color32,
+    pub fader_panel_edge: Color32,
+    pub fader_zero: Color32,
+    pub fader_cap: Color32,
+    pub fader_cap_edge: Color32,
+}
+
+impl ReadoutColours {
+    pub const DARK: ReadoutColours = ReadoutColours {
+        edge: Color32::from_gray(15),
+        ground: Color32::BLACK,
+        text: Color32::from_rgb(104, 220, 120),
+        rule: Color32::from_gray(35),
+        hover: Color32::from_gray(38),
+        level: Color32::from_rgb(36, 38, 8),
+        level_fill: Color32::from_rgb(51, 49, 11),
+        ticks: Color32::from_rgb(86, 172, 103),
+        samples: Color32::from_rgb(100, 184, 249),
+        fader_panel: Color32::from_rgb(38, 38, 40),
+        fader_panel_edge: Color32::from_rgb(10, 10, 10),
+        fader_zero: Color32::from_rgb(150, 150, 150),
+        fader_cap: Color32::from_rgb(210, 210, 210),
+        fader_cap_edge: Color32::from_rgb(20, 20, 20),
+    };
+
+    /// The same as Dark: they are dark in both modes.
+    pub const LIGHT: ReadoutColours = Self::DARK;
+}
+
+/// The colours of the rulers that keep a look of their own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RulerColours {
+    /// The flag at each tempo change on the tempo ruler.
+    pub tempo_flag: Color32,
+    /// The tempo graph's ground, its line and points, and the tempos at its top and bottom.
+    pub tempo_graph: Color32,
+    pub tempo_graph_line: Color32,
+    pub tempo_graph_text: Color32,
+    /// The chords row's ground.
+    pub chords: Color32,
+}
+
+impl RulerColours {
+    pub const DARK: RulerColours = RulerColours {
+        tempo_flag: Color32::from_rgb(220, 60, 50),
+        tempo_graph: Color32::from_rgb(24, 40, 32),
+        tempo_graph_line: Color32::from_rgb(140, 230, 160),
+        tempo_graph_text: Color32::from_rgb(120, 160, 130),
+        chords: Color32::from_rgb(40, 56, 60),
+    };
+
+    /// The same as Dark: these rows are dark in both modes.
+    pub const LIGHT: RulerColours = Self::DARK;
 }
 
 /// The colours of CleanQ's editor. Its graph and cards keep a look of their own, so they have their
@@ -449,6 +533,9 @@ impl Tokens {
         mode_on: Color32::from_rgb(92, 196, 108),
         mode_on_text: Color32::from_rgb(10, 30, 12),
         mode_off_text: Color32::from_rgb(98, 196, 112),
+        play_on: Color32::from_rgb(40, 90, 50),
+        play_on_mark: Color32::from_rgb(120, 255, 140),
+        record_on: Color32::from_rgb(110, 30, 30),
         button: Color32::from_rgb(58, 58, 60),
         button_hi: Color32::from_rgb(78, 78, 80),
         button_border: Color32::from_rgb(20, 20, 20),
@@ -461,6 +548,8 @@ impl Tokens {
         tempo_ruler: Color32::from_rgb(46, 116, 78),
         meter_ruler: Color32::from_rgb(44, 108, 140),
         marker_ruler: Color32::from_rgb(46, 46, 48),
+        readouts: ReadoutColours::DARK,
+        rulers: RulerColours::DARK,
         playlist_bg: Color32::from_rgb(36, 36, 37),
         playlist_alt: Color32::from_rgb(40, 40, 41),
         grid_line: Color32::from_rgb(52, 52, 54),
@@ -479,6 +568,9 @@ impl Tokens {
         auto_write: Color32::from_rgb(255, 150, 138),
         auto_touch: Color32::from_rgb(230, 170, 50),
         auto_latch: Color32::from_rgb(190, 160, 242),
+        auto_write_hover: Color32::from_rgb(255, 172, 162),
+        auto_touch_hover: Color32::from_rgb(240, 188, 84),
+        auto_latch_hover: Color32::from_rgb(206, 182, 248),
         meter_green: Color32::from_rgb(60, 200, 80),
         meter_yellow: Color32::from_rgb(230, 210, 60),
         meter_red: Color32::from_rgb(230, 50, 40),
@@ -562,6 +654,9 @@ impl Tokens {
         mode_on: Color32::from_rgb(48, 128, 64),
         mode_on_text: Color32::from_rgb(255, 255, 255),
         mode_off_text: Color32::from_rgb(20, 84, 34),
+        play_on: Color32::from_rgb(40, 90, 50),
+        play_on_mark: Color32::from_rgb(120, 255, 140),
+        record_on: Color32::from_rgb(110, 30, 30),
         button: Color32::from_rgb(214, 216, 220),
         button_hi: Color32::from_rgb(200, 203, 208),
         button_border: Color32::from_rgb(108, 111, 117),
@@ -574,6 +669,8 @@ impl Tokens {
         tempo_ruler: Color32::from_rgb(92, 156, 112),
         meter_ruler: Color32::from_rgb(80, 144, 172),
         marker_ruler: Color32::from_rgb(186, 189, 194),
+        readouts: ReadoutColours::LIGHT,
+        rulers: RulerColours::LIGHT,
         playlist_bg: Color32::from_rgb(210, 212, 216),
         playlist_alt: Color32::from_rgb(202, 204, 208),
         grid_line: Color32::from_rgb(188, 191, 196),
@@ -592,6 +689,9 @@ impl Tokens {
         auto_write: Color32::from_rgb(160, 30, 26),
         auto_touch: Color32::from_rgb(116, 72, 0),
         auto_latch: Color32::from_rgb(98, 62, 150),
+        auto_write_hover: Color32::from_rgb(160, 30, 26),
+        auto_touch_hover: Color32::from_rgb(116, 72, 0),
+        auto_latch_hover: Color32::from_rgb(98, 62, 150),
         meter_green: Color32::from_rgb(36, 160, 58),
         meter_yellow: Color32::from_rgb(190, 162, 20),
         meter_red: Color32::from_rgb(195, 42, 35),
@@ -992,7 +1092,6 @@ pub fn mono(size: f32) -> FontId {
 pub fn apply(ctx: &egui::Context, light: bool) {
     LIGHT_THEME.store(light, Ordering::Relaxed);
     let v = visuals(&Tokens::current(), light);
-    let focus = if light { egui::Visuals::light() } else { egui::Visuals::dark() }.selection.stroke;
     // Keep receiving native OS appearance changes even when our palette is manual. On macOS,
     // pinning egui's theme also pins the window appearance and hides later OS changes.
     ctx.set_theme(egui::ThemePreference::System);
@@ -1004,7 +1103,9 @@ pub fn apply(ctx: &egui::Context, light: bool) {
         s.spacing.button_padding = egui::vec2(6.0, 2.0);
         s.interaction.tooltip_delay = 0.4;
     });
-    ctx.replace_widget_theme::<TextEditStyle>(FieldStyle { focus });
+    ctx.replace_widget_theme::<TextEditStyle>(FieldStyle { focus: focus_edge(light) });
+    ctx.replace_widget_theme::<CheckboxStyle>(BoxStyle);
+    ctx.replace_widget_theme::<ButtonStyle>(ValueStyle);
 }
 
 /// egui's visuals in the colours of `t`.
@@ -1036,8 +1137,75 @@ pub(crate) fn builtin_visuals(mode: Mode) -> egui::Visuals {
     visuals(&builtin_tokens(mode), mode == Mode::Light)
 }
 
-/// egui's own text field style, but for the outline of the focused field. egui draws that in the colour of text on
-/// the selection fill, which reads on the accent and is lost on a panel.
+/// The outline of a control at rest, and a slider's rail: the panel mixed toward the text just far enough to stand
+/// out (3:1) from the panels and from the control's own fill. Taken from the visuals in force, so it also fits a
+/// window that keeps SoundCraft's own colours. When custom colours leave the text too close to the panels, it mixes
+/// toward the gray that stands out most instead: black or white, or one in between where some panels are light and
+/// others dark.
+pub(crate) fn control_edge(v: &egui::Visuals) -> Color32 {
+    const TARGET: f32 = 3.0;
+    let apart = |c: Color32| [v.panel_fill, v.window_fill, v.extreme_bg_color].into_iter().map(|bg| contrast_ratio(c, bg)).fold(f32::MAX, f32::min);
+    // See-through text shows the panel behind it.
+    let mut ink = composite(v.widgets.inactive.fg_stroke.color, v.panel_fill);
+    if apart(ink) < TARGET {
+        ink = (0..=255).step_by(3).map(Color32::from_gray).max_by(|a, b| apart(*a).total_cmp(&apart(*b))).unwrap_or(ink);
+    }
+    // Halve toward the least mix that reaches the target. `hi` always does, if `ink` can.
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..8 {
+        let mid = (lo + hi) / 2.0;
+        if apart(v.panel_fill.lerp_to_gamma(ink, mid)) >= TARGET { hi = mid } else { lo = mid }
+    }
+    v.panel_fill.lerp_to_gamma(ink, hi)
+}
+
+/// The outline of the text field or colour swatch that has the keyboard: egui's own colour, but wider than the
+/// outline at rest, which it would hardly differ from in Light.
+pub(crate) fn focus_edge(light: bool) -> egui::Stroke {
+    let own = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
+    egui::Stroke::new(2.0, own.selection.stroke.color)
+}
+
+/// egui's own tick box style, with an outline where egui draws none.
+struct BoxStyle;
+
+impl egui::theme::StyleProvider<CheckboxStyle> for BoxStyle {
+    fn style(&mut self, args: &StyleArgs<'_>) -> CheckboxStyle {
+        let mut style: CheckboxStyle = egui::theme::DefaultStyle.style(args);
+        if style.checkbox_frame.stroke.width == 0.0 {
+            style.checkbox_frame.fill = args.style.visuals.extreme_bg_color;
+            style.checkbox_frame.stroke = egui::Stroke::new(1.0, control_edge(&args.style.visuals));
+        }
+        style
+    }
+}
+
+/// Marks a number box or a drop-down list, which egui styles as a button; see [`crate::widgets::value_box`].
+pub(crate) const VALUE_BOX: egui::class::ClassName = egui::class::ClassName::from_static("soundcraft::value_box");
+
+/// egui's own button style, with an outline around a [`VALUE_BOX`]: at rest, where egui draws none, and while its list
+/// is open, where egui's is faint.
+struct ValueStyle;
+
+impl egui::theme::StyleProvider<ButtonStyle> for ValueStyle {
+    fn style(&mut self, args: &StyleArgs<'_>) -> ButtonStyle {
+        let mut style: ButtonStyle = egui::theme::DefaultStyle.style(args);
+        if !args.classes.has_class(&VALUE_BOX) {
+            return style;
+        }
+        let edge = egui::Stroke::new(1.0, control_edge(&args.style.visuals));
+        let frame = &mut style.atom_layout.frame;
+        if frame.stroke.width == 0.0 {
+            *frame = frame.apply_stroke_and_expansion_without_layout_shift(edge, 0.0);
+        } else if args.classes.has_class(&egui::ComboBox::CLASS_OPEN) {
+            frame.stroke.color = edge.color;
+        }
+        style
+    }
+}
+
+/// egui's own text field style, but for its outline. egui draws none at rest, and draws the focused field's in the
+/// colour of text on the selection fill, which reads on the accent and is lost on a panel.
 struct FieldStyle {
     focus: egui::Stroke,
 }
@@ -1045,8 +1213,15 @@ struct FieldStyle {
 impl egui::theme::StyleProvider<TextEditStyle> for FieldStyle {
     fn style(&mut self, args: &StyleArgs<'_>) -> TextEditStyle {
         let mut style: TextEditStyle = egui::theme::DefaultStyle.style(args);
-        if args.state == WidgetState::Active && !args.classes.has_class(&egui::TextEdit::CLASS_READ_ONLY) {
-            style.atom_layout.frame.stroke = self.focus;
+        if args.classes.has_class(&egui::TextEdit::CLASS_READ_ONLY) {
+            return style;
+        }
+        let frame = &mut style.atom_layout.frame;
+        if args.state == WidgetState::Active {
+            *frame = frame.apply_stroke_and_expansion_without_layout_shift(self.focus, 0.0);
+        } else if frame.stroke.width == 0.0 {
+            let edge = egui::Stroke::new(1.0, control_edge(&args.style.visuals));
+            *frame = frame.apply_stroke_and_expansion_without_layout_shift(edge, 0.0);
         }
         style
     }
@@ -1675,11 +1850,17 @@ mod tests {
                 ("dimmed text on a selector", t.text_dim, slot),
                 ("an active counter key", t.mode_on_text, t.mode_on),
                 ("an idle counter key", t.mode_off_text, t.counter_off),
+                ("a track's readout", t.readouts.text, t.readouts.ground),
+                ("a track's readout under the pointer", t.readouts.text, t.readouts.hover),
                 ("the tempo ruler", t.marker_text, t.tempo_ruler),
+                ("the tempo graph", t.rulers.tempo_graph_text, t.rulers.tempo_graph),
                 ("the meter ruler", t.marker_text, t.meter_ruler),
             ];
             for mode in [t.auto_read, t.auto_write, t.auto_touch, t.auto_latch] {
                 pairs.extend([("an automation mode in Edit", mode, slot), ("an automation mode in Mix", mode, t.button)]);
+            }
+            for mode in [t.auto_read, t.auto_write_hover, t.auto_touch_hover, t.auto_latch_hover] {
+                pairs.push(("an automation mode under the pointer", mode, t.button_hi));
             }
             for lit in [t.solo, t.mute, t.input, t.accent] {
                 pairs.push(("a lit key", t.text_on(lit), lit));
@@ -1773,5 +1954,98 @@ mod tests {
             }
         }
         apply(&egui::Context::default(), false);
+    }
+
+    /// Tick boxes, radio buttons, text fields, sliders, number boxes and drop-down lists, in both looks.
+    #[test]
+    fn a_controls_edge_stands_out_from_the_panels() {
+        type Add = fn(&mut egui::Ui);
+        let controls: [(&str, Add); 7] = [
+            ("tick box", |ui| {
+                ui.checkbox(&mut false, "Hide");
+            }),
+            ("radio button", |ui| {
+                crate::widgets::radio(ui, false, "Fill");
+            }),
+            ("text field", |ui| {
+                ui.text_edit_singleline(&mut String::new());
+            }),
+            ("slider rail", |ui| {
+                crate::widgets::add_slider(ui, egui::Slider::new(&mut 0.5, 0.0..=1.0).show_value(false));
+            }),
+            ("number box", |ui| {
+                ui.add(crate::widgets::value_box(egui::DragValue::new(&mut 4)));
+            }),
+            ("drop-down list", |ui| {
+                crate::widgets::value_box(egui::ComboBox::from_id_salt("list")).show_ui(ui, |_| {});
+            }),
+            ("open drop-down list", |ui| {
+                let list = crate::widgets::value_box(egui::ComboBox::from_id_salt("list"));
+                list.with_class(egui::ComboBox::CLASS_OPEN).show_ui(ui, |_| {});
+            }),
+        ];
+        let _palette = lock_test_palette();
+        for light in [false, true] {
+            for (name, add) in controls {
+                // The first visible shape is the box, the field or the rail: its line, or its fill when it has none.
+                let edge = painted(light, add).iter().find_map(|s| {
+                    let (stroke, fill) = match s {
+                        egui::Shape::Rect(r) => (r.stroke, r.fill),
+                        egui::Shape::Circle(c) => (c.stroke, c.fill),
+                        _ => return None,
+                    };
+                    Some(if stroke.width > 0.0 { stroke.color } else { fill }).filter(|c| c.a() > 0)
+                });
+                let edge = edge.expect(name);
+                let t = Tokens::current();
+                for behind in [t.panel_bg, t.panel_bg2] {
+                    let ratio = contrast_ratio(edge, behind);
+                    assert!(ratio >= 3.0, "{name}, light {light}: {edge:?} on {behind:?} is {ratio:.2}");
+                }
+            }
+        }
+        apply(&egui::Context::default(), false);
+    }
+
+    #[test]
+    fn a_controls_edge_stands_out_with_custom_colours() {
+        let grays = || (0..=255).step_by(15).map(Color32::from_gray);
+        for (panel, text) in grays().flat_map(|panel| grays().map(move |text| (panel, text))) {
+            let t = Tokens { panel_bg: panel, panel_bg2: panel, slot_bg: panel, text, ..Tokens::DARK };
+            let edge = control_edge(&visuals(&t, false));
+            assert!(contrast_ratio(edge, panel) >= 3.0, "{edge:?} on {panel:?} with {text:?} text");
+        }
+    }
+
+    /// Panels, windows and fields each have a colour of their own to pick, so one can be light and another dark: then
+    /// neither black nor white shows on all of them, but a gray in between does.
+    #[test]
+    fn a_controls_edge_stands_out_on_light_and_dark_panels_at_once() {
+        let grays = || (0..=255).step_by(15).map(Color32::from_gray);
+        let worst = |c: Color32, on: [Color32; 3]| on.into_iter().map(|bg| contrast_ratio(c, bg)).fold(f32::MAX, f32::min);
+        let mut between = 0;
+        for on in grays().flat_map(|a| grays().flat_map(move |b| [Color32::BLACK, Color32::from_gray(60), Color32::WHITE].map(|c| [a, b, c]))) {
+            let [panel_bg, panel_bg2, slot_bg] = on;
+            if !grays().any(|c| worst(c, on) >= 3.0) {
+                continue;
+            }
+            between += usize::from(worst(Color32::BLACK, on).max(worst(Color32::WHITE, on)) < 3.0);
+            let edge = control_edge(&visuals(&Tokens { panel_bg, panel_bg2, slot_bg, ..Tokens::DARK }, false));
+            assert!(worst(edge, on) >= 3.0, "{edge:?} on {on:?}");
+        }
+        assert!(between > 0);
+    }
+
+    #[test]
+    fn a_controls_edge_stands_out_with_see_through_text() {
+        for (panel, ink) in [(255, 255), (255, 0), (205, 0), (0, 255), (44, 255)] {
+            let panel = Color32::from_gray(panel);
+            for alpha in (0..=255).step_by(15) {
+                let text = Color32::from_rgba_unmultiplied(ink, ink, ink, alpha);
+                let t = Tokens { panel_bg: panel, panel_bg2: panel, slot_bg: panel, text, ..Tokens::DARK };
+                let edge = composite(control_edge(&visuals(&t, false)), panel);
+                assert!(contrast_ratio(edge, panel) >= 3.0, "{edge:?} on {panel:?} with {text:?} text");
+            }
+        }
     }
 }
