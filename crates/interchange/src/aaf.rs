@@ -42,7 +42,7 @@
 //! file length measured once on open and no read past it. Its mob walk is bounded by the
 //! directory cap. The locator rules above apply to both readers, as both resolve through
 //! `locator_path` and the caller's [`MediaResolver`].
-use crate::{ImportClip, ImportError, ImportTrack, Media, Plan, Rational, TimecodeRate};
+use crate::{ImportClip, ImportError, ImportTrack, LevelPoint, Media, Plan, Rational, TimecodeRate, level};
 use craft_aaf::aaf::linked_audio::{AudioFileDescriptor, DescriptorFieldError, DescriptorKind, DescriptorProperty};
 use craft_aaf::aaf::properties::{Properties, Property, PropertyError};
 use craft_aaf::aaf::turnover;
@@ -134,11 +134,6 @@ const LINEAR_INTERPOLATION: [u8; 16] = [0xa4, 0x85, 0x6c, 0x5b, 0xde, 0x0e, 0xd3
 /// What comes before an indirect value that is a Rational: the little-endian mark and the
 /// Rational type (03010100-0000-0000-060e-2b3401040101). Two 32-bit integers follow.
 const INDIRECT_RATIONAL: [u8; 17] = [0x4c, 0x00, 0x01, 0x01, 0x03, 0, 0, 0, 0, 0x06, 0x0e, 0x2b, 0x34, 0x01, 0x04, 0x01, 0x01];
-/// A gain line's range in dB (`clip.gain_point`); the floor stands for silence.
-const LINE_DB: (f32, f32) = (-144.0, 36.0);
-/// A point of a level envelope is left out when the line between its neighbours passes within
-/// this many dB of it. Logic Pro writes a ramp as a step every few milliseconds.
-const THIN_DB: f32 = 0.1;
 
 /// The Mono Audio Gain operation (9d2ea894-0968-11d3-8a38-0050040ef7d2), as a weak reference
 /// names it.
@@ -614,7 +609,7 @@ enum EditLevel {
     /// Nothing: the edit plays at its source's level.
     Source,
     /// A level envelope: (position in the edit, in its units; gain).
-    Envelope(Vec<(i64, f64)>),
+    Envelope(Vec<(Q, f64)>),
     /// A level this reader does not carry.
     LeftOut,
 }
@@ -624,9 +619,12 @@ enum EditLevel {
 struct Levels {
     /// Edits whose envelope became a gain line.
     lines: usize,
-    /// Their control points as read, and as kept.
+    /// Their control points as read, and the points of the lines.
     read: usize,
-    kept: usize,
+    set: usize,
+    /// Edits whose line is only close to the envelope, and those whose envelope moves too much for one.
+    coarse: usize,
+    too_detailed: usize,
     /// Edits with a point above the gain line's range.
     limited: usize,
     /// Edits with a level that is not carried.
@@ -634,8 +632,9 @@ struct Levels {
 }
 
 impl Levels {
-    /// The gain line of an edit from its level, with positions as times at edit rate `rr`.
-    fn line(&mut self, level: EditLevel, rr: Q) -> Result<Vec<crate::LevelPoint>> {
+    /// The gain line of an edit in `track` from its level. The edit begins at `start` on the timeline, in units of edit
+    /// rate `rr`, and plays a recording at `hz`.
+    fn line(&mut self, level: EditLevel, track: &str, start: i64, rr: Q, hz: u32) -> Result<Vec<LevelPoint>> {
         let points = match level {
             EditLevel::Source => return Ok(Vec::new()),
             EditLevel::LeftOut => {
@@ -644,27 +643,52 @@ impl Levels {
             }
             EditLevel::Envelope(points) => points,
         };
-        let (floor, ceiling) = LINE_DB;
-        let db: Vec<(i64, f32)> = points.iter().map(|&(at, gain)| (at, if gain > 0.0 { (20.0 * gain.log10()) as f32 } else { floor })).collect();
-        self.limited += usize::from(db.iter().any(|(_, db)| *db > ceiling));
-        let db: Vec<(i64, f32)> = db.into_iter().map(|(at, db)| (at, db.clamp(floor, ceiling))).collect();
-        let kept = thin(&db, THIN_DB);
+        // Each point is rounded where it lies on the timeline, as the ends of the edit are, so that none falls off the clip.
+        let sample = |at: Q| Q::int(start).add(at)?.div(rr).and_then(|at| crate::samples(at.n, at.d, hz));
+        let begins = sample(Q::int(0))?;
+        let mut line: Vec<(i64, f64)> = Vec::with_capacity(points.len());
+        for &(at, gain) in &points {
+            let at = sample(at)? - begins;
+            if line.last().is_some_and(|(before, _)| at < *before) {
+                return Err(fail(format!("Level envelope in {track}: control points are out of order")));
+            }
+            line.push((at, gain));
+        }
+        let Some(drawn) = level::draw(line.iter().copied(), true, &mut 0) else {
+            self.too_detailed += 1;
+            return Ok(Vec::new());
+        };
         self.lines += 1;
         self.read += points.len();
-        self.kept += kept.len();
-        kept.into_iter().map(|(at, db)| Ok(crate::LevelPoint { at: Q::int(at).div(rr)?.plan()?, db })).collect()
+        self.set += drawn.line.len();
+        self.coarse += usize::from(drawn.coarse);
+        self.limited += usize::from(points.iter().any(|(_, gain)| *gain > 1.0 && level::decibels(*gain).1));
+        let point = |(at, db): (i64, f64)| Ok(LevelPoint { at: Q::new(i128::from(at), i128::from(hz))?.plan()?, db: db as f32 });
+        drawn.line.into_iter().map(point).collect()
     }
 
     fn notes(&self, warnings: &mut Vec<String>) {
         if self.lines > 0 {
             warnings.push(format!(
-                "Level envelopes became clip gain lines on {} edit(s) (Logic Pro writes volume automation this way): {} control points, {} kept, each of the others within {THIN_DB} dB of the line.",
-                self.lines, self.read, self.kept
+                "Level envelopes became clip gain lines on {} edit(s) (Logic Pro writes volume automation this way): {} control points read, {} set.",
+                self.lines, self.read, self.set
+            ));
+        }
+        if self.coarse > 0 {
+            warnings.push(format!(
+                "Very detailed level envelopes are simplified, to within about {} dB, on {} edit(s).",
+                level::COARSE_DB,
+                self.coarse
+            ));
+        }
+        if self.too_detailed > 0 {
+            warnings.push(format!(
+                "Level envelopes that move too much for a clip gain line are not transferred: {} edit(s) play at their source level.",
+                self.too_detailed
             ));
         }
         if self.limited > 0 {
-            let (_, ceiling) = LINE_DB;
-            warnings.push(format!("Levels above the gain line's range (+{ceiling} dB) were limited to it on {} edit(s).", self.limited));
+            warnings.push(format!("Levels above the gain line's range (+{} dB) were limited to it on {} edit(s).", level::MAX_DB, self.limited));
         }
         if self.left_out > 0 {
             warnings.push(format!(
@@ -673,39 +697,6 @@ impl Levels {
             ));
         }
     }
-}
-
-/// `points` (position, dB), in order, without those the line between the kept ones passes within
-/// `tolerance` dB of. Of points at one position the last stays: a gain line has one level at a
-/// position.
-fn thin(points: &[(i64, f32)], tolerance: f32) -> Vec<(i64, f32)> {
-    let mut line: Vec<(i64, f32)> = Vec::with_capacity(points.len());
-    for &point in points {
-        if line.last().is_some_and(|last| last.0 == point.0) {
-            line.pop();
-        }
-        line.push(point);
-    }
-    let Some(end) = line.len().checked_sub(1) else { return line };
-    let mut keep = vec![false; line.len()];
-    let mut spans = vec![(0, end)];
-    while let Some((a, b)) = spans.pop() {
-        let (Some(&(xa, ya)), Some(&(xb, yb))) = (line.get(a), line.get(b)) else { continue };
-        for at in [a, b] {
-            if let Some(k) = keep.get_mut(at) {
-                *k = true;
-            }
-        }
-        // The point of the span farthest from the line between its ends, if beyond the tolerance.
-        let off = |&(x, y): &(i64, f32)| (y - (ya + (yb - ya) * ((x - xa) as f64 / (xb - xa) as f64) as f32)).abs();
-        let inner = line.get(a + 1..b).unwrap_or_default().iter().enumerate();
-        let worst = inner.map(|(i, p)| (off(p), a + 1 + i)).fold((tolerance, None), |w, (d, i)| if d > w.0 { (d, Some(i)) } else { w });
-        if let (_, Some(i)) = worst {
-            spans.push((a, i));
-            spans.push((i, b));
-        }
-    }
-    line.into_iter().zip(keep).filter_map(|(p, k)| k.then_some(p)).collect()
 }
 
 fn weak_key(obj: &Obj, pid: u16) -> Option<&[u8]> {
@@ -944,12 +935,12 @@ impl<F: Read + Seek> Builder<'_, F> {
 
     /// The control points of a level envelope over an edit `length` long: where in the edit (in
     /// its own units) and the gain there.
-    fn envelope(&mut self, parameter: &Obj, length: i64, track: &str) -> Result<Vec<(i64, f64)>> {
+    fn envelope(&mut self, parameter: &Obj, length: i64, track: &str) -> Result<Vec<(Q, f64)>> {
         if weak_key(parameter, PID_VARYING_INTERPOLATION) != Some(LINEAR_INTERPOLATION.as_slice()) {
             return Err(fail(format!("Unsupported level envelope in {track}: only linear interpolation is read")));
         }
         let bad = |what: &str| fail(format!("Level envelope in {track}: {what}"));
-        let mut points: Vec<(i64, f64)> = Vec::new();
+        let mut points = Vec::new();
         for point in self.store.vector(parameter, PID_VARYING_POINTS, "control points", true)? {
             // Time runs from 0 at the start of the edit to 1 at its end.
             let time = point.rational(PID_CONTROL_TIME, "control point Time")?;
@@ -957,10 +948,6 @@ impl<F: Read + Seek> Builder<'_, F> {
                 return Err(bad("a control point lies outside its edit"));
             }
             let at = time.n.checked_mul(i128::from(length)).ok_or_else(|| bad("time overflow")).and_then(|n| Q::new(n, time.d))?;
-            let at = i64::try_from(at.round_half_even()).map_err(|_| bad("time overflow"))?;
-            if points.last().is_some_and(|(before, _)| at < *before) {
-                return Err(bad("control points are out of order"));
-            }
             let value = point.data(PID_CONTROL_VALUE).and_then(|d| d.strip_prefix(INDIRECT_RATIONAL.as_slice()));
             let value: [u8; 8] = value.and_then(|d| d.try_into().ok()).ok_or_else(|| bad("a control point's value is not a rational"))?;
             let [a, b, c, d, e, f, g, h] = value;
@@ -1089,8 +1076,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
         missing: Vec::new(),
         warnings: vec![
             "AAF subset: plugins, routing, automation and metadata are not transferred.".into(),
-            "Clip gain, fades, transitions, selectors, nested sequences and embedded media are unsupported; encountered editorial structures fail."
-                .into(),
+            "Fades, transitions, selectors, nested sequences and embedded media are unsupported; encountered editorial structures fail.".into(),
         ],
     };
     let mut plan_tracks = Vec::new();
@@ -1172,8 +1158,8 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
                 cursor = cursor.checked_add(len).ok_or_else(|| fail("length overflow"))?;
                 continue;
             }
-            let level = levels.line(level, rr)?;
             let source = b.sources.iter().find(|s| s.key == sid).ok_or_else(|| fail("source missing"))?;
+            let level = levels.line(level, &name, cursor, rr, source.sample_rate)?;
             if !formats.contains(&source.channels) {
                 formats.push(source.channels);
             }
@@ -1550,18 +1536,31 @@ mod tests {
         assert!(wav_info(std::io::Cursor::new(b"RIFX\0\0\0\0WAVE".to_vec())).is_err());
     }
 
+    /// The line of an edit that begins at `start` and has these points (position in it, gain): samples and decibels.
+    fn line(start: i64, rate: i64, hz: u32, points: &[((i128, i128), f64)]) -> Vec<(i64, f32)> {
+        let points = points.iter().map(|&((n, d), gain)| (Q::new(n, d).unwrap(), gain)).collect();
+        let line = Levels::default().line(EditLevel::Envelope(points), "Door", start, Q::int(rate), hz).unwrap();
+        line.iter().map(|p| (p.at.samples(hz).unwrap(), p.db)).collect()
+    }
+
     #[test]
-    fn thinning_keeps_the_points_that_shape_the_line() {
-        // A straight ramp in steps, a corner, a level stretch.
-        let mut points: Vec<(i64, f32)> = (0..=50).map(|i| (i * 192, -0.5 * i as f32)).collect();
-        points.extend((51..=100).map(|i| (i * 192, -25.0)));
-        assert_eq!(thin(&points, 0.1), [(0, 0.0), (9600, -25.0), (19200, -25.0)]);
-        // A dip smaller than the tolerance goes; one larger stays.
-        assert_eq!(thin(&[(0, 0.0), (10, -0.05), (20, 0.0)], 0.1), [(0, 0.0), (20, 0.0)]);
-        assert_eq!(thin(&[(0, 0.0), (10, -0.5), (20, 0.0)], 0.1), [(0, 0.0), (10, -0.5), (20, 0.0)]);
-        // Of two points at one position the later one stays.
-        assert_eq!(thin(&[(0, 0.0), (10, -6.0), (10, -12.0), (20, -12.0)], 0.1), [(0, 0.0), (10, -12.0), (20, -12.0)]);
-        assert_eq!(thin(&[(5, -3.0)], 0.1), [(5, -3.0)]);
-        assert_eq!(thin(&[], 0.1), []);
+    fn a_level_lands_on_the_samples_of_its_clip() {
+        // A clip from frame 1 to frame 2 is a sample shorter at this rate than one from frame 0: 1838 to 3675.
+        assert_eq!(line(1, 24, 44_100, &[((0, 1), 1.0), ((1, 1), 0.5)]).last().unwrap().0, 1837);
+        // Half a frame into the edit is where it says, not at a frame.
+        let step = line(0, 24, 48_000, &[((0, 1), 1.0), ((1, 2), 1.0), ((1, 2), 0.5), ((24, 1), 0.5)]);
+        assert!(step.iter().any(|p| p.0 == 1000 && p.1 < -6.0) && step.iter().any(|p| p.0 == 999 && p.1 == 0.0), "{step:?}");
+        // Points closer together than the recording's samples.
+        let dense = line(0, 96_000, 48_000, &[((0, 1), 0.5), ((1, 1), 1.0), ((2, 1), 0.5), ((96, 1), 0.5)]);
+        assert!(dense.is_sorted_by(|a, b| a.0 < b.0) && dense.last().unwrap().0 == 48, "{dense:?}");
+    }
+
+    #[test]
+    fn a_level_that_moves_too_much_for_a_gain_line_is_left_out_and_said() {
+        let points = (0..10_000).map(|i| (Q::int(i * 48), if i % 2 == 0 { 0.25 } else { 4.0 })).collect();
+        let (mut levels, mut notes) = (Levels::default(), Vec::new());
+        assert!(levels.line(EditLevel::Envelope(points), "Door", 0, Q::int(48_000), 48_000).unwrap().is_empty());
+        levels.notes(&mut notes);
+        assert!(matches!(notes.as_slice(), [n] if n.contains("not transferred: 1 edit(s)")), "{notes:?}");
     }
 }

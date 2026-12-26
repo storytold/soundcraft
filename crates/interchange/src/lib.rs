@@ -26,14 +26,16 @@ impl Rational {
         if self.0 < 0 || self.1 <= 0 {
             return Err(invalid("negative time or invalid denominator"));
         }
-        let n = i128::from(self.0) * i128::from(hz);
-        let d = i128::from(self.1);
-        let v = (n + d / 2) / d;
-        if v > i128::from(MAX_POSITION) {
-            return Err(invalid("time exceeds SoundCraft limit"));
-        }
-        i64::try_from(v).map_err(|_| invalid("time overflow"))
+        samples(self.0.into(), self.1.into(), hz)
     }
+}
+/// The sample nearest to `n / d` seconds. Neither is negative, and `d` is not zero.
+fn samples(n: i128, d: i128, hz: u32) -> Result<i64> {
+    let v = n.checked_mul(hz.into()).and_then(|n| n.checked_add(d / 2)).and_then(|n| n.checked_div(d)).ok_or_else(|| invalid("time overflow"))?;
+    if v > i128::from(MAX_POSITION) {
+        return Err(invalid("time exceeds SoundCraft limit"));
+    }
+    i64::try_from(v).map_err(|_| invalid("time overflow"))
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -255,7 +257,7 @@ fn gain_line(clip: &mut Clip, level: &[LevelPoint], hz: u32) -> Result<()> {
     let mut line: Vec<(i64, f32)> = Vec::with_capacity(level.len());
     for point in level {
         let at = point.at.samples(hz)?;
-        if !(-144.0..=36.0).contains(&point.db) || at > clip.length || line.last().is_some_and(|(before, _)| at <= *before) {
+        if !(level::MIN_DB..=level::MAX_DB).contains(&point.db.into()) || at > clip.length || line.last().is_some_and(|(before, _)| at <= *before) {
             return Err(invalid("clip level outside the gain line's range, off the clip or out of order"));
         }
         line.push((at, point.db));

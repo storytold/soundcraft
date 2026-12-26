@@ -376,8 +376,8 @@ fn the_level_envelopes_of_a_logic_pro_export_become_clip_gain_lines() {
     let f = LogicFolder::new();
     let preview = f.preview().unwrap();
     let warnings: Vec<_> = preview["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
-    // Three edits a side have an envelope with points: 2, 3 and 101 of them, of which 2, 2 and 4 are kept.
-    let note = "Level envelopes became clip gain lines on 6 edit(s) (Logic Pro writes volume automation this way): 212 control points, 16 kept";
+    // Three edits a side have an envelope with points: 2, 3 and 101 of them.
+    let note = "Level envelopes became clip gain lines on 6 edit(s) (Logic Pro writes volume automation this way): 212 control points read, ";
     assert!(warnings.iter().any(|w| w.starts_with(note)), "{warnings:?}");
     assert!(!warnings.iter().any(|w| w.contains("not transferred: ") && w.contains("edit(s)")), "{warnings:?}");
 
@@ -388,16 +388,19 @@ fn the_level_envelopes_of_a_logic_pro_export_become_clip_gain_lines() {
         let [plain, sloped, level, ramp] = track.clips() else { panic!("four edits") };
         // An envelope without points is no level.
         assert!(plain.gain_db == 0.0 && plain.gain_env.is_empty());
-        // Three quarters of the source's level at the start of the edit, a quarter at its end.
-        let [(0, start), (24000, end)] = sloped.gain_env.as_slice() else { panic!("{:?}", sloped.gain_env) };
-        assert!(sloped.gain_db == 0.0 && close(*start, -2.499) && close(*end, -12.041), "{:?}", sloped.gain_env);
+        // Three quarters of the source's level at the start of the edit, a quarter at its end, and half of it halfway:
+        // the envelope is straight in amplitude, which is no straight line in decibels.
+        for (at, gain) in [(0, 0.75_f32), (12000, 0.5), (24000, 0.25)] {
+            let (got, want) = (sloped.env_db_at(at), 20.0 * gain.log10());
+            assert!(sloped.gain_db == 0.0 && (got - want).abs() < 0.25, "at {at}: {got}, not {want}");
+        }
         // One level throughout is the clip's gain, with no line to draw.
         assert!(close(level.gain_db, -6.021) && level.gain_env.is_empty(), "{} {:?}", level.gain_db, level.gain_env);
-        // A ramp written as a hundred steps is the four points that shape it; twice the source's level is +6 dB.
-        let [(0, a), (9600, b), (19008, c), (19200, d)] = ramp.gain_env.as_slice() else { panic!("{:?}", ramp.gain_env) };
+        // Of a ramp written as fifty steps and as many at one level only the ends are left. It ends at twice the source's level.
+        let [(0, a), (9600, b), (19008, c), .., (19200, d)] = ramp.gain_env.as_slice() else { panic!("{:?}", ramp.gain_env) };
         assert!(close(*a, 0.0) && close(*b, -24.0) && close(*c, -24.0) && close(*d, 6.021), "{:?}", ramp.gain_env);
         // Between the kept points the line is where the steps were.
-        assert!(close(ramp.env_db_at(4800), -12.0), "{}", ramp.env_db_at(4800));
+        assert!((ramp.env_db_at(4800) + 12.0).abs() < 0.1, "{}", ramp.env_db_at(4800));
     }
 }
 
@@ -428,7 +431,7 @@ fn the_gain_lines_of_a_logic_pro_export_are_counted_for_the_edits_that_play() {
     std::fs::remove_file(f.dir.join("Synthetic door.R.wav")).unwrap();
     let preview = f.preview().unwrap();
     let warnings: Vec<_> = preview["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
-    let note = "Level envelopes became clip gain lines on 3 edit(s) (Logic Pro writes volume automation this way): 106 control points, 8 kept";
+    let note = "Level envelopes became clip gain lines on 3 edit(s) (Logic Pro writes volume automation this way): 106 control points read, ";
     assert!(warnings.iter().any(|w| w.starts_with(note)), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.starts_with("Missing media: ") && w.ends_with("; 4 edit(s) skipped")), "{warnings:?}");
 }
