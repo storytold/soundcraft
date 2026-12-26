@@ -7625,3 +7625,36 @@ fn a_monitored_input_leaves_its_aux_automation_with_the_played_tracks() {
         assert_eq!(falls_at(true), falls_at(false), "{way}, another aux returns onto the bus: {returned}");
     }
 }
+
+/// What an instrument played its last sample from goes back with the parts: it isn't freed where the engine runs.
+#[test]
+fn a_replaced_sample_goes_back_with_the_parts() {
+    use soundcraft_model::{Insert, SourceId};
+    let mut s = Session::default();
+    for id in [1, 2] {
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 480]] };
+        s.pool.insert(SourceId(id), Arc::new(SourceAudio::new(audio)));
+    }
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let mut mix = MixEngine::new(48_000.0, 512);
+    mix.set_external_instances(true);
+    let mut maker = PartsMaker::default();
+    let mut old = None;
+    for sample in [Some(1), Some(2), None, Some(1)] {
+        let mut instrument = Insert::new("sampler");
+        instrument.sample = sample.map(SourceId);
+        s.track_mut(t).unwrap().instrument = Some(instrument);
+        let (parts, now) = maker.parts(&s, 48_000.0, 512, &[], &[]).unwrap();
+        maker = now;
+        assert!(mix.offer(parts).is_none());
+        mix.ensure_synced(&s);
+        let gone = |old: &Option<std::sync::Weak<dyn SampleSource>>| old.as_ref().is_some_and(|o| o.upgrade().is_none());
+        assert!(!gone(&old), "{sample:?}: the last one was freed by the engine");
+        let mut back = offers();
+        mix.take_offered(&mut back);
+        drop(back);
+        assert!(old.is_none() || gone(&old), "{sample:?}: the last one is freed with the parts");
+        old = mix.strips.get(&t).unwrap().sample_source.as_ref().map(Arc::downgrade);
+        assert_eq!(old.is_some(), sample.is_some());
+    }
+}
