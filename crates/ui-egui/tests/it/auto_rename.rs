@@ -15,14 +15,15 @@ fn auto_rename_dialog() -> (Harness<'static, SoundApp>, TrackId, ClipId) {
     app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
     menus::invoke_menu(&mut app, "clip.auto_rename", "");
     assert_eq!(app.dialogs.open_name(), Some("auto_rename"));
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(3);
     (h, track, clip)
 }
@@ -31,10 +32,16 @@ fn sfx() -> StripNames {
     StripNames { name: "SFX".into(), number: 23, zeros: 1, suffix: ".Reel1".into() }
 }
 
-/// Puts `names` in the open Auto Rename dialog, as typing them would.
+/// Puts `names` in the open Auto Rename dialog's fields on the dialog host, as typing them would.
 fn type_names(h: &mut Harness<'_, SoundApp>, names: StripNames) {
-    let Some(Dialog::AutoRename { names: open, .. }) = &mut h.state_mut().dialogs.open else { panic!("Auto Rename is not open") };
-    *open = names;
+    let open = h.state().framework_dialogs.open_dialogs();
+    let id = open.iter().find(|d| d.key.as_deref() == Some("clip.auto_rename")).expect("Auto Rename is on the dialog host").id;
+    let ctx = h.ctx.clone();
+    let host = &mut h.state_mut().framework_dialogs;
+    for (key, value) in [("name", json!(names.name)), ("number", json!(names.number)), ("zeros", json!(names.zeros)), ("suffix", json!(names.suffix))]
+    {
+        host.set_json_field(&ctx, id, key, value).unwrap();
+    }
     h.run_steps(2);
 }
 
@@ -52,8 +59,8 @@ fn separate_middle(h: &mut Harness<'_, SoundApp>, track: TrackId, clip: ClipId) 
 #[test]
 fn ok_sets_the_names_of_the_clips_separated_from_it() {
     let (mut h, track, clip) = auto_rename_dialog();
-    h.get_by_label("Starting Number");
-    h.get_by_label("Number of Places");
+    h.get_by_role_and_label(Role::SpinButton, "Starting Number");
+    h.get_by_role_and_label(Role::SpinButton, "Number of Places");
     type_names(&mut h, sfx());
     h.get_by_label("First clip: SFX023.Reel1");
     h.get_by_role_and_label(Role::Button, "OK").click();

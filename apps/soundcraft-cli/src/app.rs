@@ -22,9 +22,12 @@ fn is_control_method(method: &str) -> bool {
             | "ui.move"
             | "ui.click"
             | "ui.drag"
+            | "ui.scroll"
+            | "ui.zoom"
             | "ui.key"
             | "ui.text"
             | "ui.screenshot"
+            | "audio.health"
             | "app.quit"
     )
 }
@@ -41,7 +44,7 @@ fn app_request(method: &str, params: Value) -> (String, Value) {
 pub(crate) fn app(args: &AppArgs, out: &mut dyn Write) -> Result<(), CliError> {
     let method = &args.method;
     let params = args.json.clone().unwrap_or_else(|| json!({}));
-    let mut r = Remote::new(&args.control.port);
+    let mut r = Remote::control(&args.control.port, args.control.token_file.clone());
     // A bare command id is shorthand for engine.execute. Control-channel methods stay methods.
     let (m, p) = app_request(method, params);
     let v = r.request(&m, p)?;
@@ -65,8 +68,14 @@ mod tests {
         assert_eq!(m, "engine.execute");
         let (m, _) = app_request("track.new", json!({}));
         assert_eq!(m, "engine.execute");
-        for method in ["session.inspect", "engine.commands", "engine.parity", "ui.screenshot", "app.quit"] {
+        for method in ["session.inspect", "engine.commands", "engine.parity", "ui.screenshot", "audio.health", "app.quit"] {
             assert_eq!(app_request(method, json!({})).0, method);
+        }
+        for (method, params) in [
+            ("ui.scroll", json!({"x": 120, "y": 80, "dx": 5, "dy": -15, "unit": "line"})),
+            ("ui.zoom", json!({"x": 120, "y": 80, "factor": 1.5, "steps": 4})),
+        ] {
+            assert_eq!(app_request(method, params.clone()), (method.to_string(), params));
         }
     }
 }

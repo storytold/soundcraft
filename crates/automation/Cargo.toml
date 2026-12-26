@@ -19,6 +19,10 @@ thiserror.workspace = true
 # The launch flags (`args`): the web build has none.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 clap.workspace = true
+# `soundcraft-cli mcp` in the open window: the shared live client and agent settings
+# (`craft-control`), and the challenge handshake of the window's control server (`craft-automation`).
+craft-control = { workspace = true, features = ["agents"] }
+craft-automation = { workspace = true, features = ["agents"] }
 
 [lints]
 workspace = true

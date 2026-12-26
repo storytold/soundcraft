@@ -81,9 +81,13 @@ fn tool_and_record_buttons_handle_keyboard_disabled_state_and_cancelled_clicks()
             button_frame(&ctx, &mut state, vec![]);
             let response = state.response.clone().unwrap();
             ctx.memory_mut(|m| m.request_focus(response.id));
-            let out = button_frame(&ctx, &mut state, vec![]);
-            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
-                if r.rect == response.rect.shrink(2.0) && r.stroke.color == theme::Tokens::current().accent)));
+            // The frame is in the text's colour: a lit button is filled with the accent.
+            for selected in [true, false] {
+                state.selected = selected;
+                let out = button_frame(&ctx, &mut state, vec![]);
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                    if response.rect.contains_rect(r.rect) && r.stroke.width > 0.0 && r.stroke.color == theme::Tokens::current().text)));
+            }
             button_frame(&ctx, &mut state, vec![key(key_code, true)]);
             button_frame(&ctx, &mut state, vec![key(key_code, false)]);
             assert_eq!(state.clicks, 1);
@@ -105,20 +109,24 @@ fn tool_and_record_buttons_handle_keyboard_disabled_state_and_cancelled_clicks()
 #[test]
 fn toolbar_keyboard_activation_changes_tools_without_transport_or_marker_actions() {
     let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            app.logic(&ui.ctx().clone());
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(5);
     h.get_by_label("Trim (F6)").click();
     h.run_steps(3);
     assert_eq!(h.state().engine.session().edit.tool, soundcraft_model::Tool::Trim);
     let markers = h.state().engine.session().markers.len();
+    // The key is named for the OS the context reports, as the toolbar names it: under the test harness that is
+    // not the OS the test was built for.
+    let pencil = format!("Pencil ({})", soundcraft_ui_egui::shortcuts::display_shortcut("Cmd+6", h.ctx.os().is_mac()));
     for (label, tool, key) in
-        [("Pencil (F10)", soundcraft_model::Tool::Pencil, Key::Enter), ("Grabber (F8)", soundcraft_model::Tool::Grabber, Key::Space)]
+        [(pencil.as_str(), soundcraft_model::Tool::Pencil, Key::Enter), ("Grabber (F8)", soundcraft_model::Tool::Grabber, Key::Space)]
     {
         h.get_by_label(label).focus();
         h.run_steps(2);
@@ -138,13 +146,14 @@ fn toolbar_keyboard_activation_changes_tools_without_transport_or_marker_actions
 fn track_record_button_arms_the_track_without_starting_transport() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.run("track.new", serde_json::json!({"name": "Voice"})).unwrap();
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            app.logic(&ui.ctx().clone());
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(5);
     h.get_by_label_contains("Record enable").click();
     h.run_steps(3);
@@ -167,13 +176,18 @@ fn shared_controls_visuals() {
     std::fs::create_dir_all(&directory).unwrap();
     for scale in [1.0, 2.0] {
         let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-        let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).with_pixels_per_point(scale).wgpu().build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+        let mut h = Harness::builder()
+            .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+            .with_size(vec2(1600.0, 1000.0))
+            .with_pixels_per_point(scale)
+            .wgpu()
+            .build_ui_state(
+                |ui, app: &mut SoundApp| {
+                    app.logic(&ui.ctx().clone());
+                    app.ui(ui);
+                },
+                app,
+            );
         h.input_mut().max_texture_side = Some(8192);
         for (name, size) in [("normal", vec2(1600.0, 1000.0)), ("narrow", vec2(1000.0, 700.0))] {
             h.set_size(size);

@@ -29,7 +29,8 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             offset
         ),
-        cmd!(query "video.list", "Movies", [], None, "{} — movies used by Video tracks (path, size, rate, codec, online file, why it is offline)", always, |e, _| {
+        cmd!(query "video.list", "Movies", [], None, "{} — lists session movies with media details, clip counts, `file_found`, and any recorded `offline` reason. \
+             The top-level `online` flag reports the Video Track Online setting.", always, |e, _| {
             let s = e.session();
             let rows: Vec<Value> = s
                 .videos
@@ -101,6 +102,64 @@ mod tests {
         (e, t)
     }
 
+    /// A movie's number only means something in the session it came from: pasted into a session whose
+    /// same number is another movie, the clip must bring its own along (issue #3412).
+    #[test]
+    fn a_paste_into_another_session_shows_the_copied_movie() {
+        let shown = |e: &Engine, t, at| {
+            let s = e.session();
+            let clip = s.track(t).unwrap().clips().iter().find(|c| c.start == at).unwrap();
+            let ClipContent::Video { source, .. } = clip.content else { panic!("a video clip") };
+            s.video(source).map(|v| v.path.clone())
+        };
+        let (mut e, from) = video_engine();
+        let clip = e.session().track(from).unwrap().clips()[0].clone();
+        let copied = shown(&e, from, clip.start);
+        e.execute("edit.copy", &json!({"tracks": [from], "start": clip.start, "end": clip.end()})).unwrap();
+        // The same session holds the movie already.
+        e.execute("edit.paste", &json!({"tracks": [from], "at": 200_000})).unwrap();
+        assert_eq!((shown(&e, from, 200_000), e.session().videos.len()), (copied.clone(), 1));
+
+        let (mut other, t) = video_engine();
+        other.session_mut().videos[0].path = "/nonexistent/other.mov".into();
+        assert_eq!(other.session().videos[0].id, e.session().videos[0].id, "both sessions gave their movie the same number");
+        let own = shown(&other, t, clip.start);
+        other.clipboard = e.clipboard.clone();
+        other.execute("edit.paste", &json!({"tracks": [t], "at": 200_000})).unwrap();
+        assert_eq!(shown(&other, t, 200_000), copied, "the pasted clip shows its own movie");
+        assert_eq!(shown(&other, t, clip.start), own, "the session's own clip keeps its movie");
+        // Pasting again finds the movie already there; after Undo took it out, a paste brings it along again.
+        let n = other.session().videos.len();
+        other.execute("edit.paste", &json!({"tracks": [t], "at": 400_000})).unwrap();
+        assert_eq!((shown(&other, t, 400_000), other.session().videos.len()), (copied.clone(), n));
+        for _ in 0..2 {
+            other.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert!(other.session().videos.len() < n);
+        other.execute("edit.paste", &json!({"tracks": [t], "at": 400_000})).unwrap();
+        assert_eq!(shown(&other, t, 400_000), copied);
+    }
+
+    /// A pasted movie that the session would refuse to open again (a network share it isn't on) is
+    /// offline at once, as reopening would make it; one it can open stays as copied.
+    #[test]
+    fn a_pasted_movie_the_session_would_not_open_again_is_offline() {
+        let (mut from, t) = video_engine();
+        from.session_mut().videos[0].path = r"\\server\share\m.mov".into();
+        let clip = from.session().track(t).unwrap().clips()[0].clone();
+        from.execute("edit.copy", &json!({"tracks": [t], "start": clip.start, "end": clip.end()})).unwrap();
+        let (mut other, to) = video_engine();
+        other.session_mut().videos.clear();
+        other.clipboard = from.clipboard.clone();
+        other.execute("edit.paste", &json!({"tracks": [to], "at": 200_000})).unwrap();
+        let offline = |e: &Engine| e.session().videos.iter().map(|v| v.offline.is_some()).collect::<Vec<_>>();
+        assert_eq!(offline(&other), [true]);
+        // The clipboard keeps the movie as copied, for a session that can open it.
+        assert_eq!(other.clipboard.videos[0].offline, None);
+        other.execute("edit.paste", &json!({"tracks": [to], "at": 400_000})).unwrap();
+        assert_eq!(offline(&other), [true], "the second paste finds the entry");
+    }
+
     #[test]
     fn offset_moves_the_picture_and_undoes() {
         let (mut e, t) = video_engine();
@@ -137,6 +196,44 @@ mod tests {
         e.execute("file.bounce_mix", &json!({"path": out.to_string_lossy(), "start": 0, "end": 96_000, "dither": false})).unwrap();
         let (_, buf) = craft_audio::decode(&std::fs::read(&out).unwrap(), Some("wav")).unwrap();
         assert!(buf.channels.iter().flatten().all(|x| *x == 0.0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn matroska_video_import_preserves_audio_and_reopens_picture() {
+        let dir = std::env::temp_dir().join(format!("sc-matroska-video-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("picture.mkv");
+        std::fs::write(&path, soundcraft_video::synth::h264_mkv(20_000_000, Some(20_000_000)).unwrap()).unwrap();
+
+        let mut engine = Engine::default();
+        let at = 4800;
+        let result = engine.execute("file.import_video", &json!({"path": path.to_string_lossy(), "at": at})).unwrap();
+        assert!(result["video"].is_object() && result["audio"].is_object(), "{result}");
+        assert_eq!(engine.session().tracks.len(), 2);
+        for track in &engine.session().tracks {
+            let clip = &track.clips()[0];
+            assert_eq!((clip.start, clip.length), (at, 5760));
+        }
+
+        let session = dir.join("picture.scraft");
+        engine.execute("session.save_as", &json!({"path": session.to_string_lossy()})).unwrap();
+        let mut reopened = Engine::default();
+        assert!(crate::io::open_session(&mut reopened, &session).unwrap().is_empty());
+        let videos = &reopened.session().videos;
+        assert_eq!(videos, &engine.session().videos);
+        let source = std::sync::Arc::new(std::fs::File::open(&videos[0].path).unwrap());
+        let mut movie = soundcraft_video::Movie::open_source(source).unwrap();
+        assert_eq!(movie.frame_at(0.081).unwrap().index, 2);
+
+        let staggered = soundcraft_video::synth::h264_mkv(0, Some(20_000_000)).unwrap();
+        let mut audio_only = Engine::default();
+        std::fs::write(&path, staggered).unwrap();
+        let result = audio_only.execute("file.import_video", &json!({"path": path.to_string_lossy(), "at": at})).unwrap();
+        assert!(result["audio"].is_object() && result["video"].is_null(), "{result}");
+        assert!(result["video_error"].as_str().is_some_and(|error| error.contains("start together")), "{result}");
+        assert!(audio_only.session().videos.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -189,5 +286,320 @@ mod tests {
         assert!(e4.execute("file.import_video", &json!({"path": junk.to_string_lossy()})).is_err());
         assert_eq!(e4.session().tracks.len(), before);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Issue #2252: a movie prepared off the UI thread and offered is placed without being read again, once,
+    /// only at the session rate it was prepared for, and only while the file is as it was read.
+    #[test]
+    fn import_video_places_an_offered_movie_without_reading_the_file_again() {
+        let dir = std::env::temp_dir().join(format!("sc-video-offer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let movie = dir.join("offered.mp4");
+        std::fs::write(&movie, soundcraft_video::synth::h264_mp4(30, 10).unwrap()).unwrap();
+        let path = movie.to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        let rate = e.session().sample_rate.hz();
+        let prepared = crate::io::prepare_movie(&path, rate, None).unwrap();
+        assert!(!prepared.is_empty());
+        // What is on disk now is no movie, at the length and time of the one that was read: only the offer can
+        // import a picture.
+        let (written, length) = prepared.stamp.unwrap();
+        std::fs::write(&movie, vec![b'x'; usize::try_from(length).unwrap()]).unwrap();
+        std::fs::File::options().write(true).open(&movie).unwrap().set_modified(written).unwrap();
+        e.offer_movie(prepared.clone());
+        let r = e.execute("file.import_video", &json!({"path": path, "at": 4800})).unwrap();
+        assert_eq!(r["video"]["length"], 60_000);
+        assert_eq!(e.session().tracks[0].clips()[0].start, 4800);
+        // The offer is used up: the next import reads the file, which is junk now.
+        assert!(e.execute("file.import_video", &json!({"path": path})).is_err());
+        // An offer made for another rate is not used.
+        let mut other = Engine::default();
+        let mut for_44k = prepared.clone();
+        for_44k.rate = 44_100;
+        assert_ne!(rate, 44_100);
+        other.offer_movie(for_44k);
+        assert!(other.execute("file.import_video", &json!({"path": path})).is_err());
+        // Nor is an offer read from the file before it was written again: the picture would play from the new
+        // file beside the old one's sound.
+        // The command does not read the new file in its place either: that is the import queue's to do, off the
+        // UI thread. What is on disk now is a movie that would import.
+        std::fs::write(&movie, soundcraft_video::synth::h264_mp4(60, 10).unwrap()).unwrap();
+        let videos = e.session().videos.len();
+        e.offer_movie(prepared);
+        assert!(!e.offered_movie_was_refused());
+        // Refused until the queue drops the offer: running the command again reads nothing either.
+        for _ in 0..2 {
+            let err = e.execute("file.import_video", &json!({"path": path})).unwrap_err().to_string();
+            assert!(err.contains("changed while it was being imported"), "{err}");
+            assert_eq!(e.session().videos.len(), videos, "the file was read in the command");
+            assert!(e.offered_movie_was_refused());
+        }
+        e.drop_offered_imports();
+        assert!(!e.offered_movie_was_refused());
+        // With nothing offered, the command reads the file itself, as a script's call does.
+        e.execute("file.import_video", &json!({"path": path})).unwrap();
+        assert_eq!(e.session().videos.len(), videos + 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A movie with a second of stereo sound, and the same file with its picture track marked as something else, so
+    /// that only the sound is left.
+    fn movie_and_talk(dir: &std::path::Path) -> (String, String) {
+        let sound: Vec<[i16; 2]> = (0..48_000).map(|i| [(i % 1_000) as i16; 2]).collect();
+        let movie = soundcraft_video::synth::h264_mp4_with_sound(3, 3, &sound).unwrap();
+        let mut talk = movie.clone();
+        let picture = talk.windows(4).position(|w| w == b"vide").unwrap();
+        talk[picture..picture + 4].copy_from_slice(b"meta");
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        (file("movie.mp4", &movie), file("talk.mp4", &talk))
+    }
+
+    /// A soundtrack too long to hold in memory comes in with its movie, converted to a file of the session that it
+    /// plays from; so does such sound in a file without a picture. What it plays is what a short soundtrack gives.
+    #[test]
+    fn a_long_soundtrack_is_converted_to_a_file_of_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (movie, talk) = movie_and_talk(dir.path());
+        let mut e = Engine::default();
+        let saved = dir.path().join("song.scraft");
+        e.execute("session.save_as", &json!({"path": saved.to_string_lossy()})).unwrap();
+        let short = e.execute("file.import_video", &json!({"path": movie})).unwrap();
+        let held = e.session().pool.get(e.session().sources[0].id).unwrap().buffer.channels.clone();
+        assert_eq!(held[0].len(), 48_000);
+
+        let _limit = crate::io::ImportLimit::set(10_000);
+        for (path, picture) in [(&movie, true), (&talk, false)] {
+            let r = e.execute("file.import_video", &json!({"path": path, "at": 4_800})).unwrap();
+            assert_eq!(r["video"].is_object(), picture, "{r}");
+            assert_eq!((&r["audio"]["frames"], &r["audio"]["channels"]), (&short["audio"]["frames"], &short["audio"]["channels"]), "{r}");
+            let src = e.session().sources.last().unwrap();
+            let file = std::path::PathBuf::from(&src.path);
+            assert_eq!(file.parent(), Some(dir.path().join("Audio Files").as_path()), "{}", src.path);
+            assert!(!src.unsaved, "it is the session's file already");
+            let (_, converted) = craft_audio::decode(&std::fs::read(&file).unwrap(), Some("wav")).unwrap();
+            assert_eq!(converted.channels, held);
+        }
+        let videos = e.session().videos.len();
+        assert_eq!(videos, 2, "the sound of the last one has no picture");
+    }
+
+    /// Without a folder to convert into, only a soundtrack that is too long is left out, with the reason.
+    #[test]
+    fn a_long_soundtrack_without_a_folder_leaves_the_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let (movie, talk) = movie_and_talk(dir.path());
+        let _limit = crate::io::ImportLimit::set(10_000);
+        let mut e = Engine::default();
+        let r = e.execute("file.import_video", &json!({"path": movie})).unwrap();
+        assert!(r["video"].is_object() && r["audio"].is_null(), "{r}");
+        assert!(r["audio_error"].as_str().is_some_and(|why| why.contains("too large")), "{r}");
+        assert!(e.execute("file.import_video", &json!({"path": talk})).is_err());
+        let why =
+            |path: &str| crate::io::prepare_movie(path, 48_000, None).unwrap().without_a_folder("the disk is full").audio.unwrap_err().to_string();
+        assert!(why(&movie).contains("the disk is full"));
+        let silent = dir.path().join("silent.mp4");
+        std::fs::write(&silent, soundcraft_video::synth::h264_mp4(3, 3).unwrap()).unwrap();
+        assert!(!why(&silent.to_string_lossy()).contains("the disk is full"), "it has no soundtrack to convert");
+    }
+
+    /// Linux counts the bytes that each thread reads.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_silent_movie_is_not_read_whole() {
+        const EXTRA: u32 = 4 << 20;
+        let read_so_far = || -> u64 {
+            let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+            io.lines().find_map(|line| line.strip_prefix("rchar: ")).unwrap().parse().unwrap()
+        };
+        // The same silent movie, followed by data that belongs to neither picture nor sound.
+        let mut bytes = soundcraft_video::synth::h264_mp4(3, 3).unwrap();
+        bytes.extend((EXTRA + 8).to_be_bytes());
+        bytes.extend(b"free");
+        bytes.resize(bytes.len() + EXTRA as usize, 0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("silent.mp4");
+        std::fs::write(&path, bytes).unwrap();
+
+        let before = read_so_far();
+        let movie = crate::io::prepare_movie(&path.to_string_lossy(), 48_000, None).unwrap();
+        let read = read_so_far() - before;
+        assert!(movie.picture.is_ok() && movie.audio.is_err());
+        assert!(read < u64::from(EXTRA), "{read} bytes were read to find no soundtrack");
+    }
+
+    /// A movie that is not placed, or whose import is cancelled, leaves no converted file behind.
+    #[test]
+    fn a_movie_that_is_not_placed_leaves_no_converted_soundtrack() {
+        let dir = tempfile::tempdir().unwrap();
+        let (movie, _) = movie_and_talk(dir.path());
+        let _limit = crate::io::ImportLimit::set(10_000);
+        let audio = dir.path().join("Audio Files");
+        let large = crate::io::LargeImport { dir: audio.clone(), owner_only: false, cancel: Default::default(), named: Default::default() };
+        let files = || std::fs::read_dir(&audio).map_or(0, |d| d.flatten().count());
+        let prepared = crate::io::prepare_movie(&movie, 48_000, Some(&large)).unwrap();
+        assert_eq!(files(), 1);
+        let mut e = Engine::default();
+        std::fs::write(&movie, b"another file by now").unwrap();
+        e.offer_movie(prepared);
+        assert!(e.execute("file.import_video", &json!({"path": movie})).is_err());
+        e.drop_offered_imports();
+        assert_eq!(files(), 0);
+
+        let (movie, _) = movie_and_talk(dir.path());
+        large.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(crate::io::prepare_movie(&movie, 48_000, Some(&large)).is_err());
+        assert_eq!(files(), 0);
+    }
+
+    /// The path the import queue asks with may name another file by the time the command runs (a link pointed
+    /// elsewhere, a folder renamed): nothing was prepared for that file. The command does not take this for a
+    /// direct call, which would read and decode it on the UI thread.
+    #[test]
+    fn import_video_reads_no_other_file_in_place_of_the_movie_handed_over() {
+        let dir = std::env::temp_dir().join(format!("sc-video-other-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let movie = |name: &str, frames: usize| {
+            let path = dir.join(name);
+            std::fs::write(&path, soundcraft_video::synth::h264_mp4(frames, 10).unwrap()).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let (read, named_now) = (movie("read.mp4", 30), movie("named-now.mp4", 60));
+        let mut e = Engine::default();
+        let rate = e.session().sample_rate.hz();
+        e.offer_movie(crate::io::prepare_movie(&read, rate, None).unwrap());
+        let err = e.execute("file.import_video", &json!({"path": named_now})).unwrap_err().to_string();
+        assert!(err.contains("changed while it was being imported"), "{err}");
+        assert!(e.session().videos.is_empty() && e.session().tracks.is_empty(), "the other movie was read in the command");
+        assert!(e.offered_movie_was_refused());
+        // A direct call, with nothing handed over, imports it.
+        e.drop_offered_imports();
+        let r = e.execute("file.import_video", &json!({"path": named_now})).unwrap();
+        assert_eq!(r["video"]["length"], 120_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new folder `name`, with the session file `Song.scraft` in it: a Video track that shows `movie`, and `Vox`.
+    fn song_with_a_movie(name: &str, movie: &str) -> (std::path::PathBuf, Engine) {
+        let dir = std::env::temp_dir().join(format!("sc-video-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(movie), soundcraft_video::synth::h264_mp4(30, 10).unwrap()).unwrap();
+        let mut e = Engine::default();
+        e.execute("file.import_video", &json!({"path": dir.join(movie).to_string_lossy()})).unwrap();
+        e.execute("track.new", &json!({"name": "Vox"})).unwrap();
+        e.execute("session.save_as", &json!({"path": dir.join("Song.scraft").to_string_lossy()})).unwrap();
+        (dir, e)
+    }
+
+    /// In the session it is from, each of the two movies has the same number.
+    #[test]
+    fn an_imported_video_track_shows_its_own_movie() {
+        let (dir, mut e) = song_with_a_movie("import-here", "here.mp4");
+        let (donor, _) = song_with_a_movie("import-there", "there.mp4");
+        e.execute("file.import_session_data", &json!({"path": donor.join("Song.scraft").to_string_lossy()})).unwrap();
+        let s = e.session();
+        let shown = s.tracks.iter().filter_map(|t| t.clips().first()?.video_source()).map(|id| s.video(id).map(|v| v.name.as_str()));
+        assert_eq!(shown.collect::<Vec<_>>(), [Some("here.mp4"), Some("there.mp4")]);
+        for dir in [dir, donor] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Only a session that another program wrote has such numbers.
+    #[test]
+    fn an_import_tells_a_movie_from_a_sound_with_the_same_number() {
+        let (donor, mut e) = song_with_a_movie("import-same", "there.mp4");
+        let s = e.session_mut();
+        let beep = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 480]] };
+        let sound = crate::io::add_source(s, "beep.wav", beep, None, soundcraft_model::FileFormat::Wav);
+        let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "beep", sound, 0, 0, 480);
+        s.tracks[1].playlist_mut().unwrap().clips.push(clip);
+        s.videos[0].id = sound;
+        if let ClipContent::Video { source, .. } = &mut s.tracks[0].playlist_mut().unwrap().clips[0].content {
+            *source = sound;
+        }
+        let song = json!({"path": donor.join("Song.scraft").to_string_lossy()});
+        e.execute("session.save_as", &song).unwrap();
+        let mut e = Engine::default();
+        let sources = e.execute("file.import_session_data", &song).unwrap()["sources"].clone();
+        let s = e.session();
+        let movie = s.video(s.tracks[0].clips()[0].video_source().unwrap()).map(|v| v.name.as_str());
+        let sound = s.source(s.tracks[1].clips()[0].source().unwrap()).map(|a| a.name.as_str());
+        assert_eq!((sources, movie, sound), (json!(2), Some("there.mp4"), Some("beep")));
+        let _ = std::fs::remove_dir_all(donor);
+    }
+
+    /// An earlier import can have left the movie behind.
+    #[test]
+    fn an_imported_clip_without_a_movie_shows_none_of_this_session() {
+        let (dir, mut e) = song_with_a_movie("import-kept", "here.mp4");
+        let (donor, mut other) = song_with_a_movie("import-lost", "lost.mp4");
+        other.session_mut().videos.clear();
+        let song = json!({"path": donor.join("Song.scraft").to_string_lossy()});
+        other.execute("session.save_as", &song).unwrap();
+        e.execute("file.import_session_data", &song).unwrap();
+        let s = e.session();
+        let shown = s.tracks.iter().filter_map(|t| t.clips().first()?.video_source()).map(|id| s.video(id).map(|v| v.name.as_str()));
+        assert_eq!(shown.collect::<Vec<_>>(), [Some("here.mp4"), None]);
+        for dir in [dir, donor] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// The donor's folder has moved, and is given from the working folder on.
+    #[test]
+    fn an_imported_movie_found_beside_its_session_is_shown_from_there() {
+        let (old, _) = song_with_a_movie("import-moved", "there.mp4");
+        let donor = std::path::PathBuf::from(format!("sc-video-import-moved-{}", std::process::id()));
+        std::fs::create_dir_all(&donor).unwrap();
+        for file in ["there.mp4", "Song.scraft"] {
+            std::fs::copy(old.join(file), donor.join(file)).unwrap();
+        }
+        std::fs::remove_dir_all(old).unwrap();
+        let mut e = Engine::default();
+        let r = e.execute("file.import_session_data", &json!({"path": donor.join("Song.scraft").to_string_lossy()}));
+        let movie = e.session().videos.first().map(|v| std::path::PathBuf::from(&v.path));
+        let shown = movie.as_ref().is_some_and(|movie| movie.is_absolute() && movie.is_file());
+        let _ = std::fs::remove_dir_all(donor);
+        assert!(shown, "{movie:?}: {r:?}");
+    }
+
+    #[test]
+    fn an_import_names_a_movie_that_is_gone() {
+        let (donor, _) = song_with_a_movie("import-gone", "gone.mp4");
+        std::fs::remove_file(donor.join("gone.mp4")).unwrap();
+        let mut e = Engine::default();
+        let r = e.execute("file.import_session_data", &json!({"path": donor.join("Song.scraft").to_string_lossy()})).unwrap();
+        assert!(r["missing"][0].as_str().is_some_and(|m| m.contains("gone.mp4")), "{r}");
+        let _ = std::fs::remove_dir_all(donor);
+    }
+
+    /// A session can store the place of a movie from its own folder on.
+    #[test]
+    fn an_imported_movie_that_is_gone_is_looked_for_in_the_folder_it_is_from() {
+        let (donor, mut e) = song_with_a_movie("import-place", "gone.mp4");
+        std::fs::remove_file(donor.join("gone.mp4")).unwrap();
+        e.session_mut().videos[0].path = "gone.mp4".into();
+        let song = donor.join("Song.scraft");
+        e.execute("session.save_as", &json!({"path": song.to_string_lossy()})).unwrap();
+        let mut e = Engine::default();
+        e.execute("file.import_session_data", &json!({"path": song.to_string_lossy()})).unwrap();
+        assert_eq!(e.session().videos[0].path, crate::io::stored_path("gone.mp4", &song).unwrap().to_string_lossy());
+        let _ = std::fs::remove_dir_all(donor);
+    }
+
+    #[test]
+    fn an_import_leaves_the_movie_of_a_track_that_stays_behind() {
+        let (donor, _) = song_with_a_movie("import-some", "there.mp4");
+        let mut e = Engine::default();
+        e.execute("file.import_session_data", &json!({"path": donor.join("Song.scraft").to_string_lossy(), "tracks": ["Vox"]})).unwrap();
+        assert_eq!(e.session().videos, []);
+        let _ = std::fs::remove_dir_all(donor);
     }
 }
