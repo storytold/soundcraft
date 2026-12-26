@@ -193,6 +193,16 @@ mod tests {
     }
 
     #[test]
+    fn any_number_of_points_at_one_sample_is_one_step() {
+        let jumps = (0..2 * MAX_POINTS).map(|i| (1_000, if i % 2 == 0 { 0.1 } else { 0.9 }));
+        let points: Vec<_> = [(0, 1.0), (1_000, 1.0)].into_iter().chain(jumps).chain([(1_000, 0.25), (2_000, 0.25)]).collect();
+        let l = level(1.0, 0, true, &points, 2_000);
+        for (rel, want) in [(998, 1.0), (1_000, 0.25), (2_000, 0.25)] {
+            assert!(near(plays(&l, rel), want), "at {rel}: {}, {:?}", plays(&l, rel), l.kept);
+        }
+    }
+
+    #[test]
     fn a_line_with_too_many_points_is_simplified_or_bypassed() {
         // 10,000 points that wander by half a decibel, then 10,000 that jump by 6 dB.
         let wander = |db: f64| (0..10_000).map(|i| (i * 48, 10f64.powf(if i % 2 == 0 { 0.0 } else { -db } / 20.0))).collect::<Vec<_>>();

@@ -99,7 +99,7 @@ fn pieces(from: (i64, f64), to: (i64, f64), work: &mut usize) -> impl Iterator<I
 }
 
 /// A line that leaves out points within `near` decibels of what the kept ones draw. Two points at
-/// one sample are a step.
+/// one sample are a step; of more, only the first and the last count.
 struct Thinned {
     near: f64,
     kept: Vec<(i64, f64)>,
@@ -129,29 +129,28 @@ impl Thinned {
             }
         }
         self.slopes = None;
-        self.kept.push(held);
+        self.keep(held);
         (self.kept.len() < MAX_POINTS).then_some(())
     }
 
-    /// The line with each step a sample wide, as a gain line has one level at each sample.
-    fn finish(mut self) -> Vec<(i64, f64)> {
-        self.kept.extend(self.held);
-        let mut line: Vec<(i64, f64)> = Vec::with_capacity(self.kept.len());
-        for (at, db) in self.kept {
-            match line.as_slice() {
-                // The level before the step moves a sample earlier, if there is one free.
-                [.., (before, _), (last, _)] if *last == at && *before < at - 1 => {
-                    if let Some(p) = line.last_mut() {
-                        p.0 = at - 1;
-                    }
-                }
-                [.., (last, _)] if *last == at => {
-                    line.pop();
-                }
-                _ => {}
+    /// Makes each step a sample wide, as a gain line has one level at each sample.
+    fn keep(&mut self, p: (i64, f64)) {
+        match self.kept.as_mut_slice() {
+            // The level before the step moves a sample earlier, if there is one free.
+            [.., (before, _), (last, _)] if *last == p.0 && *before < p.0 - 1 => *last -= 1,
+            [.., last] if last.0 == p.0 => {
+                *last = p;
+                return;
             }
-            line.push((at, db));
+            _ => {}
         }
-        line
+        self.kept.push(p);
+    }
+
+    fn finish(mut self) -> Vec<(i64, f64)> {
+        if let Some(held) = self.held.take() {
+            self.keep(held);
+        }
+        self.kept
     }
 }
