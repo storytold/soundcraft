@@ -83,7 +83,8 @@ fn appearance_applies_scale_after_release_or_focus_loss() {
     draw(&mut app, vec![press(end, false)]);
     draw(&mut app, vec![]);
     assert_eq!((app.extra.applied_scale(), ctx.zoom_factor()), (last, last));
-    let at = SLIDER.get().center() / last;
+    // AccessKit gives the slider's bounds in points. The root carries the zoom transform.
+    let at = SLIDER.get().center();
     draw(&mut app, vec![Event::PointerMoved(at), press(at, true)]);
     assert_ne!(app.extra.ui_scale, last);
     assert_eq!(app.extra.applied_scale(), last);
