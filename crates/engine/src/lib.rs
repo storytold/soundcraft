@@ -478,6 +478,9 @@ impl Engine {
         self.stopped_bar_step_revision = None;
         self.transport_requests.clear();
         self.transport_requests.push(TransportRequest::ResetSession);
+        // Track ids only mean something inside their own session: copied lane markers would land on
+        // an unrelated track of the new one, so only the ruler markers stay on the clipboard.
+        self.clipboard.markers.retain(|m| m.track.is_none());
         self.doc = Arc::new(s);
         self.saved = Arc::clone(&self.doc);
         self.undo.clear();
