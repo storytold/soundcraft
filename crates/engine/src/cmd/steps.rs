@@ -147,6 +147,10 @@ fn edit_notes(e: &mut Engine, cmd: &str, id: ClipId, f: impl FnOnce(&mut Vec<Tra
     if counts.added + counts.removed + counts.updated == 0 {
         return Ok((counts, total, Vec::new()));
     }
+    // As when notes are pasted. A clip that has more already can still lose some.
+    if counts.added > 0 && total > MAX_EVENTS {
+        return Err(bad(cmd, "the clip cannot hold that many notes"));
+    }
     // `Sequence::sort` also orders by velocity, so of two notes that start together the changed one
     // could trade places with the other, and the next call would change that one. This sort keeps them in place.
     notes.sort_by_key(|(_, n)| (n.start, n.pitch));
@@ -283,7 +287,7 @@ fn step_randomize(e: &mut Engine, p: &Value) -> Result<Value> {
     pitches.sort_unstable();
     pitches.dedup();
     if pitches.is_empty() {
-        return Err(bad(CMD, "the clip has no notes yet: give `pitches`"));
+        return Err(bad(CMD, "no row to randomize: give at least one pitch in `pitches`, or add a note inside the clip"));
     }
     if l.steps.saturating_mul(pitches.len() as i64) > MAX_STEPS {
         return Err(bad(CMD, TOO_MANY));

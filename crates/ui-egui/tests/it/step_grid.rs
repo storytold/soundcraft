@@ -1078,6 +1078,41 @@ fn space_plays_after_the_keyboard_left_an_open_step_menu() {
 }
 
 #[test]
+fn escape_gives_the_keyboard_back_after_shift_tab_to_the_button_of_an_open_menu() {
+    let mut h = harness();
+    h.get_by_role_and_label(Role::Button, "Fill").focus();
+    h.run_steps(3);
+    press(&mut h, Key::Enter);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::Tab);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Fill").is_focused());
+    assert_eq!(expanded(&h, "Fill"), Some(true));
+    press(&mut h, Key::Escape);
+    assert_eq!(expanded(&h, "Fill"), Some(false));
+    assert!(h.get_by_role_and_label(Role::Button, "Fill").is_focused());
+}
+
+#[test]
+fn randomize_every_row_keeps_a_row_that_a_try_left_empty() {
+    let mut h = harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().run("midi.step_set", json!({"clip": clip.0, "pitch": 50, "step": 0, "on": true})).unwrap();
+    h.run_steps(3);
+    click_button(&mut h, "Randomize");
+    // As a try that gives the row no step.
+    h.state_mut().run("midi.step_randomize", json!({"clip": clip.0, "density": 0})).unwrap();
+    h.run_steps(3);
+    assert!(notes(&h).is_empty());
+    let mut on = false;
+    // One try at 50 % leaves all 16 steps off once in 65 536 times.
+    for _ in 0..2 {
+        click_button(&mut h, "Randomize every row");
+        on |= notes(&h).iter().any(|n| n.0 == 50);
+    }
+    assert!(on, "{:?}", notes(&h));
+}
+
+#[test]
 fn a_click_on_the_other_step_menu_takes_the_keyboard_from_the_first() {
     for (from, to, first) in [("Fill", "Randomize", (Role::CheckBox, "Steps")), ("Randomize", "Fill", (Role::Button, "Every step"))] {
         let mut h = harness();

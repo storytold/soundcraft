@@ -24,7 +24,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: 
     let give_back = !crate::framework::dialog_open(app, ui.ctx());
 
     let fill = ui.button(localization::text("Fill")).on_hover_text(crate::localized_format!("Fill {row} with a pattern", row = row_name(pitch)));
-    menu(ui, &fill, give_back, (clip, pitch), |ui, pitch| {
+    menu(ui, &fill, give_back, Held { clip, pitch, rows: rows.to_vec() }, |ui, pitch, _| {
         ui.label(row_name(pitch));
         for (label, every) in [
             (localization::text("Every step"), 1),
@@ -46,7 +46,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: 
     });
 
     let randomize = ui.button(localization::text("Randomize"));
-    menu(ui, &randomize, give_back, (clip, pitch), |ui, pitch| {
+    menu(ui, &randomize, give_back, Held { clip, pitch, rows: rows.to_vec() }, |ui, pitch, rows| {
         ui.checkbox(&mut set.steps, localization::text("Steps"));
         ui.add_enabled_ui(set.steps, |ui| number(ui, localization::text("Density"), &mut set.density, 0..=100, "%"));
         ui.checkbox(&mut set.velocity, localization::text("Velocity"));
@@ -80,19 +80,32 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, clip: u64, pitch: u8, rows: 
     }
 }
 
-/// A menu under `button` that stays open until Escape or a click outside. It works on the row the cursor was in when it
-/// opened: that row can lose its last step and go, and the next try must not land on another one.
-fn menu(ui: &Ui, button: &Response, give_back: bool, cursor: (u64, u8), content: impl FnOnce(&mut Ui, u8)) {
+/// What an open menu works on.
+#[derive(Clone)]
+struct Held {
+    clip: u64,
+    /// The row the cursor was in when the menu opened.
+    pitch: u8,
+    /// Every row shown since then.
+    rows: Vec<u8>,
+}
+
+/// A menu under `button` that stays open until Escape or a click outside. It keeps the rows it opened on, and `content`
+/// gets them: a row can lose its last step and go, and the next try must not miss it or land on another one.
+fn menu(ui: &Ui, button: &Response, give_back: bool, now: Held, content: impl FnOnce(&mut Ui, u8, &[u8])) {
     let ctx = ui.ctx();
     let id = Popup::default_response_id(button);
-    let key = id.with("row");
-    let row = ctx.data(|d| d.get_temp::<(u64, u8)>(key)).filter(|held| held.0 == cursor.0).unwrap_or(cursor);
-    crate::widgets::button_menu(button, give_back, PopupCloseBehavior::CloseOnClickOutside, |ui| content(ui, row.1));
+    let key = id.with("rows");
+    let mut held = ctx.data(|d| d.get_temp::<Held>(key)).filter(|held| held.clip == now.clip).unwrap_or_else(|| now.clone());
+    held.rows.extend(now.rows);
+    held.rows.sort_unstable();
+    held.rows.dedup();
+    crate::widgets::button_menu(button, give_back, PopupCloseBehavior::CloseOnClickOutside, |ui| content(ui, held.pitch, &held.rows));
     let open = Popup::is_id_open(ctx, id);
     if open {
-        ctx.data_mut(|d| d.insert_temp(key, row));
+        ctx.data_mut(|d| d.insert_temp(key, held));
     } else {
-        ctx.data_mut(|d| d.remove::<(u64, u8)>(key));
+        ctx.data_mut(|d| d.remove::<Held>(key));
     }
     ctx.accesskit_node_builder(button.id, |node| {
         node.set_has_popup(egui::accesskit::HasPopup::Menu);

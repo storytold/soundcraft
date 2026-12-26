@@ -1814,8 +1814,8 @@ pub fn focus_first_item(menu: &Response, pending: egui::Id) {
 /// A right-click menu on `resp` that the keyboard opens too: Shift+F10 while `resp` has the focus.
 /// Opened that way it sits below the control and its first item takes the focus, so Enter or Space
 /// chooses it and Tab walks on through the rest. When a menu that had the focus closes, by Escape or by
-/// choosing an item, the focus goes back to `resp` unless something else has taken it, or `give_back` is
-/// false: pass false while a dialog the menu opened is up, so the control behind it takes no keys; the
+/// choosing an item with the keyboard, the focus goes back to `resp` unless something else has taken it, the pointer
+/// was used in the menu, or `give_back` is false: pass false while a dialog the menu opened is up, so the control behind it takes no keys; the
 /// dialog gives the focus back when it closes.
 pub fn context_menu(resp: &Response, give_back: bool, add_contents: impl FnOnce(&mut Ui)) {
     let ctx = &resp.ctx;
@@ -1884,7 +1884,7 @@ fn show_menu(resp: &Response, popup: egui::Popup<'_>, popup_id: egui::Id, by_key
         let before = ctx.data(|d| d.get_temp::<(egui::Id, bool)>(focus_inside));
         let by_keys = !pointer && before.is_none_or(|(was, by_keys)| was != f || by_keys);
         ctx.data_mut(|d| d.insert_temp(focus_inside, (f, by_keys)));
-    } else if pointer || ctx.memory(|m| m.focused()).is_some() {
+    } else if pointer || ctx.memory(|m| m.focused()).is_some_and(|f| f != resp.id) {
         ctx.data_mut(|d| d.remove::<(egui::Id, bool)>(focus_inside));
     }
 }

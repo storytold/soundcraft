@@ -670,6 +670,24 @@ fn fill_and_randomize_refuse_what_they_cannot_do_and_change_nothing() {
     assert!(notes(&mut e, clip).is_empty());
 }
 
+/// As pasting does. Randomize also says what is missing when the clip's notes are all outside it.
+#[test]
+fn step_edits_do_not_fill_a_clip_past_what_it_can_hold() {
+    let (mut e, clip) = fixture();
+    let far = soundcraft_midi::Note { pitch: 40, velocity: 90, release_velocity: 64, channel: 0, start: 100 * TICKS_PER_QUARTER, length: SIXTEENTH };
+    if let Some(soundcraft_model::ClipContent::Midi { sequence }) =
+        e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).map(|c| &mut c.content)
+    {
+        sequence.notes = vec![far; soundcraft_midi::MAX_EVENTS - 1];
+    }
+    assert!(e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 8})).is_err(), "two more");
+    e.execute("midi.step_fill", &json!({"clip": clip, "pitch": 36, "every": 16})).unwrap();
+    assert!(e.execute("midi.step_set", &json!({"clip": clip, "pitch": 38, "step": 1, "on": true})).is_err());
+    e.execute("midi.step_set", &json!({"clip": clip, "pitch": 36, "step": 0, "on": false})).unwrap();
+    let said = e.execute("midi.step_randomize", &json!({"clip": clip})).unwrap_err().to_string();
+    assert!(said.contains("inside the clip"), "{said}");
+}
+
 /// A clip shorter than the run of a pattern, as one bar of 3/4 is, gets the part of the pattern that is in it.
 #[test]
 fn a_clip_shorter_than_the_pattern_gets_its_first_part() {
