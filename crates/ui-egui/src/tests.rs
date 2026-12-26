@@ -429,6 +429,30 @@ fn play_timeline_plays_the_timeline_selection() {
     }
 }
 
+/// With the selections unlinked, what plays without naming a selection plays the timeline selection. Play Edit plays the
+/// edit selection (#1925).
+#[test]
+fn unlinked_play_commands_play_the_timeline_selection() {
+    use soundcraft_time::Range;
+    let (edit, timeline) = (Range::new(12_000, 24_000), Range::new(48_000, 96_000));
+    for (id, looped, expected) in [
+        ("transport.play", false, (48_000, Some(96_000), None)),
+        ("transport.play", true, (48_000, None, Some(timeline))),
+        ("transport.toggle", false, (48_000, Some(96_000), None)),
+        ("transport.half_speed", false, (48_000, Some(96_000), None)),
+        ("transport.play_selection", false, (12_000, Some(24_000), None)),
+    ] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let state = &mut app.engine.session_mut().edit;
+        (state.selection, state.timeline_selection, state.link_timeline_edit) = (edit, timeline, false);
+        state.loop_playback = looped;
+        assert_eq!(app.position(), 48_000, "the stopped playhead");
+        app.run(id, json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert_eq!(app.sim, Some(expected), "{id}, loop playback: {looped}");
+    }
+}
+
 /// Play Timeline while playing moves the playhead and also takes the timeline selection's end or loop.
 #[test]
 fn play_timeline_while_playing_takes_the_timeline_selection_end() {
@@ -463,18 +487,80 @@ fn session_reset_does_not_apply_old_stop_edits_to_the_new_session() {
     assert!(!app.engine.is_dirty());
 }
 
-/// Stop puts the insertion point where playback was, and the linked timeline selection with it (#1925).
+/// Stop puts the insertion point where playback was, and the timeline selection with it: Play goes on from there, also with
+/// the two unlinked (#1925).
 #[test]
-fn insertion_follows_playback_moves_the_linked_timeline_selection_too() {
-    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
-    app.run("edit.select", json!({"start": 0, "end": 12_000})).unwrap();
-    app.run("transport.play", json!({"from": 48_000})).unwrap();
-    app.handle_transport(0.25);
-    app.stop_play();
-    let edit = &app.engine.session().edit;
-    assert!(edit.selection.is_empty() && edit.selection.start > 48_000, "{:?}", edit.selection);
-    assert_eq!(edit.timeline_selection, edit.selection);
+fn insertion_follows_playback_moves_the_timeline_selection_too() {
+    for linked in [true, false] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+        app.run("options.link_timeline_edit", json!({"value": linked})).unwrap();
+        app.run("edit.select", json!({"start": 0, "end": 12_000})).unwrap();
+        app.run("transport.play", json!({"from": 48_000})).unwrap();
+        app.handle_transport(0.25);
+        app.stop_play();
+        let edit = &app.engine.session().edit;
+        assert!(edit.selection.is_empty() && edit.selection.start > 48_000, "{:?}", edit.selection);
+        assert_eq!(edit.timeline_selection, edit.selection, "linked: {linked}");
+    }
+}
+
+/// Stop pressed again, with nothing playing, leaves the selections: there is no playback for the insertion to follow.
+#[test]
+fn stop_while_stopped_leaves_the_selections() {
+    let range = soundcraft_time::Range::new(12_000, 24_000);
+    for linked in [true, false] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+        app.run("options.link_timeline_edit", json!({"value": linked})).unwrap();
+        app.run("transport.play", json!({"from": 48_000})).unwrap();
+        app.handle_transport(0.25);
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        for timeline in [false, true] {
+            app.run("edit.select", json!({"start": range.start, "end": range.end, "timeline": timeline})).unwrap();
+        }
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        let edit = &app.engine.session().edit;
+        assert_eq!((edit.selection, edit.timeline_selection), (range, range), "linked: {linked}");
+    }
+}
+
+/// A click on the strip of the Video Universe window moves the playhead. With the selections unlinked, the range and the clip
+/// selected for editing stay (#1925).
+#[test]
+fn the_video_universe_strip_leaves_an_unlinked_edit_selection() {
+    for linked in [true, false] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.engine.session_mut().add_track(soundcraft_model::TrackKind::Video, soundcraft_model::ChannelFormat::Mono, None);
+        let clip = app.engine.session().track_by_name("Kick").unwrap().clips()[0].clone();
+        app.run("options.link_timeline_edit", json!({"value": linked})).unwrap();
+        app.run("edit.select", json!({"clips": [clip.id.0]})).unwrap();
+        app.ui.show_video_universe = true;
+        let mut h = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(egui::vec2(1600.0, 1000.0))
+            .build_ui_state(
+                |ui, app: &mut SoundApp| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
+        h.run_steps(4);
+        let strip = h.ctx.memory(|m| m.area_rect(egui::Id::unique("Video Universe"))).unwrap();
+        let click = egui::pos2(strip.max.x - 40.0, strip.center().y);
+        h.hover_at(click);
+        h.drag_at(click);
+        h.drop_at(click);
+        h.run_steps(2);
+        let edit = &h.state().engine.session().edit;
+        let at = edit.timeline_selection;
+        assert!(at.is_empty() && at.start > clip.end(), "the playhead goes where the click was: {at:?}");
+        let (selection, clips) = if linked { (at, vec![]) } else { (clip.range(), vec![clip.id]) };
+        assert_eq!((edit.selection, &edit.selected_clips), (selection, &clips), "linked: {linked}");
+    }
 }
 
 #[test]
@@ -3497,6 +3583,52 @@ fn a_looped_latch_pass_touched_in_two_rounds_is_one_undo_step() {
     play_frames(&mut app, 10);
     stop_pass(&mut app);
     assert_eq!(app.engine.undo_history().len(), undo + 1, "the pass and its touches are one undo step");
+}
+
+/// With the selections unlinked and Insertion Follows Playback on, Undo of an automation pass goes back to the range it went
+/// over, so Play plays that again. After an edit, or a locate since the pass, it leaves where playback stopped.
+#[test]
+fn undo_of_an_unlinked_pass_goes_back_to_the_range_that_was_played() {
+    let range = |sec| soundcraft_time::Range::new(2 * sec, 6 * sec);
+    // After each Undo: whether the timeline selection is back at the range, or still where Stop left it.
+    for (steps, back) in [
+        (&["ride", "play"][..], &[true][..]),
+        (&["ride", "play", "rename", "play"], &[false, true]),
+        (&["ride", "play", "rename", "ride", "play"], &[true, true, true]),
+        // The fader still glides back when the playhead leaves, so the pass writes once more.
+        (&["ride", "locate", "play"], &[false]),
+        // Nothing was written, so the step undone is the edit before the pass.
+        (&[], &[false]),
+    ] {
+        let (mut app, kick, sec) = kick_ride("touch");
+        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+        app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
+        app.run("edit.select", json!({"start": range(sec).start, "end": range(sec).end, "timeline": true})).unwrap();
+        app.run("track.rename", json!({"track": "Snare", "name": "Rim"})).unwrap();
+        let before = app.engine.undo_history().len();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 10);
+        for step in steps {
+            match *step {
+                "ride" => {
+                    grab_fader(&mut app, kick, -30.0);
+                    play_frames(&mut app, 2);
+                    let_go(&mut app);
+                }
+                "rename" => drop(app.run("track.rename", json!({"track": "Rim", "name": "Snare"})).unwrap()),
+                "locate" => drop(app.run("transport.locate", json!({"at": 8 * sec})).unwrap()),
+                _ => play_frames(&mut app, 10),
+            }
+        }
+        let stopped = soundcraft_time::Range::point(stop_pass(&mut app));
+        assert_eq!(app.engine.undo_history().len() - before, steps.iter().filter(|s| ["ride", "rename"].contains(s)).count(), "{steps:?}");
+        let played = |app: &SoundApp| soundcraft_engine::playback_range(app.engine.session());
+        assert_eq!(played(&app), stopped, "{steps:?}");
+        for (i, back) in back.iter().enumerate() {
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(played(&app), if *back { range(sec) } else { stopped }, "{steps:?}, undo {}", i + 1);
+        }
+    }
 }
 
 /// Letting go in Touch and stopping before the next write still ends the lane at the stop point

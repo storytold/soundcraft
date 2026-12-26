@@ -5000,6 +5000,22 @@ fn a_session_replaced_during_a_drag_along_a_timebase_ruler_ends_the_drag() {
     assert_eq!(h.state().engine.session().edit.selection, Range::point(0), "the old anchor writes nothing in the new session");
 }
 
+/// Unlinked, a click on a timebase ruler moves where Play starts, and leaves what is selected for editing alone (#1925).
+#[test]
+fn an_unlinked_click_on_a_timebase_ruler_moves_only_the_timeline_selection() {
+    let clip = soundcraft_engine::demo::demo_engine().session().track_by_name("Kick").unwrap().clips()[0].id;
+    let commands =
+        [("edit.select", json!({"start": 0})), ("options.link_timeline_edit", json!({"value": false})), ("edit.select", json!({"clips": [clip.0]}))];
+    let mut h = harness_with_ruler("min_secs", &commands);
+    let before = h.state().engine.session().edit.clone();
+    let p = ruler_point(&h, 110.0);
+    let at = sample_at(h.state().engine.session(), timeline(&h), p.x);
+    click_with(&mut h, p, egui::Modifiers::NONE);
+    let edit = &h.state().engine.session().edit;
+    assert_eq!((edit.timeline_selection, h.state().position()), (Range::point(at), at));
+    assert_eq!((edit.selection, &edit.selected_clips), (before.selection, &before.selected_clips), "the edit selection stays");
+}
+
 /// Unlinked, a drag along a ruler leaves what is selected for editing alone, and the ruler marks the range it set (#1925).
 #[test]
 fn an_unlinked_drag_along_a_timebase_ruler_sets_only_the_timeline_selection() {

@@ -90,9 +90,19 @@ impl SoundApp {
         (fresh && !self.engine.session().tracks.iter().any(|t| t.mixer.record_arm)).then_some(why)
     }
 
-    /// Current transport position (playhead while playing, else the edit insertion).
+    /// Current transport position (playhead while playing, else where Play starts).
     pub fn position(&self) -> Samples {
-        if self.engine.transport.playing { self.engine.transport.position } else { self.engine.session().edit.selection.start }
+        if self.engine.transport.playing { self.engine.transport.position } else { soundcraft_engine::playback_range(self.engine.session()).start }
+    }
+
+    /// Move the edit insertion point to `at`, and the playhead with it while the edit and timeline selections are linked.
+    /// The selected clips stay selected, as step entry goes on in them. A record pass goes on either way.
+    pub(crate) fn move_insertion(&mut self, at: Samples) {
+        let _ = if self.engine.session().edit.link_timeline_edit {
+            self.run("transport.locate", json!({"at": at, "cue": true}))
+        } else {
+            self.run("edit.select", json!({"start": at, "keep_clips": true}))
+        };
     }
 
     /// Notes that the record pass is at `at`: from the start of its punch or loop range on, it ran
@@ -175,6 +185,12 @@ impl SoundApp {
     }
 
     pub(crate) fn stop_play(&mut self) {
+        // Pressed while stopped, Stop has no playback to follow: the position is where an earlier one ended.
+        self.stop_transport(self.engine.transport.playing);
+    }
+
+    /// Stop the transport. `played` is whether this ends playback, which Insertion Follows Playback then follows.
+    fn stop_transport(&mut self, played: bool) {
         let speed = self.pass_speed();
         if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
@@ -204,24 +220,19 @@ impl SoundApp {
         // mutable borrow, so no session borrow may span it.
         let (follow_insertion, after_playback, scroll) = {
             let s = self.engine.session();
-            (s.edit.insertion_follows_playback, s.edit.scrolling == "after_playback", s.edit.zoom.scroll)
+            (played && s.edit.insertion_follows_playback, s.edit.scrolling == "after_playback", s.edit.zoom.scroll)
         };
         // A selection moved or made during the record pass is where the transport goes after it.
         let cued = std::mem::take(&mut self.selection_cued);
         if follow_insertion && !cued {
-            let pos = self.engine.transport.position;
-            let edit = &mut self.engine.session_mut().edit;
-            edit.selection = Range::point(pos);
-            if edit.link_timeline_edit {
-                edit.timeline_selection = edit.selection;
-            }
+            self.engine.follow_playback(self.engine.transport.position);
         }
         self.edit_layout.stopped = after_playback.then_some((scroll, self.engine.transport.position));
         self.edit_layout.follow_hold = false;
     }
 
     /// Start a record pass, into `asked` when the Record was asked with another selection than
-    /// the edit selection now (a Return to Zero after it moved that), else the edit selection.
+    /// the one played now (a Return to Zero after it moved that), else [`soundcraft_engine::playback_range`].
     pub(crate) fn start_recording(&mut self, asked: Option<Range>) {
         // The input cannot arm the next takes while it still takes in the last punch's tail.
         self.settle_take_tail();
@@ -302,7 +313,7 @@ impl SoundApp {
 
     /// Start the record pass that captures `takes` (none for a MIDI-only pass): punch in at the
     /// playhead while playing, or play from the pre-roll into the selection (looped when loop
-    /// recording). `asked` is the selection the Record was asked with, when that is no longer the edit selection.
+    /// recording). `asked` is the selection the Record was asked with, when that is no longer the one played.
     fn begin_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>, asked: Option<Range>) {
         self.lost_shown = 0;
         self.punch_reached = false;
@@ -315,7 +326,7 @@ impl SoundApp {
         // A pass started: an audio device problem said before it no longer holds the status line,
         // so a MIDI device lost during this pass is said.
         self.audio_problem = None;
-        self.record_selection = Some(self.engine.session().edit.selection);
+        self.record_selection = Some(soundcraft_engine::playback_range(self.engine.session()));
         // A selection kept from an earlier pass that was punched out on the fly is not this one's.
         self.selection_cued = false;
         self.record_heard_lag = 0;
@@ -330,7 +341,7 @@ impl SoundApp {
             return;
         }
         let e = self.engine.session().edit.clone();
-        let sel = asked.unwrap_or(e.selection);
+        let sel = asked.unwrap_or_else(|| soundcraft_engine::playback_range(self.engine.session()));
         let (pre, post) = if e.pre_post_roll { (e.pre_roll, e.post_roll) } else { (0, 0) };
         let from = (sel.start - pre).max(0);
         // Loop recording needs a selection the transport will loop: one too short for that is
@@ -642,8 +653,8 @@ impl SoundApp {
     fn end_record_pass(&mut self, midi_pass: Option<u64>, cut: bool) {
         self.engine.transport.recording = false;
         self.stop_note.clear();
-        // A selection made during the pass (a drag in the track area) stays after Stop.
-        if self.record_selection.take().is_some_and(|at_start| at_start != self.engine.session().edit.selection) {
+        // A selection to play made during the pass (a drag in the track area, while linked) stays after Stop.
+        if self.record_selection.take().is_some_and(|at_start| at_start != soundcraft_engine::playback_range(self.engine.session())) {
             self.selection_cued = true;
         }
         let mut end = self.take_end(midi_pass, cut);
@@ -896,6 +907,7 @@ impl SoundApp {
         // this one (an automation pass continues the step on top of the history).
         if !ids.is_empty() || midi_clips > 0 {
             self.engine.end_merge();
+            self.engine.note_pass();
         }
         let kept_for_offset = placed.kept_for_offset;
         let offset_kept = (!kept_for_offset.is_empty()).then(|| self.offset_kept_status(&kept_for_offset, record_offset));
@@ -1388,13 +1400,22 @@ impl SoundApp {
         }
     }
 
+    /// Runs a command as part of the automation pass, whose writes are one undo step until another edit or Stop.
+    fn write_in_pass(&mut self, id: &str, params: &serde_json::Value) {
+        let _ = self.engine.execute_merged(id, params, PASS);
+        // A write that changes nothing adds no step, and the newest one can be another edit then.
+        if self.engine.merge_key() == Some(PASS) {
+            self.engine.note_pass();
+        }
+    }
+
     /// Writes one point of the pass; with `from`, the points after `from` up to it go first.
     fn put_point(&mut self, t: TrackId, param: &str, at: Samples, value: f32, from: Samples) {
         let mut point = serde_json::json!({"track": t.0, "param": param, "at": at, "value": value});
         if from != i64::MIN {
             point["from"] = from.into();
         }
-        let _ = self.engine.execute_merged("automation.set_point", &point, PASS);
+        self.write_in_pass("automation.set_point", &point);
     }
 
     /// Lanes no longer written while playing (a Touch fader let go): back to the curve they had
@@ -1437,7 +1458,7 @@ impl SoundApp {
         let level = self.write_pass.levels.get(&(t, param.to_string())).copied().unwrap_or(now);
         let reached = self.engine.session().track(t).and_then(|tr| tr.lane(&p)).map_or(level, |l| l.value_at(last, level));
         let clear = serde_json::json!({"track": t.0, "param": param, "start": step, "end": back.saturating_add(1)});
-        let _ = self.engine.execute_merged("automation.clear", &clear, PASS);
+        self.write_in_pass("automation.clear", &clear);
         self.put_point(t, param, last, reached, i64::MIN);
         self.put_point(t, param, step, lane.value_at(step, level), i64::MIN);
         for pt in lane.points.iter().filter(|pt| pt.at > step && pt.at <= back) {
@@ -1564,7 +1585,7 @@ impl SoundApp {
             }
         }
         for t in written {
-            let _ = self.engine.execute_merged("mix.automation_mode", &serde_json::json!({"track": t.0, "mode": "latch"}), PASS);
+            self.write_in_pass("mix.automation_mode", &serde_json::json!({"track": t.0, "mode": "latch"}));
         }
         self.touched.clear();
         self.touched_sends.clear();
@@ -1572,9 +1593,10 @@ impl SoundApp {
         self.engine.end_merge();
     }
 
-    /// Play from the selection, honouring loop playback and selection end.
+    /// Play from the timeline selection (the edit selection while the two are linked), honouring loop playback and
+    /// selection end.
     pub fn play_from_selection(&mut self) {
-        self.play_range(self.engine.session().edit.selection);
+        self.play_range(soundcraft_engine::playback_range(self.engine.session()));
     }
 
     /// Play `sel` in a loop or to its end, or on from an insertion point.
@@ -1689,7 +1711,14 @@ impl SoundApp {
         self.finish_recording_at_locate(midi_pass);
         self.locate(at);
         self.selection_cued = cue_after;
-        self.stop_play();
+        // The pass was playing up to here, although the transport is marked as stopped already. Unlinked, a jump moves only the
+        // selection that is played.
+        let edit = &self.engine.session().edit;
+        let selected = (!edit.link_timeline_edit).then_some(edit.selection);
+        self.stop_transport(true);
+        if let Some(selected) = selected {
+            self.engine.session_mut().edit.selection = selected;
+        }
     }
 
     /// Locate to zero, stopping there when that ended a record pass.
@@ -5243,6 +5272,211 @@ mod tests {
         player.stop();
         let _ = std::fs::remove_file(&clip);
         assert!(heard > 0.000_1, "the armed track's clip is heard in the pre-roll (peak {heard})");
+    }
+
+    /// With the selections unlinked, Record covers the timeline selection, as a punch or in a loop, or goes on from its
+    /// insertion point (#1925).
+    #[test]
+    fn an_unlinked_record_pass_covers_the_timeline_selection() {
+        let range = Range::new(48_000, 96_000);
+        for (timeline, loop_record, punch, played) in [
+            (range, false, Some(range), (48_000, Some(96_000), None)),
+            (range, true, Some(range), (48_000, None, Some(range))),
+            (Range::point(48_000), false, None, (48_000, None, None)),
+        ] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let edit = &mut app.engine.session_mut().edit;
+            (edit.selection, edit.timeline_selection, edit.link_timeline_edit) = (Range::new(12_000, 24_000), timeline, false);
+            edit.loop_record = loop_record;
+            app.begin_recording(Vec::new(), None);
+            assert_eq!((app.record_start, app.punch, app.sim), (48_000, punch, Some(played)), "{timeline:?}, loop record: {loop_record}");
+        }
+    }
+
+    /// Loop Record on the first track over 192 000 to 384 000, marked as the timeline selection, half a second in, with a note
+    /// played at 200 000. The edit selection is not linked to it and covers 480 000 to 528 000.
+    fn unlinked_loop_pass() -> SoundApp {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        app.run("mix.record_arm", json!({"value": true})).unwrap();
+        let t = app.engine.session().tracks[0].id;
+        app.run("midi.new_clip", json!({"track": t.0, "start": 720_000, "end": 768_000})).unwrap();
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        app.run("options.loop_record", json!({"value": true})).unwrap();
+        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+        app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
+        app.run("edit.select", json!({"start": 192_000, "end": 384_000, "timeline": true})).unwrap();
+        app.run("edit.select", json!({"tracks": [t.0], "start": 480_000, "end": 528_000, "exact": true})).unwrap();
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        app.handle_transport(0.5);
+        assert!(app.engine.transport.recording && app.play_loop == Some(Range::new(192_000, 384_000)));
+        play_note(&mut app, 200_000);
+        app
+    }
+
+    /// Unlinked, the edit selection has no part in a record pass: moving it, by any of the ways that move the insertion, leaves
+    /// the loop recording, and after Stop the timeline selection still follows playback.
+    #[test]
+    fn editing_elsewhere_during_an_unlinked_record_pass_leaves_the_pass_alone() {
+        for how in ["selection", "tab", "next clip edge", "step input"] {
+            let mut app = unlinked_loop_pass();
+            let clip = app.engine.session().tracks[0].clips()[0].id;
+            let before = app.engine.session().edit.selection;
+            match how {
+                "selection" => drop(app.run("edit.select", json!({"start": 576_000, "end": 624_000})).unwrap()),
+                "tab" => drop(app.run("edit.tab", json!({})).unwrap()),
+                "next clip edge" => crate::shortcuts::tab_clip(&mut app, false),
+                _ => crate::panels::windows::step_input(&mut app, clip, 60),
+            }
+            assert_ne!(app.engine.session().edit.selection, before, "{how}: the edit selection moved");
+            app.handle_transport(1.0 / 60.0);
+            assert!(app.engine.transport.recording && app.play_loop.is_some(), "{how}: the loop goes on recording");
+            assert_eq!(soundcraft_engine::playback_range(app.engine.session()), Range::new(192_000, 384_000), "{how}");
+            app.handle_transport(0.5);
+            let stopped = app.engine.transport.position;
+            app.run("transport.stop", json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            assert_eq!(app.position(), stopped, "{how}: the timeline selection follows playback");
+            assert_eq!(takes(&app).iter().find(|t| t.0 == 192_000), Some(&(192_000, 384_000, 1)), "{how}: the whole loop take");
+        }
+    }
+
+    /// Unlinked, the commands that move the transport do to a record pass what they do while linked: a locate ends it and plays
+    /// on, Return to Zero ends it and stops, a marker recall lets it go on. The take is kept each time, where it was recorded,
+    /// and the edit selection stays unless a marker moves it.
+    #[test]
+    fn a_jump_during_an_unlinked_record_pass_keeps_the_take_of_the_timeline_selection() {
+        for cmd in ["transport.locate", "transport.rtz", "markers.recall"] {
+            let mut app = unlinked_loop_pass();
+            app.run("markers.add", json!({"at": 48_000, "number": 1})).unwrap();
+            app.run(cmd, json!({"at": 624_000, "number": 1})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            let recall = cmd == "markers.recall";
+            assert_eq!(app.engine.transport.recording, recall, "{cmd}");
+            assert_eq!(app.is_playing(), cmd != "transport.rtz", "{cmd}");
+            let edit = if recall { Range::point(48_000) } else { Range::new(480_000, 528_000) };
+            assert_eq!(app.engine.session().edit.selection, edit, "{cmd}: the edit selection");
+            if recall {
+                app.run("transport.stop", json!({})).unwrap();
+                app.handle_transport(1.0 / 60.0);
+                assert_eq!(app.position(), 48_000, "the marker is where Play goes on after Stop");
+            }
+            assert_eq!(takes(&app).iter().find(|t| t.0 == 192_000), Some(&(192_000, 384_000, 1)), "{cmd}: the loop take");
+        }
+    }
+
+    /// A move that ends a record pass and stops there puts the insertion point there too, with Insertion Follows Playback on,
+    /// also when the range that was recorded holds the place: the next Record goes on from it.
+    #[test]
+    fn a_step_or_return_to_zero_that_ends_a_pass_takes_the_insertion_along() {
+        for linked in [true, false] {
+            for (cmd, start) in [("transport.rewind", 192_000), ("transport.fast_forward", 192_000), ("transport.rtz", 0)] {
+                let mut app = unlinked_loop_pass();
+                app.run("transport.stop", json!({})).unwrap();
+                app.handle_transport(1.0 / 60.0);
+                app.run("options.link_timeline_edit", json!({"value": linked})).unwrap();
+                let range = Range::new(start, start + 192_000);
+                app.run("edit.select", json!({"start": range.start, "end": range.end, "timeline": true})).unwrap();
+                app.run("transport.record", json!({})).unwrap();
+                app.handle_transport(1.0 / 60.0);
+                app.handle_transport(2.0);
+                let at = app.run(cmd, json!({"seconds": 1})).unwrap()["at"].as_i64().unwrap();
+                assert!(range.contains(at), "{cmd}: the range holds {at}");
+                app.handle_transport(1.0 / 60.0);
+                assert!(!app.engine.transport.recording && !app.is_playing(), "{cmd}, linked: {linked}: the pass ends and stops");
+                assert_eq!(soundcraft_engine::playback_range(app.engine.session()), Range::point(at), "{cmd}, linked: {linked}");
+                if !linked {
+                    assert_ne!(app.engine.session().edit.selection, Range::point(at), "{cmd}: the edit selection stays");
+                }
+            }
+        }
+    }
+
+    /// Unlinked, a Record and a Return to Zero handled in the same frame: the pass starts at the timeline selection it was asked
+    /// with, not at the edit selection and not at zero.
+    #[test]
+    fn a_record_queued_before_return_to_zero_starts_at_the_timeline_selection() {
+        let mut app = unlinked_loop_pass();
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        app.run("edit.select", json!({"start": 96_000, "end": 144_000, "timeline": true})).unwrap();
+        app.run("transport.record", json!({})).unwrap();
+        app.run("transport.rtz", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert_eq!(app.record_start, 96_000);
+        assert!(!app.engine.transport.recording && !app.is_playing() && app.position() == 0, "then Return to Zero ends it");
+    }
+
+    /// With the selections unlinked and Insertion Follows Playback on, Stop moves the timeline selection too. Undo of a take
+    /// goes back to the range it was recorded over, so Record covers that again. A range marked since the take stays.
+    #[test]
+    fn undo_of_an_unlinked_take_goes_back_to_the_range_that_was_recorded() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        // Each second of playback is 48 000 samples.
+        let (range, other) = (Range::new(96_000, 384_000), Range::new(480_000, 960_000));
+        let go = |app: &mut SoundApp, step: &str| {
+            let mark = |r: Range| ("edit.select", json!({"start": r.start, "end": r.end, "timeline": true}));
+            let (id, params) = match step {
+                "range" => mark(range),
+                "other range" => mark(other),
+                "rename" => ("track.rename", json!({"track": "Keys", "name": "Piano"})),
+                "play" => ("transport.play", json!({})),
+                "stop" => ("transport.stop", json!({})),
+                "undo" => ("edit.undo", json!({})),
+                _ => ("transport.record", json!({})),
+            };
+            app.run(id, params).unwrap();
+            app.handle_transport(0.0);
+            if step == "take" {
+                app.midi_take.push(RecordedMidi { at: app.position() + 1_000, port: 0, status: 0x90, data1: 60, data2: 100 });
+            }
+            app.handle_transport(1.0);
+        };
+        for (steps, back) in [
+            (&["take", "stop", "undo"][..], range),
+            (&["take", "stop", "play", "stop", "undo"], range),
+            (&["take", "stop", "rename", "play", "stop", "undo", "undo"], range),
+            (&["take", "stop", "take", "stop", "undo"], Range::point(144_000)),
+            (&["take", "stop", "take", "stop", "undo", "undo"], range),
+            // Record pressed again ends the take, and playback goes on.
+            (&["take", "record", "stop", "undo"], range),
+            (&["take", "stop", "other range", "undo"], other),
+            (&["take", "stop", "other range", "play", "stop", "undo"], Range::point(528_000)),
+            // Nothing was played in this pass, so the step undone is the edit before it.
+            (&["rename", "record", "stop", "undo"], Range::point(144_000)),
+        ] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+            app.run("mix.record_arm", json!({"value": true})).unwrap();
+            app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+            app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
+            go(&mut app, "range");
+            for step in steps {
+                go(&mut app, step);
+            }
+            go(&mut app, "record");
+            assert_eq!((app.record_start, app.punch), (back.start, (!back.is_empty()).then_some(back)), "{steps:?}");
+        }
+    }
+
+    /// Such a pass has no undo step, so Undo takes back the edit before it and leaves the insertion point where Stop put it.
+    #[test]
+    fn undo_after_an_unlinked_pass_that_changed_nothing_leaves_the_insertion_point() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+        app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
+        app.run("edit.select", json!({"start": 48_000, "end": 96_000, "timeline": true})).unwrap();
+        let point = json!({"track": "Kick", "param": "volume", "at": 48_000, "value": -6.0});
+        app.run("automation.set_point", point.clone()).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        app.handle_transport(0.5);
+        app.write_in_pass("automation.set_point", &point);
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(soundcraft_engine::playback_range(app.engine.session()), Range::point(72_000));
     }
 
     /// A loop recording that placed no clip says why: a take file that could not be read is

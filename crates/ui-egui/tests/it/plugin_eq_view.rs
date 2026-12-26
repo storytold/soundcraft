@@ -119,6 +119,7 @@ fn a_band_dragged_during_an_automation_pass_joins_its_undo_step() {
 fn escape_cancels_a_held_band_drag_without_adding_an_undo_step() {
     for return_to_start in [false, true] {
         let (mut h, track) = harness();
+        h.state_mut().engine.execute("options.link_timeline_edit", &json!({"value": false})).unwrap();
         let before = params(&h, track);
         let steps = h.state().engine.undo_history().len();
         let from = node(&h, "LMF").center();
@@ -134,8 +135,9 @@ fn escape_cancels_a_held_band_drag_without_adding_an_undo_step() {
             assert_eq!(changed(&before, &params(&h, track)), vec!["low_mid_freq", "low_mid_gain"]);
         }
         assert_eq!(h.state().engine.undo_history().len(), steps + 1);
-        let insertion = soundcraft_time::Range::point(12_345);
-        h.state_mut().engine.session_mut().edit.selection = insertion;
+        let selections = (soundcraft_time::Range::point(12_345), soundcraft_time::Range::new(20_000, 30_000));
+        let edit = &mut h.state_mut().engine.session_mut().edit;
+        (edit.selection, edit.timeline_selection) = selections;
         h.state_mut().engine.execute("view.waveform_zoom", &json!({"value": 3.0})).unwrap();
         h.state_mut().engine.execute("view.zoom_set", &json!({"samples_per_px": 512.0})).unwrap();
         h.state_mut().engine.execute("view.zoom_preset", &json!({"preset": 2, "store": true})).unwrap();
@@ -143,7 +145,8 @@ fn escape_cancels_a_held_band_drag_without_adding_an_undo_step() {
         h.key_press(egui::Key::Escape);
         h.run_steps(1);
         assert!(changed(&before, &params(&h, track)).is_empty());
-        assert_eq!(h.state().engine.session().edit.selection, insertion, "cancelling the EQ drag must retain an independent insertion point");
+        let edit = &h.state().engine.session().edit;
+        assert_eq!((edit.selection, edit.timeline_selection), selections, "cancelling the EQ drag must retain independent selections");
         assert_eq!(h.state().engine.session().edit.zoom, zoom, "cancelling must retain independent view state");
         assert_eq!(h.state().engine.undo_history().len(), steps, "cancelling the drag must restore history");
     }

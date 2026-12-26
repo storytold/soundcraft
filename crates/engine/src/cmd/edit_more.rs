@@ -128,8 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             paste_to_current_automation
         ),
         cmd!(noundo "edit.play_timeline", "Play Timeline", ["Edit", "Selection"], None, "{} — plays the timeline selection", always, |e, _| {
-            let edit = &e.session().edit;
-            let r = if edit.link_timeline_edit { edit.selection } else { edit.timeline_selection };
+            let r = crate::playback_range(e.session());
             e.transport_requests.push(TransportRequest::Locate(r.start));
             e.transport_requests.push(TransportRequest::PlayRange(r));
             Ok(json!({"start": r.start, "end": r.end}))

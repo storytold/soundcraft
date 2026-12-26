@@ -1267,7 +1267,7 @@ pub(crate) fn tab_clip(app: &mut SoundApp, back: bool) {
     edges.sort_unstable();
     let next = if back { edges.iter().rev().find(|e| **e < at).copied() } else { edges.iter().find(|e| **e > at).copied() };
     if let Some(n) = next {
-        let _ = app.run("transport.locate", json!({"at": n, "cue": true}));
+        app.move_insertion(n);
     }
 }
 

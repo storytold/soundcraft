@@ -346,8 +346,9 @@ pub(super) fn plays_on(e: &Engine) -> bool {
 /// Write the note a fret plays into a MIDI clip. Without `start_ticks` the note goes at the
 /// insertion point, which must be inside the clip, and the insertion point then moves on by the
 /// note's length, so successive frets write a line of notes. While playing, only the insertion point
-/// moves and playback goes on where it is; stopped, the transport goes with it. While recording, the
-/// insertion point stays where it is, so only a write with `start_ticks` is taken then.
+/// moves and playback goes on where it is; stopped, the transport goes with it while the edit and
+/// timeline selections are linked. While recording, the insertion point stays where it is, so only a
+/// write with `start_ticks` is taken then.
 fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.fret_write";
     let id = clip_id(p, CMD)?;
@@ -397,7 +398,7 @@ fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
         let s = e.session_mut();
         let next = s.tempo.tick_to_samples(base.saturating_add(start).saturating_add(length), sr);
         s.edit.selection = soundcraft_time::Range::point(next);
-        if !playing {
+        if !playing && s.edit.link_timeline_edit {
             s.edit.playhead = next;
             e.transport_requests.push(crate::TransportRequest::Locate(next));
         }
@@ -1258,6 +1259,20 @@ mod tests {
             e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0})).unwrap();
             assert!(locates(&e));
         }
+    }
+
+    /// Unlinked, a line of notes moves the edit insertion alone, as Tab does: Play still starts where it did (#1925).
+    #[test]
+    fn an_unlinked_fret_write_leaves_the_playhead() {
+        let mut e = Engine::default();
+        let clip = guitar_clip(&mut e);
+        e.execute("options.link_timeline_edit", &json!({"value": false})).unwrap();
+        let before = e.session().edit.clone();
+        let wrote = e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0})).unwrap();
+        let edit = &e.session().edit;
+        assert_eq!(edit.selection.start, wrote["next"], "the insertion point moves on");
+        assert_eq!((edit.timeline_selection, edit.playhead), (before.timeline_selection, before.playhead));
+        assert_eq!(e.transport_requests, []);
     }
 
     #[test]

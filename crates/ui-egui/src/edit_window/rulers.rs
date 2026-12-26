@@ -267,11 +267,6 @@ fn marker_drag(app: &mut SoundApp, ui: &mut Ui, s: &Session, shown: &MarkerRow, 
     ui.painter().with_clip_rect(row).line_segment([pos2(x, row.min.y + 1.0), pos2(x, row.max.y - 1.0)], Stroke::new(2.0, Tokens::current().accent));
 }
 
-/// The timeline selection, which is the edit selection while the two are linked.
-fn timeline_selection(s: &Session) -> Range {
-    if s.edit.link_timeline_edit { s.edit.selection } else { s.edit.timeline_selection }
-}
-
 /// A primary-button drag along a timebase ruler: the sample under the press, where that was, and whether the pointer has
 /// moved sideways enough to select a range.
 #[derive(Clone, Copy)]
@@ -698,7 +693,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             }
         }
         if i == main {
-            let sel = timeline_selection(&s);
+            let sel = soundcraft_engine::playback_range(&s);
             let (x0, x1) = (x_of(&s, tl, sel.start), x_of(&s, tl, sel.end));
             // The start's left half reaches out to the left of the timeline when the start is at its
             // edge (a new session: insertion at 0, scroll 0), so the clip widens by that much, over
