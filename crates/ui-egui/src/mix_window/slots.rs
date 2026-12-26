@@ -133,7 +133,12 @@ fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
                 p.rect(field, 1.0, fill, Stroke::new(1.0, border), StrokeKind::Inside);
             }
             if let Some(letter) = letter {
-                let ink = if pre_fader && !muted { t.text_dark } else { color };
+                // A muted pre-fader letter stands on black, whatever the slot under it.
+                let ink = match (pre_fader, muted) {
+                    (true, false) => t.text_dark,
+                    (true, true) => t.mute,
+                    _ => color,
+                };
                 p.text(pos2(r.min.x + 2.5, r.center().y), Align2::LEFT_CENTER, letter, bold(NAME_SIZE), ink);
             } else {
                 let at = at + vec2(0.0, 0.5);
@@ -169,8 +174,8 @@ pub(super) fn used_slot(p: &egui::Painter, r: Rect, faces: [Color32; 2], mark: M
         let well = level_icon(r);
         p.rect_filled(well, 1.0, Color32::BLACK);
         let inner = well.shrink(1.0);
-        p.rect_filled(inner, 0.0, Color32::from_rgb(36, 38, 8));
-        p.rect_filled(inner.with_min_y(inner.max.y - inner.height() * k.clamp(0.0, 1.0)), 0.0, Color32::from_rgb(51, 49, 11));
+        p.rect_filled(inner, 0.0, t.readouts.level);
+        p.rect_filled(inner.with_min_y(inner.max.y - inner.height() * k.clamp(0.0, 1.0)), 0.0, t.readouts.level_fill);
         text.max.x = well.min.x - 1.0;
     }
     let g = p.layout_no_wrap(name.to_string(), bold(NAME_SIZE), color);
