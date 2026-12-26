@@ -1,7 +1,7 @@
 //! Restore missing audio using the same reader as session open.
-use super::*;
-use crate::cmd;
-use serde_json::json;
+use super::{CommandSpec, always, bad, str_param};
+use crate::{Engine, EngineError, Result, cmd};
+use serde_json::{Value, json};
 use soundcraft_model::SourceId;
 
 pub fn specs() -> Vec<CommandSpec> {
