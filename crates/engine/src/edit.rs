@@ -1276,14 +1276,22 @@ fn follow_automation(s: &mut Session, track: TrackId, from: Samples, (by, lock):
 
 /// [`follow_automation`] for a Shuffle trim: the points from `from` (the cut, or the clip's start when it comes out)
 /// up to the clip's old end move by `head` with its audio, and those from there up to the lock by `by`, each by where it
-/// was before the trim. The points under a trimmed head or end go.
-fn follow_trim_automation(s: &mut Session, track: TrackId, (from, end): (Samples, Samples), (head, by, lock): (Samples, Samples, Samples)) {
+/// was before the trim. The points under a trimmed head or the last `-tail` of the clip go. What is heard on either side
+/// of the clip's start keeps its value, as for [`cut_time_from_lane`].
+fn follow_trim_automation(
+    s: &mut Session,
+    track: TrackId,
+    (from, end): (Samples, Samples),
+    (head, tail, by, lock): (Samples, Samples, Samples, Samples),
+) {
     if !s.edit.automation_follows_edit || (head == 0 && by == 0) {
         return;
     }
-    let tail = by.saturating_sub(head);
+    // The clip starts here.
+    let start = from.saturating_add(head.min(0));
     let Some(t) = s.track_mut(track) else { return };
-    for l in &mut t.automation {
+    for l in t.automation.iter_mut().filter(|l| !l.points.is_empty()) {
+        let (before, after) = (l.value_at(start.saturating_sub(1), 0.0), l.value_at(from, 0.0));
         if head < 0 {
             l.clear_range(from.saturating_add(head), from);
         }
@@ -1295,6 +1303,14 @@ fn follow_trim_automation(s: &mut Session, track: TrackId, (from, end): (Samples
         }
         l.points.sort_by_key(|p| p.at);
         l.points.dedup_by_key(|p| p.at);
+        // Points go in only where the level would change otherwise.
+        let edges = [(start.saturating_sub(1), before), (start, after), (from.saturating_add(head), after)];
+        let changed = |l: &AutomationLane| edges.iter().any(|&(at, v)| (l.value_at(at, 0.0) - v).abs() > 1e-4);
+        if head != 0 && (l.points.is_empty() || changed(l)) {
+            for (at, v) in edges.into_iter().filter(|e| e.0 >= 0) {
+                l.set_point(at, v);
+            }
+        }
     }
 }
 
@@ -2634,9 +2650,11 @@ pub fn trim_clip(s: &mut Session, id: ClipId, start: Option<Samples>, end: Optio
     if shuffle {
         let (by, lock) = ripple(s, track, old_start.saturating_add(1), c.end().saturating_sub(old_end));
         // The audio from the cut on now plays from the clip's start, as after a Shuffle cut of the head; what
-        // was after the clip's end moves by the rest.
+        // was after the clip's end moves by the rest. The trimmed end is worked out from the clip, as the ripple can
+        // stop short of it.
         let head = old_start.saturating_sub(cut);
-        follow_trim_automation(s, track, (cut.max(old_start), old_end), (head, by, lock));
+        let tail = c.end().saturating_sub(old_end).saturating_sub(head);
+        follow_trim_automation(s, track, (cut.max(old_start), old_end), (head, tail, by, lock));
     }
     Some(c)
 }
