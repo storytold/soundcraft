@@ -6869,6 +6869,7 @@ dependencies = [
  "soundcraft-mix",
  "soundcraft-model",
  "soundcraft-time",
+ "web-time",
 ]
 
 [[package]]

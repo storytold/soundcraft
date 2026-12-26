@@ -1059,6 +1059,32 @@ mod save_tests {
         }
     }
 
+    /// The same for a song saved by its bare file name, which goes into the working folder. The test runs again in a
+    /// process of its own for that, as the working folder is the whole process's.
+    #[test]
+    fn a_song_saved_by_a_bare_name_counts_as_changed_when_its_audio_found_no_room() {
+        const CHILD: &str = "SOUNDCRAFT_TEST_BARE_NAME";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = Scratch::new("bare-name");
+            let test = "io::session::save_tests::a_song_saved_by_a_bare_name_counts_as_changed_when_its_audio_found_no_room";
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe).args([test, "--exact"]).env(CHILD, "1").current_dir(&dir.0).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let mut e = with_take(0.5);
+        e.execute("session.save_as", &json!({"path": "Song.scraft"})).unwrap();
+        std::fs::remove_file(&e.session().sources[0].path).unwrap();
+        let full = crate::io::DiskGoes::full();
+        assert!(e.execute("session.save", &json!({})).is_err());
+        drop(full);
+        assert!(e.is_dirty(), "only memory has the audio");
+        e.execute("session.save", &json!({})).unwrap();
+        assert!(!e.is_dirty(), "a save settles it");
+        reopen("Song.scraft");
+    }
+
     /// With the disk away, nothing tells that `vox.wav` and `Vox.wav` are one file on it.
     #[test]
     fn names_that_differ_in_case_count_as_one_file_after_a_failed_save() {

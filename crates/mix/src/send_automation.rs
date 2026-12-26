@@ -5,7 +5,7 @@ use super::MAX_CHANNELS;
 use super::pan::Matrix;
 use soundcraft_dsp::pan::{PanLaw, gains};
 use soundcraft_model::{AutoParam, AutomationPoint, Track};
-use soundcraft_time::Samples;
+use soundcraft_time::{Range, Samples};
 
 /// Source-sample age metadata only; it never changes routing or audio delay compensation.
 /// A mixed-age sum has no single source clock, so new send readers retain their legacy clock.
@@ -107,6 +107,12 @@ impl<'a> Reader<'a> {
         }
         let fraction = ((i128::from(pos) - i128::from(a.at)) as f64 / width as f64).clamp(0.0, 1.0);
         (f64::from(av) + (f64::from(b.value.clamp(lo, 1.0)) - f64::from(av)) * fraction) as f32
+    }
+
+    /// Whether a mute lane is on all through `range`. It holds each value up to the next point.
+    pub(super) fn stays_muted(mut self, range: Range) -> bool {
+        let points = self.points.iter().filter(|p| range.start < p.at && p.at < range.end);
+        points.map(|p| p.value).chain([self.value(range.start)]).all(|value| value >= 0.5)
     }
 }
 
