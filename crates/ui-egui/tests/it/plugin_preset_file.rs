@@ -314,6 +314,52 @@ fn the_browsers_preset_names_start_over_and_take_enter() {
     assert_eq!(kick_clips(&h), clips);
 }
 
+/// Opened from its button with Enter, a menu with a name has the keys in the name too. The same Enter, still held down,
+/// saves nothing.
+#[test]
+fn a_name_can_be_typed_at_once_in_a_menu_opened_with_enter() {
+    for button in ["Presets v", "Save current"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_a_selected_clip(dir.path());
+        if button == "Presets v" {
+            let track = app.engine.session().track_by_name("Kick").unwrap().id;
+            app.ui.plugin_windows.push((track, 0));
+        } else {
+            app.run("window.plugin_browser", json!({})).unwrap();
+            app.plugin_browser.side = soundcraft_ui_egui::plugin_browser::Side::All;
+        }
+        let mut h = crate::plugin_browser::harness(app);
+        if button == "Save current" {
+            h.event(egui::Event::Text("trim".into()));
+            h.run_steps(3);
+            h.key_press(Key::ArrowDown);
+            h.run_steps(4);
+        }
+        h.get_by_label(button).focus();
+        h.run_steps(3);
+        let enter = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        // Pressed again without a release: how a key held down arrives.
+        for _ in 0..4 {
+            h.event(enter(true));
+            h.run_steps(2);
+        }
+        h.event(enter(false));
+        h.run_steps(2);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "{button}: the held Enter saves nothing");
+        assert!(h.get_by_label("Preset name").is_focused(), "{button}: the name has the keys");
+        retype(&mut h, "Soft");
+        h.key_press(Key::Tab);
+        h.run_steps(3);
+        assert!(!h.get_by_label("Preset name").is_focused(), "{button}: Tab goes on to the other items");
+        h.get_by_label("Preset name").focus();
+        h.run_steps(3);
+        h.key_press(Key::Enter);
+        h.run_steps(4);
+        assert!(h.query_by_label("Preset name").is_none(), "{button}: Enter saves");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "{button}");
+    }
+}
+
 /// A name the Plugin Browser can't save or rename to leaves its menu open with the keys in the field, so Delete never
 /// reaches the clips selected behind it, and another name can be typed at once.
 #[test]

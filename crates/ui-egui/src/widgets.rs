@@ -1704,17 +1704,23 @@ pub fn menu_with_a_field<R>(ui: &mut egui::Ui, label: &str, items: impl FnOnce(&
     egui::InnerResponse::new(menu.map(|menu| menu.inner), response)
 }
 
-/// The name field of an open menu takes the keyboard whenever nothing else has it (the menu has just opened, or a click
-/// went beside its items), so a key such as Delete never reaches the clips selected behind the menu.
+/// The name field of a menu takes the keyboard when the menu opens, also from its button with a key, and whenever nothing
+/// else has it (a click went beside its items), so a key such as Delete never reaches the clips selected behind the menu.
 pub(crate) fn menu_field_has_keys(field: &egui::Response) {
-    if field.ctx.memory(|m| m.focused()).is_none() && !field.ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    let ctx = &field.ctx;
+    let pass = menu_pass(ctx);
+    let drawn = ctx.data_mut(|d| d.get_temp_mut_or_default::<Option<(egui::ViewportId, u64)>>(field.id.with("drawn")).replace(pass));
+    let opens = !drawn.is_some_and(|drawn| drawn_last_pass(ctx, drawn));
+    if (opens || ctx.memory(|m| m.focused()).is_none()) && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         field.request_focus();
     }
 }
 
-/// Whether Enter ended the typing in `field` this pass: it does what the button beside the field does.
+/// Whether Enter ended the typing in `field` this pass: it does what the button beside the field does. An Enter still
+/// held down from opening the menu doesn't.
 pub(crate) fn entered(field: &egui::Response) -> bool {
-    field.lost_focus() && field.ctx.input(|i| i.key_pressed(egui::Key::Enter))
+    let enter = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. });
+    field.lost_focus() && field.ctx.input(|i| i.events.iter().any(enter))
 }
 
 /// The pass that draws a menu with a name field in it, for [`drawn_last_pass`]. Each viewport counts its own passes.
