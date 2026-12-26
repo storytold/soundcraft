@@ -158,6 +158,30 @@ fn exports_need_replace_to_overwrite() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Windows: exporting over a file this user may write works where they may not change who else may,
+/// as in a shared folder with "Change" rights. Only the new file is left.
+#[cfg(windows)]
+#[test]
+fn exports_replace_a_file_whose_access_list_cannot_be_changed() {
+    let dir = std::env::temp_dir().join(format!("sc-export-no-access-change-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let folder = crate::io::access_for_tests::folder_without_change_of_access(&dir, "shared");
+    let mut e = crate::demo::demo_engine();
+    let clip = e.session().track_by_name("Kick").unwrap().clips()[0].id;
+    e.execute("edit.select", &json!({"tracks": ["Kick"], "clips": [clip.0]})).unwrap();
+    for (id, name) in [("file.export_clip_groups", "Take.scgrp"), ("file.export_midi", "Take.mid"), ("file.export_session_text", "Take.txt")] {
+        let (file, plain) = (folder.join(name), dir.join(name));
+        e.execute(id, &json!({"path": plain})).unwrap();
+        std::fs::write(&file, "keep me").unwrap();
+        e.execute(id, &json!({"path": file, "replace": true})).unwrap_or_else(|err| panic!("{id}: {err}"));
+        assert_eq!(std::fs::read(&file).unwrap().len(), std::fs::read(&plain).unwrap().len(), "{id}");
+        let left = std::fs::read_dir(&folder).unwrap().filter(|f| f.as_ref().unwrap().path().extension().is_some_and(|x| x == "part")).count();
+        assert_eq!(left, 0, "{id} left a copy");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A clip group's audio goes to a folder that another group can share, where the same source has the same file
 /// name. What is there stays, and audio that is there already isn't written again.
 #[test]
