@@ -206,8 +206,9 @@ with independent approval, and the `release` environment should require maintain
 a job can expose signing secrets. The environment reviewer setting is a GitHub repository setting,
 not a workflow change, and remains part of `soundcraft#881`.
 
-`cargo xtask workflows` runs in `cargo xtask ci` and scans every workflow `uses:` line. It accepts
-full commit SHAs, immutable Docker digests, local `./` actions and the explicit
+`cargo xtask workflows` runs in `cargo xtask ci`. It parses each workflow as YAML and inspects
+job and step `uses` entries, including quoted, flow-style, aliased and multiline YAML spellings.
+It accepts full commit SHAs, immutable Docker digests, local `./` actions and the explicit
 `craft-common-actions@main` exception; any other branch or tag fails the gate. The check does not
 make the shared workflow immutable; it keeps SoundCraft's side of the trust boundary explicit and
 prevents new undocumented mutable references.

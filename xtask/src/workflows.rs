@@ -8,6 +8,8 @@
 
 use std::fs;
 
+use saphyr::{AnnotatedMapping, AnnotatedSequence, LoadableYamlNode, MarkedYaml, Scalar, YamlData};
+
 use super::root;
 
 const WORKFLOW_DIR: &str = ".github/workflows";
@@ -82,42 +84,96 @@ pub fn check() -> Result<(), String> {
 
 fn scan_source(file: &str, source: &str) -> Scan {
     let mut scan = Scan::default();
-    for (index, line) in source.lines().enumerate() {
-        let Some(uses) = uses_value(line) else { continue };
-        scan.checked += 1;
-        if uses.starts_with("./") {
-            continue;
+    let docs = match MarkedYaml::load_from_str(source) {
+        Ok(docs) => docs,
+        Err(error) => {
+            scan.violations.push(format!("{file}: workflow YAML does not parse: {error}"));
+            return scan;
         }
-        let line_number = index + 1;
-        let Some((target, reference)) = uses.rsplit_once('@') else {
-            scan.violations.push(format!("{file}:{line_number}: `{uses}` names no `@ref`"));
-            continue;
-        };
-        if immutable_reference(reference) {
-            continue;
+    };
+    if docs.len() != 1 {
+        scan.violations.push(format!("{file}: workflow must contain exactly one YAML document"));
+        return scan;
+    }
+    let Some(root) = mapping(&docs[0]) else { return scan };
+    let Some(jobs) = mapping_value(root, "jobs").and_then(mapping) else { return scan };
+
+    for (_, job) in jobs {
+        let Some(job) = mapping(job) else { continue };
+        reject_merge_keys(&mut scan, file, job);
+        if let Some(uses) = mapping_value(job, "uses") {
+            scan_uses(&mut scan, file, uses);
         }
-        if let Some(allowed) = ALLOWED_MUTABLE.iter().find(|allowed| allowed.matches(target, reference)) {
-            scan.exceptions.push(format!("{file}:{line_number}: {target}@{reference} ({})", allowed.reason));
-        } else {
-            scan.violations.push(format!(
-                "{file}:{line_number}: `{uses}` is mutable; use a full commit SHA or immutable Docker digest, or record a reviewed exception"
-            ));
+        let Some(steps) = mapping_value(job, "steps").and_then(sequence) else { continue };
+        for step in steps {
+            if let Some(step) = mapping(step) {
+                reject_merge_keys(&mut scan, file, step);
+                if let Some(uses) = mapping_value(step, "uses") {
+                    scan_uses(&mut scan, file, uses);
+                }
+            }
         }
     }
     scan
 }
 
-/// The value of a one-line YAML `uses:` entry, without a list marker, quotes or trailing comment.
-fn uses_value(line: &str) -> Option<&str> {
-    let rest = line.trim_start();
-    let rest = rest.strip_prefix('-').map_or(rest, str::trim_start);
-    let rest = rest.strip_prefix("uses:")?.trim();
-    if rest.starts_with('#') {
-        return None;
+fn reject_merge_keys<'input>(scan: &mut Scan, file: &str, mapping: &AnnotatedMapping<'input, MarkedYaml<'input>>) {
+    if let Some((key, _)) = mapping.iter().find(|(key, _)| scalar_text(key) == Some("<<")) {
+        scan.violations.push(format!("{}:{}: YAML merge keys are unsupported in GitHub Actions jobs and steps", file, key.span.start.line()));
     }
-    let token = rest.split_whitespace().next()?;
-    let value = token.trim_matches(|c| c == '"' || c == '\'');
-    if value.is_empty() { None } else { Some(value) }
+}
+
+fn scan_uses(scan: &mut Scan, file: &str, node: &MarkedYaml<'_>) {
+    scan.checked += 1;
+    let line = node.span.start.line();
+    let Some(uses) = scalar_text(node) else {
+        scan.violations.push(format!("{file}:{line}: `uses` must be a scalar action or reusable-workflow reference"));
+        return;
+    };
+    if uses.starts_with("./") {
+        // Local actions are reviewed with this repository and have no external ref.
+    } else if let Some((target, reference)) = uses.rsplit_once('@') {
+        if immutable_reference(target, reference) {
+            // Pinned.
+        } else if let Some(allowed) = ALLOWED_MUTABLE.iter().find(|allowed| allowed.matches(target, reference)) {
+            scan.exceptions.push(format!("{file}:{line}: {target}@{reference} ({})", allowed.reason));
+        } else {
+            scan.violations.push(format!(
+                "{file}:{line}: `{uses}` is mutable; use a full commit SHA or immutable Docker digest, or record a reviewed exception"
+            ));
+        }
+    } else {
+        scan.violations.push(format!("{file}:{line}: `{uses}` names no `@ref`"));
+    }
+}
+
+fn mapping<'a, 'input>(node: &'a MarkedYaml<'input>) -> Option<&'a AnnotatedMapping<'input, MarkedYaml<'input>>> {
+    match &node.data {
+        YamlData::Mapping(mapping) => Some(mapping),
+        YamlData::Tagged(_, node) => mapping(node),
+        _ => None,
+    }
+}
+
+fn sequence<'a, 'input>(node: &'a MarkedYaml<'input>) -> Option<&'a AnnotatedSequence<MarkedYaml<'input>>> {
+    match &node.data {
+        YamlData::Sequence(sequence) => Some(sequence),
+        YamlData::Tagged(_, node) => sequence(node),
+        _ => None,
+    }
+}
+
+fn mapping_value<'a, 'input>(mapping: &'a AnnotatedMapping<'input, MarkedYaml<'input>>, key: &str) -> Option<&'a MarkedYaml<'input>> {
+    mapping.iter().find_map(|(candidate, value)| (scalar_text(candidate) == Some(key)).then_some(value))
+}
+
+fn scalar_text<'a, 'input>(node: &'a MarkedYaml<'input>) -> Option<&'a str> {
+    match &node.data {
+        YamlData::Value(Scalar::String(value)) => Some(value.as_ref()),
+        YamlData::Representation(value, ..) => Some(value.as_ref()),
+        YamlData::Tagged(_, node) => scalar_text(node),
+        _ => None,
+    }
 }
 
 /// `owner/repo` from `owner/repo/path`.
@@ -135,10 +191,12 @@ fn commit_sha(reference: &str) -> bool {
     reference.len() == 40 && reference.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// A full commit SHA or a Docker `sha256:` digest. Tags and branches are mutable.
-fn immutable_reference(reference: &str) -> bool {
+/// A full commit SHA, or (for a Docker target only) a `sha256:` digest. Tags and branches
+/// are mutable; a digest pins a Docker image but is not a Git ref.
+fn immutable_reference(target: &str, reference: &str) -> bool {
     commit_sha(reference)
-        || reference.strip_prefix("sha256:").is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        || (target.starts_with("docker://")
+            && reference.strip_prefix("sha256:").is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())))
 }
 
 #[cfg(test)]
@@ -148,22 +206,45 @@ mod tests {
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
     #[test]
-    fn reads_plain_quoted_and_listed_uses_lines() {
-        assert_eq!(uses_value("    uses: actions/checkout@v4"), Some("actions/checkout@v4"));
-        assert_eq!(uses_value("      - uses: \"actions/checkout@v4\" # latest"), Some("actions/checkout@v4"));
-        assert_eq!(uses_value("    uses: 'actions/checkout@v4'"), Some("actions/checkout@v4"));
-        assert_eq!(uses_value("    # uses: actions/checkout@v4"), None);
-        assert_eq!(uses_value("    uses: # none"), None);
-        assert_eq!(uses_value("      - name: checkout"), None);
+    fn valid_yaml_spellings_of_uses_are_all_read() {
+        for source in [
+            "jobs:\n  build:\n    uses: org/repo/.github/workflows/ci.yml@main\n",
+            "jobs:\n  build:\n    \"uses\": org/repo/.github/workflows/ci.yml@main\n",
+            "jobs:\n  build: {uses: org/repo/.github/workflows/ci.yml@main}\n",
+            "jobs:\n  build:\n    uses: >-\n      org/repo/.github/workflows/ci.yml@main\n",
+            "jobs:\n  build:\n    steps:\n      - {uses: actions/checkout@v4}\n",
+        ] {
+            let scan = scan_source("ci.yml", source);
+            assert_eq!(scan.checked, 1, "uses was not read: {source}");
+            assert_eq!(scan.violations.len(), 1, "the mutable ref was not rejected: {source}");
+        }
     }
 
     #[test]
-    fn immutable_refs_are_full_shas_or_digests() {
-        assert!(immutable_reference(SHA));
-        assert!(immutable_reference(&format!("sha256:{}", "a".repeat(64))));
-        assert!(!immutable_reference("main"));
-        assert!(!immutable_reference("v4"));
-        assert!(!immutable_reference("sha256:latest"));
+    fn escaped_quoted_keys_are_read_as_the_key_yaml_decodes() {
+        let scan = scan_source("ci.yml", "jobs:\n  build:\n    \"u\\u0073es\": org/repo/.github/workflows/ci.yml@main\n");
+        assert_eq!(scan.checked, 1);
+        assert_eq!(scan.violations.len(), 1);
+    }
+
+    #[test]
+    fn an_input_named_uses_is_not_an_action_reference() {
+        let scan = scan_source(
+            "ci.yml",
+            "jobs:\n  build:\n    steps:\n      - uses: actions/checkout@0123456789abcdef0123456789abcdef01234567\n        with: {uses: input}\n",
+        );
+        assert_eq!(scan.checked, 1);
+        assert_eq!(scan.violations, Vec::<String>::new());
+    }
+
+    #[test]
+    fn immutable_refs_are_full_shas_or_docker_digests() {
+        assert!(immutable_reference("actions/checkout", SHA));
+        assert!(immutable_reference("docker://alpine", &format!("sha256:{}", "a".repeat(64))));
+        assert!(!immutable_reference("actions/checkout", "main"));
+        assert!(!immutable_reference("actions/checkout", "v4"));
+        assert!(!immutable_reference("actions/checkout", &format!("sha256:{}", "a".repeat(64))));
+        assert!(!immutable_reference("docker://alpine", "sha256:latest"));
     }
 
     #[test]
@@ -181,23 +262,84 @@ mod tests {
         assert_eq!(scan.violations, Vec::<String>::new());
         assert_eq!(scan.exceptions.len(), 1);
 
-        let scan = scan_source("ci.yml", "steps:\n  - uses: actions/checkout@v4\n");
+        let scan = scan_source("ci.yml", "jobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n");
         assert_eq!(scan.violations.len(), 1);
         assert!(scan.violations[0].contains("mutable"));
     }
 
     #[test]
     fn local_actions_and_sha_refs_pass() {
-        let source = format!("steps:\n  - uses: ./actions/local\n  - uses: actions/checkout@{SHA}\n");
+        let source = format!("jobs:\n  build:\n    steps:\n      - uses: ./actions/local\n      - uses: actions/checkout@{SHA}\n");
         let scan = scan_source("ci.yml", &source);
         assert_eq!(scan.checked, 2);
         assert_eq!(scan.violations, Vec::<String>::new());
     }
 
     #[test]
-    fn a_refless_external_action_is_a_violation() {
-        let scan = scan_source("ci.yml", "steps:\n  - uses: actions/checkout\n");
+    fn a_refless_or_non_scalar_use_is_a_violation() {
+        for source in
+            ["jobs:\n  build:\n    steps:\n      - uses: actions/checkout\n", "jobs:\n  build:\n    steps:\n      - uses: [actions/checkout@v4]\n"]
+        {
+            let scan = scan_source("ci.yml", source);
+            assert_eq!(scan.violations.len(), 1);
+        }
+    }
+
+    #[test]
+    fn aliased_job_steps_are_read_where_they_are_used() {
+        let scan = scan_source(
+            "ci.yml",
+            "jobs:
+  build: &build
+    steps:
+      - uses: actions/checkout@v4
+  again: *build
+",
+        );
+        assert_eq!(scan.checked, 2);
+        assert_eq!(scan.violations.len(), 2);
+    }
+
+    #[test]
+    fn standard_yaml_tags_do_not_hide_a_reference() {
+        let scan = scan_source(
+            "ci.yml",
+            "jobs:
+  build:
+    steps:
+      - uses: !!str actions/checkout@v4
+",
+        );
+        assert_eq!(scan.checked, 1);
         assert_eq!(scan.violations.len(), 1);
-        assert!(scan.violations[0].contains("names no `@ref`"));
+        assert!(scan.violations[0].contains("mutable"));
+    }
+
+    #[test]
+    fn merge_keys_fail_closed_even_though_github_rejects_them() {
+        let scan = scan_source(
+            "ci.yml",
+            "base: &base
+  uses: org/repo/.github/workflows/ci.yml@main
+jobs:
+  build:
+    <<: *base
+",
+        );
+        assert!(scan.violations.iter().any(|violation| violation.contains("merge keys")));
+    }
+
+    #[test]
+    fn unparsable_workflow_yaml_fails_closed() {
+        let scan = scan_source("ci.yml", "jobs:\n  build: [unclosed\n");
+        assert_eq!(scan.violations.len(), 1);
+        assert!(scan.violations[0].contains("does not parse"));
+    }
+
+    #[test]
+    fn block_scalar_contents_are_not_action_references() {
+        let scan = scan_source("ci.yml", "jobs:\n  build:\n    steps:\n      - run: |\n          uses: actions/checkout@v4\n");
+        assert_eq!(scan.checked, 0);
+        assert_eq!(scan.violations, Vec::<String>::new());
     }
 }
