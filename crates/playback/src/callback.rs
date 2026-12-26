@@ -7,7 +7,7 @@ use super::{
 use super::{OLD_SESSIONS, SyncSender, sync_channel};
 use soundcraft_dsp::ParamAdmission;
 use soundcraft_dsp::offline::LiveKernel;
-use soundcraft_mix::{LiveMidi, Parts, PartsMaker, main_first_channel, midi_port_bit, midi_thru};
+use soundcraft_mix::{LiveMidi, Parts, PartsMaker, PreparedSendSession, main_first_channel, midi_port_bit, midi_thru};
 use soundcraft_model::{TrackKind, TrackPlugins};
 use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
 
@@ -160,12 +160,12 @@ pub(crate) fn guarded_block(fault: &Fault, shared: &Shared, out: &mut [f32], fil
 pub(crate) type PublicationSlot = Mutex<Publication>;
 
 pub(crate) struct Publication {
-    session: Option<Arc<Session>>,
+    session: Option<PreparedSendSession>,
     instances: Vec<PreparedInstance>,
     failed: Vec<(TrackId, usize)>,
     auditions: Option<Auditions>,
     gone: Vec<TrackId>,
-    old_session: Option<Arc<Session>>,
+    old_session: Option<PreparedSendSession>,
     old_mix: Option<MixEngine>,
     old_pending: Option<Vec<Vec<f32>>>,
     old_line: Option<line::Line>,
@@ -186,7 +186,7 @@ pub(crate) struct Publication {
 
 impl Publication {
     fn new(
-        session: Arc<Session>,
+        session: PreparedSendSession,
         instances: Vec<PreparedInstance>,
         failed: Vec<(TrackId, usize)>,
         gone: Vec<TrackId>,
@@ -240,7 +240,7 @@ fn new_meters(s: &Session, known: &HashSet<TrackId>, maker: &PartsMaker) -> [Has
 pub(crate) struct AudioState {
     rx: Receiver<Cmd>,
     pub(crate) shared: Arc<Shared>,
-    pub(crate) session: Arc<Session>,
+    pub(crate) session: PreparedSendSession,
     pub(crate) mix: MixEngine,
     /// The playhead: the next frame out.
     pos: Samples,
@@ -442,7 +442,7 @@ impl AudioState {
             rx,
             shared,
             mix: new_engine(sr),
-            session,
+            session: PreparedSendSession::owned_with_budget(session, 0),
             pos: 0,
             next: 0,
             rounds_ahead: 0,
@@ -607,7 +607,7 @@ impl AudioState {
                         self.drop_waiting();
                     }
                     self.fold = fold_gains(&s);
-                    let old = std::mem::replace(&mut self.session, s);
+                    let old = std::mem::replace(&mut self.session, PreparedSendSession::owned_with_budget(s, 0)).into_source();
                     if let Some(tx) = &self.old_sessions {
                         let _ = tx.try_send(old);
                     }
@@ -1238,7 +1238,7 @@ impl AudioState {
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
         self.mix.punch = self.punch;
-        self.mix.render(&self.session, self.next, n, &mut self.pending);
+        self.mix.render_prepared(&self.session, self.next, n, &mut self.pending);
         // The block played the auditions.
         self.mix.audition.clear();
         self.mix.audition_lost = false;
@@ -2414,6 +2414,9 @@ impl Side {
         let mut plan = self.plan(&session, gens);
         let tracks = session.tracks.iter().map(|t| t.id).collect();
         let gone: Vec<_> = self.tracks.difference(&tracks).copied().collect();
+        // Scan before locking a coalescible slot. The index and its document move together,
+        // including when the callback returns the previous snapshot for control-side disposal.
+        let session = PreparedSendSession::owned(session);
         // Keep only the last edit in the most recent pending slot. A rate change, new hosted
         // instance, removed/replaced slot, or failure carries its own ordered envelope.
         let ahead = self.maker.parts(&session, plan.rate, BLOCK, &plan.instances, &plan.failed);
@@ -2424,7 +2427,7 @@ impl Side {
             && let Ok(mut pending) = slot.try_lock()
             && pending.session.as_ref().is_some_and(|s| s.main_format() == session.main_format())
         {
-            let old = pending.session.replace(Arc::clone(&session));
+            let old = pending.session.replace(session);
             if auditions.is_some() {
                 pending.auditions = auditions;
             }
@@ -2489,7 +2492,7 @@ impl Side {
 
     /// Puts `session`, which brings no hosted plugin, in the place of the waiting publication. False when there is none
     /// it can replace. The parts are made before the slot is taken, so the callback never waits for them.
-    fn replace_waiting(&mut self, session: &Arc<Session>, tracks: &HashSet<TrackId>, auditions: Option<Auditions>) -> bool {
+    fn replace_waiting(&mut self, session: &PreparedSendSession, tracks: &HashSet<TrackId>, auditions: Option<Auditions>) -> bool {
         let Some(slot) = self.coalescible.as_ref().and_then(Weak::upgrade) else { return false };
         let Some((maker, had)) = &self.before else { return false };
         let same = |p: &Publication| p.session.as_ref().is_some_and(|s| s.main_format() == session.main_format());
@@ -2502,7 +2505,7 @@ impl Side {
         let gone = had.difference(tracks).copied().collect();
         let may_retire = self.may_retire.max(self.maker.plugins());
         let ahead = Ahead { parts, mix: None, meters: new_meters(session, had, &made), slots: may_retire };
-        let mut next = Publication::new(Arc::clone(session), Vec::new(), Vec::new(), gone, auditions, ahead);
+        let mut next = Publication::new(session.clone(), Vec::new(), Vec::new(), gone, auditions, ahead);
         // What it replaces is dropped here, once the slot is free again.
         let Some(mut pending) = lock_if_free(&slot).filter(|p| same(p)) else { return false };
         next.auditions = next.auditions.or_else(|| pending.auditions.take());

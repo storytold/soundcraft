@@ -88,6 +88,7 @@ mod parts;
 mod priority;
 mod routing;
 mod send_automation;
+pub use send_automation::PreparedSendSession;
 #[cfg(not(target_arch = "wasm32"))]
 mod stream;
 #[cfg(target_arch = "wasm32")]
@@ -982,6 +983,16 @@ impl MixEngine {
 
     /// Render `frames` (≤ max_block) samples starting at `pos` into `out` (≥ 2 channels).
     pub fn render(&mut self, s: &Session, pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
+        self.render_inner(s, pos, frames, out, None);
+    }
+
+    /// The same render with send-lane validity prepared outside the callback. A refused
+    /// preparation uses the original reader on the same document, not a stale index.
+    pub fn render_prepared(&mut self, prepared: &PreparedSendSession, pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
+        self.render_inner(prepared.source(), pos, frames, out, prepared.tracks.as_deref());
+    }
+
+    fn render_inner(&mut self, s: &Session, pos: Samples, frames: usize, out: &mut [Vec<f32>], prepared: Option<&[send_automation::TrackValidity]>) {
         let frames = frames.min(self.max_block);
         self.begin_block(s, pos, frames);
         stream::next_render_round();
@@ -1024,9 +1035,9 @@ impl MixEngine {
         // heard without waiting. Direct-to-main outputs also wait for the slowest aux return. Aux
         // latency has to be read before those outputs are routed, or the first block (and a
         // one-block bounce probe) still sees zero.
-        self.compensate_delay(s, &mut work, blk);
+        self.compensate_delay(s, &mut work, blk, prepared);
         self.work = work;
-        self.render_auxes(s, &order, blk);
+        self.render_auxes(s, &order, blk, prepared);
         self.order = order;
         self.render_masters(s, blk);
         self.write_output(s, blk, out);
@@ -1123,7 +1134,7 @@ impl MixEngine {
     }
 
     /// Delay compensation for the independent strips (`work`), then route them back into the engine.
-    fn compensate_delay(&mut self, s: &Session, work: &mut Vec<(usize, Strip)>, blk: Block) {
+    fn compensate_delay(&mut self, s: &Session, work: &mut Vec<(usize, Strip)>, blk: Block, prepared: Option<&[send_automation::TrackValidity]>) {
         let frames = blk.frames;
         let pdc = s.edit.delay_compensation;
         if pdc {
@@ -1217,7 +1228,7 @@ impl MixEngine {
         }
         for (i, st) in work.iter_mut() {
             if let Some(t) = s.tracks.get(*i) {
-                self.route_strip(s, t, st, blk);
+                self.route_strip(s, t, st, blk, prepared.and_then(|p| p.get(*i)));
             }
         }
         for (i, st) in work.drain(..) {
@@ -1228,7 +1239,7 @@ impl MixEngine {
     }
 
     /// Phase 2: auxes in dependency order (they read busses).
-    fn render_auxes(&mut self, s: &Session, order: &[usize], blk: Block) {
+    fn render_auxes(&mut self, s: &Session, order: &[usize], blk: Block, prepared: Option<&[send_automation::TrackValidity]>) {
         let Block { pos, frames, .. } = blk;
         let pdc = s.edit.delay_compensation;
         let lmax_a = self.aux_latency;
@@ -1249,7 +1260,7 @@ impl MixEngine {
             st.align.process(&mut st.buf, frames);
             st.send_post_age = st.send_post_age.delayed(st.align.len);
             st.out_extra.set(self.route_wait(s, t, &t.mixer.output), ch);
-            self.route_strip(s, t, &mut st, blk);
+            self.route_strip(s, t, &mut st, blk, prepared.and_then(|p| p.get(i)));
             self.strips.insert(t.id, st);
         }
     }
@@ -1385,13 +1396,13 @@ impl MixEngine {
     }
 
     /// Send, meter and pan a processed strip into the busses, the main mix and the output paths.
-    fn route_strip(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
+    fn route_strip(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block, validity: Option<&send_automation::TrackValidity>) {
         strip.lfe.mutes.mark(strip.muted);
-        self.route_strip_feeds(s, t, strip, blk);
+        self.route_strip_feeds(s, t, strip, blk, validity);
         strip.lfe.settle(blk.frames);
     }
 
-    fn route_strip_feeds(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
+    fn route_strip_feeds(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block, validity: Option<&send_automation::TrackValidity>) {
         let frames = blk.frames;
         let m = self.meters.entry(t.id).or_default();
         m.measure(&strip.buf, frames, strip.gr);
@@ -1417,7 +1428,7 @@ impl MixEngine {
         // rest of the block at the lined-up time.
         let heard = if strip.heard_whole_block() { 0..0 } else { strip.heard.start.min(frames)..strip.heard.end.min(frames) };
         let spans = [(0..heard.start, false), (heard.clone(), true), (heard.end..frames, false)];
-        self.route_sends(s, t, strip, blk, &spans);
+        self.route_sends(s, t, strip, blk, &spans, validity);
         let out_delay = match &t.mixer.output {
             Route::Main | Route::Bus(_) | Route::Hardware(_) => strip.out_extra.len,
             _ => 0,
@@ -1494,7 +1505,15 @@ impl MixEngine {
 
     /// The strip's sends, for [`MixEngine::route_strip_feeds`]: each of the block's `spans` is
     /// read at its own time (`true` for the input frames of a block a punch edge splits).
-    fn route_sends(&mut self, s: &Session, t: &Track, strip: &mut Strip, blk: Block, spans: &[(std::ops::Range<usize>, bool); 3]) {
+    fn route_sends(
+        &mut self,
+        s: &Session,
+        t: &Track,
+        strip: &mut Strip,
+        blk: Block,
+        spans: &[(std::ops::Range<usize>, bool); 3],
+        validity: Option<&send_automation::TrackValidity>,
+    ) {
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
         let (lfe_hz, sample_rate) = (self.lfe_lowpass_hz, self.sample_rate);
@@ -1551,7 +1570,8 @@ impl MixEngine {
             let ordinary = dst_age.is_some() && !src_fmt.is_ambisonic() && !dst_fmt.is_ambisonic();
             for (span, live) in nonempty(spans) {
                 let clock = blk.clock(if live { age.sooner(aligned_by) } else { waited });
-                let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(span.start))).flatten();
+                let mute =
+                    ordinary.then(|| send_automation::Reader::for_send_prepared(t, AutoParam::SendMute, i, clock.at(span.start), validity)).flatten();
                 if mute.is_none() && snd.mute {
                     continue;
                 }
@@ -1569,7 +1589,7 @@ impl MixEngine {
                 }
                 let src = with_level(moving, clock, span.clone(), tap, &mut self.send_buf);
                 let pan = (ordinary && src.len() == 1 && dst_fmt == ChannelFormat::Stereo)
-                    .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(span.start)))
+                    .then(|| send_automation::Reader::for_send_prepared(t, AutoParam::SendPan, i, clock.at(span.start), validity))
                     .flatten();
                 if let Some(pan) = pan {
                     send_automation::apply_mono_stereo(src, span, &mut *dst, gain, law, clock, pan, mute);
@@ -1604,7 +1624,7 @@ impl MixEngine {
                 if let Some(mute) = mute {
                     // The filtered send is gated by the same mute, read with a cursor of its own.
                     if let Some((feed, onto)) = filtered
-                        && let Some(mute) = send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(span.start))
+                        && let Some(mute) = send_automation::Reader::for_send_prepared(t, AutoParam::SendMute, i, clock.at(span.start), validity)
                     {
                         send_automation::apply_gated(feed, span.clone(), &mut *dst, &onto, gain, clock, mute);
                     }

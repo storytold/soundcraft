@@ -922,7 +922,7 @@ fn bounce_error(message: &str) -> EngineError {
 /// progress. The file appears at its path only once complete; a bounce that fails, or is dropped
 /// unfinished, leaves any older file there alone.
 pub struct Bounce {
-    session: Arc<Session>,
+    session: soundcraft_mix::PreparedSendSession,
     destination: PathBuf,
     requested_path: PathBuf,
     replace: bool,
@@ -1106,7 +1106,7 @@ impl Bounce {
             meter.set_channel_weight(c, soundcraft_mix::loudness_weight(*sp));
         }
         Ok(Bounce {
-            session: s,
+            session: soundcraft_mix::PreparedSendSession::owned(s),
             destination: path,
             requested_path,
             replace: false,
@@ -1218,10 +1218,10 @@ impl Bounce {
 
     fn render_blocks(&mut self, mut more: impl FnMut() -> bool, live: Option<&Engine>) -> Result<Option<Bounced>> {
         loop {
-            match self.render.next_block(&self.session) {
+            match self.render.next_block_prepared(&self.session) {
                 Some((chunk, n)) => {
                     fill(&mut self.block, chunk, n, self.fold, if self.conversion.is_some() { 1.0 } else { self.gain });
-                    if soundcraft_mix::read_failures_since(&self.session, self.render.rendered(), &self.reads) > 0 {
+                    if soundcraft_mix::read_failures_since(self.session.source(), self.render.rendered(), &self.reads) > 0 {
                         return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.destination.display())));
                     }
                     self.done += n;
@@ -1263,11 +1263,11 @@ impl Bounce {
                     self.done = 0;
                     self.delivered_at = 0;
                     self.measuring = false;
-                    self.render = soundcraft_mix::RangeRender::new(&self.session, self.bus, self.range, 1024);
+                    self.render = soundcraft_mix::RangeRender::new(self.session.source(), self.bus, self.range, 1024);
                     if self.conversion.is_some() {
                         self.conversion = Some(soundcraft_dsp::offline::StreamResampler::new(
                             self.block.len(),
-                            self.session.sample_rate.hz(),
+                            self.session.source().sample_rate.hz(),
                             self.sample_rate.hz(),
                         ));
                     }
@@ -6527,8 +6527,8 @@ mod loudness_tests {
                 assert!(b.step(|| false).unwrap().is_none());
             }
             if let Some(amp) = louder {
-                b.session = Arc::new(tone_session(amp));
-                b.render = soundcraft_mix::RangeRender::new(&b.session, None, b.range, 1024);
+                b.session = soundcraft_mix::PreparedSendSession::owned(Arc::new(tone_session(amp)));
+                b.render = soundcraft_mix::RangeRender::new(b.session.source(), None, b.range, 1024);
             }
             b.run().unwrap()
         };

@@ -4,8 +4,9 @@
 use super::MAX_CHANNELS;
 use super::pan::Matrix;
 use soundcraft_dsp::pan::{PanLaw, gains};
-use soundcraft_model::{AutoParam, AutomationPoint, Track};
+use soundcraft_model::{AutoParam, AutomationPoint, Session, Track};
 use soundcraft_time::{Range, Samples};
+use std::sync::Arc;
 
 /// Source-sample age metadata only; it never changes routing or audio delay compensation.
 /// A mixed-age sum has no single source clock, so new send readers retain their legacy clock.
@@ -56,6 +57,111 @@ impl SignalAge {
     }
 }
 
+/// A bounded validity index bound to one immutable session. Preparing it reads only the send
+/// pan/mute lanes, once, outside the render callback. The ordinary reader remains available
+/// for mutable callers, and if admission or allocation fails we retain the same document.
+#[derive(Clone)]
+pub struct PreparedSendSession {
+    source: Arc<Session>,
+    pub(super) tracks: Option<Vec<TrackValidity>>,
+}
+
+impl std::ops::Deref for PreparedSendSession {
+    type Target = Arc<Session>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.source
+    }
+}
+
+pub(super) const MAX_VALIDITY_BYTES: usize = 32 << 20;
+
+#[derive(Clone, Default)]
+pub(super) struct TrackValidity {
+    pan: [u64; 4],
+    mute: [u64; 4],
+}
+
+impl TrackValidity {
+    fn prepare(track: &Track) -> Self {
+        let mut valid = Self::default();
+        let mut seen = Self::default();
+        // Track::lane returns the first matching lane, even when it is empty or disabled.
+        for lane in &track.automation {
+            let (slot, mute) = match lane.param {
+                AutoParam::SendPan(slot) => (slot, false),
+                AutoParam::SendMute(slot) => (slot, true),
+                _ => continue,
+            };
+            let (word, bit) = (usize::from(slot) / 64, 1u64 << (slot % 64));
+            let (seen, out) = if mute { (&mut seen.mute, &mut valid.mute) } else { (&mut seen.pan, &mut valid.pan) };
+            if let Some(seen) = seen.get_mut(word)
+                && *seen & bit == 0
+            {
+                *seen |= bit;
+                if usable(&lane.points)
+                    && let Some(out) = out.get_mut(word)
+                {
+                    *out |= bit;
+                }
+            }
+        }
+        valid
+    }
+
+    fn usable(&self, param: &AutoParam) -> bool {
+        let (slot, words) = match *param {
+            AutoParam::SendPan(slot) => (slot, &self.pan),
+            AutoParam::SendMute(slot) => (slot, &self.mute),
+            _ => return false,
+        };
+        words.get(usize::from(slot) / 64).is_some_and(|word| word & (1u64 << (slot % 64)) != 0)
+    }
+}
+
+// Indexed by the same session track ordinal the mixer uses for both strips and auxes.
+pub(super) fn prepare_validity(source: &Session, budget: usize) -> Option<Vec<TrackValidity>> {
+    if budget == 0 || source.tracks.len().checked_mul(size_of::<TrackValidity>())? > budget.min(MAX_VALIDITY_BYTES) {
+        return None;
+    }
+    // An ordinary document without send pan or mute lanes needs no index.
+    if !source.tracks.iter().any(|t| t.automation.iter().any(|l| matches!(l.param, AutoParam::SendPan(_) | AutoParam::SendMute(_)))) {
+        return None;
+    }
+    let mut tracks = Vec::new();
+    tracks.try_reserve_exact(source.tracks.len()).ok()?;
+    tracks.extend(source.tracks.iter().map(TrackValidity::prepare));
+    Some(tracks)
+}
+
+impl PreparedSendSession {
+    /// Construct on the publishing control thread. The index travels with its exact snapshot.
+    pub fn owned(source: Arc<Session>) -> Self {
+        Self::owned_with_budget(source, MAX_VALIDITY_BYTES)
+    }
+
+    pub fn owned_with_budget(source: Arc<Session>, bytes: usize) -> Self {
+        let tracks = prepare_validity(&source, bytes);
+        Self { source, tracks }
+    }
+
+    pub fn source(&self) -> &Session {
+        &self.source
+    }
+
+    pub fn into_source(self) -> Arc<Session> {
+        self.source
+    }
+
+    pub fn is_prepared(&self) -> bool {
+        self.tracks.is_some()
+    }
+}
+
+fn usable(points: &[AutomationPoint]) -> bool {
+    !points.is_empty() && points.iter().all(|p| p.value.is_finite()) && points.windows(2).all(|p| p[0].at <= p[1].at)
+}
+
 /// A forward cursor rebuilt at each callback's absolute position. Like the existing mixer
 /// readers, this deliberately ignores lane.enabled; global suspension/migration is separate.
 /// Nonfinite or decreasing-time lanes fall back to the static control for the whole callback.
@@ -69,13 +175,22 @@ pub(super) struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     pub(super) fn for_send(t: &'a Track, param: fn(u8) -> AutoParam, slot: usize, pos: Samples) -> Option<Self> {
+        Self::for_send_prepared(t, param, slot, pos, None)
+    }
+
+    pub(super) fn for_send_prepared(
+        t: &'a Track,
+        param: fn(u8) -> AutoParam,
+        slot: usize,
+        pos: Samples,
+        validity: Option<&TrackValidity>,
+    ) -> Option<Self> {
         if !t.mixer.automation_mode.reads() {
             return None;
         }
         let param = param(u8::try_from(slot).ok()?);
-        let lane = t.lane(&param)?;
-        let points = &lane.points;
-        if points.is_empty() || points.iter().any(|p| !p.value.is_finite()) || points.windows(2).any(|p| p[0].at > p[1].at) {
+        let points = &t.lane(&param)?.points;
+        if !validity.map_or_else(|| usable(points), |v| v.usable(&param)) {
             return None;
         }
         Some(Self { points, next: points.partition_point(|p| p.at <= pos), mute: matches!(param, AutoParam::SendMute(_)) })

@@ -1,6 +1,7 @@
+use super::PreparedSendSession;
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::pan::itu_stereo_fold;
-use super::send_automation::SignalAge;
+use super::send_automation::{MAX_VALIDITY_BYTES, SignalAge, TrackValidity, prepare_validity};
 use super::strip::strip_channels;
 use super::{AutoParam, BusId, ChannelFormat, MixEngine, Range, Route, Samples, Session, TrackId, main_channels};
 
@@ -37,7 +38,8 @@ fn render_in_memory(
     let mut out: Vec<Vec<f32>> = (0..nch).map(|_| Vec::with_capacity(len)).collect();
     let mut render = RangeRender::new(s, bus, Range::new(range.start, range.start + len as i64), block);
     let mut before = 0;
-    while let Some((chunk, n)) = render.next_block(s) {
+    let prepared = (len > block.clamp(16, 16_384)).then(|| prepare_validity(s, MAX_VALIDITY_BYTES)).flatten();
+    while let Some((chunk, n)) = render.next_block_inner(s, prepared.as_deref()) {
         for (o, c) in out.iter_mut().zip(chunk) {
             o.extend_from_slice(c.get(..n).unwrap_or_default());
         }
@@ -120,13 +122,11 @@ impl RangeRender {
         &mut self.eng
     }
 
-    fn render(&mut self, s: &Session, pos: Samples, n: usize) {
-        match self.bus {
-            Some(id) => {
-                self.eng.render(s, pos, n, &mut []);
-                self.eng.copy_bus(id, n, &mut self.tmp);
-            }
-            None => self.eng.render(s, pos, n, &mut self.tmp),
+    fn render(&mut self, s: &Session, pos: Samples, n: usize, prepared: Option<&[TrackValidity]>) {
+        let out: &mut [Vec<f32>] = if self.bus.is_some() { &mut [] } else { &mut self.tmp };
+        self.eng.render_inner(s, pos, n, out, prepared);
+        if let Some(id) = self.bus {
+            self.eng.copy_bus(id, n, &mut self.tmp);
         }
     }
 
@@ -144,6 +144,15 @@ impl RangeRender {
     /// returns it as `(channels, n)`: the next `n` samples of the range lead each channel (none
     /// while the mix's latency is still being skipped). `None` once the range is done.
     pub fn next_block(&mut self, s: &Session) -> Option<(&[Vec<f32>], usize)> {
+        self.next_block_inner(s, None)
+    }
+
+    /// The same range render with send-lane validity prepared once for its immutable session.
+    pub fn next_block_prepared(&mut self, prepared: &PreparedSendSession) -> Option<(&[Vec<f32>], usize)> {
+        self.next_block_inner(prepared.source(), prepared.tracks.as_deref())
+    }
+
+    fn next_block_inner(&mut self, s: &Session, prepared: Option<&[TrackValidity]>) -> Option<(&[Vec<f32>], usize)> {
         if self.done >= self.total {
             return None;
         }
@@ -161,7 +170,7 @@ impl RangeRender {
             warm_up_changed_latency = self.eng.idle_plugins();
             warm_up_changed_latency |= self.warm_up(s);
         }
-        self.render(s, self.start + self.done as i64, n);
+        self.render(s, self.start + self.done as i64, n, prepared);
         // Hosted plugins may only find their latency once they process, and apply it when they
         // are restarted. If one did on the first block, start over from a clean state, so that
         // block and the latency trimmed off it line up too. The head trim is the first block's:
@@ -174,7 +183,7 @@ impl RangeRender {
             for _ in 0..FIRST_BLOCK_TRIES {
                 self.eng.reset_and_reprepare();
                 let warm_up_changed_latency = self.warm_up(s);
-                self.render(s, self.start, n);
+                self.render(s, self.start, n, prepared);
                 if !(self.eng.idle_plugins() || warm_up_changed_latency) {
                     settled = true;
                     break;

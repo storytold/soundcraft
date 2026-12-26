@@ -305,7 +305,7 @@ fn publish(side: &mut Side, tx: &std::sync::mpsc::Sender<Cmd>, session: soundcra
 fn main_mix_falls_back_to_first_channels_on_a_narrow_device() {
     let (_, mut audio, tx, _) = spike_session(0);
     let mut side = Side::new(48_000.0, channel().1);
-    let mut session = (*audio.session).clone();
+    let mut session = (**audio.session).clone();
     session.outputs[0].first_channel = 2;
     publish(&mut side, &tx, session);
     let mut stereo = [0.0; 2 * 32];
@@ -329,7 +329,7 @@ fn named_output_uses_its_physical_channel_and_remaps_on_session_edit() {
     let (_, mut audio, tx, track) = spike_session(0);
     let mut side = Side::new(48_000.0, channel().1);
     audio.set_hardware_channels(10);
-    let mut session = (*audio.session).clone();
+    let mut session = (**audio.session).clone();
     session.outputs.push(OutputPath { name: "Cue".into(), first_channel: 9, format: ChannelFormat::Mono });
     session.track_mut(track).unwrap().mixer.output = Route::Hardware("Cue".into());
     publish(&mut side, &tx, session.clone());
@@ -358,7 +358,7 @@ fn a_rate_change_keeps_named_outputs_in_step_with_the_main_mix() {
     // A device rate unlike the session's leaves part of a rendered block unread after a callback.
     let mut audio = AudioState::new(rx, shared, Arc::clone(&audio.session), 44_100.0, channel().0);
     audio.set_hardware_channels(10);
-    let mut session = (*audio.session).clone();
+    let mut session = (**audio.session).clone();
     // One spike before the rate change and one after it, on a track routed to the main mix and
     // on one routed to the named output.
     let mut x = vec![0.01f32; 48_000];
@@ -391,7 +391,7 @@ fn each_of_ten_named_paths_reaches_only_its_assigned_output() {
     let (_, mut audio, tx, track) = spike_session(0);
     let mut side = Side::new(48_000.0, channel().1);
     audio.set_hardware_channels(10);
-    let mut session = (*audio.session).clone();
+    let mut session = (**audio.session).clone();
     for channel in 0..10 {
         session.outputs.push(OutputPath { name: format!("USB {}", channel + 1), first_channel: channel, format: ChannelFormat::Mono });
     }
@@ -417,7 +417,7 @@ fn a_wider_main_mix_leaves_the_named_outputs_playing() {
     let (_, mut audio, tx, track) = spike_session(0);
     let mut side = Side::new(48_000.0, channel().1);
     audio.set_hardware_channels(10);
-    let mut session = (*audio.session).clone();
+    let mut session = (**audio.session).clone();
     session.outputs.push(OutputPath { name: "Cue".into(), first_channel: 9, format: ChannelFormat::Mono });
     session.track_mut(track).unwrap().mixer.output = Route::Hardware("Cue".into());
     publish(&mut side, &tx, session.clone());
@@ -608,7 +608,7 @@ fn a_loudness_read_right_after_a_reset_is_not_the_old_reading() {
 fn the_metronome_is_not_part_of_the_measured_loudness() {
     let measure = |click: bool| {
         let (shared, mut st, tx) = tone_session();
-        let mut s = (*st.session).clone();
+        let mut s = st.session.source().clone();
         s.edit.click = click;
         tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
         let mut out = vec![0.0f32; 2 * 512];
@@ -1308,10 +1308,10 @@ fn a_record_stamp_keeps_the_delay_compensation_it_was_taken_with() {
         st.fill(&mut [0.0; 512], 2);
     }
     // A second Maximizer goes in while the pass runs.
-    let mut s = (*st.session).clone();
+    let mut s = st.session.source().clone();
     let t = s.tracks[0].id;
     maximizers(&mut s, t, 2);
-    st.session = Arc::new(s);
+    st.session = soundcraft_mix::PreparedSendSession::owned(Arc::new(s));
     for k in 5..10 {
         st.callback_at = Some(at(k));
         st.fill(&mut [0.0; 512], 2);
@@ -1383,10 +1383,10 @@ fn a_record_stamp_counts_with_the_compensation_of_the_block_that_rendered_its_fr
     }
     assert!(st.read < st.pending_len as f64, "a frame is left over");
     // A second Maximizer goes in, and the record pass begins, before the next fill.
-    let mut s = (*st.session).clone();
+    let mut s = st.session.source().clone();
     let t = s.tracks[0].id;
     maximizers(&mut s, t, 2);
-    st.session = Arc::new(s);
+    st.session = soundcraft_mix::PreparedSendSession::owned(Arc::new(s));
     st.shared.heard.begin_record();
     tx.send(Cmd::Recording(true, 0)).unwrap();
     fill(&mut st);
@@ -2594,7 +2594,7 @@ fn a_refused_state_is_kept_when_playing_gives_the_plugin_its_stored_parameters()
     use soundcraft_model::Insert;
     clap_fixture::fixture_dir();
     let (_, mut audio, tx) = tone_session();
-    let mut s = (*audio.session).clone();
+    let mut s = audio.session.source().clone();
     let t = s.tracks[0].id;
     let mut ins = Insert::new("clap:org.soundcraft.test.gain");
     ins.set_state_bytes(&[0xff; 16]);
@@ -2663,7 +2663,7 @@ fn a_plugin_that_refused_its_state_gets_all_stored_parameters_when_one_block_tak
     // With no room at all it gets none, and is not asked for ever.
     for room in [0, 1, 2] {
         let (_, audio, _tx) = tone_session();
-        let mut s = (*audio.session).clone();
+        let mut s = audio.session.source().clone();
         let mut ins = Insert::new("compressor");
         let stored = [("threshold", -30.0), ("ratio", 7.0), ("attack", 20.0)];
         ins.params.extend(stored.map(|(id, value)| (id.to_string(), value)));
@@ -3082,7 +3082,7 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
     st.fill(&mut out, 2);
     assert!(out.iter().all(|x| x.abs() < 1e-6), "armed alone: the input is not heard (#42)");
     assert!(shared.meters.lock().unwrap().tracks.get(&t).is_none_or(|m| m.peak[0] < 1e-6), "nor metered");
-    let mut s = (*st.session).clone();
+    let mut s = st.session.source().clone();
     s.track_mut(t).unwrap().mixer.input_monitor = true;
     tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
     ring.push(&[0.1; 4096]);
@@ -3167,7 +3167,7 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
     ring.push(&[0.5; 4096]);
     st.fill(&mut out, 2);
     assert!(out.iter().any(|x| x.abs() > 0.3), "monitored: the input is heard");
-    let mut off = (*st.session).clone();
+    let mut off = st.session.source().clone();
     off.track_mut(t).unwrap().mixer.input_monitor = false;
     tx.send(Cmd::Session(Arc::new(off.clone()), Vec::new(), None)).unwrap();
     st.fill(&mut out, 2);
@@ -3209,7 +3209,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
     // The device goes on queuing input after that callback's clear: older input, then the newest.
     ring.push(&[0.5; 8192]);
     ring.push(&[0.1; 2048]);
-    let mut on = (*st.session).clone();
+    let mut on = st.session.source().clone();
     on.track_mut(t).unwrap().mixer.input_monitor = true;
     tx.send(Cmd::Session(Arc::new(on), Vec::new(), None)).unwrap();
     st.fill(&mut out, 2);
@@ -6472,6 +6472,35 @@ fn sealing_for_transport_does_not_reclaim_before_the_command_is_sent() {
     st.fill(&mut [0.0; 256], 2);
     side.collect_garbage();
     assert_eq!(old.strong_count(), 0, "idle collection owns reclamation");
+}
+
+#[test]
+fn coalesced_send_validation_follows_the_snapshot_until_control_reclaims_it() {
+    use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, TrackKind};
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    let mut side = Side::new(48_000.0, grx);
+    let initial = Arc::new(Session::default());
+    let mut st = AudioState::new(rx, test_shared(), Arc::clone(&initial), 48_000.0, gtx);
+    let mut edited = Session::default();
+    let t = edited.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let mut pan = AutomationLane::new(AutoParam::SendPan(0));
+    pan.points.push(soundcraft_model::AutomationPoint { at: 0, value: 0.5 });
+    edited.track_mut(t).unwrap().automation.push(pan);
+    let latest = Arc::new(edited);
+    let weak = Arc::downgrade(&latest);
+    let gens = StateGenerations::new();
+    assert!(side.publish_session(&tx, Arc::clone(&initial), &gens, None));
+    assert!(side.publish_session(&tx, latest, &gens, None));
+    st.fill(&mut [0.0; 256], 2);
+    assert!(st.session.is_prepared());
+    assert!(Arc::ptr_eq(&st.session, &weak.upgrade().unwrap()));
+    assert!(side.publish_session(&tx, initial, &gens, None));
+    st.fill(&mut [0.0; 256], 2);
+    assert!(!st.session.is_prepared());
+    assert_eq!(weak.strong_count(), 1, "old snapshot and index must survive the callback");
+    side.collect_garbage();
+    assert_eq!(weak.strong_count(), 0);
 }
 
 /// Edits that change the session's structure while it plays bring along what the audio thread needs for them, so that
