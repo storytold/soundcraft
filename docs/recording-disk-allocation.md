@@ -44,6 +44,14 @@ update fails or a take is still pending recovery, files may remain in the
 recording folder. Check recovery before removing them manually. SoundCraft
 does not queue a later deletion by name because the file could have changed.
 
+## Before switching to an older build
+
+Recover pending takes recorded to custom folders in the newer build. Check
+their positions on the timeline and save the session before switching back.
+An older build may skip those takes even when the audio files are still on
+disk. If you cannot recover them first, back up the entire recovery folder
+and the recording files before opening the session in the older build.
+
 ## Revision history
 
 | Date | Change |
