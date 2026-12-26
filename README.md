@@ -22,7 +22,7 @@
 <p align="center">
   <a href="#what-it-does">What it does</a> ·
   <a href="#getting-started">Getting started</a> ·
-  <a href="#for-agents-and-scripts">Agents &amp; scripts</a> ·
+  <a href="#for-scripts">Scripts</a> ·
   <a href="#how-its-built">How it's built</a> ·
   <a href="#status-and-roadmap">Status</a> ·
   <a href="#downloads">Downloads</a> ·
@@ -188,13 +188,12 @@ The realtime audio thread never writes a record itself: the logger keeps the fir
 (without waiting or allocating), counts the rest, and the UI thread writes them. The logger is
 `apps/soundcraft/src/logging.rs`. The web app logs to the browser console instead.
 
-## For agents and scripts
+## For scripts
 
 Everything you can click is also a command with an id and JSON parameters, and the same commands
-are reachable from the menus, the keyboard, the command line, a JSON control channel and an
-[MCP](https://modelcontextprotocol.io) server. Programmatic calls never open dialogs, and
+are reachable from the menus, the keyboard, the command line and a JSON control channel. Programmatic calls never open dialogs, and
 `session.inspect` returns the session's current state (tracks, clips, mixer, markers) and the
-last undo and redo step labels, so an agent can check its own work by comparing inspections from
+last undo and redo step labels, so a script can check its own work by comparing inspections from
 before and after.
 
 ```sh
@@ -208,20 +207,10 @@ soundcraft-cli run --demo \
 soundcraft --demo --control 7801 &
 soundcraft-cli app --port 7801 transport.play
 soundcraft-cli app --port 7801 ui.screenshot '{"path":"shot.png"}'
-
-# MCP: install the CLI, then add it to your agent tool's MCP client config as a stdio
-# server; the client starts it as below (use the absolute path if it isn't on PATH).
-cargo install --path apps/soundcraft-cli --locked
-# In the open window: let agents in ("Let AI agents use this window" on Preferences > AI Agents;
-# with the suite's AI-MCP flag, the ArtCraft Launcher's AI agents switch), then register
-#   /absolute/path/to/soundcraft-cli mcp
-# Headless, the agent's files kept to two folders (reads and writes are separate roots):
-#   soundcraft-cli mcp --automation-read-root DIR --automation-write-root DIR
 ```
 
 See [`docs/cli.md`](docs/cli.md) for the command-line tool (subcommands, exit codes, environment
-variables, man pages and completions), [`docs/control-protocol.md`](docs/control-protocol.md) and
-[`docs/mcp.md`](docs/mcp.md). `soundcraft-cli commands` lists every command (`--json` for each
+variables, man pages and completions), [`docs/control-protocol.md`](docs/control-protocol.md). `soundcraft-cli commands` lists every command (`--json` for each
 one's parameters and details, as JSON).
 
 Open **Orion-Studio › Session Audio Health** to check loaded audio availability, sample-rate
@@ -245,7 +234,7 @@ about egui, so the interface could be swapped for another one.
 | `soundcraft-mix` | The mix engine (realtime and offline share it) |
 | `soundcraft-engine` | Commands, undo, editing, import/export, bounce |
 | `soundcraft-playback` | Audio devices (CoreAudio, WASAPI, ALSA, WebAudio), MIDI input devices and recording |
-| `soundcraft-automation` | MCP server and control-channel client |
+| `soundcraft-automation` | control-channel client |
 | `soundcraft-ui-egui` | The user interface |
 
 The code never panics on bad input: errors are values, and a malformed file or a bad agent call

@@ -12,9 +12,9 @@
 //! - `ui.key {key, cmd?, shift?, alt?, ctrl?}`, `ui.text {text}`
 //! - `ui.screenshot {path?}` (PNG; base64 when no path), `ui.set {...UiState fields}` (person-only)
 //! - `app.quit`
-//! - `agent.folders`: the folders an agent's requests may open and save files in (`crate::agents`)
+//! - `agent.folders`: the folders an agent's requests may open and save files in
 //!
-//! An agent's request (through the shared agent link, `crate::agents`) runs inside its
+//! An agent's request (one with an [`AgentScope`]) runs inside its
 //! agent folders: every file its commands read or write goes through the engine's folder checks
 //! (`soundcraft_engine::file_access`), and so does what the input it queues runs until a UI pass
 //! has applied it. A screenshot path is checked before the capture, and again when the capture writes it
@@ -38,7 +38,7 @@ pub struct ControlRequest {
     pub method: String,
     pub params: Value,
     pub reply: Sender<Value>,
-    /// An agent's request through the shared agent link (`crate::agents`): what it may
+    /// An agent's request through the shared agent link: what it may
     /// do. `None` for the person's own channel (`--control`).
     pub agent: Option<Arc<AgentScope>>,
     /// Shared with the sender: [`drain`] starts the request through it, unless the sender gave up
@@ -59,9 +59,9 @@ pub struct AgentScope {
 pub const AGENT_FOLDERS_METHOD: &str = "agent.folders";
 
 /// UI commands an agent's request may not run. `ui.set` patches fields that later drive file
-/// reads outside the command's folder checks; `ui.agent_settings` controls the agent folders; what
+/// reads outside the command's folder checks; what
 /// `ui.shortcut` changes, the person's next key press runs with their own rights.
-const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings", "ui.set", "ui.shortcut"];
+const NOT_FOR_AGENTS: &[&str] = &["ui.set", "ui.shortcut"];
 
 impl ControlRequest {
     pub fn new(method: impl Into<String>, params: Value) -> (Self, Receiver<Value>) {
@@ -102,7 +102,7 @@ fn agent_refuses(method: &str, p: &Value, scope: &AgentScope) -> Result<(), Stri
         let reason = match id.as_str() {
             "ui.set" => "can change UI paths outside the agent's folder confinement; only the person may set UI state",
             "ui.shortcut" => "changes what the person's keys do; only the person can change them, in Setup › Keyboard Shortcuts",
-            _ => "changes what agents may do; only the person can change it, in Preferences › AI Agents",
+            _ => "is only for the person",
         };
         return Err(format!("`{id}` {reason}"));
     }
@@ -479,11 +479,6 @@ fn err(e: impl std::fmt::Display) -> Value {
 /// take is about to end, so later requests observe its result. A request its sender gave up on is dropped without
 /// running. A panicking handler still gets one error reply.
 pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
-    // The launcher's switch and the agent settings: the agents channel starts, moves or stops.
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(agents) = app.agents.as_mut() {
-        agents.sync(&WindowHost::of(ctx));
-    }
     let rx = app.control_rx.take();
     let mut n = 0;
     loop {
@@ -500,10 +495,7 @@ pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
         }
         let req = match rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             Some(req) => req,
-            None => match next_agent_request(app) {
-                Some(req) => req,
-                None => break,
-            },
+            None => break,
         };
         n += 1;
         // A sender that gave up while the request waited was told it did not run.
@@ -518,16 +510,6 @@ pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
     if n > 0 {
         ctx.request_repaint();
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn next_agent_request(app: &mut SoundApp) -> Option<ControlRequest> {
-    app.agents.as_mut()?.next_request()
-}
-
-#[cfg(target_arch = "wasm32")]
-fn next_agent_request(_: &mut SoundApp) -> Option<ControlRequest> {
-    None
 }
 
 /// Run one request and send its reply, unless it replies later. An agent's request runs inside its

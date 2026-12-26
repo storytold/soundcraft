@@ -60,7 +60,7 @@ measures readiness and adds hardware, localization and field bug reports.
 | Platforms | ~65 % (5 platforms built, macOS exercised) | 20–40 | [gaps.md](docs/gaps.md) |
 | Ecosystem / plugins | ~30 % | in Features + Hardware | [plugin-parity.md](docs/plugin-parity.md) |
 | AI features | ~5 % | 30–50 | [gaps.md](docs/gaps.md) |
-| Agent control | ahead of Pro Tools | 3 | [control-protocol.md](docs/control-protocol.md), [mcp.md](docs/mcp.md) |
+| Control channel | ahead of Pro Tools | 3 | [control-protocol.md](docs/control-protocol.md) |
 
 ## Features
 

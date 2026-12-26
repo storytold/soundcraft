@@ -13,9 +13,7 @@ use clap::error::ErrorKind;
 use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use craft_audio::{DECODE_EXTENSIONS, ENCODE_EXTENSIONS};
 use serde_json::{Value, json};
-use soundcraft_automation::ControlTarget;
-use soundcraft_automation::agents::WhenAppClosed;
-use soundcraft_automation::args::{AutomationArgs, ControlClientArgs, blank_env_is_unset, control_target, long_version, name_env_vars};
+use soundcraft_automation::args::{ControlClientArgs, blank_env_is_unset, long_version, name_env_vars};
 
 /// Help text that names the extensions in `list`, built once from craft-audio's
 /// [`DECODE_EXTENSIONS`] or [`ENCODE_EXTENSIONS`] so it can't drift from what the code accepts.
@@ -55,7 +53,6 @@ pub(crate) enum Command {
     Commands(CommandsArgs),
     Describe(DescribeArgs),
     App(AppArgs),
-    Mcp(McpArgs),
     Parity(ParityArgs),
     /// List the built-in plugins
     Plugins,
@@ -209,50 +206,6 @@ pub(crate) struct AppArgs {
     pub(crate) compact: bool,
 }
 
-/// Serve MCP on stdin and stdout
-///
-/// Plain `mcp` works in the open Orion-Studio window while it lets agents in (Let AI agents use this window on
-/// Preferences › AI Agents; with the suite's AI-MCP flag, the ArtCraft Launcher's Settings › AI
-/// agents switch instead), and otherwise in an in-process engine (headless). While Orion-Studio is
-/// closed and agents are let in, a call follows the choice on Preferences › AI Agents (start Orion-Studio, work headless
-/// in the agent folders, or say Orion-Studio isn't running) unless --when-closed overrides it. In the
-/// window, files stay inside the agent folders set on that page.
-///
-/// The automation roots confine every file the agent's commands read (open, import, presets) and
-/// write (save, bounce, export) in the in-process engine to those folders, links followed, and
-/// imply --headless. Each root flag may be given more than once, a path inside any of its folders
-/// being allowed, and a kind left out grants none of its access. The roots, like --demo, --headless and --when-closed,
-/// conflict with --connect.
-#[derive(Args)]
-pub(crate) struct McpArgs {
-    /// Always serve an in-process engine, never the open window
-    #[arg(long)]
-    pub(crate) headless: bool,
-    /// What a call does while Orion-Studio is closed: launch (start it), headless or error; overrides
-    /// the choice on Preferences › AI Agents
-    #[arg(long, value_name = "WHAT", value_parser = when_closed, conflicts_with = "headless")]
-    pub(crate) when_closed: Option<WhenAppClosed>,
-    /// Deprecated, removed in a later release: serve a running app's --control channel at this port
-    /// or host:port. Plain `mcp` finds the open window itself
-    #[arg(long, value_name = "PORT", value_parser = control_target, conflicts_with_all = ["demo", "headless", "when_closed", "automation_read_root", "automation_write_root"])]
-    pub(crate) connect: Option<ControlTarget>,
-    /// Start the in-process engine from the demo session (implies --headless)
-    #[arg(long, conflicts_with = "when_closed")]
-    pub(crate) demo: bool,
-    #[command(flatten)]
-    pub(crate) automation: AutomationArgs,
-}
-
-/// `launch`, `headless` or `error`, for `mcp --when-closed`.
-fn when_closed(s: &str) -> Result<WhenAppClosed, NotAWhenClosed> {
-    WhenAppClosed::parse(s.trim()).ok_or(NotAWhenClosed)
-}
-
-/// A `mcp --when-closed` value that is none of the three.
-#[derive(Debug, thiserror::Error)]
-#[error("expected launch, headless or error")]
-pub(crate) struct NotAWhenClosed;
-
 /// Print the parity report (markdown)
 #[derive(Args)]
 pub(crate) struct ParityArgs {
@@ -276,14 +229,7 @@ impl Command {
             }
             Self::Run(a) => a.engine.check_outputs(None),
             Self::Script(a) => a.engine.check_outputs(Some(&a.file)),
-            Self::Info(_)
-            | Self::Convert(_)
-            | Self::Commands(_)
-            | Self::Describe(_)
-            | Self::App(_)
-            | Self::Mcp(_)
-            | Self::Parity(_)
-            | Self::Plugins => Ok(()),
+            Self::Info(_) | Self::Convert(_) | Self::Commands(_) | Self::Describe(_) | Self::App(_) | Self::Parity(_) | Self::Plugins => Ok(()),
         }
     }
 }

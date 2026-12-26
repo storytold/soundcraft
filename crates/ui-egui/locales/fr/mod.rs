@@ -2443,14 +2443,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Set Room Tone" => "Définir le son d'ambiance",
         "Fill Gaps with Room Tone" => "Combler les vides avec le son d'ambiance",
         "Clear Room Tone" => "Effacer le son d'ambiance",
-        "AI Agents" => "Agents IA",
-        "Let AI agents use this window" => "Autoriser les agents IA à utiliser cette fenêtre",
-        "These settings are saved as you change them; Cancel doesn't undo them." => {
-            "Ces réglages sont enregistrés à mesure que vous les changez ; Annuler ne les rétablit pas."
-        }
-        "Browse… isn't available on this page yet: type the folder's path." => {
-            "Parcourir… n'est pas encore disponible sur cette page : saisissez le chemin du dossier."
-        }
         "no playback engine running" => "aucun moteur de lecture en marche",
         "no audio device" => "aucun périphérique audio",
         "not measured in the browser" => "non mesuré dans le navigateur",
@@ -3165,7 +3157,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Reset Custom Colors" => "Réinitialiser les couleurs personnalisées",
         "Export Look" => "Exporter l'apparence",
         "Import Look" => "Importer une apparence",
-        "Agent Settings" => "Réglages des agents",
         "Adjust Clip Gain..." => "Régler le gain de clip...",
         "object routing isn't implemented" => "le routage des objets n'existe pas encore",
         "there is no window to choose the record folders" => "il n'y a pas de fenêtre pour choisir les dossiers d'enregistrement",
@@ -3300,10 +3291,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Clip Groups" => "Groupes de clips",
         "Plugin Preset" => "Preset de plug-in",
         "Text" => "Texte",
-        "couldn't save the agent settings: {e}" => "impossible d'enregistrer les réglages des agents : {e}",
-        "Orion-Studio has no settings folder, so the agent settings can't be saved" => {
-            "Orion-Studio n'a pas de dossier de réglages : les réglages des agents ne peuvent pas être enregistrés"
-        }
         "Windows is drawing Orion-Studio on the CPU, which is slow and keeps the processor busy. Updating the graphics driver should fix this." => {
             "Windows affiche Orion-Studio avec le processeur, ce qui est lent et le surcharge. Mettre à jour le pilote graphique devrait régler le problème."
         }
@@ -3495,7 +3482,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "{label}. {why}" => "{label}. {why}",
         "solos are heard in place (sip)" => "les solos sont entendus en place (SIP)",
-        "agents work in the desktop app, not in the browser" => "les agents fonctionnent dans l'application de bureau, pas dans le navigateur",
         "Orion-Studio has no automatic update check; new versions are on its GitHub page" => {
             "Orion-Studio ne recherche pas automatiquement les mises à jour ; les nouvelles versions sont sur sa page GitHub"
         }

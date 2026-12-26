@@ -15,7 +15,9 @@ const PREFERENCES_MIN_HEIGHT: f32 = 320.0;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreferencesPage {
+    // A page that is no longer there was saved as `agents`.
     #[default]
+    #[serde(alias = "agents")]
     Display,
     Operation,
     Editing,
@@ -25,11 +27,6 @@ pub enum PreferencesPage {
     Midi,
     Collaboration,
     Synchronization,
-    /// AI Agents: the shared Agents page of the Craft apps, listed after the reference pages while
-    /// this window takes agents. With the suite's `AI-MCP` flag the ArtCraft Launcher's switch
-    /// decides; without it the page's *Let AI agents use this window* lets agents in. Not in [`Self::ALL`]: it has
-    /// no page shortcut.
-    Agents,
 }
 
 /// Controls when optional interface animation and decoration are reduced.
@@ -147,7 +144,6 @@ impl PreferencesPage {
             Self::Midi => "MIDI",
             Self::Collaboration => "Collaboration",
             Self::Synchronization => "Synchronization",
-            Self::Agents => "AI Agents",
         }
     }
 
@@ -163,14 +159,11 @@ impl PreferencesPage {
             Self::Midi => MIDI,
             Self::Collaboration => COLLABORATION,
             Self::Synchronization => SYNCHRONIZATION,
-            // Drawn whole by the shared Agents page (`agents_page`).
-            Self::Agents => &[],
         }
     }
 
-    fn visible(self, show_unavailable: bool, agents_shown: bool) -> bool {
+    fn visible(self, show_unavailable: bool) -> bool {
         match self {
-            Self::Agents => agents_shown,
             // The working Media Catalog settings are drawn there, outside `sections`.
             #[cfg(any(unix, windows))]
             Self::Operation => true,
@@ -819,7 +812,6 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     draft.sync_unedited_from_live(app);
     let draft_before_ui = draft;
     let mut search = std::mem::take(&mut app.preferences.search);
-    let agents_shown = agents_page_shown(app);
     let mut requested_page = app.ui.preferences_page;
     let mut show_unavailable = app.ui.show_unavailable_preferences;
     let mut action = None;
@@ -866,22 +858,14 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             }
         });
         ui.checkbox(&mut show_unavailable, crate::localization::text("Show unavailable settings"));
-        let page = tabs(ui, &mut requested_page, &search, agents_shown, show_unavailable);
+        let page = tabs(ui, &mut requested_page, &search, show_unavailable);
         ui.separator();
 
         // Reserve the same body height on every page. Only screens shorter than the normal window
         // get an emergency scroll area, keeping the footer reachable without changing tall-screen
         // layout or making the window resizable.
         let body_top = ui.cursor().top();
-        if page == PreferencesPage::Agents {
-            // The shared page has no scroller of its own: keep the footer reachable on short screens.
-            egui::ScrollArea::vertical()
-                .id_salt("preferences_agents_body")
-                .max_height(body_height)
-                .min_scrolled_height(body_height)
-                .auto_shrink([false, false])
-                .show(ui, |ui| agents_page(app, ui));
-        } else if window_height < PREFERENCES_WINDOW_HEIGHT || page == PreferencesPage::Operation {
+        if window_height < PREFERENCES_WINDOW_HEIGHT || page == PreferencesPage::Operation {
             egui::ScrollArea::vertical()
                 .id_salt("preferences_body")
                 .max_height(body_height)
@@ -964,96 +948,15 @@ fn preferences_window_height(screen_height: f32) -> f32 {
     (screen_height - PREFERENCES_SCREEN_MARGIN).clamp(PREFERENCES_MIN_HEIGHT, PREFERENCES_WINDOW_HEIGHT)
 }
 
-/// Whether Preferences lists the AI Agents page: this window takes agents. With the suite's
-/// `AI-MCP` flag the page names the launcher's switch; without it, it has *Let AI agents use this window* (the
-/// consent), Allow Agent Control and the Control Port.
-#[cfg(not(target_arch = "wasm32"))]
-fn agents_page_shown(app: &SoundApp) -> bool {
-    app.agents().is_some()
-}
-
-#[cfg(target_arch = "wasm32")]
-fn agents_page_shown(_: &SoundApp) -> bool {
-    false
-}
-
-/// The AI Agents page over the saved agent settings. A change runs `ui.agent_settings`, which saves
-/// it where `soundcraft-cli mcp` reads it, at once: OK and Cancel don't apply to it, and the page
-/// says so.
-#[cfg(not(target_arch = "wasm32"))]
-fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
-    use craft_automation::agents::AgentSettings;
-    use craft_automation::ui::agents::AgentsPage;
-    use craft_ui::patterns::preferences::SettingsDraft;
-    const KEY: &str = "agents";
-    let Some(agents) = app.agents() else { return };
-    let (settings, status, mcp_flag) = (agents.settings().clone(), agents.status().clone(), agents.mcp_flag());
-    let connect_agents = agents.connect_agents();
-    ui.label(
-        RichText::new(crate::localization::text("These settings are saved as you change them; Cancel doesn't undo them."))
-            .color(Tokens::current().text_dim),
-    );
-    ui.add_space(4.0);
-    if !mcp_flag {
-        // SoundCraft's own consent (`connectAgents`, off by default): without the `AI-MCP` flag it
-        // lets agents into this window, on the Control Port below (0 picks a free one).
-        let mut on = connect_agents;
-        if ui.checkbox(&mut on, crate::localization::text("Let AI agents use this window")).changed()
-            && let Err(e) = app.run(crate::agents::SETTINGS_COMMAND, json!({"connectAgents": on}))
-        {
-            app.ui.say(e);
-            return;
-        }
-        ui.add_space(4.0);
-    }
-    let mut draft = SettingsDraft::default();
-    if draft.replace(&json!({ KEY: &settings })).is_err() {
-        return;
-    }
-    let out = AgentsPage::new(KEY, &mut draft, &status).mcp_flag(mcp_flag).show(ui);
-    // The shared page says where the link stands only with the flag; without it, a link that can't
-    // serve (a Control Port another program holds, a token file that can't be written) is named
-    // here, in the shared page's words, rather than leaving agents refused without a word.
-    if !mcp_flag
-        && !status.launch_flags
-        && let Some(problem) = status.problem.as_ref().filter(|p| !matches!(p, craft_automation::agents::LinkProblem::NotAllowed))
-    {
-        let words = craft_ui::runtime::env::Env::of(ui).words::<craft_automation::ui::agents::AgentsWords>();
-        ui.label(RichText::new(words.problem(problem, "Orion-Studio")).color(Tokens::current().text));
-    }
-    if out.browsing.is_some() {
-        // SoundCraft gives the shared page no file service: say so rather than do nothing.
-        app.ui.say(crate::localization::text("Browse… isn't available on this page yet: type the folder's path.").to_owned());
-    }
-    if !out.changed {
-        return;
-    }
-    let Some(next) = draft.get::<AgentSettings>(KEY).filter(|next| *next != settings) else { return };
-    let params = json!({
-        "allowAgentControl": next.allow_agent_control,
-        "controlPort": next.control_port,
-        "readRoot": next.read_root,
-        "writeRoot": next.write_root,
-        "whenAppClosed": next.when_app_closed,
-    });
-    if let Err(e) = app.run(crate::agents::SETTINGS_COMMAND, params) {
-        app.ui.say(e);
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn agents_page(_: &mut SoundApp, _: &mut egui::Ui) {}
-
-/// Draws the fixed-order page tabs and highlights pages containing a search match; the AI Agents
-/// page follows them when `agents` is set. Returns the page to render, keeping a hidden request
+/// Draws the fixed-order page tabs and highlights pages containing a search match. Returns the page to render, keeping a hidden request
 /// until the user explicitly picks a tab or the requested page is visible again.
-fn tabs(ui: &mut egui::Ui, requested_page: &mut PreferencesPage, search: &str, agents: bool, show_unavailable: bool) -> PreferencesPage {
-    let mut shown_page = if requested_page.visible(show_unavailable, agents) { *requested_page } else { PreferencesPage::Display };
+fn tabs(ui: &mut egui::Ui, requested_page: &mut PreferencesPage, search: &str, show_unavailable: bool) -> PreferencesPage {
+    let mut shown_page = if requested_page.visible(show_unavailable) { *requested_page } else { PreferencesPage::Display };
     let t = Tokens::current();
     egui::ScrollArea::horizontal().id_salt("preferences_tabs").show(ui, |ui| {
         ui.horizontal(|ui| {
-            for candidate in PreferencesPage::ALL.into_iter().chain(agents.then_some(PreferencesPage::Agents)) {
-                if !candidate.visible(show_unavailable, agents) {
+            for candidate in PreferencesPage::ALL {
+                if !candidate.visible(show_unavailable) {
                     continue;
                 }
                 let hit = page_matches(candidate, search, show_unavailable);
@@ -1258,9 +1161,9 @@ fn select_page_from_keyboard(ctx: &egui::Context, page: &mut PreferencesPage, sh
             _ => None,
         })
     });
-    // Hidden tabs keep their original digit slots; Agents has no number shortcut.
+    // Hidden tabs keep their original digit slots.
     if let Some(candidate) = selected.and_then(|index| PreferencesPage::ALL.get(index).copied())
-        && candidate.visible(show_unavailable, false)
+        && candidate.visible(show_unavailable)
     {
         *page = candidate;
     }
@@ -1330,6 +1233,14 @@ mod tests {
     /// AGENTS.md rule 16: a feature PR adds English only, translations are added in
     /// storytold/craft-i18n, and a string without one shows in English. So a preference text the
     /// pt-BR catalog lacks is reported here, not a failure.
+    /// Settings saved while the page of the AI agents was open still load.
+    #[test]
+    fn a_page_that_is_gone_opens_the_first_one() {
+        let saved = json!({"preferences_page": "agents", "record_offset": 7});
+        let ui: crate::UiState = serde_json::from_value(saved).unwrap_or_default();
+        assert_eq!((ui.preferences_page, ui.record_offset), (PreferencesPage::Display, 7));
+    }
+
     #[test]
     fn preference_texts_without_a_portuguese_translation_are_reported() {
         let (mut total, mut missing) = (0usize, Vec::new());

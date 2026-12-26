@@ -20,8 +20,7 @@ fn invoke(dir: &Path, args: &[&str]) -> Invoke {
 
 fn invoke_env(dir: &Path, args: &[&str], control_port: Option<&str>) -> Invoke {
     let mut cmd = Command::new(crate::common::soundcraft_cli_binary());
-    // No settings folder: plain `mcp` serves the in-process engine whatever this machine's agent
-    // settings and ArtCraft Launcher switch say.
+    // No settings folder: nothing of this machine is read or written.
     cmd.env("SOUNDCRAFT_NO_PREFS", "1").env("SOUNDCRAFT_CONFIG_DIR", "").env_remove("SOUNDCRAFT_CONTROL_PORT");
     if let Some(port) = control_port {
         cmd.env("SOUNDCRAFT_CONTROL_PORT", port);
@@ -143,12 +142,6 @@ fn assert_fails(got: &Invoke, message: &str) {
     assert_eq!(got.stderr, format!("error: {message}\n"));
 }
 
-/// Exit 0 with nothing on either stream.
-#[track_caller]
-fn assert_silent_success(got: &Invoke) {
-    assert_eq!((got.code, got.stdout.as_str(), got.stderr.as_str()), (0, "", ""));
-}
-
 /// Exit 2, nothing on stdout, and a clap usage error starting with `error: {message}` on stderr.
 #[track_caller]
 fn assert_usage_error(got: &Invoke, message: &str) {
@@ -259,7 +252,6 @@ fn repeated_flags_are_usage_errors_in_either_spelling() {
         &["run", "--demo", "--sample"],
         &["script", "s.txt", "--keep-going", "--keep-going"],
         &["app", "--port", "1", "--port", "2", "x"],
-        &["mcp", "--demo", "--demo"],
     ] {
         let got = invoke(&dir, args);
         assert_usage_error(&got, "the argument '--");
@@ -780,56 +772,6 @@ fn app_help_names_the_port_variable() {
     let got = invoke(&sandbox("app-help"), &["app", "--help"]);
     assert_eq!(got.code, 0, "{}", got.stderr);
     assert!(got.stdout.contains("[env: SOUNDCRAFT_CONTROL_PORT=]\n          [default: 7979]\n"), "{}", got.stdout);
-}
-
-// ---- mcp ----
-
-#[test]
-fn mcp_accepts_its_flags_in_both_spellings_and_exits_cleanly_on_empty_stdin() {
-    let dir = sandbox("mcp-ok");
-    for args in [vec!["mcp"], vec!["mcp", "--demo"], vec!["mcp", "--headless"], vec!["mcp", "--when-closed", "error"]] {
-        assert_silent_success(&invoke(&dir, &args));
-    }
-    // `--connect` still works for one release and says so on stderr.
-    for args in [vec!["mcp", "--connect", "1"], vec!["mcp", "--connect=1"]] {
-        let got = invoke(&dir, &args);
-        assert_eq!((got.code, got.stdout.as_str()), (0, ""));
-        assert!(got.stderr.contains("--connect is deprecated"), "{}", got.stderr);
-    }
-    // A root prints the confinement line to stderr (never stdout).
-    for args in [&["mcp", "--automation-read-root", "."][..], &["mcp", "--automation-read-root=."][..]] {
-        let got = invoke(&dir, args);
-        assert_eq!((got.code, got.stdout.as_str()), (0, ""));
-        assert!(got.stderr.starts_with("soundcraft-cli: files confined: read ") && got.stderr.ends_with("; write none\n"), "{}", got.stderr);
-    }
-    // A repeated write-root flag is accepted in either spelling.
-    let twice = invoke(&dir, &["mcp", "--automation-write-root=.", "--automation-write-root", "."]);
-    assert_eq!(twice.code, 0);
-    assert!(
-        twice.stderr.starts_with("soundcraft-cli: files confined: read none; write ") && !twice.stderr.contains("; write none"),
-        "{}",
-        twice.stderr
-    );
-}
-
-#[test]
-fn mcp_demo_with_connect_is_a_usage_error() {
-    let dir = sandbox("mcp-demo-connect");
-    assert_usage_error(&invoke(&dir, &["mcp", "--demo", "--connect", "1"]), "the argument '--demo' cannot be used with '--connect <PORT>'");
-}
-
-#[test]
-fn mcp_roots_with_connect_are_a_usage_error() {
-    let dir = sandbox("mcp-roots-connect");
-    // Refused before any folder is opened, so a missing one isn't reported.
-    assert_usage_error(
-        &invoke(&dir, &["mcp", "--connect", "1", "--automation-write-root", "missing"]),
-        "the argument '--connect <PORT>' cannot be used with '--automation-write-root <DIR>'",
-    );
-    assert_usage_error(
-        &invoke(&dir, &["mcp", "--automation-read-root=.", "--connect=1"]),
-        "the argument '--automation-read-root <DIR>' cannot be used with '--connect <PORT>'",
-    );
 }
 
 /// Native file paths round-trip on filesystems that accept non-Unicode names. macOS rejects

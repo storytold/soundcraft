@@ -34,8 +34,6 @@ pub(crate) enum CliError {
     Remote(#[from] RemoteError),
     #[error(transparent)]
     Roots(#[from] RootError),
-    #[error(transparent)]
-    Serve(std::io::Error),
 }
 
 /// A path as the text the engine's commands take.

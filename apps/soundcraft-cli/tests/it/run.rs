@@ -70,7 +70,7 @@ fn top_level_help_lists_every_subcommand_on_stdout() {
     let long = invoke(&["--help"]);
     let help = assert_help(&long);
     assert!(help.starts_with("soundcraft-cli: Orion-Studio without a window\n\nUsage: soundcraft-cli <COMMAND>\n"), "{help}");
-    for sub in ["info", "convert", "run", "script", "commands", "describe", "app", "mcp", "parity", "plugins", "help"] {
+    for sub in ["info", "convert", "run", "script", "commands", "describe", "app", "parity", "plugins", "help"] {
         assert!(help.contains(&format!("\n  {sub} ")), "{sub}: {help}");
     }
     assert!(help.contains("-V, --version") && !help.contains("\n  version "), "{help}");
@@ -90,11 +90,11 @@ fn version_flags_print_the_long_version_to_stdout() {
 }
 
 /// RFC-0018 rule 1.1: `--version` and `-V` work on every subcommand, print one line on stdout and
-/// return without running it (`mcp` and `app` would otherwise wait on something).
+/// return without running it (`app` would otherwise wait on something).
 #[test]
 fn every_subcommand_prints_the_version() {
     let release = format!("{} ({} {})\n", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
-    for sub in ["info", "convert", "run", "script", "commands", "describe", "app", "mcp", "parity", "plugins"] {
+    for sub in ["info", "convert", "run", "script", "commands", "describe", "app", "parity", "plugins"] {
         for spelling in ["--version", "-V"] {
             let got = invoke(&[sub, spelling]);
             assert_eq!((got.code, got.stdout, got.stderr), (0, format!("soundcraft-cli-{sub} {release}"), String::new()), "{sub} {spelling}");
@@ -175,19 +175,6 @@ fn every_subcommand_has_help_listing_its_arguments() {
             "app [OPTIONS] <METHOD> [JSON]",
             &["--port <P>", "--compact", "<METHOD>", "[JSON]", "[env: SOUNDCRAFT_CONTROL_PORT", "[default: 7979]"],
         ),
-        (
-            "mcp",
-            "mcp [OPTIONS]",
-            &[
-                "--connect <PORT>",
-                "--demo",
-                "--headless",
-                "--when-closed <WHAT>",
-                "--automation-read-root <DIR>",
-                "--automation-write-root <DIR>",
-                "conflict with --connect",
-            ],
-        ),
         ("parity", "parity [OPTIONS]", &["--write <PATH>"]),
         ("plugins", "plugins", &[]),
     ];
@@ -211,7 +198,6 @@ fn help_wins_over_a_mistake_before_it() {
     assert_eq!(assert_help(&invoke(&["run", "--bounce", "--help"])), help);
     assert_eq!(assert_help(&invoke(&["run", "--bogus", "--help"])), help);
     assert!(assert_help(&invoke(&["convert", "--rate", "-h"])).contains("Usage: soundcraft-cli convert"));
-    assert!(assert_help(&invoke(&["mcp", "--connect", "--help"])).contains("Usage: soundcraft-cli mcp"));
     // After `--`, `--help` is a value.
     assert_eq!(invoke(&["info", "--", "--help"]).code, 1);
 }
@@ -236,7 +222,6 @@ fn boolean_flags_reject_an_inline_value() {
     assert_usage_error(&invoke(&["run", "--demo=1"]), "unexpected value '1' for '--demo' found; no more were expected");
     assert_usage_error(&invoke(&["run", "--inspect=1"]), "unexpected value '1' for '--inspect' found; no more were expected");
     assert_usage_error(&invoke(&["script", "s.txt", "--keep-going=1"]), "unexpected value '1' for '--keep-going' found; no more were expected");
-    assert_usage_error(&invoke(&["mcp", "--demo=1"]), "unexpected value '1' for '--demo' found; no more were expected");
 }
 
 #[test]
@@ -254,7 +239,6 @@ fn missing_and_extra_positionals_are_usage_errors() {
         &["commands", "bounce", "b"],
         &["describe", "file.bounce_mix", "b"],
         &["app", "--port", "1", "session.inspect", "{}", "b"],
-        &["mcp", "b"],
         &["parity", "b"],
         &["plugins", "b"],
     ] {
@@ -272,7 +256,6 @@ fn unknown_flags_are_usage_errors_on_every_subcommand() {
         &["commands", "--bogus"],
         &["describe", "--bogus"],
         &["app", "--bogus", "session.inspect"],
-        &["mcp", "--bogus"],
         &["parity", "--bogus"],
         &["plugins", "--bogus"],
     ] {
@@ -280,7 +263,6 @@ fn unknown_flags_are_usage_errors_on_every_subcommand() {
     }
     // A single-dash word is a short flag, and there are none but -h.
     assert_usage_error(&invoke(&["run", "-x"]), "unexpected argument '-x' found");
-    assert_usage_error(&invoke(&["mcp", "--automation-bogus=x"]), "unexpected argument '--automation-bogus' found");
 }
 
 /// `args_os`: text that isn't valid Unicode reaches clap instead of aborting the process.
@@ -444,26 +426,5 @@ fn app_reports_a_refused_connection_and_checks_arguments_first() {
             &invoke(&["app", "--port", bad, "session.inspect"]),
             &format!("invalid value '{bad}' for '--port <P>': expected a port, 0-65535, or host:port"),
         );
-        assert_usage_error(&invoke(&["mcp", "--connect", bad]), &format!("invalid value '{bad}' for '--connect <PORT>': expected a port"));
     }
-}
-
-#[test]
-fn mcp_argument_errors_fail_before_reading_stdin() {
-    assert_usage_error(&invoke(&["mcp", "--connect"]), "a value is required for '--connect <PORT>' but none was supplied");
-    assert_usage_error(&invoke(&["mcp", "--connect", "--demo"]), "a value is required for '--connect <PORT>' but none was supplied");
-    for flag in ["--automation-read-root", "--automation-write-root"] {
-        let message = format!("a value is required for '{flag} <DIR>' but none was supplied");
-        assert_usage_error(&invoke(&["mcp", flag]), &message);
-        assert_usage_error(&invoke(&["mcp", flag, "--demo"]), &message);
-        assert_usage_error(&invoke(&["mcp", &format!("{flag}=")]), &message);
-    }
-    assert_fails(
-        &invoke(&["mcp", "--automation-read-root", "missing-dir"]),
-        &format!("cannot open the automation read root `missing-dir`: {}", not_found()),
-    );
-    assert_usage_error(
-        &invoke(&["mcp", "--automation-read-root", ".", "--connect", "1"]),
-        "the argument '--automation-read-root <DIR>' cannot be used with '--connect <PORT>'",
-    );
 }

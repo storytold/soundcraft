@@ -156,8 +156,6 @@ impl SoundApp {
             sample_reads: Vec::new(),
             synthetic_grace: 0,
             control_rx: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            agents: None,
             agent_input_roots: None,
             remote_request: false,
             gesture_acks: VecDeque::new(),
@@ -305,25 +303,6 @@ impl SoundApp {
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {
         self.control_rx = Some(rx);
         self
-    }
-
-    /// Lets agents into this window while they may use it ([`crate::agents::Agents::allowed`]).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
-        self.agents = Some(agents);
-        self
-    }
-
-    /// The agents link, for the AI Agents page of Preferences.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn agents(&self) -> Option<&crate::agents::Agents> {
-        self.agents.as_ref()
-    }
-
-    /// The agents link, for `ui.agent_settings`.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn agents_mut(&mut self) -> Option<&mut crate::agents::Agents> {
-        self.agents.as_mut()
     }
 
     /// Agent input has all been applied: what runs next is the person's again.

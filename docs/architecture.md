@@ -20,7 +20,7 @@ L1  dsp         clap-host   vst3-host   au-host     (plugins; the three hosts ar
 L2  model                                       (the session document)
 L3  mix                                         (the mix engine)
 L4  engine      playback                        (commands, undo, I/O · audio devices)
-L5  automation                                  (MCP server, control-channel client)
+L5  automation                                  (control-channel client)
 L6  ui-egui                                     (the user interface)
     apps: soundcraft (desktop) · soundcraft-cli · soundcraft-web (wasm)
 ```
@@ -85,11 +85,10 @@ so a `log::` record from the audio thread (a stream error, a full synth event qu
 plugin's failed `process`, a CLAP plugin's own log call) is kept without waiting and written later
 by the UI thread (see README › Logs).
 
-## Agent control
+## Control channel
 
 The desktop app's control channel (JSON lines over TCP) exposes engine commands, inspection,
-synthetic input and screenshots; `soundcraft-cli mcp` wraps either a headless engine or a running
-app as an MCP server. See `control-protocol.md` and `mcp.md`.
+synthetic input and screenshots, for tests and scripts. See `control-protocol.md`.
 
 ## Revision history
 

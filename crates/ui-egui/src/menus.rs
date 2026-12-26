@@ -125,7 +125,6 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
-    ("ui.agent_settings", "Agent Settings", "", None),
 ];
 
 /// Extra catalog mappings handled by the UI layer.
@@ -802,36 +801,6 @@ pub(crate) fn params_for(path: &str, id: &str) -> Value {
     }
 }
 
-/// `ui.agent_settings`: the agent settings of Preferences › AI Agents (`{connectAgents?,
-/// allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?: launch|headless|error}`);
-/// without params, the settings and where the agents link stands.
-#[cfg(not(target_arch = "wasm32"))]
-fn agent_settings(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
-    // Agent folders in force: an agent's request, or input it queued (clicks through Preferences).
-    // The agent settings choose those folders, so only the person changes them.
-    if p.as_object().is_some_and(|p| !p.is_empty()) && soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local()) {
-        return Err("the agent settings choose the folders agents may use; only the person can change them, in Preferences › AI Agents".into());
-    }
-    // Who lets agents in is the person's own choice: never a control request (any program that can
-    // read the `--control` token could send it) nor the input one queued (a click on the page).
-    let consent = ["connectAgents", "allowAgentControl"].iter().any(|key| p.get(key).is_some());
-    if consent && (app.remote_request || crate::control::gesture_pending(app)) {
-        return Err(
-            "'Let AI agents use this window' and 'Allow Agent Control' let agents in; only the person can change them, in Preferences › AI Agents"
-                .into(),
-        );
-    }
-    match app.agents_mut() {
-        Some(agents) => agents.command(p),
-        None => Err("this window doesn't take agents: only a Stable Orion-Studio window with preferences does".into()),
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn agent_settings(_: &mut SoundApp, _: &Value) -> Result<Value, String> {
-    Err("agents work in the desktop app, not in the browser".into())
-}
-
 /// Menu items that open a SoundCraft window when clicked (programmatic calls still run the command).
 pub(crate) const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Appearance", "window.ui_customization"),
@@ -1151,9 +1120,6 @@ fn language_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
 }
 
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-    if id == "ui.agent_settings" {
-        return Some(agent_settings(app, p));
-    }
     if id == "window.import_aaf" {
         return Some(crate::aaf_import::command(app, p));
     }

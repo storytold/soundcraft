@@ -1,34 +1,21 @@
-//! Agent control for SoundCraft.
+//! The control channel of a running SoundCraft, for tests and scripts (`soundcraft --control`, off unless it is asked for).
 //!
-//! - [`Backend`]: something that answers control-protocol methods (`engine.execute`,
-//!   `session.inspect`, `ui.*`…). [`Headless`] runs an in-process engine; [`Remote`] talks to a
-//!   running app's `--control` port ([`Remote::control`], signed in with the run's token), or the agents channel of the open window ([`Remote::agents`]).
-//! - [`agents::Live`]: plain `soundcraft-cli mcp`. Before every call it looks for the open window
-//!   that lets agents in (its own Let AI agents use this window setting, or the ArtCraft Launcher's switch with the suite's
-//!   `AI-MCP` flag), and otherwise uses a [`Headless`] engine.
-//! - [`mcp::Server`]: a Model Context Protocol server over stdio (newline-delimited JSON-RPC 2.0)
-//!   exposing SoundCraft as tools and resources.
-//! - [`args`]: the control and automation launch flags and their environment variables, as clap
-//!   types.
+//! - [`Backend`]: something that answers control-protocol methods (`engine.execute`, `session.inspect`, `ui.*`…). [`Remote`]
+//!   talks to a running app's `--control` port ([`Remote::control`], signed in with the run's token).
+//! - [`args`]: the control and automation launch flags and their environment variables, as clap types.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-#[cfg(not(target_arch = "wasm32"))]
-pub mod agents;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod args;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod control_token;
-pub mod mcp;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod profile;
 
 use serde_json::{Value, json};
-use soundcraft_engine::Engine;
-use soundcraft_engine::file_access::{self, AutomationRoots};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
 use std::time::Duration;
 
 /// Answers control-protocol methods.
@@ -39,91 +26,8 @@ pub trait Backend {
     fn describe(&self) -> String;
 }
 
-/// An in-process engine (no UI).
-pub struct Headless {
-    pub engine: Engine,
-    roots: Option<Arc<AutomationRoots>>,
-    /// Plain `soundcraft-cli mcp` went headless: a method that needs the window says there is none
-    /// here rather than how to start one by hand.
-    no_window: bool,
-}
-
-/// What a `ui.*` method answers headless.
-const NEEDS_APP: &str = "needs the open Orion-Studio window: open Orion-Studio, let agents in (without the suite's AI-MCP \
-flag, Let AI agents use this window and Allow Agent Control on Preferences › AI Agents; with it, the ArtCraft Launcher's \
-Settings › AI agents switch), then run plain `soundcraft-cli mcp`";
-/// The same for plain `mcp`'s headless session, which looked for the window and found none.
-const NO_WINDOW: &str = "needs the open Orion-Studio window, and this session has none: open Orion-Studio and let agents \
-in (without the suite's AI-MCP flag, Let AI agents use this window and Allow Agent Control on Preferences › AI Agents; \
-with it, the ArtCraft Launcher's Settings › AI agents switch), then restart the MCP session, or start `soundcraft-cli mcp --when-closed launch`";
-
-impl Headless {
-    pub fn new(engine: Engine) -> Self {
-        Headless { engine, roots: None, no_window: false }
-    }
-
-    /// Plain `mcp`'s headless session: the window's methods say this session has none.
-    pub fn without_window(mut self) -> Self {
-        self.no_window = true;
-        self
-    }
-
-    /// Confine every file the session's commands read and write to `roots`
-    /// (`soundcraft-cli mcp --automation-read-root … --automation-write-root …`).
-    pub fn with_automation_roots(mut self, roots: Option<Arc<AutomationRoots>>) -> Self {
-        self.roots = roots;
-        self
-    }
-
-    fn answer(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        match method {
-            "engine.execute" | "command" => {
-                let id = params.get("command").or_else(|| params.get("id")).and_then(Value::as_str).ok_or("`command` required")?;
-                if soundcraft_engine::cmd::needs_window(id) {
-                    return Err(format!("`{id}` {}", if self.no_window { NO_WINDOW } else { NEEDS_APP }));
-                }
-                let p = params.get("params").cloned().unwrap_or(json!({}));
-                let r = self.engine.execute(id, &p).map_err(|e| e.to_string());
-                // Headless has no audio engine: drop transport requests but keep the playhead.
-                self.engine.transport_requests.clear();
-                r
-            }
-            "engine.commands" => self.engine.execute("engine.commands", &params).map_err(|e| e.to_string()),
-            "engine.parity" => Ok(soundcraft_engine::catalog::parity_json()),
-            "session.inspect" | "document.inspect" => {
-                Ok(soundcraft_engine::inspect::session(&self.engine, params.get("detail").and_then(Value::as_str) == Some("full")))
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            agents::FOLDERS_METHOD => Ok(agents::folders_answer(self.roots.as_deref())),
-            m if m.starts_with("ui.") => Err(format!("`{m}` {}", if self.no_window { NO_WINDOW } else { NEEDS_APP })),
-            other => Err(format!("unknown method `{other}`")),
-        }
-    }
-}
-
-impl Backend for Headless {
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        let roots = self.roots.clone();
-        file_access::confine(roots.as_ref(), || {
-            self.engine.recovery.check();
-            let answer = self.answer(method, params);
-            soundcraft_engine::recovery::keep_changes(&mut self.engine);
-            answer
-        })
-    }
-    fn has_ui(&self) -> bool {
-        false
-    }
-    fn describe(&self) -> String {
-        match &self.roots {
-            Some(roots) => format!("headless engine, session `{}`, files: {}", self.engine.session().name, roots.describe()),
-            None => format!("headless engine, session `{}`", self.engine.session().name),
-        }
-    }
-}
-
 /// Where a running app's control channel listens: what `soundcraft-cli app --port`,
-/// `soundcraft-cli mcp --connect`, `soundcraft --control` and SOUNDCRAFT_CONTROL_PORT give, parsed
+/// `soundcraft --control` and SOUNDCRAFT_CONTROL_PORT give, parsed
 /// once (`args::control_target`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlTarget {
@@ -178,7 +82,7 @@ pub enum RemoteError {
     #[error("the reply does not answer this request (its id is {got}, not {expected})")]
     OutOfStep { expected: u64, got: String },
     /// The request is longer than the agents channel accepts; it wasn't sent.
-    #[error("the request is larger than the {max} bytes the Orion-Studio window accepts from agents; nothing was sent: split it into smaller calls")]
+    #[error("the request is larger than the {max} bytes the Orion-Studio window accepts; nothing was sent: split it into smaller calls")]
     TooLarge { max: usize },
     /// The challenge sign-in failed, or there is no token to sign in with; the request wasn't sent.
     #[error("{0}")]
@@ -266,10 +170,9 @@ impl Remote {
         Remote { control_port: Some(target.port), control_token_file: token_file, ..Remote::new(target) }
     }
 
-    /// The open window's agents channel on `127.0.0.1:port`, signed in with `token` (from the
-    /// connection file's token file) through the challenge handshake, now and on every reconnect.
+    /// A channel on `127.0.0.1:port`, signed in with `token` through the challenge handshake, now and on every reconnect.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn agents(port: u16, token: String) -> Result<Self, RemoteError> {
+    pub fn signed_in(port: u16, token: String) -> Result<Self, RemoteError> {
         let mut r = Remote {
             addr: format!("127.0.0.1:{port}"),
             conn: None,
@@ -428,7 +331,7 @@ fn sign_in_with_any(mut conn: Connection, addr: &str, read_timeout: Duration, to
     Err(RemoteError::SignIn(format!("{addr} could not prove it holds Orion-Studio's token; nothing was sent to it{hint}")))
 }
 
-/// The challenge handshake on a fresh agents-channel connection: `auth.challenge` with our nonce,
+/// The challenge handshake on a fresh connection: `auth.challenge` with our nonce,
 /// check the app's proof, then send ours. Nothing derived from the token goes to a listener that
 /// can't prove it holds it. `Ok(false)`: the app couldn't prove it holds `token` (it holds
 /// another), and nothing was sent.
@@ -484,17 +387,14 @@ impl Backend for Remote {
         true
     }
     fn describe(&self) -> String {
-        if self.token.is_some() {
-            format!("the open Orion-Studio window (agents channel at {})", self.addr)
-        } else {
-            format!("Orion-Studio app at {}", self.addr)
-        }
+        if self.token.is_some() { format!("the open Orion-Studio window (at {})", self.addr) } else { format!("Orion-Studio app at {}", self.addr) }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     /// A listener that signs connections in with `token`, as the app does, and answers each
     /// signed-in request with `null`; one thread per connection, since a client that can't use a
@@ -551,32 +451,8 @@ mod tests {
         assert!(e.contains("where"), "{e}");
     }
 
-    #[test]
-    fn headless_executes_and_inspects() {
-        let mut h = Headless::new(Engine::default());
-        let r = h.call("engine.execute", json!({"command": "track.new", "params": {"count": 2, "format": "stereo"}}));
-        assert!(r.is_ok(), "{r:?}");
-        let s = h.call("session.inspect", json!({})).unwrap();
-        assert_eq!(s["tracks"].as_array().map(Vec::len), Some(2));
-        assert!(h.call("ui.click", json!({})).is_err());
-        assert!(h.call("nope", json!({})).is_err());
-    }
-
     /// A window command (#2242's `window.plugin`) says it needs the window, not that it is unknown; a
     /// mistyped `window.*` id is still unknown.
-    #[test]
-    fn headless_window_commands_say_they_need_the_window() {
-        let mut h = Headless::new(Engine::default());
-        let e = h.call("engine.execute", json!({"command": "window.plugin", "params": {"track": 1, "slot": 0}})).unwrap_err();
-        assert!(e.contains("needs the open Orion-Studio window"), "{e}");
-        // Nothing plays or records here either, so Record doesn't answer as if it had.
-        let e = h.call("engine.execute", json!({"command": "transport.record"})).unwrap_err();
-        assert!(e.contains("needs the open Orion-Studio window"), "{e}");
-        // A typo is not a window command: it stays an unknown command.
-        let e = h.call("engine.execute", json!({"command": "window.plguin"})).unwrap_err();
-        assert!(e.contains("unknown command"), "{e}");
-    }
-
     #[test]
     fn remote_reports_unreachable() {
         let mut r = Remote::new(&ControlTarget { host: Some("127.0.0.1".into()), port: 1 });

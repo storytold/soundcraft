@@ -446,10 +446,10 @@ mod tests {
     #[test]
     fn the_cli_signs_in_with_the_challenge_handshake() {
         let addr = serve_echo();
-        let mut remote = soundcraft_automation::Remote::agents(addr.port(), TOKEN.into()).unwrap();
+        let mut remote = soundcraft_automation::Remote::signed_in(addr.port(), TOKEN.into()).unwrap();
         assert_eq!(remote.request("ping", json!({})).unwrap(), Value::Null);
         let other = security::generate_token().unwrap();
-        assert!(soundcraft_automation::Remote::agents(addr.port(), other).is_err());
+        assert!(soundcraft_automation::Remote::signed_in(addr.port(), other).is_err());
     }
 
     /// A connection that doesn't sign in in time is closed, giving back its slot.

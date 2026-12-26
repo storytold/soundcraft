@@ -1,6 +1,6 @@
 # Control protocol
 
-SoundCraft can be driven completely by other programs: scripts, test harnesses and AI agents.
+SoundCraft can be driven completely by other programs: scripts and test harnesses.
 Every menu item, button, mouse gesture and keystroke maps to a **command** (or to synthetic
 input), and every command is reachable from:
 
@@ -9,22 +9,6 @@ input), and every command is reachable from:
 | Desktop app control channel | `soundcraft --control <port>` (`0` = pick a free port; printed as `SOUNDCRAFT_CONTROL_PORT=…`, then the run's token file as `SOUNDCRAFT_CONTROL_TOKEN_FILE=…`; see [Signing in](#signing-in)) |
 | CLI against a running app | `soundcraft-cli app --port <port> <method or command id> [JSON]` (see [cli.md](cli.md)) |
 | Headless CLI | `soundcraft-cli run --demo --cmd 'mix.volume={"track":"Kick","db":-6}' --bounce out.wav` |
-| MCP (open window) | Let agents in (without the suite's `AI-MCP` flag, *Let AI agents use this window* and *Allow Agent Control* on *Preferences › AI Agents*; with it, the ArtCraft Launcher's *Settings › AI agents* switch), then your MCP client starts plain `soundcraft-cli mcp` by absolute path: the open window, files kept to the agent folders. With agents not let in, plain `mcp` works headless without file confinement ([mcp.md](mcp.md)) |
-| MCP (headless, confined) | Your MCP client starts `soundcraft-cli mcp --automation-read-root DIR --automation-write-root DIR` (installed with `cargo install --path apps/soundcraft-cli --locked`, or the built binary's absolute path): headless, files confined to those folders ([mcp.md](mcp.md)) |
-| MCP (headless) | `soundcraft-cli mcp --headless [--demo]` |
-| MCP (bridged to `--control`, deprecated) | `soundcraft-cli mcp --connect <port>` |
-
-## The agents channel
-
-While SoundCraft lets agents in (*Let AI agents use this window* on *Preferences › AI Agents*; with the suite's
-`AI-MCP` flag, the ArtCraft Launcher's switch instead), the open window serves a second control channel for agents
-(loopback only, `agent-connection.json` in the settings folder, a challenge handshake with the
-token there; requests are limited to 1 MiB). It takes the methods below, every request inside the
-agent folders; `agent.folders` returns them, and `ui.agent_settings`, `ui.set` and `ui.shortcut` are
-refused. `ui.set` can change paths that later UI frames read outside the agent folders, and
-`ui.shortcut` what the person's next key press runs. `window.shortcuts` is refused while it would
-close the Keyboard Shortcuts window after the person changed something there, which would undo it.
-`soundcraft-cli mcp` is its only client; it is not a setup route, see [mcp.md](mcp.md) for that.
 
 ## Isolated automation profiles
 
@@ -73,7 +57,7 @@ A connection must sign in before its first request. Either send the token in one
 or use the challenge handshake, which never sends the token and lets the client check that the
 app holds it before revealing anything: `auth.challenge {clientNonce}` is answered with
 `{serverNonce, serverProof}`, then `auth {proof}` signs in (the same handshake as the agents
-channel; `soundcraft-cli app` and `mcp --connect` use it, reading the token file themselves).
+channel; `soundcraft-cli app` uses it, reading the token file itself).
 Anything else before signing in is answered `authentication required` and the connection closes,
 except a line over 1 MiB, which is answered with a line-length error and the same close.
 A connection has 10 seconds to sign in, with lines of at most 1 MiB until it has; after that, a
@@ -95,7 +79,7 @@ computer's own disks:
 
 - **No agent folders.** Unlike the agents channel, a signed-in `--control` client may open and save
   files anywhere your account can (`agent.folders` says `unrestricted: true`). For confined file
-  access, use the agents channel or `soundcraft-cli mcp` with automation roots ([mcp.md](mcp.md)).
+  access, run commands headless with `soundcraft-cli run`.
 - **A check of how a path is written, not of where it lives.** On Windows, a path written as a path
   on another computer (`\\server\share\...`, `\\?\UNC\...`), a device path, or a path through a
   link whose own text leads to one, is refused before anything opens it (opening a network path
@@ -238,7 +222,7 @@ or `"instrument"`. `window.plugin_close {"track","slot"}` closes a window. `wind
 {"track","slot","kept"}` switches an open window between kept and reusable, as the Keep this
 window toggle does; making one reusable makes the old reusable window kept. Each reply gives the
 slot's `window` (`"reusable"`, `"kept"` or null) and every open window in `windows`. These are
-the window's own commands: `soundcraft-cli run` and a headless MCP session answer that they need
+the window's own commands: `soundcraft-cli run` answer that they need
 the open SoundCraft window. A slot whose plugin isn't installed has no window: `window.plugin`
 refuses it. A plugin's own editor belongs to its slot's window: picking a hosted plugin for an
 insert opens both, and so does every click or `window.plugin` that puts its slot into a window; the
@@ -251,7 +235,7 @@ a click on the waveform there does; past the file's end it starts from the begin
 the session's mix, at the Workspace window's Volume, and changes nothing in the session, its undo history or the
 transport. `file.preview_stop {}` ends it, and so do playback, Stop and another preview; it is
 refused while the transport runs. The reply is `{path, sent}`. Without an audio device, as in
-`soundcraft-cli run` and a headless MCP session, `sent` is false and `reason` is
+`soundcraft-cli run`, `sent` is false and `reason` is
 `no_audio_output`; so it is once the device has stopped, until it is reconnected, and while it has
 stopped asking for audio. The file is read after the reply, so a long one holds nothing up (where
 reading is confined to folders, or without a device, it is opened before the reply, and one that can't be

@@ -8,12 +8,11 @@
 //! conflict that depends on the mode, which clap's `conflicts_with` can't express.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::parser::ValueSource;
-use clap::{Arg, ArgAction, ArgMatches, Args, Command};
+use clap::{Arg, ArgMatches, Args, Command};
 
 use crate::ControlTarget;
 
@@ -41,20 +40,7 @@ pub struct ControlServerArgs {
     pub control: Option<ControlTarget>,
 }
 
-/// The folders automation may touch. Once any root is given, files are confined to the roots, and
-/// a kind left out grants none of its access. No variable stands in for them: one left exported
-/// must not change what an agent may read or write.
-#[derive(Args)]
-pub struct AutomationArgs {
-    /// A folder the agent's commands may read from; repeat for several
-    #[arg(long, value_name = "DIR", action = ArgAction::Append)]
-    pub automation_read_root: Vec<PathBuf>,
-    /// A folder the agent's commands may write to; repeat for several
-    #[arg(long, value_name = "DIR", action = ArgAction::Append)]
-    pub automation_write_root: Vec<PathBuf>,
-}
-
-/// A [`ControlTarget`], for clap's `value_parser`: `soundcraft-cli app --port`, `mcp --connect`,
+/// A [`ControlTarget`], for clap's `value_parser`: `soundcraft-cli app --port`,
 /// `soundcraft --control`, and SOUNDCRAFT_CONTROL_PORT, which may carry spaces.
 pub fn control_target(s: &str) -> Result<ControlTarget, NotATarget> {
     let (host, port) = host_and_port(s.trim())?;

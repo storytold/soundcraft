@@ -834,14 +834,6 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Strip Silence" => "Remover silêncio",
         "Sync Point" => "Ponto de sincronização",
         "Synchronization" => "Sincronização",
-        "AI Agents" => "Agentes de IA",
-        "Let AI agents use this window" => "Permitir que agentes de IA usem esta janela",
-        "These settings are saved as you change them; Cancel doesn't undo them." => {
-            "Estas configurações são salvas assim que você as altera; Cancelar não as desfaz."
-        }
-        "Browse… isn't available on this page yet: type the folder's path." => {
-            "Procurar… ainda não está disponível nesta página: digite o caminho da pasta."
-        }
         "System Usage" => "Uso do sistema",
         "TCE Edit to Timeline Selection" => "Edição TCE para seleção da linha do tempo",
         "Tab to Transient" => "Tabulação até o transiente",

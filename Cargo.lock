@@ -1372,16 +1372,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "craft-ai-agents"
-version = "0.1.0"
-source = "git+https://github.com/storytold/craft-ai-integrations?rev=d94a3593adcff504eaaad9e5aee4c84fd2f07a72#d94a3593adcff504eaaad9e5aee4c84fd2f07a72"
-dependencies = [
- "dirs",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "craft-appkit"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
@@ -1491,13 +1481,8 @@ name = "craft-control"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
 dependencies = [
- "craft-ai-agents",
- "craft-atomic",
  "craft-control-protocol",
- "craft-flags",
  "craft-platform",
- "dirs",
- "log",
  "serde",
  "serde_json",
 ]
@@ -1519,16 +1504,6 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "craft-flags"
-version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
-dependencies = [
- "craft-atomic",
- "dirs",
- "toml_edit",
 ]
 
 [[package]]
@@ -1630,14 +1605,6 @@ dependencies = [
  "craft-xml",
  "egui",
  "serde",
- "serde_json",
-]
-
-[[package]]
-name = "craft-mcp-server"
-version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=abe14c9628064da59e386335f6ae2a4ecc97b016#abe14c9628064da59e386335f6ae2a4ecc97b016"
-dependencies = [
  "serde_json",
 ]
 
@@ -6764,7 +6731,6 @@ dependencies = [
  "craft-atomic",
  "craft-audio",
  "craft-automation",
- "craft-control",
  "craft-nightly",
  "craft-update",
  "eframe",
@@ -6810,8 +6776,6 @@ dependencies = [
  "clap",
  "craft-audio",
  "craft-automation",
- "craft-control",
- "craft-mcp-server",
  "log",
  "serde_json",
  "soundcraft-engine",
@@ -6997,7 +6961,6 @@ dependencies = [
  "craft-audio",
  "craft-automation",
  "craft-behavior",
- "craft-control",
  "craft-host",
  "craft-i18n",
  "craft-keymap",

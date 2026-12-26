@@ -1,7 +1,7 @@
 # Command-line tool
 
 `soundcraft-cli` runs SoundCraft without a window: it converts and inspects audio, runs engine
-commands on a session, serves MCP, and calls a running app. Follows
+commands on a session, and calls a running app. Follows
 [RFC-0012](https://github.com/storytold/craft-contrib/pull/18) (command-line conventions for the
 Craft apps).
 
@@ -17,7 +17,6 @@ flags, values and defaults. This page does not repeat them.
 | `commands` | Lists the engine commands; with `--json`, each one's details as `describe` prints them |
 | `describe` | Prints one engine command's details as JSON |
 | `app` | Calls a running app's control channel (see [the control protocol](control-protocol.md)) |
-| `mcp` | Serves MCP on stdin and stdout (see [the MCP guide](mcp.md)) |
 | `parity` | Prints the parity report as markdown |
 | `plugins` | Lists the built-in plugins |
 
@@ -119,7 +118,7 @@ that is not an input is replaced without asking.
 | Variable | Flag | Notes |
 |---|---|---|
 | `SOUNDCRAFT_CONTROL_PORT` | `app --port` (CLI), `--control` (desktop app) | A port or `host:port`, an IPv6 host in brackets (`[::1]:7979`). The desktop app takes the port of a loopback `host:port` (`127.0.0.1`, `localhost`). Its control server listens on `127.0.0.1` only, so it ignores another host from the variable, with a log warning, and starts no control server; given to `--control`, another host is a usage error |
-| `SOUNDCRAFT_CONTROL_TOKEN_FILE` | `app --token-file` | `app` and `mcp --connect` only: the token file the desktop app printed for its `--control` channel (`app --token-file` wins over it). Without either they try `control-<port>.token` in the settings folder (which `SOUNDCRAFT_CONFIG_DIR` sets) and `soundcraft-control-<port>.token` in the temp folder, newest first. A portable app keeps its file beside it, so name that file ([the control protocol](control-protocol.md#signing-in)) |
+| `SOUNDCRAFT_CONTROL_TOKEN_FILE` | `app --token-file` | `app` only: the token file the desktop app printed for its `--control` channel (`app --token-file` wins over it). Without either they try `control-<port>.token` in the settings folder (which `SOUNDCRAFT_CONFIG_DIR` sets) and `soundcraft-control-<port>.token` in the temp folder, newest first. A portable app keeps its file beside it, so name that file ([the control protocol](control-protocol.md#signing-in)) |
 
 - A flag wins over its variable.
 - An empty variable counts as unset.
@@ -131,7 +130,7 @@ that is not an input is replaced without asking.
 `run` and `script` use the same settings folder for plugin preferences and the CLI's own
 `cli-plugin-scan` cache. When a command requests VST3 or CLAP discovery, the CLI reuses
 scan results when the bundle path and the binary's size and modification time match.
-The desktop app keeps separate scan results. Neither `mcp` nor `app` uses the CLI cache.
+The desktop app keeps separate scan results. `app` does not use the CLI cache.
 
 With persistence enabled, listing plugins can use the cache. Before creating the first
 instance of a plugin ID, the CLI runs one extra helper on the selected bundle to confirm

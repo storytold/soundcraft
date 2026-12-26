@@ -75,7 +75,7 @@ Layers, checked by `cargo xtask layers`; nothing below L6 depends on egui, efram
 | L2 | `soundcraft-model` | The session document |
 | L3 | `soundcraft-mix`, `soundcraft-interchange` | Mix engine for playback and offline bounce; interchange plans |
 | L4 | `soundcraft-engine`, `soundcraft-playback` | Command registry, undo, editing, import/export; audio device I/O (cpal) |
-| L5 | `soundcraft-automation` | MCP server and control-channel client |
+| L5 | `soundcraft-automation` | control-channel client |
 | L6 | `soundcraft-ui-egui` | The swappable UI |
 
 - Audio formats, codecs and waveform peaks come from `craft-audio` in `storytold/craft-libs`; `soundcraft_model::FileFormat` maps them onto the session model.

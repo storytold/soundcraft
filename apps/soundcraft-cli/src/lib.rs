@@ -12,7 +12,6 @@ mod convert;
 mod error;
 mod info;
 pub mod logger;
-mod mcp;
 mod session;
 
 use std::ffi::OsString;
@@ -27,7 +26,6 @@ use catalog::{commands, describe, parity};
 use convert::convert;
 use error::CliError;
 use info::info;
-use mcp::mcp;
 use session::{run_cmds, script};
 
 /// A Launcher-only protocol argument, in either the separate or the `=` form. Everything after
@@ -96,8 +94,7 @@ pub fn run_with_scanner(args: &[OsString], out: &mut dyn Write, err: &mut dyn Wr
     }
 }
 
-/// Only these local commands have a settings folder for the whole run. MCP applies its roots
-/// per call, so it must never give the process-wide scanners access to that folder.
+/// Only these local commands have a settings folder for the whole run.
 fn session_settings(command: &Command, resolve: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
     match command {
         Command::Run(_) | Command::Script(_) => resolve(),
@@ -114,7 +111,6 @@ fn dispatch(command: Command, settings: Option<&Path>, out: &mut dyn Write, err:
         Command::Commands(a) => commands(&a, out),
         Command::Describe(a) => describe(&a, out)?,
         Command::App(a) => app(&a, out)?,
-        Command::Mcp(a) => mcp(&a, err)?,
         Command::Parity(a) => parity(&a, out)?,
         Command::Plugins => {
             for p in soundcraft_dsp::plugins() {
@@ -132,14 +128,8 @@ mod scan_tests {
     #[test]
     fn only_local_sessions_resolve_persistent_scan_settings() -> Result<(), clap::Error> {
         // Even looking up the directory can write a probe beside a portable executable.
-        let cases: &[(&[&str], bool)] = &[
-            (&["run"], true),
-            (&["script", "commands.txt"], true),
-            (&["mcp", "--headless"], false),
-            (&["mcp", "--connect", "1"], false),
-            (&["app", "--port", "1", "engine.vst3_plugins"], false),
-            (&["plugins"], false),
-        ];
+        let cases: &[(&[&str], bool)] =
+            &[(&["run"], true), (&["script", "commands.txt"], true), (&["app", "--port", "1", "engine.vst3_plugins"], false), (&["plugins"], false)];
         for &(args, local) in cases {
             let cli = parse(&args.iter().map(OsString::from).collect::<Vec<_>>())?;
             let settings = session_settings(&cli.command, || {

@@ -49,7 +49,7 @@ and noise produce no frames.
 ## Automation
 
 The reader goes through the same file checks as every other path: a command reading a file must be
-inside a read root. See [mcp.md](mcp.md#confining-file-access).
+inside a read root.
 
 The codec is in `crates/ltc` (`soundcraft-ltc`); it has no device dependencies and compiles for the
 web build.
