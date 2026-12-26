@@ -425,3 +425,35 @@ fn undo_of_an_earlier_knob_keeps_what_was_picked_after_the_window_closed() {
         assert_eq!((song.stored(), song.modified()), (Some(holds(gain, 1.0)), true), "{id}");
     }
 }
+
+/// The same for a pick the plugin says something about, which is stored at once.
+#[test]
+fn a_width_change_goes_back_past_a_reported_pick_the_plugin_refuses() {
+    struct Reports(Window, Arc<AtomicBool>);
+    impl PluginEditor for Reports {
+        fn open(&mut self) -> Result<(), String> {
+            self.0.open()
+        }
+        fn close(&mut self) {}
+        fn is_open(&self) -> bool {
+            self.0.is_open()
+        }
+        fn idle(&mut self) -> Vec<(String, f32)> {
+            Vec::new()
+        }
+        fn state_changed(&mut self) -> bool {
+            self.1.swap(false, Ordering::Relaxed)
+        }
+    }
+    let mut song = Song::new("reported-refused");
+    let says = Arc::new(AtomicBool::new(false));
+    song.app.player().unwrap().set_editor(song.vox, 0, Box::new(Reports(Window(Arc::clone(&song.window)), Arc::clone(&says))));
+    song.run(3);
+    *song.holds.lock().unwrap() = vec![0xff; 16];
+    says.store(true, Ordering::Relaxed);
+    song.run(1);
+    assert_eq!(song.stored(), Some(vec![0xff; 16]), "stored at once");
+    song.command("track.change_width", json!({"tracks": ["Vox"], "format": "mono"}));
+    song.run(3);
+    assert_eq!((song.live(), song.stored()), (Some(state(OLD)), Some(state(OLD))));
+}

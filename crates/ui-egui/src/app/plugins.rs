@@ -470,7 +470,10 @@ impl SoundApp {
         self.panel_corrections.clear();
         // What is stored holds nothing back; what couldn't be stored (too large, say) does.
         let stored: Vec<(TrackId, usize)> = states.iter().map(|(t, slot, _)| (*t, *slot)).collect();
+        // (one made again for another width can refuse them: it goes back to the ones they replaced)
+        let before = self.plugin_states_in(&stored);
         let failed = self.store_plugin_states(states);
+        self.keep_replaced_states(before);
         self.editor_states_unread.retain(|k| !stored.contains(k));
         for k in failed {
             if !self.editor_states_unread.contains(&k) {
