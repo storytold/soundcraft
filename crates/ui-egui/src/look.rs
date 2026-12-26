@@ -255,6 +255,64 @@ fn look_of(theme: &ThemeDef) -> CustomLook {
     look
 }
 
+/// A ready-made look: its id for `ui.theme.look`, its name and its colours.
+pub(crate) struct Preset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub look: CustomLook,
+}
+
+/// The looks to choose from: SoundCraft's own, which has no colours of its own, then craft-theme's built-in themes.
+pub(crate) static PRESETS: std::sync::LazyLock<Vec<Preset>> = std::sync::LazyLock::new(|| {
+    let themes = craft_theme::builtins().iter().map(|t| Preset { id: t.id.as_str(), name: t.name.as_str(), look: look_of(t) });
+    std::iter::once(Preset { id: "soundcraft", name: "SoundCraft", look: CustomLook::default() }).chain(themes).collect()
+});
+
+/// The id of colours of the user's own, which match no preset.
+const CUSTOM: &str = "custom";
+
+fn preset_of(look: &CustomLook) -> Option<&'static Preset> {
+    PRESETS.iter().find(|p| p.look == *look)
+}
+
+/// The id of the look in force.
+pub(crate) fn chosen_look(look: &CustomLook) -> &'static str {
+    preset_of(look).map_or(CUSTOM, |p| p.id)
+}
+
+/// The user's own colours: those in force when they match no preset, else the ones a preset last replaced.
+fn own_look(app: &SoundApp) -> Option<&CustomLook> {
+    std::iter::once(&app.ui.custom_look).chain(&app.ui.kept_look).find(|look| preset_of(look).is_none())
+}
+
+/// The entries of the list as (id, name, colours): the presets, and `custom` second while there are colours for it.
+pub(crate) fn look_choices(app: &SoundApp) -> Vec<(&'static str, &'static str, &CustomLook)> {
+    let mut list: Vec<_> = PRESETS.iter().map(|p| (p.id, p.name, &p.look)).collect();
+    if let Some(own) = own_look(app) {
+        list.insert(1, (CUSTOM, "Custom", own));
+    }
+    list
+}
+
+/// `ui.theme.look {id}`: put a look in force; without `id` it reads.
+fn choose_look(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    if let Some(id) = optional_str(p, "id")? {
+        let look = look_choices(app).into_iter().find(|(of, ..)| *of == id).map(|(.., look)| look.clone()).ok_or_else(|| {
+            let ids: Vec<&str> = look_choices(app).into_iter().map(|(id, ..)| id).collect();
+            format!("unknown look `{id}` ({})", ids.join(", "))
+        })?;
+        let replaced = std::mem::replace(&mut app.ui.custom_look, look);
+        // Only what a preset replaced: the user's own colours are in force again after `custom`, and a reset clears them for good.
+        if id == CUSTOM {
+            app.ui.kept_look = None;
+        } else if preset_of(&replaced).is_none() {
+            app.ui.kept_look = Some(replaced);
+        }
+    }
+    let looks: Vec<Value> = look_choices(app).into_iter().map(|(id, name, _)| json!({"id": id, "name": name})).collect();
+    Ok(json!({"id": chosen_look(&app.ui.custom_look), "looks": looks}))
+}
+
 /// An optional string parameter. Present with another JSON type (a number, `null`) is refused: treating it as
 /// omitted would widen what the command touches.
 pub(crate) fn optional_str<'a>(p: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
@@ -336,6 +394,10 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
         ),
         "ui.theme.export" => "{path} — write the look to a theme file (JSON). Reply: {path}",
         "ui.theme.import" => "{path} — replace the look with a theme file's colours. Reply: {path, colors: n}",
+        "ui.theme.look" => concat!(
+            "{id?: string} — replace the custom colours with a ready-made look, or with \"custom\", your own colours as they ",
+            "were before; without `id` it reads. Reply: {id, looks: [{id, name}]}, where `looks` lists the ids to take"
+        ),
         "ui.interface_scale" => "{scale?: 0.75..1.5} — set the interface scale (1 is 100 %); without `scale` it reads. Reply: {scale}",
         "window.ui_customization" => concat!(
             "{value?: bool, section?: \"general\"|\"edit\"} — open (true) or close (false) the window; `section` shows that section, ",
@@ -347,7 +409,10 @@ pub(crate) fn params_doc(id: &str) -> Option<&'static str> {
 
 /// `ui.theme.colors`, `ui.theme.color`, `ui.theme.reset`, `ui.theme.export`, `ui.theme.import`; `None` for other ids.
 pub fn command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-    let ours = matches!(id, "ui.theme.colors" | "ui.theme.color" | "ui.theme.reset" | "ui.theme.export" | "ui.theme.import" | "ui.interface_scale");
+    let ours = matches!(
+        id,
+        "ui.theme.colors" | "ui.theme.color" | "ui.theme.reset" | "ui.theme.export" | "ui.theme.import" | "ui.theme.look" | "ui.interface_scale"
+    );
     // Parameters are named, so anything but an object is a mistake: an array or a string read as "no scope" would
     // make `ui.theme.reset` clear every colour. The control channel passes `{}` when a request has no parameters.
     if ours && !p.is_object() {
@@ -359,6 +424,7 @@ pub fn command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, 
         "ui.theme.reset" => reset(app, p),
         "ui.theme.export" => export(app, p),
         "ui.theme.import" => import(app, p),
+        "ui.theme.look" => choose_look(app, p),
         "ui.interface_scale" => interface_scale(app, p),
         _ => return None,
     })
@@ -566,6 +632,66 @@ mod tests {
         assert_eq!(egui, ours, "egui's own widgets must take it too");
         app.run("ui.theme.reset", json!({})).unwrap();
         assert_eq!(frame(&mut app), builtin, "reset must bring back SoundCraft's colours everywhere");
+    }
+
+    #[test]
+    fn your_own_colors_come_back_after_a_ready_made_look_and_a_restart() {
+        let mut first = app();
+        first.run("ui.theme.color", json!({"token": "accent.solid", "color": "#c04000", "mode": "dark"})).unwrap();
+        let ours = first.ui.custom_look.clone();
+        let other = first.run("ui.theme.look", json!({"id": "soundcraft"})).unwrap();
+        assert_eq!(other["id"], "soundcraft");
+        assert_ne!(first.ui.custom_look, ours);
+        let mut later = app();
+        later.ui = serde_json::from_str(&serde_json::to_string(&first.ui).unwrap()).unwrap();
+        assert_eq!(later.run("ui.theme.look", json!({"id": "custom"})).unwrap()["id"], "custom");
+        assert_eq!(later.ui.custom_look, ours);
+        // A window layout saved before does not bring older colours of your own with it.
+        let layout = serde_json::to_value(crate::UiState::default()).unwrap();
+        crate::panels::windows::recall_configuration(&mut first, &layout).unwrap();
+        first.run("ui.theme.look", json!({"id": "custom"})).unwrap();
+        assert_eq!(first.ui.custom_look, ours);
+    }
+
+    #[test]
+    fn colors_you_reset_are_not_offered_again() {
+        for back in [false, true] {
+            let mut app = app();
+            app.run("ui.theme.color", json!({"token": "accent.solid", "color": "#c04000", "mode": "dark"})).unwrap();
+            if back {
+                app.run("ui.theme.look", json!({"id": "soundcraft"})).unwrap();
+            }
+            app.run("ui.theme.look", json!({"id": "custom"})).unwrap();
+            app.run("ui.theme.reset", json!({})).unwrap();
+            assert!(look_choices(&app).iter().all(|(id, ..)| *id != CUSTOM), "back from another look: {back}");
+        }
+        // Kept colours that a later built-in look has too are that look.
+        let mut app = app();
+        app.ui.kept_look = Some(CustomLook::default());
+        assert!(app.run("ui.theme.look", json!({"id": "custom"})).is_err());
+    }
+
+    #[test]
+    fn each_look_in_the_list_is_recognised_once_chosen() {
+        let mut app = app();
+        for preset in PRESETS.iter() {
+            let reply = app.run("ui.theme.look", json!({"id": preset.id})).unwrap();
+            assert_eq!(reply["id"], preset.id, "{} has the colours of another look", preset.name);
+        }
+    }
+
+    #[test]
+    fn an_unknown_look_is_refused_and_changes_nothing() {
+        let mut app = app();
+        // Nothing of your own to go back to yet.
+        assert!(app.run("ui.theme.look", json!({"id": "custom"})).is_err());
+        app.run("ui.theme.color", json!({"token": "accent.solid", "color": "#c04000", "mode": "dark"})).unwrap();
+        let ours = app.ui.custom_look.clone();
+        for id in [json!("nowhere"), json!(7)] {
+            assert!(app.run("ui.theme.look", json!({"id": id})).is_err(), "{id}");
+        }
+        assert_eq!(app.ui.custom_look, ours);
+        assert!(app.ui.kept_look.is_none());
     }
 
     #[test]
