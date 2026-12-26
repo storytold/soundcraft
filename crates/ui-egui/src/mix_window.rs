@@ -124,7 +124,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 /// Whether one of the dialogs that open in the main window is up, also one that floats there.
-fn dialog_in_main(app: &SoundApp) -> bool {
+pub(crate) fn dialog_in_main(app: &SoundApp) -> bool {
     app.dialogs.open.is_some() || app.ui.show_preferences || app.ui.show_search || app.ui.show_shortcuts
 }
 

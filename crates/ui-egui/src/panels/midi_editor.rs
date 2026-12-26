@@ -26,9 +26,14 @@ const ROW_BLACK: Color32 = Color32::from_rgb(30, 30, 32);
 const REFERENCE_CONTRAST: f64 = 3.0;
 
 mod clip_edges;
+mod info_line;
+mod lanes;
 mod note_actions;
 mod properties;
 mod range;
+mod ruler;
+mod tools;
+pub(crate) mod window;
 pub(crate) mod zoom;
 
 #[derive(Debug, Clone, Default)]
@@ -37,6 +42,14 @@ pub struct MidiEditorState {
     pub drag: Option<NoteDrag>,
     pub scroll: f32,
     pub(crate) zoom: zoom::Zoom,
+    /// The controller lanes under the velocities.
+    pub(crate) lanes: lanes::Lanes,
+    /// A drag with the Velocity tool.
+    pub(crate) pull: Option<tools::VelocityPull>,
+    /// The settings column of the editor's own window.
+    pub(crate) settings: window::Settings,
+    /// The editor's own window was asked for while it was open.
+    pub(crate) come_forward: bool,
     /// When the wheel last moved in a run that began beside the notes, and where the pointer was beside them.
     pub(crate) wheel_beside: Option<(f64, egui::Pos2)>,
     pub clip: Option<ClipId>,
@@ -169,6 +182,7 @@ impl MidiEditorState {
         self.vel_drag = None;
         self.erasing = None;
         self.pressed = None;
+        self.pull = None;
     }
 
     /// Move the selection to where a command put its notes: `new_of[old index]`, `None` for a
@@ -749,10 +763,18 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     ui.painter().rect_filled(full, 0.0, t.panel_bg);
     let header = Rect::from_min_size(full.min, vec2(full.width(), HEADER_H));
     ui.painter().rect_filled(header, 0.0, t.panel_bg2);
-    if zoom::close_button(ui, header) {
-        let _ = app.run("window.midi_editor", json!({"value": false}));
-    }
-    let header = header.with_max_x(header.max.x - zoom::CLOSE_W);
+    let own_window = app.ui.midi_window;
+    let header = if own_window {
+        header
+    } else {
+        if zoom::close_button(ui, header) {
+            let _ = app.run("window.midi_editor", json!({"value": false}));
+        }
+        if zoom::own_window_button(ui, header.with_max_x(header.max.x - zoom::CLOSE_W)) {
+            window::open(app);
+        }
+        header.with_max_x(header.max.x - zoom::CLOSE_W * 2.0)
+    };
     let title = ui.painter().text(
         pos2(header.min.x + 8.0, header.center().y),
         Align2::LEFT_CENTER,
@@ -872,6 +894,14 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
     let len_ticks = (s.tempo.samples_to_ticks(clip.end(), sr) - base_tick).max(1);
     let bottom = full.max.y - zoom::BAR_H;
+    let bars = Rect::from_min_max(pos2(full.min.x + KEY_W, body_top), pos2(full.max.x - 4.0, body_top + ruler::RULER_H));
+    let body_top = if own_window { bars.max.y } else { body_top };
+    if own_window {
+        app.midi.lanes.open_with(cid, sequence);
+    }
+    let foot = bottom;
+    let bottom = bottom - app.midi.lanes.height(bottom - VEL_H - 4.0 - body_top);
+    let lane_area = Rect::from_min_max(pos2(full.min.x + KEY_W, bottom - 2.0), pos2(full.max.x - 4.0, foot - 2.0));
     let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, body_top), pos2(full.max.x - 4.0, bottom - VEL_H - 4.0));
     let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
     let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, bottom - 2.0));
@@ -922,7 +952,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let (px_per_tick, left) = app.midi.zoom.place(roll.width(), len_ticks);
     let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows, left, row_h };
     let painter = ui.painter().with_clip_rect(roll.union(keys));
-    draw_roll_background(&painter, &g);
+    draw_roll_background(&painter, &g, (&s.tempo, base_tick), !own_window);
     // Other tracks' notes behind the edited ones; they take no part in editing.
     draw_reference_notes(&painter, &g, reference_notes(&s, cid, track, base_tick, len_ticks));
     // Notes.
@@ -941,12 +971,28 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-roll"), g.roll));
     clip_edges::show(app, ui, &g, cid);
     velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
-    zoom::row(app, ui, Rect::from_min_max(pos2(roll.min.x, bottom), pos2(roll.max.x, full.max.y - 1.0)), len_ticks);
-    // The playhead, over the roll and the velocity lane, while it is inside the clip.
+    lanes::show(app, ui, &g, cid, lane_area, full.min.x, base);
+    if own_window {
+        ruler::show(app, ui, &g, cid, bars);
+    }
+    zoom::row(app, ui, Rect::from_min_max(pos2(roll.min.x, foot), pos2(roll.max.x, full.max.y - 1.0)), len_ticks);
+    let corner = Rect::from_min_max(pos2(full.min.x + 2.0, foot), pos2(roll.min.x - 2.0, full.max.y - 1.0));
+    lanes::add_menu(app, &mut ui.new_child(egui::UiBuilder::new().id_salt("midi_lanes_add").max_rect(corner)), "+ CC");
+    // Stopped, the place playback starts from.
+    if playhead.is_none() && !app.is_playing() {
+        let sel = s.edit.selection.start;
+        if let Some(tick) = playhead_tick(sel, (clip.start, clip.end()), |at| s.tempo.samples_to_ticks(at, sr)) {
+            let x = g.x_of(tick);
+            ui.painter()
+                .with_clip_rect(roll.union(vel))
+                .line_segment([pos2(x, roll.min.y), pos2(x, vel.max.y)], Stroke::new(1.0, t.text.gamma_multiply(0.55)));
+        }
+    }
+    // The playhead, over the roll and the lanes, while it is inside the clip.
     if let Some(tick) = playhead {
         let x = g.x_of(tick);
         let colour = crate::edit_window::playhead_colour(&t, app.engine.transport.recording);
-        let (painter, line) = (ui.painter().with_clip_rect(roll.union(vel)), [pos2(x, roll.min.y), pos2(x, vel.max.y)]);
+        let (painter, line) = (ui.painter().with_clip_rect(roll.union(vel).union(lane_area)), [pos2(x, roll.min.y), pos2(x, lane_area.max.y)]);
         // Notes and stems are painted in the raw track colour, which can match the line: a dark edge
         // on each side keeps it readable over them.
         painter.line_segment(line, Stroke::new(3.5, Color32::from_black_alpha(160)));
@@ -1003,6 +1049,13 @@ fn view_icon_and_name(view: MidiEditorView) -> (&'static str, &'static str) {
 fn announce(app: &mut SoundApp, words: String) {
     let count = app.midi.announcement.as_ref().map_or(0, |(n, _)| n + 1);
     app.midi.announcement = Some((count, words));
+}
+
+/// Says why a command the editor ran was refused.
+fn say_error(app: &mut SoundApp, result: Result<Value, String>) {
+    if let Err(e) = result {
+        announce(app, crate::localization::error_text(&e));
+    }
 }
 
 /// The editor's live region: a node carrying the last announcement, so a screen reader speaks it.
@@ -1063,6 +1116,9 @@ fn tool_icon_and_name(tool: MidiEditorTool) -> (&'static str, &'static str) {
         MidiEditorTool::Select => ("arrow", crate::localization::text("Select")),
         MidiEditorTool::Draw => ("pencil", crate::localization::text("Draw")),
         MidiEditorTool::Erase => ("eraser", crate::localization::text("Erase")),
+        MidiEditorTool::Split => ("scissors", crate::localization::text("Split: click a note where it is to be cut")),
+        MidiEditorTool::Join => ("glue", crate::localization::text("Join: click a note to join it with the next one of its pitch")),
+        MidiEditorTool::Velocity => ("velocity", crate::localization::text("Velocity: drag a note up or down")),
     }
 }
 
@@ -1367,7 +1423,7 @@ fn grid_menu(app: &mut SoundApp, ui: &mut Ui) -> f32 {
 const BAR: i64 = TICKS_PER_QUARTER * 4;
 
 /// Background rows, piano keys and the grid.
-fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
+fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>, (tempo, base): (&soundcraft_time::TempoMap, i64), numbers: bool) {
     let Roll { roll, keys, px_per_tick, len_ticks, grid_ticks, rows, row_h, .. } = *g;
     // Background rows and keys.
     let top = g.pitch_at(roll.min.y);
@@ -1393,33 +1449,28 @@ fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
     let step = grid_stride(grid_ticks, px_per_tick);
     // Only the lines in view; they go on past the clip's end, where the pencil makes it longer.
     let last = g.tick_at(roll.max.x).ceil() as i64;
-    let mut tick = (g.tick_at(roll.min.x).max(0.0) as i64 / step) * step;
+    let first = g.tick_at(roll.min.x).max(0.0) as i64;
+    let mut tick = (first / step) * step;
     let painter = &painter.with_clip_rect(painter.clip_rect().intersect(roll));
-    let bar_width = BAR as f32 * px_per_tick;
-    // Every how many bars one has its number, so that the numbers don't touch; beats have theirs once there is room.
-    let numbered = [1, 2, 4, 8, 16, 32, 64, 128].into_iter().find(|n| *n as f32 * bar_width >= 34.0).unwrap_or(256);
-    let beats = bar_width >= 160.0;
-    while tick <= last {
-        let (bar, beat) = (tick % BAR == 0, tick % TICKS_PER_QUARTER == 0);
+    let line = |tick: i64, shade: u8| {
         let x = g.x_of(tick);
-        let (number, shade) = (
-            tick / BAR + 1,
-            if bar {
-                104
-            } else if beat {
-                78
-            } else {
-                60
-            },
-        );
-        if bar && (number - 1) % numbered == 0 {
-            painter.text(pos2(x + 3.0, roll.min.y + 1.0), Align2::LEFT_TOP, number.to_string(), regular(10.0), Color32::from_rgb(190, 190, 196));
-        } else if beat && !bar && beats {
-            let label = format!("{number}.{}", tick % BAR / TICKS_PER_QUARTER + 1);
-            painter.text(pos2(x + 3.0, roll.min.y + 1.0), Align2::LEFT_TOP, label, regular(8.0), Color32::from_rgb(140, 140, 146));
-        }
         painter.line_segment([pos2(x, roll.min.y), pos2(x, roll.max.y)], Stroke::new(1.0, Color32::from_rgb(shade, shade, shade + 5)));
+        x
+    };
+    while tick <= last {
+        line(tick, 60);
         tick = tick.saturating_add(step);
+    }
+    // Over them the session's own bars and beats, whatever its meter and wherever the clip begins.
+    for (at, bar, beat) in ruler::lines(tempo, base.saturating_add(first), base.saturating_add(last), px_per_tick, MIN_GRID_PX * 2.0) {
+        let x = line(at - base, if beat == 1 { 104 } else { 78 });
+        let bar_width = tempo.meter_at_tick(at).ticks_per_bar() as f32 * px_per_tick;
+        let every = ruler::numbered(bar_width);
+        if !numbers || (beat == 1 && bar.rem_euclid(every) != 1 % every) || (beat > 1 && bar_width < 160.0) {
+            continue;
+        }
+        let (label, size, ink) = if beat == 1 { (bar.to_string(), 10.0, 192) } else { (format!("{bar}.{beat}"), 8.0, 142) };
+        painter.text(pos2(x + 3.0, roll.min.y + 1.0), Align2::LEFT_TOP, label, regular(size), Color32::from_gray(ink));
     }
     // Past the clip's end it is darker.
     let end = g.x_of(len_ticks);
@@ -1561,6 +1612,10 @@ fn note_pointer(
         app.midi.band = None;
         app.midi.pressed = None;
         erase_pointer(app, ui, g, cid, &resp);
+        return;
+    }
+    if tools::pointer(app, ui, g, cid, tool, &resp) {
+        (app.midi.drag, app.midi.band, app.midi.pressed, app.midi.erasing) = (None, None, None, None);
         return;
     }
     // The tool changed (by a command, say) during an Erase drag: drop it.

@@ -150,6 +150,8 @@ pub struct UiState {
     pub show_audio_health: bool,
     pub show_about: bool,
     pub show_midi_editor: bool,
+    /// The MIDI Editor is in a window of its own, in the docked one's place.
+    pub midi_window: bool,
     pub show_universe: bool,
     pub narrow_mix: bool,
     /// Mix window sections: those of `INSERT_SECTIONS` (inserts_ae, inserts_fj…), sends_ae, sends_fj, io, comments, eq_curve, color.
@@ -362,6 +364,7 @@ impl Default for UiState {
             show_audio_health: false,
             show_about: false,
             show_midi_editor: false,
+            midi_window: false,
             show_universe: false,
             narrow_mix: false,
             mix_views: vec!["inserts_ae".into(), "sends_ae".into(), "io".into(), "color".into()],

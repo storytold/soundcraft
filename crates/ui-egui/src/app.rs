@@ -352,7 +352,10 @@ impl SoundApp {
         let mix_seen = |i: &egui::InputState| {
             self.ui.mix_separate && i.raw.viewports.get(&crate::mix_window::separate_viewport()).is_some_and(|mix| mix.visible() != Some(false))
         };
-        let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i));
+        let midi_seen = |i: &egui::InputState| {
+            self.ui.midi_window && i.raw.viewports.get(&midi_editor::window::viewport()).is_some_and(|w| w.visible() != Some(false))
+        };
+        let hidden = ctx.input(|i| i.viewport().visible() == Some(false) && !mix_seen(i) && !midi_seen(i));
         if hidden {
             self.pointer_down = false;
             self.wants_keyboard = false;
@@ -629,7 +632,10 @@ impl SoundApp {
         status_live_region(ui, &mut self.ui, false);
         if self.ui.mix_separate {
             mix_window::show_separate(self, &ctx);
+        } else {
+            self.text_focused_in_other_window = false;
         }
+        midi_editor::window::show_separate(self, &ctx);
         let over_notice = self.dialogs.open.is_some() || self.ui.show_preferences || self.ui.show_search;
         let window_open = self.dialogs.open.is_some() || self.ui.show_preferences || !self.plugin_crash_notices.is_empty();
         panels::floating(self, &ctx);

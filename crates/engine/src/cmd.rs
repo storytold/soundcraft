@@ -31,6 +31,7 @@ mod instrument;
 mod merge_strip;
 mod midi;
 pub(crate) mod midi_clipboard;
+mod midi_ctrl;
 mod midi_overlaps;
 mod midi_range;
 mod midi_set;
@@ -211,6 +212,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(midi_clipboard::specs());
         v.extend(midi_overlaps::specs());
         v.extend(midi_set::specs());
+        v.extend(midi_ctrl::specs());
         v.extend(steps::specs());
         v.extend(view_more::specs());
         v.extend(track_more::specs());

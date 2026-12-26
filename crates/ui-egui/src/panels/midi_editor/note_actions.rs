@@ -55,7 +55,7 @@ fn paste_tick(g: &Roll<'_>, x: f32) -> i64 {
 
 /// Where a split at the pointer cuts: the nearest grid line if that falls inside the note under
 /// the pointer, otherwise the pointer's own tick.
-fn split_tick(g: &Roll<'_>, pos: egui::Pos2) -> i64 {
+pub(super) fn split_tick(g: &Roll<'_>, pos: egui::Pos2) -> i64 {
     let raw = g.tick_at(pos.x);
     let line = g.snap(raw);
     match g.hit(pos).and_then(|(i, _)| g.sequence.notes.get(i)) {

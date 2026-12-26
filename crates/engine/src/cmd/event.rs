@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Quantize...",
             ["Event", "MIDI Operations"],
             Some("Alt+0"),
-            "{grid?: 1/16 | ticks, strength?: 100, swing?: 0, clips?} — 960 ticks per quarter note → {notes, note_map, left_in_place?}; left_in_place counts the notes kept where they were because their grid line is outside the clip, and is left out when it is 0",
+            "{grid?: 1/16 | ticks, strength?: 100, swing?: 0, clips?, indices?: [n] (only these notes, of one clip)} — 960 ticks per quarter note → {notes, note_map, left_in_place?}; left_in_place counts the notes kept where they were because their grid line is outside the clip, and is left out when it is 0",
             has_selection,
             quantize
         ),
@@ -548,11 +548,23 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
         swing: (f32_or(p, "swing", 0.0) / 100.0).clamp(0.0, 1.0),
         ..QuantizeOptions::default()
     };
+    let only: Option<std::collections::HashSet<usize>> = match p.get("indices") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| bad("event.quantize", "`indices` must be a list of note indices"))?),
+    };
+    if only.is_some() && clip_ids_param(e, p).len() != 1 {
+        return Err(bad("event.quantize", "`indices` name the notes of one clip"));
+    }
     let (tempo, sr) = (e.session().tempo.clone(), e.session().sample_rate);
     let mut stayed = 0;
     let mut reply = midi_op_in_clip(e, p, true, |seq, clip| {
         let before = seq.notes.clone();
-        stayed += quantize_in_clip(&mut seq.notes, clip, &tempo, sr, &opts);
+        let chosen = |i: usize| only.as_ref().is_none_or(|only| only.contains(&i));
+        let mut notes: Vec<_> = seq.notes.iter().enumerate().filter(|(i, _)| chosen(*i)).map(|(_, n)| *n).collect();
+        stayed += quantize_in_clip(&mut notes, clip, &tempo, sr, &opts);
+        for ((_, note), new) in seq.notes.iter_mut().enumerate().filter(|(i, _)| chosen(*i)).zip(notes) {
+            *note = new;
+        }
         super::midi::pressure_follows(&mut seq.ctrls, &before, &seq.notes, false);
     })?;
     if stayed > 0 {

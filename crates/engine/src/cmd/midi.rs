@@ -85,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             audition
         ),
-        cmd!(noundo "midi.editor_tool", "MIDI Editor Tool", [], None, "{tool?: select|draw|erase} (without tool: the current one)", always, editor_tool),
+        cmd!(noundo "midi.editor_tool", "MIDI Editor Tool", [], None, "{tool?: select|draw|erase|split|join|velocity} (without tool: the current one)", always, editor_tool),
         cmd!(noundo "midi.editor_view", "MIDI Editor View", [], None, "{view?: piano_roll|step_grid|fretboard} (without view: the current one)", always, editor_view),
         cmd!(noundo "midi.editor_note_names", "Show Note Names in the MIDI Editor", [], None, "{value?: bool} (toggles when omitted) — the pitch name on each note that has room for it → {value}", always, editor_note_names),
         cmd!(
@@ -147,10 +147,17 @@ pub enum MidiEditorTool {
     Draw,
     /// Delete the notes clicked or dragged across.
     Erase,
+    /// Cut the note clicked where it was clicked.
+    Split,
+    /// Join the note clicked with the next one of its pitch.
+    Join,
+    /// Drag a note up or down to change its velocity.
+    Velocity,
 }
 
 impl MidiEditorTool {
-    pub const ALL: [MidiEditorTool; 3] = [MidiEditorTool::Select, MidiEditorTool::Draw, MidiEditorTool::Erase];
+    pub const ALL: [MidiEditorTool; 6] =
+        [MidiEditorTool::Select, MidiEditorTool::Draw, MidiEditorTool::Erase, MidiEditorTool::Split, MidiEditorTool::Join, MidiEditorTool::Velocity];
 
     /// The id `midi.editor_tool` takes and returns.
     pub fn id(self) -> &'static str {
@@ -158,6 +165,9 @@ impl MidiEditorTool {
             MidiEditorTool::Select => "select",
             MidiEditorTool::Draw => "draw",
             MidiEditorTool::Erase => "erase",
+            MidiEditorTool::Split => "split",
+            MidiEditorTool::Join => "join",
+            MidiEditorTool::Velocity => "velocity",
         }
     }
 
@@ -172,9 +182,9 @@ impl MidiEditorTool {
     }
 
     /// Whether the tool does anything in `view`. The Fretboard view writes the note of the fret
-    /// clicked, with Select as with Draw; it has nothing for Erase to do.
+    /// clicked, with Select as with Draw; it has nothing for the others to do.
     pub fn works_in(self, view: MidiEditorView) -> bool {
-        !(self == MidiEditorTool::Erase && view == MidiEditorView::Fretboard)
+        matches!(self, MidiEditorTool::Select | MidiEditorTool::Draw) || view != MidiEditorView::Fretboard
     }
 }
 
@@ -200,11 +210,18 @@ fn editor_tool(e: &mut Engine, p: &Value) -> Result<Value> {
         return Ok(json!({"tool": MidiEditorTool::current(e.session()).id()}));
     }
     let Some(id) = str_param(p, "tool") else {
-        return Err(bad("midi.editor_tool", "tool must be a string: select, draw or erase"));
+        return Err(bad("midi.editor_tool", "tool must be a string: select, draw, erase, split, join or velocity"));
     };
-    let tool = MidiEditorTool::from_id(id).ok_or_else(|| bad("midi.editor_tool", "unknown tool; use select, draw or erase"))?;
+    let tool =
+        MidiEditorTool::from_id(id).ok_or_else(|| bad("midi.editor_tool", "unknown tool; use select, draw, erase, split, join or velocity"))?;
     if !tool.works_in(MidiEditorView::current(e.session())) {
-        return Err(bad("midi.editor_tool", "the Erase tool does nothing in the Fretboard view: use Select or Draw there"));
+        let name = match tool {
+            MidiEditorTool::Split => "Split",
+            MidiEditorTool::Join => "Join",
+            MidiEditorTool::Velocity => "Velocity",
+            _ => "Erase",
+        };
+        return Err(bad("midi.editor_tool", format!("the {name} tool does nothing in the Fretboard view: use Select or Draw there")));
     }
     if MidiEditorTool::current(e.session()) != tool {
         e.session_mut().edit.values.insert(TOOL_KEY.to_string(), f64::from(tool as u8));
@@ -1237,7 +1254,7 @@ mod tests {
             assert_eq!(e.execute("midi.editor_tool", &json!({})).unwrap()["tool"], tool);
         }
         e.execute("midi.editor_tool", &json!({"tool": "erase"})).unwrap();
-        assert!(e.execute("midi.editor_tool", &json!({"tool": "split"})).is_err());
+        assert!(e.execute("midi.editor_tool", &json!({"tool": "lasso"})).is_err());
         assert!(e.execute("midi.editor_tool", &json!({"tool": 2})).is_err(), "a tool that is not a string is refused, not read as a query");
         assert_eq!(e.execute("midi.editor_tool", &json!({})).unwrap()["tool"], "erase", "a refused tool keeps the current one");
     }

@@ -181,6 +181,23 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             painter.add(Shape::closed_line(vec![p(r, 0.4, 0.42), p(r, 0.64, 0.18), p(r, 0.8, 0.34), p(r, 0.56, 0.58)], s));
             painter.line_segment([p(r, 0.36, 0.84), p(r, 0.86, 0.84)], s);
         }
+        "scissors" => {
+            painter.line_segment([p(r, 0.28, 0.16), p(r, 0.62, 0.66)], s);
+            painter.line_segment([p(r, 0.72, 0.16), p(r, 0.38, 0.66)], s);
+            painter.circle_stroke(p(r, 0.32, 0.76), r.width() * 0.11, s);
+            painter.circle_stroke(p(r, 0.68, 0.76), r.width() * 0.11, s);
+        }
+        "glue" => {
+            // Two notes and the seam that holds them.
+            painter.rect_filled(Rect::from_min_max(p(r, 0.1, 0.4), p(r, 0.44, 0.62)), 1.0, c);
+            painter.rect_filled(Rect::from_min_max(p(r, 0.56, 0.4), p(r, 0.9, 0.62)), 1.0, c);
+            painter.line_segment([p(r, 0.5, 0.18), p(r, 0.5, 0.84)], s);
+        }
+        "velocity" => {
+            for (x, top) in [(0.24, 0.6), (0.5, 0.36), (0.76, 0.16)] {
+                painter.line_segment([p(r, x, 0.86), p(r, x, top)], Stroke::new(s.width * 1.8, c));
+            }
+        }
         "gear" => {
             painter.circle_stroke(r.center(), r.width() * 0.2, s);
             for i in 0..8 {

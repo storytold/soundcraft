@@ -100,6 +100,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.audio_device", "Audio Device", "", None),
     ("ui.audio_load", "Audio Load", "", None),
     ("ui.audiosuite", "AudioSuite with a Plugin", "", None),
+    ("window.midi_editor_window", "MIDI Editor Window", "Window > MIDI Editor Window", None),
     ("ui.midi_zoom", "MIDI Editor Zoom", "", None),
     #[cfg(not(target_arch = "wasm32"))]
     ("window.unmix", "Unmix to Tracks...", "Clip > Unmix to Tracks...", None),
@@ -306,6 +307,7 @@ pub fn tree() -> Vec<MenuNode> {
     insert_path(&mut roots, "Window > Reset Panel Layout");
     insert_path(&mut roots, "Track > Batch Rename Tracks");
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
+    insert_path(&mut roots, "Window > MIDI Editor Window");
     insert_path(&mut roots, "Window > Plugin Manager");
     insert_path(&mut roots, "Window > Plugin Browser");
     // Not in the observed catalog either; Pro Tools lists it right under Identify Sync Point.
@@ -1121,6 +1123,7 @@ fn own_command(id: &str) -> Option<fn(&mut SoundApp, &Value) -> Result<Value, St
         "ui.audio_load" => crate::windows::audio_load_command,
         "ui.language" => language_command,
         "ui.audiosuite" => crate::suite::command,
+        "window.midi_editor_window" => crate::panels::midi_editor::window::command,
         "ui.midi_zoom" => crate::panels::midi_editor::zoom::command,
         #[cfg(not(target_arch = "wasm32"))]
         "ui.unmix" => crate::unmix::command,

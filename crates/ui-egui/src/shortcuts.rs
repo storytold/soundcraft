@@ -714,7 +714,7 @@ fn edit_open_midi_clip(app: &mut SoundApp, id: &str) -> bool {
     }
     // (the MIDI Event List can float over the docked editor)
     let listed = event_list_has_pointer(app);
-    let on_screen = app.ui.mix_separate || app.ui.window == MainWindow::Edit;
+    let on_screen = app.ui.mix_separate || app.ui.window == MainWindow::Edit || crate::midi_editor::window::has_keys(app);
     let grid = app.docking_context.as_ref().is_some_and(|c| crate::panels::step_grid_has_keyboard(c) || crate::panels::fret_has_keyboard(c));
     let docked = !listed && on_screen && midi_dock_drawn(app) && (grid || midi_dock_has_pointer(app));
     if !docked && !listed {
@@ -1293,7 +1293,9 @@ fn timeline_half_width(app: &SoundApp) -> f64 {
 /// Whether a key pressed now is the Edit window's: it comes from the main window, showing Edit, as it always does beside
 /// a Mix window of its own. The keys that change what only Edit shows (Delete, nudge, the single keys) go by this.
 fn edit_has_keys(app: &SoundApp) -> bool {
-    !crate::mix_window::pass_is_separate(app) && (app.ui.mix_separate || app.ui.window == MainWindow::Edit)
+    !crate::mix_window::pass_is_separate(app)
+        && !crate::midi_editor::window::pass_is_own(app)
+        && (app.ui.mix_separate || app.ui.window == MainWindow::Edit)
 }
 
 /// Whether the MIDI editor's body was drawn on the last frame, and is still in front: docking
@@ -1302,6 +1304,9 @@ fn edit_has_keys(app: &SoundApp) -> bool {
 /// another tab, its notes aren't on screen and its keys aren't read, so Delete is the Edit
 /// window's Clear there (#1627).
 fn midi_editor_drawn(app: &SoundApp) -> bool {
+    if app.ui.midi_window {
+        return piano_roll_shown(app) && crate::midi_editor::window::has_keys(app);
+    }
     piano_roll_shown(app)
         // The Mix window has no MIDI Editor, and leaves the rect as it was. A key pressed in one of its own never
         // reaches the editor.
@@ -1311,6 +1316,9 @@ fn midi_editor_drawn(app: &SoundApp) -> bool {
 
 /// [`midi_editor_drawn`] in any of its views.
 fn midi_dock_drawn(app: &SoundApp) -> bool {
+    if app.ui.midi_window {
+        return crate::midi_editor::window::has_keys(app);
+    }
     app.ui.show_midi_editor
         && app.ui.docking.layout().panel_state(&crate::docking::Panel::Midi) == craft_behavior::dock::PanelState::Front
         && app.docking_context.as_ref().is_some_and(|c| c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).is_some())
@@ -1413,7 +1421,7 @@ fn piano_roll_has_pointer(app: &SoundApp) -> bool {
 /// Whether the pointer is over the docked MIDI editor, in any of its views. The dock is in the main window, and so not
 /// under a pointer in a Mix window of its own.
 fn midi_dock_has_pointer(app: &SoundApp) -> bool {
-    app.ui.show_midi_editor
+    (app.ui.show_midi_editor || crate::midi_editor::window::has_keys(app))
         && !crate::mix_window::pass_is_separate(app)
         && app.docking_context.as_ref().is_some_and(|c| {
             let body = c.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body")));
@@ -1431,7 +1439,7 @@ fn event_list_has_pointer(app: &SoundApp) -> bool {
 
 /// The MIDI editor is open on the piano roll: the Step Sequencer view has no notes to select or move.
 fn piano_roll_shown(app: &SoundApp) -> bool {
-    app.ui.show_midi_editor
+    (app.ui.show_midi_editor || app.ui.midi_window)
         && soundcraft_engine::cmd::MidiEditorView::current(app.engine.session()) == soundcraft_engine::cmd::MidiEditorView::PianoRoll
 }
 

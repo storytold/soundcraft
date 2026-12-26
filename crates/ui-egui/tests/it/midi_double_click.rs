@@ -60,7 +60,7 @@ impl Rig {
     }
 
     fn editing(&self) -> Option<ClipId> {
-        self.app.ui.show_midi_editor.then(|| midi_editor::target_clip(&self.app)).flatten()
+        self.app.ui.midi_window.then(|| midi_editor::target_clip(&self.app)).flatten()
     }
 }
 
@@ -74,14 +74,15 @@ fn double_clicking_a_midi_clip_with_the_grabber_opens_the_midi_editor() {
 }
 
 #[test]
-fn the_smart_tool_opens_it_from_the_lower_half_and_selects_from_the_upper_half() {
+fn the_smart_tool_opens_it_from_both_halves_of_the_clip() {
     let mut r = Rig::new("smart");
     let (keys, at) = r.clip("Keys");
-    r.double_click(pos2(at.center().x, at.top() + at.height() * 0.25));
-    assert!(!r.app.ui.show_midi_editor);
-    assert_eq!(r.app.engine.session().edit.selected_clips, vec![keys]);
-    r.double_click(pos2(at.center().x, at.top() + at.height() * 0.75));
-    assert_eq!(r.editing(), Some(keys));
+    for part in [0.25, 0.75] {
+        r.app.run("window.midi_editor_window", serde_json::json!({"value": false})).unwrap();
+        r.double_click(pos2(at.center().x, at.top() + at.height() * part));
+        assert_eq!(r.app.engine.session().edit.selected_clips, vec![keys]);
+        assert_eq!(r.editing(), Some(keys), "{part}");
+    }
 }
 
 #[test]
@@ -89,6 +90,6 @@ fn double_clicking_an_audio_clip_leaves_the_midi_editor_closed() {
     let mut r = Rig::new("grabber");
     let (kick, at) = r.clip("Kick");
     r.double_click(at.center());
-    assert!(!r.app.ui.show_midi_editor);
+    assert!(!r.app.ui.show_midi_editor && !r.app.ui.midi_window);
     assert_eq!(r.app.engine.session().edit.selected_clips, vec![kick]);
 }

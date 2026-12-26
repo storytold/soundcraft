@@ -457,8 +457,8 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
         && let Some(c) = &hit
     {
         let _ = app.run("edit.select", json!({"clips": [c.id.0]}));
-        if eff == Tool::Grabber && matches!(c.content, ClipContent::Midi { .. }) {
-            app.ui.show_midi_editor = true;
+        if matches!(c.content, ClipContent::Midi { .. }) {
+            crate::panels::midi_editor::window::open(app);
         }
     }
 }

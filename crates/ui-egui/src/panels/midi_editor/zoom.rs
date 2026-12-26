@@ -20,6 +20,8 @@ const WIDEST: f32 = 1600.0;
 const NARROWEST: f32 = 0.2;
 const NARROW: f32 = 12.0;
 const ROWS: std::ops::RangeInclusive<f32> = 5.0..=36.0;
+/// A row in the editor's own window, to begin with.
+const ROOMY: f32 = 14.0;
 /// One press of a button.
 const STEP: f32 = 1.4;
 
@@ -42,6 +44,13 @@ pub struct Zoom {
 impl Zoom {
     pub(super) fn show_all(&mut self) {
         (self.quarter, self.left, self.followed) = (None, 0.0, false);
+    }
+
+    /// Rows with room for the note names, unless a height was chosen before.
+    pub(super) fn roomy(&mut self) {
+        if self.rows == 0.0 {
+            self.rows = ROOMY / ROW_H;
+        }
     }
 
     pub(super) fn row_height(&self) -> f32 {
@@ -243,6 +252,25 @@ pub(super) fn close_button(ui: &mut Ui, header: Rect) -> bool {
     for line in [[cross.left_top(), cross.right_bottom()], [cross.right_top(), cross.left_bottom()]] {
         ui.painter().line_segment(line, Stroke::new(1.6, t.header_text));
     }
+    resp.clicked()
+}
+
+/// Left of the cross: opens the editor in a window of its own. True when it was pressed.
+pub(super) fn own_window_button(ui: &mut Ui, header: Rect) -> bool {
+    let t = Tokens::current();
+    let r = Rect::from_center_size(pos2(header.max.x - CLOSE_W / 2.0, header.center().y), vec2(CLOSE_W - 6.0, header.height() - 4.0));
+    let name = text("Open in Its Own Window");
+    let resp = ui.interact(r, ui.scope_id().with("midi-editor-own-window"), Sense::click()).on_hover_text(name);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 3.0, t.text_dim.gamma_multiply(0.25));
+    }
+    if resp.has_focus() {
+        crate::widgets::focus_ring(ui.painter(), r);
+    }
+    let frame = Rect::from_center_size(r.center(), vec2(12.0, 10.0));
+    ui.painter().rect_stroke(frame, 1.0, Stroke::new(1.3, t.header_text), egui::StrokeKind::Middle);
+    ui.painter().line_segment([frame.left_top() + vec2(0.0, 2.5), frame.right_top() + vec2(0.0, 2.5)], Stroke::new(1.6, t.header_text));
     resp.clicked()
 }
 

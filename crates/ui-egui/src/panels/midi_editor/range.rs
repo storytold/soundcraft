@@ -104,7 +104,7 @@ pub(super) fn run(app: &mut SoundApp, g: &Roll<'_>, cid: ClipId, action: RangeAc
 
 /// Make ticks `a..b` of the clip the session's time selection, on the clip's track. An `a` at or
 /// past `b` leaves an insertion point at `a`.
-fn select(app: &mut SoundApp, cid: ClipId, a: i64, b: i64) {
+pub(super) fn select(app: &mut SoundApp, cid: ClipId, a: i64, b: i64) {
     let s = app.engine.session();
     let Some((track, clip)) = s.find_clip(cid) else { return };
     let base = s.tempo.samples_to_ticks(clip.start, s.sample_rate);

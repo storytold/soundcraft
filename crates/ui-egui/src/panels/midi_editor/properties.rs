@@ -145,7 +145,7 @@ fn apply_values(app: &mut SoundApp, cid: ClipId, state: &NoteProperties) {
 }
 
 /// The pitch a typed note name (as the field shows it) or MIDI number means.
-fn pitch_of(text: &str) -> Option<f64> {
+pub(super) fn pitch_of(text: &str) -> Option<f64> {
     let text = text.trim();
     text.parse().ok().or_else(|| (0..=127u8).find(|p| soundcraft_midi::note_name(*p).eq_ignore_ascii_case(text)).map(f64::from))
 }
