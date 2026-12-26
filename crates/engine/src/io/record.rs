@@ -399,7 +399,8 @@ fn add_recording_in(
         let managed = paths.iter().any(|p| take_file(p).1);
         // A relative folder of an unsaved session is temporary. Its first Save
         // must gather the recording before the temporary directory goes away.
-        let allocated = allocation.as_ref().is_some_and(|p| p.is_absolute() || e.path.is_some());
+        let temporary = paths.first().is_some_and(|first| e.take_destinations.temporary(tid, first));
+        let allocated = !temporary && allocation.as_ref().is_some_and(|p| p.is_absolute() || e.path.is_some());
         let mut problems = Vec::new();
         // Every file read plays from its Media Folder.
         let mut linked = true;
@@ -1023,19 +1024,26 @@ mod record_tests {
 
     #[test]
     fn first_save_gathers_relative_allocations_out_of_temporary_storage() {
-        let root = tempfile::tempdir().unwrap();
-        let mut e = Engine::default();
-        let track = armed(&mut e, "Vox", "mono", "In 1");
-        e.execute("setup.disk_allocation", &json!({"path":"Takes"})).unwrap();
-        let path = plan_takes(&e, root.path(), 1).unwrap()[0].2.clone();
-        write_take(&path, 48);
-        assert_eq!(add_recording(&mut e, 0, vec![(track, path.clone())], None).len(), 1);
-        let song = root.path().join("Saved/Song.scraft");
-        save_session(&mut e, song.to_str().unwrap()).unwrap();
-        std::fs::remove_file(path).unwrap();
-        let mut saved = Engine::default();
-        assert!(super::super::open_session(&mut saved, &song).unwrap().is_empty());
-        assert_eq!(saved.session().sources[0].frames, 48);
+        for save_while_recording in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut e = Engine::default();
+            let track = armed(&mut e, "Vox", "mono", "In 1");
+            e.execute("setup.disk_allocation", &json!({"path":"Takes"})).unwrap();
+            let path = plan_takes(&e, root.path(), 1).unwrap()[0].2.clone();
+            let take = Take { track, path: path.clone(), channels: 1 };
+            super::super::bind_take_destinations(&mut e, &[take], root.path());
+            write_take(&path, 48);
+            if save_while_recording {
+                save_session(&mut e, root.path().join("Saved/Song.scraft").to_str().unwrap()).unwrap();
+            }
+            assert_eq!(add_recording(&mut e, 0, vec![(track, path.clone())], None).len(), 1);
+            let song = root.path().join("Saved/Song.scraft");
+            save_session(&mut e, song.to_str().unwrap()).unwrap();
+            std::fs::remove_file(path).unwrap();
+            let mut saved = Engine::default();
+            assert!(super::super::open_session(&mut saved, &song).unwrap().is_empty());
+            assert_eq!(saved.session().sources[0].frames, 48);
+        }
     }
 
     #[test]

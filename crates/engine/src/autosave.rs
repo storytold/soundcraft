@@ -199,7 +199,7 @@ impl Writer {
                     if let Some(plan) = &recording {
                         let folder = take_folder(&self.root, &session.name, origin.as_deref());
                         if let Some(base) = folder.parent() {
-                            self.destinations.capture(&session, &plan.takes, base);
+                            self.destinations.capture(&session, &plan.takes, base, origin.is_none());
                         }
                         if !self.take_folders.contains(&folder) {
                             self.take_folders.push(folder);
@@ -266,6 +266,11 @@ impl Writer {
                 }
             }
             a.write(&session, origin.as_deref(), recording.as_ref())?;
+            // Until both snapshot and plan have committed the previous plan
+            // may still be on disk and need its own recording destinations.
+            if let Some(plan) = &recording {
+                self.destinations.committed(&plan.takes);
+            }
             // Only now, and only when no plan is left on disk: until then it still needs them.
             if recording.is_none() && !a.recording {
                 self.take_folders.clear();
@@ -2650,6 +2655,28 @@ mod tests {
             discard(&left[0]);
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn replacing_a_recording_plan_keeps_the_previous_binding_until_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut e = Engine::default();
+        let track = soundcraft_model::TrackId(e.execute("track.new", &json!({"name":"Vox","format":"mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let make = |name: &str| crate::io::Take { track, path: root.path().join(name).join("Vox.wav"), channels: 1 };
+        let old = make("First");
+        let next = make("Second");
+        let mut bindings = crate::io::TakeDestinations::default();
+        e.execute("setup.disk_allocation", &json!({"path":"First"})).unwrap();
+        bindings.capture(e.session(), std::slice::from_ref(&old), root.path(), true);
+        e.execute("setup.disk_allocation", &json!({"path":"Second"})).unwrap();
+        bindings.capture(e.session(), std::slice::from_ref(&next), root.path(), true);
+        let bytes = serde_json::to_vec(&(Vec::<PathBuf>::new(), &bindings)).unwrap();
+        std::fs::write(root.path().join(TAKE_FOLDERS), bytes).unwrap();
+        let (_, mut saved) = recorded_folders(root.path());
+        assert_eq!(saved.get(track, &old.path), Some(&Some(PathBuf::from("First"))));
+        saved.committed(std::slice::from_ref(&next));
+        assert!(saved.get(track, &old.path).is_none());
+        assert_eq!(saved.get(track, &next.path), Some(&Some(PathBuf::from("Second"))));
     }
 
     #[test]

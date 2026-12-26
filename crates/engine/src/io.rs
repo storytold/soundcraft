@@ -4384,25 +4384,37 @@ pub(crate) fn allocation(s: &Session, track: TrackId) -> Option<PathBuf> {
 /// The destination of each first take file when the recorder armed. A later
 /// allocation edit applies to the next pass, including across Save As and Undo.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct TakeDestinations(Vec<(TrackId, PathBuf, Option<PathBuf>)>);
+pub(crate) struct TakeDestinations(Vec<TakeDestination>);
+
+/// The last field remembers that a relative recording started in temporary
+/// storage, even if the session acquired a permanent path before Stop.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct TakeDestination(TrackId, PathBuf, Option<PathBuf>, #[serde(default)] bool);
 
 impl TakeDestinations {
-    pub(crate) fn capture(&mut self, s: &Session, takes: &[Take], base: &Path) {
-        self.0.retain(|(id, path, _)| takes.iter().any(|t| t.track == *id && t.path == *path));
+    pub(crate) fn committed(&mut self, takes: &[Take]) {
+        self.0.retain(|d| takes.iter().any(|t| t.track == d.0 && t.path == d.1));
+    }
+
+    pub(crate) fn capture(&mut self, s: &Session, takes: &[Take], base: &Path, unsaved: bool) {
         for t in takes {
             if self.get(t.track, &t.path).is_some() {
                 continue;
             }
             let selected =
                 allocation(s, t.track).filter(|dest| validate_allocation(dest).is_ok() && t.path.parent() == Some(base.join(dest).as_path()));
-            self.0.push((t.track, t.path.clone(), selected));
+            let temporary = unsaved && selected.as_ref().is_some_and(|p| p.is_relative());
+            self.0.push(TakeDestination(t.track, t.path.clone(), selected, temporary));
         }
     }
     pub(crate) fn get(&self, id: TrackId, path: &Path) -> Option<&Option<PathBuf>> {
-        self.0.iter().find(|(track, file, _)| *track == id && file == path).map(|(_, _, folder)| folder)
+        self.0.iter().find(|d| d.0 == id && d.1 == path).map(|d| &d.2)
+    }
+    fn temporary(&self, id: TrackId, path: &Path) -> bool {
+        self.0.iter().any(|d| d.0 == id && d.1 == path && d.3)
     }
     pub(crate) fn custom(&self) -> bool {
-        self.0.iter().any(|(_, _, folder)| folder.is_some())
+        self.0.iter().any(|d| d.2.is_some())
     }
 }
 
@@ -4410,7 +4422,7 @@ impl TakeDestinations {
 pub fn bind_take_destinations(e: &mut Engine, takes: &[Take], unsaved_dir: &Path) {
     let base = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
     let mut destinations = TakeDestinations::default();
-    destinations.capture(e.session(), takes, base);
+    destinations.capture(e.session(), takes, base, e.path.is_none());
     e.take_destinations = destinations;
 }
 

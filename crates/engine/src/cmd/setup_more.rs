@@ -292,6 +292,7 @@ fn disk_allocation(e: &mut Engine, p: &Value) -> Result<Value> {
                 }
                 crate::file_access::check_write(&dest).map_err(EngineError::Io)?;
                 let full = std::path::absolute(dest).map_err(|err| EngineError::Io(err.to_string()))?;
+                crate::io::validate_allocation(&full)?;
                 path = full.into_os_string().into_string().map_err(|_| bad(id, "recording folder is not valid Unicode"))?;
             }
             crate::file_access::check_write(&path).map_err(EngineError::Io)?;
