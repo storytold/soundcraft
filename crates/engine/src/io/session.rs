@@ -23,7 +23,10 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     let gone = gone_files(e, &file);
     let mut given = NewFiles::new();
     let saved = write_session(e.session(), path, false, &mut given);
-    let (fresh, written, p) = saved.inspect_err(|_| write_again_after_failure(e, &file, &given))?;
+    let (fresh, written, p) = saved.inspect_err(|_| {
+        write_again_after_failure(e, &file, &given);
+        write_again_if_gone(e);
+    })?;
     write_again_after_undo(e, &fresh, &p, &gone);
     let held = e.clipboard.held_sources(e.session());
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
@@ -184,6 +187,34 @@ fn write_again_after_failure(e: &mut Engine, file: &Path, given: &NewFiles) {
     if let Some(ids) = now.filter(|ids| !ids.is_empty()) {
         let s = e.session_mut();
         s.sources.iter_mut().filter(|src| ids.contains(&src.id)).for_each(|src| src.unsaved = true);
+    }
+}
+
+/// After a failed save: the audio of the session, and of those Undo and Redo bring back, whose own file went
+/// away while the session was open is only in memory, wherever the save was to and whichever file it failed at.
+/// It has to be written by the next one. With the session's whole folder away, its files come back with it.
+fn write_again_if_gone(e: &mut Engine) {
+    let Some(dir) = e.session().folder.clone() else { return };
+    // The empty folder of a bare file name is the working folder, which is there.
+    if !dir.as_os_str().is_empty() && !super::folder_found(&dir) {
+        return;
+    }
+    let mut looked_up = std::collections::HashMap::new();
+    let mut gone = |s: &Session| -> Vec<_> {
+        let mut is_gone = |path: String| {
+            let file = dir.join(&path);
+            // (a file the automation roots don't let be read may well be there)
+            *looked_up.entry(path).or_insert_with(|| crate::file_access::check_read(&file).is_ok() && !super::file_found(&file))
+        };
+        let in_memory = s.sources.iter().filter(|src| s.pool.get(src.id).is_some());
+        in_memory.filter_map(|src| saved_here(src, &dir).filter(|path| is_gone(path.clone())).map(|_| src.id)).collect()
+    };
+    for doc in past_sessions_beside(e, &dir.join("session.scraft")) {
+        mark_unsaved(doc, &gone(doc));
+    }
+    let ids = gone(e.session());
+    if !ids.is_empty() {
+        e.session_mut().sources.iter_mut().filter(|src| ids.contains(&src.id)).for_each(|src| src.unsaved = true);
     }
 }
 
@@ -1085,6 +1116,68 @@ mod save_tests {
         reopen("Song.scraft");
     }
 
+    /// The song's own file went away and Save As to another folder finds no room: only memory has the audio.
+    /// With its files in place, or its whole folder away, the song is as saved as it was.
+    #[test]
+    fn a_failed_save_as_leaves_a_song_whose_own_audio_is_gone_changed() {
+        for (away, changed) in [("nothing", false), ("file", true), ("folder", false)] {
+            let dir = Scratch::new(&format!("save-as-fails-{away}"));
+            let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+            let copy = dir.0.join("Copy/Copy.scraft").to_string_lossy().into_owned();
+            let mut e = with_take(0.5);
+            save_session(&mut e, &path).unwrap();
+            let id = e.session().sources[0].id;
+            match away {
+                "file" => std::fs::remove_file(dir.0.join("Song").join(&e.session().sources[0].path)).unwrap(),
+                "folder" => std::fs::rename(dir.0.join("Song"), dir.0.join("Away")).unwrap(),
+                _ => {}
+            }
+            let full = crate::io::DiskGoes::full();
+            assert!(e.execute("session.save", &json!({"path": copy})).is_err());
+            drop(full);
+            assert_eq!(e.is_dirty(), changed, "{away} is away");
+            if away == "file" {
+                e.execute("session.save", &json!({})).unwrap();
+                assert!(!e.is_dirty(), "a save settles it");
+                let frames = |e: &Engine| soundcraft_mix::source_frames(e.session().pool.get(id).unwrap());
+                assert_eq!(frames(&reopen(&path)), frames(&e));
+            }
+        }
+    }
+
+    /// The audio is written under the clip's new name, but the song file, which can't be, still names the file
+    /// that went away.
+    #[test]
+    fn a_song_file_that_still_names_a_gone_file_leaves_the_song_changed() {
+        let dir = Scratch::new("song-file-fails");
+        let path = dir.0.join("Song/Song.scraft").to_string_lossy().into_owned();
+        let mut e = with_take(0.5);
+        save_session(&mut e, &path).unwrap();
+        e.session_mut().sources[0].name = "Lead".into();
+        save_session(&mut e, &path).unwrap();
+        let id = e.session().sources[0].id;
+        std::fs::remove_file(dir.0.join("Song").join(&e.session().sources[0].path)).unwrap();
+        // A folder where the song file is written first.
+        let in_the_way = dir.0.join("Song/Song.scraft.tmp");
+        std::fs::create_dir(&in_the_way).unwrap();
+        assert!(e.execute("session.save", &json!({})).is_err());
+        assert!(dir.0.join("Song/Audio Files/Lead.wav").exists(), "the audio was written");
+        assert!(e.is_dirty(), "but the song file doesn't name it");
+        std::fs::remove_dir(&in_the_way).unwrap();
+        e.execute("session.save", &json!({})).unwrap();
+        assert!(!e.is_dirty(), "a save settles it");
+        let frames = |e: &Engine| soundcraft_mix::source_frames(e.session().pool.get(id).unwrap());
+        assert_eq!(frames(&reopen(&path)), frames(&e));
+        assert_eq!(
+            std::fs::read_dir(dir.0.join("Song/Audio Files"))
+                .unwrap()
+                .filter(|f| f.as_ref().unwrap().path().extension().is_some_and(|x| x == "wav"))
+                .count(),
+            1,
+            "written once"
+        );
+    }
+
     /// With the disk away, nothing tells that `vox.wav` and `Vox.wav` are one file on it.
     #[test]
     fn names_that_differ_in_case_count_as_one_file_after_a_failed_save() {
@@ -1094,7 +1187,9 @@ mod save_tests {
         assert!(save_session(&mut e, &path).is_err());
         while e.undo() {}
         let unsaved: Vec<_> = e.session().sources.iter().map(|src| src.unsaved).collect();
-        assert_eq!(unsaved, [true, false, false], "the audio of vox.wav is written again, the others have their files");
+        // Where the disk takes the two names for one, the save gave `Vox` another name than its file had.
+        let gone = !dir.0.join("Song").join(&e.session().sources[1].path).is_file();
+        assert_eq!(unsaved, [true, gone, false], "the audio of vox.wav is written again, Lead has its file");
     }
 
     /// Where a link in the session's folder leads isn't looked up where automation may not read.
