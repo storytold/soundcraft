@@ -1,4 +1,5 @@
-use super::import::add_source;
+use super::import::{RenderFolder, add_source};
+pub(crate) use super::import::{add_rendered, begin_rendered, end_rendered};
 #[cfg(test)]
 use super::midi::{MAX_MIDI_METERS, MAX_MIDI_TEMPOS, MAX_MIDI_TRACKS, import_midi_bytes};
 use super::{AudioBuffer, Clip, ClipContent, Engine, EngineError, FileFormat, Range, Result, Samples, Session, TrackId, TrackKind};
@@ -141,7 +142,7 @@ pub(crate) fn refuse_missing_clip(s: &Session, cmd: &str, c: &Clip) -> Result<()
 }
 
 /// [`refuse_missing_clip`] for every clip of `track` heard in `range`.
-pub(crate) fn refuse_missing_audio(s: &Session, cmd: &str, track: TrackId, range: Range) -> Result<()> {
+fn refuse_missing_audio(s: &Session, cmd: &str, track: TrackId, range: Range) -> Result<()> {
     let clips = s.track(track).map_or(&[][..], |t| t.clips());
     clips.iter().filter(|c| !c.muted && c.range().overlaps(&range)).try_for_each(|c| refuse_missing_clip(s, cmd, c))
 }
@@ -171,8 +172,9 @@ pub fn consolidate(e: &mut Engine, cmd: &str, t: TrackId, r: Range) -> Result<bo
     }
     let name = format!("{}_consolidated", tr.name);
     let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
+    let folder = RenderFolder::for_session(e);
     let s = e.session_mut();
-    let src = add_source(s, &name, buf, None, FileFormat::Wav);
+    let src = add_rendered(s, folder.as_ref(), &name, buf);
     crate::edit::clear_range(s, t, r, false);
     let cid = s.new_clip_id();
     crate::edit::place_clip(s, t, Clip::audio(cid, name, src, 0, r.start, r.len()));
@@ -264,8 +266,9 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId,
     }
     let audio = render_track_checked(&tmp, t, c.range(), &c.name, soundcraft_mix::render_clips)?;
     let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
+    let folder = RenderFolder::for_session(e);
     let s = e.session_mut();
-    let src = add_source(s, &format!("{}_gain", c.name), buf, None, FileFormat::Wav);
+    let src = add_rendered(s, folder.as_ref(), &format!("{}_gain", c.name), buf);
     if let Some(cl) = s.find_clip_mut(id) {
         cl.content = ClipContent::Audio { source: src, offset: 0 };
         cl.gain_db = 0.0;
@@ -314,6 +317,31 @@ fn move_curve(lane: &mut AutomationLane, moves: &[(Samples, Samples)]) {
     lane.points = moved;
 }
 
+/// The curves of the two panners of a stereo track that place its sound as `lane`, the curve of the one panner of a mono
+/// instrument, does.
+fn stereo_pan_lanes(lane: &AutomationLane) -> [AutomationLane; 2] {
+    let mut lanes = [0, 1].map(|side| AutomationLane { param: AutoParam::Pan(side), points: Vec::new(), ..*lane });
+    let mut add = |at: Samples, pan: f32| {
+        for (lane, value) in lanes.iter_mut().zip(soundcraft_mix::mono_instrument_pan(pan)) {
+            lane.points.push(AutomationPoint { at, value });
+        }
+    };
+    let mut last: Option<&AutomationPoint> = None;
+    for p in &lane.points {
+        // Of the two, one stands still on each side of the middle, so there is a corner where the one panner crosses it:
+        // between two samples, which both keep their values.
+        if let Some(from) = last.replace(p).filter(|from| from.value * p.value < 0.0) {
+            let share = f64::from(from.value) / (f64::from(from.value) - f64::from(p.value));
+            let at = from.at.saturating_add((p.at.saturating_sub(from.at) as f64 * share) as Samples);
+            for at in [at, at.saturating_add(1)].into_iter().filter(|at| from.at < *at && *at < p.at) {
+                add(at, lane.value_at(at, 0.0));
+            }
+        }
+        add(p.at, p.value);
+    }
+    lanes
+}
+
 /// Commit a track's inserts into a new audio track (Track › Commit). Plugins that drop out of the
 /// render are added to `failed`.
 pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) -> Result<Option<TrackId>> {
@@ -340,11 +368,13 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
     let too_long = || EngineError::BadParams("track.commit".into(), format!("`{}` is too long to commit within the offline render limit", tr.name));
     let end = end.checked_add(s.sample_rate.samples(2.0)).ok_or_else(too_long)?;
     let frames = usize::try_from(end).map_err(|_| too_long())?;
-    // The shared renderer uses a stereo main mix for mono, then folds it back to mono.
+    // The shared renderer uses a stereo main mix for a mono track, too, and may fold it back to mono.
     // Reject requests it would truncate before rendering or replacing the source track.
     if frames > soundcraft_mix::MAX_RENDER_SAMPLES / fmt.channels().max(2) {
         return Err(too_long());
     }
+    // An instrument plays in stereo on a mono track, too.
+    let fmt = soundcraft_mix::strip_processing_format(tr, fmt.channels());
     let range = Range::new(0, end);
     refuse_missing_audio(s, "track.commit", t, range)?;
     // An insert that is off or bypassed isn't heard, so its sample isn't needed.
@@ -365,16 +395,23 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
         return Err(EngineError::Io("track commit did not render the complete channel format and range".into()));
     }
     let name = format!("{}.cm", tr.name);
-    let (mixer, mut automation) = (tr.mixer.clone(), tr.automation.clone());
+    let (mut mixer, mut automation) = (tr.mixer.clone(), tr.automation.clone());
     automation.retain(|lane| !matches!(lane.param, AutoParam::Plugin { slot, .. } if slot != u8::MAX));
     // The mixer reads a curve where its sound comes from on the timeline (docs/send-automation.md). Where the clip is
     // late against the timeline it can't tell that any more, so the points go with the sound.
     for lane in &mut automation {
         move_curve(lane, &late);
     }
+    if fmt.channels() > tr.channels() {
+        mixer.pan = soundcraft_mix::mono_instrument_pan(mixer.pan.first().copied().unwrap_or(0.0)).to_vec();
+        let pan = automation.iter().find(|lane| lane.param == AutoParam::Pan(0)).map(stereo_pan_lanes);
+        automation.retain(|lane| !matches!(lane.param, AutoParam::Pan(_)));
+        automation.extend(pan.into_iter().flatten());
+    }
     let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
+    let folder = RenderFolder::for_session(e);
     let s = e.session_mut();
-    let src = add_source(s, &name, buf, None, FileFormat::Wav);
+    let src = add_rendered(s, folder.as_ref(), &name, buf);
     let nt = s.add_track(TrackKind::Audio, fmt, Some(&name));
     if let (Some(idx), Some(new_idx)) = (s.track_index(t), s.track_index(nt)) {
         let tr = s.tracks.remove(new_idx);
@@ -407,24 +444,59 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
 pub fn sanitize_name(n: &str) -> String {
     let s = name_part(n);
     // No longer than any other name, so it stays as it is when it is cleaned again.
-    if craft_docpath::classify(&s) == craft_docpath::PathKind::Device { format!("_{s}").chars().take(MAX_NAME_PART).collect() } else { s }
+    if craft_docpath::classify(&s) == craft_docpath::PathKind::Device { shortened(&format!("_{s}")) } else { s }
 }
 
-/// The name, without its extension, of the file for `track`'s stem of `song`. `AUX - Vocal` is an ordinary one,
-/// `Aux.L - Vocal` is a device's: it gets the song in brackets, which no other song's stem has.
-pub(crate) fn stem_name(song: &str, track: &str) -> String {
+/// The name of the file for `track`'s stem of `song`, with `ending` after it. `AUX - Vocal` is an ordinary one,
+/// `Aux.L - Vocal` is a device's: it gets the song in brackets, which no other song's stem has. Where the two
+/// names are too long for one file name, each gets half of the room and what the other leaves of its half.
+pub(crate) fn stem_name(song: &str, track: &str, ending: &str) -> String {
     let (song, track) = (name_part(song), name_part(track));
-    let s = format!("{song} - {track}");
-    if craft_docpath::classify(&s) == craft_docpath::PathKind::Device { format!("({song}) - {track}") } else { s }
+    let device = craft_docpath::classify(&format!("{song} - {track}")) == craft_docpath::PathKind::Device;
+    let (before, between) = if device { ("(", ") - ") } else { ("", " - ") };
+    let room = LONGEST_NAME.saturating_sub(before.len() + between.len() + ending.len());
+    let song = cut(&song, room.saturating_sub(track.len()).max(room / 2));
+    let track = cut(&track, room.saturating_sub(song.len()));
+    format!("{before}{song}{between}{track}{ending}")
+}
+
+/// The longest file name most file systems take: bytes on Linux, and on macOS and Windows UTF-16
+/// units, which a name never has more of than bytes.
+pub(super) const LONGEST_NAME: usize = 255;
+
+/// As much of `name` as a file name has room for in front of `ending` (a number, an extension). Two names can be
+/// the same once they are cut, as two that differ only in a replaced character are.
+pub fn fit_name<'a>(name: &'a str, ending: &str) -> &'a str {
+    cut(name, LONGEST_NAME.saturating_sub(ending.len()))
+}
+
+/// The file name of `name` and `ending`, with `name` cut to what there is room for ([`fit_name`]).
+pub(crate) fn with_ending(name: &str, ending: &str) -> String {
+    format!("{}{ending}", fit_name(name, ending))
+}
+
+/// What the `k`th file of one name ends in: `.wav`, `-2.wav`, `-3.wav` and so on.
+pub(super) fn numbered(k: u32, ext: &str) -> String {
+    if k < 2 { format!(".{ext}") } else { format!("-{k}.{ext}") }
+}
+
+/// The first `room` bytes of `name`, or less where they would end inside a character.
+fn cut(name: &str, room: usize) -> &str {
+    &name[..name.floor_char_boundary(room)]
 }
 
 /// The most characters [`name_part`] keeps of a name.
 const MAX_NAME_PART: usize = 100;
 
+/// `s` with no more characters than [`MAX_NAME_PART`], and no longer than a file name can be.
+fn shortened(s: &str) -> String {
+    fit_name(&s.chars().take(MAX_NAME_PART).collect::<String>(), "").into()
+}
+
 /// `n` as a later part of a file name (`Song - AUX.wav`), where a device's name is an ordinary word.
 pub fn name_part(n: &str) -> String {
     let s: String = n.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '.') { c } else { '_' }).collect();
-    let s: String = s.trim().trim_start_matches('.').chars().take(MAX_NAME_PART).collect();
+    let s = shortened(s.trim().trim_start_matches('.'));
     if s.is_empty() { "untitled".into() } else { s }
 }
 
@@ -444,10 +516,10 @@ mod name_tests {
     #[test]
     fn stems_of_a_song_named_like_a_device_have_names_of_their_own() {
         for song in ["AUX", "Aux.L"] {
-            assert_ne!(stem_name(song, "Vocal"), stem_name(&format!("_{song}"), "Vocal"));
+            assert_ne!(stem_name(song, "Vocal", ".wav"), stem_name(&format!("_{song}"), "Vocal", ".wav"));
         }
         for song in ["AUX", "Aux.L", "Song"] {
-            let file = format!("{}.wav", stem_name(song, "NUL"));
+            let file = stem_name(song, "NUL", ".wav");
             assert_ne!(craft_docpath::classify(&file), craft_docpath::PathKind::Device, "{file}");
         }
     }
@@ -470,6 +542,34 @@ mod name_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(missing, Vec::<String>::new());
         assert_eq!(sanitize_name("Auxiliary"), "Auxiliary", "only the reserved names change");
+    }
+
+    /// A file name holds 255 bytes on Linux, which is 85 kana. Each source still gets a file and plays its own audio
+    /// when the session is opened again, there too, and a name the file has room for stays as it is.
+    #[test]
+    fn audio_with_a_name_too_long_for_a_file_opens_again() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-long-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Song.scraft");
+        let mut s = Session::default();
+        // There is room for 83 kana and `.wav`, but not for a number too. The last two differ in what is cut off.
+        let kana = |n: usize| "か".repeat(n);
+        for (i, name) in [kana(83), kana(83), kana(100), kana(90) + "1", kana(90) + "2"].iter().enumerate() {
+            let audio = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.1 * (i + 1) as f32; 480]] };
+            add_source(&mut s, name, audio, None, FileFormat::Wav);
+        }
+        let mut e = Engine::new(s);
+        crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+        let mut again = Engine::default();
+        let missing = crate::io::open_session(&mut again, &path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(missing, Vec::<String>::new());
+        let s = again.session();
+        let levels: Vec<f32> = s.sources.iter().map(|src| s.pool.get(src.id).unwrap().buffer.channels[0][0]).collect();
+        assert!(levels.is_sorted_by(|a, b| a < b), "each source plays its own audio: {levels:?}");
+        let files: Vec<&str> = s.sources.iter().map(|src| src.path.strip_prefix("Audio Files/").unwrap()).collect();
+        assert!(files.iter().all(|f| f.len() <= 255 && f.starts_with(&kana(80))), "{files:?}");
+        assert_eq!(files[0], kana(83) + ".wav");
     }
 
     #[test]
@@ -697,5 +797,338 @@ mod name_tests {
             s.source(id).map(|x| x.path.clone()).unwrap_or_default()
         };
         assert_eq!([path(), path(), path()], ["Audio Files/k.wav", "Audio Files/k-2.wav", "Audio Files/k-3.wav"]);
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod long_render_tests {
+    use super::super::session::StreamThreshold;
+    use super::super::{Arc, SourceAudio, open_session, save_session};
+    use super::*;
+    use serde_json::{Value, json};
+    use soundcraft_model::{ChannelFormat, SourceId};
+
+    const LEN: i64 = 24_000;
+
+    struct Dir(std::path::PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let dir = std::env::temp_dir().join(format!("soundcraft-long-render-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Dir(dir)
+        }
+
+        fn session(&self, name: &str) -> String {
+            self.0.join(name).join(format!("{name}.scraft")).to_string_lossy().into_owned()
+        }
+
+        fn audio_files(&self, name: &str) -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(self.0.join(name).join("Audio Files")).into_iter().flatten().map(|f| f.unwrap().path()).collect()
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A session with one stereo clip, going past full scale, on one track; its track and clip.
+    fn session_with_a_clip() -> (Engine, u64, u64) {
+        let mut e = Engine::default();
+        let s = e.session_mut();
+        let left: Vec<f32> = (0..LEN).map(|i| (i as f32 * 0.03).sin() * 1.5).collect();
+        let right = left.iter().map(|v| v * -0.5).collect();
+        let src = add_source(s, "Vox", AudioBuffer { sample_rate: 48_000, channels: vec![left, right] }, None, FileFormat::Wav);
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Vox"));
+        let id = s.new_clip_id();
+        let mut clip = Clip::audio(id, "Vox", src, 0, 0, LEN);
+        clip.gain_db = -3.0;
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(clip);
+        (e, t.0, id.0)
+    }
+
+    fn audio(e: &Engine, id: SourceId) -> Arc<SourceAudio> {
+        Arc::clone(e.session().pool.get(id).unwrap())
+    }
+
+    fn samples(e: &Engine, id: SourceId) -> Vec<Vec<f32>> {
+        soundcraft_mix::whole(&audio(e, id)).unwrap().buffer.channels.clone()
+    }
+
+    fn mix(e: &Engine) -> Vec<Vec<f32>> {
+        e.session().tracks.iter().flat_map(|t| soundcraft_mix::render_clips(e.session(), t.id, Range::new(0, LEN * 2))).collect()
+    }
+
+    fn consolidate_all(e: &mut Engine, track: u64) {
+        e.execute("edit.consolidate", &json!({"tracks": [track], "start": 0, "end": LEN})).unwrap();
+    }
+
+    /// Every command that renders audio leaves a long result on disk, not in memory,
+    /// once the session has a folder, and it sounds the same as one held in memory. Undo, Redo, the
+    /// next save and opening the session again all use that one file.
+    #[test]
+    fn a_long_render_in_a_saved_session_plays_from_disk() {
+        let dir = Dir::new("saved");
+        // The clip itself is held in memory while the session is first saved.
+        type Params = fn(u64, u64) -> Value;
+        let commands: [(&str, Params); 10] = [
+            ("edit.consolidate", |t, _| json!({"tracks": [t], "start": 0, "end": LEN})),
+            ("clip.gain_render", |_, c| json!({"clips": [c]})),
+            ("track.commit", |t, _| json!({"tracks": [t]})),
+            ("track.split_into_mono", |t, _| json!({"tracks": [t]})),
+            ("audiosuite.process", |_, c| json!({"process": "reverse", "clips": [c]})),
+            ("audiosuite.process", |t, _| json!({"process": "signal_generator", "tracks": [t], "start": 0, "end": LEN})),
+            ("edit.tce_to_timeline", |_, c| json!({"clips": [c], "start": 0, "end": LEN * 2})),
+            ("clip.effects_render", |_, c| json!({"clips": [c]})),
+            ("clip.elastic_properties", |_, c| json!({"clips": [c], "ratio": 1.5})),
+            ("clip.remove_pitch_shift", |_, c| json!({"clips": [c]})),
+        ];
+        for (n, (command, params)) in commands.into_iter().enumerate() {
+            let what = format!("{command} ({n})");
+            let clip = |stretch: f64| {
+                let (mut e, t, c) = session_with_a_clip();
+                let s = e.session_mut();
+                s.find_clip_mut(soundcraft_model::ClipId(c)).unwrap().stretch = stretch;
+                s.track_mut(TrackId(t)).unwrap().elastic = (command == "clip.elastic_properties").then(|| "polyphonic".to_string());
+                (e, t, c)
+            };
+            let stretch = if command == "clip.remove_pitch_shift" { 1.5 } else { 1.0 };
+            let (mut held, t, c) = clip(stretch);
+            held.execute(command, &params(t, c)).unwrap_or_else(|err| panic!("{what}: {err}"));
+
+            let (mut e, t, c) = clip(stretch);
+            let name = format!("Song{n}");
+            save_session(&mut e, &dir.session(&name)).unwrap();
+            let before = (e.session().sources.len(), dir.audio_files(&name).len());
+            let _threshold = StreamThreshold::set(1_000);
+            e.execute(command, &params(t, c)).unwrap();
+
+            let new: Vec<SourceId> = e.session().sources[before.0..].iter().map(|s| s.id).collect();
+            assert!(!new.is_empty() && new.len() == held.session().sources.len() - before.0, "{what}");
+            for (id, in_memory) in new.iter().zip(&held.session().sources[before.0..]) {
+                let st = soundcraft_mix::streamed(&audio(&e, *id)).unwrap_or_else(|| panic!("{what}: held in memory"));
+                assert!(dir.audio_files(&name).iter().any(|f| f == st.path()), "{what}: {}", st.path().display());
+                assert!(samples(&e, *id) == samples(&held, in_memory.id), "{what}: the audio differs");
+            }
+            let sound = mix(&e);
+            assert!(sound == mix(&held), "{what}: the session sounds different");
+
+            assert!(e.undo() && e.redo(), "{what}");
+            assert!(mix(&e) == sound, "{what}: Redo");
+            assert_eq!(save_session(&mut e, &dir.session(&name)).unwrap(), 0, "{what}: the save wrote the audio again");
+            assert_eq!(dir.audio_files(&name).len(), before.1 + new.len(), "{what}");
+            let mut back = Engine::default();
+            assert!(open_session(&mut back, dir.session(&name)).unwrap().is_empty(), "{what}");
+            assert!(mix(&back) == sound, "{what}: opened again");
+        }
+    }
+
+    /// Undo can bring back a document from before a Save As. What is rendered then still belongs to
+    /// the session that is open, not to the folder it was copied from.
+    #[test]
+    fn a_long_render_goes_to_the_open_sessions_folder_after_undo() {
+        let dir = Dir::new("save-as");
+        let (mut e, t, _) = session_with_a_clip();
+        save_session(&mut e, &dir.session("Old")).unwrap();
+        e.execute("track.new", &json!({"kind": "audio"})).unwrap();
+        save_session(&mut e, &dir.session("New")).unwrap();
+        e.undo();
+        let old = dir.audio_files("Old").len();
+        let _threshold = StreamThreshold::set(1_000);
+        consolidate_all(&mut e, t);
+        let st = soundcraft_mix::streamed(&audio(&e, e.session().sources.last().unwrap().id)).unwrap();
+        assert!(st.path().starts_with(dir.0.join("New")), "{}", st.path().display());
+        assert_eq!(dir.audio_files("Old").len(), old);
+    }
+
+    /// A command that fails after it rendered something puts the session back, so the file it wrote
+    /// goes too. One that worked keeps its file whatever fails after it.
+    #[test]
+    fn a_failed_command_leaves_no_file_behind() {
+        let dir = Dir::new("failed");
+        let (mut e, t, _) = session_with_a_clip();
+        let s = e.session_mut();
+        let long = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Too long"));
+        let id = s.new_clip_id();
+        let clip = Clip::audio(id, "Too long", s.sources[0].id, 0, i64::MAX / 4, LEN);
+        s.track_mut(long).unwrap().playlist_mut().unwrap().clips.push(clip);
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let _threshold = StreamThreshold::set(1_000);
+        consolidate_all(&mut e, t);
+        let (files, sound) = (dir.audio_files("Song").len(), mix(&e));
+        assert!(e.execute("track.commit", &json!({"tracks": [t, long.0]})).is_err());
+        assert_eq!(dir.audio_files("Song").len(), files);
+        assert!(mix(&e) == sound);
+        // (the first of the two tracks is what renders before the failure)
+        e.execute("track.commit", &json!({"tracks": [t]})).unwrap();
+        assert_eq!(dir.audio_files("Song").len(), files + 1);
+        // One that worked inside a command that then fails goes with it.
+        let outer = begin_rendered();
+        consolidate_all(&mut e, t);
+        assert_eq!(dir.audio_files("Song").len(), files + 2);
+        end_rendered(outer, true);
+        assert_eq!(dir.audio_files("Song").len(), files + 1);
+    }
+
+    /// A clip whose file has gone missing keeps its name to itself: a new render must not become
+    /// that clip's audio the next time the session is opened.
+    #[test]
+    fn a_long_render_never_takes_the_name_of_a_missing_file() {
+        let dir = Dir::new("missing");
+        let (mut e, t, _) = session_with_a_clip();
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let _threshold = StreamThreshold::set(1_000);
+        consolidate_all(&mut e, t);
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let lost = soundcraft_mix::streamed(&audio(&e, e.session().sources.last().unwrap().id)).unwrap().path().to_path_buf();
+        drop(e);
+        std::fs::remove_file(&lost).unwrap();
+
+        let (mut e, t) = (Engine::default(), t);
+        assert!(!open_session(&mut e, dir.session("Song")).unwrap().is_empty(), "the file is reported missing");
+        let other = e.session().sources[0].id;
+        let s = e.session_mut();
+        let id = s.new_clip_id();
+        s.track_mut(TrackId(t)).unwrap().playlist_mut().unwrap().clips = vec![Clip::audio(id, "Vox", other, 0, 0, LEN)];
+        consolidate_all(&mut e, t);
+        assert!(soundcraft_mix::streamed(&audio(&e, e.session().sources.last().unwrap().id)).is_some());
+        assert!(!lost.exists(), "the render took the missing file's name");
+    }
+
+    /// So does one that only the saved session, or an undone step, still plays.
+    #[test]
+    fn a_long_render_never_takes_a_name_the_saved_session_uses() {
+        let dir = Dir::new("undone");
+        let (mut e, t, _) = session_with_a_clip();
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let _threshold = StreamThreshold::set(1_000);
+        consolidate_all(&mut e, t);
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let path = |e: &Engine| soundcraft_mix::streamed(&audio(e, e.session().sources.last().unwrap().id)).unwrap().path().to_path_buf();
+        let saved = path(&e);
+        e.undo();
+        std::fs::remove_file(&saved).unwrap();
+        consolidate_all(&mut e, t);
+        assert_ne!(path(&e), saved, "the saved session would come back playing this render");
+    }
+
+    /// A track preset's sampler finds its sample in a long render too, and plays it from memory.
+    #[test]
+    fn a_preset_finds_its_sample_in_a_long_render() {
+        let dir = Dir::new("preset");
+        let (mut e, t, _) = session_with_a_clip();
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let _threshold = StreamThreshold::set(1_000);
+        consolidate_all(&mut e, t);
+        let render = e.session().sources.last().unwrap().id;
+        let file = soundcraft_mix::streamed(&audio(&e, render)).unwrap().path().to_path_buf();
+        let preset = dir.0.join("preset.json");
+        let midi = |e: &mut Engine| {
+            e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+            e.session().tracks.last().unwrap().id
+        };
+        let mut other = Engine::default();
+        let from = midi(&mut other);
+        other.execute("mix.sampler_load", &json!({"track": from, "path": file})).unwrap();
+        other.execute("track.save_preset", &json!({"track": from, "path": preset})).unwrap();
+
+        let to = midi(&mut e);
+        let r = e.execute("track.load_preset", &json!({"tracks": [to], "path": preset})).unwrap();
+        assert_eq!(e.session().track(to).unwrap().instrument.as_ref().unwrap().sample, Some(render), "{r}");
+        assert!(audio(&e, render).buffer.frames() > 0, "the sampler has nothing to play");
+    }
+
+    /// A render of the wanted length that holds other audio is read through once, not at every load.
+    #[test]
+    fn a_long_render_that_is_not_the_presets_sample_is_read_once() {
+        let dir = Dir::new("not-it");
+        let (mut e, t, _) = session_with_a_clip();
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let _threshold = StreamThreshold::set(1_000);
+        consolidate_all(&mut e, t);
+        let render = soundcraft_mix::streamed(&audio(&e, e.session().sources.last().unwrap().id)).unwrap();
+        e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+        let to = e.session().tracks.last().unwrap().id;
+        let channels = render.channels();
+        let path = dir.0.join("preset.json");
+        e.execute("track.save_preset", &json!({"track": to, "path": path})).unwrap();
+        let mut preset: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        // At the session's rate only: with the file's own identity too, the render's file is compared as well.
+        preset["sample"] = json!({"name": "Gone", "frames": render.frames(), "channels": channels, "audio": "0123456789abcdef"});
+        preset["instrument"] = json!({"plugin": "sampler", "sample": 1});
+        std::fs::write(&path, preset.to_string()).unwrap();
+        let mut load = || e.execute("track.load_preset", &json!({"tracks": [to], "path": path})).unwrap();
+        assert!(load()["missing_samples"].is_array());
+        let reads = render.whole_reads();
+        assert!(reads > 0, "it was compared");
+        assert!(load()["missing_samples"].is_array());
+        assert_eq!(render.whole_reads(), reads);
+    }
+
+    /// The render's file was compared to find it for a preset from a session at another rate. A
+    /// preset saved from it later names the same file, also once that file is gone.
+    #[test]
+    fn a_sampler_given_a_long_render_keeps_what_its_file_holds() {
+        let dir = Dir::new("kept-identity");
+        let (mut e, t, _) = session_with_a_clip();
+        save_session(&mut e, &dir.session("Song")).unwrap();
+        let _threshold = StreamThreshold::set(1_000);
+        consolidate_all(&mut e, t);
+        let render = e.session().sources.last().unwrap().id;
+        let file = soundcraft_mix::streamed(&audio(&e, render)).unwrap().path().to_path_buf();
+        let preset = dir.0.join("preset.json");
+        let mut other = Engine::default();
+        let rate = if e.session().sample_rate.hz() == 44_100 { 48_000 } else { 44_100 };
+        other.session_mut().sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+        for e in [&mut other, &mut e] {
+            e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+        }
+        let (from, to) = (other.session().tracks.last().unwrap().id, e.session().tracks.last().unwrap().id);
+        other.execute("mix.sampler_load", &json!({"track": from, "path": file})).unwrap();
+        other.execute("track.save_preset", &json!({"track": from, "path": preset})).unwrap();
+        e.execute("track.load_preset", &json!({"tracks": [to], "path": preset})).unwrap();
+        assert_eq!(e.session().track(to).unwrap().instrument.as_ref().unwrap().sample, Some(render));
+
+        let saved = |path: &std::path::Path| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let again = dir.0.join("again.json");
+        std::fs::remove_file(&file).unwrap();
+        e.execute("track.save_preset", &json!({"track": to, "path": again})).unwrap();
+        assert_eq!(saved(&again)["sample"]["file"], saved(&preset)["sample"]["file"]);
+        assert!(saved(&again)["sample"]["file"].is_object());
+
+        // Undo brings the render that plays from disk back: the same preset still finds it there.
+        e.undo();
+        assert!(soundcraft_mix::streamed(&audio(&e, render)).is_some());
+        let r = e.execute("track.load_preset", &json!({"tracks": [to], "path": preset})).unwrap();
+        assert_eq!(e.session().track(to).unwrap().instrument.as_ref().unwrap().sample, Some(render), "{r}");
+    }
+
+    /// With nowhere to write it (a session never saved, or a folder that can't be written), a long
+    /// render still works from memory, and the next save writes it.
+    #[test]
+    fn a_long_render_with_nowhere_to_go_is_kept_until_the_save() {
+        let dir = Dir::new("nowhere");
+        for blocked in [false, true] {
+            let (mut e, t, _) = session_with_a_clip();
+            if blocked {
+                save_session(&mut e, &dir.session("Song")).unwrap();
+                std::fs::remove_dir_all(dir.0.join("Song").join("Audio Files")).unwrap();
+                std::fs::write(dir.0.join("Song").join("Audio Files"), b"in the way").unwrap();
+            }
+            let _threshold = StreamThreshold::set(1_000);
+            consolidate_all(&mut e, t);
+            let src = e.session().sources.last().unwrap();
+            assert!(src.unsaved && soundcraft_mix::streamed(&audio(&e, src.id)).is_none(), "blocked: {blocked}");
+            let sound = mix(&e);
+            let name = format!("Copy{blocked}");
+            save_session(&mut e, &dir.session(&name)).unwrap();
+            let mut back = Engine::default();
+            assert!(open_session(&mut back, dir.session(&name)).unwrap().is_empty());
+            assert!(mix(&back) == sound, "blocked: {blocked}");
+        }
     }
 }

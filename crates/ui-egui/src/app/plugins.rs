@@ -97,19 +97,34 @@ impl SoundApp {
     }
 
     /// As [`Self::capture_plugin_states`], for `slots` only, with the edits made in their editors
-    /// that the next poll would have stored.
-    pub(crate) fn capture_plugin_states_of(&mut self, slots: &[(TrackId, usize)]) {
+    /// that the next poll would have stored. Returns the slots whose live state the session doesn't now hold, as
+    /// [`Self::capture_plugin_states_checked`] does. With `all_or_none`, none is stored when one of them is too large, or
+    /// can't be read while the session holds a state for it.
+    pub(crate) fn capture_plugin_states_of(&mut self, slots: &[(TrackId, usize)], all_or_none: bool) -> Vec<(TrackId, usize)> {
         if slots.is_empty() {
-            return;
+            return Vec::new();
         }
-        self.editor_poll_due = true;
-        self.apply_editor_edits();
+        self.apply_last_editor_edits();
+        let mut unstored = Vec::new();
         if let Some(p) = &self.player {
-            let states = p.capture_states_of(slots);
-            let _ = self.store_plugin_states(states);
+            let (states, unread) = p.capture_states_of_checked(slots);
+            let held = |t, slot| p.state_generation(t, slot).is_none_or(|g| g == self.engine.state_generation(t, slot));
+            let unread: Vec<(TrackId, usize)> = unread.into_iter().filter(|(t, slot)| held(*t, *slot)).collect();
+            // Some plugins never give their settings: one the session holds none for has none to lose.
+            let stored = all_or_none.then(|| self.plugin_states_in(&unread));
+            unstored.extend(unread.into_iter().filter(|at| stored.as_ref().is_none_or(|s| s.get(at).is_some_and(Option::is_some))));
+            if all_or_none {
+                let too_large = states.iter().filter(|(t, slot, data)| data.len() > soundcraft_model::b64::MAX_DECODED_BYTES && held(*t, *slot));
+                unstored.extend(too_large.map(|(t, slot, _)| (*t, *slot)));
+                if !unstored.is_empty() {
+                    return unstored;
+                }
+            }
+            unstored.extend(self.store_plugin_states(states));
         }
         let queued: Vec<TrackId> = slots.iter().filter(|(_, slot)| *slot == soundcraft_mix::INSTRUMENT_SLOT).map(|(t, _)| *t).collect();
         self.persist_queued_instrument_params(&queued);
+        unstored
     }
 
     /// Stores states read from live instances, returning the slots whose state couldn't be stored.
@@ -310,7 +325,7 @@ impl SoundApp {
                 && !p.editor_open(track, slot)
                 && let Err(e) = p.open_editor(track, slot)
             {
-                self.ui.status = crate::localization::error_text(&e);
+                self.ui.say(crate::localization::error_text(&e));
             }
             return;
         }
@@ -392,6 +407,16 @@ impl SoundApp {
         // One that can't give a state at all has nothing to read: what its editor reported is all there is.
         read.retain(|&(t, slot)| !states.iter().any(|(st, ss, _)| (*st, *ss) == (t, slot)) && p.reads_state(t, slot));
         self.finish_editor_capture(edits, states, &missed, read);
+    }
+
+    /// As [`Self::apply_editor_edits`], now and with every open window given its turn first: for a
+    /// caller that reads the plugins' settings next, after which their instances may be gone.
+    pub(crate) fn apply_last_editor_edits(&mut self) {
+        if let Some(p) = &self.player {
+            p.service_every_window();
+        }
+        self.editor_poll_due = true;
+        self.apply_editor_edits();
     }
 
     /// Stores a finished capture. Due instrument tracks missing from `states` (the plugin returned
@@ -772,6 +797,51 @@ mod tests {
         (app, t, open)
     }
 
+    /// An open window that takes long over its turn; its plugin reports a knob turned in it only once it had one.
+    struct SlowWindow {
+        turned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        report: Vec<(String, f32)>,
+    }
+
+    impl soundcraft_dsp::PluginEditor for SlowWindow {
+        fn open(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn close(&mut self) {}
+        fn is_open(&self) -> bool {
+            true
+        }
+        fn service_window(&mut self) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if self.turned.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                self.report.push(("threshold".into(), -12.0));
+            }
+        }
+        fn idle(&mut self) -> Vec<(String, f32)> {
+            std::mem::take(&mut self.report)
+        }
+    }
+
+    /// Slow plugin windows take turns, but a plugin that is made again has no next turn: what was just changed in its
+    /// window goes with it, wherever its window stands in the queue.
+    #[test]
+    fn a_moved_plugin_keeps_the_last_edit_of_a_window_still_waiting_for_its_turn() {
+        for moved in 0..2 {
+            let (mut app, t, _) = app_with_editors();
+            let track = soundcraft_model::TrackId(t);
+            let player = app.player.as_ref().unwrap();
+            let turned = [(); 2].map(|()| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            for (slot, turned) in turned.iter().enumerate() {
+                player.set_editor(track, slot, Box::new(SlowWindow { turned: turned.clone(), report: Vec::new() }));
+            }
+            assert!(player.idle().is_empty(), "a frame before any knob is turned");
+            turned[moved].store(true, std::sync::atomic::Ordering::Relaxed);
+            app.run("mix.insert_transfer", json!({"track": t, "slot": moved, "to_track": t, "to_slot": 3})).unwrap();
+            let moved_to = app.engine.session().track(track).unwrap().mixer.inserts[3].clone().unwrap();
+            assert_eq!(moved_to.params.get("threshold"), Some(&-12.0), "insert {moved}");
+        }
+    }
+
     #[test]
     fn window_commands_right_after_inserts_open_the_editors_once_the_player_has_them() {
         let (mut app, t, open) = app_with_editors();
@@ -793,7 +863,11 @@ mod tests {
         // The player is up to date; a change that leaves every state generation as it is follows.
         app.last_rev = app.engine.revision;
         app.last_gen_count = app.engine.state_generation_count();
-        app.run("track.change_width", json!({"tracks": [t], "format": "mono"})).unwrap();
+        // A new audio track is mono, so this is a real width change: it moves the revision, not the generations.
+        assert_eq!(app.engine.session().track(soundcraft_model::TrackId(t)).unwrap().format, soundcraft_model::ChannelFormat::Mono);
+        app.run("track.change_width", json!({"tracks": [t], "format": "stereo"})).unwrap();
+        assert_ne!(app.last_rev, app.engine.revision, "the width change reached the document");
+        assert_eq!(app.last_gen_count, app.engine.state_generation_count());
         app.run("window.plugin", json!({"track": t, "slot": 0})).unwrap();
         assert!(app.plugin_window_role((soundcraft_model::TrackId(t), 0)).is_some());
         assert!(!open[0].load(std::sync::atomic::Ordering::Relaxed), "the editor of the instance the player is about to replace stays closed");

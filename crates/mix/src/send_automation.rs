@@ -5,7 +5,7 @@ use super::MAX_CHANNELS;
 use super::pan::Matrix;
 use soundcraft_dsp::pan::{PanLaw, gains};
 use soundcraft_model::{AutoParam, AutomationPoint, Track};
-use soundcraft_time::Samples;
+use soundcraft_time::{Range, Samples};
 
 /// Source-sample age metadata only; it never changes routing or audio delay compensation.
 /// A mixed-age sum has no single source clock, so new send readers retain their legacy clock.
@@ -18,9 +18,16 @@ pub(crate) enum SignalAge {
 }
 
 impl SignalAge {
-    pub(crate) fn input(self) -> Self {
+    /// The age of what an Aux gets from a bus of this age. When nothing goes into the bus, the Aux still plays what went
+    /// in before, which is as late as in the `last` block.
+    pub(crate) fn input(self, last: Self) -> Self {
+        if self == Self::Empty { last } else { self }
+    }
+
+    /// As old as this, `frames` sooner (never below zero).
+    pub(crate) fn sooner(self, frames: usize) -> Self {
         match self {
-            Self::Empty => Self::Known(0),
+            Self::Known(age) => Self::Known(age.saturating_sub(u64::try_from(frames).unwrap_or(u64::MAX))),
             other => other,
         }
     }
@@ -53,6 +60,7 @@ impl SignalAge {
 /// readers, this deliberately ignores lane.enabled; global suspension/migration is separate.
 /// Nonfinite or decreasing-time lanes fall back to the static control for the whole callback.
 /// Finite values clamp to the control range; duplicate times deterministically use the last knot.
+#[derive(Clone)]
 pub(super) struct Reader<'a> {
     points: &'a [AutomationPoint],
     next: usize,
@@ -71,6 +79,13 @@ impl<'a> Reader<'a> {
             return None;
         }
         Some(Self { points, next: points.partition_point(|p| p.at <= pos), mute: matches!(param, AutoParam::SendMute(_)) })
+    }
+
+    /// Whether this mute lane lets any frame of `span`, as `clock` reads it, through. A clone does the reading, so this
+    /// reader stays where it is.
+    pub(super) fn opens(&self, clock: Clock, mut span: std::ops::Range<usize>) -> bool {
+        let mut mute = self.clone();
+        span.any(|i| mute.value(clock.at(i)) < 0.5)
     }
 
     pub(super) fn value(&mut self, pos: Samples) -> f32 {
@@ -92,6 +107,12 @@ impl<'a> Reader<'a> {
         }
         let fraction = ((i128::from(pos) - i128::from(a.at)) as f64 / width as f64).clamp(0.0, 1.0);
         (f64::from(av) + (f64::from(b.value.clamp(lo, 1.0)) - f64::from(av)) * fraction) as f32
+    }
+
+    /// Whether a mute lane is on all through `range`. It holds each value up to the next point.
+    pub(super) fn stays_muted(mut self, range: Range) -> bool {
+        let points = self.points.iter().filter(|p| range.start < p.at && p.at < range.end);
+        points.map(|p| p.value).chain([self.value(range.start)]).all(|value| value >= 0.5)
     }
 }
 
@@ -165,7 +186,7 @@ fn frame_position(pos: Samples, frame: usize) -> Samples {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_mono_stereo(
     src: &[Vec<f32>],
-    frames: usize,
+    span: std::ops::Range<usize>,
     dst: &mut [Vec<f32>],
     gain: f32,
     law: PanLaw,
@@ -175,7 +196,7 @@ pub(super) fn apply_mono_stereo(
 ) {
     let clock = pos.into();
     let Some(src) = src.first() else { return };
-    for (i, sample) in src.iter().enumerate().take(frames) {
+    for (i, sample) in src.iter().enumerate().take(span.end).skip(span.start) {
         let at = clock.at(i);
         if mute.as_mut().is_some_and(|m| m.value(at) >= 0.5) {
             continue;
@@ -193,7 +214,7 @@ pub(super) fn apply_mono_stereo(
 /// applying only the exact mute gate. Sparse taps are prepared on the stack once per block.
 pub(super) fn apply_gated(
     src: &[Vec<f32>],
-    frames: usize,
+    span: std::ops::Range<usize>,
     dst: &mut [Vec<f32>],
     matrix: &Matrix,
     gain: f32,
@@ -214,7 +235,7 @@ pub(super) fn apply_gated(
             }
         }
     }
-    for i in 0..frames {
+    for i in span {
         if mute.value(clock.at(i)) >= 0.5 {
             continue;
         }
@@ -272,11 +293,11 @@ mod tests {
         let mut dst = vec![vec![0.0; 1]];
         let mut matrix = [[0.0; MAX_CHANNELS]; MAX_CHANNELS];
         matrix[0][0] = 1.0;
-        apply_gated(&[vec![0.25; 2]], 4, &mut dst, &matrix, 1.0, i64::MAX - 1, r);
+        apply_gated(&[vec![0.25; 2]], 0..4, &mut dst, &matrix, 1.0, i64::MAX - 1, r);
         assert_eq!(dst, vec![vec![0.25]]);
         let t = track(&[(i64::MIN, -1.0), (i64::MAX, 1.0)], false);
         let r = Reader::for_send(&t, AutoParam::SendPan, 0, i64::MAX - 1).unwrap();
-        apply_mono_stereo(&[vec![0.25; 2]], 4, &mut [], 1.0, PanLaw::Minus3, i64::MAX - 1, r, None);
+        apply_mono_stereo(&[vec![0.25; 2]], 0..4, &mut [], 1.0, PanLaw::Minus3, i64::MAX - 1, r, None);
     }
 
     #[test]
@@ -297,7 +318,7 @@ mod tests {
         let mut matrix = [[0.0; MAX_CHANNELS]; MAX_CHANNELS];
         matrix[0][0] = 1.0;
         let mut destination = vec![vec![0.0; 25]];
-        apply_gated(&[vec![0.25; 25]], 25, &mut destination, &matrix, 1.0, clock, reader);
+        apply_gated(&[vec![0.25; 25]], 0..25, &mut destination, &matrix, 1.0, clock, reader);
         assert_eq!(destination[0], (0..25).map(|frame| if (10..20).contains(&frame) { 0.0 } else { 0.25 }).collect::<Vec<_>>());
     }
 }

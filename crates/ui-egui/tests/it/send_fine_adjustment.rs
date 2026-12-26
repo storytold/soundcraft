@@ -200,7 +200,7 @@ fn pan_knobs_turn_a_tenth_as_far_with_ctrl_held() {
     h.get_by_label("Verb, Send A level for Vox").click();
     h.run_steps(3);
     let knobs: [(&str, fn(&Harness<SoundApp>) -> f32); 2] =
-        [("Send pan (drag; double-click centres)", pan), ("Pan (drag; double-click centres)", track_pan)];
+        [("Send pan (drag; double-click centres)", pan), ("Vox pan 1 (drag; double-click centres)", track_pan)];
     for (label, read) in knobs {
         let at = h.get_by_role_and_label(Role::Slider, label).rect().center();
         let plain = drag(&mut h, at, vec2(0.0, -30.0), Modifiers::NONE, read);

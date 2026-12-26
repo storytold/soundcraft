@@ -60,6 +60,9 @@ sends to their dialogs; it can't close the shortcuts dialog over changes the per
 write folder is readable too: an agent may open files already in it even when they lie outside the
 read folder.
 
+An agent can stop a take but not throw it away: `transport.cancel_take` is only for the person, and
+`transport.stop` keeps the take.
+
 While SoundCraft is closed and agents are let in, a call follows the saved *When SoundCraft is
 closed* choice (`whenAppClosed`, start SoundCraft by default) unless `--when-closed` overrides it:
 `launch` starts SoundCraft and waits for it, `headless` works without a window in the agent
@@ -118,12 +121,12 @@ works across the suite) keep the agent to the folders you give it:
 - Every file a command reads must lie inside a **read root**: `open_session`, `session.open`,
   `new_session` and `session.new` with a saved template's path, `import_audio` and
   `file.import_audio`, `file.import_midi`, `file.import_video`, `file.import_clip_groups`,
-  `file.import_session_data`, `track.load_preset`, `mix.sampler_load` and
-  `mix.impulse_load`. The media a session
+  `file.import_session_data`, `track.load_preset`, `mix.sampler_load`,
+  `mix.impulse_load` and `mix.impulse_step`. The media a session
   file names is read too, so an opened session whose audio paths lead outside the read roots loads
   without that audio and lists it under `missing`.
   `media.configure` takes only Media Folders inside a read root, and its `record_to` inside a write
-  root. `session.templates` lists only a folder inside a read root. `track.save_preset` writes, and
+  root. `session.templates` and `mix.impulse_list` list only a folder inside a read root. `track.save_preset` writes, and
   may also read the file of a sampler's sample or an IR Reverb's impulse response to record its
   identity at the file's own rate. An identity SoundCraft already has for that audio is recorded
   without reading the file again, wherever the file is. Where it would have to read a file outside
@@ -210,7 +213,7 @@ files it was given rather than guarding against other software on the computer.
 | `execute` | Run one command with JSON params. |
 | `batch` | Run up to 1000 commands in order (`keep_going` optional). Larger batches return `isError: true` before executing any command. Any failed call makes the tool result `isError: true`; with `keep_going` the remaining calls still run and every result is listed. |
 | `inspect_session` | Verify work: tracks, clips, mixer, plugins, sends, automation, markers, selection; each `sources[]` entry includes `loaded` (decoded audio in the pool). |
-| `new_session`, `open_session`, `save_session` | Session files (`.scraft`, audio in `Audio Files/`). `new_session` starts blank, from the demo, or from a saved template's path (its tracks, routing and settings, no clips, at its own sample rate). `open_session` returns `missing`: the media files that could not be loaded, or that hold less audio than the session saved for them (empty when nothing is missing), and refuses to replace a dirty open session unless `replace` is true. `save_session` won't save over another existing file unless `replace` is true. |
+| `new_session`, `open_session`, `save_session` | Session files (`.scraft`, audio in `Audio Files/`). `new_session` starts blank, from the demo, or from a saved template's path (its tracks, routing and settings, no clips, at its own sample rate), and refuses to replace a dirty open session unless `replace` is true. `open_session` returns `missing`: the media files that could not be loaded, or that hold less audio than the session saved for them (empty when nothing is missing), and refuses to replace a dirty open session unless `replace` is true. `save_session` won't save over another existing file unless `replace` is true. |
 | `import_audio` | WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF onto a new or existing track. Takes either `path` or `paths` (a list), not both; `at`; `track`; `new_tracks`; `link` (play the files from where they are instead of copying them); and `media_folder` (copy them into that Media Folder instead of the session). By default each file goes onto a new track of its own; `new_tracks: false` uses the selected audio track unless `track` is given. An existing track accepts one file, so several files with `track` or `new_tracks: false` are refused. |
 | `bounce_mix` | Render to WAV/AIFF/FLAC; returns peak dBFS and integrated LUFS. `normalize` peaks at -0.1 dBFS; `target_lufs` (with `true_peak_ceiling_db`, default -1) normalizes the loudness instead, and the true peak never ends over that ceiling (audio too short, quiet or silent to measure is not normalized, only lowered to the ceiling when it is over it), and gives a `warning` when the ceiling kept it short of the target, when the written file still measures off target, or when the audio is silent, too short or too quiet to measure. A plugin that puts out invalid audio is left out from there on: the `warning` says so and `failed_plugins` lists each with its `plugin` and `track`. Audio whose file is missing is left out too: the `warning` says so and `missing_audio` lists each file with its `audio` name and `track`. |
 | `parity` | Feature-parity report. |

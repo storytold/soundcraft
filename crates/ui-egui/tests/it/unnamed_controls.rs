@@ -108,6 +108,20 @@ fn a_typed_value_gives_the_focus_back_to_the_button_that_opened_it() {
     }
 }
 
+/// Every pan knob in the Mix window says which track it pans, and which side of a stereo track.
+#[test]
+fn no_two_pan_knobs_in_the_mix_window_have_the_same_name() {
+    let mut h = harness();
+    h.state_mut().run("window.mix", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    let named = |n: &egui_kittest::Node<'_>| n.accesskit_node().label().unwrap_or_default();
+    let knobs: Vec<String> = h.query_all_by_label_contains("(drag; double-click centres)").map(|n| named(&n)).collect();
+    let distinct: std::collections::BTreeSet<&String> = knobs.iter().collect();
+    assert!(distinct.len() > 2 && distinct.len() == knobs.len(), "{knobs:?}");
+    let tracks: Vec<String> = h.state().engine.session().tracks.iter().map(|t| format!("{} pan ", t.name)).collect();
+    assert!(knobs.iter().all(|k| tracks.iter().any(|t| k.starts_with(t))), "{knobs:?}");
+}
+
 /// Whether Tab stops at something without a name that lies under `at`.
 fn silent_stop_at(h: &Harness<'_, SoundApp>, at: Pos2) -> bool {
     let silent = by().predicate(|n| {
@@ -147,4 +161,115 @@ fn tab_passes_what_only_the_pointer_works() {
     h.state_mut().run("window.mix", json!({"value": true})).unwrap();
     h.run_steps(4);
     assert!(!silent_stop_at(&h, pos2(1500.0, 500.0)), "beside the strips");
+}
+
+fn value(h: &Harness<'_, SoundApp>, role: Role, label: &str) -> String {
+    h.get_by_role_and_label(role, label).accesskit_node().value().unwrap_or_default()
+}
+
+/// A demo session with `plugin` in the first free insert slot of its first audio track, its window open.
+fn with_plugin_window(plugin: &str) -> (Harness<'static, SoundApp>, u64, usize) {
+    let mut h = harness();
+    let (track, slot) = h
+        .state()
+        .engine
+        .session()
+        .tracks
+        .iter()
+        .filter(|t| t.clips().iter().any(soundcraft_model::Clip::is_audio))
+        .find_map(|t| Some((t.id.0, t.mixer.inserts.iter().position(Option::is_none)?)))
+        .expect("a free insert slot");
+    h.state_mut().run("mix.insert", json!({"track": track, "slot": slot, "plugin": plugin})).unwrap();
+    h.state_mut().run("window.plugin", json!({"track": track, "slot": slot})).unwrap();
+    h.run_steps(6);
+    (h, track, slot)
+}
+
+/// An on/off setting is drawn as a slider with the word beside it: the control itself says the word.
+#[test]
+fn a_plugin_setting_says_the_value_drawn_beside_it() {
+    let (mut h, track, slot) = with_plugin_window("channel_strip");
+    let set = |h: &mut Harness<'_, SoundApp>, param: &str, x: f32| {
+        h.state_mut().run("mix.insert_param", json!({"track": track, "slot": slot, "param": param, "value": x})).unwrap();
+        h.run_steps(3);
+    };
+    let info = soundcraft_dsp::plugin_info("channel_strip").unwrap();
+    let switch = info.params.iter().find(|p| p.unit == soundcraft_dsp::Unit::Toggle).expect("an on/off setting");
+    for x in [0.0, 1.0] {
+        set(&mut h, switch.id, x);
+        assert_eq!(value(&h, Role::Slider, switch.name), switch.format(x));
+    }
+    let level = info.params.iter().find(|p| p.unit == soundcraft_dsp::Unit::Db).expect("a level");
+    set(&mut h, level.id, level.min);
+    // The decimal separator is the system's: a comma on a Dutch Mac.
+    assert_eq!(value(&h, Role::Slider, level.name).replace(',', "."), level.format(level.min), "with its unit");
+}
+
+#[test]
+fn a_plugin_window_says_whether_the_plugin_is_bypassed() {
+    let (mut h, ..) = with_plugin_window("compressor");
+    assert!(!on(&h, Role::Button, "Bypass"));
+    press(&mut h, Role::Button, "Bypass");
+    assert!(on(&h, Role::Button, "BYPASSED"));
+}
+
+#[test]
+fn the_presets_button_says_it_opens_a_menu() {
+    let (mut h, ..) = with_plugin_window("compressor");
+    let open = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Presets v").accesskit_node().data().is_expanded();
+    assert_eq!(open(&h), Some(false));
+    press(&mut h, Role::Button, "Presets v");
+    assert_eq!(open(&h), Some(true));
+}
+
+#[test]
+fn a_delete_button_in_io_setup_names_its_bus() {
+    let mut h = harness();
+    for name in ["Verb A", "Verb B"] {
+        h.state_mut().run("mix.new_bus", json!({"name": name})).unwrap();
+    }
+    h.state_mut().run("window.io_setup", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    press(&mut h, Role::Button, "Delete bus Verb B");
+    let left: Vec<String> = h.state().engine.session().busses.iter().map(|b| b.name.clone()).collect();
+    assert!(left.iter().any(|n| n == "Verb A") && !left.iter().any(|n| n == "Verb B"), "{left:?}");
+}
+
+#[test]
+fn a_delete_button_in_io_setup_names_its_output() {
+    let mut h = harness();
+    for (name, first) in [("Cue A", 2), ("Cue B", 4)] {
+        h.state_mut().run("setup.io", json!({"action": "create_output", "name": name, "first_channel": first})).unwrap();
+    }
+    h.state_mut().run("window.io_setup", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    press(&mut h, Role::Button, "Delete output Cue B");
+    let left: Vec<&str> = h.state().engine.session().outputs.iter().map(|o| o.name.as_str()).collect();
+    assert!(left.contains(&"Cue A") && !left.contains(&"Cue B"), "{left:?}");
+}
+
+#[test]
+fn a_clip_effect_says_its_value_with_its_unit() {
+    let mut h = harness();
+    let clip = h.state().engine.session().tracks.iter().flat_map(|t| t.clips()).find(|c| c.is_audio()).expect("an audio clip").id;
+    h.state_mut().run("edit.select", json!({"clips": [clip.0]})).unwrap();
+    h.state_mut().run("window.clip_effects", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    let threshold = soundcraft_dsp::plugin_info("compressor").unwrap().params.iter().find(|p| p.unit == soundcraft_dsp::Unit::Db).unwrap();
+    assert_eq!(value(&h, Role::Slider, threshold.name), threshold.format(threshold.default));
+    // The gain below them says its decibels the way the compressor's decibel values do.
+    assert_eq!(value(&h, Role::Slider, "Clip effects gain (dB)"), "0.0 dB");
+
+    // The number box beside it, one Tab on, says what is typed in it.
+    h.get_by_role_and_label(Role::Slider, threshold.name).focus();
+    h.run_steps(2);
+    h.key_press(Key::Tab);
+    h.run_steps(3);
+    for typed in ["-", "-1"] {
+        h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+        h.event(egui::Event::Text(typed.into()));
+        h.run_steps(2);
+        let focused = h.get_all(by().predicate(|n| n.is_focused())).next().expect("the number box");
+        assert_eq!(focused.accesskit_node().value().as_deref(), Some(typed));
+    }
 }
