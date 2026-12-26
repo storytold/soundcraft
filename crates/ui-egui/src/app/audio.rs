@@ -33,6 +33,8 @@ impl SoundApp {
         if self.engine.transport.recording {
             return Err(crate::localization::text("stop recording before changing the audio device").into());
         }
+        // The take still taking in its tail needs the input it records from.
+        self.settle_take_tail();
         self.ui.audio = cfg;
         let at = self.position();
         // The input reopens on the next record or monitor with the new choice.
@@ -62,7 +64,7 @@ impl SoundApp {
             }
             Err(e) => {
                 self.recorder_failed = true;
-                self.ui.status = crate::localized_format!("No audio input: {e}", e = e);
+                self.say_audio_problem(crate::localized_format!("No audio input: {e}", e = e), false);
             }
         }
     }
@@ -105,7 +107,9 @@ impl SoundApp {
         if recording || playing {
             self.stop_play_unasked();
         }
-        self.ui.status = if recording && self.take_unread {
+        // What is said below goes by the take as it is placed, and stays: a punch's tail ends first.
+        self.settle_take_tail();
+        let said = if recording && self.take_unread {
             self.stopped_with_take_unread(&cause, Some(then))
         } else if recording {
             let stopped = crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then);
@@ -115,9 +119,7 @@ impl SoundApp {
         } else {
             self.after_take_notice(crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then))
         };
-        if recording && self.take_unread {
-            self.ui.announce_status();
-        }
+        self.say_audio_problem(said, recording);
     }
 
     /// Whether the pass being recorded takes in audio. A pass that records only MIDI doesn't need
@@ -159,12 +161,18 @@ impl SoundApp {
         let recording = self.recording_audio();
         if recording {
             self.stop_play_unasked();
+            // What is said below goes by the take as it is placed, and a punch's tail would bring
+            // it nothing more.
+            self.end_take_tail();
         }
+        let device = matches!(trouble, Trouble::Device(_));
         // How to get the device back: said after what Stop told about the take when quitting and
         // opening SoundCraft again, which reopens the devices too, isn't what recovers that take.
         let mut reconnect = None;
         let (what, then) = match trouble {
             Trouble::Device(what) => {
+                // The input is gone: the take keeps what it took in, with no wait for the rest.
+                self.end_take_tail();
                 self.recorder = None;
                 self.recorder_failed = true;
                 let then = crate::localization::text("Reconnect it, then use Reconnect audio device in Setup › Playback Engine.");
@@ -180,7 +188,7 @@ impl SoundApp {
             Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again.")),
             Trouble::Bug(what) => (what, crate::localization::text("Save the session, then record again.")),
         };
-        self.ui.status = if recording && self.take_unread {
+        let said = if recording && self.take_unread {
             self.stopped_with_take_unread(&what, reconnect)
         } else if recording {
             let stopped = crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then);
@@ -188,9 +196,28 @@ impl SoundApp {
         } else {
             self.after_take_notice(crate::localized_format!("Audio input: {what} {then}", what = what, then = then))
         };
-        if recording && self.take_unread {
-            self.ui.announce_status();
+        if device {
+            self.say_audio_problem(said, recording);
+        } else {
+            // A disk or writer problem has nothing to do with the devices: it is said as any other line.
+            self.ui.say(said);
         }
+    }
+
+    /// Put on the status line that an audio device stopped, and what to do about it (`stopped_take`:
+    /// the line says that a recording stopped), and hold it there against MIDI news (`audio_problem`).
+    pub(super) fn say_audio_problem(&mut self, said: String, stopped_take: bool) {
+        // A line that begins with the notice of a take Stop couldn't read back says already that the recording stopped.
+        let noticed = self.take_notice.as_ref().is_some_and(|notice| said.starts_with(notice.as_str()));
+        let shown = self.audio_problem.as_ref().filter(|(line, _)| !noticed && *line == self.ui.status);
+        let (line, stopped_take) = audio_problem_line(shown, said, stopped_take);
+        self.ui.say(line.clone());
+        self.audio_problem = Some((line, stopped_take));
+    }
+
+    /// Whether the status line still shows what was said about an audio device problem.
+    pub(super) fn shows_audio_problem(&self) -> bool {
+        self.audio_problem.as_ref().is_some_and(|(line, _)| *line == self.ui.status)
     }
 
     /// Whether the status still shows what Stop said about the take it couldn't read back.
@@ -238,6 +265,7 @@ impl SoundApp {
         if self.is_playing() || self.engine.transport.recording {
             self.stop_play_unasked();
         }
+        self.settle_take_tail();
         self.recorder = None;
         self.recorder_failed = false;
         self.signal_measured_anew();
@@ -255,8 +283,7 @@ impl SoundApp {
         // before anything is read, the editors included.
         let before = self.stored_plugin_states();
         // The new player makes its plugins from the stored states and parameters.
-        self.editor_poll_due = true;
-        self.apply_editor_edits();
+        self.apply_last_editor_edits();
         let polled = self.stored_plugin_states();
         self.capture_plugin_states();
         let captured = self.stored_plugin_states();
@@ -271,7 +298,7 @@ impl SoundApp {
 
     /// While the output device has not answered (the player then runs its silent clock instead of
     /// holding the window up, #2222), say so once; when it answers, take it up. A take in progress
-    /// is finished first: the player it runs on goes away with its clock.
+    /// is finished first, a punch's tail included: the player it runs on goes away with its clock.
     pub(super) fn await_output(&mut self) {
         // Every frame comes here, so this is true on the first one only.
         let first_frame = std::mem::take(&mut self.before_first_frame);
@@ -289,7 +316,7 @@ impl SoundApp {
             let said = if first_frame && !self.ui.status.is_empty() { format!("{} {notice}", self.ui.status) } else { notice.to_owned() };
             self.ui.say(said);
         }
-        if self.engine.transport.recording {
+        if self.engine.transport.recording || self.take_tail.is_some() {
             return;
         }
         if !p.output_answered() {
@@ -300,8 +327,7 @@ impl SoundApp {
         // state now keeps what the session last stored for it, and the user is told which. A state
         // that its new instance refuses is taken back, as in `reopen_player`.
         let before = self.stored_plugin_states();
-        self.editor_poll_due = true;
-        self.apply_editor_edits();
+        self.apply_last_editor_edits();
         let polled = self.stored_plugin_states();
         let unread = self.capture_plugin_states_checked();
         let captured = self.stored_plugin_states();
@@ -407,10 +433,24 @@ impl SoundApp {
     }
 
     /// Hands the player the session. A plugin made for another width can refuse the state read from the one before it:
-    /// it is made again from the state that one replaced, which the session then holds too.
+    /// it is made again from the state that one replaced, which the session then holds too. That one can be refused as
+    /// well, when a change that was refused stored it before the change was tried again: then the one before it is next.
+    /// Only while the player takes the session: after an output failure nothing is made again, and a refusal it still
+    /// tells of is an older one.
     pub(super) fn update_player_session(&mut self) {
-        self.give_player_session();
-        let Some(p) = &self.player else { return };
+        let mut taken = self.give_player_session();
+        let most = self.replaced_states.values().map(Vec::len).max().unwrap_or(0);
+        for _ in 0..most {
+            if !taken || !self.restore_refused_states() {
+                break;
+            }
+            taken = self.give_player_session();
+        }
+    }
+
+    /// Puts the state each refused one replaced back in the session. Says whether there was any.
+    fn restore_refused_states(&mut self) -> bool {
+        let Some(p) = &self.player else { return false };
         let refused: Vec<_> = self.replaced_states.keys().copied().filter(|&(t, slot)| p.state_refused(t, slot)).collect();
         let held = self.plugin_states_in(&refused);
         let mut restored = false;
@@ -422,20 +462,17 @@ impl SoundApp {
                 restored = true;
             }
         }
-        if restored {
-            self.give_player_session();
-        }
+        restored
     }
 
-    fn give_player_session(&mut self) {
+    /// False when there is no player to take it, or its output is gone or failed.
+    fn give_player_session(&mut self) -> bool {
         self.last_rev = self.engine.revision;
         self.last_gen_count = self.engine.state_generation_count();
         // Auditions that changed with the session (an insert moved while auditioned) go in the
         // same message, so playback never pairs the new session with the old slots.
         let auditions = self.audition_changes();
-        if let Some(p) = &self.player {
-            p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions);
-        }
+        self.player.as_ref().is_some_and(|p| p.update_session_with(self.engine.session_arc(), self.engine.state_generations(), auditions))
     }
 
     /// Takes back the states read for the new device (`polled` from the editors, then `captured`,
@@ -465,6 +502,23 @@ impl SoundApp {
         if let Err(e) = self.engine.execute("mix.insert_state", &params) {
             log::warn!("restoring plugin state (mix.insert_state): {e}");
         }
+    }
+}
+
+/// The status line for an audio device problem `said` (`stopped_take`: it says that a recording
+/// stopped), given the problem line still shown, if any. When the input and the output fail
+/// together, the first says that the recording stopped and the second comes when it already has:
+/// it is added to the first, so the stopped recording and the kept take are still said.
+fn audio_problem_line(shown: Option<&(String, bool)>, said: String, stopped_take: bool) -> (String, bool) {
+    match shown {
+        Some((line, true)) if !stopped_take => {
+            if line.contains(&said) {
+                (line.clone(), true)
+            } else {
+                (format!("{line} {said}"), true)
+            }
+        }
+        _ => (said, stopped_take),
     }
 }
 

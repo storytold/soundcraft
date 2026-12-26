@@ -60,6 +60,9 @@ sends to their dialogs; it can't close the shortcuts dialog over changes the per
 write folder is readable too: an agent may open files already in it even when they lie outside the
 read folder.
 
+An agent can stop a take but not throw it away: `transport.cancel_take` is only for the person, and
+`transport.stop` keeps the take.
+
 While SoundCraft is closed and agents are let in, a call follows the saved *When SoundCraft is
 closed* choice (`whenAppClosed`, start SoundCraft by default) unless `--when-closed` overrides it:
 `launch` starts SoundCraft and waits for it, `headless` works without a window in the agent
