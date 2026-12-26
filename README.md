@@ -388,6 +388,12 @@ RISC-V (riscv64) packages are `soundcraft-<ver>-linux-riscv64.deb`,
 `soundcraft-<ver>-linux-riscv64.rpm`, and `soundcraft-<ver>-linux-riscv64.tar.gz`
 (glibc 2.39+, e.g. Ubuntu 24.04).
 
+SoundCraft asks Linux for realtime priority for its audio threads, so other programs interrupt the
+sound less. Many systems don't give it to ordinary users; the log says so then, and playback works as
+usual. To allow it, put `@audio - rtprio 95` in `/etc/security/limits.d/audio.conf`, add yourself to
+the `audio` group and sign in again. If the log names `RLIMIT_RTTIME` instead, your desktop limits how
+long its programs may work without a pause; starting SoundCraft from a terminal can help.
+
 ### FreeBSD
 
 Current prebuilt FreeBSD release packages require FreeBSD 15.1 or later. They are built using the shared FreeBSD 15.1-STABLE release target; older FreeBSD releases are not supported by these binaries.

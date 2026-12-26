@@ -65,6 +65,8 @@ mod audition;
 mod callback;
 mod line;
 mod preview;
+#[cfg(not(target_arch = "wasm32"))]
+mod priority;
 mod stream;
 
 use callback::{AudioState, Fault, PublicationSlot, Side, take_meter_snapshot};

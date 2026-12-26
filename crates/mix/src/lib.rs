@@ -84,6 +84,8 @@ mod overview;
 mod pan;
 mod param_steps;
 mod parts;
+#[cfg(target_os = "linux")]
+mod priority;
 mod routing;
 mod send_automation;
 #[cfg(not(target_arch = "wasm32"))]
@@ -121,6 +123,8 @@ pub use pan::{itu_stereo_fold, mono_instrument_pan};
 use param_steps::run_plugin;
 pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
 use parts::{Offered, bus_channels, new_bus, structure_key};
+#[cfg(target_os = "linux")]
+pub use priority::{PriorityRefused, lower_audio_priority, raise_audio_priority};
 use routing::{active_vca, processing_order, solo_muted_tracks};
 pub use routing::{hears_audio_input, plays_live_input, reads_bus, returns_behind, solo_mutes};
 pub use stream::playback_reading;
