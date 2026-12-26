@@ -42,9 +42,10 @@ pub(crate) struct MidiPreviewTrack {
 }
 
 impl SoundApp {
-    /// Whether a MIDI input port is open.
+    /// Whether MIDI can come in: a port is open, or the MIDI Keyboard window is (it plays through
+    /// the same path, #1752).
     pub(crate) fn midi_connected(&self) -> bool {
-        self.midi_inputs.as_ref().is_some_and(|m| m.feed().connected() > 0)
+        self.midi_inputs.as_ref().is_some_and(|m| m.feed().connected() > 0 || self.ui.show_midi_keyboard)
     }
 
     /// Hand the MIDI inputs to a (new) audio engine.
@@ -272,6 +273,11 @@ impl SoundApp {
     /// are plugged in or removed (the status line says when one in use goes away or comes back).
     /// Collects what is played while recording.
     pub(crate) fn service_midi(&mut self, now: f64) {
+        // The window's keys play live while it is open, with or without a device (#1752). When it
+        // closes, the audio thread lets go of what is still held (`drop_midi`).
+        if let Some(m) = &self.midi_inputs {
+            m.feed().set_keyboard_open(self.ui.show_midi_keyboard);
+        }
         let Some(p) = &self.player else {
             self.say_midi_news();
             return;
@@ -279,6 +285,8 @@ impl SoundApp {
         match &mut self.midi_inputs {
             None => {
                 let m = MidiInputs::open(self.ui.midi_inputs_off.clone());
+                // The window may be open already: the audio thread gets a feed that says so.
+                m.feed().set_keyboard_open(self.ui.show_midi_keyboard);
                 p.set_midi(std::sync::Arc::clone(m.feed()));
                 self.midi_inputs = Some(m);
                 self.midi_scan_at = now;

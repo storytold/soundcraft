@@ -207,6 +207,12 @@ pub struct UiState {
     pub show_metadata: bool,
     pub show_event_list: bool,
     pub show_midi_keyboard: bool,
+    /// Whether the MIDI Keyboard window plays notes from the computer keyboard (#1209).
+    pub midi_keyboard_computer_keys: bool,
+    /// The lowest note the MIDI Keyboard window's computer keys play (a C, C-2 to C8).
+    pub midi_keyboard_octave: u8,
+    /// The velocity the MIDI Keyboard window plays at (1–127).
+    pub midi_keyboard_velocity: u8,
     /// The Event menu asked for the Step Sequencer: its grid takes the keyboard focus on its next frame.
     #[serde(skip)]
     pub focus_step_grid: bool,
@@ -372,6 +378,9 @@ impl Default for UiState {
             show_metadata: false,
             show_event_list: false,
             show_midi_keyboard: false,
+            midi_keyboard_computer_keys: false,
+            midi_keyboard_octave: 60,
+            midi_keyboard_velocity: 100,
             focus_step_grid: false,
             reveal_midi_editor: false,
             show_workspace: false,

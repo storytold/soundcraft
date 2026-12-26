@@ -1,6 +1,6 @@
 # UI parity
 
-> **Last reviewed:** 2026-10-25 · **Last updated:** 2026-12-21 · **Change:** minor (I/O Setup: LFE low-pass for surround panner sends; previously minor: Loudness window: live LUFS and true peak of the main mix; previously minor: drag an insert, a send or an instrument to move it, Option/Alt-drag to copy it, #2000) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-10-25 · **Last updated:** 2026-12-25 · **Change:** minor (the MIDI Keyboard window plays from the computer keyboard; previously minor: I/O Setup: LFE low-pass for surround panner sends; previously minor: Loudness window: live LUFS and true peak of the main mix; previously minor: drag an insert, a send or an instrument to move it, Option/Alt-drag to copy it, #2000) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 How SoundCraft feels in the hands of a Pro Tools user: tools, modes, modifiers, shortcuts,
 windows, meters. Measured from `crates/model/src/session.rs` (tools, modes), the command
@@ -38,6 +38,7 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 | Drag and drop: Clip List → tracks, files → tracks | ✅ macOS/Windows; 🟡 Wayland (PR #150) | An audio file dragged in from outside lands where it is released: on the audio track under the pointer, or on new tracks below the last one (#2234). While it hovers, a ghost clip of its length shows where; the pointer is followed during the drag on macOS, and the file lands where the ghost was last shown. Where the system reports no pointer during a file drag there is no ghost and the file imports at the edit selection, as before; so does a file dropped in the browser. Released on an alternate playlist lane, the file goes onto the track's active playlist, and the ghost is shown there |
 | Context menus (clip, track name, ruler, Clip List) | 🟡 | Clip and track menus exist; depth lower than Pro Tools'; Clip List delete (#4); track name ▸ Scroll Into View (Edit top, Mix left) |
 | Drag across checkboxes to check or uncheck several | ✅ | #399; every checkbox, as in the other Craft apps |
+| MIDI Keyboard window plays from the computer keyboard | ✅ | #1209; A–K one octave, Z/X octave, C/V velocity (Reference Guide p.827); a Computer Keyboard switch in the window; while on, those keys do not run single-key shortcuts |
 
 ## Windows and panels
 
@@ -72,6 +73,7 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-27 | minor | The MIDI Keyboard window plays from the computer keyboard (#1209). Readiness estimate unchanged |
 | 2026-12-23 | minor | Mix in Separate Window: the shortcuts work in the Mix window too, except the keys that change what only Edit shows, and the Mix/Edit key brings the other window forward (#635). Readiness estimate unchanged |
 | 2026-12-21 | minor | I/O Setup: LFE low-pass, a session setting that low-passes (24 dB/octave) what surround panners send to the LFE (`mix.lfe_lowpass`, #1311). Readiness estimate unchanged |
 | 2026-12-21 | minor | Loudness window (opened from Search): momentary, short-term and integrated LUFS, highest momentary loudness and true peak of the main mix during playback, with Reset (#1633). Readiness estimate unchanged |

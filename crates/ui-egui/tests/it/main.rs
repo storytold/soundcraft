@@ -74,6 +74,7 @@ mod midi_fretboard;
 mod midi_front_visibility;
 mod midi_header_menus;
 mod midi_inputs;
+mod midi_keyboard_keys;
 mod midi_note_keys;
 mod midi_panel;
 mod midi_quantize;

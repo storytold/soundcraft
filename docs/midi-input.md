@@ -68,6 +68,44 @@ the track's instrument, with the transport stopped or running.
   let go, and each has its own sustain pedal.
 - Taking the track out of record, or switching its monitor off, ends the notes that are held.
 
+Without a keyboard, **Window › MIDI Keyboard** plays the same way: click and hold a key, or slide
+across the keys. It counts as a MIDI device called *MIDI Keyboard* while it is open, so the
+instrument is heard and a record pass takes what it plays even when no device is connected.
+Closing the window ends the notes it holds. A device whose own port is called *MIDI Keyboard*
+stays a separate input; the track input menu then lists the window as *MIDI Keyboard window*.
+
+The window also plays from the computer keyboard while its **Computer Keyboard** switch is on (it
+is off at first, so opening the window changes no shortcut; **Shift+K** opens and closes the window).
+The switch is lit while it is on; while it is off the window says "Computer Keyboard off: keys go to shortcuts" and the
+letters are not drawn on the keys.
+
+- **A W S E D F T G Y H U J K** play one octave, from its C (A) to the next C (K): A is C, T is
+  F#/Gb. The letters are shown on the keys they play.
+- **Z** and **X** move that octave down and up, from C-2 to C8 (C3, middle C, when the window
+  first opens). **C** and **V** lower and raise the velocity, 1 to 127, in steps of 10. The window
+  shows the octave and velocity.
+- The window draws four octaves, starting an octave below the one the letters play (C2 to B5 at
+  first), and moves them with Z and X, so the lettered keys are always in view. At the top it shows
+  C6 to G8, the highest MIDI note: at C8 the keys above G8 (H, U, J, K) play nothing.
+- A note sounds while its key is held and ends when it comes up. A pitch also held by a click on
+  the window's keys sounds until both let go. Keys are read by their position, so the layout is the
+  same on any keyboard.
+- While the switch is on, these keys play instead of running their single-key shortcuts (T's Zoom
+  In, and the Commands Keyboard Focus keys among them, such as Z for Undo); keys with Cmd, Ctrl, Alt or Shift, and every other key (Space,
+  Return), still run theirs. Switch it off to give the letters back to the shortcuts. The keys play
+  from the main window: in the separate Mix or Video window the letters keep their shortcuts.
+- Held notes end when the switch goes off, the window closes, a text field or dialog takes the
+  keyboard, or SoundCraft loses focus. A key held with the mouse also ends when SoundCraft loses
+  focus, and the rest of that press plays nothing.
+- Screen readers announce the octave and velocity line when Z, X, C or V change it.
+- Without the GUI, `midi.keyboard_computer_keys` does what the switch, Z/X and C/V do:
+  `{"value": true}` switches the computer keys on, `{"octave": 72}` makes A play C4 (a C, 0 to
+  120), `{"velocity": 80}` sets the velocity (1 to 127); with none of them it toggles the switch.
+  It replies with the switch, octave and velocity.
+- While stopped a key also step-enters its note into the selected MIDI clip at the
+  insertion point, as a click does. Keys held together go in as a chord, and the insertion point
+  moves on when the last one comes up.
+
 ## 4. Record
 
 Record-enable one or more MIDI or instrument tracks and record as usual (**Record**, then

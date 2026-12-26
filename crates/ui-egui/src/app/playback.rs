@@ -4522,16 +4522,16 @@ mod tests {
     }
 
     /// The keys that move the insertion to the previous or next clip edge (L and ' in keyboard
-    /// focus) and the MIDI keyboard's step input move the insertion as Tab does: during a record
-    /// pass recording goes on, the transport stays on its way, and the insertion is there after
-    /// Stop.
+    /// focus) move the insertion as Tab does: during a record pass recording goes on, the
+    /// transport stays on its way, and the insertion is there after Stop. (The MIDI Keyboard
+    /// window step-enters only while stopped: during a pass its keys only play.)
     #[test]
-    fn clip_edge_keys_and_step_input_during_a_record_pass_move_only_the_insertion() {
-        for how in ["next clip edge", "previous clip edge", "step input"] {
+    fn clip_edge_keys_during_a_record_pass_move_only_the_insertion() {
+        for how in ["next clip edge", "previous clip edge"] {
             let mut app = midi_pass();
             let t = app.engine.session().tracks[0].id;
             app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
-            let clip = app.run("midi.new_clip", json!({"track": t.0, "start": 48_000, "end": 96_000})).unwrap()["clip"].as_u64().unwrap();
+            app.run("midi.new_clip", json!({"track": t.0, "start": 48_000, "end": 96_000})).unwrap();
             app.run("midi.new_clip", json!({"track": t.0, "start": 480_000, "end": 528_000})).unwrap();
             app.run("edit.select", json!({"tracks": [t.0], "start": 240_000, "end": 240_000, "exact": true})).unwrap();
             let pressed = app.engine.transport.position;
@@ -4540,13 +4540,9 @@ mod tests {
                     crate::shortcuts::tab_clip(&mut app, false);
                     480_000
                 }
-                "previous clip edge" => {
+                _ => {
                     crate::shortcuts::tab_clip(&mut app, true);
                     96_000
-                }
-                _ => {
-                    crate::panels::windows::step_input(&mut app, soundcraft_model::ClipId(clip), 60);
-                    app.engine.session().edit.selection.start
                 }
             };
             assert_ne!(want, 240_000, "{how}: the insertion moved");

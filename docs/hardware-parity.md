@@ -1,6 +1,6 @@
 # Hardware parity
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-23 · **Change:** minor (record offset compensation: takes are placed from device timing, plus a per-machine record offset; previously minor: monitored inputs are kept out of delay compensation, as in Pro Tools; previously minor: named output paths to hardware channels, verified on Core Audio with an RME UFX; previously minor: `cargo xtask bench` measures track count and memory; disk streaming updated; previously minor: MIDI input devices can be switched off by command; previously minor: latency reporting: Playback Engine shows the reported input and output latency; previously minor: the Playback Engine shows the current device choice after a command changes it; buffer sizes verified on Core Audio; one the driver does not take is reported; previously minor: record to disk: done, #84 and #888, previously trivial: bounces of a bus fed by an aux compensate its latency, #246; previously minor: MIDI input devices, live play-through with controllers, and MIDI recording) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-25 · **Change:** minor (the MIDI Keyboard window plays from the computer keyboard; previously minor: record offset compensation: takes are placed from device timing, plus a per-machine record offset; previously minor: monitored inputs are kept out of delay compensation, as in Pro Tools; previously minor: named output paths to hardware channels, verified on Core Audio with an RME UFX; previously minor: `cargo xtask bench` measures track count and memory; disk streaming updated; previously minor: MIDI input devices can be switched off by command; previously minor: latency reporting: Playback Engine shows the reported input and output latency; previously minor: the Playback Engine shows the current device choice after a command changes it; buffer sizes verified on Core Audio; one the driver does not take is reported; previously minor: record to disk: done, #84 and #888, previously trivial: bounces of a bus fed by an aux compensate its latency, #246; previously minor: MIDI input devices, live play-through with controllers, and MIDI recording) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 A DAW is judged by how it drives audio interfaces, MIDI gear, control surfaces and sync. This is
 SoundCraft's weakest dimension. Ours is measured from `crates/playback` (cpal) and the absence of
@@ -37,7 +37,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 | MIDI Thru, input filter | ✅ | 🟡 record-enabled and input-monitored MIDI/instrument tracks play the keyboard through their instrument (notes, the sustain pedal, controllers, pitch bend, aftertouch and program changes); the input filter keeps the filtered kinds out of recordings. No thru to external gear |
 | MIDI Beat Clock out, MTC generate/chase | ✅ | ❌ |
 | MIDI learn / controller mapping | ✅ (via surfaces and plug-in maps) | ❌ |
-| Virtual MIDI keyboard | ✅ (MIDI Keyboard window) | 🟡 window exists, no live audition path |
+| Virtual MIDI keyboard | ✅ (MIDI Keyboard window) | 🟡 clicked and typed keys play record-enabled and monitored instruments through the live MIDI path and are recorded in a MIDI pass, also with no MIDI device; computer keys play one octave (A–K, Z/X octave C-2 to C8, C/V velocity 1–127, also for clicks) while the Computer Keyboard switch is on; while stopped a click or key step-enters the note. No thru to external MIDI outputs yet (Pro Tools p.828) |
 
 ## Control surfaces
 
@@ -73,6 +73,8 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-27 | minor | The MIDI Keyboard window plays from the computer keyboard (#1209) |
+| 2026-11-25 | minor | The MIDI Keyboard window plays record-enabled and monitored instruments and records, as a MIDI device would (#1752) |
 | 2026-12-25 | minor | Linux: the audio threads ask for real-time priority too, where the user may have it |
 | 2026-12-23 | minor | `cargo xtask bench` measures track count and memory (#3107); disk streaming of long recordings updated to what is there |
 | 2026-12-23 | minor | Windows (WASAPI): the audio threads ask for real-time priority, so a busy computer causes fewer dropouts (#3144) |

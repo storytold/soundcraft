@@ -326,18 +326,20 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // an event's `repeat` flag from the physical key state, which says nothing about whether that
     // particular event was injected.
     let scripted = app.scripted_key_press_indices();
+    let playing = crate::panels::midi_keyboard_keys::listening(app, ctx);
     // Widgets run after this, so a press or a key the focused control gets earlier in the pass can start a text edit
     // that `chords` and `typing` cannot see yet. A chord or clipboard key coming after one is not the session's, as
     // the field would keep it, whether the control is in the session view or in a floating window. Space and a note
-    // grid's Undo and Redo still run. `None` is a press.
+    // grid's Undo and Redo still run. `None` is a press. The MIDI Keyboard window's computer keys play notes instead
+    // (#1209), auto-repeats included.
     let events: Vec<Option<(Key, Option<Key>, Modifiers, bool)>> = ctx.input(|i| {
         i.events
             .iter()
             .enumerate()
             .filter_map(|(index, e)| match e {
-                egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } => {
-                    Some(Some((*key, *physical_key, *modifiers, *repeat && !scripted.contains(&index))))
-                }
+                egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } => (!(playing
+                    && crate::panels::midi_keyboard_keys::takes(*key, *physical_key, *modifiers)))
+                .then(|| Some((*key, *physical_key, *modifiers, *repeat && !scripted.contains(&index)))),
                 egui::Event::PointerButton { pressed: true, .. } => Some(None),
                 _ => None,
             })

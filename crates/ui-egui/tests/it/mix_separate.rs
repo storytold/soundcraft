@@ -372,3 +372,21 @@ fn a_key_runs_once_when_the_mix_window_is_embedded() {
     h.run_steps(2);
     assert!(h.state().is_playing(), "Space plays, and doesn't stop at once");
 }
+
+/// The MIDI Keyboard window plays from the main window's keys. In the Mix window the letters keep their shortcuts,
+/// also with its Computer Keyboard switch on: T zooms there.
+#[test]
+fn the_midi_keyboard_window_s_computer_keys_leave_the_mix_window_s_shortcuts_alone() {
+    let mut w = Windows::new();
+    w.app.ui.show_midi_keyboard = true;
+    w.app.ui.midi_keyboard_computer_keys = true;
+    w.frames(2);
+    let zoom = |w: &Windows| w.app.engine.session().edit.zoom.samples_per_px;
+    let before = zoom(&w);
+    w.press(Modifiers::NONE, Key::T);
+    assert_eq!(zoom(&w), before, "in the main window T plays, it does not zoom in");
+    w.click(mix());
+    w.press(Modifiers::NONE, Key::T);
+    assert_eq!(FRONT.get(), mix());
+    assert!(zoom(&w) < before, "in the Mix window T zooms in");
+}
