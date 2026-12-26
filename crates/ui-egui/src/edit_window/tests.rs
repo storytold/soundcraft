@@ -1415,30 +1415,38 @@ fn a_pinch_that_ends_in_one_input_zooms_as_far_and_leaves_the_next_tap_alone() {
     }
 }
 
-/// The Mix window or another session can come up before egui lets go of the press.
+/// The Mix window, with a selection of an agent, or another session can come up before egui lets go of the press.
 #[test]
 fn a_pinch_takes_its_press_back_in_the_mix_window_too_but_not_in_another_session() {
-    use egui::TouchPhase::{Move, Start};
-    let edits = |h: &Harness<SoundApp>| {
-        let s = h.state().engine.session();
-        json!([s.tracks, s.edit.selection])
-    };
+    use egui::TouchPhase::{End, Move, Start};
+    let tracks = |h: &Harness<SoundApp>| json!(h.state().engine.session().tracks);
+    let select = json!({"start": 100, "end": 200});
     for another_session in [false, true] {
         let (mut h, at, _) = drag_for("a clip's gain");
-        let before = edits(&h);
+        let before = tracks(&h);
         feed(&mut h, [finger(false, 1, Start, at), finger(false, 1, Move, at + vec2(0.0, 12.0))].concat());
         h.input_mut().events.append(&mut next_finger(false, 2, at, Start, at + vec2(60.0, 90.0)).concat());
         h.step();
         if another_session {
-            h.state_mut().run("edit.select", json!({"start": 100, "end": 200})).unwrap();
+            h.state_mut().run("edit.select", select.clone()).unwrap();
             h.state_mut().document_replaced();
         } else {
-            h.state_mut().ui.window = crate::MainWindow::Mix;
+            h.state_mut().ui.window = MainWindow::Mix;
+            let (to_app, requests) = std::sync::mpsc::channel();
+            to_app.send(crate::control::ControlRequest::new("engine.execute", json!({"id": "edit.select", "params": select})).0).unwrap();
+            h.state_mut().control_rx = Some(requests);
         }
-        let now = edits(&h);
+        let now = tracks(&h);
         assert_ne!(now, before);
         feed(&mut h, vec![]);
-        assert_eq!(edits(&h), if another_session { now } else { before }, "another session: {another_session}");
+        let lift = [next_finger(false, 2, at, End, at + vec2(60.0, 90.0)), finger(false, 1, End, at + vec2(0.0, 12.0))].concat();
+        for inputs in [vec![], lift, vec![]] {
+            feed(&mut h, inputs);
+            assert_eq!(tracks(&h), if another_session { now.clone() } else { before.clone() }, "another session: {another_session}");
+            let selection = &h.state().engine.session().edit.selection;
+            assert_eq!((selection.start, selection.end), (100, 200), "another session: {another_session}");
+            h.state_mut().ui.window = MainWindow::Edit;
+        }
     }
 }
 

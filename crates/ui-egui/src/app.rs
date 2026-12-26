@@ -374,6 +374,8 @@ impl SoundApp {
         crate::control::expire_gestures(self, ctx);
         // A control request may audition a note before `handle_transport` runs.
         self.sync_live_audio();
+        // Before the drain: a command would end the press's undo step, and what it selects would be replaced.
+        edit_window::undo_pinched_press(self, ctx);
         crate::control::drain(self, ctx);
         // After the drain, so a `ui.theme` or `ui.theme.color` request it accepted paints SoundCraft's own painting and
         // egui's widgets this frame. craft-ui took its root theme when the pass began, so its widgets follow from the
@@ -606,7 +608,6 @@ impl SoundApp {
         }
         // Here and not in the Edit window, which isn't drawn while the Mix window is shown.
         crate::waveform::sweep(&ctx);
-        edit_window::undo_pinched_press(self, &ctx);
         // With the Mix window in its own native window, the main window keeps Edit.
         if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
             ctx.input(|i| self.edit_layout.release_presses(i));

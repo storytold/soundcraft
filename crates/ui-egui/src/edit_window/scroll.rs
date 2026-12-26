@@ -205,7 +205,6 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     if let Some((_, taken)) = app.edit_layout.selected_before.as_mut().filter(|_| joined) {
         *taken = true;
         app.taken_back.get_or_insert_default();
-        app.keep_merge = true;
     }
     if factor != 1.0 && by_finger {
         let x = middle.clamp(tl.min.x, tl.max.x) - tl.min.x;
