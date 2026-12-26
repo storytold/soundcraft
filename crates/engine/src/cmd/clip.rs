@@ -492,7 +492,7 @@ fn gain(e: &mut Engine, p: &Value) -> Result<Value> {
     for id in &ids {
         if let Some(c) = s.find_clip_mut(*id) {
             let v = abs.unwrap_or(f64::from(c.gain_db) + delta.unwrap_or(0.0));
-            c.gain_db = if v.is_finite() { (v as f32).clamp(-144.0, 36.0) } else { c.gain_db };
+            c.gain_db = if v.is_finite() { (v as f32).clamp(-144.0, super::mix::CLIP_GAIN_SET_MAX_DB) } else { c.gain_db };
         }
     }
     Ok(json!({"clips": ids.len()}))

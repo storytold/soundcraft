@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use soundcraft_midi::Note;
 use soundcraft_midi::ops::QuantizeOptions;
 use soundcraft_model::{ChannelFormat, Clip, ClipContent, ClipId, MarkerKind, Session, TrackId, TrackKind};
-use soundcraft_time::{MAX_POSITION, Range, Samples, TICKS_PER_QUARTER};
+use soundcraft_time::{MAX_POSITION, MeterEvent, Range, Samples, TICKS_PER_QUARTER};
 
 /// Most tempo events one curve may write.
 const MAX_TEMPO_EVENTS: i64 = 10_000;
@@ -140,7 +140,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Identify Beat...",
             ["Event"],
             Some("Cmd+I"),
-            "{start?, end?, bars?: 1, beats?: 0} — sets the tempo so the selection lasts that many bars; with only a cursor, so the time from the previous tempo change (or sample 0) to the cursor does; a span that would cross a later tempo change is rejected",
+            "{start?, end?, bars?: 1, beats?: 0, numerator?, denominator?} — sets the tempo so the selection lasts that many bars; with only a cursor, so the time from the previous tempo change (or sample 0) to the cursor does; a span that would cross a later tempo change is rejected; a meter writes a meter event on the bar where that span starts first, with an omitted half kept from the meter there",
             always,
             identify_beat
         ),
@@ -821,9 +821,75 @@ fn identify_span(e: &Engine, p: &Value, id: &str) -> Result<(Range, i64)> {
     Ok((r, t0))
 }
 
+/// The tick where Identify Beat's span starts for the current selection or cursor, which is where a declared meter
+/// goes. `None` when there is nothing to measure.
+pub fn identify_start_tick(e: &Engine) -> Option<i64> {
+    identify_span(e, &json!({}), "event.identify_beat").ok().map(|(_, t0)| t0)
+}
+
 fn identify_beat(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "event.identify_beat";
     let (r, t0) = identify_span(e, p, id)?;
+    // A declared meter writes its event first (snapped to the containing bar line, where
+    // meter changes live): Pro Tools' Identify Beat writes meter and tempo together, and
+    // the tempo below is computed in that meter.
+    if p.get("numerator").is_some() || p.get("denominator").is_some() {
+        let active = e.session().tempo.meter_at_tick(t0);
+        let num = i64_or(p, "numerator", i64::from(active.numerator)).clamp(1, 64) as u32;
+        let den = i64_or(p, "denominator", i64::from(active.denominator)).clamp(1, 64) as u32;
+        let snap = if t0 <= 0 { 0 } else { e.session().tempo.bar_start_tick(e.session().tempo.bar_beat_at_tick(t0).bar) };
+        e.session_mut().tempo.set_meter(t0, num, den).map_err(|err| bad(id, err.to_string()))?;
+        // set_meter re-anchors later meter changes at their bar numbers under the new meter; one
+        // can land at or before the selection start and displace the declared meter there. Move
+        // that prefix far enough past t0, cascading any following changes only when their bars
+        // collide, so their order and otherwise-unaffected bar positions are preserved.
+        let later: Vec<MeterEvent> = e
+            .session()
+            .tempo
+            .meters()
+            .iter()
+            .filter(|m| m.tick >= snap && !(m.tick == snap && m.numerator == num && m.denominator == den))
+            .copied()
+            .collect();
+        if later.first().is_some_and(|m| m.tick <= t0) {
+            let declared = MeterEvent { tick: snap, numerator: num, denominator: den };
+            let snap_bar = e.session().tempo.bar_beat_at_tick(snap).bar;
+            let min_first_bar = snap_bar.saturating_add(t0.saturating_sub(snap) / declared.ticks_per_bar()).saturating_add(1);
+            let mut next_bar = min_first_bar;
+            let mut placements = Vec::with_capacity(later.len());
+            for ev in later {
+                let original_bar = e.session().tempo.bar_beat_at_tick(ev.tick).bar;
+                let bar = original_bar.max(next_bar);
+                placements.push((bar, ev));
+                next_bar = bar.saturating_add(1);
+            }
+
+            let mut tick = snap;
+            let mut bar = snap_bar;
+            let mut ticks_per_bar = declared.ticks_per_bar();
+            let mut targets = Vec::with_capacity(placements.len());
+            for (target_bar, ev) in &placements {
+                tick = tick.saturating_add(target_bar.saturating_sub(bar).saturating_mul(ticks_per_bar));
+                targets.push((tick, *ev));
+                bar = *target_bar;
+                ticks_per_bar = ev.ticks_per_bar();
+            }
+
+            let mut removed: Vec<i64> = placements.iter().map(|(_, ev)| ev.tick).collect();
+            removed.sort_unstable_by(|a, b| b.cmp(a));
+            removed.dedup();
+            for tick in removed {
+                if tick != 0 {
+                    e.session_mut().tempo.remove_meter(tick);
+                }
+            }
+            // remove_meter leaves tick 0 alone; re-declaring there replaces a stray that landed on it.
+            e.session_mut().tempo.set_meter(snap, num, den).map_err(|err| bad(id, err.to_string()))?;
+            for (tick, ev) in targets {
+                e.session_mut().tempo.set_meter(tick, ev.numerator, ev.denominator).map_err(|err| bad(id, err.to_string()))?;
+            }
+        }
+    }
     let s = e.session();
     let m = s.tempo.meter_at_tick(t0);
     let bars = f64_or(p, "bars", 1.0).max(0.0);
@@ -1157,6 +1223,84 @@ mod tests {
             assert!((t.tempo_at_tick(0) - 60.0).abs() < 1e-9);
             assert!((t.tempo_at_tick(beat3) - 120.0).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn identify_beat_writes_the_declared_meter() {
+        let mut e = Engine::default();
+        e.execute("event.identify_beat", &json!({"start": 0, "end": 96_000, "bars": 1, "numerator": 6, "denominator": 8})).unwrap();
+        // 2 s = 1 bar of 6/8 = 3 quarter notes -> 90 bpm; the meter event lands at the selection's start.
+        assert!((e.session().tempo.tempo_at_tick(0) - 90.0).abs() < 1e-9);
+        assert_eq!(e.session().tempo.meter_at_tick(0).numerator, 6);
+        assert_eq!(e.session().tempo.meter_at_tick(0).denominator, 8);
+        // Beats without bars still describe a positive length.
+        let mut e = Engine::default();
+        e.execute("event.identify_beat", &json!({"start": 0, "end": 96_000, "bars": 0, "beats": 4})).unwrap();
+        assert!((e.session().tempo.tempo_at_tick(0) - 120.0).abs() < 1e-9);
+    }
+
+    /// With only a cursor, a declared meter goes where the span starts: the last tempo change, not the cursor.
+    #[test]
+    fn identify_beat_with_only_a_cursor_writes_the_declared_meter_where_the_span_starts() {
+        let mut e = Engine::default();
+        let bar2 = 4 * TICKS_PER_QUARTER;
+        let s = e.session_mut();
+        s.tempo.set_tempo(bar2, 90.0).unwrap();
+        let from = s.tempo.tick_to_samples(bar2, s.sample_rate);
+        s.edit.selection = Range::point(from + 192_000);
+        assert_eq!(identify_start_tick(&e), Some(bar2));
+        e.execute("event.identify_beat", &json!({"bars": 1, "numerator": 6, "denominator": 8})).unwrap();
+        let t = &e.session().tempo;
+        // 4 s = 1 bar of 6/8 = 3 quarter notes -> 45 bpm.
+        assert!((t.tempo_at_tick(bar2) - 45.0).abs() < 1e-9, "{}", t.tempo_at_tick(bar2));
+        assert!((t.tempo_at_tick(0) - 120.0).abs() < 1e-9);
+        assert_eq!((t.meter_at_tick(bar2).numerator, t.meter_at_tick(bar2).denominator), (6, 8));
+        assert_eq!((t.meter_at_tick(0).numerator, t.meter_at_tick(0).denominator), (4, 4));
+    }
+
+    #[test]
+    fn identify_beat_completes_a_partial_meter_from_the_selection_meter() {
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_meter(0, 6, 8).unwrap();
+        e.execute("event.identify_beat", &json!({"start": 0, "end": 96_000, "bars": 1, "numerator": 7})).unwrap();
+        assert!((e.session().tempo.tempo_at_tick(0) - 105.0).abs() < 1e-9);
+        assert_eq!((e.session().tempo.meter_at_tick(0).numerator, e.session().tempo.meter_at_tick(0).denominator), (7, 8));
+
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_meter(0, 5, 4).unwrap();
+        e.execute("event.identify_beat", &json!({"start": 0, "end": 96_000, "bars": 1, "denominator": 8})).unwrap();
+        assert!((e.session().tempo.tempo_at_tick(0) - 75.0).abs() < 1e-9);
+        assert_eq!((e.session().tempo.meter_at_tick(0).numerator, e.session().tempo.meter_at_tick(0).denominator), (5, 8));
+    }
+
+    #[test]
+    fn identify_beat_keeps_the_declared_meter_past_a_later_change() {
+        let mut e = Engine::default();
+        // A 5/4 change sits inside the selection (tick 3840 > start tick 3360); declaring 6/8
+        // must not let it slide back over the selection start.
+        e.session_mut().tempo.set_meter(3840, 5, 4).unwrap();
+        e.execute("event.identify_beat", &json!({"start": 84_000, "end": 180_000, "bars": 1, "numerator": 6, "denominator": 8})).unwrap();
+        // The 2 s selection is one bar of 6/8: 90 bpm, computed in the declared meter.
+        assert!((e.session().tempo.tempo_at_tick(3360) - 90.0).abs() < 1e-9);
+        let m = e.session().tempo.meter_at_tick(3360);
+        assert_eq!((m.numerator, m.denominator), (6, 8));
+        assert!(e.session().tempo.meters().iter().any(|m| m.numerator == 5 && m.denominator == 4 && m.tick > 3360));
+    }
+
+    #[test]
+    fn identify_beat_keeps_later_meter_changes_in_order() {
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_meter(3840, 5, 4).unwrap();
+        e.session_mut().tempo.set_meter(8640, 7, 4).unwrap();
+        e.execute("event.identify_beat", &json!({"start": 84_000, "end": 180_000, "bars": 1, "numerator": 6, "denominator": 8})).unwrap();
+        let meters = e.session().tempo.meters();
+        let five = meters.iter().find(|m| m.numerator == 5 && m.denominator == 4).unwrap();
+        let seven = meters.iter().find(|m| m.numerator == 7 && m.denominator == 4).unwrap();
+        assert!(five.tick > 3360, "the relocated change starts after the selection start: {five:?}");
+        assert!(five.tick < seven.tick, "5/4 stays before 7/4: {meters:?}");
+        assert_eq!(e.session().tempo.bar_beat_at_tick(five.tick).bar, 3);
+        assert_eq!(e.session().tempo.bar_beat_at_tick(seven.tick).bar, 4);
+        assert_eq!((e.session().tempo.meter_at_tick(3360).numerator, e.session().tempo.meter_at_tick(3360).denominator), (6, 8));
     }
 
     #[test]

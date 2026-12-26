@@ -261,6 +261,9 @@ pub struct UiState {
     pub video_fullscreen: bool,
     pub video_window_rect: Option<[f32; 4]>,
     pub workspace_dir: String,
+    /// The folder of impulse responses that the IR Reverb's window goes through: one for all
+    /// sessions, and not part of the layout.
+    pub impulse_folder: String,
     /// The Workspace window's list: the column it is sorted by, and whether from the largest down.
     pub workspace_sort: panels::workspace::Column,
     pub workspace_descending: bool,
@@ -405,6 +408,7 @@ impl Default for UiState {
             video_fullscreen: false,
             video_window_rect: None,
             workspace_dir: String::new(),
+            impulse_folder: String::new(),
             workspace_sort: Default::default(),
             workspace_descending: false,
             workspace_volume: 0.0,
@@ -469,6 +473,9 @@ pub(crate) struct WritePass {
     pub(crate) levels: std::collections::HashMap<(TrackId, String), f32>,
     /// Where each lane being written started: its pin to the old curve sits one sample before.
     pub(crate) began: std::collections::HashMap<(TrackId, String), soundcraft_time::Samples>,
+    /// Where the newest point of each lane being written sits. The player's copy of the lane ends there, also when the
+    /// track's sound has become more or less late since.
+    pub(crate) newest: std::collections::HashMap<(TrackId, String), soundcraft_time::Samples>,
     /// A fader still held when the loop wrapped writes nothing until it is let go and grabbed again.
     pub(crate) held_over_wrap: bool,
     /// Lanes let go of in Touch this round: the curve they had before, and where their glide back
@@ -726,6 +733,12 @@ pub struct SoundApp {
     /// What the last Stop found wrong with a take's files, or met writing it (each as the status shows it, and the
     /// words that say it), for the status of a stop the app makes on its own.
     stop_note: Vec<(String, String)>,
+    /// The refusal of Play or Record on a lost output last shown, and whether a Record was refused
+    /// since the last Stop (a Play then is the same record attempt: Record, then Play).
+    lost_refusal: Option<(String, bool)>,
+    /// The output stopped asking for audio, and whether Reconnect reopened it since, and when
+    /// (see `app::Stall`).
+    stall: Option<app::Stall>,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
     /// What the status line was told when the audio output or input device stopped or did not
@@ -865,9 +878,9 @@ pub struct SoundApp {
     host_modifiers: egui::Modifiers,
     /// Cancel that press before the next egui input pass, without a release click/drop.
     cancel_synthetic_pointer: bool,
-    /// The press that egui holds: where it went down, and the finger that did it.
+    /// The press that egui holds, or that a pinch took back while its finger rests: where it went down, and that finger.
     held_press: Option<(egui::Pos2, Option<egui::TouchId>)>,
-    /// The input since the system took that finger back. It waits until egui holds nothing.
+    /// The input since that finger was taken back, by the system or to zoom. It waits until egui holds nothing.
     taken_back: Option<Vec<egui::Event>>,
     /// `ui.key` requests waiting for the framework's injected input to run.
     injected_acks: VecDeque<control::InjectedAck>,

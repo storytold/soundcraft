@@ -16,7 +16,7 @@ mod midi;
 mod playback;
 mod plugins;
 
-pub(crate) use audio::SignalWatch;
+pub(crate) use audio::{SignalWatch, Stall};
 pub(crate) use commands::shown_section_text;
 pub(crate) use midi::MidiPreview;
 #[cfg(test)]
@@ -60,6 +60,8 @@ impl SoundApp {
             punch_reached: false,
             recorder_failed: false,
             stop_note: Vec::new(),
+            lost_refusal: None,
+            stall: None,
             output_wait_said: false,
             audio_problem: None,
             presses_after_panels: Vec::new(),
