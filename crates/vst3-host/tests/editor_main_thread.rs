@@ -61,8 +61,14 @@ fn main() {
     assert_eq!(ed.value_from_text("13", "-6.0 dB"), None, "the plugin is gone");
     assert!(!ed.is_open());
     assert!(ed.open().is_err(), "the plugin is gone");
+    // Before the first frame: it goes where it is dropped, as in a program without a window.
     #[cfg(windows)]
-    a_plugin_that_goes_leaves_no_message_behind(&gain);
+    a_plugin_that_goes_leaves_no_message_behind(&gain, false);
+    a_plugin_dropped_here_waits_for_its_messages(&gain);
+    a_waiting_copy_makes_room_for_a_new_one(&gain);
+    stems_do_not_keep_every_copy(&gain);
+    #[cfg(windows)]
+    a_plugin_that_goes_leaves_no_message_behind(&gain, true);
     // Stays last: it shuts the host down, and no plugin starts after that.
     a_plugin_dropped_on_another_thread_goes_on_this_one(&gain);
     println!("editor_main_thread: ok");
@@ -70,9 +76,10 @@ fn main() {
 
 /// The fixture posts to a window its objects share, when it starts and when it stops. None of it may
 /// arrive for an object that is gone, also when the component or the controller fails to start.
+/// With `frames` a dropped plugin first waits two of them, and stops (and posts) only then.
 #[cfg(windows)]
 #[allow(unsafe_code)] // this thread's own message queue
-fn a_plugin_that_goes_leaves_no_message_behind(gain: &str) {
+fn a_plugin_that_goes_leaves_no_message_behind(gain: &str, frames: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
     for (mode, starts, posted) in [(1, true, 3), (3, true, 3), (2, false, 1)] {
         common::set_fixture_messages(mode);
@@ -80,6 +87,10 @@ fn a_plugin_that_goes_leaves_no_message_behind(gain: &str) {
         assert_eq!(p.is_ok(), starts, "mode {mode}");
         if let Ok(mut p) = p {
             soundcraft_dsp::Plugin::prepare(&mut p, 48_000.0, 64, 2);
+        }
+        if frames {
+            soundcraft_vst3_host::release_dropped();
+            soundcraft_vst3_host::release_dropped();
         }
         common::set_fixture_messages(0);
         // SAFETY: all zeros is a valid `MSG`, and `msg` is writable. Only this thread's messages are taken.
@@ -123,9 +134,66 @@ fn a_plugin_dropped_on_another_thread_goes_on_this_one(gain: &str) {
             soundcraft_vst3_host::shutdown();
         } else {
             soundcraft_vst3_host::release_dropped();
+            assert!(!end(common::take_fixture_calls()), "what it posted just before is delivered first");
+            soundcraft_vst3_host::release_dropped();
         }
         assert!(end(common::take_fixture_calls()), "stopped here, at exit: {at_exit}");
     }
+}
+
+/// A bounce makes, plays and drops its own copies within one frame. A plugin can post messages to a window of its own
+/// meanwhile, which are delivered between that frame and the next one: until then the copy must stay.
+fn a_plugin_dropped_here_waits_for_its_messages(gain: &str) {
+    use soundcraft_dsp::Plugin as _;
+    let ended = || common::take_fixture_calls().iter().any(|c| c == "setActive(false)");
+    let used = || {
+        let mut p = soundcraft_vst3_host::instantiate_plugin(gain).expect("instantiate");
+        p.prepare(48_000.0, 64, 2);
+        p.process(&mut [vec![0.5; 64], vec![0.5; 64]], 64);
+        let ed = p.editor().expect("editor handle");
+        common::take_fixture_calls();
+        drop(p);
+        ed
+    };
+    soundcraft_vst3_host::release_dropped();
+    let ed = used();
+    assert_eq!(ed.param("7"), None, "its handles find it gone at once");
+    assert!(!ended(), "dropped in the middle of a frame");
+    soundcraft_vst3_host::release_dropped();
+    assert!(!ended(), "still the same frame: no message was delivered yet");
+    soundcraft_vst3_host::release_dropped();
+    assert!(ended(), "the next frame");
+}
+
+/// Some plugins allow only one copy of themselves. The one a bounce just used still waits for its messages when the next
+/// is made: here it goes for the new one, and on another thread, which can't end it, the refusal isn't remembered.
+fn a_waiting_copy_makes_room_for_a_new_one(gain: &str) {
+    let make = || soundcraft_vst3_host::instantiate_plugin(gain).map_err(|e| e.to_string());
+    soundcraft_vst3_host::release_dropped();
+    common::set_fixture_one_copy(true);
+    drop(make().expect("the only copy"));
+    std::thread::scope(|s| s.spawn(|| assert!(make().is_err(), "one still waits, and can't be ended there")).join().expect("no panic"));
+    drop(make().expect("the waiting copy made room"));
+    soundcraft_vst3_host::release_dropped();
+    soundcraft_vst3_host::release_dropped();
+    common::set_fixture_one_copy(false);
+}
+
+/// Stems make every plugin again for each stem, all within one frame: the copies don't all pile up until it ends.
+fn stems_do_not_keep_every_copy(gain: &str) {
+    use soundcraft_dsp::Plugin as _;
+    let (mut made, mut ended) = (0, 0);
+    while ended == 0 && made < 2_000 {
+        let mut p = soundcraft_vst3_host::instantiate_plugin(gain).expect("instantiate");
+        p.prepare(48_000.0, 64, 2);
+        common::take_fixture_calls();
+        drop(p);
+        made += 1;
+        ended += common::take_fixture_calls().iter().filter(|c| *c == "setActive(false)").count();
+    }
+    assert!(ended > 0, "{made} copies wait in one frame");
+    soundcraft_vst3_host::release_dropped();
+    soundcraft_vst3_host::release_dropped();
 }
 
 /// The view's size is probed without a window, and a resize is negotiated with the view.

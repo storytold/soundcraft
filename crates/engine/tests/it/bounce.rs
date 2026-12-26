@@ -1476,6 +1476,33 @@ fn stems_name_the_missing_audio_of_a_muted_track_that_still_sends() {
     assert_eq!(r["missing_audio"], json!([{"audio": "Vox take", "track": "Vox"}]), "{r}");
 }
 
+/// Two such tracks into one return whose reverb has lost its sample: neither gets a stem, and the return is named once.
+#[test]
+fn stems_name_the_missing_sample_of_a_return_once_for_all_muted_tracks() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = with_missing_audio(dir.path(), &["Vox", "Bass"]);
+    let source = e.session().sources[0].id;
+    let s = e.session_mut();
+    let verb = soundcraft_model::Route::Bus(s.add_bus("Verb", soundcraft_model::ChannelFormat::Stereo));
+    for t in &mut s.tracks {
+        let mut send = soundcraft_model::SendSlot::new(verb.clone());
+        (send.pre_fader, send.level_db) = (true, 0.0);
+        t.mixer.mute = true;
+        t.mixer.sends[0] = Some(send);
+    }
+    let ret = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Stereo, Some("Verb"));
+    let mut reverb = soundcraft_model::Insert::new("ir_reverb");
+    reverb.sample = Some(source);
+    let mixer = &mut s.track_mut(ret).unwrap().mixer;
+    (mixer.input, mixer.inserts[0]) = (verb, Some(reverb));
+    let r = e.execute("file.bounce_stems", &json!({"dir": dir.path().join("stems")})).unwrap();
+    assert_eq!(r["files"], json!([]));
+    let named: Vec<&str> = r["missing_audio"].as_array().unwrap().iter().filter_map(|m| m["track"].as_str()).collect();
+    assert_eq!(named.iter().filter(|t| **t == "Verb").count(), 1, "{named:?}");
+    assert!(named.contains(&"Vox") && named.contains(&"Bass"), "{named:?}");
+}
+
 /// A session copied without its audio can miss hundreds of files: the sentence stays short, the list doesn't.
 #[test]
 fn a_bounce_without_many_files_lists_them_all_in_a_short_warning() {
@@ -1486,6 +1513,35 @@ fn a_bounce_without_many_files_lists_them_all_in_a_short_warning() {
     assert_eq!(r["missing_audio"].as_array().map(Vec::len), Some(40));
     let warning = r["warning"].as_str().unwrap();
     assert!(warning.contains("40 audio files") && warning.contains("Track 1") && !warning.contains("Track 40"), "{warning}");
+}
+
+/// Stems without both a file and a plugin name both. An aux with a missing sample is in two stems, and is named once.
+#[test]
+fn stems_name_the_missing_audio_and_the_plugins_that_dropped_out() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = with_missing_audio(dir.path(), &["Vox"]);
+    let vox = e.session().tracks[0].id;
+    let source = e.session().sources[0].id;
+    let loud = add_overflowing_track(&mut e, "Loud");
+    let s = e.session_mut();
+    let bus = s.add_bus("Verb", soundcraft_model::ChannelFormat::Stereo);
+    let aux = s.add_track(soundcraft_model::TrackKind::Aux, soundcraft_model::ChannelFormat::Stereo, Some("Verb"));
+    s.track_mut(aux).unwrap().mixer.input = soundcraft_model::Route::Bus(bus);
+    let mut reverb = soundcraft_model::Insert::new("ir_reverb");
+    reverb.sample = Some(source);
+    s.track_mut(aux).unwrap().mixer.inserts[0] = Some(reverb);
+    for t in [vox, loud] {
+        s.track_mut(t).unwrap().mixer.sends[0] = Some(soundcraft_model::SendSlot::new(soundcraft_model::Route::Bus(bus)));
+    }
+
+    let r = e.execute("file.bounce_stems", &json!({"dir": dir.path().join("stems")})).unwrap();
+    assert_eq!(r["files"].as_array().map(Vec::len), Some(2));
+    assert_eq!(r["missing_audio"], json!([{"audio": "Vox take", "track": "Vox"}, {"audio": "Vox take", "track": "Verb"}]));
+    let file = format!("{} - Loud.wav", e.session().name);
+    assert_eq!(r["failed_plugins"], json!([{"plugin": "Gain", "track": "Loud", "files": [file]}]));
+    let warning = r["warning"].as_str().unwrap();
+    assert!(warning.contains("Vox take on Vox, Vox take on Verb") && warning.contains("Gain on Loud"), "{warning}");
 }
 
 /// Track Bounce and Commit would put the original away behind a silent track: they refuse, by the clip's name.

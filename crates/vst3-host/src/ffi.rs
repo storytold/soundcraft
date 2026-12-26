@@ -50,7 +50,8 @@ pub(crate) use host::HostContext;
 #[cfg(test)]
 use instance::apply_transport;
 pub(crate) use instance::{
-    Hosted, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam, release_dropped, split_state,
+    Hosted, Instance, PARAM_AUTOMATABLE, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, ProcessInput, RawParam, Release, any_waiting, release_dropped,
+    release_waiting, split_state,
 };
 pub(crate) use module::{Bundle, exit_modules, hex};
 use process::QUEUE_POINTS;

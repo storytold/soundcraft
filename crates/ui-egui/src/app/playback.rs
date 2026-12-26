@@ -3604,6 +3604,21 @@ mod tests {
         assert!(!app.engine.transport.recording && app.take_plan.is_none(), "Return to Zero ends the pass");
     }
 
+    /// Stems asked for over the control channel during a punch tail (not through `run`) hold the punch.
+    #[test]
+    fn stems_asked_for_during_a_punch_tail_place_the_take_first() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-stems-in-tail-{}", std::process::id()));
+        let mut app = app_punching(-480);
+        app.engine.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, Some("Vox"));
+        app.stop_play();
+        assert!(app.take_tail.is_some());
+        let (reply, _answer) = std::sync::mpsc::channel();
+        crate::bounce::start_stems(&mut app, &json!({"dir": dir.to_string_lossy()}), reply).unwrap();
+        (app.bounce, app.stems) = (None, None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(app.take_tail.is_none() && app.take_plan.is_none(), "finished before the stems started");
+    }
+
     /// Bounce Mix started from its dialog during a punch tail (not through `run`) bounces the punch
     /// too: the take is placed first.
     #[test]

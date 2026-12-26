@@ -527,7 +527,13 @@ impl EditorLink {
         self.lock().conn.take()
     }
 
-    /// The instance was dropped on another thread. Whether it must wait for the UI thread to be
+    /// Whether the editor has a view or a window now.
+    pub(super) fn has_window(&self) -> bool {
+        let g = self.lock();
+        g.view.is_some() || g.window.is_some()
+    }
+
+    /// The instance was dropped, and may have to wait. Whether it must wait for the UI thread to be
     /// terminated: it was made there, or has its editor there. If so, its handles find it gone from
     /// now on.
     pub(super) fn leave_for_main(&self, made_on_ui: bool) -> bool {
