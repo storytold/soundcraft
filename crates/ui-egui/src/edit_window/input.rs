@@ -575,8 +575,8 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     let fade_corner = fade_corner_at(&inp, &hits);
     // A Smart-tool trim edge keeps its press too, so neither a drag nor a Ctrl/Cmd-click there edits the gain line.
     let trim_edge = inp.tool == Tool::Smart && hits.hit.as_ref().is_some_and(|c| near_edge(&inp, c).is_some());
-    // Command adds a breakpoint there instead.
-    let trim = trim_automation_at(&inp, &hits).filter(|_| !mods.command);
+    // Command adds a breakpoint there instead, and a clip's fades take the drag first.
+    let trim = trim_automation_at(&inp, &hits).filter(|_| !mods.command && fade_corner.is_none() && hits.curve_handle.is_none());
     let gain_blocked = fade_corner.is_some() || trim_edge || gain_icon_at(origin).is_some();
     let gain = gain_hit_at(&inp, &hits, gain_blocked, command_click);
     let eff = if gain.is_some() { Tool::Grabber } else { effective_tool(&inp, &hits) };

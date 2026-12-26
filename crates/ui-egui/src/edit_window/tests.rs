@@ -9807,11 +9807,56 @@ fn the_smart_tool_trims_automation_from_the_top_of_its_lane() {
             let want = value + if moves { up } else { 0.0 };
             assert!((after.value_at(*at, 0.0) - want).abs() < 0.01, "part {part}, at {at}: {} not {want}", after.value_at(*at, 0.0));
         }
+        if part {
+            // Between the breakpoints too: the rest of the line stays, right up to the edges.
+            let old = s.track(kick).unwrap().lane(&AutoParam::Volume).unwrap();
+            let end = before.last().unwrap().0;
+            for at in (0..selection.start).chain(selection.end + 1..end).step_by(997).chain([selection.start - 1, selection.end + 1]) {
+                assert!((after.value_at(at, 0.0) - old.value_at(at, 0.0)).abs() < 0.01, "at {at}, outside the selection");
+            }
+            for at in [selection.start - 1, selection.start, selection.end, selection.end + 1] {
+                assert!(after.points.iter().any(|p| p.at == at), "a breakpoint at {at}");
+            }
+        }
         assert_eq!(after.points.len(), before.len() + if part { 4 } else { 0 });
         assert_eq!(h.state().engine.undo_history().len(), undo + 1);
         assert!(h.state_mut().engine.undo());
         assert_eq!(volume_points(&h, kick), before);
     }
+}
+
+/// A clip's fade handle at the top of the lane keeps its drag, and the pointer says so.
+#[test]
+fn a_fade_handle_over_an_automation_lane_goes_before_the_trim() {
+    let (mut h, kick, _) = pencil_over_breakpoints();
+    h.state_mut().engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+    let tl = timeline(&h);
+    let s = h.state().engine.session_arc();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let lane = lane_rect(&s, s.track(kick).unwrap(), row(&h, i), tl);
+    let (mut fades, mut trims) = (0, 0);
+    let steps = h.state().engine.undo_history().len();
+    for x in (0..tl.width() as i32).step_by(5) {
+        let at = pos2(tl.min.x + x as f32, lane.min.y + 6.0);
+        h.hover_at(at);
+        h.step();
+        let trim = h.output().platform_output.cursor_icon == egui::CursorIcon::ResizeVertical;
+        h.drag_at(at);
+        h.hover_at(at + vec2(12.0, 3.0));
+        h.run_steps(2);
+        let trimming = matches!(h.state().gesture, Some(crate::Gesture::TrimAutomation { .. }));
+        assert_eq!(trim, trimming, "at {x}: {:?}", h.state().gesture);
+        fades += i32::from(matches!(h.state().gesture, Some(crate::Gesture::Fade { .. })));
+        trims += i32::from(trimming);
+        h.key_press(egui::Key::Escape);
+        h.drop_at(at);
+        h.run_steps(2);
+        h.state_mut().gesture = None;
+        while h.state().engine.undo_history().len() > steps {
+            assert!(h.state_mut().engine.undo());
+        }
+    }
+    assert!(fades > 0 && trims > 0, "{fades} fades, {trims} trims");
 }
 
 /// A click there still places the insertion point, and Escape drops a trim.
