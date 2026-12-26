@@ -150,8 +150,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     // reads the file again on its worker.
                     crate::OfferedMovie::Stale => Err(crate::EngineError::Io(format!("{path}: the file changed while it was being imported"))),
                     crate::OfferedMovie::None => {
-                        let bytes = crate::io::read_file(&path)?;
-                        crate::io::import_video_bytes(e, &path, bytes, at)
+                        // As in `decode_for`: a session never saved has no folder here to convert a long soundtrack into.
+                        let large = crate::io::LargeImport::for_session(e, None);
+                        let movie = crate::io::prepare_movie(&path, e.session().sample_rate.hz(), large.as_ref())?;
+                        crate::io::place_movie(e, &path, movie, at)
                     }
                 }
             }
@@ -994,7 +996,7 @@ fn write_score(e: &mut Engine, p: &Value, id: &str, svg: bool) -> Result<Value> 
             path.to_string()
         }
         None => {
-            let name = format!("{}.{ext}", crate::io::sanitize_name(&setup.title));
+            let name = crate::io::with_ending(&crate::io::sanitize_name(&setup.title), &format!(".{ext}"));
             // The browser has no folders: `write_file` hands the file over by its name there.
             if cfg!(target_arch = "wasm32") { name } else { std::env::temp_dir().join(name).to_string_lossy().to_string() }
         }
