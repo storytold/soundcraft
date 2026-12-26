@@ -545,6 +545,7 @@ impl SoundApp {
                 if id == "view.zoom_toggle_cancel" && v["canceled"] == true {
                     self.edit_layout.forget_zoom_back();
                 }
+                self.answer_direct_monitoring(id, &mut v);
                 if id == "file.import_midi" && v["tempo_map_changed"] == true {
                     // #1702: say so when the file's tempo or meter replaced the session's, on the status
                     // line and through its live region, so a screen reader hears it too.
