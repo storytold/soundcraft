@@ -619,7 +619,19 @@ impl Autosave {
                 .map_err(|err| io_error(dir, err.into()))
         };
         let guard = open(".", OFlags::RDONLY | OFlags::DIRECTORY)?;
-        guard.try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
+        // A scanner may have opened the previous lock just before it was
+        // unlinked. Give its shared directory probe time to finish. Never wait
+        // indefinitely for a foreign guard or retry a contested session lock.
+        let start = Instant::now();
+        loop {
+            match guard.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < Duration::from_millis(100) => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(err) => return Err(EngineError::Io(format!("{}: {err}", dir.display()))),
+            }
+        }
         let file = open(LOCK, OFlags::CREATE | OFlags::EXCL | OFlags::RDWR)?;
         file.try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
         #[cfg(target_os = "macos")]
