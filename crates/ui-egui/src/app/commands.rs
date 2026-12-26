@@ -360,7 +360,11 @@ impl SoundApp {
 
     /// Run a command; errors go to the status line, and screen readers hear them. Returns the result.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        self.run_following(id, params, true)
+        let result = self.run_following(id, params, true);
+        if result.is_ok() && matches!(id, "media.relink" | "edit.undo" | "edit.redo") {
+            self.audio_health_report = None;
+        }
+        result
     }
 
     /// Run one of the MIDI Editor's own note edits. The editor knows what its edit did to the
@@ -555,9 +559,6 @@ impl SoundApp {
                     self.edit_layout.forget_zoom_back();
                 }
                 self.answer_direct_monitoring(id, &mut v);
-                if id == "media.relink" {
-                    self.audio_health_report = None;
-                }
                 if id == "file.import_midi" && v["tempo_map_changed"] == true {
                     // #1702: say so when the file's tempo or meter replaced the session's, on the status
                     // line and through its live region, so a screen reader hears it too.
@@ -565,7 +566,6 @@ impl SoundApp {
                 }
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
-                    self.audio_health_report = None;
                     // Undo and Redo roll the id counter back too: a track made afterwards can take the id of one that went
                     // while a window not on screen still had a scroll request for it.
                     let s = self.engine.session();

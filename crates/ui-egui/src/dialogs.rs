@@ -1473,41 +1473,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             }
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             match &mut d {
-                Dialog::RelinkAudio { source, name, path, confirmed, error } => {
-                    ui.label(name.as_str());
-                    ui.label(crate::localization::text("Keep the selected file available. Matching missing references will share this link."));
-                    ui.horizontal(|ui| {
-                        let field = egui::TextEdit::singleline(path).desired_width(320.0).hint_text(crate::localization::text("Audio file"));
-                        if ui.add(field).changed() {
-                            *confirmed = false;
-                            error.clear();
-                        }
-                        if let Some(pick) = &app.services.pick_open
-                            && ui.button(crate::localization::text("Browse…")).clicked()
-                            && let Some(selected) = pick("media.relink", &[])
-                        {
-                            *confirmed = false;
-                            match selected.into_os_string().into_string() {
-                                Ok(file) => {
-                                    *path = file;
-                                    error.clear();
-                                }
-                                Err(_) => {
-                                    path.clear();
-                                    *error = crate::localization::text("The selected path is not valid Unicode.").to_string();
-                                }
-                            }
-                        }
-                    });
-                    ui.checkbox(confirmed, crate::localization::text("I have checked that this is the original audio"));
-                    if !error.is_empty() {
-                        ui.colored_label(Tokens::current().rec, error.as_str());
-                    }
-                    let ready = *confirmed && !path.trim().is_empty();
-                    if dialog_buttons(ui, "Relink Audio", enter, ready, false, true) {
-                        action = Some(("media.relink".into(), json!({"source": source.0, "path": path, "allow_unverified": true})));
-                    }
-                }
+                form @ Dialog::RelinkAudio { .. } => action = relink_form(form, ui, &app.services, enter),
                 Dialog::NewTracks(tracks) => {
                     if let Some(params) = tracks.show(ui, enter) {
                         action = Some(("track.new".into(), params));
@@ -1917,6 +1883,43 @@ fn run_after_save(app: &mut SoundApp) {
             app.ui.status = crate::localization::error_text(&e);
         }
     }
+}
+
+fn relink_form(form: &mut Dialog, ui: &mut egui::Ui, services: &crate::Services, enter: bool) -> Option<(String, Value)> {
+    let Dialog::RelinkAudio { source, name, path, confirmed, error } = form else { return None };
+    ui.label(name.as_str());
+    ui.label(crate::localization::text("Keep the selected file available. Matching missing references will share this link."));
+    ui.horizontal(|ui| {
+        let field = egui::TextEdit::singleline(path).desired_width(320.0).hint_text(crate::localization::text("Audio file"));
+        if ui.add(field).changed() {
+            *confirmed = false;
+            error.clear();
+        }
+        if let Some(pick) = &services.pick_open
+            && ui.button(crate::localization::text("Browse…")).clicked()
+            && let Some(selected) = pick("media.relink", &[])
+        {
+            *confirmed = false;
+            match selected.into_os_string().into_string() {
+                Ok(file) => {
+                    *path = file;
+                    error.clear();
+                }
+                Err(_) => {
+                    path.clear();
+                    *error = crate::localization::text("The selected path is not valid Unicode.").to_string();
+                }
+            }
+        }
+    });
+    ui.checkbox(confirmed, crate::localization::text("I have checked that this is the original audio"));
+    if !error.is_empty() {
+        ui.colored_label(Tokens::current().rec, error.as_str());
+    }
+    let ready = *confirmed && !path.trim().is_empty();
+
+    dialog_buttons(ui, "Relink Audio", enter, ready, false, true)
+        .then(|| ("media.relink".into(), json!({"source": source.0, "path": path, "allow_unverified": true})))
 }
 
 /// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open.
