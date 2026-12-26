@@ -1656,13 +1656,11 @@ fn note_keys_held(app: &SoundApp, ui: &Ui) -> bool {
         || crate::framework::modal_open(ui.ctx())
 }
 
-/// A note pressed in the roll sounds, at its velocity, until the button goes up, or the pointer
-/// drags it: it would then go on sounding a pitch the drag is leaving. A dragged note stays silent
-/// until a new press, also when the pointer comes back, and so does one deleted or changed
-/// meanwhile. egui calls a press a drag after a while even if the pointer stays still, so a drag
-/// here is one that moved.
+/// A note pressed in the roll sounds, at its velocity, until the button goes up. Dragged up or down,
+/// it sounds each new pitch it reaches. One deleted or changed meanwhile stays silent until a new
+/// press.
 fn note_sound(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, track: TrackId, resp: &egui::Response) {
-    let (went_down, origin, at) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.press_origin(), i.pointer.latest_pos()));
+    let (went_down, origin) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.press_origin()));
     if went_down {
         app.midi.pressed = None;
         if resp.is_pointer_button_down_on()
@@ -1679,14 +1677,13 @@ fn note_sound(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, track: TrackId, resp: &
         return;
     }
     let Some(n) = app.midi.pressed else { return };
-    let reach = ui.ctx().options(|o| o.input_options.max_click_dist);
-    let moved = origin.zip(at).is_none_or(|(from, to)| from.distance(to) > reach)
-        || app.midi.drag.as_ref().is_some_and(|d| d.dx_ticks != 0 || d.dy_semi != 0);
-    if moved || !resp.is_pointer_button_down_on() || !g.sequence.notes.contains(&n) {
+    if !resp.is_pointer_button_down_on() || !g.sequence.notes.contains(&n) {
         app.midi.pressed = None;
-    } else {
-        audition::keep(app, track, n.pitch);
+        return;
     }
+    // Where the drag would put the note now; a trim leaves its pitch as it is.
+    let up = app.midi.drag.as_ref().filter(|d| d.trim.is_none()).map_or(0, |d| d.dy_semi);
+    audition::follow(app, track, (i64::from(n.pitch) + up).clamp(0, 127) as u8, n.velocity);
 }
 
 /// End an Erase drag whose marked notes can no longer be trusted because the clip changed under
@@ -3101,22 +3098,33 @@ mod tests {
     }
 
     #[test]
-    fn dragging_a_held_note_ends_its_sound_and_moves_it() {
+    fn a_dragged_note_sounds_each_pitch_it_reaches_once() {
         let mut rig = NoteRig::new();
         let before = rig.notes()[0];
+        let up = |rows: f32| rig.at - vec2(0.0, ROW_H * rows);
+        let (third, fourth) = (up(3.0), up(4.0));
         rig.down();
-        assert!(rig.sounding());
-        let away = rig.at - vec2(0.0, ROW_H * 3.0);
-        rig.frame(vec![egui::Event::PointerMoved(away)]);
-        assert_eq!((rig.sounding(), rig.sent()), (false, (1, 1)), "a drag ends the sound");
-        // Back where it began, the button still down: silent until a new press.
-        rig.frame(vec![egui::Event::PointerMoved(rig.at)]);
+        rig.frame(vec![egui::Event::PointerMoved(third)]);
+        assert_eq!(rig.app.midi.audition.sounding(rig.track), Some(before.pitch + 3));
         rig.wait(1.0);
-        assert_eq!((rig.sounding(), rig.sent()), (false, (1, 1)));
-        rig.frame(vec![egui::Event::PointerMoved(away)]);
-        rig.up(away);
-        assert_eq!(rig.notes()[0].pitch, before.pitch + 3, "the drag still moves the note");
-        assert_eq!(rig.sent(), (1, 1), "and its end sounds nothing");
+        assert_eq!(rig.sent(), (2, 1), "held there, it is not struck again");
+        rig.frame(vec![egui::Event::PointerMoved(fourth)]);
+        assert_eq!(rig.app.midi.audition.sounding(rig.track), Some(before.pitch + 4));
+        rig.up(fourth);
+        assert_eq!((rig.sounding(), rig.sent()), (false, (3, 3)), "the button going up ends it");
+        assert_eq!(rig.notes()[0].pitch, before.pitch + 4, "the drag still moves the note");
+    }
+
+    #[test]
+    fn a_dragged_note_stays_silent_after_stop_cut_it() {
+        let mut rig = NoteRig::new();
+        let third = rig.at - vec2(0.0, ROW_H * 3.0);
+        rig.down();
+        rig.app.run("transport.stop", json!({})).unwrap();
+        rig.frame(vec![]);
+        rig.frame(vec![egui::Event::PointerMoved(third)]);
+        rig.wait(1.0);
+        assert_eq!((rig.sounding(), rig.sent().0), (false, 1));
     }
 
     #[test]

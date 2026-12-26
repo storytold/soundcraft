@@ -1,10 +1,10 @@
 //! Hearing a note from the MIDI Editor: a piano key or a fret pressed with the pointer sounds on
 //! the track's instrument until the button goes up or the pointer leaves it, and a note pressed in
-//! the roll until the button goes up or a drag begins; one played from the keyboard (Enter) sounds
+//! the roll until the button goes up, at each new pitch a drag takes it to; one played from the keyboard (Enter) sounds
 //! for [`TAP_SECS`]. Everything goes through `midi.audition`, as an agent's note would.
 //!
 //! Every note sounded is released. A pointer-held note has to be claimed again by its widget on
-//! every UI pass ([`hold`], [`keep`]); [`settle`], at the end of each pass, releases one nobody claimed, so
+//! every UI pass ([`hold`], [`follow`]); [`settle`], at the end of each pass, releases one nobody claimed, so
 //! the note also ends when its widget is no longer drawn: another view, another clip or track, the
 //! editor closed. The window losing focus ends whatever sounds; a key still held then stays silent
 //! until it is pressed again. Sounding a note releases the one
@@ -61,17 +61,19 @@ pub(super) fn hold(app: &mut SoundApp, track: TrackId, pitch: u8) {
     sound(app, track, pitch, 100, None);
 }
 
-/// The pointer went down on a note in the roll: it sounds until no pass keeps it ([`keep`]).
+/// The pointer went down on a note in the roll: it sounds until no pass claims it ([`follow`]).
 pub(super) fn press(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8) {
     sound(app, track, pitch, velocity, None);
 }
 
-/// The pointer still holds the note it pressed ([`press`]). It is never struck again here: one that
-/// ended meanwhile, or could not sound, waits for a new press.
-pub(super) fn keep(app: &mut SoundApp, track: TrackId, pitch: u8) {
+/// The pointer still holds the note it pressed ([`press`]), now at `pitch`: a new pitch sounds once.
+/// A note that ended meanwhile, or could not sound, waits for a new press.
+pub(super) fn follow(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8) {
     let pass = app.midi.audition.pass;
-    if let Some(h) = app.midi.audition.held.as_mut().filter(|h| h.track == track && h.pitch == pitch && h.until.is_none()) {
-        h.claimed = pass;
+    let Some(h) = app.midi.audition.held.as_mut().filter(|h| h.track == track && h.until.is_none()) else { return };
+    h.claimed = pass;
+    if h.pitch != pitch && !h.cut {
+        press(app, track, pitch, velocity);
     }
 }
 
