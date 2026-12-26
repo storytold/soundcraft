@@ -94,3 +94,17 @@ fn a_scroll_bar_in_a_narrow_window_does_not_cover_the_controls() {
         }
     }
 }
+
+/// Input Quantize comes into the toolbar as soon as there is room for it, and never makes it scroll.
+#[test]
+fn input_quantize_shows_from_the_first_width_that_has_room_for_it() {
+    let without = paint(1200.0).groups.len();
+    let (mut narrow, mut wide) = (1200.0_f32, 2000.0_f32);
+    assert_eq!(paint(wide).groups.len(), without + 1, "a wide window shows it");
+    while wide - narrow > 1.0 {
+        let middle = ((narrow + wide) / 2.0).floor();
+        if paint(middle).groups.len() > without { wide = middle } else { narrow = middle }
+    }
+    let p = paint(wide);
+    assert!(p.bars.is_empty(), "scroll bar at {wide} pt, where it first shows: {:?}", p.bars);
+}

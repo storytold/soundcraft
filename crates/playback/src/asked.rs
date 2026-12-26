@@ -83,6 +83,8 @@ mod tests {
                 meters: Mutex::default(),
                 output_latency: latency::ReportedLatency::default(),
                 audition: Default::default(),
+                heard: Default::default(),
+                preview: Default::default(),
             });
             let (tx, sent) = channel();
             let (to_callback, rx) = channel();
