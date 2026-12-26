@@ -229,7 +229,8 @@ mod tests {
 
         let staggered = soundcraft_video::synth::h264_mkv(0, Some(20_000_000)).unwrap();
         let mut audio_only = Engine::default();
-        let result = crate::io::import_video_bytes(&mut audio_only, &path.to_string_lossy(), staggered, at).unwrap();
+        std::fs::write(&path, staggered).unwrap();
+        let result = audio_only.execute("file.import_video", &json!({"path": path.to_string_lossy(), "at": at})).unwrap();
         assert!(result["audio"].is_object() && result["video"].is_null(), "{result}");
         assert!(result["video_error"].as_str().is_some_and(|error| error.contains("start together")), "{result}");
         assert!(audio_only.session().videos.is_empty());
@@ -299,7 +300,7 @@ mod tests {
         let path = movie.to_string_lossy().into_owned();
         let mut e = Engine::default();
         let rate = e.session().sample_rate.hz();
-        let prepared = crate::io::prepare_movie(&path, rate).unwrap();
+        let prepared = crate::io::prepare_movie(&path, rate, None).unwrap();
         assert!(!prepared.is_empty());
         // What is on disk now is no movie, at the length and time of the one that was read: only the offer can
         // import a picture.
@@ -342,41 +343,117 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Issue #2237: a file with a movie's name and only sound in it says so when that sound is too long to hold in
-    /// memory, and importing it as audio converts it. A movie with a picture doesn't, and neither does a file that was
-    /// written since.
-    #[test]
-    fn a_movie_file_with_only_long_sound_is_told_apart_and_converts_as_audio() {
-        let dir = tempfile::tempdir().unwrap();
+    /// A movie with a second of stereo sound, and the same file with its picture track marked as something else, so
+    /// that only the sound is left.
+    fn movie_and_talk(dir: &std::path::Path) -> (String, String) {
         let sound: Vec<[i16; 2]> = (0..48_000).map(|i| [(i % 1_000) as i16; 2]).collect();
         let movie = soundcraft_video::synth::h264_mp4_with_sound(3, 3, &sound).unwrap();
-        // The same file with its picture track marked as something else: only the sound is left.
-        let mut sound_only = movie.clone();
-        let picture = sound_only.windows(4).position(|w| w == b"vide").unwrap();
-        sound_only[picture..picture + 4].copy_from_slice(b"meta");
+        let mut talk = movie.clone();
+        let picture = talk.windows(4).position(|w| w == b"vide").unwrap();
+        talk[picture..picture + 4].copy_from_slice(b"meta");
         let file = |name: &str, bytes: &[u8]| {
-            let path = dir.path().join(name);
+            let path = dir.join(name);
             std::fs::write(&path, bytes).unwrap();
-            path
+            path.to_string_lossy().into_owned()
         };
-        let (movie, talk) = (file("movie.mp4", &movie), file("talk.mp4", &sound_only));
-        let prepare = |path: &std::path::Path| crate::io::prepare_movie(path.to_str().unwrap(), 48_000).unwrap();
+        (file("movie.mp4", &movie), file("talk.mp4", &talk))
+    }
 
-        let short = prepare(&talk);
-        assert!(short.picture.is_err() && short.audio.is_ok(), "sound that fits comes with the movie import");
-        assert_eq!(short.only_long_sound(&talk), None);
+    /// A soundtrack too long to hold in memory comes in with its movie, converted to a file of the session that it
+    /// plays from; so does such sound in a file without a picture. What it plays is what a short soundtrack gives.
+    #[test]
+    fn a_long_soundtrack_is_converted_to_a_file_of_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (movie, talk) = movie_and_talk(dir.path());
+        let mut e = Engine::default();
+        let saved = dir.path().join("song.scraft");
+        e.execute("session.save_as", &json!({"path": saved.to_string_lossy()})).unwrap();
+        let short = e.execute("file.import_video", &json!({"path": movie})).unwrap();
+        let held = e.session().pool.get(e.session().sources[0].id).unwrap().buffer.channels.clone();
+        assert_eq!(held[0].len(), 48_000);
 
         let _limit = crate::io::ImportLimit::set(10_000);
-        assert_eq!(prepare(&movie).only_long_sound(&movie), None, "the picture still comes in");
-        let long = prepare(&talk);
-        assert!(long.is_empty() && long.only_long_sound(&talk).is_some());
-        let large =
-            crate::io::LargeImport { dir: dir.path().join("Audio Files"), owner_only: false, cancel: Default::default(), named: Default::default() };
-        let converted = crate::io::decode_import_into(talk.to_str().unwrap(), 48_000, Some(&large)).unwrap();
-        assert_eq!(converted.frames(), 48_000);
+        for (path, picture) in [(&movie, true), (&talk, false)] {
+            let r = e.execute("file.import_video", &json!({"path": path, "at": 4_800})).unwrap();
+            assert_eq!(r["video"].is_object(), picture, "{r}");
+            assert_eq!((&r["audio"]["frames"], &r["audio"]["channels"]), (&short["audio"]["frames"], &short["audio"]["channels"]), "{r}");
+            let src = e.session().sources.last().unwrap();
+            let file = std::path::PathBuf::from(&src.path);
+            assert_eq!(file.parent(), Some(dir.path().join("Audio Files").as_path()), "{}", src.path);
+            assert!(!src.unsaved, "it is the session's file already");
+            let (_, converted) = craft_audio::decode(&std::fs::read(&file).unwrap(), Some("wav")).unwrap();
+            assert_eq!(converted.channels, held);
+        }
+        let videos = e.session().videos.len();
+        assert_eq!(videos, 2, "the sound of the last one has no picture");
+    }
 
-        std::fs::write(&talk, b"another file by now").unwrap();
-        assert_eq!(long.only_long_sound(&talk), None);
+    /// Without a folder to convert into, only a soundtrack that is too long is left out, with the reason.
+    #[test]
+    fn a_long_soundtrack_without_a_folder_leaves_the_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let (movie, talk) = movie_and_talk(dir.path());
+        let _limit = crate::io::ImportLimit::set(10_000);
+        let mut e = Engine::default();
+        let r = e.execute("file.import_video", &json!({"path": movie})).unwrap();
+        assert!(r["video"].is_object() && r["audio"].is_null(), "{r}");
+        assert!(r["audio_error"].as_str().is_some_and(|why| why.contains("too large")), "{r}");
+        assert!(e.execute("file.import_video", &json!({"path": talk})).is_err());
+        let why =
+            |path: &str| crate::io::prepare_movie(path, 48_000, None).unwrap().without_a_folder("the disk is full").audio.unwrap_err().to_string();
+        assert!(why(&movie).contains("the disk is full"));
+        let silent = dir.path().join("silent.mp4");
+        std::fs::write(&silent, soundcraft_video::synth::h264_mp4(3, 3).unwrap()).unwrap();
+        assert!(!why(&silent.to_string_lossy()).contains("the disk is full"), "it has no soundtrack to convert");
+    }
+
+    /// Linux counts the bytes that each thread reads.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_silent_movie_is_not_read_whole() {
+        const EXTRA: u32 = 4 << 20;
+        let read_so_far = || -> u64 {
+            let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+            io.lines().find_map(|line| line.strip_prefix("rchar: ")).unwrap().parse().unwrap()
+        };
+        // The same silent movie, followed by data that belongs to neither picture nor sound.
+        let mut bytes = soundcraft_video::synth::h264_mp4(3, 3).unwrap();
+        bytes.extend((EXTRA + 8).to_be_bytes());
+        bytes.extend(b"free");
+        bytes.resize(bytes.len() + EXTRA as usize, 0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("silent.mp4");
+        std::fs::write(&path, bytes).unwrap();
+
+        let before = read_so_far();
+        let movie = crate::io::prepare_movie(&path.to_string_lossy(), 48_000, None).unwrap();
+        let read = read_so_far() - before;
+        assert!(movie.picture.is_ok() && movie.audio.is_err());
+        assert!(read < u64::from(EXTRA), "{read} bytes were read to find no soundtrack");
+    }
+
+    /// A movie that is not placed, or whose import is cancelled, leaves no converted file behind.
+    #[test]
+    fn a_movie_that_is_not_placed_leaves_no_converted_soundtrack() {
+        let dir = tempfile::tempdir().unwrap();
+        let (movie, _) = movie_and_talk(dir.path());
+        let _limit = crate::io::ImportLimit::set(10_000);
+        let audio = dir.path().join("Audio Files");
+        let large = crate::io::LargeImport { dir: audio.clone(), owner_only: false, cancel: Default::default(), named: Default::default() };
+        let files = || std::fs::read_dir(&audio).map_or(0, |d| d.flatten().count());
+        let prepared = crate::io::prepare_movie(&movie, 48_000, Some(&large)).unwrap();
+        assert_eq!(files(), 1);
+        let mut e = Engine::default();
+        std::fs::write(&movie, b"another file by now").unwrap();
+        e.offer_movie(prepared);
+        assert!(e.execute("file.import_video", &json!({"path": movie})).is_err());
+        e.drop_offered_imports();
+        assert_eq!(files(), 0);
+
+        let (movie, _) = movie_and_talk(dir.path());
+        large.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(crate::io::prepare_movie(&movie, 48_000, Some(&large)).is_err());
+        assert_eq!(files(), 0);
     }
 
     /// The path the import queue asks with may name another file by the time the command runs (a link pointed
@@ -395,7 +472,7 @@ mod tests {
         let (read, named_now) = (movie("read.mp4", 30), movie("named-now.mp4", 60));
         let mut e = Engine::default();
         let rate = e.session().sample_rate.hz();
-        e.offer_movie(crate::io::prepare_movie(&read, rate).unwrap());
+        e.offer_movie(crate::io::prepare_movie(&read, rate, None).unwrap());
         let err = e.execute("file.import_video", &json!({"path": named_now})).unwrap_err().to_string();
         assert!(err.contains("changed while it was being imported"), "{err}");
         assert!(e.session().videos.is_empty() && e.session().tracks.is_empty(), "the other movie was read in the command");
