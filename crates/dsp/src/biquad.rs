@@ -125,6 +125,9 @@ pub struct Biquad {
     z2: f32,
 }
 
+/// 400 dB below full scale: what a filter holds below this is no sound any more.
+pub(crate) const AT_REST: f32 = 1.0e-20;
+
 impl Biquad {
     pub fn new(coeffs: Coeffs) -> Self {
         Self { coeffs, z1: 0.0, z2: 0.0 }
@@ -162,7 +165,7 @@ impl Biquad {
     /// Whether the filter has rung out, to 400 dB below full scale. Not a test for zero: rounding keeps a
     /// narrow filter going around 1e-24 for good.
     pub(crate) fn at_rest(&self) -> bool {
-        self.is_below(1.0e-20)
+        self.is_below(AT_REST)
     }
 
     /// Whether what is left in the filter is smaller than `level`.

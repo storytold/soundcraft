@@ -786,6 +786,30 @@ mod tests {
         rests_like_the_full_render(DeEsser::new, DeEsser::render, DeEsser::at_rest);
     }
 
+    /// A call without samples before the first sound is no silence to rest on: Listen, turned on in the silence after it,
+    /// fades in as it does without resting.
+    #[test]
+    fn a_de_esser_called_without_samples_still_fades_listen_in() {
+        let (mut rests, mut full) = (DeEsser::new(), DeEsser::new());
+        for p in [&mut rests, &mut full] {
+            p.prepare(48_000.0, 256, 1);
+        }
+        rests.process(&mut [vec![0.0; 256]], 0);
+        full.render(&mut [vec![0.0; 256]], 0);
+        for block in 0..8 {
+            if block == 4 {
+                rests.set_param("listen", 1.0);
+                full.set_param("listen", 1.0);
+            }
+            let sound = |n: usize| if block < 5 { 0.0 } else { ((block * 256 + n) as f32 * 0.9).sin() * 0.5 };
+            let mut a = [(0..256).map(sound).collect::<Vec<f32>>()];
+            let mut b = a.clone();
+            rests.process(&mut a, 256);
+            full.render(&mut b, 256);
+            assert_eq!(a, b, "block {block}");
+        }
+    }
+
     /// The window minimum as first written: the last `la` requests in a ring, scanned whole.
     #[test]
     fn window_min_matches_a_scan_of_the_last_requests() {

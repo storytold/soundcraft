@@ -50,9 +50,10 @@ pub(crate) fn wrote_nothing(ring: &[f32], pos: usize, n: usize) -> bool {
 }
 
 /// Whether the first `channels` buffers hold nothing but zeros in their first `frames` samples. Stops at the
-/// first sound, so it costs next to nothing while a track plays.
+/// first sound, so it costs next to nothing while a track plays. A call without a channel or a sample tells nothing, so it
+/// is not silence: a plugin that counts how long it has been quiet would count time that never passed.
 pub(crate) fn is_silent(io: &[Vec<f32>], frames: usize, channels: usize) -> bool {
-    io.iter().take(channels).all(|c| c.iter().take(frames).all(|x| *x == 0.0))
+    channels.min(io.len()) > 0 && frames_in(io, frames, channels) > 0 && io.iter().take(channels).all(|c| c.iter().take(frames).all(|x| *x == 0.0))
 }
 
 /// Number of frames a plugin may safely touch.

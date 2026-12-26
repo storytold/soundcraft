@@ -47,9 +47,19 @@ fn compare<P: Plugin>(new: fn() -> P, render: Render<P>, at_rest: fn(&P) -> bool
             let sample = |c: usize, n: usize| if loud { ((block * BLOCK + n) as f32 * (0.031 + 0.2 * c as f32)).sin() * 0.8 } else { 0.0 };
             let mut a: Vec<Vec<f32>> = (0..2).map(|c| (0..BLOCK).map(|n| sample(c, n)).collect()).collect();
             let mut b = a.clone();
+            // Calls that play nothing, as a sound ends: no time passes for what still rings.
+            if block % 2000 == 200 {
+                for _ in 0..400 {
+                    rests.process(&mut [], BLOCK);
+                    render(&mut full, &mut [], BLOCK);
+                    rests.process(&mut a.clone(), 0);
+                    render(&mut full, &mut b.clone(), 0);
+                }
+            }
             rested += usize::from(!loud && at_rest(&rests));
             rests.process(&mut a, BLOCK);
             render(&mut full, &mut b, BLOCK);
+            assert!(a.iter().chain(&b).flatten().all(|x| x.is_finite()), "lean {lean}, block {block}: a sample that is no number");
             let apart = a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
             assert!(apart <= inaudible, "lean {lean}, block {block}: {apart:e} apart");
             assert_eq!(rests.gain_reduction_db(), full.gain_reduction_db(), "lean {lean}, block {block}");

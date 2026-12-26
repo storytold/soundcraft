@@ -417,7 +417,7 @@ impl SubBand {
         let a = b.abs();
         self.env = flush(if a > self.env { a } else { self.env * rel });
         // Not on the rounding noise a narrow filter keeps, so silence leaves the divider where it is.
-        let th = (self.env * SUB_HYSTERESIS).max(GONE);
+        let th = (self.env * SUB_HYSTERESIS).max(crate::biquad::AT_REST);
         if b < -th {
             self.armed = true;
         } else if self.armed && b > th {
@@ -590,6 +590,9 @@ impl SubHarmonic {
                 let mut y = sub_saturate(character, sum * drive);
                 if character == 4 {
                     y = st.dc.process(y);
+                } else {
+                    // What it held would keep the effect from resting.
+                    st.dc.reset();
                 }
                 let wet = st.lp.process_sample(st.hp.process_sample(y));
                 *x = (dry * dg + wet * wg) * o;
@@ -663,5 +666,38 @@ mod tests {
     #[test]
     fn the_subharmonic_rests_on_silence_and_sounds_as_if_it_never_did() {
         rests_once_the_tail_has_ended(SubHarmonic::new, SubHarmonic::render, SubHarmonic::at_rest, &[]);
+    }
+
+    #[test]
+    fn the_subharmonic_rests_after_a_change_from_distort() {
+        let mut p = SubHarmonic::new();
+        p.prepare(48_000.0, 256, 1);
+        p.set_param("character", 4.0);
+        let play = |p: &mut SubHarmonic, level: f32, blocks: usize| {
+            for block in 0..blocks {
+                let mut io = vec![(0..256).map(|n| level * ((block * 256 + n) as f32 * 0.008).sin()).collect()];
+                p.process(&mut io, 256);
+            }
+        };
+        play(&mut p, 0.8, 50);
+        assert!(!p.ch[0].dc.is_below(GONE), "it holds something");
+        p.set_param("character", 0.0);
+        play(&mut p, 0.8, 50);
+        play(&mut p, 0.0, 2_000);
+        assert!(p.at_rest());
+    }
+
+    /// Far below what is heard, but far above the noise of rounding.
+    #[test]
+    fn the_divider_still_turns_on_a_faint_tone() {
+        let mut band = SubBand::new();
+        band.band.set(FilterType::BandPass, 60.0, SUB_BAND_Q, 0.0, 48_000.0);
+        let mut turns = 0;
+        for n in 0..48_000 {
+            let before = band.flip;
+            band.process(1.0e-10 * (std::f32::consts::TAU * 60.0 * n as f32 / 48_000.0).sin(), 0.999);
+            turns += usize::from(band.flip != before);
+        }
+        assert!((50..=60).contains(&turns), "{turns}");
     }
 }

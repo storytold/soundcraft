@@ -568,7 +568,9 @@ impl Plugin for Phaser {
             return;
         }
         self.render(io, frames);
-        self.quiet = silent && frames > 0 && self.z.iter().flatten().chain(&self.fbs).all(|v| v.abs() < GONE);
+        // The stages that left keep what they held, unheard.
+        let stages = self.stages.from.max(self.stages.to);
+        self.quiet = silent && self.z.iter().flat_map(|z| z.iter().take(stages)).chain(&self.fbs).all(|v| v.abs() < GONE);
     }
 
     fn tail_samples(&self) -> usize {
@@ -842,6 +844,25 @@ mod tests {
     #[test]
     fn a_phaser_resting_on_silence_does_not_change_the_sound() {
         rests_once_the_tail_has_ended(Phaser::new, Phaser::render, Phaser::at_rest, &[]);
+    }
+
+    #[test]
+    fn a_phaser_rests_after_a_change_to_fewer_stages() {
+        let mut p = Phaser::new();
+        p.prepare(48_000.0, 256, 1);
+        p.set_param("stages", STAGE_COUNTS.len() as f32 - 1.0);
+        let play = |p: &mut Phaser, level: f32, blocks: usize| {
+            for block in 0..blocks {
+                let mut io = vec![(0..256).map(|n| level * ((block * 256 + n) as f32 * 0.05).sin()).collect()];
+                p.process(&mut io, 256);
+            }
+        };
+        play(&mut p, 0.8, 50);
+        p.set_param("stages", 0.0);
+        play(&mut p, 0.8, 50);
+        assert!(p.z[0][MAX_STAGES - 1].abs() > GONE, "a stage that left holds something");
+        play(&mut p, 0.0, 2_000);
+        assert!(p.at_rest());
     }
 
     /// Without depth the sine is left out: the sound is that of a depth too small to matter.
