@@ -1038,6 +1038,69 @@ mod tests {
         assert!(!dropped_during_on_size, "the drop finished while onSize still ran");
     }
 
+    /// A Wayland window standing in for one on a compositor: counts its commits, and keeps its
+    /// size while `fail` is set (as when no new buffer could be made).
+    #[cfg(target_os = "linux")]
+    #[derive(Default)]
+    struct TestWindow {
+        fail: std::sync::atomic::AtomicBool,
+        commits: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl super::super::window::Parent for TestWindow {
+        fn objects(&self) -> super::super::window::Objects {
+            super::super::window::Objects::default()
+        }
+        fn resize(&self, _w: f64, _h: f64) -> Result<(), String> {
+            if self.fail.load(Ordering::Relaxed) { Err("no buffer".into()) } else { Ok(()) }
+        }
+        fn commit(&self) {
+            self.commits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A view in a Wayland window hears `onSize` before its `resizeView` returns, as the VST3 SDK
+    /// asks, and the window is committed after that (the compositor moves the view's subsurface
+    /// then). A size the window could not take is refused, and the view isn't told it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wayland_resize_reaches_on_size_within_the_call_and_only_once_applied() {
+        use sb::IWaylandFrameTrait;
+        let fake = ComWrapper::new(SizedView::new());
+        let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
+        let sizer = Arc::new(ViewSizer::new(320.0, 240.0));
+        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), sizer.clone()));
+        let win = Arc::new(TestWindow::default());
+        frame.set_wayland(Some(win.clone()), (320, 240));
+        let f = frame.to_com_ptr::<sb::IPlugFrame>().unwrap();
+        sizer.set_view(Some(view.clone()), false);
+        let (seen_tx, seen) = std::sync::mpsc::channel();
+        let w = win.clone();
+        *fake.in_size.lock().unwrap() = Some(Box::new(move || seen_tx.send(w.commits.load(Ordering::Relaxed)).unwrap()));
+        let mut r = sb::ViewRect { left: 0, top: 0, right: 500, bottom: 400 };
+        // SAFETY: our own frame, called with the attached view and a valid rect.
+        assert_eq!(unsafe { f.resizeView(view.as_ptr(), &mut r) }, sb::kResultOk);
+        assert_eq!(*fake.sizes.lock().unwrap(), vec![(500, 400)], "onSize came before resizeView returned");
+        let during = seen.try_recv().expect("onSize ran");
+        assert!(win.commits.load(Ordering::Relaxed) > during, "the window was committed after onSize");
+        let wf = frame.as_com_ref::<sb::IWaylandFrame>().unwrap();
+        let mut parent = sb::ViewRect { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: our own frame, with a valid out-pointer.
+        unsafe { wf.getParentSurface(&mut parent, std::ptr::null_mut()) };
+        assert_eq!((parent.right, parent.bottom), (500, 400), "the parent reports its new size");
+
+        win.fail.store(true, Ordering::Relaxed);
+        let mut r = sb::ViewRect { left: 0, top: 0, right: 640, bottom: 480 };
+        // SAFETY: as above.
+        assert_ne!(unsafe { f.resizeView(view.as_ptr(), &mut r) }, sb::kResultOk, "a size the window kept was answered as applied");
+        assert_eq!(fake.sizes.lock().unwrap().len(), 1, "the view heard of a size the window never took");
+        assert_eq!(sizer.last(), (500.0, 400.0));
+        // SAFETY: as above.
+        unsafe { wf.getParentSurface(&mut parent, std::ptr::null_mut()) };
+        assert_eq!((parent.right, parent.bottom), (500, 400), "the parent still reports the size it has");
+    }
+
     #[test]
     fn sizing_moves_only_the_dragged_edges() {
         let r = (100, 100, 500, 400);

@@ -37,8 +37,52 @@ impl HostContext {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Class for HostContext {
     type Interfaces = (sv::IHostApplication, sv::IComponentHandler);
+}
+
+/// On Linux the host context is also the plugin's `IWaylandHost` (VST3 3.8): Wayland editors draw
+/// on the connection it hands out, the one SoundCraft's editor windows are on.
+#[cfg(target_os = "linux")]
+impl Class for HostContext {
+    type Interfaces = (sv::IHostApplication, sv::IComponentHandler, sb::IWaylandHost);
+}
+
+#[cfg(target_os = "linux")]
+impl sb::IWaylandHostTrait for HostContext {
+    unsafe fn openWaylandConnection(&self) -> *mut vst3::wl_display {
+        super::window::wayland_display().cast::<vst3::wl_display>()
+    }
+
+    /// The connection is shared and stays open for the process.
+    unsafe fn closeWaylandConnection(&self, _display: *mut vst3::wl_display) -> sb::tresult {
+        sb::kResultOk
+    }
+}
+
+/// The `IWaylandHost` that `IHostApplication::createInstance` hands out, the way the SDK says
+/// plugins get it. Like the host context's, it hands out the one shared connection, so every
+/// instance of it is the same host.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct WaylandHost;
+
+#[cfg(target_os = "linux")]
+impl Class for WaylandHost {
+    type Interfaces = (sb::IWaylandHost,);
+}
+
+#[cfg(target_os = "linux")]
+impl sb::IWaylandHostTrait for WaylandHost {
+    unsafe fn openWaylandConnection(&self) -> *mut vst3::wl_display {
+        super::window::wayland_display().cast::<vst3::wl_display>()
+    }
+
+    /// The connection is shared and stays open for the process.
+    unsafe fn closeWaylandConnection(&self, _display: *mut vst3::wl_display) -> sb::tresult {
+        sb::kResultOk
+    }
 }
 
 impl IHostApplicationTrait for HostContext {
@@ -54,7 +98,8 @@ impl IHostApplicationTrait for HostContext {
     }
 
     /// Creates the objects plugins may ask the host for: `IMessage` (what a controller and its
-    /// processor send each other through `IConnectionPoint::notify`) and `IAttributeList`.
+    /// processor send each other through `IConnectionPoint::notify`), `IAttributeList` and, on
+    /// Linux, `IWaylandHost` (VST3 3.8).
     /// Plugins that talk between their halves this way fail without them (Line 6 Helix
     /// reported "Failed to get content database recovery info (Out of memory condition)").
     unsafe fn createInstance(&self, cid: *mut sb::TUID, iid: *mut sb::TUID, obj: *mut *mut c_void) -> sb::tresult {
@@ -70,7 +115,7 @@ impl IHostApplicationTrait for HostContext {
         } else if wants(sv::IAttributeList::IID) {
             ComWrapper::new(HostAttributes::default()).to_com_ptr::<sv::IAttributeList>().map(|p| p.into_raw().cast::<c_void>())
         } else {
-            None
+            wayland_host(wants)
         };
         match made {
             Some(p) => {
@@ -80,6 +125,21 @@ impl IHostApplicationTrait for HostContext {
             None => sb::kResultFalse,
         }
     }
+}
+
+/// A new `IWaylandHost` for `createInstance`, when that is what `wants` asks for.
+#[cfg(target_os = "linux")]
+fn wayland_host(wants: impl Fn([u8; 16]) -> bool) -> Option<*mut c_void> {
+    if !wants(sb::IWaylandHost::IID) {
+        return None;
+    }
+    ComWrapper::new(WaylandHost).to_com_ptr::<sb::IWaylandHost>().map(|p| p.into_raw().cast::<c_void>())
+}
+
+/// No `IWaylandHost` off Linux.
+#[cfg(not(target_os = "linux"))]
+fn wayland_host(_wants: impl Fn([u8; 16]) -> bool) -> Option<*mut c_void> {
+    None
 }
 
 impl IComponentHandlerTrait for HostContext {
@@ -505,6 +565,26 @@ mod tests {
         let r = unsafe { app.createInstance(&mut cid, &mut iid, &mut obj) };
         // SAFETY: on success `obj` is an owned (add-ref'ed) `IMessage` pointer.
         (r == sb::kResultOk).then(|| unsafe { ComPtr::from_raw(obj.cast::<sv::IMessage>()) }).flatten()
+    }
+
+    /// The SDK's route to `IWaylandHost` (`gui/iwaylandframe.h`): `createInstance`, not only
+    /// `queryInterface` on the host context.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plugins_can_create_the_wayland_host_through_the_host_application() {
+        let host = ComWrapper::new(HostContext::default());
+        let app = host.to_com_ptr::<sv::IHostApplication>().expect("IHostApplication");
+        for asked in [sb::IWaylandHost::IID, FUnknown::IID] {
+            let mut cid = sb::IWaylandHost::IID.map(|b| b as std::ffi::c_char);
+            let mut iid = asked.map(|b| b as std::ffi::c_char);
+            let mut obj: *mut c_void = std::ptr::null_mut();
+            // SAFETY: valid TUIDs and out-pointer, as a plugin passes them.
+            let r = unsafe { app.createInstance(&mut cid, &mut iid, &mut obj) };
+            assert_eq!(r, sb::kResultOk);
+            // SAFETY: on success `obj` is an owned (add-ref'ed) `IWaylandHost` pointer.
+            let made = unsafe { ComPtr::from_raw(obj.cast::<sb::IWaylandHost>()) };
+            assert!(made.is_some(), "an IWaylandHost comes back");
+        }
     }
 
     #[test]
