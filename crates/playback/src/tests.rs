@@ -283,6 +283,7 @@ fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, std::sync::mpsc::
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -483,6 +484,7 @@ fn tone_session() -> (Arc<Shared>, AudioState, std::sync::mpsc::Sender<Cmd>) {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -695,6 +697,7 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
     let shared = Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(true),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -818,6 +821,7 @@ fn audio_state_plays_and_stops_at_end() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -840,6 +844,7 @@ fn short_device_callbacks_render_short_mix_blocks() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -883,6 +888,7 @@ fn audio_output_state_with(
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -1543,8 +1549,8 @@ fn playback_on_a_device_at_another_rate_goes_on_to_its_last_frame() {
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 4800);
 }
 
-/// With nothing monitored, what the filter still holds at the end is not played: a converted file has no
-/// frames after its end either.
+/// With nothing monitored too: the end of the filter is heard, as in a converted file that goes on in silence,
+/// and nothing after it.
 #[test]
 fn playback_on_a_device_at_another_rate_is_as_long_as_a_converted_file() {
     let (mut st, tx) = clip_on_a_device(48_000, 44_100, vec![0.5; 9600]);
@@ -1559,7 +1565,8 @@ fn playback_on_a_device_at_another_rate_is_as_long_as_a_converted_file() {
     }
     // The clip of 0.5, centred under the -3 dB pan law.
     let level = 0.5 * soundcraft_dsp::db_to_gain(-3.0);
-    let converted = soundcraft_dsp::offline::resample(&[vec![level; 4800]], 48_000, 44_100).remove(0);
+    let played = [level; 4800].into_iter().chain([0.0; BLOCK]).collect();
+    let converted = soundcraft_dsp::offline::resample(&[played], 48_000, 44_100).remove(0);
     for (n, (x, expected)) in out.iter().zip(&converted).enumerate() {
         assert!((x - expected).abs() < 1e-4, "frame {n}: {x}, not {expected}");
     }
@@ -1634,6 +1641,7 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -1671,6 +1679,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -1984,6 +1993,7 @@ fn the_audio_state_comes_back_even_when_the_callback_is_released_late_on_another
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -2012,6 +2022,7 @@ fn sessions_stop_going_out_once_the_audio_state_has_come_back_but_removed_editor
         Arc::new(Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
+            ringing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
@@ -2068,6 +2079,7 @@ fn dropping_the_player_closes_its_editors_on_the_dropping_thread() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -2539,6 +2551,7 @@ fn the_silent_clock_hands_its_audio_state_back_when_stopped() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -2862,6 +2875,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -2895,6 +2909,7 @@ fn looping_wraps() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -2920,6 +2935,7 @@ fn playing_from_before_a_loop_reaches_its_end_then_stays_inside_it() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -2964,6 +2980,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
         let shared = Arc::new(Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
+            ringing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
@@ -3010,6 +3027,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
         let shared = Arc::new(Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
+            ringing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
@@ -3063,6 +3081,7 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -3105,6 +3124,7 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -3152,6 +3172,7 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -3192,6 +3213,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -3230,6 +3252,7 @@ fn monitor_session(
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -3348,6 +3371,7 @@ fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::Mi
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -3382,6 +3406,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -3675,6 +3700,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -3841,6 +3867,7 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(500),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -6247,6 +6274,7 @@ fn test_shared() -> Arc<Shared> {
     Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        ringing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -6775,4 +6803,256 @@ fn plugins_that_could_not_be_handed_back_go_with_the_next_edit() {
     let last = side.last_publication().unwrap();
     let last = last.lock().unwrap();
     assert_eq!((last.left_retired.len(), last.synced_retired.len()), (1, 1));
+}
+
+/// Half a second of a loud tone through `inserts` (an id and its parameters each), playing.
+fn tone_through(inserts: &[(&str, &[(&str, f32)])]) -> (AudioState, std::sync::mpsc::Sender<Cmd>) {
+    use soundcraft_model::{ChannelFormat, Insert};
+    let tone: Vec<f32> = (0..24_000).map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin()).collect();
+    audio_output_state_with(ChannelFormat::Stereo, vec![tone.clone(), tone], |s| {
+        for (slot, (id, params)) in s.tracks[0].mixer.inserts.iter_mut().zip(inserts) {
+            let mut insert = Insert::new(*id);
+            for (name, value) in *params {
+                insert.params.insert((*name).into(), *value);
+            }
+            *slot = Some(insert);
+        }
+    })
+}
+
+/// The loudest sample of each of the next `count` tenths of a second.
+fn tenths(st: &mut AudioState, count: usize) -> Vec<f32> {
+    (0..count)
+        .map(|_| {
+            let mut out = vec![0.0f32; 9_600];
+            out.chunks_mut(960).for_each(|c| st.fill(c, 2));
+            out.iter().fold(0.0f32, |m, x| m.max(x.abs()))
+        })
+        .collect()
+}
+
+const PLATE: &[(&str, &[(&str, f32)])] = &[("plate_reverb", &[("mix", 100.0)])];
+
+#[test]
+fn a_reverb_rings_out_after_a_stop_and_then_the_engine_rests() {
+    let (mut st, tx) = tone_through(PLATE);
+    let playing = tenths(&mut st, 3);
+    tx.send(Cmd::Stop).unwrap();
+    let tail = tenths(&mut st, 5);
+    assert!(tail[0] > 0.3 * playing[2], "the tail goes on: {playing:?} then {tail:?}");
+    assert!(tail[4] < tail[0], "and dies away: {tail:?}");
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 14_400, "the playhead stands still");
+    assert!(!st.shared.playing.load(Ordering::Relaxed));
+    let rest = tenths(&mut st, 320);
+    assert!(rest[300..].iter().all(|x| *x == 0.0));
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    assert_eq!(tenths(&mut st, 3), second_pass(), "nothing of it is left in the next pass");
+}
+
+#[test]
+fn playing_while_a_tail_rings_starts_without_it() {
+    let (mut st, tx) = tone_through(PLATE);
+    tenths(&mut st, 3);
+    tx.send(Cmd::Stop).unwrap();
+    tenths(&mut st, 1);
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    assert_eq!(tenths(&mut st, 3), second_pass());
+}
+
+/// What a second pass through [`PLATE`] sounds like when the first one's tail was cut.
+fn second_pass() -> Vec<f32> {
+    let (mut st, tx) = tone_through(PLATE);
+    tenths(&mut st, 3);
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::CutTails).unwrap();
+    tenths(&mut st, 1);
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tenths(&mut st, 3)
+}
+
+#[test]
+fn a_tail_goes_on_when_the_playhead_is_moved_and_ends_at_another_stop_or_song() {
+    let (mut st, tx) = tone_through(PLATE);
+    tenths(&mut st, 3);
+    // As the app sends them when a loop recording is ended by a move: both Stops at once.
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::Locate(0)).unwrap();
+    tx.send(Cmd::Stop).unwrap();
+    assert!(tenths(&mut st, 1)[0] > 0.01);
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 0);
+    tx.send(Cmd::Locate(96_000)).unwrap();
+    assert!(tenths(&mut st, 1)[0] > 0.01);
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 96_000);
+    tx.send(Cmd::Stop).unwrap();
+    assert_eq!(tenths(&mut st, 2), [0.0, 0.0]);
+
+    let (mut st, tx) = tone_through(PLATE);
+    tenths(&mut st, 3);
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::CutTails).unwrap();
+    assert_eq!(tenths(&mut st, 2), [0.0, 0.0]);
+}
+
+/// The app sees that playback ended by itself, and sends its Stop, some time after.
+#[test]
+fn a_tail_goes_on_past_the_end_of_playback_and_the_stop_that_follows() {
+    let (mut st, tx) = tone_through(PLATE);
+    tx.send(Cmd::Play { from: 0, end: Some(14_400), looped: None }).unwrap();
+    // Playback ends inside a callback, which goes on with the tail.
+    let mut out = vec![0.0f32; 2 * 16_000];
+    st.fill(&mut out, 2);
+    let quietest = out[2 * 14_400..].chunks(400).map(|c| c.iter().fold(0.0f32, |m, x| m.max(x.abs()))).fold(1.0f32, f32::min);
+    assert!(quietest > 0.01, "{quietest}");
+    let before = tenths(&mut st, 1)[0];
+    assert!(before > 0.01);
+    assert!(!st.shared.playing.load(Ordering::Relaxed));
+    assert_eq!(st.shared.position.load(Ordering::Relaxed), 14_400);
+    tx.send(Cmd::Stop).unwrap();
+    assert!(tenths(&mut st, 1)[0] > 0.2 * before);
+    tx.send(Cmd::Stop).unwrap();
+    assert_eq!(tenths(&mut st, 1), [0.0]);
+}
+
+#[test]
+fn a_slow_delay_repeats_after_a_stop_until_it_is_not_heard() {
+    let (mut st, tx) = tone_through(&[("mod_delay", &[("mix", 100.0), ("time", 2000.0), ("feedback", 30.0), ("depth", 0.0)])]);
+    tenths(&mut st, 3);
+    tx.send(Cmd::Stop).unwrap();
+    let tail = tenths(&mut st, 60);
+    let loudest = |from: usize| tail[from..from + 4].iter().fold(0.0f32, |m, x| m.max(*x));
+    assert!(tail[..15].iter().all(|x| *x < 1e-3), "silent before the first repeat: {tail:?}");
+    assert!(loudest(17) > 0.1, "{tail:?}");
+    assert!(loudest(37) > 0.02, "{tail:?}");
+}
+
+/// Neither ever gets quieter by itself.
+#[test]
+fn a_generator_stops_at_once_and_an_endless_sound_fades_out() {
+    let (mut st, tx) = tone_through(&[("signal_generator", &[])]);
+    assert!(tenths(&mut st, 2)[1] > 0.0);
+    tx.send(Cmd::Stop).unwrap();
+    assert_eq!(tenths(&mut st, 60), [0.0; 60]);
+
+    let mut ring = crate::ring_out::RingOut::new(0, false);
+    let mut gains = Vec::new();
+    while !ring.over {
+        gains.extend(ring.rendered(0.5, 480, 48_000.0, false));
+        assert!(gains.len() <= 50);
+    }
+    assert_eq!((gains.first().unwrap().0, gains.last().unwrap().1), (1.0, 0.0));
+    assert!(gains.windows(2).all(|w| w[0].1 == w[1].0), "in one line: {gains:?}");
+}
+
+#[test]
+fn a_note_that_sounds_at_the_stop_is_let_go_and_rings_out() {
+    use soundcraft_midi::{Note, Sequence};
+    let (mut st, tx, _feed, mut s, t) = keyboard_session();
+    let mut seq = Sequence::default();
+    seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 3_840 });
+    let id = s.new_clip_id();
+    let track = s.track_mut(t).unwrap();
+    track.mixer.record_arm = false;
+    track.instrument.as_mut().unwrap().params.insert("amp_release".into(), 800.0);
+    track.playlist_mut().unwrap().clips.push(soundcraft_model::Clip::midi(id, "held", 0, 96_000, seq));
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let playing = tenths(&mut st, 5)[4];
+    tx.send(Cmd::Stop).unwrap();
+    let tail = tenths(&mut st, 100);
+    assert!(tail[0] > 0.3 * playing, "{playing} then {tail:?}");
+    assert!(tail[95..].iter().all(|x| *x == 0.0), "{tail:?}");
+}
+
+#[test]
+fn a_generator_on_the_master_stops_at_once() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let (mut st, tx) = audio_output_state_with(ChannelFormat::Stereo, vec![vec![0.0; 48_000]; 2], |s| {
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        s.track_mut(master).unwrap().mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    });
+    assert!(tenths(&mut st, 2)[1] > 0.0);
+    tx.send(Cmd::Stop).unwrap();
+    assert_eq!(tenths(&mut st, 10), [0.0; 10]);
+}
+
+/// The note the editor auditions is let go when the playhead moves; the clip's note goes on dying away as it would
+/// without it.
+#[test]
+fn an_audition_that_ends_leaves_the_tail_of_the_same_instrument() {
+    use soundcraft_midi::{Note, Sequence};
+    use soundcraft_mix::{Audition, AuditionEvent};
+    let (mut st, tx, feed, mut s, t) = keyboard_session();
+    feed.set_connected(0);
+    let mut seq = Sequence::default();
+    seq.notes.push(Note { pitch: 48, velocity: 127, release_velocity: 64, channel: 0, start: 0, length: 3_840 });
+    let id = s.new_clip_id();
+    let track = s.track_mut(t).unwrap();
+    track.mixer.record_arm = false;
+    track.instrument.as_mut().unwrap().params.insert("amp_release".into(), 5_000.0);
+    track.playlist_mut().unwrap().clips.push(soundcraft_model::Clip::midi(id, "held", 0, 96_000, seq));
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    tenths(&mut st, 5);
+    tx.send(Cmd::Stop).unwrap();
+    let before = tenths(&mut st, 2)[1];
+    assert!(st.shared.audition.push(Audition { track: t, event: AuditionEvent::On { note: 72, velocity: 1 } }));
+    tenths(&mut st, 1);
+    tx.send(Cmd::CutAuditions(st.shared.audition.cut())).unwrap();
+    tx.send(Cmd::Locate(0)).unwrap();
+    let after = tenths(&mut st, 2)[1];
+    assert!(before > 0.01 && after > 0.3 * before, "{before} then {after}");
+    assert!(!st.mix.auditioning());
+}
+
+/// A track that repeats almost without end rings out while another one hears its input, which goes by the automation
+/// where the playhead is moved to and is still heard when the longest tail is over.
+#[test]
+fn a_monitored_input_is_heard_past_the_end_of_a_tail() {
+    use soundcraft_model::{AutoParam, AutomationLane, ChannelFormat, Insert, Route, TrackKind};
+    let tone: Vec<f32> = (0..24_000).map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin()).collect();
+    let (mut st, tx) = audio_output_state_with(ChannelFormat::Stereo, vec![tone.clone(), tone], |s| {
+        let mut delay = Insert::new("mod_delay");
+        for (name, value) in [("mix", 100.0), ("time", 200.0), ("feedback", 99.0), ("depth", 0.0)] {
+            delay.params.insert(name.into(), value);
+        }
+        s.tracks[0].mixer.inserts[0] = Some(delay);
+        let input = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let track = s.track_mut(input).unwrap();
+        track.mixer.input = Route::Hardware("In 1".into());
+        track.mixer.input_monitor = true;
+        let mut mute = AutomationLane::new(AutoParam::Mute);
+        mute.set_point(0, 0.0);
+        mute.set_point(96_000, 1.0);
+        mute.set_point(192_000, 0.0);
+        track.automation.push(mute);
+    });
+    let ring = record::InputRing::new(1, 48_000);
+    tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
+    let play = |st: &mut AudioState, input: f32, count: usize| -> f32 {
+        let mut last = 0.0;
+        for _ in 0..count {
+            let mut out = vec![0.0f32; 960];
+            ring.push(&[input; 480]);
+            st.fill(&mut out, 2);
+            last = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        }
+        last
+    };
+    play(&mut st, 0.0, 40);
+    tx.send(Cmd::Stop).unwrap();
+    assert!(play(&mut st, 0.0, 100) > 0.05, "the delay repeats");
+    assert!(st.shared.ringing.load(Ordering::Relaxed));
+    // Past the longest tail (30 s): only the input is heard.
+    play(&mut st, 0.0, 3_000);
+    assert!(!st.shared.ringing.load(Ordering::Relaxed));
+    assert_eq!(play(&mut st, 0.0, 30), 0.0, "nothing of the tail is left");
+    assert!(play(&mut st, 0.25, 30) > 0.1, "the input is heard");
+
+    // A new pass, stopped where the input is heard, and the playhead moved to where it is muted.
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    play(&mut st, 0.25, 10);
+    tx.send(Cmd::Stop).unwrap();
+    assert!(play(&mut st, 0.25, 10) > 0.1);
+    tx.send(Cmd::Locate(120_000)).unwrap();
+    assert_eq!(play(&mut st, 0.25, 30), 0.0, "muted here");
 }

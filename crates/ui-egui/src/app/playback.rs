@@ -256,10 +256,17 @@ impl SoundApp {
     pub(crate) fn stop_play(&mut self) {
         let speed = self.pass_speed();
         if let Some(p) = &self.player {
+            p.stop();
+        }
+        self.end_play(speed);
+    }
+
+    /// The rest of [`Self::stop_play`], once the player was told to stop. `speed` is the pass's.
+    fn end_play(&mut self, speed: f32) {
+        if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
             // Stop first: a callback that renders at the speed put back has the Stop to read, and
             // publishes no stamp at that speed for the pass that is still playing.
-            p.stop();
             p.set_speed(1.0);
         }
         // Stopped before the takes are placed: a long take then plays from its file, which the
@@ -1081,6 +1088,8 @@ impl SoundApp {
         if !self.engine.transport.recording {
             if self.is_playing() {
                 self.stop_play();
+            } else if let Some(p) = &self.player {
+                p.cut_tails();
             }
             return;
         }
@@ -1827,7 +1836,9 @@ impl SoundApp {
         self.finish_recording_at_locate(midi_pass);
         self.locate(at);
         self.selection_cued = cue_after;
-        self.stop_play();
+        // The player was stopped above: another Stop would cut the tail.
+        let speed = self.pass_speed();
+        self.end_play(speed);
     }
 
     /// Locate to zero, stopping there when that ended a record pass.
@@ -2015,6 +2026,7 @@ impl SoundApp {
                     self.take_tail = None;
                     if let Some(p) = &self.player {
                         p.stop();
+                        p.cut_tails();
                         p.set_recording(false);
                         p.set_speed(1.0);
                         p.locate(self.engine.transport.position);

@@ -98,6 +98,8 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
         audition: &[],
         audition_lost: false,
         monitor_only: false,
+        ringing: false,
+        hush_generators: false,
         recording: false,
         armed_input: ArmedInput::Clips,
     };
