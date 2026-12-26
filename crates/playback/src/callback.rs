@@ -18,6 +18,13 @@ pub(crate) struct Fault {
     pub(crate) failed: AtomicBool,
     /// The device went away or the stream was invalidated: only a reconnect can restore audio.
     pub(crate) gone: AtomicBool,
+    /// The device stopped asking for audio while playing (reported as `Stalled`): only a
+    /// reconnect can restore audio, as for a lost stream. Kept on every audio system, from one
+    /// observation: on Windows (WASAPI, a Model 12 just replugged) Play was accepted after the
+    /// stall with the position stuck at 0. Also seen after a Windows sleep and wake (Model 12):
+    /// the output stalled, and again after each Reconnect until the interface was replugged (see
+    /// the UI's `STALLED_AGAIN`).
+    stalled: AtomicBool,
     /// Blocks so far, to tell a device that stopped asking for audio.
     pub(crate) beats: std::sync::atomic::AtomicU64,
     /// One more than `beats` was where the output was last found stalled; 0 if it never was.
@@ -50,13 +57,22 @@ pub struct AudioHealth {
 }
 
 impl Fault {
+    /// True while the output cannot play: a block panicked, the stream was lost, or the device
+    /// stopped asking for audio. Unlike [`Fault::trouble`], it keeps answering after the UI has
+    /// been told.
+    pub(crate) fn lost(&self) -> bool {
+        self.failed.load(Ordering::Relaxed) || self.gone.load(Ordering::Relaxed) || self.stalled.load(Ordering::Relaxed)
+    }
+
     /// What stopped the output, once.
     pub(crate) fn trouble(&self, stalled: bool) -> Option<OutputTrouble> {
         let trouble = if self.failed.load(Ordering::Relaxed) {
             OutputTrouble::Bug
         } else if self.gone.load(Ordering::Relaxed) {
             OutputTrouble::Gone
-        } else if stalled {
+        } else if stalled || self.stalled.load(Ordering::Relaxed) {
+            // Kept: the stall is measured only while playing, and the transport stops on it.
+            self.stalled.store(true, Ordering::Relaxed);
             OutputTrouble::Stalled
         } else {
             return None;
@@ -521,6 +537,7 @@ impl AudioState {
                     self.mix.audition.drain(..k);
                     self.audition_from = self.audition_from.wrapping_add(k);
                 }
+                Cmd::ResendParam(track, slot, id) => self.mix.resend_param(&self.session, track, slot, id),
                 Cmd::Publish(slot) => self.pending_publication = Some(slot),
                 #[cfg(test)]
                 Cmd::Forget(gone) => {
@@ -2308,11 +2325,17 @@ impl Side {
     /// Shows a value set elsewhere in the open editor at `key`. False when there is none, or it
     /// can't show a value from the host (`PluginEditor::shows_host_values`).
     pub(crate) fn editor_set_param(&mut self, key: (TrackId, usize), id: &str, value: f32) -> bool {
-        let Some(e) = self.editors.get_mut(&key) else { return false };
-        e.set_param(id, value);
-        let shows = e.shows_host_values();
+        let shows = self.editor_show_param(key, id, value);
         self.value_set(key);
         shows
+    }
+
+    /// As [`Self::editor_set_param`], for a value that goes back to an earlier one: what the plugin
+    /// reports then is no edit.
+    pub(crate) fn editor_show_param(&mut self, key: (TrackId, usize), id: &str, value: f32) -> bool {
+        let Some(e) = self.editors.get_mut(&key) else { return false };
+        e.set_param(id, value);
+        e.shows_host_values()
     }
 
     /// A value of the plugin at `key` was set from here: what it reports in the next moment moved with it.

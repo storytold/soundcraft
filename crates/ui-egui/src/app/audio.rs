@@ -46,6 +46,9 @@ impl SoundApp {
         self.set_player(Some(player));
         self.output_wait_said = false;
         self.sync_live_audio();
+        self.settle_lost_refusal();
+        // A stall of the device chosen now is a first one.
+        self.stall = None;
         Ok(())
     }
 
@@ -95,13 +98,14 @@ impl SoundApp {
                 crate::localization::text("Use Reconnect audio device in Setup › Playback Engine, or restart SoundCraft."),
             ),
             OutputTrouble::Gone => (
-                format!("“{}” {}", name, crate::localization::text("is unavailable")),
+                format!("“{}” {}.", name, crate::localization::text("is unavailable")),
                 crate::localization::text("Check the audio device, then use Reconnect audio device in Setup › Playback Engine."),
             ),
-            OutputTrouble::Stalled => (
-                format!("“{}” {}", name, crate::localization::text("stopped asking for audio")),
-                crate::localization::text("Use Reconnect audio device in Setup › Playback Engine."),
-            ),
+            OutputTrouble::Stalled => {
+                let said = stalled_text(name, self.stall, web_time::Instant::now());
+                self.stall = Some(Stall::Reported);
+                said
+            }
         };
         let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
         if recording || playing {
@@ -115,9 +119,9 @@ impl SoundApp {
             let stopped = crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then);
             self.with_stop_note(stopped)
         } else if playing {
-            crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then)
+            self.with_shown_stop_note(crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then))
         } else {
-            self.after_take_notice(crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then))
+            self.with_shown_stop_note(self.after_take_notice(crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then)))
         };
         self.say_audio_problem(said, recording);
     }
@@ -227,7 +231,7 @@ impl SoundApp {
 
     /// `said`, after that notice while it still shows. The notice is the one Stop left, not the
     /// status as it is: that already holds the line of an earlier fault, which `said` replaces.
-    fn after_take_notice(&self, said: String) -> String {
+    pub(super) fn after_take_notice(&self, said: String) -> String {
         match &self.take_notice {
             Some(notice) if self.take_notice_shown() => format!("{notice} {said}"),
             _ => said,
@@ -240,24 +244,40 @@ impl SoundApp {
     /// SoundCraft again isn't the way back for the device either: `reconnect`, how to get it back,
     /// follows then.
     fn stopped_with_take_unread(&mut self, cause: &str, reconnect: Option<&str>) -> String {
+        // Some causes are whole sentences.
+        let cause = cause.trim_end_matches('.');
         let notice = format!("{} {}", crate::localized_format!("Recording stopped: {cause}.", cause = cause), self.ui.status);
         self.take_notice = Some(notice.clone());
-        match reconnect {
+        let stopped = match reconnect {
             Some(how) if self.take_plan.is_none() || self.take_unsaved => format!("{notice} {how}"),
             _ => notice,
-        }
+        };
+        // As every stop the app makes on its own; what it would add is in the status of that Stop already.
+        self.with_stop_note(stopped)
     }
 
     /// `stopped`, the status of a stop the app made on its own, with what that Stop found wrong with a take's files
-    /// or met writing it, except what it says already.
-    pub(super) fn with_stop_note(&mut self, mut stopped: String) -> String {
-        for (shown, said) in std::mem::take(&mut self.stop_note) {
+    /// or met writing it, except what it says already. The notes stay, so a Play or Record refused right after it
+    /// still names the take's file.
+    pub(super) fn with_stop_note(&self, mut stopped: String) -> String {
+        for (shown, said) in &self.stop_note {
             // (the cause of the stop is often the failure the writer met, which Stop reports too)
             if !stopped.contains(said.as_str()) {
                 stopped = format!("{stopped} {shown}");
             }
         }
         stopped
+    }
+
+    /// `next`, a status about to replace the one shown, with what that one still says about a take's files or writing it:
+    /// a start refused on a lost output, or the report of the loss, can follow right behind the end of a take.
+    pub(super) fn with_shown_stop_note(&self, mut next: String) -> String {
+        for (shown, said) in &self.stop_note {
+            if self.ui.status.contains(said.as_str()) && !next.contains(said.as_str()) {
+                next = format!("{next} {shown}");
+            }
+        }
+        next
     }
 
     /// Reopen the audio devices, keeping a take in progress.
@@ -273,6 +293,10 @@ impl SoundApp {
         self.set_player(Some(player));
         self.output_wait_said = false;
         self.sync_live_audio();
+        self.settle_lost_refusal();
+        // Reconnecting an output that stopped asking for audio: if it stops again soon, the
+        // status says Reconnect is not enough (see `stalled_text`).
+        self.stall = reconnected(self.stall, web_time::Instant::now());
     }
 
     /// A player on the device of `ui.audio`, for [`Self::set_player`]. The old one is retired first:
@@ -1016,6 +1040,89 @@ mod tests {
 /// complain that there is none.
 pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
     s.tracks.iter().any(|t| !t.kind.is_midi() && (t.mixer.input_monitor || t.mixer.record_arm) || soundcraft_mix::plays_live_input(t))
+}
+
+/// An output that stopped asking for audio, until a device choice: reported, then reopened by
+/// the latest Reconnect at the instant held.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Stall {
+    Reported,
+    Reconnected(web_time::Instant),
+}
+
+/// The stall state after a Reconnect at `now`: no stall stays none; a stall, reported or
+/// already reconnected, is reconnected at `now`, so "soon after Reconnect" counts from the latest.
+fn reconnected(stall: Option<Stall>, now: web_time::Instant) -> Option<Stall> {
+    stall.map(|_| Stall::Reconnected(now))
+}
+
+/// How soon after a Reconnect a stall counts as the same one coming back. Seen on Windows after
+/// sleep and wake (Model 12, WASAPI): the reopened output stopped again within 2 s, twice; only
+/// unplugging and replugging the interface brought it back, and a fresh SoundCraft stalled on it
+/// too, so it was the driver's state, which Reconnect cannot reset.
+const STALLED_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What to say about the output `name` that stopped asking for audio at `now`, after `stall`:
+/// first, use Reconnect; when it stops again soon after a Reconnect, that the interface itself
+/// needs unplugging and plugging back in (or switching off and on) before Reconnect. Wording
+/// only: Reconnect is offered either way. All audio systems.
+fn stalled_text(name: &str, stall: Option<Stall>, now: web_time::Instant) -> (String, &'static str) {
+    let again = matches!(stall, Some(Stall::Reconnected(at)) if now.saturating_duration_since(at) < STALLED_AGAIN);
+    if again {
+        (
+            crate::localized_format!("“{name}” stopped asking for audio again after Reconnect.", name = name),
+            crate::localization::text(
+                "Unplug the interface and plug it back in (or switch it off and on), then use Reconnect audio device in Setup › Playback Engine.",
+            ),
+        )
+    } else {
+        (
+            crate::localized_format!("“{name}” stopped asking for audio.", name = name),
+            crate::localization::text("Use Reconnect audio device in Setup › Playback Engine."),
+        )
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::{Stall, reconnected, stalled_text};
+    use std::time::{Duration, Instant};
+
+    /// Reconnect at 0 s, again at 55 s, stall at 65 s: the stall comes 10 s after the last
+    /// Reconnect, so it is the same one coming back, not a new one.
+    #[test]
+    fn a_stall_soon_after_the_latest_of_two_reconnects_is_said_to_need_a_replug() {
+        let name = "喇叭 (Model 12)";
+        let t0 = Instant::now();
+        assert_eq!(reconnected(None, t0), None);
+        let first = reconnected(Some(Stall::Reported), t0);
+        assert_eq!(first, Some(Stall::Reconnected(t0)));
+        let second = reconnected(first, t0 + Duration::from_secs(55));
+        assert_eq!(second, Some(Stall::Reconnected(t0 + Duration::from_secs(55))));
+        let said = stalled_text(name, second, t0 + Duration::from_secs(65));
+        assert_eq!(said.0, "“喇叭 (Model 12)” stopped asking for audio again after Reconnect.");
+    }
+
+    /// Seen on Windows after sleep and wake: a Model 12 that stopped asking for audio stopped
+    /// again within 2 s of each Reconnect; only unplugging and replugging it brought it back.
+    #[test]
+    fn an_output_that_stalls_again_soon_after_reconnect_is_said_to_need_a_replug() {
+        let name = "喇叭 (Model 12)";
+        let t0 = Instant::now();
+        let first = stalled_text(name, None, t0);
+        assert_eq!(first.0, "“喇叭 (Model 12)” stopped asking for audio.");
+        assert_eq!(first.1, "Use Reconnect audio device in Setup › Playback Engine.");
+        // Stalled before, not reconnected since: Reconnect has not been tried yet.
+        assert_eq!(stalled_text(name, Some(Stall::Reported), t0 + Duration::from_secs(5)), first);
+        let again = stalled_text(name, Some(Stall::Reconnected(t0)), t0 + Duration::from_secs(5));
+        assert_eq!(again.0, "“喇叭 (Model 12)” stopped asking for audio again after Reconnect.");
+        assert_eq!(
+            again.1,
+            "Unplug the interface and plug it back in (or switch it off and on), then use Reconnect audio device in Setup › Playback Engine."
+        );
+        // Long after a Reconnect that worked, a stall is a new one.
+        assert_eq!(stalled_text(name, Some(Stall::Reconnected(t0)), t0 + Duration::from_secs(600)), first);
+    }
 }
 
 #[cfg(test)]

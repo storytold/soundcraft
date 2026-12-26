@@ -641,6 +641,10 @@ fn main() -> eframe::Result {
         app.set_startup_update_check(!no_update_check && !launch_profile::current().is_nightly());
         app.set_system_fonts(env.system_fonts());
         app.autosave_dir = env.config_dir.as_ref().map(|d| d.join("Autosave"));
+        app.engine.recovery.folder.clone_from(&app.autosave_dir);
+        if app.autosave_dir.is_some() {
+            app.engine.recovery.keeper = soundcraft_engine::recovery::Keeper::Window;
+        }
         app.leftovers = app.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
         app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
         app.dialogs.template_dir = env.config_dir.as_ref().map(|d| d.join("Templates"));

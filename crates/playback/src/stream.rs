@@ -118,10 +118,14 @@ where
     let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let moved_by = Arc::clone(&moved);
     let hz = config.sample_rate;
+    #[cfg(not(target_arch = "wasm32"))]
+    let (mut priority, give_back) = super::priority::AskOnce::new();
     device.build_output_stream(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
+            #[cfg(not(target_arch = "wasm32"))]
+            priority.ask(data.len() / frame, hz);
             guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)), data.len() / frame, hz);
             let Some(state) = state.state() else { return };
             #[cfg(not(target_arch = "wasm32"))]
@@ -156,6 +160,8 @@ where
         // broken): marked, so the logger hands the record off instead of writing it.
         move |e: cpal::Error| {
             mark_audio_thread();
+            #[cfg(not(target_arch = "wasm32"))]
+            give_back.on_error(&e);
             // cpal 0.18 uses one error type for every operation. A device that went away, or a
             // stream that must be rebuilt (`StreamInvalidated`), stops playback until the user
             // reconnects; a rerouted default device (`DeviceChanged`) keeps playing on the new

@@ -30,6 +30,7 @@ pub mod no_input;
 pub mod plugin_catalog;
 pub mod plugin_scan;
 pub mod record_safe;
+pub mod recovery;
 pub mod score;
 mod selection_repeat;
 mod undo_options;
@@ -719,6 +720,8 @@ pub struct Engine {
     pub journal: std::collections::VecDeque<(String, Value)>,
     /// Path of the session file, if saved.
     pub path: Option<String>,
+    /// Autosave without a window, and where unsaved work is recovered from.
+    pub recovery: recovery::Recovery,
     /// Revision counter; bumps on every document change but zoom/scroll (UI caches key on it).
     pub revision: u64,
     dirty: bool,
@@ -751,6 +754,8 @@ pub struct Engine {
     /// True while `execute_merged` runs a command that continues the current gesture, whose
     /// step it will drop (see `update_merge_snapshot`).
     merge_continuing: bool,
+    /// Where linked controls held at the end of their range would be (see [`Engine::linked_moves`]).
+    linked_moves: cmd::LinkedMoves,
     /// While such a command runs, the gesture's `undo_before_zoom_cancel` backup, moved out of the
     /// gesture's saved start so the command can patch it along with the live snapshot.
     merge_backup: Option<Vec<HistoryEntry>>,
@@ -772,6 +777,8 @@ pub struct Engine {
     /// What the current gesture's step displaced; dropped when the gesture ends or the history
     /// changes otherwise.
     merge_start: Option<MergeStart>,
+    /// How many gestures had an undo step so far (see [`Engine::merge_step`]).
+    merge_steps: u64,
     /// While a gesture's first tick runs, its key: the step that tick pushes records what it
     /// displaced, in `merge_start`.
     merge_capture: Option<String>,
@@ -974,6 +981,7 @@ impl Engine {
             stopped_step_revision: None,
             journal: std::collections::VecDeque::new(),
             path: None,
+            recovery: Default::default(),
             revision: 1,
             dirty: false,
             file_replaced: false,
@@ -990,6 +998,7 @@ impl Engine {
             insert_edits_dropped: 0,
             staged_insert_edits: Vec::new(),
             merge_continuing: false,
+            linked_moves: Default::default(),
             merge_backup: None,
             tap_times: Vec::new(),
             tap_step: None,
@@ -999,6 +1008,7 @@ impl Engine {
             impulses_tried: HashMap::new(),
             undo_name: None,
             merge_start: None,
+            merge_steps: 0,
             merge_capture: None,
             journaled: 0,
             messages: Vec::new(),
@@ -1576,6 +1586,7 @@ impl Engine {
     /// Marks the send now in a send slot as another one than the slot held before.
     pub(crate) fn replace_send(&mut self, track: TrackId, slot: usize) {
         self.replace_plugin_state(track, SEND_GENERATION_BASE.saturating_add(slot));
+        self.linked_moves.forget_send(track, slot);
     }
 
     /// Moves whenever a slot is given a state on purpose. A state given again with the bytes the
@@ -1887,7 +1898,7 @@ impl Engine {
             return false;
         }
         match id {
-            "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit" => true,
+            "session.new" | "session.open" | "session.close" | "session.revert" | "session.recovery.open" | "app.quit" => true,
             "track.new" | "track.duplicate" | "track.delete" => true,
             "track.create_click" | "track.split_into_mono" | "track.extract_midi" | "track.move_to_new_folder" => true,
             "track.merge_to_stereo" | "track.commit" | "track.bounce" => true,
@@ -2101,6 +2112,8 @@ impl Engine {
             start.undo_before_zoom_cancel.get_or_insert_with(|| self.undo.clone());
         }
         let journaled = self.journaled;
+        // The linked movement kept is the gesture's: a call that starts another one begins with none.
+        let linked_was = (!continuing).then(|| std::mem::take(&mut self.linked_moves));
         self.merge_continuing = continuing && before_len > 0;
         // The gesture's saved start is out of `self` while the command runs: hand the backup over.
         self.merge_backup = start.as_mut().and_then(|s| s.undo_before_zoom_cancel.take());
@@ -2113,6 +2126,9 @@ impl Engine {
         // The first tick's step, if it pushed one, took the capture.
         let pushed = !continuing && self.merge_capture.take().is_none();
         if r.is_err() {
+            if let Some(moves) = linked_was {
+                self.linked_moves = moves;
+            }
             self.merge_key = key_was;
             self.merge_start = if continuing { start.filter(|_| self.undo.len() == before_len) } else { start_was };
             return r;
@@ -2144,6 +2160,7 @@ impl Engine {
         // A gesture goes on only once it has a step: a first tick that changed nothing leaves the
         // next one a first tick too, so that one's step is its own and not merged into an earlier one.
         self.merge_key = (continuing || pushed).then_some(key);
+        self.merge_steps += u64::from(pushed);
         Ok(r)
     }
 
@@ -2153,6 +2170,12 @@ impl Engine {
         if self.merge_hold.as_deref() != key {
             self.merge_hold = key.map(str::to_string);
         }
+    }
+
+    /// The number of the open gesture's undo step, if any: no two gestures have the same, also when both
+    /// have the held key (see [`Engine::hold_merge`]).
+    pub fn merge_step(&self) -> Option<u64> {
+        self.merge_key.as_ref().map(|_| self.merge_steps)
     }
 
     /// The gesture `execute_merged` is continuing, if any.
@@ -2177,6 +2200,27 @@ impl Engine {
             change(Arc::make_mut(&mut backup.doc));
         }
         true
+    }
+
+    /// How far linked controls would have moved past the end of their range in the gesture the running command continues;
+    /// nothing in any other command. Give it back with [`Engine::keep_linked_moves`].
+    pub(crate) fn linked_moves(&mut self) -> cmd::LinkedMoves {
+        if self.merge_continuing { std::mem::take(&mut self.linked_moves) } else { Default::default() }
+    }
+
+    /// A drag ended whose undo step stays open (an automation pass keeps it until Stop): the next one starts from where
+    /// the linked controls are.
+    pub fn end_linked_moves(&mut self) {
+        self.linked_moves = Default::default();
+    }
+
+    pub(crate) fn keep_linked_moves(&mut self, moves: cmd::LinkedMoves) -> &Session {
+        // Only `execute_merged` is part of a gesture (continuing one, or capturing a new one's first step): what a plain
+        // command held at an end is not for a later drag to wait for.
+        if self.merge_continuing || self.merge_capture.is_some() {
+            self.linked_moves = moves;
+        }
+        self.session()
     }
 
     /// End a gesture started with `execute_merged`.

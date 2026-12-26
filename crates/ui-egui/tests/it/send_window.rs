@@ -178,6 +178,65 @@ fn a_sends_name_opens_its_fader_and_its_letter_its_menu() {
     assert_eq!(h.state().ui.send_window, None, "and not the fader");
 }
 
+/// The mixer pans a mono track's send and leaves the channels of a wider one where they are. So a stereo track's send
+/// has its pan off, in the Send window and in the send's options menu, and says why, to a screen reader too.
+#[test]
+fn only_a_mono_tracks_send_has_a_pan_to_turn() {
+    let role = egui::accesskit::Role::Slider;
+    let says_why = |pan: &egui_kittest::Node<'_>| pan.accesskit_node().description().is_some_and(|d| d.starts_with("Only a mono track's send"));
+    for (format, on) in [("mono", true), ("stereo", false)] {
+        let (mut h, vox) = harness();
+        h.state_mut().engine.execute("track.change_width", &json!({"tracks": [vox.0], "format": format})).unwrap();
+        h.get_by_label("Verb, Send A level for Vox").click();
+        h.run_steps(3);
+        let knob = h.get_by_role_and_label(role, "Send pan (drag; double-click centres)");
+        let at = knob.rect().center();
+        assert_eq!(!knob.accesskit_node().is_disabled(), on, "{format}: the Send window's pan");
+        assert_eq!(says_why(&knob), !on, "{format}: the Send window's pan");
+        h.hover_at(at);
+        h.run_steps(60);
+        assert_eq!(h.query_by_label_contains("Only a mono track's send").is_some(), !on, "{format}: the reason shows on hover");
+
+        let slot = h.get_by_label("Verb, Send A level for Vox").rect().center();
+        h.hover_at(slot);
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos: slot, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        }
+        h.run_steps(3);
+        let slider = h.get_by_role_and_label(role, "Pan");
+        assert_eq!(!slider.accesskit_node().is_disabled(), on, "{format}: the options menu's pan");
+        assert_eq!(says_why(&slider), !on, "{format}: the options menu's pan");
+        let number = h.query_by_role_and_label(egui::accesskit::Role::SpinButton, "Pan");
+        assert_eq!(number.is_some(), on, "{format}: the slider's number box, which doesn't say why");
+    }
+}
+
+/// Ctrl is held for a fine drag of the pan when the track gets wider, as an agent can make it: the pan stays as it is stored.
+#[test]
+fn a_fine_drag_of_the_pan_ends_when_the_track_is_no_longer_mono() {
+    let (mut h, vox) = harness();
+    let pan = |h: &Harness<SoundApp>| h.state().engine.session().track(vox).unwrap().mixer.sends[0].as_ref().unwrap().pan;
+    let slot = h.get_by_label("Verb, Send A level for Vox").rect().center();
+    h.hover_at(slot);
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: slot, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.run_steps(3);
+    let rail = h.get_by_role_and_label(egui::accesskit::Role::Slider, "Pan").rect().center();
+    let drag_to = |h: &mut Harness<SoundApp>, x: f32| {
+        h.hover_at(rail + vec2(x, 0.0));
+        h.step();
+        pan(h)
+    };
+    h.event(Event::ModifiersChanged(Modifiers::COMMAND));
+    drag_to(&mut h, 0.0);
+    h.event(Event::PointerButton { pos: rail, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::COMMAND });
+    let (before, stored) = (drag_to(&mut h, 20.0), drag_to(&mut h, 30.0));
+    assert!(stored > before, "the drag moves the pan while the track is mono: {before} to {stored}");
+    h.state_mut().engine.execute("track.change_width", &json!({"tracks": [vox.0], "format": "stereo"})).unwrap();
+    assert_eq!([drag_to(&mut h, 40.0), drag_to(&mut h, 50.0)], [stored; 2]);
+}
+
 /// Cmd-click (Mac) / Ctrl-click (Windows) toggles a send's mute without opening the Send window or
 /// the destination menu, from both the level icon and the route area; a plain click still opens the window.
 #[test]

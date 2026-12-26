@@ -380,7 +380,7 @@ fn groups_menu(app: &mut SoundApp, ui: &mut Ui, display: &str, button: egui::Id)
     ui.separator();
     ui.menu_button(text("Display"), |ui| {
         for (show, label) in [("all", "All Groups"), ("edit", "Edit Groups"), ("mix", "Mix Groups")] {
-            if ui.radio(display == show, text(label)).clicked() {
+            if crate::widgets::radio(ui, display == show, text(label)).clicked() {
                 let _ = app.run("view.groups_display", json!({"show": show}));
                 ui.close();
             }

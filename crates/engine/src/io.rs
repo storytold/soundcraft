@@ -4280,6 +4280,13 @@ pub(crate) fn temp_names(file: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     (0..8).map(move |n| name_beside(&file, &format!(".{pid}-{n}.part")))
 }
 
+/// "~" and 16 digits that tell a name cut short from others that start the same: FNV-1a over all of its bytes, so the
+/// same in every run.
+fn name_mark(name: &[u8]) -> String {
+    let number = name.iter().fold(0xcbf2_9ce4_8422_2325_u64, |n, b| (n ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+    format!("~{number:016x}")
+}
+
 /// `file`'s name with `ending` added, for a file kept beside it. A name too long to take the
 /// ending is cut short and told apart by a number made from the whole name, so a file whose name
 /// is near the longest a file system allows can still be written. The number is the same in every
@@ -4306,9 +4313,7 @@ fn name_beside(file: &Path, ending: &str) -> PathBuf {
                 Some(text) if whole => fold_case(text).into(),
                 _ => name.to_os_string(),
             };
-            // FNV-1a over the name's bytes.
-            let number = spelled.as_encoded_bytes().iter().fold(0xcbf2_9ce4_8422_2325_u64, |n, b| (n ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
-            let mark = format!("~{number:016x}");
+            let mark = name_mark(spelled.as_encoded_bytes());
             let name = name.to_string_lossy();
             let mut end = room.saturating_sub(mark.len()).min(name.len());
             while !name.is_char_boundary(end) {

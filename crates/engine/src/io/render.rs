@@ -449,13 +449,24 @@ pub fn sanitize_name(n: &str) -> String {
 
 /// The name of the file for `track`'s stem of `song`, with `ending` after it. `AUX - Vocal` is an ordinary one,
 /// `Aux.L - Vocal` is a device's: it gets the song in brackets, which no other song's stem has. Where the two
-/// names are too long for one file name, each gets half of the room and what the other leaves of its half.
+/// names are too long for one file name, each gets half of the room and what the other leaves of its half. A song's
+/// name that is cut ends in a number made from all of it: a bounce replaces the stems it finds, which must not be
+/// those of another song whose name starts the same.
 pub(crate) fn stem_name(song: &str, track: &str, ending: &str) -> String {
+    let whole = song;
     let (song, track) = (name_part(song), name_part(track));
     let device = craft_docpath::classify(&format!("{song} - {track}")) == craft_docpath::PathKind::Device;
     let (before, between) = if device { ("(", ") - ") } else { ("", " - ") };
     let room = LONGEST_NAME.saturating_sub(before.len() + between.len() + ending.len());
-    let song = cut(&song, room.saturating_sub(track.len()).max(room / 2));
+    let left = room.saturating_sub(track.len()).max(room / 2);
+    // `name_part` already leaves out what comes after its limit.
+    let shorter = song.chars().count() < whole.trim().trim_start_matches('.').chars().count();
+    let song = if shorter || song.len() > left {
+        let mark = super::name_mark(whole.as_bytes());
+        format!("{}{mark}", cut(&song, left.saturating_sub(mark.len())))
+    } else {
+        song
+    };
     let track = cut(&track, room.saturating_sub(song.len()));
     format!("{before}{song}{between}{track}{ending}")
 }

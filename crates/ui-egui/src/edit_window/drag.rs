@@ -452,6 +452,8 @@ pub(super) fn trim_drag_snap(s: &Session, clip: ClipId, at: Samples, start: bool
 #[derive(Debug)]
 pub(super) struct DragPlan {
     pub(super) dest: Option<Vec<(TrackId, TrackId)>>,
+    /// Why there is no `dest` when a track is too narrow for one of the clips.
+    refusal: Option<String>,
     pub(super) groups: Vec<(TrackId, Samples, Vec<Samples>)>,
     /// The Shuffle slots for a copy, which leaves the clips (and so their slots) in place.
     copy_groups: Vec<(TrackId, Samples, Vec<Samples>)>,
@@ -580,6 +582,8 @@ fn build_plan(s: &Session, clips: &[ClipId], group_companions: bool, (from, to):
     let clips = horizontal_move_clips(s, clips, group_companions, from, to);
     let clips = clips.as_ref();
     let dest = if to == from { Some(Vec::new()) } else { ops::destinations(s, clips, from, to) };
+    let refusal = dest.as_ref().and_then(|dest| ops::move_refusal(s, clips, dest));
+    let dest = dest.filter(|_| refusal.is_none());
     let slots = |lifted: &[ClipId]| match &dest {
         Some(d) if s.edit.edit_mode == EditMode::Shuffle => {
             ops::shuffle_groups(s, clips, d).into_iter().map(|(t, first)| (t, first, ops::shuffle_slots(s, t, lifted))).collect()
@@ -596,7 +600,7 @@ fn build_plan(s: &Session, clips: &[ClipId], group_companions: bool, (from, to):
     let first = moving.iter().map(|c| c.start).min();
     let anchor = grabbed.as_ref().filter(|c| Some(c.start) != first && !matches!(s.edit.edit_mode, EditMode::Shuffle | EditMode::Spot)).map(|c| c.id);
     let time = (s.edit.edit_mode != EditMode::Shuffle).then(|| LandingTime::new(s, &moving, anchor, dest.as_deref().unwrap_or_default()));
-    DragPlan { dest, groups, copy_groups, moving, clips: clips.to_vec(), mode: s.edit.edit_mode, moving_ids, grabbed, anchor, time }
+    DragPlan { dest, refusal, groups, copy_groups, moving, clips: clips.to_vec(), mode: s.edit.edit_mode, moving_ids, grabbed, anchor, time }
 }
 
 impl DragPlan {
@@ -708,8 +712,8 @@ fn drop_clips(app: &mut SoundApp, drag: &ClipDrag) {
     let Some(dest) = &plan.dest else {
         // A track the clips can't land on: say so in the command's own words, so it reads (and
         // is translated) the same as when the command refuses it.
-        let why = crate::localization::error_text("the clips can't land there: past the last track, or on a track that can't hold them");
-        refuse_drop(app, why);
+        let why = plan.refusal.as_deref().unwrap_or("the clips can't land there: past the last track, or on a track that can't hold them");
+        refuse_drop(app, crate::localization::error_text(why));
         return;
     };
     let ids = plan.clips.iter().copied().collect();

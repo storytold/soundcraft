@@ -1145,6 +1145,20 @@ fn a_save_with_no_state_capture_keeps_queued_instrument_params() {
     assert_eq!(instrument_state(&app, keys), kept);
 }
 
+/// An edit a plugin editor still holds counts as unsaved work, also for an agent.
+#[test]
+fn recovering_other_work_is_refused_while_an_editor_holds_an_edit() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+    app.engine.mark_clean();
+    let open = |app: &mut SoundApp| app.run("session.recovery.open", json!({"dir": "/nowhere"})).unwrap_err();
+    let clean = open(&mut app);
+    push_queued_param(&mut app, keys, "cutoff", 44.0);
+    assert!(!app.engine.is_dirty());
+    let refused = open(&mut app);
+    assert!(refused.contains("unsaved changes") && !clean.contains("unsaved changes"), "{refused}\n{clean}");
+}
+
 /// A value queued for one instrument doesn't reach the one that replaces it, whether that has the
 /// parameter or not, and doesn't keep its state from being stored.
 #[test]
@@ -3973,6 +3987,32 @@ fn a_locate_back_while_touch_is_held_or_in_write_keeps_the_ride() {
     assert_eq!(app.engine.session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
 }
 
+/// While another track writes automation, everything until Stop is one undo step, but each drag of a grouped fader still
+/// starts from where the group is.
+#[test]
+fn a_grouped_fader_waits_at_the_end_for_one_drag_only_during_a_pass() {
+    let (mut app, kick, _) = kick_ride("read");
+    app.run("track.group", json!({"tracks": ["Kick", "Bass"], "attributes": ["volume"]})).unwrap();
+    app.engine.session_mut().tracks.iter_mut().find(|t| t.name == "Bass").unwrap().mixer.volume_db = 0.0;
+    app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": "write"})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 2);
+    let bass = |app: &SoundApp| app.engine.session().track_by_name("Bass").unwrap().mixer.volume_db;
+    // The Kick follows its automation again after each drag, so each one moves the Bass up.
+    for _ in 0..2 {
+        app.pointer_down = true;
+        crate::mix_window::move_track_fader(&mut app, kick, -10.0, 10.0);
+        play_frames(&mut app, 1);
+        let_go(&mut app);
+        app.end_idle_merge();
+    }
+    assert_eq!(bass(&app), 12.0);
+    let on_screen = crate::mix_window::mixer_display_volume_db(&app, app.engine.session().track(kick).unwrap(), kick);
+    app.pointer_down = true;
+    crate::mix_window::move_track_fader(&mut app, kick, on_screen, on_screen - 10.0);
+    assert!((bass(&app) - 2.0).abs() < 0.01, "10 dB down from the top, not {}", bass(&app));
+}
+
 /// Writing on from another place, after a locate or a loop wrap, leaves what plays before that place
 /// as it was: nobody heard it, and nothing was written over it.
 #[test]
@@ -4534,6 +4574,9 @@ fn an_edit_back_to_an_echoed_value_after_undo_is_real() {
     gain_report(&mut app, snare, -6.0);
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (0.0, 0.0));
+    // Past the moment in which the plugins still report what Undo just took back, but while the
+    // link's echo would still be waited for.
+    app.advance_test_clock(std::time::Duration::from_secs(1));
     gain_report(&mut app, snare, -6.0);
     assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0), "the edit on Snare links to Kick");
 }
@@ -4746,6 +4789,277 @@ fn assert_held_parameter_undo(app: &SoundApp, held: &[String], undo: usize, jour
     assert_eq!(&app.engine.journal, journal, "plugin-state blobs are not journaled");
 }
 
+/// Undo of a knob turned in a plugin's own window. A plugin still on the new value reports it once
+/// more after Undo: that is no new edit, so the old value stays and Redo is still there. Its window
+/// is shown the old value. A later turn is an edit again.
+#[test]
+fn undo_takes_back_a_knob_turned_in_the_plugins_window_and_redo_stays() {
+    let (mut app, kick, _) = linked_gain_pair();
+    let start = linked_gain(&app, kick);
+    gain_report(&mut app, kick, -6.0);
+    app.editor_corrections.as_mut().unwrap().clear();
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(app.editor_corrections.as_ref().unwrap().contains(&(kick, 1, "gain".into(), start)), "its window shows the old value");
+    let steps = app.engine.undo_history();
+    gain_report(&mut app, kick, -6.0);
+    assert_eq!(linked_gain(&app, kick), start);
+    assert_eq!(app.engine.undo_history(), steps, "the report adds no step");
+    app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(linked_gain(&app, kick), -6.0, "Redo brings the turn back");
+    gain_report(&mut app, kick, start);
+    assert_eq!(linked_gain(&app, kick), -6.0, "nor does a report of the old value take it away again");
+    app.advance_test_clock(std::time::Duration::from_secs(1));
+    gain_report(&mut app, kick, start);
+    assert_eq!(linked_gain(&app, kick), start, "a turn later on is an edit");
+}
+
+/// A CLAP window can't be shown a value: only the value just undone is taken for an echo, so the
+/// session still follows a new turn at once. The plugin itself gets the old value again.
+#[test]
+fn a_new_turn_right_after_undo_counts_where_the_window_cannot_be_shown_a_value() {
+    let (mut app, kick, _) = linked_gain_pair();
+    app.editor_corrections = None;
+    let start = linked_gain(&app, kick);
+    gain_report(&mut app, kick, -6.0);
+    app.run("edit.undo", json!({})).unwrap();
+    app.resent_params.clear();
+    gain_report(&mut app, kick, -6.0);
+    assert_eq!(linked_gain(&app, kick), start);
+    assert!(app.resent_params.contains(&(kick, 1, "gain")), "the plugin left the session's value");
+    gain_report(&mut app, kick, -3.0);
+    assert_eq!(linked_gain(&app, kick), -3.0);
+}
+
+/// The last report of a turn can still wait when Undo is pressed: it goes with the turn.
+#[test]
+fn undo_takes_back_a_report_that_was_still_waiting() {
+    let (mut app, kick, _) = linked_gain_pair();
+    let start = linked_gain(&app, kick);
+    gain_report(&mut app, kick, -3.0);
+    // Its window can't be shown a value, so a report read after Undo would count as an edit.
+    app.editor_corrections = None;
+    let mut waiting = vec![(kick, 1, "gain".to_string(), -6.0)];
+    app.editor_poll_fixture = Some(Box::new(move |_| (std::mem::take(&mut waiting), Vec::new(), Vec::new())));
+    app.run("edit.undo", json!({})).unwrap();
+    app.editor_poll_due = true;
+    app.apply_editor_edits();
+    assert_eq!(linked_gain(&app, kick), start);
+    assert!(app.engine.redo_label().is_some());
+    // The player never saw the value undone, so nothing changed for it: the plugin is told anyway.
+    assert!(app.resent_params.contains(&(kick, 1, "gain")));
+}
+
+/// The same for an instrument, which has its reports stored with its state a moment later.
+#[test]
+fn undo_takes_back_an_instruments_report_that_was_still_waiting() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let t = app.run("track.new", json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+    let track = TrackId(t);
+    let slot = soundcraft_mix::INSTRUMENT_SLOT;
+    let ins = app.engine.session().track(track).unwrap().instrument.clone().unwrap();
+    let param = &soundcraft_dsp::plugin_info(&ins.plugin).unwrap().params[0];
+    app.run("mix.insert_param", json!({"track": t, "slot": "instrument", "param": param.id, "value": param.min})).unwrap();
+    app.run("track.rename", json!({"track": t, "name": "Piano"})).unwrap();
+    app.editor_poll_fixture = Some(Box::new(|_| (Vec::new(), Vec::new(), Vec::new())));
+    app.store_editor_changes(vec![(track, slot, param.id.into(), param.max)], Vec::new());
+    app.run("edit.undo", json!({})).unwrap();
+    let now = app.engine.session().track(track).unwrap();
+    assert_eq!(now.name, "Piano", "Undo takes back the turn, not the step before it");
+    assert_eq!(now.instrument.as_ref().unwrap().params[param.id], param.min);
+    app.editor_poll_due = true;
+    app.apply_editor_edits();
+    assert!(app.engine.redo_label().is_some(), "and nothing comes after it");
+}
+
+/// A knob turned in one plugin's window and, a moment later, in an instrument's are two steps.
+#[test]
+fn an_instruments_turn_does_not_join_another_plugins() {
+    let (mut app, kick, _) = linked_gain_pair();
+    let t = app.run("track.new", json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+    let ins = app.engine.session().track(TrackId(t)).unwrap().instrument.clone().unwrap();
+    let param = &soundcraft_dsp::plugin_info(&ins.plugin).unwrap().params[0];
+    app.run("mix.insert_param", json!({"track": t, "slot": "instrument", "param": param.id, "value": param.min})).unwrap();
+    gain_report(&mut app, kick, -6.0);
+    app.store_editor_changes(vec![(TrackId(t), soundcraft_mix::INSTRUMENT_SLOT, param.id.into(), param.max)], Vec::new());
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.engine.session().track(TrackId(t)).unwrap().instrument.as_ref().unwrap().params[param.id], param.min);
+    assert_eq!(linked_gain(&app, kick), -6.0, "the insert's turn stays");
+}
+
+/// Another control of the same plugin used right after Undo is an edit.
+#[test]
+fn another_knob_turned_right_after_undo_counts() {
+    let (mut app, kick, _) = linked_gain_pair();
+    app.run("mix.insert", json!({"track": kick.0, "slot": 2, "plugin": "compressor"})).unwrap();
+    let params = soundcraft_dsp::plugin_info("compressor").unwrap().params;
+    let held = |app: &SoundApp, i: usize| app.engine.session().track(kick).unwrap().mixer.inserts[2].as_ref().unwrap().params[params[i].id];
+    let other = |app: &SoundApp, i: usize| if held(app, i) == params[i].max { params[i].min } else { params[i].max };
+    let first = other(&app, 0);
+    app.store_editor_changes(vec![(kick, 2, params[0].id.into(), first)], Vec::new());
+    app.run("edit.undo", json!({})).unwrap();
+    let second = other(&app, 1);
+    app.store_editor_changes(vec![(kick, 2, params[1].id.into(), second)], Vec::new());
+    assert_eq!(held(&app, 1), second);
+    assert_ne!(held(&app, 0), first);
+}
+
+/// One knob can move two values, which the plugin reports in turns: one Undo takes the turn back.
+/// A turn after a pause is a step of its own, also while a control in SoundCraft's window has the keyboard, as
+/// one does once a plugin's window was opened with it.
+#[test]
+fn a_knob_that_moves_two_values_is_one_undo_step() {
+    one_step_per_turn(false);
+    one_step_per_turn(true);
+}
+
+fn one_step_per_turn(keyboard: bool) {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.advance_test_clock(std::time::Duration::ZERO);
+    app.wants_keyboard = keyboard;
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "compressor"})).unwrap();
+    let held = |app: &SoundApp| app.engine.session().track(kick).unwrap().mixer.inserts[1].as_ref().unwrap().params.clone();
+    let ids: Vec<String> = held(&app).keys().take(2).cloned().collect();
+    let info = soundcraft_dsp::plugin_info("compressor").unwrap();
+    let turn = |app: &mut SoundApp, share: f32| {
+        for id in &ids {
+            let p = info.param(id).unwrap();
+            app.store_editor_changes(vec![(kick, 1, id.clone(), p.min + (p.max - p.min) * share)], Vec::new());
+            // Every frame ends the gestures of a pointer that is up in SoundCraft's own window.
+            app.end_idle_merge();
+        }
+    };
+    let (start, steps) = (held(&app), app.engine.undo_history().len());
+    turn(&mut app, 0.3);
+    turn(&mut app, 0.35);
+    turn(&mut app, 0.4);
+    assert_eq!(app.engine.undo_history().len(), steps + 1);
+    let first = held(&app);
+    // No frame needs to come between two turns.
+    app.advance_test_clock(std::time::Duration::from_secs(1));
+    turn(&mut app, 0.6);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(held(&app), first);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(held(&app), start);
+}
+
+/// A knob turned in a plugin's window during playback, reported once a frame, is one step in every automation mode. A
+/// fader dragged right after it in SoundCraft's window is another.
+#[test]
+fn a_turn_during_playback_is_one_step_also_with_a_track_in_touch() {
+    let steps = |mode: &str, values: usize| {
+        let (mut app, kick, _) = kick_ride(mode);
+        app.advance_test_clock(std::time::Duration::ZERO);
+        app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "compressor"})).unwrap();
+        let info = soundcraft_dsp::plugin_info("compressor").unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 2);
+        let before = app.engine.undo_history().len();
+        for i in 1..=10 {
+            for p in info.params.iter().filter(|p| p.max - p.min > 10.0).take(values) {
+                let value = p.min + (p.max - p.min) * 0.05 * i as f32;
+                app.store_editor_changes(vec![(kick, 1, p.id.into(), value)], Vec::new());
+            }
+            app.end_idle_merge();
+            app.advance_test_clock(std::time::Duration::from_millis(50));
+            play_frames(&mut app, 1);
+        }
+        let turn = app.engine.undo_history().len() - before;
+        // The pointer goes down in SoundCraft's window.
+        app.end_plugin_turn();
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.engine.execute_merged("mix.pan", &json!({"tracks": [snare.0], "pan": 0.5}), "pan:drag").unwrap();
+        (turn, app.engine.undo_history().len() - before)
+    };
+    let seen = [("read", 1), ("read", 2), ("touch", 1), ("touch", 2)].map(|(mode, values)| steps(mode, values));
+    assert_eq!(seen, [(1, 2); 4]);
+}
+
+/// An instrument on a new track whose parameter the session holds.
+fn keys_with_a_value(app: &mut SoundApp) -> (TrackId, &'static soundcraft_dsp::ParamInfo) {
+    let t = app.run("track.new", json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+    let ins = app.engine.session().track(TrackId(t)).unwrap().instrument.clone().unwrap();
+    let param = &soundcraft_dsp::plugin_info(&ins.plugin).unwrap().params[0];
+    app.run("mix.insert_param", json!({"track": t, "slot": "instrument", "param": param.id, "value": param.min})).unwrap();
+    app.editor_poll_fixture = Some(Box::new(|_| (Vec::new(), Vec::new(), Vec::new())));
+    (TrackId(t), param)
+}
+
+/// An instrument's values are stored at every short pause of a turn. That is still one step, however long it goes on
+/// between two pauses; after a real pause the next turn is another. With a control in SoundCraft's window that has the
+/// keyboard, or a track in Touch, too.
+#[test]
+fn an_instruments_turn_is_one_undo_step() {
+    for (mode, keyboard) in [("read", false), ("read", true), ("touch", false), ("touch", true)] {
+        let (mut app, kick, _) = kick_ride(mode);
+        app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "gain"})).unwrap();
+        app.advance_test_clock(std::time::Duration::ZERO);
+        let (keys, param) = keys_with_a_value(&mut app);
+        app.wants_keyboard = keyboard;
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 2);
+        let before = app.engine.undo_history().len();
+        let held = |app: &SoundApp| app.engine.session().track(keys).unwrap().instrument.as_ref().unwrap().params[param.id];
+        let turn = |app: &mut SoundApp, from: f32| {
+            for i in 0..24 {
+                let value = param.min + (param.max - param.min) * (from + 0.01 * i as f32);
+                app.store_editor_changes(vec![(keys, soundcraft_mix::INSTRUMENT_SLOT, param.id.into(), value)], Vec::new());
+                app.end_idle_merge();
+                app.advance_test_clock(std::time::Duration::from_millis(100));
+                play_frames(app, 1);
+                // A frame without a report every now and then.
+                if i % 8 == 7 {
+                    app.take_waiting_edits();
+                    app.end_idle_merge();
+                }
+            }
+        };
+        gain_report(&mut app, kick, -6.0);
+        app.advance_test_clock(std::time::Duration::from_secs(1));
+        turn(&mut app, 0.1);
+        let first = held(&app);
+        assert_eq!(app.engine.undo_history().len(), before + 2, "{mode} {keyboard}: an insert's turn and this one");
+        app.advance_test_clock(std::time::Duration::from_secs(1));
+        turn(&mut app, 0.5);
+        assert_eq!(app.engine.undo_history().len(), before + 3, "{mode} {keyboard}");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(held(&app), first);
+    }
+}
+
+/// Two steps taken back in quick succession: a late report of the first is still no edit, nor after one of the two values
+/// was turned again.
+#[test]
+fn a_late_report_is_no_edit_after_a_second_undo() {
+    let (mut app, kick, _) = linked_gain_pair();
+    app.editor_corrections = None;
+    app.run("mix.insert", json!({"track": kick.0, "slot": 2, "plugin": "compressor"})).unwrap();
+    let info = soundcraft_dsp::plugin_info("compressor").unwrap();
+    let [a, b] = [0, 1].map(|i| &info.params[i]);
+    let held = |app: &SoundApp, id: &str| app.engine.session().track(kick).unwrap().mixer.inserts[2].as_ref().unwrap().params[id];
+    let start = [a, b].map(|p| held(&app, p.id));
+    let turned = [a, b].map(|p| p.min + (p.max - p.min) * 0.37);
+    let report = |app: &mut SoundApp, id: &str, value: f32| app.store_editor_changes(vec![(kick, 2, id.into(), value)], Vec::new());
+    for (p, value) in [a, b].into_iter().zip(turned) {
+        report(&mut app, p.id, value);
+        app.advance_test_clock(std::time::Duration::from_secs(1));
+        app.end_idle_merge();
+    }
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    for (p, value) in [b, a].into_iter().zip([turned[1], turned[0]]) {
+        report(&mut app, p.id, value);
+    }
+    assert_eq!([a, b].map(|p| held(&app, p.id)), start);
+    assert!(app.engine.redo_label().is_some());
+    // One is turned again: only for that one the report was an edit.
+    let new = a.min + (a.max - a.min) * 0.61;
+    report(&mut app, a.id, new);
+    report(&mut app, b.id, turned[1]);
+    assert_eq!([a, b].map(|p| held(&app, p.id)), [new, start[1]]);
+}
+
 /// Drags the Kick fader over eight frames, with Mix in the main window or in a native window of its own that may cover
 /// the main one, while a Touch pass plays or while stopped. With `again` it is let go, grabbed again within one frame
 /// and dragged back. Returns how many undo steps that made and how many volume points it wrote.
@@ -4877,6 +5191,48 @@ fn exporting_tracks_as_a_session_stores_the_plugins_settings_first() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A knob turned in a plugin's window during playback with a track in Touch, and right after it a control dragged in
+/// SoundCraft's own window with a real press: two steps.
+#[test]
+fn a_press_in_soundcrafts_window_ends_a_turn_in_a_plugins() {
+    use egui::{Event, Modifiers, PointerButton, accesskit::Role, vec2};
+    use egui_kittest::kittest::Queryable;
+    let (mut app, kick, _) = kick_ride("touch");
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    app.run("mix.insert", json!({"track": snare.0, "slot": 1, "plugin": "gain"})).unwrap();
+    app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "compressor"})).unwrap();
+    app.advance_test_clock(std::time::Duration::ZERO);
+    app.ui.plugin_windows = vec![(snare, 1)];
+    let mut h =
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let from = h.get_by_role_and_label(Role::SpinButton, "Gain").rect().center();
+    h.event(Event::PointerMoved(from));
+    h.state_mut().run("transport.play", json!({})).unwrap();
+    h.run_steps(3);
+    let before = h.state().engine.undo_history().len();
+    let p = soundcraft_dsp::plugin_info("compressor").unwrap().params.iter().find(|p| p.max - p.min > 10.0).unwrap();
+    for i in 1..=5 {
+        h.state_mut().store_editor_changes(vec![(kick, 1, p.id.into(), p.min + (p.max - p.min) * 0.05 * i as f32)], Vec::new());
+        h.run_steps(1);
+    }
+    assert_eq!(h.state().engine.undo_history().len(), before + 1, "the turn");
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.event(button(from, true));
+    h.run_steps(1);
+    for i in 1..=5 {
+        h.event(Event::PointerMoved(from + vec2(6.0 * i as f32, 0.0)));
+        h.run_steps(1);
+    }
+    assert_eq!(h.state().engine.undo_history().len(), before + 2, "and the drag");
+}
+
 /// Send To picks the folder itself, so the status line says where the score went.
 #[test]
 fn sending_the_score_says_where_the_file_is() {
@@ -4935,6 +5291,169 @@ fn recover_keeps_the_open_session_when_its_changes_can_not_be_autosaved() {
         soundcraft_engine::autosave::recover_with_status(&mut next, l).is_ok() && next.session().track_by_name("Mine").is_some()
     });
     assert!(mine, "{kept:?}");
+}
+
+/// An instrument's knob turned away and back right after Undo, in a window that can't be shown a value (CLAP): what it
+/// was left on is stored, also when that is the value Undo gave back or the one it took away.
+#[test]
+fn an_instruments_knob_turned_away_and_back_right_after_undo_counts() {
+    for (pause, back) in [(false, 0.0), (false, 0.4), (true, 0.0), (true, 0.4)] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.advance_test_clock(std::time::Duration::ZERO);
+        let (keys, param) = keys_with_a_value(&mut app);
+        let at = |share: f32| param.min + (param.max - param.min) * share;
+        let held = |app: &SoundApp| app.engine.session().track(keys).unwrap().instrument.as_ref().unwrap().params[param.id];
+        let report = |app: &mut SoundApp, share: f32| {
+            app.store_editor_changes(vec![(keys, soundcraft_mix::INSTRUMENT_SLOT, param.id.into(), at(share))], Vec::new());
+        };
+        report(&mut app, 0.4);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(held(&app), at(0.0));
+        report(&mut app, 0.7);
+        if pause {
+            app.take_waiting_edits();
+        }
+        report(&mut app, back);
+        app.take_waiting_edits();
+        assert_eq!(held(&app), at(back), "a frame without a report in between: {pause}");
+    }
+}
+
+/// A knob turned in an instrument's window after a control in SoundCraft's window was used that still has the keyboard,
+/// a text box say, is a step of its own. The values an instrument moves along with a knob in its panel are not.
+#[test]
+fn an_instruments_turn_leaves_the_step_of_a_control_with_the_keyboard() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.advance_test_clock(std::time::Duration::ZERO);
+    let (keys, param) = keys_with_a_value(&mut app);
+    let held = |app: &SoundApp| app.engine.session().track(keys).unwrap().instrument.as_ref().unwrap().params[param.id];
+    let turn = |app: &mut SoundApp| {
+        let value = param.min + (param.max - param.min) * 0.4;
+        app.store_editor_changes(vec![(keys, soundcraft_mix::INSTRUMENT_SLOT, param.id.into(), value)], Vec::new());
+        app.take_waiting_edits();
+    };
+    app.wants_keyboard = true;
+    app.store_track_comments(keys, "Soft");
+    turn(&mut app);
+    assert_ne!(held(&app), param.min);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!((held(&app), app.engine.session().track(keys).unwrap().comments.as_str()), (param.min, "Soft"));
+
+    app.advance_test_clock(std::time::Duration::from_secs(1));
+    let steps = app.engine.undo_history().len();
+    let other = &soundcraft_dsp::plugin_info(&app.engine.session().track(keys).unwrap().instrument.as_ref().unwrap().plugin).unwrap().params[1];
+    let set = json!({"track": keys.0, "slot": "instrument", "param": other.id, "value": other.max});
+    app.engine.execute_merged("mix.insert_param", &set, &format!("instrument_param:{}:{}", keys.0, other.id)).unwrap();
+    turn(&mut app);
+    assert_ne!(held(&app), param.min);
+    assert_eq!(app.engine.undo_history().len(), steps + 1, "the panel's knob and what moved with it");
+}
+
+/// The same while a track in Touch plays, when every step has the key of the automation pass: also after a turn in the
+/// instrument's window.
+#[test]
+fn an_instruments_panel_keeps_its_step_during_an_automation_pass() {
+    let (mut app, _, _) = kick_ride("touch");
+    app.advance_test_clock(std::time::Duration::ZERO);
+    let (keys, param) = keys_with_a_value(&mut app);
+    app.wants_keyboard = true;
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 2);
+    let held = |app: &SoundApp| app.engine.session().track(keys).unwrap().instrument.as_ref().unwrap().params[param.id];
+    let turn = |app: &mut SoundApp, share: f32| {
+        let value = param.min + (param.max - param.min) * share;
+        app.store_editor_changes(vec![(keys, soundcraft_mix::INSTRUMENT_SLOT, param.id.into(), value)], Vec::new());
+        app.take_waiting_edits();
+        assert_eq!(held(app), value);
+    };
+    // As the panel's field does with a typed value.
+    let other = &soundcraft_dsp::plugin_info(&app.engine.session().track(keys).unwrap().instrument.as_ref().unwrap().plugin).unwrap().params[1];
+    let typed = |app: &mut SoundApp, value: f32| {
+        app.engine.end_merge();
+        let set = json!({"track": keys.0, "param": other.id, "value": value});
+        app.engine.execute_merged("mix.instrument_param", &set, &format!("instrument_param:{}:{}", keys.0, other.id)).unwrap();
+        app.instrument_value_set(keys);
+    };
+    turn(&mut app, 0.2);
+    let steps = |app: &SoundApp| app.engine.undo_history().len();
+    let before = steps(&app);
+    typed(&mut app, other.max);
+    turn(&mut app, 0.4);
+    assert_eq!(steps(&app), before + 1, "the typed value and what moved with it");
+
+    // A text box's step is not the panel's, though the panel was used before it.
+    typed(&mut app, other.min);
+    app.engine.end_merge();
+    app.store_track_comments(keys, "Soft");
+    let before = steps(&app);
+    turn(&mut app, 0.6);
+    assert_eq!(steps(&app), before + 1, "a turn in the window after typing elsewhere");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.engine.session().track(keys).unwrap().comments, "Soft");
+}
+
+/// A press in the separate Mix window ends a turn in a plugin's window as one in the main window does. With a track in
+/// Touch what is dragged there would otherwise join the turn's step.
+#[test]
+fn a_press_in_the_separate_mix_window_ends_a_turn_in_a_plugins() {
+    use egui::{Event, Modifiers, PointerButton, RawInput, Rect, pos2, vec2};
+    use std::cell::Cell;
+    thread_local! {
+        static PRESSED: Cell<bool> = const { Cell::new(false) };
+    }
+    fn render_mix(ctx: &egui::Context, viewport: egui::ImmediateViewport<'_>) {
+        let button = Event::PointerButton { pos: pos2(1.0, 1.0), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+        let raw = RawInput {
+            viewport_id: viewport.ids.this,
+            viewports: [(viewport.ids.this, egui::ViewportInfo::default())].into_iter().collect(),
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 720.0))),
+            events: if PRESSED.get() { vec![button] } else { Vec::new() },
+            ..Default::default()
+        };
+        ctx.run_ui(raw, viewport.viewport_ui_cb).textures_delta.clear();
+    }
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    ctx.set_embed_viewports(false);
+    egui::Context::set_immediate_viewport_renderer(render_mix);
+    for (pressed, steps) in [(false, 1), (true, 2)] {
+        let (mut app, kick, _) = kick_ride("touch");
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("mix.insert", json!({"track": kick.0, "slot": 1, "plugin": "gain"})).unwrap();
+        app.advance_test_clock(std::time::Duration::ZERO);
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 2);
+        let before = app.engine.undo_history().len();
+        gain_report(&mut app, kick, -6.0);
+        PRESSED.set(pressed);
+        ctx.run_ui(RawInput::default(), |ui| crate::mix_window::show_separate(&mut app, ui.ctx())).textures_delta.clear();
+        app.engine.execute_merged("mix.pan", &json!({"track": snare.0, "pan": 0.5}), "pan").unwrap();
+        assert_eq!(app.engine.undo_history().len(), before + steps, "pressed: {pressed}");
+    }
+}
+
+/// Picking a step in the Undo History window goes back to that step, also with a full history and an edit in a plugin's
+/// window that wasn't stored yet, which is one more step.
+#[test]
+fn picking_a_step_of_a_full_undo_history_takes_a_waiting_edit_into_account() {
+    use egui_kittest::kittest::Queryable;
+    let (mut app, kick, _) = linked_gain_pair();
+    for name in ["One", "Two", "Three", "Four"] {
+        app.run("track.rename", json!({"track": kick.0, "name": name})).unwrap();
+    }
+    app.engine.set_history_limit(4);
+    let mut waiting = Some(vec![(kick, 1, "gain".into(), -6.0)]);
+    app.editor_poll_fixture = Some(Box::new(move |_| (waiting.take().unwrap_or_default(), Vec::new(), Vec::new())));
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(crate::framework::install_headless)
+        .with_size(egui::vec2(400.0, 400.0))
+        .build_ui_state(|ui, app: &mut SoundApp| crate::panels::undo_history(app, ui), app);
+    h.run_steps(2);
+    h.get_by_label_contains("2  ").click();
+    h.run_steps(2);
+    let app = h.state();
+    assert_eq!((app.engine.session().track(kick).unwrap().name.as_str(), app.engine.undo_history().len()), ("Two", 2));
+    assert_eq!(app.engine.history_limit, 4);
 }
 
 /// Riding one fader of a group in Touch or Latch writes the ride of every member, each from the level its own curve
