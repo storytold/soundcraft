@@ -440,24 +440,59 @@ pub fn commit_track(e: &mut Engine, t: TrackId, failed: &mut Vec<FailedPlugin>) 
 pub fn sanitize_name(n: &str) -> String {
     let s = name_part(n);
     // No longer than any other name, so it stays as it is when it is cleaned again.
-    if craft_docpath::classify(&s) == craft_docpath::PathKind::Device { format!("_{s}").chars().take(MAX_NAME_PART).collect() } else { s }
+    if craft_docpath::classify(&s) == craft_docpath::PathKind::Device { shortened(&format!("_{s}")) } else { s }
 }
 
-/// The name, without its extension, of the file for `track`'s stem of `song`. `AUX - Vocal` is an ordinary one,
-/// `Aux.L - Vocal` is a device's: it gets the song in brackets, which no other song's stem has.
-pub(crate) fn stem_name(song: &str, track: &str) -> String {
+/// The name of the file for `track`'s stem of `song`, with `ending` after it. `AUX - Vocal` is an ordinary one,
+/// `Aux.L - Vocal` is a device's: it gets the song in brackets, which no other song's stem has. Where the two
+/// names are too long for one file name, each gets half of the room and what the other leaves of its half.
+pub(crate) fn stem_name(song: &str, track: &str, ending: &str) -> String {
     let (song, track) = (name_part(song), name_part(track));
-    let s = format!("{song} - {track}");
-    if craft_docpath::classify(&s) == craft_docpath::PathKind::Device { format!("({song}) - {track}") } else { s }
+    let device = craft_docpath::classify(&format!("{song} - {track}")) == craft_docpath::PathKind::Device;
+    let (before, between) = if device { ("(", ") - ") } else { ("", " - ") };
+    let room = LONGEST_NAME.saturating_sub(before.len() + between.len() + ending.len());
+    let song = cut(&song, room.saturating_sub(track.len()).max(room / 2));
+    let track = cut(&track, room.saturating_sub(song.len()));
+    format!("{before}{song}{between}{track}{ending}")
+}
+
+/// The longest file name most file systems take: bytes on Linux, and on macOS and Windows UTF-16
+/// units, which a name never has more of than bytes.
+pub(super) const LONGEST_NAME: usize = 255;
+
+/// As much of `name` as a file name has room for in front of `ending` (a number, an extension). Two names can be
+/// the same once they are cut, as two that differ only in a replaced character are.
+pub fn fit_name<'a>(name: &'a str, ending: &str) -> &'a str {
+    cut(name, LONGEST_NAME.saturating_sub(ending.len()))
+}
+
+/// The file name of `name` and `ending`, with `name` cut to what there is room for ([`fit_name`]).
+pub(crate) fn with_ending(name: &str, ending: &str) -> String {
+    format!("{}{ending}", fit_name(name, ending))
+}
+
+/// What the `k`th file of one name ends in: `.wav`, `-2.wav`, `-3.wav` and so on.
+pub(super) fn numbered(k: u32, ext: &str) -> String {
+    if k < 2 { format!(".{ext}") } else { format!("-{k}.{ext}") }
+}
+
+/// The first `room` bytes of `name`, or less where they would end inside a character.
+fn cut(name: &str, room: usize) -> &str {
+    &name[..name.floor_char_boundary(room)]
 }
 
 /// The most characters [`name_part`] keeps of a name.
 const MAX_NAME_PART: usize = 100;
 
+/// `s` with no more characters than [`MAX_NAME_PART`], and no longer than a file name can be.
+fn shortened(s: &str) -> String {
+    fit_name(&s.chars().take(MAX_NAME_PART).collect::<String>(), "").into()
+}
+
 /// `n` as a later part of a file name (`Song - AUX.wav`), where a device's name is an ordinary word.
 pub fn name_part(n: &str) -> String {
     let s: String = n.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '.') { c } else { '_' }).collect();
-    let s: String = s.trim().trim_start_matches('.').chars().take(MAX_NAME_PART).collect();
+    let s = shortened(s.trim().trim_start_matches('.'));
     if s.is_empty() { "untitled".into() } else { s }
 }
 
@@ -477,10 +512,10 @@ mod name_tests {
     #[test]
     fn stems_of_a_song_named_like_a_device_have_names_of_their_own() {
         for song in ["AUX", "Aux.L"] {
-            assert_ne!(stem_name(song, "Vocal"), stem_name(&format!("_{song}"), "Vocal"));
+            assert_ne!(stem_name(song, "Vocal", ".wav"), stem_name(&format!("_{song}"), "Vocal", ".wav"));
         }
         for song in ["AUX", "Aux.L", "Song"] {
-            let file = format!("{}.wav", stem_name(song, "NUL"));
+            let file = stem_name(song, "NUL", ".wav");
             assert_ne!(craft_docpath::classify(&file), craft_docpath::PathKind::Device, "{file}");
         }
     }
@@ -503,6 +538,34 @@ mod name_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(missing, Vec::<String>::new());
         assert_eq!(sanitize_name("Auxiliary"), "Auxiliary", "only the reserved names change");
+    }
+
+    /// A file name holds 255 bytes on Linux, which is 85 kana. Each source still gets a file and plays its own audio
+    /// when the session is opened again, there too, and a name the file has room for stays as it is.
+    #[test]
+    fn audio_with_a_name_too_long_for_a_file_opens_again() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-long-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Song.scraft");
+        let mut s = Session::default();
+        // There is room for 83 kana and `.wav`, but not for a number too. The last two differ in what is cut off.
+        let kana = |n: usize| "か".repeat(n);
+        for (i, name) in [kana(83), kana(83), kana(100), kana(90) + "1", kana(90) + "2"].iter().enumerate() {
+            let audio = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.1 * (i + 1) as f32; 480]] };
+            add_source(&mut s, name, audio, None, FileFormat::Wav);
+        }
+        let mut e = Engine::new(s);
+        crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+        let mut again = Engine::default();
+        let missing = crate::io::open_session(&mut again, &path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(missing, Vec::<String>::new());
+        let s = again.session();
+        let levels: Vec<f32> = s.sources.iter().map(|src| s.pool.get(src.id).unwrap().buffer.channels[0][0]).collect();
+        assert!(levels.is_sorted_by(|a, b| a < b), "each source plays its own audio: {levels:?}");
+        let files: Vec<&str> = s.sources.iter().map(|src| src.path.strip_prefix("Audio Files/").unwrap()).collect();
+        assert!(files.iter().all(|f| f.len() <= 255 && f.starts_with(&kana(80))), "{files:?}");
+        assert_eq!(files[0], kana(83) + ".wav");
     }
 
     #[test]
