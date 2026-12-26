@@ -345,3 +345,48 @@ fn stereo_send_punch_inside_a_callback_matches_split_callbacks() {
         }
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn first_send_use_and_live_slot_changes_do_not_allocate() {
+    // Isolate the audio-thread marker even when the test runner reuses its thread.
+    std::thread::spawn(|| {
+        soundcraft_mix::mark_audio_thread();
+        for format in [ChannelFormat::Stereo, ChannelFormat::Surround51] {
+            let mut f = fixture(format, format);
+            let mut mix = engine();
+            let mut out = vec![vec![0.0; 64]; format.channels()];
+            mix.set_external_instances(true);
+            let mut maker = soundcraft_mix::PartsMaker::default();
+            for (step, (slot, target, muted)) in [
+                (0, Route::Bus(f.bus), false),
+                (1, Route::Bus(f.bus), true),
+                (1, Route::Bus(f.bus), false),
+                (2, Route::Bus(f.bus), false),
+                (3, Route::None, false),
+                (3, Route::Bus(f.bus), false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let sends = &mut f.session.track_mut(f.source).unwrap().mixer.sends;
+                sends.fill(None);
+                let mut active = send(f.bus);
+                active.mute = muted;
+                active.target = target;
+                sends[slot] = Some(active);
+                if let Some((parts, next)) = maker.parts(&f.session, 48_000.0, 256, &[], &[]) {
+                    assert!(mix.offer(parts).is_none());
+                    maker = next;
+                }
+                mix.ensure_synced(&f.session);
+                // Count the very first render after preparation, without a warm-up block.
+                let stats = allocation_counter::measure(|| mix.render(&f.session, (step * 64) as i64, 64, &mut out));
+                assert_eq!((stats.count_total, stats.count_current), (0, 0), "{format:?}, block {step}: {stats:?}");
+                assert_eq!(out.iter().flatten().any(|x| *x != 0.0), !matches!(step, 1 | 4));
+            }
+        }
+    })
+    .join()
+    .unwrap();
+}
