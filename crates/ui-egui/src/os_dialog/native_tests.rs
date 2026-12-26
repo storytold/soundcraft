@@ -93,40 +93,56 @@ fn appearance_applies_scale_after_release_or_focus_loss() {
 }
 
 #[test]
-fn a_clip_effects_edit_across_an_idle_frame_undoes_in_one_step() {
+fn a_clip_effects_edit_across_an_idle_frame_undoes_in_one_step() -> Result<(), Box<dyn std::error::Error>> {
     for end in ["Enter", "blur", "close"] {
-        check_gain(end);
+        check_gain(end)?;
     }
+    Ok(())
 }
 
-fn check_gain(end: &str) {
+/// Clip Effects in a window of its own for a clip with its gain at 6, and where the session keeps that gain.
+fn clip_effects() -> Result<(SoundApp, Context, String), String> {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
-    let clip = app.engine.session().track_by_name("Kick").unwrap().clips().iter().find(|c| c.is_audio()).unwrap().id;
-    app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
-    app.run("clip.effects_set", json!({"clips": [clip.0], "params": {"gain": 6.0}})).unwrap();
+    let kick = app.engine.session().track_by_name("Kick").ok_or("missing Kick track")?;
+    let clip = kick.clips().iter().find(|c| c.is_audio()).ok_or("missing Kick audio clip")?.id;
+    app.run("edit.select", json!({"clips": [clip.0]}))?;
+    app.run("clip.effects_set", json!({"clips": [clip.0], "params": {"gain": 6.0}}))?;
     app.engine.end_merge();
     app.ui.show_clip_effects = true;
     let ctx = prepare(&mut app, "Clip Effects");
-    let draw = |app: &mut SoundApp, events| frame(&ctx, app, "Clip Effects", events);
-    let key = format!("clip_fx.{}.gain", clip.0);
-    let gain = |app: &SoundApp| app.engine.session().edit.values[&key];
-    let original = gain(&app);
+    Ok((app, ctx, format!("clip_fx.{}.gain", clip.0)))
+}
+
+fn key(key: Key, modifiers: Modifiers) -> Event {
+    Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+}
+
+/// Types 12 over the gain in its value field, an idle frame between the digits. The field stays open.
+fn type_twelve(ctx: &Context, app: &mut SoundApp, gain: &str) {
+    let draw = |app: &mut SoundApp, events| frame(ctx, app, "Clip Effects", events);
     let rail = SLIDER.get();
     let value = VALUE.get();
     assert!(value.left() > rail.right() && (value.center().y - rail.center().y).abs() < 4.0, "{value:?}, {rail:?}");
     let at = value.center();
-    draw(&mut app, vec![Event::PointerMoved(at)]);
-    draw(&mut app, vec![press(at, true)]);
-    draw(&mut app, vec![press(at, false)]);
-    draw(&mut app, vec![]);
-    draw(&mut app, vec![]);
-    let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
-    draw(&mut app, vec![key(Key::A, Modifiers::COMMAND), Event::Text("1".into())]);
-    draw(&mut app, vec![]);
-    assert_eq!(gain(&app), 1.0);
-    draw(&mut app, vec![]);
-    draw(&mut app, vec![Event::Text("2".into())]);
-    draw(&mut app, vec![]);
+    draw(app, vec![Event::PointerMoved(at)]);
+    draw(app, vec![press(at, true)]);
+    draw(app, vec![press(at, false)]);
+    draw(app, vec![]);
+    draw(app, vec![]);
+    draw(app, vec![key(Key::A, Modifiers::COMMAND), Event::Text("1".into())]);
+    draw(app, vec![]);
+    assert_eq!(app.engine.session().edit.values[gain], 1.0);
+    draw(app, vec![]);
+    draw(app, vec![Event::Text("2".into())]);
+    draw(app, vec![]);
+}
+
+fn check_gain(end: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let (mut app, ctx, gain_key) = clip_effects()?;
+    let draw = |app: &mut SoundApp, events| frame(&ctx, app, "Clip Effects", events);
+    let gain = |app: &SoundApp| app.engine.session().edit.values[&gain_key];
+    let original = gain(&app);
+    type_twelve(&ctx, &mut app, &gain_key);
     match end {
         "Enter" => draw(&mut app, vec![key(Key::Enter, Modifiers::NONE)]),
         "blur" => {
@@ -139,10 +155,37 @@ fn check_gain(end: &str) {
     assert_eq!(gain(&app), 12.0);
     assert_eq!(app.ui.show_clip_effects, end != "close");
     assert!(app.engine.merge_key().is_none(), "{end} ends the edit");
-    app.engine.execute("edit.undo", &json!({})).unwrap();
+    app.engine.execute("edit.undo", &json!({}))?;
     assert_eq!(gain(&app), original);
-    app.engine.execute("edit.redo", &json!({})).unwrap();
+    app.engine.execute("edit.redo", &json!({}))?;
     assert_eq!(gain(&app), 12.0);
+    Ok(())
+}
+
+/// The field of a typed value stays open through a drag of the rail. What the pointer sets is an undo step of its own
+/// all the same, and so is what is typed after it, as where Clip Effects is drawn in the main window.
+#[test]
+fn a_drag_of_the_clip_effects_rail_after_a_typed_gain_is_a_step_of_its_own() {
+    let (mut app, ctx, gain_key) = clip_effects().unwrap();
+    let draw = |app: &mut SoundApp, events| frame(&ctx, app, "Clip Effects", events);
+    let gain = |app: &SoundApp| app.engine.session().edit.values[&gain_key];
+    type_twelve(&ctx, &mut app, &gain_key);
+    let typed = gain(&app);
+    let from = SLIDER.get().left_center() + vec2(12.0, 0.0);
+    let to = from + vec2(30.0, 0.0);
+    draw(&mut app, vec![Event::PointerMoved(from), press(from, true)]);
+    draw(&mut app, vec![Event::PointerMoved(to)]);
+    draw(&mut app, vec![press(to, false)]);
+    draw(&mut app, vec![]);
+    let dragged = gain(&app);
+    assert!(dragged < typed, "the rail took the drag: {dragged}");
+    draw(&mut app, vec![Event::Text("3".into())]);
+    draw(&mut app, vec![]);
+    assert_ne!(gain(&app), dragged, "the field is still open");
+    app.engine.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(gain(&app), dragged, "Undo takes back what was typed after the drag");
+    app.engine.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(gain(&app), typed, "and then the drag alone");
 }
 
 #[test]

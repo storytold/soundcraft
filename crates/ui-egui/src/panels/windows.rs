@@ -1436,6 +1436,7 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_clip_effects;
     let mut editing = false;
     win(ctx, &mut open, "Clip Effects", vec2(560.0, 420.0), |ui| {
+        let drag_ended = ui.ctx().viewport_id() != egui::ViewportId::ROOT && app.undo_gesture(ui.ctx());
         let clip = app.engine.session().edit.selected_clips.first().copied().or_else(|| {
             let s = app.engine.session();
             s.tracks
@@ -1513,7 +1514,10 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
                 let _ = app.engine.execute_merged("clip.effects_set", &json!({"clips": [cid.0], "params": {"gain": g}}), &gesture);
             }
         });
-        // A child window has its own focused editor, invisible to the main window's undo guard.
+        // The root sampled this window's pointer before the release. End the drag after its final value.
+        if drag_ended {
+            app.end_idle_merge();
+        }
         editing = ui.input(|i| i.focused && i.viewport().visible() != Some(false)) && ui.ctx().text_edit_focused();
     });
     app.wants_keyboard |= open && editing;
