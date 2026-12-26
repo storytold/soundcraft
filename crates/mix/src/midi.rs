@@ -1,12 +1,12 @@
 use super::clips::Key;
 use super::live_midi::LiveNotes;
 use super::strip::{HELD_NOTES, PluginSlot, Strip};
-use super::{ClipContent, CtrlKind, Range, SampleSource, Samples, Session, SourceAudio, Track};
+use super::{Clip, ClipContent, CtrlKind, Range, SampleSource, Samples, Session, SourceAudio, Track};
 use std::sync::Arc;
 
 /// The track's MIDI Track Offset (`midi.offset.<id>` in the edit values), in samples. Looked up
 /// without formatting the key, since this runs on the audio thread every block.
-fn midi_offset(s: &Session, t: &Track) -> i64 {
+pub fn midi_offset(s: &Session, t: &Track) -> i64 {
     const PREFIX: &str = "midi.offset.";
     s.edit
         .values
@@ -30,6 +30,13 @@ pub fn rtp_delay(s: &Session, track: super::TrackId) -> i64 {
 /// ticks from the clip's start: never before the clip's own start.
 pub fn delayed_tick(tick: i64, delay: i64) -> i64 {
     tick.saturating_add(delay).max(0)
+}
+
+/// The sample where `clip` plays an event at `tick` (from the session start): never before the clip's
+/// own start. A clip that starts between two ticks counts its ticks from the nearest one. When that is
+/// the one before, a block that starts in between would miss what the clip begins with.
+fn event_sample(s: &Session, clip: &Clip, tick: i64) -> Samples {
+    s.tempo.tick_to_samples(tick, s.sample_rate).max(clip.start)
 }
 
 /// Send note on/offs and controllers for MIDI clips overlapping the block. With `chase` (the
@@ -103,8 +110,8 @@ pub(crate) fn schedule_notes(
                             let stop = start.saturating_add(((n.length as f64 * dur) as i64).max(1));
                             start < abs
                                 && abs <= stop
-                                && s.tempo.tick_to_samples(start, sr) < c.end()
-                                && s.tempo.tick_to_samples(stop, sr).min(c.end()) <= s.tempo.tick_to_samples(start, sr)
+                                && event_sample(s, c, start) < c.end()
+                                && s.tempo.tick_to_samples(stop, sr).min(c.end()) <= event_sample(s, c, start)
                         })
                     })
                 };
@@ -120,7 +127,7 @@ pub(crate) fn schedule_notes(
                     if (pass == 3) != (pedal_down && ends_instant_note(base.saturating_add(tick))) {
                         continue;
                     }
-                    let at = s.tempo.tick_to_samples(base.saturating_add(tick), sr);
+                    let at = event_sample(s, clip, base.saturating_add(tick));
                     if at >= pos && at < end && at < clip.end() {
                         inst.plugin.midi(usize::try_from(at - pos).unwrap_or(0), ctrl_message(c.kind, c.value, dp));
                     }
@@ -138,7 +145,7 @@ pub(crate) fn schedule_notes(
                 if n.start > *near.end() || n.start.saturating_add(n.length) < *near.start() {
                     continue;
                 }
-                let on = s.tempo.tick_to_samples(base.saturating_add(n.start), sr);
+                let on = event_sample(s, clip, base.saturating_add(n.start));
                 let off = s.tempo.tick_to_samples(base.saturating_add(n.start).saturating_add(n.length), sr).min(clip.end());
                 if on >= clip.end() {
                     continue;
@@ -222,7 +229,7 @@ pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut
                 CtrlKind::Program => PROGRAM,
                 CtrlKind::PolyPressure(_) => continue,
             };
-            let at = s.tempo.tick_to_samples(base.saturating_add(delayed_tick(c.tick, delay)), sr);
+            let at = event_sample(s, clip, base.saturating_add(delayed_tick(c.tick, delay)));
             if at < until
                 && let Some(l) = last.get_mut(slot)
                 && at >= l.0

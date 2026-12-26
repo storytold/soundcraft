@@ -1388,6 +1388,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Reconnect it, then use Reconnect audio device in Setup › Playback Engine." => {
             "Reconecte-o e use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
         }
+        "Recording from “{name}”: the default audio input did not open." => "Gravando de “{name}”: a entrada de áudio padrão não abriu.",
         "Recording stopped: {cause} The take is kept up to there. {then}" => "Gravação interrompida: {cause} A gravação foi mantida até aqui. {then}",
         "Recording stopped: {what} The take is kept up to there. {then}" => "Gravação interrompida: {what} A gravação foi mantida até aqui. {then}",
         "Remove configuration" => "Remover configuração",
@@ -1434,6 +1435,11 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "silent clock" => "relógio silencioso",
         "stop recording before changing the audio device" => "pare a gravação antes de alterar o dispositivo de áudio",
         "stopped asking for audio" => "parou de solicitar áudio",
+        "“{name}” stopped asking for audio." => "“{name}” parou de solicitar áudio.",
+        "“{name}” stopped asking for audio again after Reconnect." => "“{name}” parou de solicitar áudio de novo depois de Reconectar.",
+        "Unplug the interface and plug it back in (or switch it off and on), then use Reconnect audio device in Setup › Playback Engine." => {
+            "Desconecte a interface e conecte-a de novo (ou desligue-a e ligue-a), depois use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
+        }
         "the audio engine hit an internal error (see the log)" => "o mecanismo de áudio encontrou um erro interno (veja o registro)",
         "Equal Power" => "Potência igual",
         "Exponential" => "Exponencial",
@@ -1622,6 +1628,12 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{sr} Hz{note}" => "{sr} Hz{note}",
         "Autosave failed: {e}" => "Falha ao salvar automaticamente: {e}",
         "Bounced {} (peak {:.1} dBFS, {:.1} LUFS)" => "Bounce concluído: {} (pico {:.1} dBFS, {:.1} LUFS)",
+        "Cannot play: “{name}” is not running. Use Reconnect audio device in Setup › Playback Engine." => {
+            "Não foi possível reproduzir: “{name}” não está em execução. Use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
+        }
+        "Cannot record: “{name}” is not running. Use Reconnect audio device in Setup › Playback Engine." => {
+            "Não foi possível gravar: “{name}” não está em execução. Use Reconectar dispositivo de áudio em Configurar › Mecanismo de reprodução."
+        }
         "Cannot record: {err}" => "Não foi possível gravar: {err}",
         "Cannot record: no MIDI input device is connected (Setup > Playback Engine lists them)" => {
             "Não foi possível gravar: nenhum dispositivo de entrada MIDI está conectado (Configuração > Mecanismo de reprodução mostra a lista)"
@@ -1644,6 +1656,14 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "All devices" => "Todos os dispositivos",
         "No MIDI input device found" => "Nenhum dispositivo de entrada MIDI encontrado",
         "{name} (not connected)" => "{name} (não conectado)",
+        "MIDI input {name} was disconnected. Notes held on it were released." => {
+            "A entrada MIDI {name} foi desconectada. As notas mantidas nela foram liberadas."
+        }
+        "MIDI inputs {names} were disconnected. Notes held on them were released." => {
+            "As entradas MIDI {names} foram desconectadas. As notas mantidas nelas foram liberadas."
+        }
+        "MIDI input {name} is connected again." => "A entrada MIDI {name} está conectada novamente.",
+        "MIDI inputs {names} are connected again." => "As entradas MIDI {names} estão conectadas novamente.",
         "Click to add a MIDI clip to {name} at the insertion point." => "Clique para adicionar um clipe MIDI a {name} no ponto de inserção.",
         "Could not open {path}: {e}" => "Não foi possível abrir {path}: {e}",
         "Couldn't recover “{name}”: {e}" => "Não foi possível recuperar “{name}”: {e}",
@@ -1703,8 +1723,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Loop-recorded {} take(s)" => "Gravadas em loop: {} tomada(s)",
         "Recorded {} clip(s)" => "{} clipe(s) gravado(s)",
         "Recovered “{name}”. Save it to keep the changes." => "Recuperada “{name}”. Salve para manter as alterações.",
-        "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes." => {
-            "Recuperada “{name}”, mas {n} arquivo(s) de áudio estão ausentes. Salve para manter as alterações."
+        "Recovered “{name}”, but {n} audio file(s) are missing or cut off. Save it to keep the changes." => {
+            "Recuperada “{name}”, mas {n} arquivo(s) de áudio estão ausentes ou incompletos. Salve para manter as alterações."
         }
         "SoundCraft hit an internal error (see the log). Your changes were autosaved: save them, then restart SoundCraft." => {
             "O SoundCraft encontrou um erro interno (consulte o registro). Suas alterações foram salvas automaticamente: salve-as e reinicie o SoundCraft."

@@ -20,6 +20,7 @@ mod osc;
 pub mod pan;
 mod params;
 pub mod pitch_detect;
+pub mod plugin_activity;
 pub mod plugins;
 pub mod spectrum;
 mod util;
@@ -272,6 +273,10 @@ pub enum ParamAdmission {
 /// Contract: `process` never allocates or panics. It processes `min(frames, io[c].len())` frames
 /// of at most the channel count given to `prepare`; extra channels are left untouched.
 /// Instruments replace the buffer contents with their output.
+///
+/// The mixer runs a built-in plugin in several short `process` calls where its automation moves,
+/// after one `set_transport` and one set of note events for the whole block: a built-in
+/// instrument keeps the events past `frames` for the calls after it.
 pub trait Plugin: Send {
     fn info(&self) -> &'static PluginInfo;
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize);
@@ -282,6 +287,12 @@ pub trait Plugin: Send {
     /// Called before `prepare`; plugins are realtime until told otherwise.
     fn set_offline(&mut self, _offline: bool) {}
     fn reset(&mut self);
+    /// Called instead of `reset` before the first block after some that went past the plugin (a
+    /// bypass): what it holds of the sound is old. A compressor or gate keeps the gain it holds, so
+    /// it does not come back wide open.
+    fn resume(&mut self) {
+        self.reset();
+    }
     /// Sets a parameter (clamped into range; NaN becomes the default).
     /// Returns `false` if the ID is unknown or the setter refuses the target.
     /// Acceptance does not mean later processing has consumed the target.
@@ -311,6 +322,11 @@ pub trait Plugin: Send {
     fn latency(&self) -> usize {
         0
     }
+    /// The parameters that change [`Plugin::latency`]. Under automation the mixer moves them only
+    /// between blocks, where delay compensation can follow.
+    fn latency_params(&self) -> &'static [&'static str] {
+        &[]
+    }
     /// Main-thread time between blocks, for hosted plugins: runs the callbacks the plugin asked
     /// for, restarts it when it asked to, reads its latency again (some plugins only know it
     /// once they have processed), and delivers queued plugin-internal messages (VST3
@@ -321,6 +337,11 @@ pub trait Plugin: Send {
     /// so it may allocate, block and re-activate the plugin, and it may change what `latency()`
     /// reports; callers read `latency()` again afterwards.
     fn idle(&mut self) {}
+    /// How many times [`Plugin::idle`] has restarted the plugin (CLAP) and left it running; a
+    /// restart that failed does not count. It starts anew each time.
+    fn restarts(&self) -> usize {
+        0
+    }
     /// How long the output keeps ringing after the input stops, in samples.
     fn tail_samples(&self) -> usize {
         0
@@ -404,6 +425,11 @@ pub trait PluginEditor: Send {
     /// returns parameter edits made in the editor as `(param id, value)` in SoundCraft units (ids
     /// and ranges of [`PluginInfo::params`]).
     fn idle(&mut self) -> Vec<(String, f32)>;
+    /// Lets the open window run its timers and paint, where the system gives a plugin's window no time
+    /// of its own while SoundCraft is busy (Windows). This is the plugin's own drawing and can take
+    /// long, so open windows take turns at it: call it often, but not for every window every UI frame.
+    /// Main thread only.
+    fn service_window(&mut self) {}
     /// True once after the plugin said its state changed in a way its parameters don't show
     /// (CLAP `state.mark_dirty`), so the session stores the new state.
     fn state_changed(&mut self) -> bool {
@@ -416,6 +442,21 @@ pub trait PluginEditor: Send {
     /// processing instance's values (CLAP) can't be told a value from here.
     fn shows_host_values(&self) -> bool {
         false
+    }
+    /// Whether edits reach [`Self::idle`] only with the next processed block (CLAP), which can be long
+    /// after they were made, and after the editor closed, while nothing plays.
+    fn edits_come_with_a_block(&self) -> bool {
+        false
+    }
+    /// Where [`Self::edits_come_with_a_block`]: how many blocks have run since the plugin was loaded,
+    /// playing or for a monitored input. A bypassed plugin gets none.
+    fn blocks_run(&self) -> u64 {
+        1
+    }
+    /// Where [`Self::edits_come_with_a_block`]: every parameter's current value on the live instance,
+    /// as `(param id, value)` in SoundCraft units. Main thread only; empty when it can't be read.
+    fn values(&self) -> Vec<(String, f32)> {
+        Vec::new()
     }
     /// The plugin's own text for a parameter value (SoundCraft units) when SoundCraft's
     /// [`ParamInfo::format`] would be wrong for it. Main thread only; `None` means "format it
@@ -538,6 +579,24 @@ pub fn midi_to_hz(note: f64) -> f64 {
 #[cfg(test)]
 mod trait_default_tests {
     use super::*;
+
+    /// One left out would slip out of delay compensation inside a block.
+    #[test]
+    fn built_ins_name_every_parameter_that_changes_their_latency() {
+        for info in plugins() {
+            for param in info.params {
+                let mut p = create(info.id).unwrap();
+                p.prepare(48_000.0, 512, 2);
+                let mut latency = |v| {
+                    p.set_param(param.id, v);
+                    p.process(&mut vec![vec![0.0; 512]; 2], 512);
+                    p.latency()
+                };
+                let changes = latency(param.min) != latency(param.max);
+                assert_eq!(changes, p.latency_params().contains(&param.id), "{} {}", info.id, param.id);
+            }
+        }
+    }
 
     #[test]
     fn built_ins_have_no_state_or_editor() {

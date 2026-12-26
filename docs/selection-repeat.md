@@ -1,6 +1,6 @@
 # Selection Duplicate and Repeat
 
-Last reviewed: 2026-12-18. Last updated: 2026-12-18.
+Last reviewed: 2026-12-18. Last updated: 2026-12-23.
 
 `edit.duplicate`, `edit.repeat` and `edit.duplicate_extend` capture an arrangement selection
 once and prepare a bounded immutable plan before changing the document. Each repetition uses
@@ -21,9 +21,9 @@ fractions and out-of-range counts are rejected before document mutation.
 In Slip, the entire destination time range is replaced, including copied silence. Existing
 destination material cannot remain inside the selection's leading, interior or trailing gaps.
 Outside material is retained when it can be represented safely. A clip the destination trims
-keeps its identity, per-clip settings and saved performance, as when Clear trims it; only a clip
-the destination cuts in two gets a new identity for its later part, so that part is refused when
-the clip has such settings.
+keeps its identity and per-clip settings, as when Clear trims it; only a clip the destination cuts
+in two gets a new identity for its later part, so that part is refused when the clip has such
+settings. Every piece of a MIDI clip gets its part of the clip's saved performance.
 
 In Shuffle, the original selection end is one insertion point. Later material on selected tracks
 moves once by the aggregate inserted duration, up to the first locked barrier. That barrier and
@@ -59,15 +59,17 @@ identities within the plan, without changing the live session during preflight. 
 existing clip, per-clip processing or live loop identities is refused.
 
 When a selection or destination edge cuts through a clip, the source offset, stretch and gain line
-follow the trim. A fade on a kept clip edge stays, and a fade at the cut is dropped. Each MIDI
+follow the trim. A fade on a kept clip edge stays, and a fade at the cut is dropped. When the
+selection cuts a crossfade, the copy keeps the rest of its curve on its gain line instead. Each MIDI
 note, controller and SysEx event belongs to the piece containing the sample where the event
 starts in the source. The start of a piece is included and its end is excluded, so Shuffle can't
 leave the same event on both sides of a split. The events are re-anchored after this decision;
 rounding to ticks or moving the copy does not change which events it holds. A whole MIDI clip
 keeps all its events, including any a trim left hidden past its end; where the copy's start
 rounds to another tick, such an event is moved just past the copy's end so it stays hidden. A
-piece leaves hidden events behind. A piece of a clip that carries per-clip effect, elastic, pitch/tempo settings or a saved
-MIDI performance is refused, because those settings describe the whole clip. Locked or grouped material that would be copied, split or moved, and touched loop identities are
+piece leaves hidden events behind. A piece takes its part of the clip's saved performance: each
+played note goes with the note it was quantized to. A piece of a clip that carries per-clip effect,
+elastic or pitch/tempo settings is refused, because those settings describe the whole clip. Locked or grouped material that would be copied, split or moved, and touched loop identities are
 refused atomically. Loop identities are not copied or split because that would change the meaning
 of a later Unloop operation. Invalid timing, processing values, identities and unsupported
 destination fragments are also rejected.
@@ -111,6 +113,8 @@ path or repository-wide contributor rule.
 
 ## Revision history
 
+- 2026-12-24: A copy of a crossfade that the selection cuts keeps its level.
+- 2026-12-23: A piece of a MIDI clip with a saved performance can be copied, and takes its part of the performance; it was refused.
 - 2026-12-18: Shuffle drops automation points that would cross the locked barrier instead of refusing; Slip no longer refuses a destination that only trims a clip with per-clip settings or a saved performance.
 - 2026-12-17: Every clip view is a target (Clip Gain and Playlists were refused); a clip with gain-line points past its end, as Separate leaves them, copies again; a hidden MIDI event stays hidden in a whole copy whose start rounds to another tick.
 
