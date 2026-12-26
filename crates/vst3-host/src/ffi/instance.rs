@@ -4,8 +4,8 @@ use super::module::Bundle;
 use super::process::{BusBuffers, EventList, MemoryStream, NoteEvent, ParamChanges};
 use super::{
     Arc, ComPtr, ComWrapper, EVENT_CAP, IAudioProcessorTrait, IComponentTrait, IConnectionPointTrait, IEditControllerTrait, IMidiMappingTrait,
-    IPluginBaseTrait, MAX_BUS_CHANNELS, MAX_BUSES, MAX_PARAMS, MAX_STATE_BYTES, Mutex, Ordering, PARAM_QUEUE_CAP, PITCH_BEND, STATE_MAGIC, Transport,
-    Vst3Error, ok, read_c16, sb, sv,
+    IPluginBaseTrait, MAX_BUS_CHANNELS, MAX_BUSES, MAX_PARAMS, MAX_STATE_BYTES, ManuallyDrop, Mutex, Ordering, PARAM_QUEUE_CAP, PITCH_BEND,
+    PoisonError, QUEUE_POINTS, STATE_MAGIC, Transport, Vst3Error, ok, read_c16, sb, sv,
 };
 
 // ---- instances -----------------------------------------------------------------------------
@@ -26,6 +26,8 @@ pub(crate) const PARAM_HIDDEN: i32 = sv::ParameterInfo_::ParameterFlags_::kIsHid
 pub(crate) const PARAM_READ_ONLY: i32 = sv::ParameterInfo_::ParameterFlags_::kIsReadOnly;
 
 pub(crate) const PARAM_BYPASS: i32 = sv::ParameterInfo_::ParameterFlags_::kIsBypass;
+
+pub(crate) const PARAM_AUTOMATABLE: i32 = sv::ParameterInfo_::ParameterFlags_::kCanAutomate;
 
 /// The audio bus layout chosen by [`Instance::configure`].
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -116,7 +118,7 @@ impl Instance {
         self.editor.has_controller().then(|| Arc::clone(&self.editor))
     }
 
-    /// The same link, for state handles.
+    /// The same link, also without an edit controller: for state handles and the latency.
     pub fn state_link(&self) -> Arc<EditorLink> {
         Arc::clone(&self.editor)
     }
@@ -200,17 +202,6 @@ impl Instance {
         v.is_finite().then_some(v)
     }
 
-    /// Plain → normalized, clamped to 0..1.
-    pub fn to_normalized(&self, id: u32, plain: f64) -> Option<f64> {
-        let c = self.controller.as_ref()?;
-        if !plain.is_finite() {
-            return None;
-        }
-        // SAFETY: valid controller.
-        let v = unsafe { c.plainParamToNormalized(id, plain) };
-        v.is_finite().then(|| v.clamp(0.0, 1.0))
-    }
-
     pub fn normalized_value(&self, id: u32) -> Option<f64> {
         let c = self.controller.as_ref()?;
         // SAFETY: valid controller.
@@ -233,15 +224,25 @@ impl Instance {
     }
 
     pub fn value_text(&self, id: u32, normalized: f64) -> Option<String> {
-        let c = self.controller.as_ref()?;
-        let mut s: sv::String128 = [0; 128];
-        // SAFETY: valid controller; `s` is a writable String128.
-        ok(unsafe { c.getParamStringByValue(id, normalized.clamp(0.0, 1.0), &mut s) }).then(|| read_c16(&s)).filter(|t| !t.is_empty())
+        // The edit controller is shared with the editor and is main-thread only.
+        self.editor.value_text(id, normalized)
     }
 
+    pub fn value_from_text(&self, id: u32, text: &str) -> Option<f64> {
+        self.editor.value_from_text(id, text)
+    }
+
+    /// The latency the plugin last gave. Any thread; asks it nothing.
     pub fn latency(&self) -> u32 {
+        self.host.latency.load(Ordering::Relaxed)
+    }
+
+    /// Asks the plugin for its latency: for the owner, outside realtime playback (there, the
+    /// editor handle asks on the main thread).
+    pub fn refresh_latency(&self) {
         // SAFETY: valid processor.
-        self.processor().map_or(0, |p| unsafe { p.getLatencySamples() })
+        let samples = self.processor().map_or(0, |p| unsafe { p.getLatencySamples() });
+        self.host.latency.store(samples, Ordering::Relaxed);
     }
 
     pub fn tail(&self) -> u32 {
@@ -304,8 +305,34 @@ impl Instance {
         Ok(channels)
     }
 
+    /// Whether the plugin takes a mono main input with a stereo main output, and chooses its layouts:
+    /// one that also takes 5.1 in with mono out accepts whatever it is asked (as the SDK's own default
+    /// does), which says nothing about its sound. An instance that takes the layout is left in it, until
+    /// [`Instance::configure`] asks for the one to run in.
+    pub fn mono_to_stereo(&self) -> bool {
+        let (din, dout) = (sv::BusDirections_::kInput, sv::BusDirections_::kOutput);
+        let (Ok(nin), Ok(nout), Some(p)) = (self.audio_bus_count(din), self.audio_bus_count(dout), self.processor()) else { return false };
+        let current = |dir: sv::BusDirections, n: i32| -> Vec<sv::SpeakerArrangement> {
+            (0..n).map(|i| self.arrangement(dir, i).unwrap_or(sv::SpeakerArr::kStereo)).collect()
+        };
+        let (ins, outs) = (current(din, nin), current(dout, nout));
+        let (Some(&main_in), Some(&main_out)) = (ins.first(), outs.first()) else { return false };
+        let accepts = |i: sv::SpeakerArrangement, o: sv::SpeakerArrangement| {
+            let (mut ins, mut outs) = (ins.clone(), outs.clone());
+            (ins[0], outs[0]) = (i, o);
+            // SAFETY: valid, inactive processor; the arrays hold exactly `nin`/`nout` arrangements and
+            // outlive the call.
+            ok(unsafe { p.setBusArrangements(ins.as_mut_ptr(), nin, outs.as_mut_ptr(), nout) })
+        };
+        if accepts(sv::SpeakerArr::k51, sv::SpeakerArr::kMono) {
+            accepts(main_in, main_out);
+            return false;
+        }
+        accepts(sv::SpeakerArr::kMono, sv::SpeakerArr::kStereo)
+    }
+
     /// Stops processing, deactivates, negotiates the bus layout (main buses mono or stereo as
-    /// asked, falling back to stereo and then to the plugin's own choice), activates the main
+    /// asked, falling back to stereo, then mono in with stereo out, then the plugin's own choice), activates the main
     /// buses, sets up 32-bit processing and activates the component. A layout beyond
     /// `MAX_BUSES` buses or `MAX_BUS_CHANNELS` channels per bus is an error, and the component
     /// stays inactive.
@@ -322,22 +349,21 @@ impl Instance {
         let want = if mono { sv::SpeakerArr::kMono } else { sv::SpeakerArr::kStereo };
         let p = self.processor().ok_or_else(|| Vst3Error::Process("no audio processor".into()))?.clone();
         let mut tried_ok = false;
-        for main in [want, sv::SpeakerArr::kStereo] {
+        // A plugin that runs neither mono nor stereo throughout may make stereo from mono.
+        let (mono, stereo) = (sv::SpeakerArr::kMono, sv::SpeakerArr::kStereo);
+        for (main_in, main_out) in [(want, want), (stereo, stereo), (mono, stereo)] {
             let mut ins = current(self, din, nin);
             let mut outs = current(self, dout, nout);
             if let Some(a) = ins.first_mut() {
-                *a = main;
+                *a = main_in;
             }
             if let Some(a) = outs.first_mut() {
-                *a = main;
+                *a = main_out;
             }
             // SAFETY: valid processor; the arrays hold exactly `nin`/`nout` arrangements and
             // outlive the call.
             if ok(unsafe { p.setBusArrangements(ins.as_mut_ptr(), nin, outs.as_mut_ptr(), nout) }) {
                 tried_ok = true;
-                break;
-            }
-            if main == sv::SpeakerArr::kStereo {
                 break;
             }
         }
@@ -387,12 +413,14 @@ impl Instance {
         #[allow(clippy::unnecessary_cast)]
         let flags = (sv::ProcessContext_::StatesAndFlags_::kTempoValid | sv::ProcessContext_::StatesAndFlags_::kTimeSigValid) as u32;
         self.context.state = flags;
-        self.host.latency_changed.store(false, Ordering::Relaxed);
+        self.refresh_latency();
+        self.editor.set_processor(self.processor.clone());
         Ok(layout)
     }
 
     /// `setProcessing(false)` + `setActive(false)` when needed.
     pub fn shutdown(&mut self) {
+        self.editor.set_processor(None);
         if self.processing {
             if let Some(p) = self.processor() {
                 // SAFETY: valid processor in the processing state.
@@ -407,10 +435,74 @@ impl Instance {
         }
     }
 
-    /// Runs one `process` call over `frames` frames: `params` become one point each at offset 0,
-    /// `controls` (time, id, value) one point at their time when it falls in this call (the last
-    /// one wins per parameter), and `notes` (sorted by time) have their times made relative to
-    /// `offset`.
+    /// Leaves the processing state (`setProcessing(false)`); the next [`Instance::process`]
+    /// enters it again. The API allows this on the audio thread and means it for what a host
+    /// does at a stop or a jump: plugins drop what they still hold there (delay lines, reverb
+    /// tails), where `setActive(false)` would have them free and allocate their buffers.
+    pub fn stop_processing(&mut self) {
+        if !self.processing {
+            return;
+        }
+        if let Some(p) = self.processor() {
+            // SAFETY: valid processor in the processing state.
+            unsafe { p.setProcessing(0) };
+        }
+        self.processing = false;
+    }
+
+    /// Flushes the plugin's internal state (delay lines, filter memory, reverb tails) without
+    /// touching its parameters. Follows the same lifecycle rules as [`Instance::shutdown`]:
+    /// `setProcessing(false)` only if processing had started, then `setActive(false)`,
+    /// `setActive(true)`, then `setProcessing(true)` again only if it had been on before (otherwise
+    /// the next `process` call starts it, as after `configure`).
+    ///
+    /// Errors, without calling the plugin at all, when the instance is not active (never
+    /// configured, or an earlier reactivation failed: call [`Instance::configure`] again), or when
+    /// there is no audio processor. When the plugin refuses `setActive(true)` it is left inactive.
+    /// A plugin may answer `setProcessing` with "not implemented"; that is fine.
+    pub fn reactivate(&mut self) -> Result<(), Vst3Error> {
+        if !self.active {
+            return Err(Vst3Error::Process("not active".into()));
+        }
+        let p = self.processor().ok_or_else(|| Vst3Error::Process("no audio processor".into()))?.clone();
+        // The handles leave the plugin alone until it is active again.
+        self.editor.set_processor(None);
+        let was_processing = self.processing;
+        if was_processing {
+            // SAFETY: valid processor in the processing state.
+            unsafe { p.setProcessing(0) };
+            self.processing = false;
+        }
+        // SAFETY: valid, active component.
+        unsafe { self.component.setActive(0) };
+        self.active = false;
+        // SAFETY: valid component, deactivated just above; the plugin keeps its setup.
+        if !ok(unsafe { self.component.setActive(1) }) {
+            return Err(Vst3Error::Process("setActive failed".into()));
+        }
+        self.active = true;
+        if was_processing {
+            // SAFETY: valid, active processor. Many plugins return kNotImplemented here; that is not an error.
+            unsafe { p.setProcessing(1) };
+            self.processing = true;
+        }
+        self.refresh_latency();
+        self.editor.set_processor(Some(p));
+        Ok(())
+    }
+
+    /// Makes the queues for the parameter changes the host sends: room for `params` parameters,
+    /// and for every MIDI controller in case the parameters they drive aren't among those.
+    /// Allocates; called once, before the first `process`, which sends nothing without it.
+    pub fn size_param_queues(&mut self, params: usize) {
+        let cap = params.min(PARAM_QUEUE_CAP).saturating_add(PITCH_BEND + 1);
+        self.in_params = ComWrapper::new(ParamChanges::new(cap, QUEUE_POINTS));
+    }
+
+    /// Runs one `process` call over `frames` frames: `params` (id, value, order) become points at
+    /// offset 0, `controls` (time, id, value, order) points at their time when it falls in this
+    /// call, and `notes` (sorted by time) have their times made relative to `offset`. Of two
+    /// points for one parameter at one offset, the one with the higher order wins.
     pub fn process(&mut self, input: ProcessInput<'_>) -> Result<(), Vst3Error> {
         let ProcessInput { frames, inputs, outputs, params, controls, notes, offset, project_time, transport } = input;
         if !self.active {
@@ -427,12 +519,12 @@ impl Instance {
             self.processing = true;
         }
         self.in_params.clear();
-        for &(id, v) in params.iter().take(PARAM_QUEUE_CAP) {
-            self.in_params.set(id, 0, v.clamp(0.0, 1.0));
+        for &(id, v, order) in params.iter().take(PARAM_QUEUE_CAP) {
+            self.in_params.set(id, 0, v.clamp(0.0, 1.0), order);
         }
-        for &(time, id, v) in controls {
+        for &(time, id, v, order) in controls {
             if let Some(at) = time.checked_sub(offset).filter(|&t| (t as usize) < frames) {
-                self.in_params.set(id, i32::try_from(at).unwrap_or(0), v.clamp(0.0, 1.0));
+                self.in_params.set(id, i32::try_from(at).unwrap_or(0), v.clamp(0.0, 1.0), order);
             }
         }
         self.out_params.clear();
@@ -480,26 +572,96 @@ pub(crate) struct ProcessInput<'a> {
     pub frames: usize,
     pub inputs: &'a mut BusBuffers,
     pub outputs: &'a mut BusBuffers,
-    pub params: &'a [(u32, f64)],
-    pub controls: &'a [(u32, u32, f64)],
+    pub params: &'a [(u32, f64, u64)],
+    pub controls: &'a [(u32, u32, f64, u64)],
     pub notes: &'a [NoteEvent],
     pub offset: u32,
     pub project_time: i64,
     pub transport: Option<&'a Transport>,
 }
 
+/// The plugin's [`Instance`]. Dropped on another thread, it waits for the UI thread if it was made there or has its
+/// editor open there: VST3 terminates a plugin there, and what the plugin still has waiting there needs it alive.
+/// Otherwise it goes where it is dropped. An audio stream that ends late, say, lets go of its plugins on its own thread.
+pub(crate) struct Hosted {
+    inst: ManuallyDrop<Instance>,
+    /// Made on the UI thread.
+    made_on_ui: bool,
+}
+
+/// Let go of on another thread, until the UI thread comes by ([`release_dropped`]).
+static DROPPED: Mutex<Vec<Instance>> = Mutex::new(Vec::new());
+
+fn dropped() -> std::sync::MutexGuard<'static, Vec<Instance>> {
+    DROPPED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Lets go of the plugins that were dropped on other threads. UI thread only (no-op elsewhere).
+pub(crate) fn release_dropped() {
+    if super::window::on_main_thread() {
+        // Not under the lock: a plugin may take its time.
+        let gone = std::mem::take(&mut *dropped());
+        // One whose own nested event loop got here goes the next time, once its call returned.
+        let (busy, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(|inst| inst.editor.busy());
+        dropped().extend(busy);
+        drop(gone);
+    }
+}
+
+impl Hosted {
+    pub fn new(inst: Instance) -> Hosted {
+        Hosted { inst: ManuallyDrop::new(inst), made_on_ui: super::window::on_main_thread() }
+    }
+}
+
+impl std::ops::Deref for Hosted {
+    type Target = Instance;
+    fn deref(&self) -> &Instance {
+        &self.inst
+    }
+}
+
+impl std::ops::DerefMut for Hosted {
+    fn deref_mut(&mut self) -> &mut Instance {
+        &mut self.inst
+    }
+}
+
+impl Drop for Hosted {
+    fn drop(&mut self) {
+        // SAFETY: taken once, here, and `self.inst` is not used again.
+        let inst = unsafe { ManuallyDrop::take(&mut self.inst) };
+        // (else it goes here and now)
+        if !super::window::on_main_thread() && inst.editor.leave_for_main(self.made_on_ui) {
+            dropped().push(inst);
+        }
+    }
+}
+
 impl Drop for Instance {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        self.bundle.deliver_waiting_messages();
         // Close any editor and cut its handles off before the controller goes away.
+        let conn = self.editor.take_conn();
         if self.editor.kill() {
             self.bundle.mark_leaked();
         }
         self.shutdown();
-        if let Some((a, b)) = self.connections.take() {
-            // SAFETY: the pair was connected in `instantiate`; disconnect before terminating.
+        // Stopping can make it post more; it is still whole here.
+        #[cfg(windows)]
+        self.bundle.deliver_waiting_messages();
+        if let Some((a, b)) = self.connections.take()
+            && let Some((pa, pb)) =
+                conn.as_ref().and_then(|(x, y)| x.as_com_ref::<sv::IConnectionPoint>().zip(y.as_com_ref::<sv::IConnectionPoint>()))
+        {
+            // SAFETY: the four endpoints were connected in `instantiate`; each link is
+            // disconnected before either side terminates.
             unsafe {
-                a.disconnect(b.as_ptr());
-                b.disconnect(a.as_ptr());
+                a.disconnect(pa.as_ptr());
+                b.disconnect(pb.as_ptr());
+                pa.disconnect(b.as_ptr());
+                pb.disconnect(a.as_ptr());
             }
         }
         if let Some(c) = self.controller.take() {
@@ -521,11 +683,14 @@ impl Drop for Instance {
 
 /// Splits a state blob into (component, controller) parts. A blob without SoundCraft's container
 /// header is taken as a bare component state.
-pub(super) fn split_state(data: &[u8]) -> Option<(&[u8], &[u8])> {
-    if data.len() > MAX_STATE_BYTES.saturating_mul(2) {
+pub(crate) fn split_state(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let Some(rest) = data.strip_prefix(STATE_MAGIC) else {
+        return (!data.is_empty() && data.len() <= MAX_STATE_BYTES.saturating_mul(2)).then_some((data, &[][..]));
+    };
+    // The two sections, each with its 4-byte length: the magic is not counted against their limit.
+    if rest.len() > MAX_STATE_BYTES.saturating_mul(2).saturating_add(8) {
         return None;
     }
-    let Some(rest) = data.strip_prefix(STATE_MAGIC) else { return (!data.is_empty()).then_some((data, &[][..])) };
     let take = |b: &[u8]| -> Option<(usize, usize)> {
         let n = u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as usize;
         (n <= MAX_STATE_BYTES && b.len() >= 4 + n).then_some((4, 4 + n))
