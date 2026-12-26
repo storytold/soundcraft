@@ -1083,6 +1083,17 @@ fn window_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Valu
         .or_else(|| (id == "ui.shortcut").then(|| crate::keymap::command(app, p)))
 }
 
+/// Whether `ui.set` may take the state `ns`: its window layouts hold, and the record offset is in range.
+fn validate_ui(ns: &crate::UiState) -> Result<(), String> {
+    crate::docking::validate(&ns.docking)?;
+    crate::docking::validate_mix(&ns.mix_docking)?;
+    let limit = crate::RECORD_OFFSET_LIMIT;
+    if !(-limit..=limit).contains(&ns.record_offset) {
+        return Err(format!("`record_offset` must be a whole number of samples within ±{limit}"));
+    }
+    Ok(())
+}
+
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == "ui.agent_settings" {
         return Some(agent_settings(app, p));
@@ -1433,9 +1444,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 }
                 match serde_json::from_value::<crate::UiState>(cur) {
                     Ok(mut ns) => {
-                        if let Err(error) = crate::docking::validate(&ns.docking)
-                            .and_then(|()| crate::docking::validate_mix(&ns.mix_docking))
-                            .and_then(|()| crate::panels::keyboard_shortcuts::check_state(app, &mut ns, p.get("shortcuts").is_some()))
+                        if let Err(error) =
+                            validate_ui(&ns).and_then(|()| crate::panels::keyboard_shortcuts::check_state(app, &mut ns, p.get("shortcuts").is_some()))
                         {
                             return Some(Err(error));
                         }

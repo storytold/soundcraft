@@ -4168,7 +4168,15 @@ fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
     for pass in [None, Some(1_000)] {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.record_start = 2_000;
-        app.take_plan = Some(soundcraft_engine::io::Recording { start: 2_000, pass, punch: None, rate: 48_000, takes: Vec::new() });
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 2_000,
+            pass,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: Vec::new(),
+        });
         let before = super::clips::live_take_span(&app, 1_500);
         assert!(before.is_some_and(|(_, shown)| shown.start == 2_000), "pass: {pass:?}");
         let edit = &mut app.engine.session_mut().edit;
