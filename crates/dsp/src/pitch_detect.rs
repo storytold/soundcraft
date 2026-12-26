@@ -10,14 +10,75 @@ pub struct DetectedNote {
     pub velocity: u8,
 }
 
+/// Refine a nearly sinusoidal frame at the cutoff, where rounding a short
+/// period by a fraction of a sample is enough to switch voicing. First
+/// differences remove DC and obey a[n-1] + a[n+1] = 2 cos(omega) a[n].
+fn sinusoidal_frequency(frame: &[f32], sample_rate: f32, lag: f32) -> Option<f64> {
+    // Roughly a quarter-period stride keeps the phase estimate well conditioned.
+    let stride = (lag * 0.25).round().max(1.0) as usize;
+    let [j, k, l] = [stride, stride * 2, stride * 3];
+    let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+    for block in frame.windows(l + 1) {
+        let (Some(a), Some(b), Some(c), Some(d)) = (block.first(), block.get(j), block.get(k), block.get(l)) else { continue };
+        let x = f64::from(*c) - f64::from(*b);
+        let y = (f64::from(*b) - f64::from(*a)) + (f64::from(*d) - f64::from(*c));
+        xx += x * x;
+        xy += x * y;
+        yy += y * y;
+    }
+    let cosine = 0.5 * xy / xx;
+    // Reject the single-tone model when the frame is harmonic-rich or noisy.
+    if !(-1.0..=1.0).contains(&cosine) || yy - xy * xy / xx > xx * 1e-6 {
+        return None;
+    }
+    Some(cosine.acos() * f64::from(sample_rate) / (std::f64::consts::TAU * stride as f64))
+}
+
+fn phase_in_band(hz: f64, min_hz: f32, max_hz: f32) -> Option<f32> {
+    const NUMERICAL_HZ: f64 = 0.001;
+    (max_hz >= min_hz && hz >= f64::from(min_hz) - NUMERICAL_HZ && hz <= f64::from(max_hz) + NUMERICAL_HZ).then(|| (hz as f32).clamp(min_hz, max_hz))
+}
+
+/// The final searched lag is not necessarily the actual minimum. Use the
+/// next measured difference only for interpolation, never as a new candidate.
+fn refine_final_lag(frame: &[f32], tau: usize, sr: f32, min_hz: f32, max_hz: f32) -> Option<f32> {
+    if let Some(hz) = sinusoidal_frequency(frame, sr, tau as f32) {
+        let phase_lag = f64::from(sr) / hz;
+        // The range's final integer lag is floored, not rounded.
+        if (tau as f64 - 0.5..tau as f64 + 1.0).contains(&phase_lag) {
+            return phase_in_band(hz, min_hz, max_hz);
+        }
+    }
+
+    let count = frame.len() - tau - 1;
+    let difference = |lag| frame.iter().zip(frame.iter().skip(lag)).take(count).map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2)).sum::<f64>();
+    let [a, b, c] = [difference(tau - 1), difference(tau), difference(tau + 1)];
+    let curvature = a - 2.0 * b + c;
+    let shift = if b <= (a + c) * 1e-10 {
+        // An almost exact repetition (also for non-sinusoidal input) is
+        // stronger evidence than asymmetric neighboring differences.
+        0.0
+    } else if curvature > 0.0 {
+        0.5 * (a - c) / curvature
+    } else {
+        return None;
+    };
+    if !(-1.0..1.0).contains(&shift) {
+        return None;
+    }
+    let hz = f64::from(sr) / (tau as f64 + shift);
+    (f64::from(min_hz)..=f64::from(max_hz)).contains(&hz).then_some(hz as f32)
+}
+
 /// Fundamental frequency of one frame, or None when unvoiced. `threshold` ≈ 0.1–0.2.
 pub fn yin(frame: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32, threshold: f32) -> Option<f32> {
     if !(sample_rate.is_finite() && sample_rate > 0.0) || frame.len() < 64 {
         return None;
     }
     let max_tau = ((sample_rate / min_hz.max(20.0)) as usize).min(frame.len() / 2);
-    let min_tau = ((sample_rate / max_hz.max(min_hz + 1.0)) as usize).max(2);
-    if max_tau <= min_tau.saturating_add(2) {
+    let min_lag = sample_rate / max_hz.max(20.0);
+    let min_tau = (min_lag as usize).max(2);
+    if max_tau < min_tau {
         return None;
     }
     let w = frame.len() - max_tau;
@@ -42,20 +103,54 @@ pub fn yin(frame: &[f32], sample_rate: f32, min_hz: f32, max_hz: f32, threshold:
         }
     }
     let mut tau = min_tau;
-    while tau < max_tau {
+    while tau <= max_tau {
         let c = cmnd.get(tau).copied().unwrap_or(1.0);
         if c < threshold {
             // Walk to the local minimum.
-            while tau + 1 < max_tau && cmnd.get(tau + 1).copied().unwrap_or(1.0) < cmnd.get(tau).copied().unwrap_or(1.0) {
+            while tau < max_tau && cmnd.get(tau + 1).copied().unwrap_or(1.0) < cmnd.get(tau).copied().unwrap_or(1.0) {
                 tau += 1;
             }
-            // Parabolic interpolation.
-            let (a, b, c) =
-                (cmnd.get(tau - 1).copied().unwrap_or(1.0), cmnd.get(tau).copied().unwrap_or(1.0), cmnd.get(tau + 1).copied().unwrap_or(1.0));
-            let denom = a - 2.0 * b + c;
-            let shift = if denom.abs() > 1e-9 { 0.5 * (a - c) / denom } else { 0.0 };
+            if tau == max_tau {
+                return refine_final_lag(frame, tau, sample_rate, min_hz, max_hz);
+            }
+            // CMND selects the period, but its varying denominator biases the
+            // interpolated lag toward shorter periods. Near the upper frequency
+            // limit use the raw differences to refine the same measured minimum.
+            let near_ceiling = (tau as f32 - min_lag).abs() <= 1.0;
+            let interpolation = if near_ceiling { &d } else { &cmnd };
+            // Parabolic interpolation needs a measured neighbor on each side.
+            let neighbors = interpolation.get(tau - 1..=tau + 1);
+            let shift = if let Some([a, b, c]) = neighbors {
+                let denom = a - 2.0 * b + c;
+                if denom.abs() > 1e-9 { 0.5 * (a - c) / denom } else { 0.0 }
+            } else {
+                0.0
+            };
             let t = tau as f32 + shift.clamp(-1.0, 1.0);
-            return (t > 0.0).then_some(sample_rate / t);
+            let frequency = sample_rate / t;
+            // Near the ceiling use phase if the signal is nearly sinusoidal.
+            let short_period = frequency > max_hz;
+            if near_ceiling
+                && ((t - min_lag).abs() <= 0.01 || short_period)
+                && let Some(hz) = sinusoidal_frequency(frame, sample_rate, min_lag)
+            {
+                let phase_lag = f64::from(sample_rate) / hz;
+                let agrees_with_parabola = (phase_lag - f64::from(t)).abs() <= 0.02;
+                // The selected whole-sample lag is a fallback cross-check,
+                // not permission to use a later (octave-aliased) period.
+                let agrees_with_sample = short_period && (phase_lag - tau as f64).abs() <= 0.5;
+                if agrees_with_parabola || agrees_with_sample {
+                    return phase_in_band(hz, min_hz, max_hz);
+                }
+            }
+            if (min_hz..=max_hz).contains(&frequency) {
+                return Some(frequency);
+            }
+            // Allow a thousandth of a sample for residual interpolation error
+            // at the ceiling, but never restart at a later (octave-aliased) lag.
+            const LAG_TOLERANCE: f32 = 0.001;
+            return (near_ceiling && neighbors.is_some() && max_hz >= min_hz && max_hz >= 20.0 && frequency > max_hz && t + LAG_TOLERANCE >= min_lag)
+                .then_some(max_hz);
         }
         tau += 1;
     }
@@ -121,6 +216,175 @@ mod tests {
         let t = tone(440.0, 0.1, 48_000.0);
         let f = yin(&t[..2048], 48_000.0, 50.0, 1600.0, 0.15).unwrap();
         assert!((f - 440.0).abs() < 2.0, "{f}");
+    }
+
+    #[test]
+    fn yin_recognizes_a_sine_at_the_last_lag() {
+        let frame = tone(1_000.0, 64.0 / 8_000.0, 8_000.0);
+        for max_hz in [1_010.0, 2_000.0] {
+            let pitch = yin(&frame, 8_000.0, 1_000.0, max_hz, 0.15);
+            assert!(pitch.is_some_and(|hz| (hz - 1_000.0).abs() < 1.0), "max_hz={max_hz}, pitch={pitch:?}");
+        }
+    }
+
+    #[test]
+    fn yin_keeps_tones_just_inside_the_upper_bound() {
+        for sr in [44_100.0, 48_000.0] {
+            for max_hz in [1_600.0, 5_000.0] {
+                let win = (sr * 0.046) as usize;
+                // Synthesized sines at the cutoff and just inside it stay voiced.
+                for frequency in [max_hz - 0.1, max_hz] {
+                    let audio = tone(frequency, 0.06, sr);
+                    for offset in [0, 19] {
+                        let pitch = yin(&audio[offset..offset + win], sr, 50.0, max_hz, 0.15);
+                        assert!(pitch.is_some_and(|hz| hz <= max_hz && hz > max_hz * 0.999), "{sr} Hz, {frequency} Hz: {pitch:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn final_lag_does_not_make_an_out_of_band_tone_into_the_lowest_note() {
+        let sr = 8_000.0;
+        for (freq, voiced) in [(49.0, false), (49.99, false), (50.0, true), (50.01, true)] {
+            let samples: Vec<_> = (0..1600).map(|i| (0.5 * (i as f64 * freq * std::f64::consts::TAU / f64::from(sr)).sin()) as f32).collect();
+            for frame in samples.windows(368).step_by(92) {
+                assert_eq!(yin(frame, sr, 50.0, 1600.0, 0.15).is_some(), voiced, "{freq} Hz");
+            }
+            let notes = audio_to_notes(&samples, sr);
+            assert_eq!(notes.len(), usize::from(voiced), "{freq} Hz: {notes:?}");
+            if let Some(note) = notes.first() {
+                assert_eq!(note.pitch, 31);
+            }
+        }
+        let harmonic_tone = |freq: f64| {
+            (0..368)
+                .map(|i| {
+                    let phase = i as f64 * freq * std::f64::consts::TAU / f64::from(sr);
+                    (0.5 * phase.sin() + 0.12 * (2.0 * phase).sin()) as f32
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(yin(&harmonic_tone(49.0), sr, 50.0, 1600.0, 0.15), None);
+        assert!(yin(&harmonic_tone(50.0), sr, 50.0, 1600.0, 0.15).is_some());
+        assert_eq!(yin(&tone(950.0, 64.0 / sr, sr), sr, 1000.0, 2000.0, 0.15), None);
+        assert!(yin(&tone(1000.0, 64.0 / sr, sr), sr, 1000.0, 2000.0, 0.15).is_some());
+    }
+
+    #[test]
+    fn final_lag_can_be_the_floor_of_an_in_band_fractional_period() {
+        let sr = 44_100.0;
+        for (frequency, voiced) in [(989.99, false), (990.5, true), (991.01, false)] {
+            let samples: Vec<_> = (0..2140).map(|i| (0.5 * (i as f64 * frequency * std::f64::consts::TAU / f64::from(sr)).sin()) as f32).collect();
+            for offset in [0, 19, 92] {
+                let result = yin(&samples[offset..offset + 2048], sr, 990.0, 991.0, 0.15);
+                assert_eq!(result.is_some(), voiced, "{frequency} Hz at {offset}: {result:?}");
+                if let Some(hz) = result {
+                    assert!((f64::from(hz) - frequency).abs() < 0.002);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phase_refinement_rescues_an_in_range_tone_when_lag_interpolation_overshoots() {
+        for (sr, win, low, high, cases) in [
+            (8_000.0, 368, 50.0, 1500.0, [(1500.0, true), (1500.01, false), (1499.99, true), (1501.0, false)]),
+            (44_100.0, 2048, 1000.0, 1001.0, [(1000.0, true), (1001.01, false), (1001.0, true), (999.99, false)]),
+        ] {
+            for (frequency, voiced) in cases {
+                let samples: Vec<_> =
+                    (0..win + 92).map(|i| (0.5 * (i as f64 * frequency * std::f64::consts::TAU / f64::from(sr)).sin()) as f32).collect();
+                for offset in [0, 19, 92] {
+                    let result = yin(&samples[offset..offset + win], sr, low, high, 0.15);
+                    if voiced {
+                        assert!(
+                            result.is_some_and(|hz| (low..=high).contains(&hz) && (f64::from(hz) - frequency).abs() < 0.002),
+                            "{sr} Hz, {frequency} Hz at {offset}: {result:?}"
+                        );
+                    } else {
+                        assert_eq!(result, None, "{sr} Hz, {frequency} Hz at {offset}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phase_refinement_respects_both_edges_of_a_narrow_band() {
+        let sr = 8_000.0;
+        let (min_hz, max_hz) = (1000.0, 1001.0);
+        for (frequency, voiced) in [(999.99, false), (1000.0, true), (1001.01, false)] {
+            let audio: Vec<_> = (0..127).map(|i| (0.5 * (i as f64 * frequency * std::f64::consts::TAU / f64::from(sr)).sin()) as f32).collect();
+            for (offset, frame) in audio.windows(64).enumerate() {
+                let result = yin(frame, sr, min_hz, max_hz, 0.15);
+                if voiced {
+                    assert!(result.is_some_and(|hz| (min_hz..=max_hz).contains(&hz)), "{frequency} Hz at {offset}: {result:?}");
+                } else {
+                    assert_eq!(result, None, "{frequency} Hz at {offset}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn low_sample_rate_ceiling_stays_voiced_in_every_frame() {
+        let sr = 8_000.0;
+        let cap = 1_600.0;
+        let win = (sr * 0.046) as usize;
+        // Use f64 phase in the synthetic input so 0.01 Hz is not generator quantization.
+        for (frequency, voiced) in [(1599.5, true), (1600.0, true), (1600.01, false), (1640.0, false)] {
+            let samples: Vec<_> = (0..1600).map(|i| (0.5 * (i as f64 * frequency * std::f64::consts::TAU / f64::from(sr)).sin()) as f32).collect();
+            for offset in (0..=samples.len() - win).step_by(win / 4) {
+                let estimate = yin(&samples[offset..offset + win], sr, 50.0, cap, 0.15);
+                if voiced {
+                    assert!(estimate.is_some_and(|hz| hz <= cap && hz >= 1599.4), "frequency {frequency}, offset {offset}: {estimate:?}");
+                } else {
+                    assert_eq!(estimate, None, "frequency {frequency}, offset {offset}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn yin_rejects_a_refined_pitch_outside_the_upper_bound() {
+        for sr in [44_100.0, 48_000.0] {
+            let win = (sr * 0.046) as usize;
+            // A true too-short period must not be rounded into the range.
+            for (max_hz, frequency) in [(1_600.0, 1_640.0), (5_000.0, 5_040.0)] {
+                let audio = tone(frequency, 0.06, sr);
+                assert_eq!(yin(&audio[..win], sr, 50.0, max_hz, 0.15), None, "{sr} Hz, cap {max_hz} Hz");
+            }
+        }
+    }
+
+    fn impulse_train(period: usize) -> Vec<f32> {
+        let mut frame = vec![0.0; 64];
+        for sample in frame.iter_mut().step_by(period) {
+            *sample = 1.0;
+        }
+        frame
+    }
+
+    #[test]
+    fn yin_detects_impulse_train_in_wide_range() {
+        let frame = impulse_train(8);
+        let f = yin(&frame, 8_000.0, 1_000.0, 2_000.0, 0.15).unwrap();
+        assert!((f - 1_000.0).abs() < 3.0, "{f}");
+    }
+
+    #[test]
+    fn yin_detects_impulse_train_in_narrow_range() {
+        let frame = impulse_train(8);
+        let f = yin(&frame, 8_000.0, 880.0, 1_100.0, 0.15).unwrap();
+        assert!((f - 1_000.0).abs() < 3.0, "{f}");
+    }
+
+    #[test]
+    fn yin_impulse_train_respects_frequency_range() {
+        let frame = impulse_train(5);
+        assert_eq!(yin(&frame, 8_000.0, 800.0, 1_500.0, 0.15), None);
     }
 
     #[test]
