@@ -232,6 +232,17 @@ pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, P
 /// nor one whose file was deleted from its connected Media Folder
 /// ([`deleted_from_connected_folder`]) while another file of the recording is still there.
 pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (PlacedRecording, Option<Recording>) {
+    let (placed, kept, unused) = place_before_cleanup(e, plan, takes);
+    for err in delete_takes(e, &unused) {
+        log::warn!("recording: couldn't remove the unused take: {err}");
+    }
+    (placed, kept)
+}
+
+/// As for [`finish_recording_keeping`], leaving unused files to the caller.
+/// A shared recording folder must keep names occupied until the autosave
+/// no longer identifies those files as a recording in progress.
+pub fn place_before_cleanup(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (PlacedRecording, Option<Recording>, Vec<PathBuf>) {
     let not_covered = cover_unfinished(plan, &takes);
     let mut placed = add_recording_in(e, plan.start, (plan.placement_offset, plan.record_offset), takes, plan.pass, plan.punch, &[]);
     for take in not_covered {
@@ -249,19 +260,16 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
     let placed = placed.recording();
     let kept: Vec<Take> = plan.takes.iter().filter(|t| retry.contains(&t.track)).cloned().collect();
     let kept = (!kept.is_empty()).then(|| Recording { takes: kept, ..plan.clone() });
-    if !unused.is_empty() {
-        let unused: Vec<PathBuf> = unused.into_iter().map(|(_, path)| path).collect();
-        for err in delete_takes(e, &unused) {
-            log::warn!("recording: couldn't remove the unused take: {err}");
-        }
-    }
-    (placed, kept)
+    (placed, kept, unused.into_iter().map(|(_, path)| path).collect())
 }
 
 /// Deletes `files`, take files nothing was placed from, and leaves those a source names, in the session, in a document
 /// Undo or Redo can bring back, or in the session as last saved. Returns those that couldn't be deleted, with the reason;
 /// a file that is already gone isn't one of them.
 pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
+    if files.is_empty() {
+        return Vec::new();
+    }
     // Each path a source names, resolved once, so a Stop with many takes, sources and undo steps
     // stays cheap. A relative path is taken both ways: a saved source's is relative to the session
     // folder, an import's since the last save to the working folder.

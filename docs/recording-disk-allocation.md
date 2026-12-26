@@ -38,6 +38,12 @@ editor. Automated tests exercise path precedence, persistence, synthetic take im
 and refusal of an unavailable folder. Physical recording across two volumes and full-volume
 behavior require hardware and filesystem runtime checks.
 
+When Stop or Cancel would delete an unused recording in a shared folder,
+SoundCraft first checks that the autosave no longer needs its name. If the
+update fails or a take is still pending recovery, files may remain in the
+recording folder. Check recovery before removing them manually. SoundCraft
+does not queue a later deletion by name because the file could have changed.
+
 ## Revision history
 
 | Date | Change |

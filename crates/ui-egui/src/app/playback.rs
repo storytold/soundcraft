@@ -935,7 +935,7 @@ impl SoundApp {
             Some(punch) => soundcraft_engine::io::Recording { punch: Some(punch), ..plan.clone() },
             None => plan.clone(),
         };
-        let (placed, kept) = soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &placing, takes);
+        let (placed, kept, unused) = soundcraft_engine::io::place_before_cleanup(&mut self.engine, &placing, takes);
         // The takes are placed outside the command path, and can overwrite a clip an open dialog is for.
         self.dialogs.session_changed(self.engine.session());
         // A pass stopped before its range, a punch or a loop (still in the pre-roll), that never
@@ -1040,6 +1040,18 @@ impl SoundApp {
             self.take_notice = Some(self.ui.status.clone());
             self.ui.announce_status();
         }
+        if !unused.is_empty() {
+            // Never free a shared name while a published plan could still
+            // claim it. A retry of another part may still need the first file.
+            if soundcraft_engine::io::has_allocated_takes(&self.engine) && (waiting || !self.clear_plan_from_autosave()) {
+                let note = crate::localization::text("The recording plan may still be needed. Unused files remain in the recording folder.");
+                self.ui.status = format!("{} {note}", self.ui.status);
+            } else {
+                for err in soundcraft_engine::io::delete_takes(&self.engine, &unused) {
+                    log::warn!("recording: couldn't remove the unused take: {err}");
+                }
+            }
+        }
         if let Some((name, rate)) = silent.filter(|_| !ids.is_empty()) {
             self.say_silent_take(&name, rate);
         } else if !silent_inputs.is_empty() && !ids.is_empty() {
@@ -1142,7 +1154,12 @@ impl SoundApp {
         // An allocated folder may be shared with another session. Until the
         // old plan is gone, deleting a take would free its name for reuse.
         if !plan_cleared && soundcraft_engine::io::has_allocated_takes(&self.engine) {
-            return Some(crate::localization::text("The autosave could not be updated. The recorded files were kept for recovery.").to_owned());
+            return Some(
+                crate::localization::text(
+                    "The autosave could not be updated. The cancelled files remain in the recording folder and may reappear after a crash.",
+                )
+                .to_owned(),
+            );
         }
         let left = soundcraft_engine::io::delete_takes(&self.engine, &files);
         let mut problems = Vec::new();
@@ -5991,6 +6008,37 @@ mod tests {
         let placed = soundcraft_mix::whole(s.pool.get(s.sources[0].id).unwrap()).unwrap();
         assert!(placed.buffer.channels[0] == heard, "every sample is there");
         let _ = std::fs::remove_file(&take);
+    }
+
+    #[test]
+    fn pre_roll_stop_only_releases_an_allocated_name_after_retiring_its_plan() {
+        for fail in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let take = dir.path().join("Vox_01.wav");
+            let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 48_000]] };
+            let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+            std::fs::write(&take, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
+            let (mut app, track) = recording_into(&take, None);
+            app.engine.execute("setup.disk_allocation", &json!({"path":dir.path()})).unwrap();
+            app.engine.transport.position = 48_000;
+            app.punch = Some(Range::new(96_000, 144_000));
+            let plan = app.take_plan.as_mut().unwrap();
+            plan.punch = app.punch;
+            soundcraft_engine::io::bind_take_destinations(&mut app.engine, &plan.takes, dir.path());
+            let root = dir.path().join("Autosave");
+            app.autosave_dir = Some(root.clone());
+            app.queue_autosave(root.clone());
+            app.autosaver.as_ref().unwrap().flush().unwrap();
+            let saved = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+            assert!(saved.join("recording.json").is_file());
+            if fail {
+                std::fs::create_dir(saved.join("session.tmp")).unwrap();
+            }
+            app.stop_play();
+            assert!(app.engine.session().track(track).unwrap().clips().is_empty());
+            assert_eq!(saved.join("recording.json").is_file(), fail);
+            assert_eq!(take.exists(), fail);
+        }
     }
 
     /// A Stop in the pre-roll, before the punch range, keeps nothing: no clip, no take file left

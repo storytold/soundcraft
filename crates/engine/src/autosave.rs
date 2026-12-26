@@ -946,6 +946,7 @@ fn unfinished_takes(
         // A plan alone cannot authorize header repair in an arbitrary directory.
         // Match the recovered track's destination before following any symlinks.
         let mut allowed = folders.clone();
+        let mut allocated = false;
         let selected = destinations.get(t.track, &t.path).cloned().unwrap_or_else(|| crate::io::allocation(s, t.track));
         if let Some(folder) = selected
             && s.track(t.track).is_some_and(|track| track.kind == soundcraft_model::TrackKind::Audio)
@@ -962,7 +963,10 @@ fn unfinished_takes(
             && crate::file_access::check_write(parent).is_ok()
         {
             match std::fs::canonicalize(parent) {
-                Ok(dir) => allowed.push(dir),
+                Ok(dir) => {
+                    allocated = true;
+                    allowed.push(dir);
+                }
                 Err(_) => {
                     keep_plan.get_or_insert(PlanKept::Away);
                 }
@@ -989,6 +993,12 @@ fn unfinished_takes(
                     Err(err) => {
                         if in_media && keep_plan.is_none() && (drive_away(e, &file) || !deleted_from_connected_folder(&path, &file, &err)) {
                             *keep_plan = why_kept(e, &file, &media, &err);
+                        }
+                        // A locked or read-only allocated file may be repairable
+                        // later. A bad header or an absent name is not a retry:
+                        // another session could create a different file there.
+                        if allocated && !in_media && !matches!(err.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::NotFound) {
+                            keep_plan.get_or_insert(PlanKept::Away);
                         }
                         log::warn!("recovery skipped the take {}: {err}", path.display());
                         skipped.push(format!("{}: {err}", path.display()));
@@ -2645,6 +2655,19 @@ mod tests {
             drop(w);
             let left = leftovers(&root);
             assert!(left[0].recording);
+            #[cfg(unix)]
+            if !wrong {
+                let original = std::fs::metadata(&take).unwrap().permissions();
+                let mut locked = original.clone();
+                locked.set_readonly(true);
+                std::fs::set_permissions(&take, locked).unwrap();
+                if std::fs::OpenOptions::new().write(true).open(&take).is_err() {
+                    let mut blocked = Engine::default();
+                    assert_eq!(recover_with_status(&mut blocked, &left[0]).unwrap().1, Some(PlanKept::Away));
+                    assert!(clips(&blocked).is_empty());
+                }
+                std::fs::set_permissions(&take, original).unwrap();
+            }
             let mut r = Engine::default();
             recover(&mut r, &left[0]).unwrap();
             if wrong {
