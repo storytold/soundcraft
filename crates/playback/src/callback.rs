@@ -253,6 +253,8 @@ pub(crate) struct AudioState {
     playing: bool,
     /// What sounded when the transport stopped, while it still rings.
     ring: Option<RingOut>,
+    /// A tail was ended while something was heard live, which auxes, folders and masters may still hold some of.
+    tail_left: bool,
     end: Option<Samples>,
     looped: Option<Range>,
     /// The block just rendered (planar, main channels), before it joins `line`.
@@ -453,6 +455,7 @@ impl AudioState {
             rounds_ahead: 0,
             playing: false,
             ring: None,
+            tail_left: false,
             end: None,
             looped: None,
             pending: vec![vec![0.0; BLOCK]; nch],
@@ -1552,6 +1555,7 @@ impl AudioState {
             if self.live {
                 // A reset would cut what else is heard.
                 self.mix.end_tail(&self.session);
+                self.tail_left = true;
             } else {
                 self.mix.reset();
             }
@@ -1563,6 +1567,9 @@ impl AudioState {
             // Tracks that were hearing their input drop what their delay compensation still
             // holds of it, so monitoring that starts again does not replay it; others keep theirs.
             self.mix.forget_live_input();
+            if std::mem::take(&mut self.tail_left) {
+                self.mix.reset();
+            }
             // Rendered frames not yet played are stale too: monitoring that starts again begins fresh.
             self.drop_waiting();
             out.iter_mut().for_each(|x| *x = 0.0);

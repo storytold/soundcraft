@@ -7056,3 +7056,49 @@ fn a_monitored_input_is_heard_past_the_end_of_a_tail() {
     tx.send(Cmd::Locate(120_000)).unwrap();
     assert_eq!(play(&mut st, 0.25, 30), 0.0, "muted here");
 }
+
+/// What is left of a tail on the Master fader when an input kept it from being cut isn't heard when an input is
+/// monitored again later.
+#[test]
+fn a_tail_left_on_the_master_is_gone_when_monitoring_starts_again() {
+    use soundcraft_model::{ChannelFormat, Insert, Route, TrackKind};
+    let tone: Vec<f32> = (0..24_000).map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin()).collect();
+    let (mut st, tx) = audio_output_state_with(ChannelFormat::Stereo, vec![tone.clone(), tone], |s| {
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        let mut delay = Insert::new("mod_delay");
+        for (name, value) in [("mix", 100.0), ("time", 200.0), ("feedback", 99.0), ("depth", 0.0)] {
+            delay.params.insert(name.into(), value);
+        }
+        s.track_mut(master).unwrap().mixer.inserts[0] = Some(delay);
+        let input = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let track = s.track_mut(input).unwrap();
+        track.mixer.input = Route::Hardware("In 1".into());
+        track.mixer.input_monitor = true;
+    });
+    let ring = record::InputRing::new(1, 48_000);
+    tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
+    let silent_input = |st: &mut AudioState, count: usize| -> f32 {
+        let mut loudest = 0.0f32;
+        for _ in 0..count {
+            let mut out = vec![0.0f32; 960];
+            ring.push(&[0.0; 480]);
+            st.fill(&mut out, 2);
+            loudest = out.iter().fold(loudest, |m, x| m.max(x.abs()));
+        }
+        loudest
+    };
+    silent_input(&mut st, 40);
+    tx.send(Cmd::Stop).unwrap();
+    silent_input(&mut st, 3_100);
+    assert!(!st.shared.ringing.load(Ordering::Relaxed));
+    assert!(silent_input(&mut st, 100) > 0.01, "the live sound may run through the master, so the tail is left there");
+    let monitor = |st: &AudioState, on: bool| {
+        let mut s = (*st.session).clone();
+        s.tracks.iter_mut().filter(|t| t.mixer.input == Route::Hardware("In 1".into())).for_each(|t| t.mixer.input_monitor = on);
+        tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+    };
+    monitor(&st, false);
+    silent_input(&mut st, 10);
+    monitor(&st, true);
+    assert_eq!(silent_input(&mut st, 100), 0.0);
+}

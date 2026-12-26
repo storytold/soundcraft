@@ -1086,10 +1086,9 @@ impl SoundApp {
     /// every pass of it goes. Destructive Record does not allow it. Otherwise it is Stop.
     fn cancel_take(&mut self) {
         if !self.engine.transport.recording {
-            if self.is_playing() {
+            // While what was played rings out, this is the second Stop, which cuts it.
+            if self.is_playing() || self.player.as_ref().is_some_and(soundcraft_playback::Player::tail_rings) {
                 self.stop_play();
-            } else if let Some(p) = &self.player {
-                p.cut_tails();
             }
             return;
         }
@@ -1100,6 +1099,10 @@ impl SoundApp {
         let looped = self.take_plan.as_ref().is_some_and(|p| p.pass.is_some());
         let kept = self.discard_recording();
         self.stop_play();
+        // Nothing of the take is to be heard any more either.
+        if let Some(p) = &self.player {
+            p.cut_tails();
+        }
         self.ui.status = if looped {
             crate::localization::text("Loop record cancelled: every take of the pass was discarded")
         } else {
