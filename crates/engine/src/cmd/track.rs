@@ -554,7 +554,7 @@ fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
 pub(crate) const GROUPS_SUSPENDED: &str = "groups_suspended";
 
 /// The edit flag marking `group` as turned off by the suspension (see [`GROUPS_SUSPENDED`]).
-fn suspended_flag(group: soundcraft_model::GroupId) -> String {
+pub(super) fn suspended_flag(group: soundcraft_model::GroupId) -> String {
     format!("{GROUPS_SUSPENDED}.{}", group.0)
 }
 
@@ -750,7 +750,7 @@ fn has_free_group_letter(e: &Engine) -> std::result::Result<(), String> {
 }
 
 /// The first letter, a to z, no group has yet.
-fn free_group_letter(s: &Session) -> Option<char> {
+pub(super) fn free_group_letter(s: &Session) -> Option<char> {
     (b'a'..=b'z').map(char::from).find(|c| !s.groups.iter().any(|g| g.letter == *c))
 }
 
@@ -1292,6 +1292,7 @@ fn keep_strip_of_channel(new: &mut Track, src: &Track, ch: usize) {
 fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.split_into_mono", p)?;
     split_preflight(e.session(), &tracks)?;
+    let folder = crate::io::RenderFolder::for_session(e);
     let s = e.session_mut();
     let mut out = Vec::new();
     let mut mono_sources = std::collections::BTreeMap::new();
@@ -1341,7 +1342,7 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
                             let original = s.source(*source);
                             let name = format!("{}.{suffix}.wav", original.map_or(c.name.as_str(), |source| source.name.as_str()));
                             let time_reference = original.map_or(0, |source| source.time_reference);
-                            let id = crate::io::add_source(s, &name, buf, None, soundcraft_model::FileFormat::Wav);
+                            let id = crate::io::add_rendered(s, folder.as_ref(), &name, buf);
                             if let Some(source) = s.sources.iter_mut().find(|source| source.id == id) {
                                 source.time_reference = time_reference;
                             }
@@ -1385,7 +1386,7 @@ fn flag(
 }
 
 /// A routing folder owns its summing bus; never reuse a user bus with the same name.
-fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
+pub(super) fn unique_folder_bus_name(s: &Session, base: &str, own: Option<soundcraft_model::BusId>) -> String {
     for suffix in 1..=s.busses.len().saturating_add(2) {
         let candidate = if suffix == 1 { base.to_string() } else { format!("{base} {suffix}") };
         if !s.busses.iter().any(|bus| bus.name == candidate && Some(bus.id) != own) {
@@ -1608,12 +1609,14 @@ fn change_width(e: &mut Engine, p: &Value) -> Result<Value> {
     if tracks.iter().all(|t| e.session().track(*t).is_none_or(|tr| tr.format == f)) {
         return Ok(json!({"format": f}));
     }
+    let before = e.session_arc();
     let s = e.session_mut();
     for t in &tracks {
         if let Some(tr) = s.track_mut(*t) {
             set_width(tr, f);
         }
     }
+    e.replace_rewidened_states(&before);
     Ok(json!({"format": f}))
 }
 
