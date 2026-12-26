@@ -303,3 +303,45 @@ fn static_send_pcm_is_invariant_to_callback_splits() {
         assert_pcm(&out, &expected);
     }
 }
+
+#[test]
+fn stereo_send_mute_and_tap_edits_take_effect_without_seeking() {
+    let mut f = fixture(ChannelFormat::Stereo, ChannelFormat::Stereo);
+    let mut mix = engine();
+    let mut expected = signal(2);
+    for channel in &mut expected {
+        channel[64..128].fill(0.0);
+        channel[192..256].fill(0.0);
+    }
+    for position in [0, 64, 128, 192, 256] {
+        send_mut(&mut f).mute = position == 64;
+        f.session.track_mut(f.source).unwrap().mixer.mute = position >= 192;
+        send_mut(&mut f).pre_fader = position == 256;
+        let want: Vec<_> = expected.iter().map(|c| c[position..position + 64].to_vec()).collect();
+        assert_pcm(&block(&mut mix, &f, position, 64), &want);
+    }
+}
+
+#[test]
+fn stereo_send_punch_inside_a_callback_matches_split_callbacks() {
+    let mut f = fixture(ChannelFormat::Stereo, ChannelFormat::Stereo);
+    let track = f.session.track_mut(f.source).unwrap();
+    track.mixer.input = Route::Hardware("In 1".into());
+    track.mixer.record_arm = true;
+    f.session.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, true);
+    let mut expected = signal(2);
+    expected[0][17..53].fill(0.25);
+    expected[1][17..53].fill(-0.5);
+    for sizes in [&[96][..], &[17, 36, 43], &[9, 37, 50]] {
+        let mut mix = engine();
+        mix.input = vec![vec![0.25; 96], vec![-0.5; 96]];
+        mix.recording = true;
+        mix.punch = Some(soundcraft_time::Range::new(17, 53));
+        let mut position = 0;
+        for &frames in sizes {
+            let want: Vec<_> = expected.iter().map(|c| c[position..position + frames].to_vec()).collect();
+            assert_pcm(&block(&mut mix, &f, position, frames), &want);
+            position += frames;
+        }
+    }
+}
