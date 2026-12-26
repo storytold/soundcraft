@@ -2209,6 +2209,8 @@ mod tests {
         assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
     }
 
+    // Simulating this outage requires renaming a directory with an open lock file.
+    #[cfg(unix)]
     #[test]
     fn flush_retries_the_newest_snapshot_after_the_root_returns() {
         let dir = Gone(folder("retry-root"));
@@ -2254,6 +2256,8 @@ mod tests {
         assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
     }
 
+    // Simulating this outage requires renaming a directory with an open lock file.
+    #[cfg(unix)]
     #[test]
     fn a_returned_predecessor_is_still_owned_after_a_successful_replacement() {
         let dir = Gone(folder("returning-predecessor"));
@@ -2276,6 +2280,8 @@ mod tests {
         assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
     }
 
+    // Simulating this outage requires renaming a directory with an open lock file.
+    #[cfg(unix)]
     #[test]
     fn a_temporarily_unavailable_root_keeps_cleanup_ownership() {
         let dir = Gone(folder("lost-root"));
@@ -2297,6 +2303,8 @@ mod tests {
         assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
     }
 
+    // Simulating this outage requires renaming a directory with an open lock file.
+    #[cfg(unix)]
     #[test]
     fn a_replacement_directory_at_the_old_name_is_left_alone() {
         let dir = Gone(folder("replaced-root"));
