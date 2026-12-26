@@ -81,7 +81,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   automatically, as Pro Tools suspends it on record-enabled and TrackInput tracks (Reference Guide
   p.1504), so a latent plugin on another track no longer delays what the performer hears (#1754).
   On macOS with an RME UFX at 256 frames and a 71-sample plugin elsewhere: 950 → 879 samples.
-  Options › Low Latency Monitoring (p.785, hardware-mixer monitoring) is still a stored flag.
+  Options › Low Latency Monitoring (p.785, hardware-mixer monitoring) mutes SoundCraft's own copy of a
+  monitored input when one interface both records and plays, its effect sends included. SoundCraft can't
+  switch on an interface's own monitor mix, and with two devices the option does nothing.
 - **Done (2026-10-25):** Window › System Usage shows the audio callback's load (render time over
   buffer duration, average and peak) and counts late callbacks (dropouts) and the
   dropouts the device reported (xruns), or says that the audio system does not report them (WASAPI

@@ -268,6 +268,8 @@ pub struct MixEngine {
     aux_latency: usize,
     /// Live input for the next block (planar), set by the audio host for input monitoring.
     pub input: Vec<Vec<f32>>,
+    /// The live input is captured on the interface that also plays, so Low Latency Monitoring can leave it to the interface.
+    pub direct_monitor_available: bool,
     /// Live MIDI input for the next block, set by the audio host: record-enabled and
     /// input-monitored MIDI and instrument tracks play it. Keep its capacity; `render` only reads.
     pub midi: Vec<LiveMidi>,
@@ -393,6 +395,7 @@ impl MixEngine {
             master_latency: 0,
             aux_latency: 0,
             input: Vec::new(),
+            direct_monitor_available: false,
             midi: Vec::new(),
             midi_ports: None,
             midi_lost: 0,
@@ -736,7 +739,10 @@ impl MixEngine {
         let fmt = s.main_format();
         let resized = self.main.len() != main_ch;
         if resized {
-            self.main = vec![vec![0.0; self.max_block]; main_ch];
+            self.offered.main(&mut self.main, main_ch);
+            if self.main.len() != main_ch {
+                self.main = vec![vec![0.0; self.max_block]; main_ch];
+            }
         }
         if resized || fmt != self.main_fmt {
             // Another main format is another programme: what was measured no longer applies, and
@@ -754,7 +760,7 @@ impl MixEngine {
         self.start_values = true;
         let mb = self.max_block;
         let main_ch = main_channels(s);
-        if self.external && self.main.len() != main_ch {
+        if self.external && self.main.len() != main_ch && !self.offered.has_main(main_ch) {
             self.offered.made_here();
         }
         self.fit_main(s);
@@ -813,7 +819,7 @@ impl MixEngine {
                 strip.lfe.reset();
                 strip.forget_faders();
             } else if lfe_hz > 0.0 {
-                strip.lfe.prepare(t.mixer.sends.len(), mb);
+                cx.offered.lfe(t.id, &mut strip.lfe, t.mixer.sends.len(), mb);
             }
             // Room for the delays that line this strip up with the others, before a plugin asks for
             // any: the session's latency can then change in a playing block without allocating, and
@@ -863,12 +869,13 @@ impl MixEngine {
                 cx.retire(old);
                 strip.instrument = want.and_then(|i| cx.make(t.id, INSTRUMENT_SLOT, i, ich));
                 strip.sample = None;
+                cx.offered.hand_back_sample(strip.sample_source.take());
                 // The notes sounding went with the old instance: the new one is struck with the
                 // clip notes held where it starts, and given their controllers, as after a seek.
                 strip.held.clear();
                 strip.chase = true;
             }
-            sync_sample(strip, want, s);
+            sync_sample(t.id, strip, want, s, cx.offered);
         }
         // Instances nobody claimed (the session changed again before they arrived).
         for (_, p) in cx.adopt.drain() {
@@ -939,6 +946,7 @@ impl MixEngine {
             }
             self.synced = key;
         }
+        self.offered.place_lfe(&mut self.strips);
         self.offered.place_clip_fx(s, &mut self.strips);
         if resynced {
             // Clip effects, like the inserts, are made for a number of channels.
@@ -1015,8 +1023,10 @@ impl MixEngine {
             if st.scratch.len() < self.max_block {
                 st.scratch.resize(self.max_block, 0.0);
             }
-            if self.lfe_lowpass_hz > 0.0 {
-                st.lfe.prepare(s.tracks.get(*i).map_or(0, |t| t.mixer.sends.len()), self.max_block);
+            if self.lfe_lowpass_hz > 0.0
+                && let Some(t) = s.tracks.get(*i)
+            {
+                self.offered.lfe(t.id, &mut st.lfe, t.mixer.sends.len(), self.max_block);
             }
         }
         let busses = std::mem::take(&mut self.busses);
@@ -1082,6 +1092,7 @@ impl MixEngine {
             midi: &self.midi,
             ports: self.midi_ports.as_deref(),
             midi_lost: self.midi_lost,
+            direct_monitor_available: self.direct_monitor_available,
             audition: &self.audition,
             audition_lost: self.audition_lost,
             monitor_only: self.monitor_only,
@@ -1203,6 +1214,9 @@ impl MixEngine {
         // that a punch edge splits lines up all but its input frames.
         for (i, st) in work.iter_mut() {
             let Some(t) = s.tracks.get(*i) else { continue };
+            if st.direct_monitor {
+                continue;
+            }
             let ch = st.buf.len();
             let skip = st.heard_whole_block();
             let align = if skip { 0 } else { lmax_t.saturating_sub(st.latency) };
@@ -1251,7 +1265,7 @@ impl MixEngine {
                 st.scratch.resize(self.max_block, 0.0);
             }
             if self.lfe_lowpass_hz > 0.0 {
-                st.lfe.prepare(t.mixer.sends.len(), self.max_block);
+                self.offered.lfe(t.id, &mut st.lfe, t.mixer.sends.len(), self.max_block);
             }
             let live_in = self.live_input(armed_input);
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
@@ -1406,7 +1420,12 @@ impl MixEngine {
         let frames = blk.frames;
         let m = self.meters.entry(t.id).or_default();
         m.measure(&strip.buf, frames, strip.gr);
+        m.raise(&strip.input_level);
         m.plugin_failures = strip.failures;
+        if strip.direct_monitor {
+            m.late = Late::default();
+            return;
+        }
         m.late = Late {
             fader: strip.clock.late(),
             pre_fader_sends: blk.clock(strip.send_pre_age).late(),
