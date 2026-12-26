@@ -1813,6 +1813,62 @@ fn slow_plugin_windows_take_turns() {
     assert_eq!(counts(), [2, 2, 2, 2, 1]);
 }
 
+/// A window whose plugin sets a value and writes the window's size into its state once it gets its first turn.
+struct SetsUpAtItsTurn {
+    open: bool,
+    size: Arc<AtomicU64>,
+    report: Vec<(String, f32)>,
+}
+
+impl PluginEditor for SetsUpAtItsTurn {
+    fn open(&mut self) -> Result<(), String> {
+        self.open = true;
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.open = false;
+    }
+    fn is_open(&self) -> bool {
+        self.open
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        std::mem::take(&mut self.report)
+    }
+    fn service_window(&mut self) {
+        if self.size.swap(1, Ordering::Relaxed) == 0 {
+            self.report.push(("gain".into(), 1.0));
+        }
+    }
+}
+
+/// Behind many slow windows a new one can still wait for its first turn when it has been open for a moment. What its
+/// plugin does then is no edit of the user's, and no reason to save its defaults over settings it refused.
+#[test]
+fn a_window_that_waited_for_its_first_turn_brings_no_edit() {
+    let mut side = Side::new(48_000.0, channel().1);
+    for slot in 0..3 {
+        side.editors.insert((TrackId(1), slot), Box::new(SlowWindow(Arc::default())));
+    }
+    let k = (TrackId(2), 0);
+    let size = Arc::new(AtomicU64::new(0));
+    let live = Arc::clone(&size);
+    side.states.insert(k, Box::new(move || Some(live.load(Ordering::Relaxed).to_le_bytes().to_vec())));
+    side.editors.insert(k, Box::new(SetsUpAtItsTurn { open: false, size: Arc::clone(&size), report: Vec::new() }));
+    side.refused.insert(k, callback::Refused::Unopened(Vec::new()));
+    side.open_editor(k).unwrap();
+    side.service_windows();
+    assert_eq!(size.load(Ordering::Relaxed), 0, "still waiting");
+    side.heard.get_mut(&k).unwrap().opened = std::time::Instant::now().checked_sub(OPENING * 2);
+    let mut edits = side.editor_edits();
+    for _ in 0..side.editors.len() {
+        side.service_windows();
+        edits.extend(side.editor_edits());
+    }
+    assert_ne!(size.load(Ordering::Relaxed), 0, "it had its turn");
+    assert!(edits.iter().all(|(track, ..)| *track != k.0), "{edits:?}");
+    assert!(side.capture_states().is_empty(), "the refused settings stay");
+}
+
 /// An editor that records the values it is shown, and says whether it can show them.
 struct Shown(Arc<Mutex<Vec<(String, f32)>>>, bool);
 
