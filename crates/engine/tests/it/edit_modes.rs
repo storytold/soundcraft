@@ -403,6 +403,16 @@ fn automation_follows_shuffle_moves_trims_and_drops() {
 }
 
 #[test]
+fn shuffle_start_trim_moves_the_automation_and_undo_puts_it_back() {
+    let (mut e, t, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 1000), (2000, 1000, 0)]);
+    set_points(&mut e, t, &[500, 1700, 2500]);
+    run(&mut e, "edit.trim_clip", json!({"clip": ids[1].0, "start": 1400}));
+    assert_eq!(points(&e, t), [500, 1300, 2100], "the points under and after the clip move with its audio");
+    assert!(e.undo());
+    assert_eq!(points(&e, t), [500, 1700, 2500]);
+}
+
+#[test]
 fn shuffle_automation_stops_at_locked_clips_and_needs_automation_follows_edit() {
     let (mut e, t, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0), (3000, 1000, 0)]);
     e.session_mut().find_clip_mut(ids[2]).unwrap().time_locked = true;

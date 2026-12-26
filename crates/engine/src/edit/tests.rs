@@ -741,3 +741,51 @@ fn trimmed_clip_scales_a_stretched_clips_offset() {
     let c = trimmed_clip(&s, id, Some(0), None, false).unwrap();
     assert_eq!((c.start, c.source_offset()), (8000, 0));
 }
+
+/// Clip b (1000..3000) of [`three_clips`] with its second half turned down, and a point 500 into clip c (3000..4000).
+fn turned_down_b() -> (Session, TrackId, ClipId) {
+    let (mut s, t, [_, b, _]) = three_clips();
+    s.edit.automation_follows_edit = true;
+    let lane = s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume);
+    for (at, db) in [(1000, 0.0), (1999, 0.0), (2000, -20.0), (2999, -20.0), (3000, 0.0), (3500, -6.0)] {
+        lane.set_point(at, db);
+    }
+    (s, t, b)
+}
+
+fn volume(s: &Session, t: TrackId) -> Vec<(Samples, f32)> {
+    s.track(t).unwrap().lane(&AutoParam::Volume).unwrap().points.iter().map(|p| (p.at, p.value)).collect()
+}
+
+/// In Shuffle a start trim slides the rest of the clip's audio back to the clip's start, and the later clips with it.
+/// With Automation Follows Edit the curve goes with that audio, as for a Shuffle cut of the trimmed head.
+#[test]
+fn shuffle_start_trim_moves_the_automation_with_the_audio() {
+    let (mut s, t, b) = turned_down_b();
+    let before = volume(&s, t);
+    let mut cut = s.clone();
+    remove_range(&mut cut, t, Range::new(1000, 1500), true, false);
+    trim_clip(&mut s, b, Some(1500), None, true);
+    let c = s.find_clip(b).unwrap().1.clone();
+    assert_eq!((c.start, c.end(), c.source_offset()), (1000, 2500, 1500), "Shuffle keeps the clip's start");
+    let lane = s.track(t).unwrap().lane(&AutoParam::Volume).unwrap();
+    assert!(lane.value_at(1700, 0.0) < -10.0, "file sample 2200 of b, now at 1700, was turned down: {:?}", lane.points);
+    assert!(lane.points.iter().any(|p| p.at == c.end() - 1 && p.value < -10.0), "the curve at b's end stays: {:?}", lane.points);
+    assert!(lane.points.iter().any(|p| p.at == 3000 && p.value < -3.0), "clip c's point is still 500 into it: {:?}", lane.points);
+    assert_eq!(volume(&s, t), volume(&cut, t), "the same as a Shuffle cut of the trimmed head");
+
+    // Extending the start back out puts the curve back under the audio it was on.
+    trim_clip(&mut s, b, Some(500), None, true);
+    assert_eq!(s.find_clip(b).unwrap().1.range(), Range::new(1000, 3000));
+    let tail = |v: Vec<(Samples, f32)>| v.into_iter().filter(|p| p.0 >= 1500).collect::<Vec<_>>();
+    assert_eq!(tail(volume(&s, t)), tail(before));
+}
+
+#[test]
+fn shuffle_start_trim_leaves_the_automation_without_automation_follows_edit() {
+    let (mut s, t, b) = turned_down_b();
+    s.edit.automation_follows_edit = false;
+    let before = volume(&s, t);
+    trim_clip(&mut s, b, Some(1500), None, true);
+    assert_eq!(volume(&s, t), before);
+}

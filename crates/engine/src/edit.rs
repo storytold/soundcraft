@@ -2608,8 +2608,12 @@ pub fn trim_clip(s: &mut Session, id: ClipId, start: Option<Samples>, end: Optio
     *pl.clip_mut(id)? = c.clone();
     pl.sort();
     if shuffle {
-        let moved = ripple(s, track, old_start.saturating_add(1), c.end().saturating_sub(old_end));
-        follow_automation(s, track, old_end, moved);
+        let (by, lock) = ripple(s, track, old_start.saturating_add(1), c.end().saturating_sub(old_end));
+        // The audio from the cut on now plays from the clip's start, as after a Shuffle cut of the head; what
+        // was after the clip's end moves by the rest.
+        let head = old_start.saturating_sub(cut);
+        follow_automation(s, track, cut.max(old_start), (head, lock));
+        follow_automation(s, track, old_end.saturating_add(head), (by.saturating_sub(head), lock));
     }
     Some(c)
 }
