@@ -18,6 +18,7 @@ mod plugins;
 
 pub(crate) use audio::SignalWatch;
 pub(crate) use commands::shown_section_text;
+pub(crate) use input::HeldPress;
 pub(crate) use midi::MidiPreview;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
@@ -131,8 +132,8 @@ impl SoundApp {
             synthetic_modifiers: None,
             host_modifiers: egui::Modifiers::NONE,
             cancel_synthetic_pointer: false,
-            held_press: None,
-            taken_back: None,
+            held_press: HeldPress::default(),
+            held_press_in_mix: HeldPress::default(),
             injected_acks: VecDeque::new(),
             cancel_synthetic_keys: false,
             cancel_synthetic_scroll: false,
@@ -625,6 +626,8 @@ impl SoundApp {
         status_live_region(ui, &mut self.ui, false);
         if self.ui.mix_separate {
             mix_window::show_separate(self, &ctx);
+        } else {
+            self.held_press_in_mix = Default::default();
         }
         let over_notice = self.dialogs.open.is_some() || self.ui.show_preferences || self.ui.show_search;
         let window_open = self.dialogs.open.is_some() || self.ui.show_preferences || !self.plugin_crash_notices.is_empty();

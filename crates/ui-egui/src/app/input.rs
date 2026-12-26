@@ -1,4 +1,20 @@
-use super::{SoundApp, json, sampler_window};
+use super::{Gesture, SoundApp, json, sampler_window};
+
+#[derive(Default)]
+pub(crate) struct HeldPress {
+    /// The press that egui holds, or that a pinch took back while its finger rests: where it went down, and that finger.
+    pub(crate) press: Option<(egui::Pos2, Option<egui::TouchId>)>,
+    /// What egui held after the window's last pass.
+    held: Option<Held>,
+    /// The input since that finger was taken back, by the system or to zoom. It waits until egui holds nothing.
+    pub(crate) waiting: Option<Vec<egui::Event>>,
+}
+
+struct Held {
+    press_origin: Option<egui::Pos2>,
+    /// A press on nothing leaves egui free for the next one, such as a pen's after a palm's.
+    free: bool,
+}
 
 impl SoundApp {
     /// Feed queued synthetic input (from the control channel) into egui: one pointer event per
@@ -25,7 +41,8 @@ impl SoundApp {
         self.cancel_synthetic_keys = false;
         self.cancel_synthetic_scroll = false;
         self.input_before_scroll = None;
-        let taken_back = self.finger_taken_back(ctx, &mut raw.events);
+        self.held_press.held = Held::by(ctx).filter(|_| !self.synthetic_pointer_active);
+        let taken_back = self.held_press.taken_back(ctx, &mut raw.events);
         if std::mem::take(&mut self.cancel_synthetic_pointer) || taken_back {
             // Do this before egui begins its next input/interaction pass. stop_dragging marks a
             // drag_stopped in the current snapshot; the next pass replaces it without a release.
@@ -103,67 +120,98 @@ impl SoundApp {
         self.injected_events = injected;
     }
 
+    /// `raw_input_hook` doesn't run for the separate Mix window. This comes after the last widget of its pass, which has had all input.
+    pub(crate) fn end_mix_pass(&mut self, ctx: &egui::Context) {
+        let on_a_control = self.held_press_in_mix.held.as_ref().is_some_and(|held| !held.free);
+        if self.held_press_in_mix.taken_back(ctx, &mut ctx.input(|i| i.events.clone())) {
+            if on_a_control && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
+                self.gesture = None;
+            }
+            ctx.input_mut(|i| i.pointer = Default::default());
+            ctx.stop_dragging();
+            // The mouse can drag something in the main window meanwhile.
+            self.pointer_down = ctx.input_for(egui::ViewportId::ROOT, |i| i.pointer.any_down());
+            if !self.pointer_down {
+                egui::DragAndDrop::clear_payload(ctx);
+            }
+            // The next pass can bring a press. One without input comes before it, in which craft-ui lets go of a panel.
+            ctx.request_discard("the system took a finger back");
+        }
+        self.held_press_in_mix.waiting = None;
+        self.held_press_in_mix.held = Held::by(ctx);
+    }
+}
+
+impl Held {
+    fn by(ctx: &egui::Context) -> Option<Self> {
+        let press_origin = ctx.input(|i| i.pointer.primary_down().then(|| i.pointer.press_origin()))?;
+        Some(Self { press_origin, free: !ctx.egui_is_using_pointer() })
+    }
+}
+
+impl HeldPress {
     /// Follows the press that egui holds. Returns whether the system took its finger back, for a gesture of its own: no
     /// release comes then. What comes after the cancel waits until egui holds nothing.
-    fn finger_taken_back(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>) -> bool {
+    fn taken_back(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>) -> bool {
         use egui::{Event, PointerButton::Primary, TouchPhase};
-        let held = !self.synthetic_pointer_active && ctx.input(|i| i.pointer.primary_down());
-        if let Some(mut waiting) = self.taken_back.take() {
+        let held = self.held.take();
+        if let Some(mut waiting) = self.waiting.take() {
             waiting.append(events);
             // A press from before the cancel: craft-ui gives egui one a pass.
-            if held {
-                self.taken_back = Some(waiting);
+            if held.is_some() {
+                self.waiting = Some(waiting);
                 ctx.request_repaint();
                 return true;
             }
             *events = waiting;
         }
-        // A press on nothing leaves egui free for the next one, such as a pen's after a palm's.
-        let free = !(held && ctx.egui_is_using_pointer());
         // Where in `events` that press is, if it came in this input.
         let mut came = None;
         let mut coming = std::mem::take(events).into_iter().peekable();
         while let Some(event) = coming.next() {
-            let (at, finger) = self.held_press.unzip();
+            let (at, finger) = self.press.unzip();
             let finger = finger.flatten();
             match event {
                 // A browser reports a finger's press first, then its touch. A palm lands elsewhere while a pen or the mouse drags.
                 Event::Touch { id, phase: TouchPhase::Start, pos, .. } if finger.is_none() && at.is_none_or(|at| at.distance(pos) < 2.0) => {
                     came = came.or(at.is_none().then_some(events.len()));
-                    self.held_press = Some((pos, Some(id)));
+                    self.press = Some((pos, Some(id)));
                 }
-                Event::Touch { id, phase: TouchPhase::End, .. } if finger == Some(id) => self.held_press = None,
+                Event::Touch { id, phase: TouchPhase::End, .. } if finger == Some(id) => self.press = None,
                 Event::Touch { id, phase: TouchPhase::Cancel, .. } if finger == Some(id) => {
-                    self.held_press = None;
+                    self.press = None;
                     // Its press no longer counts. With nothing held, a move would put a dragged panel down.
                     let mut since = events.split_off(came.unwrap_or(0));
                     since.retain(|event| !matches!(event, Event::PointerMoved(_) | Event::PointerButton { button: Primary, pressed: true, .. }));
                     events.append(&mut since);
                     if came.take().is_none() {
                         events.push(event);
-                        self.taken_back = Some(coming.collect());
+                        self.waiting = Some(coming.collect());
                         ctx.request_repaint();
                         // Until craft-ui passes the finger's press on, egui holds the one before.
-                        let origin = ctx.input(|i| i.pointer.press_origin());
-                        return held && origin.zip(at).is_some_and(|(origin, at)| origin.distance(at) < 2.0);
+                        return held.and_then(|held| held.press_origin).zip(at).is_some_and(|(origin, at)| origin.distance(at) < 2.0);
                     }
                 }
                 // With the next finger's touch a browser repeats the first one's press.
                 Event::PointerButton { button: Primary, pressed: true, pos, .. }
                     if at.is_none_or(|at| {
-                        free && at.distance(pos) >= 2.0 && !matches!(coming.peek(), Some(Event::Touch { phase: TouchPhase::Start, .. }))
+                        held.as_ref().is_none_or(|held| held.free)
+                            && at.distance(pos) >= 2.0
+                            && !matches!(coming.peek(), Some(Event::Touch { phase: TouchPhase::Start, .. }))
                     }) =>
                 {
-                    (self.held_press, came) = (Some((pos, None)), Some(events.len()));
+                    (self.press, came) = (Some((pos, None)), Some(events.len()));
                 }
-                Event::PointerButton { button: Primary, pressed: false, .. } => (self.held_press, came) = (None, None),
+                Event::PointerButton { button: Primary, pressed: false, .. } => (self.press, came) = (None, None),
                 _ => {}
             }
             events.push(event);
         }
         false
     }
+}
 
+impl SoundApp {
     fn release_scripted_modifiers(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>) {
         if !self.synthetic_pointer_active && self.synthetic_modifiers.take().is_some() {
             let host = self.host_modifiers;

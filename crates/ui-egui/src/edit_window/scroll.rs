@@ -164,7 +164,7 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     }
     let dragged = dragged && app.edit_layout.selected_before.is_some();
     // What the mouse holds stays in the hand, wherever a palm comes down.
-    let by_finger = app.held_press.is_none_or(|(_, finger)| finger.is_some());
+    let by_finger = app.held_press.press.is_none_or(|(_, finger)| finger.is_some());
     let fingers = &mut app.edit_layout.fingers;
     let (near, soon) = ui.ctx().options(|o| (o.input_options.max_click_dist, o.input_options.max_double_click_delay));
     let (mut joined, mut factor) = (false, 1.0);
@@ -193,7 +193,7 @@ fn pinch(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     let x = spread(fingers).0.x.clamp(tl.min.x, tl.max.x) - tl.min.x;
     if let Some((_, taken)) = app.edit_layout.selected_before.as_mut().filter(|_| joined) {
         *taken = true;
-        app.taken_back.get_or_insert_default();
+        app.held_press.waiting.get_or_insert_default();
         app.keep_merge = true;
     }
     if factor != 1.0 && by_finger {

@@ -110,6 +110,7 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
         // This window's own bypass gesture: its pointer and pass are not the main window's. Shown
         // inside the main window instead, the main window's pass runs it.
         if ui.ctx().viewport_id() == id {
+            app.end_mix_pass(ui.ctx());
             finish_bypass_gesture(app, &ui.ctx().clone());
         }
         crate::app::status_live_region(ui, &mut app.ui, true);
