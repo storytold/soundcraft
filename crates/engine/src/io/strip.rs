@@ -268,11 +268,12 @@ fn non_silent(
     let s = alone.as_ref().unwrap_or(s);
     let window = i64::try_from(STRIP_WINDOW_SAMPLES / tr.channels().max(1)).unwrap_or(i64::MAX);
     let len = |n: Samples| u64::try_from(n).unwrap_or(0);
-    let mut scan = soundcraft_dsp::offline::SilenceScan::new(thr, len(min_len));
-    let mut at = r.start;
+    let mut ranges = Vec::new();
     for x in spans {
-        scan.skip(len(x.start - at));
-        at = x.start;
+        // A gap with no clip has no audio to strip, and must not lengthen the quiet at
+        // a clip's edge. Adjacent or overlapping clips are rendered together as before.
+        let mut scan = soundcraft_dsp::offline::SilenceScan::new(thr, len(min_len));
+        let mut at = x.start;
         while at < x.end {
             if stop.load(Ordering::Relaxed) {
                 return Err(EngineError::Disabled("edit.strip_silence_preview".into(), "the scan was stopped".into()));
@@ -282,9 +283,11 @@ fn non_silent(
             scan.push(&super::render_track_checked(s, t, Range::new(at, end), &tr.name, soundcraft_mix::render_clips)?);
             at = end;
         }
+        ranges.extend(
+            scan.finish(len(pre), len(post)).into_iter().map(|(a, b)| (x.start.saturating_add_unsigned(a), x.start.saturating_add_unsigned(b))),
+        );
     }
-    scan.skip(len(r.end - at));
-    Ok(scan.finish(len(pre), len(post)).into_iter().map(|(a, b)| (r.start.saturating_add_unsigned(a), r.start.saturating_add_unsigned(b))).collect())
+    Ok(ranges)
 }
 
 #[cfg(test)]
@@ -337,6 +340,55 @@ mod strip_tests {
         let p = json!({"track": t.0, "start": 0, "end": 144_000, "pad_before_ms": 0, "pad_after_ms": 0, "mode": mode});
         let r = e.execute("edit.strip_silence", &p).unwrap();
         (r, e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end())).collect())
+    }
+
+    fn edge_tones(starts: &[Samples]) -> (Engine, TrackId) {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"format": "mono"})).unwrap();
+        let t = e.session().tracks[0].id;
+        let s = e.session_mut();
+        let mut samples = vec![0.0; 288_000];
+        samples[48_000..240_000].fill(0.5);
+        let src = add_source(s, "quiet edges", AudioBuffer { sample_rate: 48_000, channels: vec![samples] }, None, FileFormat::Wav);
+        for at in starts {
+            let id = s.new_clip_id();
+            crate::edit::place_clip(s, t, Clip::audio(id, "quiet edges", src, 0, *at, 288_000));
+        }
+        (e, t)
+    }
+
+    #[test]
+    fn strip_minimum_applies_at_the_edges_of_separated_clip_spans() {
+        for (min, inset) in [(1_000, 48_000), (2_000, 0)] {
+            let (mut e, t) = edge_tones(&[0, 480_000]);
+            let p = json!({"track": t.0, "start": 0, "end": 900_000, "min_length_ms": min, "pad_before_ms": 0, "pad_after_ms": 0});
+            let expected = [(inset, 288_000 - inset), (480_000 + inset, 768_000 - inset)];
+            let preview = e.execute("edit.strip_silence_preview", &p).unwrap();
+            assert_eq!(preview["tracks"][0]["ranges"], json!(expected), "minimum {min}");
+            e.execute("edit.strip_silence", &p).unwrap();
+            let kept: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end())).collect();
+            assert_eq!(kept, expected, "minimum {min}");
+        }
+    }
+
+    #[test]
+    fn strip_minimum_measures_only_the_selected_part() {
+        let (mut e, t) = edge_tones(&[0]);
+        // Inside the selection each edge has half a second of silence, shorter than the minimum.
+        let p = json!({"track": t.0, "start": 24_000, "end": 264_000, "min_length_ms": 750, "pad_before_ms": 0, "pad_after_ms": 0});
+        let preview = e.execute("edit.strip_silence_preview", &p).unwrap();
+        assert_eq!(preview["tracks"][0]["ranges"], json!([[24_000, 264_000]]));
+        e.execute("edit.strip_silence", &p).unwrap();
+        let kept: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end())).collect();
+        assert_eq!(kept, [(0, 24_000), (24_000, 264_000), (264_000, 288_000)]);
+    }
+
+    #[test]
+    fn strip_minimum_still_measures_one_run_across_touching_clips() {
+        let (mut e, t) = edge_tones(&[0, 288_000]);
+        let p = json!({"track": t.0, "start": 0, "end": 576_000, "min_length_ms": 2_200, "pad_before_ms": 0, "pad_after_ms": 0});
+        let preview = e.execute("edit.strip_silence_preview", &p).unwrap();
+        assert_eq!(preview["tracks"][0]["ranges"], json!([[0, 576_000]]));
     }
 
     #[test]
