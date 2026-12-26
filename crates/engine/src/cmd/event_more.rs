@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use soundcraft_midi::Note;
 use soundcraft_midi::ops::QuantizeOptions;
 use soundcraft_model::{ChannelFormat, Clip, ClipContent, ClipId, MarkerKind, Session, TrackId, TrackKind};
-use soundcraft_time::{MAX_POSITION, Range, Samples, TICKS_PER_QUARTER, TempoMap};
+use soundcraft_time::{MAX_POSITION, Range, Samples, TICKS_PER_QUARTER};
 
 /// Most tempo events one curve may write.
 const MAX_TEMPO_EVENTS: i64 = 10_000;
@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Song Start...",
             ["Event", "Time Operations"],
             None,
-            "{to: position} — moves the song start; tick-based clips and later tempo/meter events move with it",
+            "{to: position} — moves the song start; clips and automation on tick-based tracks and later tempo, meter and key changes move with it; `changes_lost` says that going back took changes away",
             always,
             move_song_start
         ),
@@ -194,33 +194,68 @@ fn move_song_start(e: &mut Engine, p: &Value) -> Result<Value> {
     let from = s.edit.value("song.start", 0.0).max(0.0) as Samples;
     let delta = to - from;
     if delta == 0 {
-        return Ok(json!({"song_start": to, "moved": 0}));
+        return Ok(json!({"song_start": to, "moved": 0, "changes_lost": false}));
     }
-    let bpm0 = s.tempo.tempo_at_tick(0);
-    let dticks = (delta as f64 * bpm0 * TICKS_PER_QUARTER as f64 / (60.0 * s.sample_rate.as_f64())).round() as i64;
-    // Tempo and meter events after the start move with the song.
-    let old = s.tempo.clone();
-    let mut map = TempoMap::new(old.tempo_at_tick(0), old.meter_at_tick(0).numerator, old.meter_at_tick(0).denominator)
-        .map_err(|err| bad(id, err.to_string()))?;
-    for t in old.tempos().iter().filter(|t| t.tick > 0) {
-        map.set_tempo((t.tick + dticks).max(1), t.bpm).map_err(|err| bad(id, err.to_string()))?;
+    // Going back takes this much time away at the start of the timeline. A clip in it has nowhere to go.
+    let removed = (-delta).max(0);
+    let on_ticks = |tr: &soundcraft_model::Track| tr.ticks_timebase;
+    let clips = s.tracks.iter().filter(|t| on_ticks(t)).flat_map(|t| t.playlists.iter().map(move |pl| (t, pl)));
+    let first = clips.flat_map(|(t, pl)| pl.clips.iter().map(move |c| (c.start, t, pl))).min_by_key(|(start, ..)| *start);
+    if let Some((_, track, pl)) = first.filter(|(start, ..)| removed > 0 && *start < removed) {
+        // The clip can be out of sight, on a hidden track or another playlist.
+        let on = if track.playlist().is_some_and(|active| std::ptr::eq(active, pl)) { String::new() } else { format!(", playlist {}", pl.name) };
+        let why = format!("a clip on {}{on} would start before the beginning of the timeline: move it later first", track.name);
+        return Err(bad(id, why));
     }
-    for m in old.meters().iter().filter(|m| m.tick > 0) {
-        map.set_meter((m.tick + dticks).max(1), m.numerator, m.denominator).map_err(|err| bad(id, err.to_string()))?;
+    let lost = changes_before(s, removed);
+    // The tempo, meter and key changes keep their place in the song, as with Insert Time and Cut Time.
+    super::event::move_tempo_and_meter(s, 0, removed, removed + delta).map_err(|err| bad(id, err.to_string()))?;
+    let key_at_start = s.key_signatures.iter().filter(|(at, _)| *at <= removed).max_by_key(|(at, _)| *at).cloned();
+    s.key_signatures.retain(|(at, _)| *at > removed);
+    for (at, _) in &mut s.key_signatures {
+        *at = at.saturating_add(delta);
     }
-    s.tempo = map;
+    if let Some((_, key)) = key_at_start {
+        s.key_signatures.insert(0, (0, key));
+    }
     let mut moved = 0;
-    for tr in s.tracks.iter_mut().filter(|t| t.ticks_timebase && t.kind.has_playlist()) {
-        if let Some(pl) = tr.playlist_mut() {
+    for tr in s.tracks.iter_mut().filter(|t| on_ticks(t)) {
+        let active = tr.active_playlist;
+        for (i, pl) in tr.playlists.iter_mut().enumerate() {
             for c in &mut pl.clips {
-                c.start = c.start.saturating_add(delta).max(0);
-                moved += 1;
+                c.start = c.start.saturating_add(delta);
+                moved += usize::from(i == active);
             }
             pl.sort();
         }
+        for lane in &mut tr.automation {
+            // What was set in the time that goes still holds where the song now starts.
+            if lane.points.iter().any(|p| p.at < removed) {
+                let held = lane.value_at(removed, 0.0);
+                lane.clear_range(Samples::MIN, removed);
+                lane.set_point(removed, held);
+            }
+            lane.shift_from(removed, delta);
+        }
     }
     s.edit.values.insert("song.start".into(), to as f64);
-    Ok(json!({"song_start": to, "moved": moved}))
+    Ok(json!({"song_start": to, "moved": moved, "changes_lost": lost}))
+}
+
+/// Whether the tempo, meter, key or an automation lane of a tick-based track changes within the
+/// first `end` samples, so taking that time away loses more than what holds at `end` anyway.
+fn changes_before(s: &Session, end: Samples) -> bool {
+    if end <= 0 {
+        return false;
+    }
+    let tick = s.tempo.samples_to_ticks(end, s.sample_rate);
+    let (bpm, meter) = (s.tempo.tempo_at_tick(tick), s.tempo.meter_at_tick(tick));
+    let key = |at: Samples| s.key_signatures.iter().filter(|(k, _)| *k <= at).max_by_key(|(k, _)| *k).map(|(_, key)| key);
+    let mut lanes = s.tracks.iter().filter(|t| t.ticks_timebase).flat_map(|t| &t.automation);
+    s.tempo.tempos().iter().any(|t| t.tick < tick && t.bpm != bpm)
+        || s.tempo.meters().iter().any(|m| m.tick < tick && (m.numerator, m.denominator) != (meter.numerator, meter.denominator))
+        || s.key_signatures.iter().any(|(at, k)| *at < end && Some(k) != key(end))
+        || lanes.any(|l| l.points.iter().any(|p| p.at < end && p.value != l.value_at(end, 0.0)))
 }
 
 fn selection_ticks(e: &Engine, p: &Value, id: &str) -> Result<(Range, i64, i64)> {
@@ -1248,6 +1283,92 @@ mod tests {
         e.execute("event.move_song_start", &json!({"to": 48_000})).unwrap();
         assert_eq!(e.session().track(t).unwrap().clips()[0].start, 48_000);
         assert_eq!(e.session().edit.value("song.start", 0.0), 48_000.0);
+        // A session file can hold a clip that starts before the timeline. Moving later is never refused for it.
+        e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips[0].start = -100;
+        e.execute("event.move_song_start", &json!({"to": 96_000})).unwrap();
+        assert_eq!(e.session().track(t).unwrap().clips()[0].start, 47_900);
+        assert_eq!(e.execute("event.move_song_start", &json!({"to": 96_000})).unwrap()["changes_lost"], false, "already there");
+    }
+
+    #[test]
+    fn move_song_start_takes_the_whole_song_along() {
+        let (mut e, t) = midi_engine();
+        let seconds = |n: i64| n * 48_000;
+        e.execute("event.retrospective_record", &json!({"track": t.0, "notes": [{"pitch": 60, "start_ticks": 0}]})).unwrap();
+        e.execute("track.playlist_duplicate", &json!({"track": t.0})).unwrap();
+        e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": seconds(1), "value": -6.0})).unwrap();
+        // One bar of 5/4 between two others.
+        e.execute("event.meter", &json!({"numerator": 5, "at": seconds(2)})).unwrap();
+        e.execute("event.meter", &json!({"numerator": 3, "at": seconds(2) + 5 * 24_000})).unwrap();
+        e.session_mut().key_signatures = vec![(0, "C".into()), (seconds(2), "G".into())];
+        let song = |e: &Engine| {
+            let s = e.session();
+            let tr = s.track(t).unwrap();
+            let clips: Vec<Vec<_>> = tr.playlists.iter().map(|pl| pl.clips.iter().map(|c| c.start).collect()).collect();
+            let points: Vec<_> = tr.automation.iter().flat_map(|l| l.points.iter().map(|p| p.at)).collect();
+            (clips, points, s.tempo.meters().to_vec(), s.key_signatures.clone())
+        };
+        let before = song(&e);
+        e.execute("event.move_song_start", &json!({"to": seconds(4)})).unwrap();
+        let after = song(&e);
+        assert_eq!(after.0, before.0.iter().map(|pl| pl.iter().map(|at| at + seconds(4)).collect()).collect::<Vec<Vec<_>>>());
+        assert_eq!(after.1, before.1.iter().map(|at| at + seconds(4)).collect::<Vec<_>>());
+        assert_eq!(after.2.len(), before.2.len());
+        assert_eq!(after.3, [(0, "C".into()), (seconds(6), "G".into())]);
+        e.execute("event.move_song_start", &json!({"to": 0})).unwrap();
+        assert_eq!(song(&e), before);
+    }
+
+    #[test]
+    fn move_song_start_back_never_piles_clips_up_at_zero() {
+        let (mut e, t) = midi_engine();
+        e.execute("event.move_song_start", &json!({"to": 96_000})).unwrap();
+        for beat in [0, 2] {
+            let notes = json!([{"pitch": 60, "start_ticks": beat * TICKS_PER_QUARTER}]);
+            e.execute("event.retrospective_record", &json!({"track": t.0, "notes": notes})).unwrap();
+        }
+        let before = e.session_arc();
+        assert!(e.execute("event.move_song_start", &json!({"to": 0})).is_err());
+        assert_eq!(e.session().track(t), before.track(t));
+    }
+
+    /// The clip in the way can be out of sight: the refusal says where it is.
+    #[test]
+    fn move_song_start_names_the_clip_that_stops_it() {
+        let (mut e, t) = midi_engine();
+        e.execute("event.move_song_start", &json!({"to": 96_000})).unwrap();
+        e.execute("event.retrospective_record", &json!({"track": t.0, "notes": [{"pitch": 60, "start_ticks": 0}]})).unwrap();
+        e.execute("track.playlist_new", &json!({"track": t.0})).unwrap();
+        let (track, playlist) = (e.session().track(t).unwrap().name.clone(), e.session().track(t).unwrap().playlists[0].name.clone());
+        let why = e.execute("event.move_song_start", &json!({"to": 0})).unwrap_err().to_string();
+        assert!(why.contains(&track) && why.contains(&format!("playlist {playlist}")), "{why}");
+    }
+
+    /// What goes with the time taken away is said when it changed anything, and one Undo brings it all back.
+    #[test]
+    fn move_song_start_says_when_changes_go() {
+        for (id, change) in [
+            ("event.tempo", json!({"bpm": 90, "at": 48_000})),
+            ("event.meter", json!({"numerator": 3, "at": 96_000})),
+            ("automation.set_point", json!({"param": "volume", "at": 48_000, "value": -20.0})),
+        ] {
+            let (mut e, t) = midi_engine();
+            let mut change = change;
+            change["track"] = json!(t.0);
+            e.execute("event.move_song_start", &json!({"to": 480_000})).unwrap();
+            e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": 0, "value": 0.0})).unwrap();
+            e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": 480_000, "value": 0.0})).unwrap();
+            let moved = e.execute("event.move_song_start", &json!({"to": 240_000})).unwrap();
+            assert_eq!(moved["changes_lost"], false, "nothing changed in the time that went");
+            e.execute("edit.undo", &json!({})).unwrap();
+            e.execute(id, &change).unwrap();
+            let before = e.session_arc();
+            let moved = e.execute("event.move_song_start", &json!({"to": 240_000})).unwrap();
+            assert_eq!(moved["changes_lost"], true, "{id}");
+            e.execute("edit.undo", &json!({})).unwrap();
+            let (a, b) = (e.session(), &before);
+            assert_eq!((&a.tracks, &a.tempo, &a.key_signatures), (&b.tracks, &b.tempo, &b.key_signatures), "{id}");
+        }
     }
 
     #[test]

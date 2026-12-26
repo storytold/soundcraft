@@ -11,6 +11,7 @@ mod cleanq_solo;
 mod clip_effects;
 mod clip_group_round_trip;
 mod clip_width;
+mod coalesce_vca;
 mod commit_mix;
 mod commit_multichannel;
 mod consolidate_selection;
