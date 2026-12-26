@@ -1076,17 +1076,21 @@ impl SoundApp {
 
     /// Cmd+. (Ctrl+. off macOS). While recording it stops and discards the take: its files leave
     /// the disk, no clip or playlist is added and nothing reaches the undo history; in Loop Record
-    /// every pass of it goes. Destructive Record does not allow it. Otherwise it is Stop.
-    fn cancel_take(&mut self) {
+    /// every pass of it goes. Destructive Record does not allow it. While only playing it is Stop;
+    /// stopped, it changes nothing. Returns what it did, for the reply to a control request
+    /// ([`Self::cancel_take_requested`]).
+    fn cancel_take(&mut self) -> serde_json::Value {
         if !self.engine.transport.recording {
             if self.is_playing() {
                 self.stop_play();
+                return json!({"result": "stopped", "reason": "no take was recording; playback stopped"});
             }
-            return;
+            return json!({"result": "nothing", "reason": "no take was recording and the transport was stopped"});
         }
         if self.engine.session().edit.record_mode == "destructive" {
-            self.ui.status = crate::localization::text("Cannot cancel the take while Destructive Record is on").into();
-            return;
+            let why = crate::localization::text("Cannot cancel the take while Destructive Record is on");
+            self.ui.status = why.into();
+            return json!({"result": "refused", "reason": why});
         }
         let looped = self.take_plan.as_ref().is_some_and(|p| p.pass.is_some());
         let kept = self.discard_recording();
@@ -1097,10 +1101,25 @@ impl SoundApp {
             crate::localization::text("Record take cancelled: nothing was kept")
         }
         .to_string();
-        if let Some(p) = kept {
+        if let Some(p) = &kept {
             log::warn!("cancelled take: {p}");
             self.ui.status = format!("{} ({p})", self.ui.status);
         }
+        json!({"result": "cancelled", "status": self.ui.status, "problems": kept})
+    }
+
+    /// [`Self::cancel_take`] for a control request, carried out at once instead of in the frame's
+    /// transport pass ([`Self::run`]). The player's Stop resets the instruments, so a note the
+    /// editor shows as sounding goes dark, as after a Stop request.
+    pub(super) fn cancel_take_requested(&mut self) -> serde_json::Value {
+        let cuts = self.audition_cuts();
+        let reply = self.cancel_take();
+        if self.audition_cuts() != cuts {
+            let waiting = std::mem::take(&mut self.engine.transport_requests);
+            crate::panels::midi_editor::audition_cancelled(self, &waiting);
+            self.engine.transport_requests = waiting;
+        }
+        reply
     }
 
     /// Ends recording without placing anything: the audio input and the MIDI pass stop as for
@@ -2098,7 +2117,9 @@ impl SoundApp {
                         self.start_recording(asked);
                     }
                 }
-                TransportRequest::CancelTake => self.cancel_take(),
+                TransportRequest::CancelTake => {
+                    self.cancel_take();
+                }
                 // Recording goes on: the selection the command moved applies after Stop.
                 TransportRequest::Cue(_) if self.engine.transport.recording => self.selection_cued = true,
                 TransportRequest::Locate(at) | TransportRequest::Cue(at) => {
@@ -5549,6 +5570,84 @@ mod tests {
         app.run("edit.select", json!({"tracks": ["Kick"], "start": 48_000, "end": 96_000})).unwrap();
         press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
         assert_eq!(app.engine.session().edit.selection, Range::new(48_000, 96_000));
+    }
+
+    /// A crash right after Cancel returns brings no take back on the next launch: recovery from what
+    /// is on disk then, with nothing written since, places nothing.
+    #[test]
+    fn a_crash_right_after_cancel_brings_no_take_back() {
+        let root = tempfile::tempdir().unwrap();
+        // Where an unsaved session records, so recovery would place the take if its file were there.
+        let name = soundcraft_engine::Engine::default().session().name.clone();
+        let take = root.path().join(soundcraft_engine::io::sanitize_name(&name)).join("Audio Files/take.wav");
+        std::fs::create_dir_all(take.parent().unwrap()).unwrap();
+        // A file as the recorder writes it: its header, then mono float samples.
+        let audio: Vec<u8> = (0..4_800).flat_map(|i| (i as f32 / 10_000.0).to_le_bytes()).collect();
+        std::fs::write(&take, [soundcraft_engine::io::take_header(&take, 48_000, 1, 4_800).unwrap(), audio].concat()).unwrap();
+        let (mut app, _) = recording_into(&take, None);
+        app.autosave_dir = Some(root.path().to_path_buf());
+        app.queue_autosave(root.path().to_path_buf());
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
+        assert!(!take.exists(), "{}", app.ui.status);
+        // The crash: the autosave thread stops with nothing more handed to it.
+        drop(app.autosaver.take());
+        let left = soundcraft_engine::autosave::leftovers(root.path());
+        assert!(!left.is_empty(), "the autosave is still there to recover from");
+        assert!(left.iter().all(|l| !l.recording), "the plan went before the take's file did");
+        for l in &left {
+            let mut r = soundcraft_engine::Engine::default();
+            let _ = soundcraft_engine::autosave::recover(&mut r, l);
+            assert!(r.session().tracks.iter().all(|t| t.clips().is_empty()), "no take comes back");
+        }
+        assert!(!take.exists(), "recovery doesn't make the file again");
+    }
+
+    /// A cancelled take whose file couldn't be deleted is gone from the autosave by the time Cancel
+    /// returns: a crash right after must not bring the take back on the next launch.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_that_leaves_a_file_takes_the_plan_out_of_the_autosave_at_once() {
+        let take = take_file("cancel-autosave-left", 48_000);
+        let dir = take.parent().unwrap().to_path_buf();
+        // A folder with a file in it where the take is: removing it as a file fails for every user, root too.
+        std::fs::remove_file(&take).unwrap();
+        std::fs::create_dir(&take).unwrap();
+        std::fs::write(take.join("held"), "x").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = recording_into(&take, None);
+        app.autosave_dir = Some(root.path().to_path_buf());
+        app.queue_autosave(root.path().to_path_buf());
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        let plans = || std::fs::read_dir(root.path()).unwrap().flatten().filter(|d| d.path().join("recording.json").is_file()).count();
+        assert_eq!(plans(), 1, "the take is in the autosave while it records");
+        press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
+        assert!(take.exists() && app.ui.status.contains("take.wav"), "{}", app.ui.status);
+        assert_eq!(plans(), 0, "no take plan is left in the autosave");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A control request is told what Cancel Take did: refused with the reason, cancelled, or that
+    /// there was nothing to cancel.
+    #[test]
+    fn a_control_request_is_told_what_cancel_take_did() {
+        let take = take_file("cancel-reply", 48_000);
+        let (mut app, _) = recording_into(&take, None);
+        app.remote_request = true;
+        app.run("options.destructive_record", json!({"value": true})).unwrap();
+        let reply = app.run("transport.cancel_take", json!({})).unwrap();
+        assert_eq!(reply["result"], "refused", "{reply}");
+        assert!(reply["reason"].as_str().is_some_and(|r| r.contains("Destructive Record")), "{reply}");
+        assert!(app.engine.transport.recording && take.exists());
+        app.run("options.destructive_record", json!({"value": false})).unwrap();
+        let reply = app.run("transport.cancel_take", json!({})).unwrap();
+        assert_eq!(reply["result"], "cancelled", "{reply}");
+        assert!(reply["problems"].is_null(), "every file went and the autosave was updated: {reply}");
+        assert!(!app.engine.transport.recording && !take.exists());
+        assert!(app.engine.transport_requests.is_empty(), "carried out, not left queued");
+        let reply = app.run("transport.cancel_take", json!({})).unwrap();
+        assert_eq!(reply["result"], "nothing", "{reply}");
+        let _ = std::fs::remove_dir_all(take.parent().unwrap());
     }
 
     /// A take file that cannot be removed is reported, not passed over: the take is still not

@@ -351,7 +351,16 @@ impl SoundApp {
 
     /// Run a command; errors go to the status line, and screen readers hear them. Returns the result.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        self.run_following(id, params, true)
+        let result = self.run_following(id, params, true)?;
+        // A control request is told what Cancel Take did, not only that it was queued: with
+        // nothing else waiting for the transport, it is carried out here (a keypress waits for the
+        // frame's transport pass as before).
+        if id == "transport.cancel_take" && self.remote_request && self.engine.transport_requests == [soundcraft_engine::TransportRequest::CancelTake]
+        {
+            self.engine.transport_requests.clear();
+            return Ok(self.cancel_take_requested());
+        }
+        Ok(result)
     }
 
     /// Run one of the MIDI Editor's own note edits. The editor knows what its edit did to the

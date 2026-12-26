@@ -84,8 +84,11 @@ pressed before a punch range (during the pre-roll) and still held when it starts
 from the start of the range.
 One **Undo** removes the take. To throw a take away while it records, press **Cmd+.** (**Ctrl+.**
 on Windows and Linux): the transport stops and nothing is kept, in loop record every pass of it.
-With **Options › Destructive Record** on, the key is refused: recording goes on, the status bar
-says why, and the take is kept when you stop.
+A finished part of a long take that the session uses (linked into it while the take went on)
+stays on disk, as after Stop, and a file that can't be deleted is named on the status bar. With
+**Options › Destructive Record** on, the key is refused: recording goes on, the status bar says
+why, and the take is kept when you stop. While only playing the key is Stop, and while stopped it
+does nothing.
 
 Each event goes where the player heard the music when it arrived. The audio engine renders ahead of
 what comes out of the speakers by the output latency the audio driver reports with each buffer (the
