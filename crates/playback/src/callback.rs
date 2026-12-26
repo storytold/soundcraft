@@ -1855,6 +1855,7 @@ impl Refused {
         if self.unchanged_since_open(plugin, before)
             && let Self::Opened { state, edited: false, before_close, .. } = self
             && let Some(after) = reader.save_state()
+            && after != *state
         {
             *before_close = Some(std::mem::replace(state, after));
         }
