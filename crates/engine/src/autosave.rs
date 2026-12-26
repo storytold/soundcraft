@@ -464,6 +464,8 @@ struct Autosave {
     dir: PathBuf,
     #[cfg(any(unix, windows))]
     directory: same_file::Handle,
+    #[cfg(target_os = "macos")]
+    volume: Option<String>,
     #[cfg(any(unix, windows))]
     lock: Option<same_file::Handle>,
     #[cfg(not(any(unix, windows)))]
@@ -531,6 +533,19 @@ fn fresh_copy_name(audio_dir: &Path, name: &str, next: &mut u64) -> Result<Strin
     }
 }
 
+// st_dev is assigned at mount time. Read the persistent identifier only at
+// creation and when a dead descriptor suggests that a drive has returned.
+#[cfg(target_os = "macos")]
+fn volume_id(dir: &Path) -> Option<String> {
+    use objc2_foundation::{NSArray, NSString, NSURL};
+    let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(dir.to_str()?), true);
+    let key = NSString::from_str("NSURLVolumeUUIDStringKey");
+    let keys = NSArray::from_slice(&[&*key]);
+    let values = url.resourceValuesForKeys_error(&keys).ok()?;
+    let value = values.objectForKey(&key)?;
+    Some(value.downcast_ref::<NSString>()?.to_string()).filter(|id| !id.is_empty())
+}
+
 impl Autosave {
     /// A new folder under `root` for the session called `name`. Two sessions started within the
     /// same millisecond get folders of their own, never a shared one.
@@ -551,7 +566,12 @@ impl Autosave {
         };
         #[cfg(any(unix, windows))]
         let directory = same_file::Handle::from_path(&dir).map_err(|err| io_error(&dir, err))?;
-        let lock = Self::new_lock(&dir).inspect_err(|_| {
+        let lock = Self::new_lock(
+            &dir,
+            #[cfg(any(unix, windows))]
+            &directory,
+        )
+        .inspect_err(|_| {
             // Failed initialization must not accumulate empty folders on retries.
             #[cfg(any(unix, windows))]
             if same_file::Handle::from_path(&dir).is_ok_and(|current| current == directory) {
@@ -559,6 +579,8 @@ impl Autosave {
             }
         })?;
         Ok(Autosave {
+            #[cfg(target_os = "macos")]
+            volume: volume_id(&dir),
             dir,
             #[cfg(any(unix, windows))]
             directory,
@@ -571,31 +593,36 @@ impl Autosave {
         })
     }
 
-    #[cfg(any(unix, windows))]
-    fn new_lock(dir: &Path) -> Result<same_file::Handle> {
-        // A scanner may open LOCK as soon as it appears, even during repair of a
-        // populated folder. Publish the already locked file without replacing a winner.
+    #[cfg(windows)]
+    fn new_lock(dir: &Path, _directory: &same_file::Handle) -> Result<same_file::Handle> {
         let staged = tempfile::NamedTempFile::new_in(dir).map_err(|err| io_error(dir, err))?;
         staged.as_file().try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
-        #[cfg(target_os = "macos")]
-        Self::fill_lock(staged.as_file(), dir);
-        let file = match staged.persist_noclobber(dir.join(LOCK)) {
-            Ok(file) => file,
-            #[cfg(target_os = "macos")]
-            Err(err) if err.error.raw_os_error() == Some(rustix::io::Errno::NOTSUP.raw_os_error()) => Self::create_under_guard(dir)?,
-            Err(err) => return Err(io_error(dir, err.error)),
-        };
+        let file = staged.persist_noclobber(dir.join(LOCK)).map_err(|err| io_error(dir, err.error))?;
         same_file::Handle::from_file(file).map_err(|err| io_error(dir, err))
     }
 
-    // macOS exFAT and FAT volumes may support neither exclusive rename nor hard
-    // links. Exclude scanners during exclusive creation. Never rename over a lock.
-    #[cfg(target_os = "macos")]
-    fn create_under_guard(dir: &Path) -> Result<std::fs::File> {
-        let guard = std::fs::File::open(dir).map_err(|err| io_error(dir, err))?;
+    #[cfg(unix)]
+    fn new_lock(dir: &Path, directory: &same_file::Handle) -> Result<same_file::Handle> {
+        let file = Self::create_under_guard(dir, directory)?;
+        same_file::Handle::from_file(file).map_err(|err| io_error(dir, err))
+    }
+
+    // Exclude scanners from exclusive creation through lock acquisition. This
+    // requires neither hard links nor exclusive rename. Open relative to the held
+    // folder so a concurrent path replacement cannot receive our lock.
+    #[cfg(unix)]
+    fn create_under_guard(dir: &Path, directory: &same_file::Handle) -> Result<std::fs::File> {
+        use rustix::fs::{Mode, OFlags, openat};
+        let open = |name: &str, flags| {
+            openat(directory.as_file(), name, flags | OFlags::CLOEXEC | OFlags::NOFOLLOW, Mode::RUSR | Mode::WUSR)
+                .map(std::fs::File::from)
+                .map_err(|err| io_error(dir, err.into()))
+        };
+        let guard = open(".", OFlags::RDONLY | OFlags::DIRECTORY)?;
         guard.try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
-        let file = std::fs::File::create_new(dir.join(LOCK)).map_err(|err| io_error(dir, err))?;
+        let file = open(LOCK, OFlags::CREATE | OFlags::EXCL | OFlags::RDWR)?;
         file.try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))?;
+        #[cfg(target_os = "macos")]
         Self::fill_lock(&file, dir);
         Ok(file)
     }
@@ -643,6 +670,8 @@ impl Autosave {
     #[cfg(any(unix, windows))]
     fn still_ours(&self) -> Result<bool> {
         match same_file::Handle::from_path(&self.dir) {
+            #[cfg(target_os = "macos")]
+            Ok(current) if self.same_volume_folder(&current) => Ok(true),
             Ok(current) => Ok(current == self.directory),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(err) => Err(io_error(&self.dir, err)),
@@ -653,10 +682,19 @@ impl Autosave {
     // descriptors. Reopen only the original directory and lock, without stealing
     // either from a replacement or another instance.
     #[cfg(target_os = "macos")]
+    fn same_volume_folder(&self, dir: &same_file::Handle) -> bool {
+        dir.ino() == self.directory.ino()
+            && dir.dev() != self.directory.dev()
+            && self.directory.as_file().metadata().is_err()
+            && self.volume.as_ref().is_some_and(|id| volume_id(&self.dir).as_ref() == Some(id))
+    }
+
+    #[cfg(target_os = "macos")]
     fn relock_after_remount(&mut self) -> Result<()> {
         let Some(old) = &self.lock else { return Ok(()) };
         let dir = same_file::Handle::from_path(&self.dir).map_err(|err| io_error(&self.dir, err))?;
-        if dir != self.directory {
+        let moved = dir != self.directory;
+        if (moved && !self.same_volume_folder(&dir)) || (!moved && self.volume.as_ref().is_some_and(|id| volume_id(&self.dir).as_ref() != Some(id))) {
             return Err(EngineError::Io(format!("{}: autosave folder changed", self.dir.display())));
         }
         let path = self.dir.join(LOCK);
@@ -665,13 +703,13 @@ impl Autosave {
         match std::fs::OpenOptions::new().write(true).custom_flags(flags.bits() as i32).open(&path) {
             Ok(file) => {
                 let current = same_file::Handle::from_file(file).map_err(|err| io_error(&path, err))?;
-                if &current != old {
+                if current.dev() != dir.dev() || current.ino() != old.ino() {
                     return Err(EngineError::Io(format!("{}: autosave lock changed", path.display())));
                 }
                 current.as_file().try_lock().map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
                 self.lock = Some(current);
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) if !moved && err.kind() == std::io::ErrorKind::NotFound => (),
             Err(err) => return Err(io_error(&path, err)),
         }
         self.directory = dir;
@@ -693,7 +731,7 @@ impl Autosave {
             if !self.check_lock()? {
                 // The missing entry may still be held open by our old handle.
                 self.lock = None;
-                self.lock = Some(Self::new_lock(&self.dir)?);
+                self.lock = Some(Self::new_lock(&self.dir, &self.directory)?);
                 if !self.still_ours()? || !self.check_lock()? {
                     return Err(EngineError::Io(format!("{}: autosave folder changed", self.dir.display())));
                 }
@@ -770,7 +808,7 @@ impl Autosave {
         // An autosave too large to recover is not written, nor its new copies: the last autosave
         // stays as it was, and the failure is reported (#892).
         crate::io::session_size("the autosave", text.len() as u64, true)?;
-        let copy = |name: &str, audio: &Arc<SourceAudio>| -> Result<Option<CopyStamp>> {
+        let copy = |name: &str, audio: &Arc<SourceAudio>| -> Result<CopyStamp> {
             let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
             let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
             let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
@@ -778,10 +816,9 @@ impl Autosave {
         };
         for (k, (name, audio)) in fresh.iter().enumerate() {
             match copy(name, audio) {
-                Ok(Some(stamp)) => {
+                Ok(stamp) => {
                     stamps.insert(name.clone(), stamp);
                 }
-                Ok(None) => {}
                 Err(err) => {
                     // Only remove completed copies this write created. A failed exclusive create
                     // could mean another file already occupies its name; leave that file alone.
@@ -940,7 +977,7 @@ pub fn find(root: &Path) -> std::result::Result<Vec<(Leftover, bool)>, String> {
 // handle from before publication or repair.
 fn lock_unheld(dir: &Path) -> Option<std::fs::File> {
     let lock = std::fs::OpenOptions::new().write(true).open(dir.join(LOCK)).ok()?;
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     std::fs::File::open(dir).ok()?.try_lock_shared().ok()?;
     lock.try_lock().ok()?;
     #[cfg(any(unix, windows))]
@@ -1871,7 +1908,7 @@ pub fn create_unique_folder(parent: &Path, prefix: &str) -> std::io::Result<Path
 
 /// Write a new recovery WAV and remember the metadata of the file actually written,
 /// not that of a replacement opened later. Never truncate a file at this name.
-fn write_new_copy(path: &Path, bytes: &[u8]) -> std::io::Result<Option<CopyStamp>> {
+fn write_new_copy(path: &Path, bytes: &[u8]) -> std::io::Result<CopyStamp> {
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
     if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
         let stamp = f.metadata().ok().and_then(|m| CopyStamp::from_metadata(&m));
@@ -1881,7 +1918,23 @@ fn write_new_copy(path: &Path, bytes: &[u8]) -> std::io::Result<Option<CopyStamp
         }
         return Err(err);
     }
-    Ok(f.metadata().ok().and_then(|m| CopyStamp::from_metadata(&m)))
+    finish_copy(path, f, |file| file.metadata().ok().and_then(|m| CopyStamp::from_metadata(&m)))
+}
+
+// A copy without a stamp can neither be reused nor retired. Fail the snapshot
+// so the writer retains the previous one and retries the latest edit.
+fn finish_copy(_path: &Path, file: std::fs::File, stamp: impl FnOnce(&std::fs::File) -> Option<CopyStamp>) -> std::io::Result<CopyStamp> {
+    if let Some(stamp) = stamp(&file) {
+        return Ok(stamp);
+    }
+    #[cfg(any(unix, windows))]
+    if let Ok(written) = same_file::Handle::from_file(file)
+        && std::fs::symlink_metadata(_path).is_ok_and(|m| m.is_file())
+        && same_file::Handle::from_path(_path).is_ok_and(|current| current == written)
+    {
+        let _ = std::fs::remove_file(_path);
+    }
+    Err(std::io::Error::other("cannot verify autosave audio copy"))
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -1914,8 +1967,7 @@ mod tests_folder;
 
 #[cfg(test)]
 mod tests {
-    // A successful exclusive rename must preserve FAT file identity too,
-    // just like the guarded creation fallback.
+    // Even a fresh lock must have stable FAT file identity.
     #[cfg(target_os = "macos")]
     #[test]
     fn initial_and_repaired_locks_have_storage_before_remount() {
@@ -2054,7 +2106,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn guarded_publication_hides_an_unlocked_file_and_refuses_to_replace_it() {
         let root = tempfile::tempdir().unwrap();
@@ -2069,14 +2121,26 @@ mod tests {
         assert_eq!(leftovers(root.path()).len(), 1);
         let lock = dir.join(LOCK);
         std::fs::write(&lock, b"foreign").unwrap();
-        assert!(Autosave::create_under_guard(&dir).is_err());
+        assert!(Autosave::create_under_guard(&dir, &same_file::Handle::from_path(&dir).unwrap()).is_err());
         assert_eq!(std::fs::read(&lock).unwrap(), b"foreign");
         std::fs::remove_file(&lock).unwrap();
-        let held = Autosave::create_under_guard(&dir).unwrap();
+        let held = Autosave::create_under_guard(&dir, &same_file::Handle::from_path(&dir).unwrap()).unwrap();
+        #[cfg(target_os = "macos")]
         assert!(held.metadata().unwrap().len() > 0);
         assert!(leftovers(root.path()).is_empty());
         drop(held);
         assert_eq!(leftovers(root.path()).len(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_different_volume_cannot_reacquire_a_lock_even_if_the_device_number_matches() {
+        let root = tempfile::tempdir().unwrap();
+        let mut active = Autosave::create(root.path(), "Open").unwrap();
+        active.lock.as_ref().unwrap().as_file().unlock().unwrap();
+        active.volume = Some("another-volume".into());
+        assert!(active.relock_after_remount().is_err());
+        assert!(lock_unheld(&active.dir).is_some());
     }
 
     #[cfg(target_os = "macos")]
@@ -2099,6 +2163,20 @@ mod tests {
         assert!(active.relock_after_remount().is_err());
         active.discard();
         assert_eq!(std::fs::read(&path).unwrap(), b"another owner");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_repair_cannot_publish_into_a_replacement_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let a = Autosave::create(root.path(), "Open").unwrap();
+        let original = root.path().join("moved");
+        std::fs::remove_file(a.dir.join(LOCK)).unwrap();
+        std::fs::rename(&a.dir, &original).unwrap();
+        std::fs::create_dir(&a.dir).unwrap();
+        let _held = Autosave::new_lock(&a.dir, &a.directory).unwrap();
+        assert!(original.join(LOCK).is_file());
+        assert!(!a.dir.join(LOCK).exists());
     }
 
     #[cfg(unix)]
@@ -2143,7 +2221,7 @@ mod tests {
         std::fs::remove_file(active.join(LOCK)).unwrap();
         let other = std::fs::File::create_new(active.join(LOCK)).unwrap();
         other.try_lock().unwrap();
-        assert!(Autosave::new_lock(&active).is_err(), "an existing lock cannot be overwritten");
+        assert!(Autosave::new_lock(&active, &same_file::Handle::from_path(&active).unwrap()).is_err(), "an existing lock cannot be overwritten");
         e.session_mut().comments = "must wait".into();
         saver.write(e.session_arc(), None, None);
         assert!(saver.flush().is_err());
@@ -2390,14 +2468,28 @@ mod tests {
         assert_eq!(levels(&r), [0.5]);
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn missing_copy_stamp_aborts_without_removing_a_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("take.wav");
+        let file = std::fs::File::create_new(&path).unwrap();
+        assert!(finish_copy(&path, file, |_| None).is_err());
+        assert!(!path.exists());
+        let file = std::fs::File::create_new(root.path().join("moved")).unwrap();
+        std::fs::write(&path, b"other").unwrap();
+        assert!(finish_copy(&path, file, |_| None).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"other");
+    }
+
     #[test]
     fn cleanup_removes_unchanged_copies_but_keeps_replacements() {
         let dir = Gone(folder("autosave-copy-cleanup"));
         std::fs::create_dir(&dir.0).unwrap();
         let unchanged = dir.0.join("unchanged.wav");
         let changed = dir.0.join("changed.wav");
-        let unchanged_stamp = write_new_copy(&unchanged, b"copy").unwrap().unwrap();
-        let changed_stamp = write_new_copy(&changed, b"copy").unwrap().unwrap();
+        let unchanged_stamp = write_new_copy(&unchanged, b"copy").unwrap();
+        let changed_stamp = write_new_copy(&changed, b"copy").unwrap();
         // Replace a completed copy before its cleanup, as can happen while a later copy fails.
         std::fs::remove_file(&changed).unwrap();
         std::fs::write(&changed, b"replacement").unwrap();
