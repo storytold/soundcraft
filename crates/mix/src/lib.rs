@@ -100,7 +100,7 @@ use automation::{
 };
 pub use instances::{
     INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_channels,
-    instance_specs, is_third_party, made_outside, param_text_on_this_thread,
+    instance_specs, is_third_party, made_outside, param_text_on_this_thread, same_settings,
 };
 pub use lfe::{LFE_LOWPASS_KEY, LFE_LOWPASS_RANGE, lfe_lowpass_hz};
 pub use live_midi::{
@@ -122,7 +122,7 @@ use param_steps::run_plugin;
 pub use parts::{MAX_OFFERS, Parts, PartsMaker, offers, swap_larger_map};
 use parts::{Offered, bus_channels, new_bus, structure_key};
 use routing::{active_vca, processing_order, solo_muted_tracks};
-pub use routing::{hears_audio_input, plays_live_input, reads_bus, solo_mutes};
+pub use routing::{hears_audio_input, plays_live_input, reads_bus, returns_behind, solo_mutes};
 pub use stream::playback_reading;
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_kept, open_streamed_mono};
@@ -1686,8 +1686,9 @@ fn delay_send(
     frames: usize,
     heard: std::ops::Range<usize>,
 ) -> bool {
-    if wait == 0 && !line.has_rings() {
-        // A send to a bus never waits, so it may be without rings.
+    if wait == 0 && !line.has_room(tap.len()) {
+        // A send to a bus never waits, so it may be without rings, or have those of another width.
+        line.clear();
         return false;
     }
     line.set(wait, tap.len());

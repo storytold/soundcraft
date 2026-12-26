@@ -33,16 +33,16 @@ mod strip;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
+use import::soundtrack_name;
 pub use import::{
     DecodedImport, ImportTo, LargeImport, PreparedMovie, add_source, decode_import, decode_import_into, import_audio_bytes, load_sampler_bytes,
     prepare_movie, relink_videos,
 };
 #[cfg(test)]
 pub(crate) use import::{ImportLimit, WHOLE_READS};
-pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, place_decoded};
+pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, new_track_format, place_decoded, stamp_at_rate};
 #[cfg(any(unix, windows))]
 pub use import::{decode_into, decode_link};
-use import::{place_soundtrack, prepare_movie_bytes};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
     MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeBuilder, MidiTakeEvent, add_midi_recording, add_midi_recording_from,
@@ -57,10 +57,12 @@ pub use record::{
 };
 pub(crate) use record::{deleted_from_connected_folder, place_recording_reporting, take_file};
 pub use render::{
-    FailedPlugin, MissingAudio, NAMED_MISSING_AUDIO, commit_track, consolidate, merge_to_stereo, name_part, refuse_longer, render_clip_gain,
-    render_limit, sanitize_name,
+    FailedPlugin, MissingAudio, NAMED_MISSING_AUDIO, commit_track, consolidate, fit_name, merge_to_stereo, name_part, refuse_longer,
+    render_clip_gain, render_limit, sanitize_name,
 };
-pub(crate) use render::{missing_audio, note_failed_plugins, refuse_missing_clip, render_track_checked, report_failed_plugins, report_missing_audio};
+pub(crate) use render::{
+    missing_audio, note_failed_plugins, refuse_missing_clip, render_track_checked, report_failed_plugins, report_missing_audio, with_ending,
+};
 #[cfg(test)]
 pub(crate) use session::StreamThreshold;
 pub(crate) use session::save_session_copy_to;
@@ -832,22 +834,21 @@ pub(crate) fn rename_path(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Resul
     std::fs::rename(from, to).map_err(|err| EngineError::Io(format!("{}: {err}", from.display())))
 }
 
-/// Import a movie: a Video track clip spanning the picture (the movie is referenced by `path`,
-/// never copied) plus its audio on a new audio track when it has a usable audio stream. Fails
-/// only when the file has neither a readable picture nor audio.
-pub fn import_video_bytes(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Samples) -> Result<Value> {
-    let rate = e.session().sample_rate.hz();
-    place_movie(e, path, prepare_movie_bytes(path, bytes, rate), at)
-}
-
-/// Place a movie prepared for this session's rate ([`prepare_movie`]) as [`import_video_bytes`] does.
+/// Place a movie prepared for this session's rate ([`prepare_movie`]): a Video track clip spanning
+/// the picture (the movie is referenced by `path`, never copied) plus its audio on a new audio
+/// track when it has a usable audio stream. Fails only when the file has neither a readable picture
+/// nor audio.
 pub(crate) fn place_movie(e: &mut Engine, path: &str, movie: PreparedMovie, at: Samples) -> Result<Value> {
     let stem = Path::new(path).file_stem().and_then(OsStr::to_str).unwrap_or("Video").to_string();
     // Nothing is placed for a file with neither picture nor audio.
     if let (Err(verr), Err(aerr)) = (&movie.picture, &movie.audio) {
         return Err(EngineError::Io(format!("{path}: {verr}; no usable audio stream ({aerr})")));
     }
-    let audio = movie.audio.and_then(|(info, audio)| place_soundtrack(e, path, &info, audio, at));
+    // Nothing after this fails, so a file the soundtrack was converted to is kept as soon as its clip is placed.
+    let audio = movie.audio.and_then(|d| place_decoded(e, &soundtrack_name(path), d, Some(path), None, at)).map(|(placed, file)| {
+        file.keep();
+        placed
+    });
     let info = match (movie.picture, &audio) {
         (Ok(info), _) => info,
         (Err(verr), Ok(a)) => {
@@ -2124,10 +2125,12 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         .collect();
     for (id, name, muted) in stems {
         let mut solo = s.clone();
+        let behind = soundcraft_mix::returns_behind(s, id, r);
         for t in &mut solo.tracks {
             t.mixer.solo = t.id == id;
             // Solo Safe keeps a return in the stem of what feeds it. Another track that is Solo Safe has a stem of its own.
-            t.mixer.solo_safe &= matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
+            // A solo reaches only the first aux behind a track. The ones after it belong to the stem, too.
+            t.mixer.solo_safe = behind.contains(&t.id) || t.mixer.solo_safe && matches!(t.kind, TrackKind::Aux | TrackKind::Folder);
             // Nor does a bus as their input keep them: only an aux or folder plays it, but the solo would let the
             // track's own clips through.
             if matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) {
@@ -2157,8 +2160,8 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         if muted && !plays_sound(&solo, r, &name, &mut out)? {
             continue;
         }
-        let name = render::stem_name(&s.name, &name);
-        let mut path = Path::new(dir).join(format!("{name}.{ext}"));
+        let file = |k: u32| Path::new(dir).join(render::stem_name(&s.name, &name, &render::numbered(k, ext)));
+        let mut path = file(1);
         // Two tracks can end up at one file: `Vox?` and `Vox*` give the same file name, and `Kick` and `kick` are one
         // file on a disk that ignores case. The later one is numbered, as Export Clips as Files does. The stems of an
         // earlier bounce are replaced.
@@ -2176,7 +2179,7 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
             if !taken {
                 break;
             }
-            path = Path::new(dir).join(format!("{name}-{k}.{ext}"));
+            path = file(k);
             k = k.saturating_add(1);
         }
         // Keep repeat-stem exports compatible, but publish new stems exclusively. A fresh
@@ -2271,20 +2274,21 @@ pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str, opt
     Ok((written, clipped))
 }
 
-/// The files an export has named so far, and for each name the suffix to try next, so a run of
-/// same-named clips doesn't count up from 2 again for every clip.
+/// The files an export has named so far, and for each first choice of a file the suffix to try next, so a run of
+/// same-named clips, or of long names that are cut to the same one, doesn't count up from 2 again for every clip.
 #[derive(Default)]
 struct ClipNames {
     taken: std::collections::HashSet<PathBuf>,
-    next: std::collections::HashMap<String, u32>,
+    next: std::collections::HashMap<PathBuf, u32>,
 }
 
 /// The first of `<stem>.<ext>`, `<stem>-2.<ext>`, … in `dir` that is neither `on_disk` nor already
 /// named by this export, recorded in `names`: the browser has no disk to look at, so same-named
 /// clips are kept apart by `names`.
 fn clip_file(dir: &str, stem: &str, ext: &str, names: &mut ClipNames, on_disk: impl Fn(&Path) -> bool) -> Result<PathBuf> {
-    let file = |k: u32| Path::new(dir).join(if k < 2 { format!("{stem}.{ext}") } else { format!("{stem}-{k}.{ext}") });
-    let mut k = names.next.get(stem).copied().unwrap_or(1);
+    let file = |k: u32| Path::new(dir).join(with_ending(stem, &render::numbered(k, ext)));
+    let first = file(1);
+    let mut k = names.next.get(&first).copied().unwrap_or(1);
     let mut path = file(k);
     while on_disk(&path) || names.taken.contains(&path) {
         k = k.saturating_add(1);
@@ -2293,7 +2297,7 @@ fn clip_file(dir: &str, stem: &str, ext: &str, names: &mut ClipNames, on_disk: i
         }
         path = file(k);
     }
-    names.next.insert(stem.to_owned(), k.saturating_add(1));
+    names.next.insert(first, k.saturating_add(1));
     names.taken.insert(path.clone());
     Ok(path)
 }
@@ -2399,7 +2403,8 @@ fn write_session_at(session: &Session, p: PathBuf, overwrite: bool, given: &mut 
             // (With only an automation write root, `file_found` cannot read an existing file, so each save
             // writes a new numbered WAV: reuse never reads a file the roots do not allow, which keeps a save
             // from revealing whether an unreadable file matches the audio.)
-            stem = format!("{stem}_{}", src.id.0);
+            // The id stays whole in front of the number a name in use gets.
+            stem = format!("{}_{}", fit_name(&stem, &format!("_{}_9999.wav", src.id.0)), src.id.0);
             if file_found(audio_dir.join(format!("{stem}.wav"))) {
                 src.path = format!("Audio Files/{stem}.wav");
                 src.unsaved = false;
@@ -2786,6 +2791,11 @@ pub(crate) fn same_save_destination(open: &Path, destination: &Path) -> bool {
     same_path(open, destination) || matches!((resolved(open), resolved(destination)), (Some(a), Some(b)) if a == b)
 }
 
+/// The names a session's audio called `stem` may be stored under, by number: `<stem>.wav`, `<stem>_01.wav`, …
+fn stored_name(stem: &str, k: u32) -> String {
+    with_ending(stem, &if k == 0 { ".wav".into() } else { format!("_{k:02}.wav") })
+}
+
 /// Store `bytes` as the first of `<stem>.wav`, `<stem>_01.wav`, … in `dir` that is free or already
 /// holds exactly these bytes, so saving never replaces audio; returns the name and whether it was
 /// written. A name that is `named` by other audio isn't free while its file is missing. `made` gets the
@@ -2801,7 +2811,7 @@ pub(crate) fn store_wav(
 ) -> Result<(String, bool)> {
     use std::io::Write;
     for k in 0..10_000u32 {
-        let name = if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
+        let name = stored_name(stem, k);
         let path = dir.join(&name);
         if named(&name) && std::fs::symlink_metadata(&path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
             continue;
@@ -2856,7 +2866,7 @@ fn store_streamed(
     named: &dyn Fn(&str) -> bool,
     made: &mut dyn FnMut(&str, bool),
 ) -> Result<(String, bool)> {
-    let name = |k: u32| if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
+    let name = |k: u32| stored_name(stem, k);
     // A copy already there is reused under the spelling it has on disk, which the session then
     // records, so the folder still opens on a volume that tells names apart by case. The listing
     // gives that spelling: every entry that is one of the take's names, its case ignored, is
@@ -4241,10 +4251,7 @@ pub(crate) fn temp_names(file: &Path) -> impl Iterator<Item = PathBuf> + use<> {
 /// bytes that are no text) gets its number from its exact bytes, as a long name does, since
 /// what is left of it in front of the number can't tell it from another.
 fn name_beside(file: &Path, ending: &str) -> PathBuf {
-    // The longest name most file systems take: bytes on Linux and macOS, and on Windows UTF-16
-    // units, which a name never has more of than bytes.
-    const LONGEST_NAME: usize = 255;
-    let room = LONGEST_NAME.saturating_sub(ending.len());
+    let room = render::LONGEST_NAME.saturating_sub(ending.len());
     // Capital digits count too: some disks take both spellings for one name.
     let ends_as_shortened = |name: &OsStr| {
         let end = name.as_encoded_bytes().last_chunk::<17>();
@@ -4335,7 +4342,9 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
         } else {
             (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
         };
-        let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", sanitize_name(&t.name)));
+        // With room for the number of the take's later files too ([`take_part`]), so a long recording can go on.
+        let name = sanitize_name(&t.name);
+        let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", fit_name(&name, &format!("_{n:02}-999.wav"))));
         // A name is free only when neither its first file nor any later part of a take by that
         // name is there: an unused first file is deleted while a part kept as a clip's source
         // stays, and the recorder can't go on into a part that exists.
@@ -6412,6 +6421,23 @@ mod clip_tests {
         }
         assert_eq!(looked.get() - before, 1_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Names that are cut to the same one count on from each other too, and a short name counts for itself.
+    #[test]
+    fn long_names_cut_to_the_same_one_do_not_count_up_from_the_start_each_time() {
+        let looked = std::cell::Cell::new(0usize);
+        let on_disk = |_: &std::path::Path| {
+            looked.set(looked.get() + 1);
+            false
+        };
+        let mut names = super::ClipNames::default();
+        let long = "\u{97f3}".repeat(100);
+        for k in 0..500 {
+            super::clip_file("clips", &format!("{long} {k}"), "wav", &mut names, on_disk).unwrap();
+        }
+        assert_eq!(super::clip_file("clips", "Take", "wav", &mut names, on_disk).unwrap(), std::path::Path::new("clips").join("Take.wav"));
+        assert_eq!((looked.get(), names.taken.len()), (501, 501));
     }
 }
 
