@@ -159,7 +159,7 @@ pub struct PluginBrowser {
     focus: SearchFocus,
     /// A list line or a scan or manager button had egui's focus last frame: egui lets go of it on Escape before the
     /// list sees the key.
-    line_focused: bool,
+    pub(crate) line_focused: bool,
     /// The list line that had egui's focus last frame, and its place in the list: a list read again may put it somewhere
     /// else.
     line_at: Option<(egui::Id, usize)>,
