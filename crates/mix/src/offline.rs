@@ -78,11 +78,11 @@ pub struct RangeRender {
     tmp: Vec<Vec<f32>>,
     start: Samples,
     done: usize,
-    /// The range, and the flush of the latency that its last block had, or of a longer one since.
+    /// The range, and the flush of the latency as it is now.
     total: usize,
     /// The first block's latency, which is trimmed off the head.
     latency: usize,
-    /// How much longer than that the latency was in the range's last block, or has been since.
+    /// How much longer than that the latency is now, or what went out past the range and that already.
     grown: usize,
 }
 
@@ -204,10 +204,11 @@ impl RangeRender {
             self.total = self.total.saturating_add(latency);
         } else {
             // Every track is held back that much further than at the start: go on until the end of the range is through,
-            // and no longer, as what comes after the range would be heard. So only the latency at its end counts.
+            // and no longer, as what comes after the range would be heard. The latency counts until then: one that goes
+            // up holds that end back further, and one that goes down has let it through. What went out stays.
             let more = latency.saturating_sub(self.latency);
             let range = self.total - self.latency - self.grown;
-            self.grown = if self.done < range { more } else { more.max(self.grown) };
+            self.grown = more.max(self.done.saturating_sub(range + self.latency));
             self.total = range.saturating_add(self.latency).saturating_add(self.grown);
         }
         // The latency can have gone down in a block that reaches past the range.
