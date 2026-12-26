@@ -544,6 +544,7 @@ fn recover_media_take(publish_first: bool) {
         assert_eq!(e.session().track(track).unwrap().clips()[0].start, 120);
         let saved = json!({"path": dir.join(format!("recovered-{attempt}.scraft"))});
         run(&mut e, "session.save", saved.clone());
+        assert!(autosave::leftovers(&root).is_empty(), "a saved recording should not prompt again");
         let mut fresh = engine(&dir, &[&media]);
         run(&mut fresh, "session.open", saved);
         assert_eq!(ids(&fresh), identities);

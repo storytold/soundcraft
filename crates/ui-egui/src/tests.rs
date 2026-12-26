@@ -2903,13 +2903,13 @@ fn an_audio_file_dropped_beside_the_recovery_question_lands_at_the_pointer() {
     let ctx = egui::Context::default();
     crate::framework::install_headless(&ctx);
     let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, super::Services::default());
-    app.leftovers = vec![soundcraft_engine::autosave::Leftover {
-        dir: std::env::temp_dir().join("no-such-autosave"),
-        name: "Song".into(),
-        origin: None,
-        saved: std::time::SystemTime::now(),
-        recording: false,
-    }];
+    let root = tempfile::tempdir().unwrap();
+    let writer = soundcraft_engine::autosave::Autosaver::new(root.path().to_owned());
+    writer.write(app.engine.session_arc(), None, None);
+    writer.flush().unwrap();
+    drop(writer);
+    app.leftovers = soundcraft_engine::autosave::leftovers(root.path());
+    assert_eq!(app.leftovers.len(), 1);
     let wav = drop_tone("beside-recovery.wav");
     for _ in 0..4 {
         drop_frame(&mut app, &ctx, None, &[], &[]);

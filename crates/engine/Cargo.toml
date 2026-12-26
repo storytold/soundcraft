@@ -29,12 +29,12 @@ serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
 craft-docpath.workspace = true
+blake3 = "1"
 
 # Media Folders (`io::managed`) need a file system.
 [target.'cfg(any(unix, windows))'.dependencies]
 craft-media-catalog.workspace = true
 craft-media = { workspace = true, features = ["mxf"] }
-blake3 = "1"
 same-file.workspace = true
 tempfile = "3"
 

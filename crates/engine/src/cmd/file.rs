@@ -12,6 +12,20 @@ use soundcraft_model::{Session, TrackId, TrackKind};
 use soundcraft_time::{FrameRate, SampleRate};
 use std::collections::BTreeSet;
 
+fn save(e: &mut Engine, path: &str) -> Result<Value> {
+    let folder = match &e.recovered {
+        Some(crate::autosave::Recovery::MissingAudio(left)) if crate::file_access::current().is_none() => Some(left.dir.clone()),
+        _ => None,
+    };
+    let written = crate::io::save_session(e, path)?;
+    let mut result = json!({"path": path, "audio_files_written": written});
+    if let Some(folder) = folder {
+        result["recovery_folder"] = json!(folder.to_string_lossy());
+        result["recovery_acknowledged"] = json!(e.recovered.is_none());
+    }
+    Ok(result)
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(noundo "session.new", "New...", ["File"], Some("Cmd+N"), "{name?: 'Untitled', sample_rate?: 48000, bit_depth?: 24, template?: blank|demo|<path of a saved template> (a template keeps its tracks, routing and settings, but no clips, at its own sample rate: a different `sample_rate` is refused; it keeps its own bit depth unless `bit_depth` is given), replace?: false}", always, new_session),
@@ -34,14 +48,12 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "session.save", "Save Session", ["File"], Some("Cmd+S"), "{path?, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").map(str::to_string).or_else(|| e.path.clone()).ok_or_else(|| bad("session.save", "no path yet: pass `path` (Save As)"))?;
             refuse_replacing(e, "session.save", &crate::io::session_file(&path), p)?;
-            let written = crate::io::save_session(e, &path)?;
-            Ok(json!({"path": path, "audio_files_written": written}))
+            save(e, &path)
         }),
         cmd!(noundo "session.save_as", "Save Session As...", ["File"], Some("Cmd+Shift+S"), "{path, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.save_as", "`path` required"))?.to_string();
             refuse_replacing(e, "session.save_as", &crate::io::session_file(&path), p)?;
-            let written = crate::io::save_session(e, &path)?;
-            Ok(json!({"path": path, "audio_files_written": written}))
+            save(e, &path)
         }),
         cmd!(noundo "session.save_copy", "Save Session Copy In...", ["File"], None, "{path, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.save_copy", "`path` required"))?.to_string();

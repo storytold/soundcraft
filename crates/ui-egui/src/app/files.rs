@@ -390,7 +390,7 @@ impl SoundApp {
         if !keep_current {
             self.close_autosave();
         }
-        match soundcraft_engine::autosave::recover_with_status(&mut self.engine, left) {
+        match claim.recover(&mut self.engine) {
             Ok((missing, keep_plan)) => {
                 if keep_current {
                     self.release_autosave(true);
@@ -401,9 +401,15 @@ impl SoundApp {
                 // is kept to be recovered again.
                 let autosaved = self.autosave_dir.clone().map(|root| self.autosave_to(&root, None));
                 let incomplete = (by_command && !missing.is_empty()) || soundcraft_engine::autosave::holds_unread_audio(&self.engine, left);
-                let removed = autosaved == Some(Ok(())) && keep_plan.is_none() && !incomplete && claim.discard();
+                let removed = autosaved == Some(Ok(()))
+                    && keep_plan.is_none()
+                    && !incomplete
+                    && missing.is_empty()
+                    && ((!left.is_copy() && self.engine.path == left.origin) || (left.recording && left.is_latest()))
+                    && claim.retire_replaced(&self.engine);
                 let mut answer = soundcraft_engine::recovery::opened(&self.engine, left, &missing, keep_plan, removed);
                 let mut status = match missing.len() {
+                    0 if self.engine.path.is_none() => crate::localization::text("Recovered as a copy. Use Save As to keep it.").into(),
                     0 => crate::localized_format!("Recovered “{name}”. Save it to keep the changes.", name = left.name),
                     n => crate::localized_format!(
                         "Recovered “{name}”, but {n} audio file(s) are missing or cut off. Save it to keep the changes.",
@@ -490,6 +496,40 @@ impl SoundApp {
     }
 }
 
+#[test]
+fn recovery_waits_for_the_open_sessions_unplaced_take_even_if_the_session_is_clean() {
+    use serde_json::json;
+    use soundcraft_engine::{
+        Engine, autosave,
+        io::{Recording, Take},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Autosave");
+    let writer = autosave::Autosaver::new(root.clone());
+    writer.write(Engine::default().session_arc(), None, None);
+    writer.flush().unwrap();
+    drop(writer);
+    let left = autosave::leftovers(&root).remove(0);
+
+    let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+    app.run("track.new", json!({"name":"Vocal","format":"mono"})).unwrap();
+    app.run("session.save_as", json!({"path":dir.path().join("Song.scraft")})).unwrap();
+    assert!(!app.has_unsaved_changes());
+    let track = app.engine.session().tracks[0].id;
+    let take = Take { track, path: dir.path().join("Vocal_01.wav"), channels: 1 };
+    app.take_plan = Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
+    let blocked = dir.path().join("Blocked");
+    std::fs::write(&blocked, b"file, not a folder").unwrap();
+    app.autosave_dir = Some(blocked);
+    let before = app.doc_epoch;
+    app.recover(&left);
+    assert_eq!(app.doc_epoch, before);
+    assert!(app.engine.session().track(track).is_some());
+    assert!(app.take_plan.is_some());
+    assert!(app.ui.status.contains("Could not preserve"), "{}", app.ui.status);
+    assert!(left.dir.exists());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,7 +597,8 @@ mod tests {
         before.run("track.new", serde_json::json!({"count": 1, "format": "mono", "name": "Vox"})).unwrap();
         before.close_autosave();
         let left = autosave::leftovers(&root);
-        let session = before.latest_autosave().unwrap();
+        // Take away the verified document selected by Recover, not its flat mirror.
+        let session = left[0].dir.join(format!("version-{:016}", left[0].number())).join("session.scraft");
         let away = dir.path().join("away.scraft");
         std::fs::rename(&session, &away).unwrap();
         let mut app = app();

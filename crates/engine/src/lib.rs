@@ -727,6 +727,9 @@ pub struct Engine {
     dirty: bool,
     /// The document as last opened or saved, for `is_dirty`.
     saved: Arc<Session>,
+    pub(crate) recovered: Option<autosave::Recovery>,
+    /// Project directories created during recovery whose names still need a directory sync.
+    pub(crate) recovery_dirs: std::collections::BTreeSet<std::path::PathBuf>,
     /// Whether the session's file no longer holds `saved`: a command replaced it with something else.
     file_replaced: bool,
     /// `is_dirty` as of a revision.
@@ -962,6 +965,8 @@ impl Engine {
             defer_catalog: false,
             plugin_crashes: Vec::new(),
             saved: Arc::clone(&doc),
+            recovered: None,
+            recovery_dirs: Default::default(),
             doc,
             undo: Vec::new(),
             steps_made: 0,
@@ -1269,6 +1274,8 @@ impl Engine {
     /// ([`folders::normalize_folder_order`]). Earlier versions could save linked edit and timeline
     /// selections that differ: they open as one.
     pub fn replace_session(&mut self, mut s: Session) {
+        self.recovered = None;
+        self.recovery_dirs.clear();
         no_input::upgrade_legacy_inputs(&mut s);
         folders::normalize_folder_order(&mut s);
         open_with_zoom_toggle_off(&mut s);

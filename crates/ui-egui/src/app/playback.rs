@@ -2777,10 +2777,11 @@ mod tests {
         let left = soundcraft_engine::autosave::leftovers(&root);
         assert_eq!(left.len(), 1, "{left:?}");
         // Work that is there but can't be read.
-        let broken = soundcraft_engine::autosave::Leftover { dir: dir.path().join("Broken"), ..left[0].clone() };
-        std::fs::create_dir(&broken.dir).unwrap();
-        std::fs::write(broken.dir.join("lock"), "").unwrap();
-        std::fs::write(broken.dir.join("session.scraft"), "not a session").unwrap();
+        let folder = dir.path().join("Broken");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("lock"), "").unwrap();
+        std::fs::write(folder.join("session.scraft"), "not a session").unwrap();
+        let broken = soundcraft_engine::autosave::leftovers(dir.path()).remove(0);
         for (what, leftover, own) in [("recovered", &left[0], "Recovered "), ("failed", &broken, "Couldn't recover ")] {
             let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
             app.autosave_dir = None;
@@ -2793,7 +2794,8 @@ mod tests {
             assert!(app.ui.status.starts_with(own) && app.ui.status.contains("won't be placed"), "{what}: {}", app.ui.status);
         }
         // Work that is gone changes nothing: the take still waits, so nothing is said about it.
-        let gone = soundcraft_engine::autosave::Leftover { dir: dir.path().join("Gone"), ..left[0].clone() };
+        let mut gone = left[0].clone();
+        gone.dir = dir.path().join("Gone");
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.autosave_dir = None;
         app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();

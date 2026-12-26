@@ -308,14 +308,14 @@ pub fn target(e: &Engine, cmd: &str, p: &Value, unsaved: bool) -> Result<Leftove
 /// is autosaved again.
 pub(crate) fn open(e: &mut Engine, left: &Leftover) -> Result<Value> {
     let claim = autosave::claim(left)?;
-    let (missing, kept) = autosave::recover_with_status(e, left)?;
+    let (missing, kept) = claim.recover(e)?;
     // Unsaved work in the session before was dropped on request (`replace`).
     e.recovery.recovered = false;
     keep_changes(e);
     e.recovery.recovered = e.recovery.keeper == Keeper::Commands;
     e.recovery.settle();
     let safe = e.recovery.keeper == Keeper::Commands && e.recovery.error.is_none();
-    let removed = safe && kept.is_none() && missing.is_empty() && claim.discard();
+    let removed = safe && kept.is_none() && missing.is_empty() && claim.retire_replaced(e);
     let mut answer = opened(e, left, &missing, kept, removed);
     if let Some(why) = e.recovery.error() {
         answer["autosave_error"] = json!(why);

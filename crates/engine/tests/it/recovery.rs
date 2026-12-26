@@ -332,7 +332,7 @@ fn work_being_recovered_is_not_opened_or_deleted_by_another() {
     drop(e);
     let left = leftovers(&dir).remove(0);
     let claim = autosave::claim(&left).unwrap();
-    assert!(autosave::claim(&left).is_err() && !autosave::discard(&left) && left.dir.join("session.scraft").is_file());
+    assert!(autosave::claim(&left).is_err() && autosave::discard(&left).is_err() && left.dir.join("session.scraft").is_file());
     assert!(claim.discard() && !left.dir.exists());
     assert!(autosave::claim(&left).is_err());
     let _ = std::fs::remove_dir_all(&dir);

@@ -204,6 +204,16 @@ impl SoundApp {
         }
     }
 
+    fn announce_recovery_folder(&mut self, result: &Value) {
+        if let Some(folder) = result["recovery_folder"].as_str() {
+            self.ui.say(if result["recovery_acknowledged"] == true {
+                crate::localized_format!("Saved with missing audio. Recovery files are still in {folder}.", folder = folder)
+            } else {
+                crate::localized_format!("Saved with missing audio. Recovery may appear again. Check {folder}.", folder = folder)
+            });
+        }
+    }
+
     /// Say on the status line, and through its live region, why Consolidate did nothing when every
     /// track it was asked for is video.
     fn explain_video_only_consolidate(&mut self, params: &Value, result: &Value) {
@@ -533,6 +543,7 @@ impl SoundApp {
                     }
                 }
                 self.release_autosave_after(id, replacing, keep_take || keep_recovered);
+                self.announce_recovery_folder(&v);
                 if id == "app.quit" {
                     self.request_quit();
                     // Only a quit sent by a request keeps unsaved work: `control` sets this again after.
